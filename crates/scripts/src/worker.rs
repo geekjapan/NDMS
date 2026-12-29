@@ -396,6 +396,10 @@ fn stage_edit<'js>(
     } else {
         serde_json::Value::Null
     };
+    let output = (fields["operation"] == "create_midi_output_role")
+        .then(|| fields.remove("outputUid"))
+        .flatten()
+        .filter(|v| !v.is_null());
     let Ok(mut edit) = serde_json::from_value::<Edit>(serde_json::Value::Object(fields)) else {
         return Err(state.reject(&ctx, "invalid Nota edit arguments"));
     };
@@ -410,6 +414,29 @@ fn stage_edit<'js>(
         && (state.listener || (state.accepting_declarations && edit.mosaic_import().is_none()))
     {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
+    }
+    if let Some(output) = output {
+        let serde_json::Value::String(output_uid) = output else {
+            return Err(state.reject(&ctx, "expected an approved MIDI output handle"));
+        };
+        if state.edits.len() + 2 > MAX_EDITS {
+            return Err(state.reject(&ctx, "edit size or count limit reached"));
+        }
+        let Some(serde_json::Value::String(role)) =
+            stage_project_edit(state, edit).map_err(|reason| state.reject(&ctx, reason))?
+        else {
+            return Err(state.reject(&ctx, "failed to create MIDI output role"));
+        };
+        stage_project_edit(
+            state,
+            Edit::RebindMidiOutputRole {
+                role: role.clone(),
+                output_uid,
+                preview: false,
+            },
+        )
+        .map_err(|reason| state.reject(&ctx, reason))?;
+        return role.into_js(&ctx);
     }
     if let Edit::SetDeviceParams { device, raw } = &mut edit {
         let result = state
@@ -2283,12 +2310,19 @@ fn install_bridge<'js>(
         let catalog = ndms_mcp::Toolsets::default();
         let is_library_operation =
             project_samples::description(&name).is_some() || name == project_samples::SIMILAR.0;
-        let tool = if samples_shared && is_library_operation {
+        let mut tool = if samples_shared && is_library_operation {
             catalog.definition(&name)
         } else {
             script_definition(&catalog, &name)
         }
         .ok_or_else(|| Exception::throw_range(&ctx, "unknown script operation"))?;
+        if name == "create_midi_output_role" && !midi_output_edit {
+            tool["description"] =
+                "Create an unbound project MIDI output role and return its id.".into();
+            if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+                properties.remove("outputUid");
+            }
+        }
         ctx.json_parse(serialize(&tool)?)
     })?;
     let reference = Function::new(ctx.clone(), {
@@ -2716,11 +2750,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             tool["description"] = "Read saved MIDI output roles, configured or unbound status, and follower track names.".into();
         }
         "create_midi_output_role" => {
-            tool["description"] =
-                "Create an unbound project MIDI output role and return its id.".into();
-            if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
-                properties.remove("outputUid");
-            }
+            tool["description"] = "Create a project MIDI output role and return its id. Optionally bind it to the selected output from list_midi_outputs while stopped.".into();
         }
         "rename_midi_output_role" => {
             tool["description"] = "Rename a project MIDI output role by id or name.".into();

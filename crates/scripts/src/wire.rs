@@ -1231,7 +1231,7 @@ pub(crate) const EDIT_OPERATIONS: &[(&str, &[&str])] = &[
     ),
     ("undo", &[]),
     ("redo", &[]),
-    ("create_midi_output_role", &["name"]),
+    ("create_midi_output_role", &["name", "outputUid"]),
     ("rename_midi_output_role", &["role", "name"]),
     ("set_external_midi_role", &["trackId", "role"]),
     ("set_external_midi", &["trackId", "outputUid", "channel"]),

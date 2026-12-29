@@ -767,7 +767,8 @@ impl<'a> Graph<'a> {
                                         | "withInstrument"
                                         | "fxFirst"
                                         | "fxCount"
-                                ) | ("move_device_to_track", "atIndex" | "copy")
+                                ) | ("create_midi_output_role", "outputUid")
+                                    | ("move_device_to_track", "atIndex" | "copy")
                                     | ("ungroup_rack", "index")
                                     | ("get_rhythm", "bank")
                                     | (
