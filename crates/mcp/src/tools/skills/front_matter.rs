@@ -39,14 +39,7 @@ pub(super) fn parse(text: &str) -> Option<(Header<'_>, &str)> {
                     };
                     header.tags.push(unquote(tag.trim()));
                 }
-                "targets" => {
-                    let (key, value) = pair(line)?;
-                    match key {
-                        "genre" => header.targets.genre = Some(unquote(value)),
-                        "device" => header.targets.device = Some(device(value)?),
-                        _ => {}
-                    }
-                }
+                "targets" => target(&mut header.targets, line)?,
                 _ => {}
             }
             continue;
@@ -56,14 +49,35 @@ pub(super) fn parse(text: &str) -> Option<(Header<'_>, &str)> {
             return None;
         }
         block = value.is_empty().then_some(key);
-        if key == "tags" && !value.is_empty() {
-            let list = value.strip_prefix('[')?.strip_suffix(']')?.trim();
-            if !list.is_empty() {
-                header.tags = flow(list).map(unquote).collect();
+        match key {
+            "tags" if !unquote(value).is_empty() => {
+                let list = value.strip_prefix('[')?.strip_suffix(']')?.trim();
+                if !list.is_empty() {
+                    header.tags = flow(list).map(unquote).collect();
+                }
             }
+            "targets" if !unquote(value).is_empty() => {
+                let map = value.strip_prefix('{')?.strip_suffix('}')?.trim();
+                if !map.is_empty() {
+                    for field in flow(map) {
+                        target(&mut header.targets, field)?;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     None
+}
+
+fn target<'a>(targets: &mut Targets<'a>, field: &'a str) -> Option<()> {
+    let (key, value) = pair(field)?;
+    match key {
+        "genre" if targets.genre.is_none() => targets.genre = Some(unquote(value)),
+        "device" if targets.device.is_none() => targets.device = Some(device(value)?),
+        _ => return None,
+    }
+    Some(())
 }
 
 fn device(value: &str) -> Option<DeviceTarget<'_>> {
@@ -84,7 +98,14 @@ fn device(value: &str) -> Option<DeviceTarget<'_>> {
 
 fn pair(text: &str) -> Option<(&str, &str)> {
     let (key, value) = text.split_once(':')?;
-    Some((key.trim(), value.trim()))
+    let key = key.trim();
+    let mut bytes = key.bytes();
+    if !bytes.next()?.is_ascii_alphabetic()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some((key, value.trim()))
 }
 
 fn unquote(value: &str) -> &str {

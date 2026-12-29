@@ -532,11 +532,30 @@ requires:
 
     #[test]
     fn missing_or_empty_skill_tags_do_not_create_an_empty_tag() {
-        for tags in ["tags: []\n", "tags:\n", ""] {
+        for tags in ["tags: []\n", "tags:\n", "tags: ''\n", ""] {
             let source = format!(
                 "---\nname: test\nkind: workflow\nversion: 1.0.0\nauthor: Test\nlicense: CC0-1.0\ndescription: test\n{tags}---\n"
             );
             assert!(front_matter::parse(&source).unwrap().0.tags.is_empty());
+        }
+    }
+
+    #[test]
+    fn target_maps_respect_quoted_values_and_reject_duplicate_keys() {
+        let (header, _) =
+            front_matter::parse("---\ntargets: {genre: 'test-genre'} # note\n---").unwrap();
+        assert_eq!(header.targets.genre, Some("test-genre"));
+        for invalid in [
+            "targets:\n  genre: a1\n  genre: b2",
+            "targets: {genre: a1, genre: b2}",
+            "bad key: value",
+            "tags: [unclosed",
+            "tags:\n  - first\n  second",
+        ] {
+            assert!(
+                front_matter::parse(&format!("---\n{invalid}\n---")).is_none(),
+                "{invalid}"
+            );
         }
     }
 
