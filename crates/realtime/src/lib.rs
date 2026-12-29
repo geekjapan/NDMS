@@ -1528,6 +1528,9 @@ impl Control {
         stamp: GraphStamp,
         slots: &[(usize, usize)],
     ) -> Result<SessionRequestId, SessionSubmitError> {
+        if let &[(track, scene)] = slots {
+            return self.cancel_slot_if_pending(stamp, track, scene);
+        }
         self.submit_session(
             stamp,
             SessionCommand::CancelRecordingBoundaries(session::RecordingSlots::new(slots)?),

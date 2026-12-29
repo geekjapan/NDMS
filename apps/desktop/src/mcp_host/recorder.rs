@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::record::RecordingState;
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction};
 use ndms_session::{ProjectSession, Stamp};
@@ -11,11 +12,16 @@ pub(super) struct Review(Option<Pending>);
 
 struct Pending {
     request: HostRequest,
-    take: Option<PathBuf>,
+    take: Vec<PathBuf>,
 }
 
 impl Review {
-    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp, take: Option<&Path>) {
+    pub(super) fn submit(
+        &mut self,
+        request: HostRequest,
+        stamp: Stamp,
+        recording: &RecordingState,
+    ) {
         if self.0.is_some() {
             request.finish(Err(HostRequestError::Unavailable), stamp);
         } else {
@@ -23,9 +29,12 @@ impl Review {
                 request.action(),
                 HostAction::Recorder(RecorderAction::RetryTake)
             ) {
-                take.map(Path::to_owned)
+                recording
+                    .active_take_journals()
+                    .map(Path::to_owned)
+                    .collect()
             } else {
-                None
+                Vec::new()
             };
             self.0 = Some(Pending { request, take });
         }
@@ -41,7 +50,7 @@ impl Review {
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        take: Option<&Path>,
+        recording: &RecordingState,
     ) -> (bool, Option<HostRequest>) {
         let stamp = session.stamp();
         let Some(Pending {
@@ -59,7 +68,11 @@ impl Review {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         };
-        if matches!(action, RecorderAction::RetryTake) && take != expected_take.as_deref() {
+        if matches!(action, RecorderAction::RetryTake)
+            && recording
+                .active_take_journals()
+                .ne(expected_take.iter().map(PathBuf::as_path))
+        {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         }
@@ -86,6 +99,12 @@ impl Review {
                 format!("Stop Session recording on {}?", track_label(*track))
             }
             RecorderAction::Stop => "Stop Session recording?".into(),
+            RecorderAction::RetryTake if expected_take.len() > 1 => {
+                format!(
+                    "Restart all {} recording slots? Their recovery journals will be kept.",
+                    expected_take.len()
+                )
+            }
             RecorderAction::RetryTake => {
                 "Restart the current take? Its recovery journal will be kept.".into()
             }
@@ -150,6 +169,168 @@ mod tests {
     use crate::mcp_host::appearance::http_tests;
     use ndms_project::ProjectDocument;
     use serde_json::{Value, json};
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    ))]
+    #[test]
+    fn f0152_retry_take_reviews_the_whole_group_and_spares_already_landed_slots() {
+        use crate::{Desktop, record::RecordingAction};
+        use ndms_midi::MidiEventKind;
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let document = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2, "session":{"launchQuant":0},
+            "tracks":vec![json!({"type":1,"armed":true,"instrument":{"kind":0}}); 3]
+        })).unwrap();
+        let mut app = http_tests::start(&ctx, fixture.path(), "core", document.clone());
+        app.mcp.host.allow_recorder = true;
+        app.recording.use_test_recording_input(fixture.path());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = [0, 1, 2].map(|index| session.track_id(index).unwrap());
+        app.playback.connect_recording_test_clock(session);
+        app.playback.play_recording_test_clock();
+        let tick = |app: &mut Desktop| {
+            let ws = app.workspace.as_mut().unwrap();
+            let end = ws.end_beat();
+            app.playback.tick(
+                &ctx,
+                &mut ws.session,
+                &ws.song.tempo,
+                end,
+                crate::playback::RecordingActivity {
+                    transport: true,
+                    strata: false,
+                },
+                |_| {},
+            );
+            app.recording
+                .record_gamepad_notes(ndms_io::midi_host_time(), vec![], false);
+            app.recording_tick(&ctx);
+        };
+        let wait = |app: &mut Desktop, ready: fn(&mut Desktop) -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ready(app) {
+                assert!(Instant::now() < until);
+                tick(app);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let rolling = |app: &mut Desktop| {
+            app.playback
+                .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
+                .is_some()
+        };
+        wait(&mut app, rolling);
+        let add = |app: &mut Desktop, index: usize| {
+            app.recording_action(
+                RecordingAction::RecordSlot {
+                    track: tracks[index],
+                    scene: index % 2,
+                },
+                &ctx,
+            );
+        };
+        add(&mut app, 0);
+        add(&mut app, 1);
+        let journals = |app: &Desktop| {
+            app.recording
+                .active_take_journals()
+                .map(Path::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let first = journals(&app);
+        assert_eq!(first.len(), 2);
+        let stale = http_tests::call(&mut app, &ctx, "retry_take", json!({}), |app| {
+            if app.mcp.host.recorder.0.is_some() {
+                add(app, 2);
+                let _ = ctx.run(Default::default(), |ctx| {
+                    let (shown, approved) = app.mcp.host.recorder.show(
+                        ctx,
+                        &app.workspace.as_ref().unwrap().session,
+                        &app.recording,
+                    );
+                    assert!(!shown && approved.is_none());
+                });
+            }
+        });
+        assert_eq!(stale["result"]["isError"], true);
+        assert!(journals(&app).starts_with(&first));
+        let play = |app: &mut Desktop, pitch| {
+            let now = ndms_io::midi_host_time();
+            app.recording.record_gamepad_notes(
+                now,
+                vec![(
+                    now,
+                    MidiEventKind::NoteOn {
+                        pitch,
+                        velocity: 0.75,
+                        note_id: 17,
+                    },
+                )],
+                false,
+            );
+            std::thread::sleep(Duration::from_millis(4));
+            tick(app);
+        };
+        let retry = |app: &mut Desktop, count| {
+            let old = journals(app);
+            assert_eq!(old.len(), count);
+            let reply = http_tests::call(app, &ctx, "retry_take", json!({}), |app| {
+                if let Some(pending) = app.mcp.host.recorder.0.take() {
+                    assert_eq!(pending.take, old);
+                    app.approve_mcp_recording(&ctx, pending.request);
+                }
+                tick(app);
+            });
+            assert_eq!(http_tests::result(&reply), json!({"result":"session"}));
+            assert_eq!(journals(app).len(), count);
+            assert!(journals(app).iter().all(|path| !old.contains(path)));
+        };
+        play(&mut app, 48);
+        retry(&mut app, 3);
+        play(&mut app, 57);
+        app.recording_action(RecordingAction::StopSlot(tracks[0]), &ctx);
+        wait(&mut app, |app| {
+            app.recording.can_retry_take() && app.workspace.as_ref().unwrap().session.can_undo()
+        });
+        wait(&mut app, rolling);
+        let kept = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone();
+        assert_eq!(
+            kept["tracks"][0]["sessionSlots"][0]["notes"][0]["pitch"],
+            57
+        );
+        retry(&mut app, 2);
+        play(&mut app, 65);
+        app.recording_action(RecordingAction::Stop, &ctx);
+        wait(&mut app, |app| !app.recording.capturing());
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let recorded = session.document().manifest().clone();
+        for (index, pitch) in [57, 65, 65].into_iter().enumerate() {
+            let notes = &recorded["tracks"][index]["sessionSlots"][0]["notes"];
+            assert_eq!(notes.as_array().unwrap().len(), 1);
+            assert_eq!(notes[0]["pitch"], pitch);
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &kept);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), document.manifest());
+        assert!(!session.can_undo());
+        for _ in 0..2 {
+            session.redo(session.stamp()).unwrap();
+        }
+        assert_eq!(session.document().manifest(), &recorded);
+    }
 
     #[test]
     fn loop_record_mode_http_waits_for_owner_and_keeps_the_project_clean() {

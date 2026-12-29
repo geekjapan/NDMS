@@ -570,7 +570,7 @@ impl Desktop {
                 self.mcp
                     .host
                     .recorder
-                    .submit(request, stamp, self.recording.active_take_journal())
+                    .submit(request, stamp, &self.recording)
             }
             HostAction::Appearance(_) | HostAction::Theme(_) => {
                 let scene = self.mcp.host.appearance.preview_scene(self, ctx, &request);
@@ -682,11 +682,11 @@ impl Desktop {
                 return;
             }
         }
-        let (shown, approved) = self.mcp.host.recorder.show(
-            ctx,
-            &workspace.session,
-            self.recording.active_take_journal(),
-        );
+        let (shown, approved) =
+            self.mcp
+                .host
+                .recorder
+                .show(ctx, &workspace.session, &self.recording);
         if shown {
             if let Some(request) = approved {
                 if matches!(
