@@ -18,6 +18,7 @@ use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
 mod eq3;
+mod eq8;
 mod raw;
 mod sampler;
 mod text;
@@ -221,6 +222,9 @@ impl Resolved<'_> {
         let mut identity = identity(self.address.chain, self.kind, self.node["name"].as_str());
         if self.has_eq3_profile() {
             eq3::identify(&mut identity);
+        } else if eq8::supports(self) {
+            identity["profile"] = json!(eq8::SLUG);
+            identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
         }
@@ -274,9 +278,10 @@ impl Resolved<'_> {
         live: bool,
         text_ids: &[i32],
         document: &ProjectDocument,
+        session: &ProjectSession,
         sample: Option<crate::sample_load::SharedSample<'_>>,
     ) -> Result<Value, String> {
-        let profiled = self.has_eq3_profile() || sampler::supports(self);
+        let profiled = self.has_eq3_profile() || eq8::supports(self) || sampler::supports(self);
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
@@ -287,6 +292,8 @@ impl Resolved<'_> {
         if let Some(parameters) = &parameters {
             if self.has_eq3_profile() {
                 eq3::state(&mut view, parameters);
+            } else if eq8::supports(self) {
+                eq8::state(&mut view, parameters, self.node, document, session)?;
             } else if sampler::supports(self) {
                 sampler::state(&mut view, self, parameters, sample);
             }
@@ -809,6 +816,8 @@ pub(super) fn query(
             if resolved.address.rack.is_none() {
                 profile = if resolved.has_eq3_profile() {
                     eq3::profile()
+                } else if eq8::supports(&resolved) {
+                    eq8::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
                 } else {
@@ -886,6 +895,7 @@ pub(super) fn query(
                 transport.playing,
                 &text_ids,
                 session.document(),
+                session,
                 sampler::sample(&resolved, session, host),
             )
         }
@@ -955,10 +965,10 @@ pub(crate) fn edit_parameters(
     host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
-    if !args["part"].is_null() || !args["partIndex"].is_null() {
+    let target = resolve(from_args(args, session)?, session)?;
+    if !eq8::supports(&target) && (!args["part"].is_null() || !args["partIndex"].is_null()) {
         return Err("This device interface requires raw parameter edits".into());
     }
-    let target = resolve(from_args(args, session)?, session)?;
     let parameters = if let Some(address) = target.address.rack {
         let rack = session.rack_state(target.id).map_err(session_error)?;
         rack_parameters(rack_child(&rack, address)?, address)?
@@ -972,7 +982,9 @@ pub(crate) fn edit_parameters(
         .transpose()?
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
-    let commands = if sampler::supports(&target) {
+    let commands = if eq8::supports(&target) {
+        eq8::changes(&target, &parameters, args)?
+    } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else {
         parameter_changes(
@@ -1025,9 +1037,10 @@ pub(crate) fn edit_parameters(
         &chain[target.address.index as usize]
     };
     let staged = Resolved { node, ..target };
-    let raw =
-        !staged.has_eq3_profile() && (!sampler::supports(&staged) || args["values"].is_null());
-    let state = staged.state(raw, transport.playing, &[], document, sample)?;
+    let raw = !staged.has_eq3_profile()
+        && (!eq8::supports(&staged) || args["values"].is_null())
+        && (!sampler::supports(&staged) || args["values"].is_null());
+    let state = staged.state(raw, transport.playing, &[], document, session, sample)?;
     if !commands.is_empty() {
         apply(session, DeviceParameterEdit { commands, preview })?;
     }
