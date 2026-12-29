@@ -63,6 +63,9 @@ const MIN_PITCH_ROW: f32 = 6.0;
 const MAX_PITCH_ROW: f32 = 36.0;
 const MIN_FULL_LABEL_ROW: f32 = 10.0;
 const TIME_HEADER: f32 = 18.0;
+/// A waveform starts below its ruler and the strip of its warp markers
+/// (AudioClipEditorView.cs:798).
+const WAVE_TOP: f32 = TIME_HEADER + 22.0;
 const MIN_LENGTH: f64 = 1.0 / 128.0;
 const DUPLICATE_OVERLAP: &str = "The duplicate would overlap a note at the same pitch.";
 const DUPLICATE_OUTSIDE: &str = "The duplicate would extend past the MIDI clip.";
@@ -3544,7 +3547,7 @@ impl Editor {
         let beat_at = |x| material.song_beat(local_at(x));
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
-                pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
+                pos2(x_at(0.) + 5.0, rect.top() + WAVE_TOP + 5.0),
                 pos2(x_at(played) - 5.0, rect.bottom() - 5.0),
             ),
             length: material.shape_length,
@@ -3610,7 +3613,7 @@ impl Editor {
         let shown = self
             .audio_tools
             .envelopes(&response, target, edit_frame, position, out);
-        let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
+        let wave_area = wave_area(&painter, rect);
         painter.hline(
             wave_area.x_range(),
             wave_area.center().y,
@@ -3688,6 +3691,17 @@ impl Editor {
             );
         }
     }
+}
+
+/// The part of an audio view under its marker strip, with the line that ends the strip.
+fn wave_area(painter: &egui::Painter, rect: Rect) -> Rect {
+    let area = Rect::from_min_max(pos2(rect.left(), rect.top() + WAVE_TOP), rect.max);
+    painter.hline(
+        area.x_range(),
+        area.top() - 0.5,
+        Stroke::new(1.0, themed(GRID)),
+    );
+    area
 }
 
 fn paint_audio_ruler(

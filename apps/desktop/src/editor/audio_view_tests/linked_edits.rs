@@ -148,7 +148,7 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
                 _ => None,
             })
             .expect("volume point");
-        let end = start + vec2(0., (area.height() - TIME_HEADER - 10.) * 0.4);
+        let end = start + vec2(0., (area.height() - WAVE_TOP - 10.) * 0.4);
         let heights = |screen: &FullOutput| {
             [true, false].map(|editor| waveform_height(screen, color, 0.5, editor))
         };
@@ -440,11 +440,7 @@ fn f0961_ctrl_after_press_moves_at_quarter_speed_and_escapes_the_grid() {
     let line = envelope_path(&out);
     let from = line[1];
     let rect = wave_rect(&out);
-    let to = from
-        + vec2(
-            rect.width() * 0.30,
-            -(rect.height() - TIME_HEADER - 10.) * 0.4,
-        );
+    let to = from + vec2(rect.width() * 0.30, -(rect.height() - WAVE_TOP - 10.) * 0.4);
     view.draw(
         &session,
         0,

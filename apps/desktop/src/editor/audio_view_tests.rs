@@ -2838,7 +2838,7 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
             let (output, commands) = view.draw(&session, index, 10., std::mem::take(&mut events));
             assert!(commands.is_empty());
             let rect = wave_rect(&output);
-            let mid = rect.center().y + TIME_HEADER * 0.5;
+            let mid = rect.center().y + WAVE_TOP * 0.5;
             let px = 8.; // Maximum zoom, in points per sample.
             let x =
                 |sample: f32| rect.center().x + if index == 0 { px } else { -px } * (sample + 0.5);
