@@ -459,6 +459,56 @@ fn pattern_paint_inherits_mute_and_solo_without_copying_expression() {
 }
 
 #[test]
+fn pattern_muted_input_is_silent_in_the_reopened_arrangement_export() {
+    use ndms_export::{ExportFormat, ExportOptions, export_mix};
+    use std::sync::atomic::AtomicBool;
+
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    manifest["tracks"][0]["instrument"] = json!({"kind":0});
+    manifest["tracks"][0]["midiClips"][0]["startBeat"] = json!(0.);
+    editor.session =
+        ProjectSession::new(editor.session.document().with_manifest(manifest).unwrap());
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    // E4, the sole audible row, begins after the exported first beat.
+    for (label, row) in [("M", "C4"), ("02", "C4"), ("01", "D4")] {
+        let point = editor.text(label, Some(row));
+        let edits = editor.click(point, Modifiers::NONE);
+        editor.apply(&edits);
+    }
+    editor.reopen();
+    let root = tempfile::tempdir().unwrap();
+    let audible = |editor: &PatternUi, name: &str| {
+        let path = root.path().join(name);
+        let options = ExportOptions {
+            format: ExportFormat::F32le,
+            range: Some(0..24_000),
+            ..ExportOptions::default()
+        };
+        let report = export_mix(
+            editor.session.document(),
+            &path,
+            &options,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.frames, 24_000);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 24_000 * 2 * 4);
+        bytes
+            .chunks_exact(4)
+            .any(|sample| f32::from_le_bytes(sample.try_into().unwrap()).abs() > 1e-5)
+    };
+    assert!(!audible(&editor, "solo.f32le"));
+    let unmute = editor.text("M", Some("D4"));
+    let edits = editor.click(unmute, Modifiers::NONE);
+    editor.apply(&edits);
+    assert!(audible(&editor, "unmuted.f32le"));
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert!(!audible(&editor, "undo.f32le"));
+}
+
+#[test]
 fn pattern_switching_solo_restores_even_an_empty_set_of_previous_mutes() {
     let mut editor = PatternUi::new();
     for name in ["E4", "C4", "C4"] {
