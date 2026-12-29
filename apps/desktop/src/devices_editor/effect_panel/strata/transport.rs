@@ -4,10 +4,8 @@
 
 use eframe::egui::{Align, FontSelection, TextStyle, text::LayoutJob};
 
-use super::{
-    AMBER, Button, DANGER, GRID, LAYERS, Loop, Panel, RichText, Sense, Ui, WELL, egui, saved,
-};
-use crate::theme::color as themed;
+use super::{Button, LAYERS, Loop, Panel, RichText, Sense, Ui, egui, saved};
+use crate::theme::{AMBER, DANGER, WELL, color as themed, role};
 
 const ACTIONS: [&str; 4] = ["Record", "Overdub", "Play", "Stop"];
 
@@ -116,6 +114,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: 
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3, themed(WELL));
+    // StrataDeviceBody.cs:505
     for i in 0..ticks {
         let x = rect.left() + rect.width() * (i as f32 + 0.5) / ticks as f32;
         let lit = matches!(mode, 2 | 3) && i <= (phase * ticks as f32) as u32;
@@ -123,7 +122,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>, small: 
         painter.vline(
             x,
             rect.shrink(2.0).y_range(),
-            (width, themed(if lit { AMBER } else { GRID })),
+            (width, role(if lit { "Accent" } else { "BorderStrong" })),
         );
     }
 

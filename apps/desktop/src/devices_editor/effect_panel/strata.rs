@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Button, Color32, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, Button, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::STRATA_LAYER_GAIN;
 use ndms_media::Audio;
 use ndms_session::Stamp;
@@ -13,7 +13,7 @@ use super::{
     Panel,
     compact::{Controls, Scale},
 };
-use crate::theme::{AMBER, DANGER, GRID, LINE, MUTED, WELL};
+use crate::theme::role;
 
 mod saved;
 #[cfg(test)]
@@ -126,7 +126,7 @@ fn show_layers(ui: &mut Ui, panel: &mut Panel<'_>, stored: Loop<'_>) {
     if let Some((stamp, message)) = ui.data(|d| d.get_temp::<(Stamp, &'static str)>(status))
         && stamp == panel.stamp
     {
-        ui.colored_label(DANGER, message);
+        ui.colored_label(role("Danger"), message);
     }
 }
 
@@ -311,24 +311,27 @@ fn draw_layer(
                 egui::Label::new(RichText::new(format!("Layer {}", index + 1)).strong())
                     .sense(Sense::click()),
             );
+            // StrataDeviceBody.cs:556
             let state = if layer.recording {
-                RichText::new("Recording").color(DANGER)
+                RichText::new("Recording").color(role("Record"))
             } else if layer.muted {
-                RichText::new("Muted").color(AMBER)
+                RichText::new("Muted").color(role("TextTertiary"))
             } else if matches!(view.source, Source::Live(_)) {
                 RichText::new(if view.phase.is_some() {
                     "Play"
                 } else {
                     "Stopped"
                 })
-                .color(MUTED)
+                .color(role("TextSecondary"))
             } else {
-                RichText::new("Saved").color(MUTED)
+                RichText::new("Saved").color(role("TextSecondary"))
             };
             let status = ui.add(egui::Label::new(state).sense(Sense::click()));
             let gain = ui.add(
-                egui::Label::new(RichText::new(format!("{:+.1} dB", layer.gain)).color(MUTED))
-                    .sense(Sense::click()),
+                egui::Label::new(
+                    RichText::new(format!("{:+.1} dB", layer.gain)).color(role("TextPrimary")),
+                )
+                .sense(Sense::click()),
             );
             label.union(status).union(gain)
         });
@@ -365,7 +368,13 @@ fn draw_layer(
             true
         });
         let p = ui.painter_at(rect);
-        p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        p.rect(
+            rect,
+            3,
+            role("BgSunken"),
+            Stroke::new(1.0, role("GraphBorder")),
+            StrokeKind::Inside,
+        );
         let rect = rect.shrink(3.0);
         if rect.is_positive() {
             if has_wave {
@@ -375,7 +384,7 @@ fn draw_layer(
                 p.vline(
                     egui::lerp(rect.x_range(), phase.clamp(0.0, 1.0)),
                     rect.y_range(),
-                    Stroke::new(1.0, AMBER),
+                    Stroke::new(1.0, role("Accent")),
                 );
             }
         }
@@ -440,13 +449,15 @@ fn draw_layer(
 }
 
 fn paint_wave(p: &egui::Painter, rect: Rect, layer: &Layer, view: &View<'_>) {
+    // StrataWave.cs:34-36, StrataDeviceBody.cs:565-569
     let ink = if layer.recording {
-        DANGER
+        role("Record")
     } else if layer.muted {
-        MUTED.gamma_multiply(0.42)
+        role("BorderStrong")
     } else {
-        Color32::from_gray(view.shade)
+        role("VizInk").gamma_multiply_u8(view.shade)
     };
+    let future = role("GraphBorder");
     let columns = (rect.width().floor() as usize).clamp(1, BINS);
     let width = rect.width() / columns as f32;
     let cutoff = view.progress.unwrap_or(1.0).clamp(0.0, 1.0);
@@ -464,7 +475,7 @@ fn paint_wave(p: &egui::Painter, rect: Rect, layer: &Layer, view: &View<'_>) {
         p.rect_filled(
             Rect::from_center_size(center, size),
             0,
-            if drawn { ink } else { GRID },
+            if drawn { ink } else { future },
         );
     }
 }
