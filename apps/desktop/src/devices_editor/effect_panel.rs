@@ -27,6 +27,8 @@ mod levels;
 mod modulation;
 mod orbit;
 mod physical;
+mod preview;
+pub(crate) use preview::take_effect_previews;
 mod prism;
 mod reverb;
 mod shifter;
@@ -370,6 +372,8 @@ impl Panel<'_> {
         }
         if gesture.commit {
             self.set(index, value);
+        } else {
+            self.preview(index, value);
         }
         value
     }

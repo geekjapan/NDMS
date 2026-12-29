@@ -24,6 +24,7 @@ pub(in crate::devices_editor) fn crush_rate(rate: f64) -> f64 {
 pub(in crate::devices_editor) enum Quantity {
     Consort(crate::devices_editor::consort::units::Scale),
     Keys(crate::devices_editor::keys::Scale),
+    Compressor(usize),
     Native(&'static str, usize),
     Operator(super::super::operator::units::Scale),
     Linear(f64, f64, &'static str, usize),
@@ -31,6 +32,9 @@ pub(in crate::devices_editor) enum Quantity {
     Square(f64, &'static str),
     SignedHz,
     GateFloor,
+    DelayGain { dry: bool },
+    DelayCut(f64, f64, bool),
+    DelayHold,
     VelocityCurve,
     AboveRatio,
     BelowRatio,
@@ -39,6 +43,49 @@ pub(in crate::devices_editor) enum Quantity {
 }
 
 impl Quantity {
+    // Compressor parameters are stored in engineering units. Its knobs and edit
+    // fields share a normalized position so typed, recorded and dragged values agree.
+    pub(in crate::devices_editor) fn position(self, value: f64) -> f64 {
+        let Self::Compressor(index) = self else {
+            return value;
+        };
+        let info = &ndms_effects::builtin_parameters(1).unwrap()[index];
+        let (lo, hi) = (f64::from(info.minimum), f64::from(info.maximum));
+        match index {
+            1..=3 | 13 | 14 | 18 => (value.clamp(lo, hi) / lo).ln() / (hi / lo).ln(),
+            17 => (value / hi).clamp(0., 1.).sqrt(),
+            11 if value >= 47.5 => 0.,
+            11 => ((48. - value) / 47.).clamp(0., 1.),
+            _ => ((value - lo) / (hi - lo)).clamp(0., 1.),
+        }
+    }
+
+    pub(in crate::devices_editor) fn parameter(self, position: f64) -> f64 {
+        let Self::Compressor(index) = self else {
+            return position;
+        };
+        let info = &ndms_effects::builtin_parameters(1).unwrap()[index];
+        let (lo, hi) = (f64::from(info.minimum), f64::from(info.maximum));
+        match index {
+            1..=3 | 13 | 14 | 18 => lo * (hi / lo).powf(position),
+            17 => hi * position * position,
+            11 if position <= 0.005 => 48.,
+            11 => 48. - 47. * position,
+            _ => lo + position * (hi - lo),
+        }
+    }
+
+    fn compressor_display(index: usize) -> Self {
+        match index {
+            1 => Self::Native("ratio", 1),
+            2 | 3 | 7 | 17 => Self::Native("ms", 1),
+            6 => Self::Native("%", 0),
+            13 | 14 => Self::Native("Hz", 0),
+            18 => Self::Native("", 2),
+            _ => Self::Native("dB", 1),
+        }
+    }
+
     pub(in crate::devices_editor) fn effect(kind: i32, index: usize, rate: f64) -> Option<Self> {
         use Quantity::*;
         Some(match (kind, index) {
@@ -46,8 +93,15 @@ impl Quantity {
             (2, 2) => Linear(0., 200., "ms", 1),
             (2, 5) | (26, 1) => Log(20., 1000., "Hz", 0),
             (2, 6) => Log(1000., 20000., "Hz", 0),
-            (3, 16) => Log(20., 2000., "Hz", 0),
-            (3, 17) => Log(200., 20000., "Hz", 0),
+            (3, 1 | 2) => Linear(0., 2000., "ms", 1),
+            (3, 6 | 10 | 12 | 15) => Linear(0., 100., "%", 0),
+            (3, 7) => Linear(0., 50., "ms", 0),
+            (3, 9) => Log(0.05, 8., "Hz", 2),
+            (3, 13 | 14) => DelayGain { dry: index == 14 },
+            (3, 20) => Linear(0., 200., "%", 0),
+            (3, 21) => DelayCut(30., 500., false),
+            (3, 16) => DelayCut(20., 2000., false),
+            (3, 17) => DelayCut(200., 20000., true),
             (26, 2) => Log(2000., 20000., "Hz", 0),
             (20, 7 | 8) => Linear(0., 100., "%", 1),
             (20, 16) => Log(0.2, 20., "s", 2),
@@ -79,6 +133,10 @@ impl Quantity {
             (8, 16) => Log(0.1, 4., "Hz", 2),
             (8, 17) => Log(2., 20., "Hz", 2),
             (9, 4) => Linear(0., 360., "°", 0),
+            (11, 3) => Choices(&["off", "1", "2", "3", "4", "5", "6"]),
+            (11, 4 | 7 | 9 | 14) => Linear(0., 100., "%", 0),
+            (11, 6) => Linear(-12., 12., "st", 1),
+            (11, 8) => Linear(-12., 12., "dB", 1),
             (11, 1 | 5) => Sixteenths { wrap: index == 1 },
             (11, 11) => Log(50., 18000., "Hz", 0),
             (11, 12) => Linear(0.5, 3.5, "oct", 1),
@@ -144,6 +202,24 @@ impl Quantity {
         let (value, unit, places) = match self {
             Self::Consort(scale) => return scale.format(raw),
             Self::Keys(scale) => return scale.format(raw),
+            Self::Compressor(index) => {
+                let value = self.parameter(raw);
+                return match index {
+                    7 if value < 0.05 => "off".into(),
+                    11 if value >= 47.5 => "off".into(),
+                    13 if value <= 20.5 => "off".into(),
+                    14 if value >= 19999. => "off".into(),
+                    17 if value < 0.5 => "off".into(),
+                    1 if value >= 9.95 || (value - value.round()).abs() < 0.05 => {
+                        format!("{value:.0}:1")
+                    }
+                    2 | 3 | 17 if value >= 100. => format!("{value:.0} ms"),
+                    13 | 14 if value >= 1000. => format!("{:.1} kHz", value / 1000.),
+                    4 | 16 if value > 0. => format!("+{value:.1} dB"),
+                    11 => format!("{value:.0} dB"),
+                    _ => Self::compressor_display(index).format(value),
+                };
+            }
             Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
             Self::Native(u, p) => (raw, u, p),
             Self::Operator(scale) => return scale.format(raw),
@@ -166,6 +242,24 @@ impl Quantity {
                     std::cmp::Ordering::Greater => format!("+{amount} hard"),
                     std::cmp::Ordering::Less => format!("{amount} soft"),
                 };
+            }
+            Self::DelayHold => return "HOLD".into(),
+            Self::DelayCut(lo, hi, off_high) => {
+                if (off_high && raw >= 0.999) || (!off_high && raw <= 0.001) {
+                    return "off".into();
+                }
+                let hz = lo * (hi / lo).powf(raw);
+                if hz >= 1000. {
+                    return format!("{:.1} kHz", hz / 1000.);
+                }
+                (hz, "Hz", 0)
+            }
+            Self::DelayGain { dry } => {
+                let gain = 2. * if dry { raw * raw } else { raw };
+                if gain <= if dry { 1e-5 } else { 0.001 } {
+                    return "−∞ dB".to_owned();
+                }
+                (20. * gain.log10(), "dB", 1)
             }
             Self::GateFloor if raw <= 0.001 => return "−∞ dB".to_owned(),
             Self::GateFloor => (raw * 70. - 70., "dB", 1),
@@ -198,6 +292,16 @@ impl Quantity {
         let unit = match self {
             Self::Consort(scale) => return scale.parse(text),
             Self::Keys(scale) => return scale.parse(text),
+            Self::Compressor(index) => {
+                if text.trim().eq_ignore_ascii_case("off") {
+                    return match index {
+                        7 | 11 | 13 | 17 => Some(0.),
+                        14 => Some(1.),
+                        _ => None,
+                    };
+                }
+                return Some(self.position(Self::compressor_display(index).parse(text)?));
+            }
             Self::Native(u, _)
             | Self::Linear(_, _, u, _)
             | Self::Log(_, _, u, _)
@@ -235,7 +339,14 @@ impl Quantity {
                 }
                 return Some((0.5 + value / 200.).clamp(0., 1.));
             }
-            Self::GateFloor => {
+            Self::DelayHold => return Self::Linear(0., 100., "%", 0).parse(text),
+            Self::DelayCut(lo, hi, off_high) => {
+                if text.trim().eq_ignore_ascii_case("off") {
+                    return Some(f64::from(off_high));
+                }
+                return Self::Log(lo, hi, "Hz", 0).parse(text);
+            }
+            Self::GateFloor | Self::DelayGain { .. } => {
                 if matches!(
                     text.trim()
                         .to_lowercase()
@@ -268,6 +379,10 @@ impl Quantity {
             .replace('¢', "ct");
         let value = parse_parameter_quantity(&text, &unit.to_ascii_lowercase())?;
         let raw = match self {
+            Self::DelayGain { dry } => {
+                let gain = 0.5 * 10_f64.powf(value / 20.);
+                if dry { gain.sqrt() } else { gain }
+            }
             Self::GateFloor => (value + 70.) / 70.,
             Self::Native(..) => return Some(value),
             Self::Linear(lo, hi, "st", 0) => (value.round() - lo) / (hi - lo),
@@ -278,6 +393,9 @@ impl Quantity {
             Self::Consort(_)
             | Self::Operator(_)
             | Self::Keys(_)
+            | Self::DelayCut(..)
+            | Self::DelayHold
+            | Self::Compressor(_)
             | Self::VelocityCurve
             | Self::AboveRatio
             | Self::BelowRatio

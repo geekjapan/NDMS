@@ -22,7 +22,7 @@ mod compare;
 mod controller_focus;
 mod custom;
 mod effect_panel;
-pub(crate) use effect_panel::Request as EffectRequest;
+pub(crate) use effect_panel::{Request as EffectRequest, take_effect_previews};
 mod envelope;
 mod external_midi;
 pub(crate) mod factory_kits;
@@ -1728,7 +1728,7 @@ impl DeviceEditor {
                 .is_some_and(|kind| !matches!(kind, 10 | 19) && DeviceKind::builtin_sidechain(kind))
         {
             let label = ui.label(theme::secondary("Sidechain source"));
-            commands.extend(sidechain::effect(
+            let change = sidechain::effect(
                 ui,
                 chain.session,
                 chain.track,
@@ -1736,7 +1736,30 @@ impl DeviceEditor {
                 card.slot,
                 card.value,
                 (label.id, "Internal"),
-            ));
+            );
+            let enable_key = kind(card) == Some(1)
+                && card.value["params"][19].as_f64().is_some_and(|v| v < 0.5)
+                && matches!(
+                    &change,
+                    Some(
+                        Command::SetDeviceSidechain {
+                            source: Some(_),
+                            ..
+                        } | Command::SetTrackSidechain {
+                            source: Some(_),
+                            tap_pre: None,
+                            ..
+                        }
+                    )
+                );
+            commands.extend(change);
+            if enable_key {
+                commands.push(Command::SetDeviceParameter {
+                    device: card.id,
+                    index: 19,
+                    value: 1.,
+                });
+            }
         }
         if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
             let label = ui.label(theme::secondary("React source"));
@@ -2038,7 +2061,8 @@ impl DeviceEditor {
                 }
                 let has_parameter_controls = card.stage == DeviceKind::Midi
                     || compact_effect
-                    || (card.stage == DeviceKind::Audio && kind(card) == Some(19))
+                    || (card.stage == DeviceKind::Audio
+                        && matches!(kind(card), Some(1 | 3 | 11 | 19)))
                     || matches!(
                         instrument_kind,
                         Some(
@@ -3170,6 +3194,34 @@ mod tests {
         text_position(&shapes, "Internal");
         assert_eq!(render(&session), internal_pcm);
         assert!(!session.can_undo());
+
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 19,
+                    value: 0.,
+                }],
+            )
+            .unwrap();
+        let unkeyed = session.document().manifest().clone();
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let picker = text_position(&shapes, "Internal");
+        frame(&ctx, &mut editor, &session, track, Some(picker));
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let key = text_position(&shapes, "Key input");
+        let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(key));
+        session.apply_manual(session.stamp(), &commands).unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][0]["params"][19],
+            1.
+        );
+        assert_eq!(render(&session), keyed_pcm);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &unkeyed);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(render(&session), keyed_pcm);
     }
 
     #[test]

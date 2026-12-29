@@ -297,11 +297,11 @@ fn compact_repeat_triggers_through_the_observer_and_latches_in_the_project() {
     .unwrap();
     let (output, _, _) = draw(&song, vec![]);
     let repeat = editor::text_position(&output.shapes, "Repeat");
-    draw(
+    let (_, commands, request) = draw(
         &song,
         vec![Event::PointerMoved(repeat), panel::button(repeat, true)],
     );
-    let (_, commands, request) = draw(&song, vec![panel::button(repeat, false)]);
+    assert!(draw(&song, vec![panel::button(repeat, false)]).1.is_empty());
     assert!(request.is_none());
     assert!(matches!(
         &commands[..],
