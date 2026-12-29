@@ -255,7 +255,6 @@ impl Random {
             };
 
             if self.held.len() == MAX_HELD {
-                *out.overflowed = true;
                 continue;
             }
             let (mut pitch, mut velocity, mut delay) = (i32::from(note.pitch), note.velocity, 0);
@@ -339,7 +338,6 @@ impl Random {
             self.queue.push(Pending { due, note });
             true
         } else {
-            *out.overflowed = true;
             false
         }
     }

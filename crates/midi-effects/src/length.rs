@@ -122,8 +122,6 @@ impl Length {
                     self.held[i] = held;
                 } else if self.held.len() < MAX_HELD {
                     self.held.push(held);
-                } else {
-                    *out.overflowed = true;
                 }
                 if on_release {
                     continue;
@@ -236,12 +234,13 @@ impl Length {
                 index += 1;
             }
         }
-        if self.sounding.len() == MAX_PENDING {
-            *out.overflowed = true;
-        } else if out.push(Note {
-            duration: 0.0,
-            ..sound.note
-        }) {
+        // Without an entry there would be nothing to end the note.
+        if self.sounding.len() < MAX_PENDING
+            && out.push(Note {
+                duration: 0.0,
+                ..sound.note
+            })
+        {
             self.sounding.push(sound);
         }
     }

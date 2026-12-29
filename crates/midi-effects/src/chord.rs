@@ -111,7 +111,6 @@ impl Chord {
                 self.release(index, note.off(note.offset, 0.0), out);
             }
             if self.held.len() == MAX_HELD {
-                *out.overflowed = true;
                 continue;
             }
             let mut pitches = [(0, 0.0); 7];
@@ -194,7 +193,6 @@ impl Chord {
                             chord: self.generation,
                         });
                     } else {
-                        *out.overflowed = true;
                         continue;
                     }
                     self.voices.push(Voice {

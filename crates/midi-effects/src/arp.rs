@@ -173,8 +173,6 @@ impl Arp {
                     *old = note;
                 } else if self.held.len() < MAX_HELD {
                     self.held.push(note);
-                } else {
-                    *out.overflowed = true;
                 }
             } else {
                 self.physical = self.physical.saturating_sub(1);
@@ -330,7 +328,6 @@ impl Arp {
                 beat: pulse.off_beat,
             });
         } else {
-            *out.overflowed = true;
             out.push(pulse.note.off(origin, 0.0));
         }
     }
@@ -442,8 +439,6 @@ impl Arp {
                             .repeats
                             .partition_point(|other| other.on_beat <= on_beat);
                         self.repeats.insert(i, pulse);
-                    } else {
-                        *out.overflowed = true;
                     }
                 }
             }
