@@ -10,6 +10,8 @@ use ndms_project::ProjectKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod folders;
+pub use folders::SampleFolderIndex;
 mod for_scripts;
 pub use for_scripts::SamplePublication;
 
@@ -21,6 +23,8 @@ const MAX_SAMPLES: usize = 8192;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum TempoSource {
     Unknown,
+    None,
+    Folder,
     Name,
     Duration,
     Audio,
@@ -41,8 +45,32 @@ pub struct ApprovedSample {
     pub timbre: Option<Timbre>,
 }
 
+impl ApprovedSample {
+    fn valid(&self) -> bool {
+        let valid_id = !self.id.is_empty()
+            && self.id.len() <= 64
+            && self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            && !matches!(self.id.as_str(), "." | "..");
+        let valid_name = !self.name.trim().is_empty()
+            && self.name.len() <= 256
+            && !self.name.contains(['/', '\\', '\0']);
+        let valid_numbers = (0.0..=1000.0).contains(&self.bpm)
+            && self.duration_sec.is_finite()
+            && self.duration_sec > 0.0;
+        let valid_key = self
+            .key
+            .as_deref()
+            .is_none_or(|key| ProjectKey::parse(key).is_some());
+        valid_id && valid_name && valid_numbers && valid_key
+    }
+}
+
 #[derive(Debug)]
 pub struct ApprovedSampleCatalog {
+    folders: Option<folders::View>,
     samples: BTreeMap<String, ApprovedSample>,
     still_analysing: usize,
 }
@@ -58,29 +86,7 @@ impl ApprovedSampleCatalog {
         }
         let mut indexed = BTreeMap::new();
         for sample in samples {
-            let valid_id = !sample.id.is_empty()
-                && sample.id.len() <= 64
-                && sample
-                    .id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-                && !matches!(sample.id.as_str(), "." | "..");
-            let valid_name = !sample.name.trim().is_empty()
-                && sample.name.len() <= 256
-                && !sample.name.contains(['/', '\\', '\0']);
-            let valid_numbers = (0.0..=1000.0).contains(&sample.bpm)
-                && sample.duration_sec.is_finite()
-                && sample.duration_sec > 0.0;
-            let valid_key = sample
-                .key
-                .as_deref()
-                .is_none_or(|key| ProjectKey::parse(key).is_some());
-            if !valid_id
-                || !valid_name
-                || !valid_numbers
-                || !valid_key
-                || indexed.insert(sample.id.clone(), sample).is_some()
-            {
+            if !sample.valid() || indexed.insert(sample.id.clone(), sample).is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Invalid or duplicate published sample",
@@ -88,6 +94,7 @@ impl ApprovedSampleCatalog {
             }
         }
         Ok(Self {
+            folders: None,
             samples: indexed,
             still_analysing,
         })
@@ -114,6 +121,9 @@ impl ApprovedSampleCatalog {
     }
 
     fn metadata(&self, name: &str, args: &Value) -> Result<Value, String> {
+        if let Some(view) = &self.folders {
+            return view.query(name, args);
+        }
         match name {
             "search_samples" => self.search(args),
             "get_sample_info" => self.lookup(&args["path"]).map(sample_value),
@@ -138,21 +148,17 @@ impl ApprovedSampleCatalog {
     }
 
     fn similar(&self, args: &Value) -> Result<Value, String> {
+        if let Some(view) = &self.folders {
+            return view.query("find_similar_samples", args);
+        }
         let sample = self.lookup(&args["path"])?;
-        let anchor = as_candidate(sample).ok_or("This approved sample has no timbre profile")?;
         let candidates = self
             .samples
             .values()
             .filter_map(as_candidate)
             .collect::<Vec<_>>();
         let limit = limit(args, "count", 20, 200)?;
-        let cancellation = Cancellation::default();
-        let mut job = Job {
-            cancellation: &cancellation,
-            progress: &mut |_| {},
-        };
-        let hits = rank_similar(anchor, &candidates, limit, &mut job)
-            .map_err(|_| "Sample similarity could not be calculated")?;
+        let hits = rank(sample, &candidates, limit)?;
         Ok(json!(
             hits.iter()
                 .filter_map(|hit| self.samples.get(hit.id))
@@ -160,6 +166,20 @@ impl ApprovedSampleCatalog {
                 .collect::<Vec<_>>()
         ))
     }
+}
+
+fn rank<'a>(
+    sample: &ApprovedSample,
+    candidates: &[Candidate<'a>],
+    limit: usize,
+) -> Result<Vec<ndms_analysis::Match<'a>>, String> {
+    let anchor = as_candidate(sample).ok_or("This approved sample has no timbre profile")?;
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    rank_similar(anchor, candidates, limit, &mut job)
+        .map_err(|_| "Sample similarity could not be calculated".into())
 }
 
 fn as_candidate(sample: &ApprovedSample) -> Option<Candidate<'_>> {
@@ -178,6 +198,8 @@ fn sample_value(sample: &ApprovedSample) -> Value {
     };
     let bpm_source = match sample.bpm_source {
         TempoSource::Unknown => "unknown",
+        TempoSource::None => "none",
+        TempoSource::Folder => "folder",
         TempoSource::Name => "name",
         TempoSource::Duration => "duration",
         TempoSource::Audio => "audio",
