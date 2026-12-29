@@ -1049,3 +1049,46 @@ fn f0463_only_desktop_audio_cards_can_enter_an_empty_master() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
 }
+
+#[test]
+fn f0463_master_rack_layout_retains_the_unselected_header_identity_for_transfer() {
+    let mut session = fixture(
+        json!([{"type":0}]),
+        json!({"devices":[{"builtinKind":4},{"builtinKind":2},{"builtinKind":3}]}),
+    );
+    let untouched = session.master_audio_device_id(2).unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .group_devices(session.stamp(), None, (0, 0), false, (0, 2))
+        .unwrap();
+    assert_eq!(session.master_audio_device_id(1), Some(untouched));
+    assert_eq!(session.master_audio_device_id(2), None);
+    let rack = session.master_audio_device_id(0).unwrap();
+    session
+        .ungroup_rack(
+            session.stamp(),
+            None,
+            ndms_racks::grouping::Family::Effect,
+            0,
+        )
+        .unwrap();
+    assert_eq!(session.master_audio_device_id(2), Some(untouched));
+    assert_ne!(session.master_audio_device_id(0), Some(rack));
+    session
+        .apply(
+            session.stamp(),
+            &[Command::TransferDeviceCard {
+                device: untouched,
+                track,
+                index: 0,
+                copy: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"],
+        json!([{"builtinKind":3}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.master_audio_device_id(2), Some(untouched));
+}

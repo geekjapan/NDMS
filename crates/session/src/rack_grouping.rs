@@ -147,6 +147,10 @@ impl Candidate<'_> {
             if instrument {
                 self.ids.0[track].instrument = Some(DeviceId::new());
             }
+        } else {
+            self.ids
+                .master_audio_devices_mut()
+                .splice(plan.effects.first..plan.effects.end(), [DeviceId::new()]);
         }
         Ok((plan.kind, plan.index))
     }
@@ -270,6 +274,11 @@ impl Candidate<'_> {
                     ids.midi_devices.extend(midi_ids);
                 }
             }
+        } else {
+            self.ids.master_audio_devices_mut().splice(
+                index..=index,
+                (0..result.audio_count).map(|_| DeviceId::new()),
+            );
         }
         Ok(result)
     }
