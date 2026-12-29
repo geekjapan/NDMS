@@ -79,6 +79,7 @@ struct Strata {
     shared: Arc<StrataReadback>,
     params: [f32; 8],
     layers: [Layer; LAYERS],
+    held_gains: [Option<f32>; LAYERS],
     rate: f64,
     mode: Mode,
     command: Option<Command>,
@@ -180,6 +181,7 @@ pub(super) fn prepare(
         quiet: QuietFrames::default(),
         params: DEFAULTS,
         layers,
+        held_gains: [None; LAYERS],
         shared,
         rate,
         mode: if count > 0 {
@@ -350,7 +352,8 @@ impl Strata {
     fn gains(&self) -> [f32; LAYERS] {
         let feedback = self.params[0] * 0.01;
         std::array::from_fn(|index| {
-            10.0_f32.powf(self.layers[index].gain / 20.0)
+            let gain = self.held_gains[index].unwrap_or(self.layers[index].gain);
+            10.0_f32.powf(gain / 20.0)
                 * feedback.powi(self.layer_count.saturating_sub(1 + index) as i32)
         })
     }
@@ -606,6 +609,12 @@ impl Processor for Strata {
         self.quiet = QuietFrames::default();
         self.shared.publish(self, false);
         true
+    }
+
+    fn hold_layer_gain(&mut self, layer: usize, gain_db: Option<f32>) {
+        if let Some(held) = self.held_gains.get_mut(layer) {
+            *held = gain_db;
+        }
     }
 
     fn parameter_count(&self) -> u32 {

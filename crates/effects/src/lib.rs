@@ -6,8 +6,8 @@ mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{
-    LevelMeasurement, STRATA_LAYER_GAIN_DB, accepts_builtin_action, accepts_live_action,
-    builtin_actions,
+    LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
+    accepts_live_action, builtin_actions,
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
@@ -254,6 +254,9 @@ pub trait Processor: Send + std::any::Any {
     fn device_action(&mut self, _id: u32, _index: i32, _value: f32) -> bool {
         false
     }
+
+    /// Play a recorded layer at another gain. None returns to the layer's own.
+    fn hold_layer_gain(&mut self, _layer: usize, _gain_db: Option<f32>) {}
 
     fn enable_compressor_observation(&mut self) -> Option<CompressorObserver> {
         None
@@ -758,11 +761,22 @@ impl Effect {
                     && self.supports_parameter(*i as u32)
             })
             .map(|(i, info)| (i as u32, info.minimum..=info.maximum))
+            .chain(
+                (0..builtin_actions::STRATA_LAYERS)
+                    .filter(|_| self.id == Some("strata"))
+                    .map(|layer| (STRATA_LAYER_GAIN + layer, STRATA_LAYER_GAIN_DB)),
+            )
     }
 
     /// Override a prepared control until release, then resume the latest underlying value.
     pub fn preview_parameter(&mut self, index: u32, value: Option<f32>) {
-        if let Some(state) = self.parameters.get_mut(index as usize)
+        if let Some(layer) = index.checked_sub(STRATA_LAYER_GAIN) {
+            if let Some(processor) = self.processor.as_deref_mut()
+                && value.is_none_or(f32::is_finite)
+            {
+                processor.hold_layer_gain(layer as usize, value);
+            }
+        } else if let Some(state) = self.parameters.get_mut(index as usize)
             && let Some(processor) = self.processor.as_deref_mut()
             && processor.supports_parameter(index)
             && value.is_none_or(f32::is_finite)

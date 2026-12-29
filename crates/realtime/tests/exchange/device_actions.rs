@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::{BuiltinDeviceAction, BuiltinDeviceOutcome, DeviceAction, EffectId, NodeId};
+use ndms_engine::{
+    BuiltinDeviceAction, BuiltinDeviceOutcome, DeviceAction, EffectId, EffectTarget, NodeId,
+};
 
 use super::*;
 
@@ -342,6 +344,70 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
     assert_eq!(after.session_bpm, 150.0);
     assert!(after.session_beat >= before && after.session_beat < before + 0.01);
     assert_eq!(control.reclaim(), 1);
+}
+
+#[test]
+fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop() {
+    let mut state = Vec::new();
+    for header in [1_i32, RATE as i32, 128, 1, 1, 0, 0, 0] {
+        state.extend(header.to_le_bytes());
+    }
+    for sample in [0.25_f32; 256] {
+        state.extend(sample.to_le_bytes());
+    }
+    let (project, path) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+    let prepare = |bpm| {
+        let manifest = json!({
+            "formatVersion":39,
+            "transport":{"bpm":bpm},
+            "tracks":[{"type":0,"devices":[{"builtinKind":15,"state":path}]}]
+        });
+        Renderer::prepare(&project.with_manifest(manifest).unwrap(), RATE).unwrap()
+    };
+    let effect = EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    };
+    let renderer = prepare(120);
+    // Strata's eight parameters come first, then the gains of its layers.
+    let (layer, range) = renderer
+        .effect_parameter_previews()
+        .map(|(_, index, range)| (index, range))
+        .find(|(index, _)| *index >= 8)
+        .unwrap();
+    assert_eq!(range, -24.0..=12.0);
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    control.play();
+    let play = BuiltinDeviceAction::Audio {
+        effect,
+        kind: 15,
+        action: DeviceAction {
+            id: 2,
+            index: 0,
+            value: 0.0,
+        },
+    };
+    control.submit_device_action(FIRST, play).unwrap();
+    let mut block = || {
+        let mut frames = [[0.0; 2]; 16];
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        frames[15][0]
+    };
+    let own = block();
+    let touch = |gain| (EffectTarget::Insert(effect), layer, gain);
+    assert!(control.preview_effect_parameters(FIRST, &[touch(-6.0)]));
+    let held = block();
+    assert!((held / own - 10.0_f32.powf(-0.3)).abs() < 1e-5);
+
+    control.publish_applied_revision(revision(1)).unwrap();
+    control
+        .publish_strata_tempo(revision(2), prepare(150), revision(1), effect)
+        .unwrap();
+    assert_eq!(block(), own);
+    assert!(control.preview_effect_parameters(revision(2), &[touch(-6.0)]));
+    assert_eq!(block(), held);
+    assert!(control.preview_effect_parameters(revision(2), &[]));
+    assert_eq!(block(), own);
 }
 
 #[test]

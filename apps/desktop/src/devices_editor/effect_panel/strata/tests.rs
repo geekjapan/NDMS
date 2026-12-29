@@ -2,12 +2,14 @@
 
 use eframe::egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Shape};
 use ndms_effects::{Effect, EffectObserver};
+use ndms_engine::{EffectId, EffectTarget, NodeId};
 use ndms_session::{Command, DeviceKind, ProjectSession};
 
 use super::*;
 use crate::devices_editor::{
     effect_panel::{Card, Request, tests::session},
     parameters::{parameter_groups, parameters},
+    take_effect_previews,
     tests::{test_context, text_position},
 };
 
@@ -381,7 +383,22 @@ fn gain_drag_emits_once_for_the_original_take_and_mute_targets_one_layer() {
                 .1
                 .is_none()
         );
+        take_effect_previews(&ctx, &song);
         assert!(run(vec![Event::PointerMoved(end)]).1.is_none());
+        // StrataDeviceBody.cs:237-239 sends every step of the drag to the playing loop.
+        let held = take_effect_previews(&ctx, &song);
+        let [(target, layer, gain)] = held[..] else {
+            panic!("{held:?}")
+        };
+        assert_eq!(layer, ndms_effects::STRATA_LAYER_GAIN);
+        assert_eq!(
+            target,
+            EffectTarget::Insert(EffectId {
+                node: NodeId::Track(0),
+                slot: Some(0),
+            })
+        );
+        assert!((-24.0..-8.0).contains(&gain));
         if stale {
             let before = observer.strata_status().unwrap().take;
             assert!(effect.device_action(7, 1, -3.));
@@ -395,9 +412,11 @@ fn gain_drag_emits_once_for_the_original_take_and_mute_targets_one_layer() {
                 panic!("missing gain")
             };
             assert_eq!((change.id, change.index), (7, 0));
-            assert!(change.value < -8.);
+            assert_eq!(change.value, gain);
         }
+        take_effect_previews(&ctx, &song);
         assert!(run(vec![]).1.is_none());
+        assert!(take_effect_previews(&ctx, &song).is_empty());
     }
     let mute = text_position(&run(vec![]).0.shapes, "Mute");
     let Some(Request::DeviceAction(change)) = run(click(mute, PointerButton::Primary)).1 else {
