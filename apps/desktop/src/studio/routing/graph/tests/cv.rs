@@ -588,6 +588,12 @@ fn modular_cv_drop_links_the_chamber_damping_handle_and_undoes() {
     graph.ctx.style_mut(|style| style.animation_time = 0.0);
     graph.click(&session, "Track diagram");
     graph.frame(&session, vec![]);
+    assert_eq!(
+        graph.node("Chamber · S").1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    graph.click(&session, "Chamber · L");
+    graph.frame(&session, vec![]);
     graph.click(&session, "Algorithm");
     graph.frame(&session, vec![]);
     let decay = graph.bounds("Decay time by frequency · Drag a band or the damping line");

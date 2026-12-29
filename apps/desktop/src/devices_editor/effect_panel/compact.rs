@@ -6,7 +6,8 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, beat_repeat, chamber, compressor, delay, orbit, reverb, utility, valve,
+    vintage,
 };
 use crate::devices_editor::{Card, is_plugin, kind, parameters::cv_control};
 use crate::{control_automation, mixer};
@@ -24,6 +25,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         8 => vintage::small,
         9 => orbit::small,
         11 => beat_repeat::small,
+        20 => chamber::small,
         _ => return None,
     })
 }
@@ -57,6 +59,8 @@ pub(super) enum Scale {
     ChamberDry,
     ReverbOut,
     LowOff(f64, f64),
+    HighOff(f64, f64),
+    Square(f64),
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -65,22 +69,28 @@ impl Scale {
     fn display(self, raw: f64) -> f64 {
         match self {
             Self::Native => raw,
+            Self::Square(max) => max * raw * raw,
             Self::ReverbOut if raw <= 0.0005 => -100.,
             Self::ReverbOut => 20. * (raw * 2.).log10(),
             Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
             Self::Linear(factor, offset) => raw * factor + offset,
-            Self::Log(min, max) | Self::LowOff(min, max) => min * (max / min).powf(raw),
+            Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
+                min * (max / min).powf(raw)
+            }
         }
     }
 
     fn raw(self, value: f64) -> f64 {
         match self {
             Self::Native => value,
+            Self::Square(max) => (value / max).sqrt(),
             Self::ChamberDry | Self::ReverbOut if value <= -100.0 => 0.0,
             Self::ReverbOut => 0.5 * 10_f64.powf(value / 20.0),
             Self::ChamberDry => (0.5 * 10_f64.powf(value / 20.0)).sqrt(),
             Self::Linear(factor, offset) => (value - offset) / factor,
-            Self::Log(min, max) | Self::LowOff(min, max) => (value / min).ln() / (max / min).ln(),
+            Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
+                (value / min).ln() / (max / min).ln()
+            }
         }
     }
 }
@@ -162,9 +172,12 @@ impl Controls {
         let original = scale.display(panel.value(index));
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
         ui.push_id((index, panel.stamp.revision), |ui| {
-            if matches!(scale, Scale::LowOff(..)) {
+            if matches!(scale, Scale::LowOff(..) | Scale::HighOff(..)) {
                 ui.style_mut().number_formatter = egui::style::NumberFormatter::new(move |v, _| {
-                    if scale.raw(v) <= 0.001 {
+                    if match scale {
+                        Scale::LowOff(..) => scale.raw(v) <= 0.001,
+                        _ => scale.raw(v) >= 0.999,
+                    } {
                         "off".into()
                     } else {
                         format!("{v:.0}")

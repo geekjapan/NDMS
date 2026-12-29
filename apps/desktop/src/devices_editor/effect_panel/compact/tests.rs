@@ -44,6 +44,7 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (8, 24, "Tone", 2, -2.8, 0.22),
         (9, 8, "Phase °", 4, 90.0, 0.25),
         (11, 20, "Gate /16", 5, 7.0, 0.4375),
+        (20, 45, "Attack ms", 9, 125.0, 0.5),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();
@@ -68,6 +69,21 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         song.apply(song.stamp(), &commands).unwrap();
         let saved = song.document().manifest().clone();
         assert_eq!(saved["tracks"][0]["devices"][0]["params"][view], 1.0);
+        if matches!(kind, 2 | 20) {
+            let reopened = panel::reopen(&song);
+            let mut restored = DeviceEditor::default();
+            let track = reopened.track_id(0).unwrap();
+            restored.select_one(reopened.device_id(track, DeviceKind::Audio, 0));
+            let (small, _) = editor::frame_with_events_at_height(
+                &ctx,
+                &mut restored,
+                &reopened,
+                track,
+                vec![],
+                1000.0,
+            );
+            node(&small, "Large device view", Action::Click);
+        }
         let (small, commands) = draw(&song, vec![]);
         assert!(commands.is_empty());
         assert!(panel::plot(&small).width() <= 260.0);
@@ -657,4 +673,112 @@ fn reverb_kill_tail_is_an_action_and_dragging_decay_is_one_edit() {
         matches!(&edits[..], [Command::SetDeviceParameter {index:0, value, ..}] if (*value-0.8).abs() < 1e-5),
         "{edits:?}"
     );
+}
+
+#[test]
+fn chamber_tabs_edit_algorithm_shimmer_eq_ducking_and_free_predelays() {
+    exercise_tab(
+        20,
+        "Convolution",
+        &[],
+        &[
+            ("Predelay ms", 11, 125., 0.5),
+            ("Size %", 10, 200., 1.),
+            ("Attack ms", 9, 20., 0.2),
+            ("Start %", 7, 10., 0.1),
+            ("End %", 8, 80., 0.8),
+        ],
+    );
+    exercise_tab(
+        20,
+        "Algorithm",
+        &[
+            ("Plate", 15, 1. / 3.),
+            ("Quartz", 15, 2. / 3.),
+            ("Shimmer", 15, 1.),
+            ("Dark Hall", 15, 0.),
+            ("Algo on", 3, 0.),
+            ("Freeze", 24, 1.),
+            ("Hold in", 25, 1.),
+            ("Vintage", 26, 1.),
+        ],
+        &[
+            ("Decay s", 16, 2., 0.5),
+            ("Size %", 17, 250., 1.),
+            ("Damping Hz", 19, 3000., 0.5),
+            ("Diffuse %", 18, 75., 0.75),
+            ("Predelay ms", 20, 125., 0.5),
+            ("Low decay s", 22, 4., 0.75),
+            ("High decay s", 23, 2., 0.5),
+        ],
+    );
+    exercise_tab(
+        20,
+        "EQ · Mod",
+        &[
+            ("Input", 36, 0.),
+            ("Output", 36, 1.),
+            ("Tail", 36, 0.5),
+            ("−12", 30, 0.),
+            ("+7", 30, 0.5),
+            ("+12", 30, 1.),
+            ("Feed shimmer back", 31, 0.),
+        ],
+        &[
+            ("Low cut Hz", 32, 200., 0.5),
+            ("High cut Hz", 35, 5000., 5f64.ln() / 20f64.ln()),
+            ("Low gain dB", 33, -9., 0.25),
+            ("High shelf dB", 34, 9., 0.75),
+            ("Rate Hz", 27, 1., 20f64.ln() / 160f64.ln()),
+            ("Depth %", 28, 65., 0.65),
+            ("Shimmer %", 29, 82., 0.82),
+        ],
+    );
+    exercise_tab(
+        20,
+        "Mix",
+        &[
+            ("Serial", 5, 1.),
+            ("Parallel", 5, 0.),
+            ("Wet only", 43, 1.),
+            ("Zero latency", 44, 0.),
+        ],
+        &[
+            ("Blend %", 0, 37., 0.37),
+            ("Width %", 40, 150., 0.75),
+            ("Mono f Hz", 41, 150., 5f64.ln() / (500f64 / 30.).ln()),
+            ("Ducking dB", 37, 12., 0.5),
+            ("Release ms", 38, 200., 0.5),
+        ],
+    );
+}
+
+#[test]
+fn chamber_convolution_and_algorithm_have_independent_synced_predelays() {
+    for (tab, sync, time) in [("Convolution", 12, 11), ("Algorithm", 21, 20)] {
+        exercise_tab(
+            20,
+            tab,
+            &[
+                ("Sync predelay", sync, 1.),
+                ("1/64", time, 0.),
+                ("1/16.", time, 0.5),
+                ("1/2", time, 1.),
+            ],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn reverb_and_chamber_controls_fit_small_and_large_modular_cards() {
+    for kind in [2, 20] {
+        let ctx = editor::test_context();
+        let song = panel::session(kind);
+        for width in [146., 204., 286., 716.] {
+            for size in [ModularCardSize::Small, ModularCardSize::Large] {
+                modular(&ctx, &song, size, width);
+            }
+        }
+    }
 }

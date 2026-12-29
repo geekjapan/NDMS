@@ -148,7 +148,7 @@ pub(super) fn show(
         let response = ui
             .scope(|ui| {
                 if let (20, Some(View::RackChamber(destination))) = (kind, &view) {
-                    chamber::draw(ui, &mut panel, Some(destination.clone()));
+                    chamber::rack(ui, &mut panel, destination.clone(), compact);
                 } else if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
                 } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {

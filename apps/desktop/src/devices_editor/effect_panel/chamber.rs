@@ -48,40 +48,37 @@ const IR_NAMES: [&str; 17] = [
     "User IR",
 ];
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let target = panel
+mod panel;
+
+fn target(panel: &Panel<'_>) -> Option<PreparedSampleTarget> {
+    panel
         .session
         .device_order()
         .any(|id| id == panel.card.id)
         .then_some(PreparedSampleTarget::Chamber {
             device: panel.card.id,
-        });
-    draw(ui, panel, target);
+        })
 }
 
-pub(super) fn draw(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedSampleTarget>) {
-    let controls = Controls::new(panel);
-    match tabs(ui, &["Convolution", "Algorithm", "EQ · Mod", "Mix"]) {
-        0 => {
-            convolution(ui, panel, target);
-            convolution_controls(ui, panel, &controls);
-        }
-        1 => decay(ui, panel),
-        2 => tail_eq(ui, panel),
-        _ => mix(ui, panel),
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    panel::large(ui, panel, target(panel));
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, c: &Controls) {
+    panel::mini(ui, panel, target(panel), c);
+}
+
+pub(super) fn rack(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    destination: PreparedSampleTarget,
+    small: bool,
+) {
+    if small {
+        panel::mini(ui, panel, Some(destination), &Controls::new(panel));
+    } else {
+        panel::large(ui, panel, Some(destination));
     }
-    ui.horizontal_wrapped(|ui| {
-        controls.number(ui, panel, 4, ("Dry dB", "db"), Scale::ChamberDry, 1);
-        controls.number(ui, panel, 1, ("Dry/wet %", "%"), PERCENT, 0);
-        controls.number(
-            ui,
-            panel,
-            39,
-            ("Output dB", "db"),
-            Scale::Linear(36.0, -24.0),
-            1,
-        );
-    });
 }
 
 fn choice(value: f64, last: usize) -> usize {
@@ -220,39 +217,46 @@ fn wave(ui: &Ui, rect: Rect, ink: Color32, height: impl Fn(f64) -> f32) {
     }
 }
 
-fn convolution_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    ui.horizontal_wrapped(|ui| {
-        for (index, label) in [
-            (2, "Conv on"),
-            (TRUE_STEREO, "True stereo"),
-            (REVERSE, "Reverse IR"),
-            (12, "Sync predelay"),
-        ] {
-            let enabled = panel.value(index) >= 0.5;
-            let response = ui.selectable_label(enabled, label);
-            controls.automation(ui, panel, index, &response, None);
-            if response.clicked() {
-                panel.set(index, f64::from(!enabled));
-            }
-        }
-    });
-    controls.segments(ui, panel, 42, "Quality", &["Eco", "Mid", "High"]);
-}
-
-fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedSampleTarget>) {
+fn convolution(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    target: Option<PreparedSampleTarget>,
+    c: &Controls,
+) {
     let ir = choice(panel.value(IR), IR_NAMES.len() - 1);
+    let has_user = scope(panel, 16).map_or_else(
+        || panel.card.value["state"].is_string() || panel.card.value["hasUserIr"] == true,
+        |v| v >= 0.5,
+    );
     ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("chamber-ir-preset")
-            .width(ui.available_width().min(156.0))
+        let last = if has_user { 16 } else { 15 };
+        let step = |ui: &mut Ui, panel: &mut Panel<'_>, name, tip: &str, index: usize| {
+            let response = ui.small_button(name).on_hover_text(tip);
+            c.automation(ui, panel, IR, &response, None);
+            if response.clicked() {
+                panel.set(IR, index.min(last) as f64 / 16.);
+            }
+        };
+        step(ui, panel, "‹", "Previous IR", ir.saturating_sub(1));
+        let picker = egui::ComboBox::from_id_salt("chamber-ir-preset")
+            .width((ui.max_rect().width() - 72.).clamp(48., 156.))
             .truncate()
             .selected_text(IR_NAMES[ir])
             .show_ui(ui, |ui| {
                 for (i, name) in IR_NAMES.iter().enumerate() {
-                    if ui.selectable_label(i == ir, *name).clicked() {
-                        panel.set(IR, i as f64 / (IR_NAMES.len() - 1) as f64);
+                    if ui
+                        .add_enabled(i <= last, Button::selectable(i == ir, *name))
+                        .clicked()
+                    {
+                        panel.set(IR, i as f64 / 16.);
                     }
                 }
+                if target.is_some() && ui.button("Load impulse response…").clicked() {
+                    panel.load_ir(None);
+                }
             });
+        c.automation(ui, panel, IR, &picker.response, None);
+        step(ui, panel, "›", "Next IR", ir + 1);
         if target.is_some() && ui.button("Load IR…").clicked() {
             panel.load_ir(None);
         }
@@ -282,11 +286,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedSample
         }
     }
 
-    let missing_user_ir = ir == IR_NAMES.len() - 1
-        && (scope(panel, 16).is_some_and(|v| v < 0.5)
-            || (panel.observer.is_none()
-                && !panel.card.value["state"].is_string()
-                && panel.card.value["hasUserIr"] != true));
+    let missing_user_ir = ir == IR_NAMES.len() - 1 && !has_user;
     if missing_user_ir {
         ui.painter().with_clip_rect(rect).text(
             rect.center(),
@@ -403,6 +403,14 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, target: Option<PreparedSample
         if let Some(ir) = &observed {
             ui.small(format!("IR {:.3} s", ir.seconds));
             if let Some(channels) = scope(panel, 11).filter(|&n| matches!(n, 1.0 | 2.0 | 4.0)) {
+                if let Some(rate) = scope(panel, 10).filter(|rate| *rate > 0.) {
+                    let source = match channels {
+                        4. => "4-ch",
+                        2. => "stereo",
+                        _ => "mono",
+                    };
+                    ui.small(format!("{} kHz · {source}", rate / 1000.));
+                }
                 let routing = if panel.value(TRUE_STEREO) < 0.5 || channels == 1.0 {
                     "stereo"
                 } else if channels == 4.0 {
@@ -595,14 +603,6 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
     for p in points(bands) {
         ui.painter().circle_filled(p, 3.5, AMBER);
     }
-    let placement = choice(panel.value(EQ_POSITION), 2);
-    ui.horizontal_wrapped(|ui| {
-        for (i, label) in EQ_POSITIONS.into_iter().enumerate() {
-            if ui.selectable_label(i == placement, label).clicked() {
-                panel.set(EQ_POSITION, i as f64 / 2.0);
-            }
-        }
-    });
 }
 
 #[allow(clippy::approx_constant)] // Chamber DSP uses the rounded Butterworth Q.
@@ -647,14 +647,6 @@ fn eq_db([[low, low_gain], [high, high_gain]]: [[f64; 2]; 2], rate: f64, hz: f64
 fn mix(ui: &mut Ui, panel: &mut Panel<'_>) {
     let serial = panel.value(5) >= 0.5;
     let position = choice(panel.value(EQ_POSITION), 2);
-    ui.horizontal_wrapped(|ui| {
-        for (mode, name) in [(false, "Parallel"), (true, "Serial")] {
-            if ui.selectable_label(serial == mode, name).clicked() {
-                panel.set(5, f64::from(u8::from(mode)));
-            }
-        }
-    });
-
     let (_, outer) = ui.allocate_space(egui::vec2(ui.available_width(), 84.0));
     if !ui.is_rect_visible(outer) || outer.width() < 90.0 {
         return;
@@ -731,7 +723,7 @@ fn mix(ui: &mut Ui, panel: &mut Panel<'_>) {
 
     let blend = panel.value(0) * 100.0;
     ui.horizontal_wrapped(|ui| {
-        ui.small(format!("Conv {:.0}% · Algo {blend:.0}%", 100.0 - blend));
+        ui.small(format!("Conv : Algo  {:.0}:{blend:.0}", 100.0 - blend));
         ui.small(format!("Width {:.0}%", panel.value(40) * 200.0));
         let bass_mono = panel.value(41);
         if bass_mono > 0.001 {
