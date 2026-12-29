@@ -224,28 +224,31 @@ impl Filter {
                     .map(|(id, tag)| (tag.title.as_str(), Some((*id, tag.color)))),
             )
             .collect();
-        let spacing = ui.spacing().item_spacing.x;
+        const GAP: f32 = 5.0;
+        const HEIGHT: f32 = 20.0;
         let padding = 2.0 * ui.spacing().button_padding.x;
-        let font = egui::TextStyle::Button.resolve(ui.style());
         let width = |text: &str| {
-            ui.fonts_mut(|fonts| {
-                fonts
-                    .layout_no_wrap(text.into(), font.clone(), Color32::WHITE)
-                    .size()
-                    .x
-                    + padding
-            })
+            egui::WidgetText::from(text)
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Button,
+                )
+                .size()
+                .x
+                + padding
         };
         let widths: Vec<_> = chips.iter().map(|(title, _)| width(title)).collect();
         let available = ui.available_width();
         let mut visible = widths.len();
-        if widths.iter().sum::<f32>() + spacing * (widths.len() - 1) as f32 > available {
+        if widths.iter().sum::<f32>() + GAP * (widths.len() - 1) as f32 > available {
             let reserve = width(&format!("+{}", chips.len()));
             let mut used = reserve;
             visible = widths
                 .iter()
                 .take_while(|&&width| {
-                    used += width + spacing;
+                    used += width + GAP;
                     used <= available
                 })
                 .count();
@@ -269,26 +272,34 @@ impl Filter {
                 false
             }
         };
-        ui.horizontal(|ui| {
-            let (shown, hidden) = chips.split_at(visible);
-            for chip in shown {
-                show_chip(ui, chip);
-            }
-            if !hidden.is_empty() {
-                let overflow = ui.menu_button(format!("+{}", hidden.len()), |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for chip in hidden {
-                                if show_chip(ui, chip) {
-                                    ui.close();
+        ui.allocate_ui_with_layout(
+            egui::vec2(available, HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                ui.spacing_mut().interact_size.y = HEIGHT;
+                ui.spacing_mut().button_padding.y = 1.0;
+                ui.shrink_clip_rect(ui.max_rect());
+                let (shown, hidden) = chips.split_at(visible);
+                for chip in shown {
+                    show_chip(ui, chip);
+                }
+                if !hidden.is_empty() {
+                    let overflow = ui.menu_button(format!("+{}", hidden.len()), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for chip in hidden {
+                                    if show_chip(ui, chip) {
+                                        ui.close();
+                                    }
                                 }
-                            }
-                        });
-                });
-                project_focus(ui, overflow.response.on_hover_text("More tag filters"));
-            }
-        });
+                            });
+                    });
+                    project_focus(ui, overflow.response.on_hover_text("More tag filters"));
+                }
+            },
+        );
         if let Some(filter) = clicked {
             *self = filter;
         }
