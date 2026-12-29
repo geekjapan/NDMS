@@ -1056,6 +1056,7 @@ pub(crate) fn query(
             "loopRecordReplace": loop_record_replace
         })),
         "get_overview" => {
+            let catalog = host.plugin_catalog(session);
             let tracks = items(&manifest["tracks"]).iter().enumerate().map(|(index, track)| {
                 let track_clips = clips(track).enumerate().map(|(index, (kind, _, clip))| json!({
                     "index": index,
@@ -1065,8 +1066,8 @@ pub(crate) fn query(
                     "isMidi": kind == ClipKind::Midi,
                     "name": clip["name"].as_str().unwrap_or_default()
                 })).collect::<Vec<_>>();
-                let midi_fx = devices(&track["midiEffects"], DeviceKind::Midi);
-                let audio_fx = devices(&track["devices"], DeviceKind::Audio);
+                let midi_fx = devices(&track["midiEffects"], DeviceKind::Midi, None);
+                let audio_fx = devices(&track["devices"], DeviceKind::Audio, catalog);
                 let kind = track["type"].as_u64().and_then(|kind| usize::try_from(kind).ok())
                     .and_then(|kind| ["audio", "instrument", "return", "group"].get(kind))
                     .copied().unwrap_or("unknown");
@@ -1124,7 +1125,11 @@ pub(crate) fn query(
     }
 }
 
-fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
+fn devices(
+    chain: &Value,
+    family: DeviceKind,
+    catalog: Option<&crate::plugin_tools::PluginPublication>,
+) -> Vec<Value> {
     let kind = if family == DeviceKind::Audio {
         "builtinKind"
     } else {
@@ -1145,6 +1150,11 @@ fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
                     device["pluginName"]
                         .as_str()
                         .filter(|name| code == -1 && !name.is_empty())
+                })
+                .or_else(|| {
+                    let catalog = catalog.filter(|_| family == DeviceKind::Audio && code == -1)?;
+                    let plugin = device["pluginId"].as_str()?.parse().ok()?;
+                    Some(catalog.entry_for(plugin, false)?.name())
                 })
                 .or_else(|| device::name_for(family, code))
                 .unwrap_or_default();

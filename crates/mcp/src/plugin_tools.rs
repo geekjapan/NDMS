@@ -208,6 +208,14 @@ impl crate::HostRequest {
     }
 }
 
+impl crate::host_request::HostPublications {
+    pub(crate) fn plugin_catalog(&self, session: &ProjectSession) -> Option<&PluginPublication> {
+        self.plugins
+            .as_deref()
+            .filter(|catalog| catalog.generation == session.stamp().generation)
+    }
+}
+
 impl PluginPublication {
     pub(crate) fn new(
         generation: u64,

@@ -646,3 +646,36 @@ fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
 }
+
+#[test]
+fn f2252_imported_effect_name_requires_a_matching_shared_catalog() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("core,devices,plugins").unwrap())
+            .unwrap();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":0,"devices":[
+                    {"builtinKind":-1,"pluginId":EFFECT},
+                    {"builtinKind":-1,"pluginId":EFFECT,"name":"Custom"},
+                    {"builtinKind":-1,"pluginId":SYNTH}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    for (published, expected) in [(Some(catalog(1)), "Fixture FX"), (None, "")] {
+        server.set_plugin_catalog(before.generation, published, PluginPermissions::default());
+        owner(&mut server, &mut session, |client| {
+            let rows = result(&client.tool("list_devices", json!({"trackId":track}), None));
+            assert_eq!(rows[0]["name"], expected);
+            assert_eq!(rows[1]["name"], "Custom");
+            assert_eq!(rows[2]["name"], "");
+            let overview = result(&client.tool("get_overview", json!({}), None));
+            assert_eq!(overview["tracks"][0]["devices"], rows);
+        });
+    }
+    assert_eq!(session.stamp(), before);
+}

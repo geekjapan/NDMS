@@ -199,7 +199,9 @@ fn resolve<'a>(address: DeviceRef, session: &'a ProjectSession) -> Result<Resolv
         &node[index]
     };
     if !node["pluginId"].is_null() {
-        return Err("Hosted plug-in parameters are unavailable through MCP".into());
+        return Err(
+            "This plug-in operation requires shared parameters and processing approval".into(),
+        );
     }
     let kind = builtin_kind(node, address.chain).ok_or("Invalid built-in device kind")?;
     Ok(Resolved {
@@ -505,10 +507,14 @@ fn rack_child(rack: &RackState, address: RackRef) -> Result<&Child, String> {
         DeviceKind::Midi => chain.midi.get(slot),
         DeviceKind::Instrument => Some(&chain.instrument),
     }
-    .filter(|child| child.kind >= 0)
     .ok_or("Unknown device.rack slot")?;
-    if !child.plugin_id.is_empty() || child.payload.rack().is_some() {
-        return Err("Hosted or deeper nested rack parameters are unavailable".into());
+    if !child.plugin_id.is_empty() {
+        return Err(
+            "This plug-in operation requires shared parameters and processing approval".into(),
+        );
+    }
+    if child.kind < 0 || child.payload.rack().is_some() {
+        return Err("Unknown or nested device.rack slot".into());
     }
     Ok(child)
 }
@@ -633,10 +639,7 @@ fn rack_queries(
     };
     let mut result = view.format(Some(&layout));
     if matches!(view, RackLayoutView::Instrument)
-        && let Some(catalog) = host
-            .plugins
-            .as_ref()
-            .filter(|catalog| catalog.generation == session.stamp().generation)
+        && let Some(catalog) = host.plugin_catalog(session)
     {
         for (index, chain) in rack.chains.iter().enumerate() {
             if chain.instrument.kind == -1
@@ -794,16 +797,16 @@ pub(super) fn query(
             } else {
                 DeviceKind::Midi
             };
-            let devices = if args["trackId"].as_u64() == Some(0) {
+            let (devices, catalog) = if args["trackId"].as_u64() == Some(0) {
                 if kind == DeviceKind::Midi {
                     return Ok(json!([]));
                 }
-                &session.document().manifest()["master"]["devices"]
+                (&session.document().manifest()["master"]["devices"], None)
             } else {
                 let (_, track) = track_at(session, args)?;
-                &track[chain(kind)]
+                (&track[chain(kind)], host.plugin_catalog(session))
             };
-            Ok(json!(super::devices(devices, kind)))
+            Ok(json!(super::devices(devices, kind, catalog)))
         }
         "describe_device" => {
             if !args["group"].is_null() {
