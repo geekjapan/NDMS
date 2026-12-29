@@ -1191,7 +1191,9 @@ pub(crate) fn set_parameter(
         && let Some(device) = target.read(engine.document().manifest())
         && device["bypassed"].as_bool() != Some(true)
         && let Some(registration) = target.registration(device)
-        && ndms_instruments::supports_live_parameter(registration.kind, index)
+        // The card size is stored with the controls, and must not restart the sound.
+        && (ndms_instruments::supports_live_parameter(registration.kind, index)
+            || registration.parameters.get(index).is_some_and(|parameter| parameter.id == "view"))
     {
         return engine.edit_instrument_parameter(
             document,
