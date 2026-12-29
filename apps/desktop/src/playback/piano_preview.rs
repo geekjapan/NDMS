@@ -253,6 +253,13 @@ impl PianoPreview {
                                     key.rate,
                                     target,
                                 ),
+                                Edit::Automation { mixer: None, .. } => {
+                                    MidiPreview::prepare_controller_automation(
+                                        candidate.document(),
+                                        key.rate,
+                                        manual_tempo,
+                                    )
+                                }
                                 _ if let Some(bpm) = manual_tempo => TempoMap::constant(bpm)
                                     .map_err(ndms_engine::RenderError::from)
                                     .and_then(|tempo| {

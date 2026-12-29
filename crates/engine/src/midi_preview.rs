@@ -38,6 +38,7 @@ pub(crate) struct MidiSchedule {
     pub(crate) loop_releases: Option<Vec<MidiEvent>>,
     pub(crate) input_events: usize,
     pub(crate) preview: bool,
+    pub(crate) chase_controllers: bool,
 }
 
 impl MidiPreview {
@@ -122,10 +123,28 @@ impl MidiPreview {
                 loop_releases,
                 input_events,
                 preview: true,
+                chase_controllers: false,
             })),
             sample_rate,
             tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
         })
+    }
+
+    /// Re-send controller values at the playhead both when applying and undoing a CC preview.
+    pub fn prepare_controller_automation(
+        document: &ProjectDocument,
+        sample_rate: f64,
+        manual_tempo: Option<f64>,
+    ) -> Result<Self, RenderError> {
+        let tempo = match manual_tempo {
+            Some(bpm) => TempoMap::constant(bpm)?,
+            None => TempoMap::from_manifest(document.manifest())?,
+        };
+        let mut prepared = Self::prepare_at_tempo(document, sample_rate, &tempo)?;
+        if let PreviewEdit::Midi(schedule) = &mut prepared.edit {
+            schedule.chase_controllers = true;
+        }
+        Ok(prepared)
     }
 
     pub fn prepare_track_automation(
@@ -220,7 +239,9 @@ impl MidiPreview {
     /// A replacement may keep the rollback data only when it edits the same part of the graph.
     pub fn replaces(&self, previous: &Self) -> bool {
         match (&self.edit, &previous.edit) {
-            (PreviewEdit::Midi(_), PreviewEdit::Midi(_)) => true,
+            (PreviewEdit::Midi(next), PreviewEdit::Midi(old)) => {
+                next.chase_controllers == old.chase_controllers
+            }
             (PreviewEdit::Clip { target, .. }, PreviewEdit::Clip { target: old, .. }) => {
                 target == old
             }
@@ -244,7 +265,7 @@ impl Renderer {
             return false;
         };
         let phase = previous.tempo.sample_phase();
-        if !old.can_continue_arrangement(&next.timeline, &mut next.player, self.position, phase)
+        if !old.reconcile_arrangement(&mut next.timeline, &mut next.player, self.position, phase)
             || !self.continue_routing_from(previous)
         {
             return false;
@@ -266,12 +287,11 @@ impl Renderer {
                     return false;
                 };
                 if !midi.can_swap_preview(prepared)
-                    || prepared.preview && midi.live.has_pressed_keys()
+                    || !midi.swap_preview(prepared, self.position, self.tempo.sample_phase())
                 {
                     return false;
                 }
 
-                midi.swap_preview(prepared, self.position, self.tempo.sample_phase());
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
             }

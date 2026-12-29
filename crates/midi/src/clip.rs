@@ -325,7 +325,7 @@ impl Clip {
         channels
     }
 
-    pub fn note_length(&self, note: &Note, occurrence: u32) -> Option<f64> {
+    fn arrangement_occurrence(&self, occurrence: u32) -> Occurrence {
         if let Some(region) = self.loop_region {
             let period = region.end - region.begin;
             let phase = region.offset.rem_euclid(period);
@@ -339,11 +339,44 @@ impl Clip {
             let begin = region.begin + if occurrence == 0 { phase } else { 0.0 };
             let available = if occurrence == 0 { first_end } else { period };
             let end = begin + available.min(self.length - local);
-            let length = (note.start + note.length).min(end) - note.start.max(begin);
-            return (length > 0.0).then_some(length);
+            return Occurrence {
+                origin: self.start + local - begin,
+                begin,
+                end,
+            };
         }
-        let length = (note.start + note.length).min(self.length) - note.start.max(0.0);
-        (occurrence == 0 && length > 0.0).then_some(length)
+        Occurrence {
+            origin: self.start,
+            begin: 0.0,
+            end: self.length,
+        }
+    }
+
+    pub fn note_length(&self, note: &Note, occurrence: u32) -> Option<f64> {
+        if occurrence != 0 && self.loop_region.is_none() {
+            return None;
+        }
+        let window = self.arrangement_occurrence(occurrence);
+        let length = (note.start + note.length).min(window.end) - note.start.max(window.begin);
+        (length > 0.0).then_some(length)
+    }
+
+    pub fn expression_at(
+        &self,
+        note: &Note,
+        occurrence: u32,
+        clock: &Clock<'_>,
+        sample: f64,
+    ) -> [Option<u32>; 3] {
+        if note.expressions.iter().all(Vec::is_empty) {
+            return [None; 3];
+        }
+        let origin = self.arrangement_occurrence(occurrence).origin + note.start;
+        let shift = self.shift_ms + note.articulation.as_ref().map_or(0.0, |art| art.shift);
+        let local = clock.beat(sample - clock.sample_offset(shift)) - origin;
+        note.expressions
+            .each_ref()
+            .map(|points| (!points.is_empty()).then(|| value_at(points, local, false).to_bits()))
     }
 
     pub fn schedule(

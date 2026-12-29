@@ -331,6 +331,7 @@ pub struct MidiTimeline {
     has_articulations: bool,
     arrangement_tracks: Vec<Vec<usize>>,
     arrangement_notes: Vec<Option<NoteIndex>>,
+    edit: player::EditIndex,
     duration: u64,
     scenes: Vec<Scene>,
     quant: f64,
@@ -404,6 +405,7 @@ impl MidiTimeline {
         if let Some(last) = arrangement.last() {
             timeline.duration = timeline.duration.max(last.frame.saturating_add(1));
         }
+        timeline.edit = player::EditIndex::prepare(&arrangement);
         timeline.arrangement = arrangement;
         Ok(timeline)
     }
@@ -675,6 +677,7 @@ impl MidiTimeline {
     }
 
     pub fn arrangement_note_length_beats(&self, note_id: u64) -> Option<f64> {
+        let note_id = self.edit.source(note_id);
         let source = (note_id >> 32) as usize;
         let index = self.arrangement_notes.get(source).copied().flatten()?;
         let clip = &self.tracks[index.track].arrangements[index.clip];

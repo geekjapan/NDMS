@@ -152,7 +152,7 @@ pub(crate) fn release_filtered_input(
     let mut keys = engine.live_midi.active_notes.clone();
     let mut removed = Vec::new();
     for (&address, key) in &engine.live_midi.active_notes {
-        let (id, channel, pitch, source) = address;
+        let (id, channel, _, _) = address;
         if id != track {
             continue;
         }
@@ -170,12 +170,12 @@ pub(crate) fn release_filtered_input(
             None => false,
         };
         if rejected {
-            removed.push((address, pitch, source));
+            removed.push((address, release_owner(&mut keys, address)));
         }
     }
     let mut events: Vec<_> = changes.iter().copied().map(LiveMidiEvent::new).collect();
-    for &(address, pitch, _) in &removed {
-        if let Some(voice) = release_owner(&mut keys, address) {
+    for &(_, released) in &removed {
+        if let Some(voice) = released {
             events.push(LiveMidiEvent::new(MidiEvent {
                 frame_offset: 0,
                 track: index,
@@ -183,7 +183,7 @@ pub(crate) fn release_filtered_input(
                 channel: voice.1,
                 kind: MidiEventKind::NoteOff {
                     note_id: note_id(voice),
-                    pitch,
+                    pitch: voice.2,
                     velocity: 0,
                 },
             }));
@@ -194,9 +194,11 @@ pub(crate) fn release_filtered_input(
     }
     engine.live_midi.held_pedals = after;
     engine.live_midi.active_notes = keys;
-    for (address, pitch, source) in removed {
+    for (address, released) in removed {
         engine.live_midi.excluded_rack_replays.remove(&address);
-        crate::recording::record_midi(engine, track, pitch, 0.0, false, source);
+        if let Some((_, _, pitch, source)) = released {
+            crate::recording::record_midi(engine, track, pitch, 0.0, false, source);
+        }
     }
     for event in changes {
         crate::recording::record_control(engine, track, event.channel, event.kind)?;
@@ -223,14 +225,17 @@ pub(crate) fn route_input_note(
     port: i32,
     uid: Option<&str>,
     kind: MidiEventKind,
-) -> Option<(u8, MidiEventKind)> {
-    let (track, channel, pitch, _) = address;
+) -> Option<(NoteAddress, MidiEventKind)> {
+    let (track, _, pitch, _) = address;
     match kind {
         MidiEventKind::NoteOn { velocity, .. } => {
-            let prior = keys
+            let other = keys
                 .range((track, 0, 0, i32::MIN)..=(track, 15, 127, i32::MAX))
-                .filter(|(address, _)| address.2 == pitch)
+                .filter(|(owner, _)| owner.2 == pitch && **owner != address)
                 .find_map(|(_, key)| key.input.as_ref().map(|input| input.voice));
+            let voice = other
+                .or_else(|| keys.get(&address)?.input.as_ref().map(|input| input.voice))
+                .unwrap_or(address);
             keys.insert(
                 address,
                 Key {
@@ -238,17 +243,26 @@ pub(crate) fn route_input_note(
                     input: Some(InputOwner {
                         port,
                         uid: uid.map(str::to_owned),
-                        voice: prior.unwrap_or(address),
+                        voice,
                     }),
                     ..Default::default()
                 },
             );
-            prior.is_none().then_some((channel, kind))
+            // The sole owner can retrigger. Other channels join the original
+            // voice and only the last release reaches playback and the take.
+            other.is_none().then_some((
+                voice,
+                MidiEventKind::NoteOn {
+                    note_id: note_id(voice),
+                    pitch,
+                    velocity,
+                },
+            ))
         }
         MidiEventKind::NoteOff { velocity, .. } => {
             let voice = release_owner(keys, address)?;
             Some((
-                voice.1,
+                voice,
                 MidiEventKind::NoteOff {
                     note_id: note_id(voice),
                     pitch,
@@ -263,7 +277,7 @@ pub(crate) fn route_input_note(
             key.expression[dimension as usize] = Some(value);
             let voice = key.input.as_ref()?.voice;
             Some((
-                voice.1,
+                voice,
                 MidiEventKind::Expression {
                     note_id: note_id(voice),
                     pitch,

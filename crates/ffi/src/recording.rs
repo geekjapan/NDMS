@@ -85,6 +85,7 @@ struct Press {
     track: i32,
     note: NotaRecordHeldNote,
     rolling_beat: Option<f64>,
+    awaiting_attack: bool,
 }
 
 struct HeldNote {
@@ -1031,6 +1032,13 @@ pub(crate) fn record_midi(
         velocity,
     };
     let rolling_beat = engine.playing().then_some(beat);
+    let awaiting_attack = engine.recording.take.as_ref().is_some_and(|take| {
+        take.slots.is_empty()
+            && take
+                .midi
+                .iter()
+                .any(|lane| lane.capturing && lane.track == track)
+    });
     let presses = &mut engine.recording.presses;
     presses.retain(|press| {
         press.track != track || press.note.pitch != note.pitch || press.note.source != source
@@ -1040,6 +1048,7 @@ pub(crate) fn record_midi(
             track,
             note,
             rolling_beat,
+            awaiting_attack,
         });
     }
 
@@ -1112,8 +1121,8 @@ fn record_midi_lane(
         .position(|held| held.on.pitch == note.pitch && held.on.source == note.source)
     {
         let held = lane.held.remove(index);
-        let tap =
-            !writing_note && beat >= 0.0 && beat == held.on.start_beat && take.slots.is_empty();
+        // A second press by the same owner also closes the previous attack.
+        let tap = beat >= 0.0 && beat == held.on.start_beat && take.slots.is_empty();
         if tap || (beat > held.on.start_beat && beat > 0.0) {
             let recorded = TimedNote {
                 on: held.on,
@@ -1146,7 +1155,13 @@ pub(crate) fn finish_taps(engine: &mut Engine) {
     let Some(take) = &engine.recording.take else {
         return;
     };
-    if take.midi.iter().all(|lane| lane.taps.is_empty()) {
+    if take.midi.iter().all(|lane| lane.taps.is_empty())
+        && !engine
+            .recording
+            .presses
+            .iter()
+            .any(|press| press.awaiting_attack)
+    {
         return;
     }
     let now = crate::transport::record_position(engine);
@@ -1158,7 +1173,7 @@ pub(crate) fn finish_taps(engine: &mut Engine) {
     let loop_end = take
         .loop_window
         .map(|w| take.beat_after_frames(w.beat, w.frames));
-    for lane in take.midi.iter_mut().filter(|lane| !lane.taps.is_empty()) {
+    for lane in &mut take.midi {
         // A press queued behind a carried release has not sounded yet.
         let mut attacks = engine.rendered_keys(lane.track).unwrap_or(u128::MAX);
         for tap in lane.taps.extract_if(.., |tap| {
@@ -1187,6 +1202,33 @@ pub(crate) fn finish_taps(engine: &mut Engine) {
         }) {
             take.midi_dirty = true;
             lane.notes.push(tap);
+        }
+
+        // A burst can end with a sustained key. The pitch receipt belongs
+        // to the older tap first, then to the final press on a later block.
+        for press in engine
+            .recording
+            .presses
+            .iter_mut()
+            .filter(|press| press.awaiting_attack && press.track == lane.track)
+        {
+            let Some(held) = lane.held.iter_mut().find(|held| {
+                held.token.is_none()
+                    && held.on.pitch == press.note.pitch
+                    && held.on.source == press.note.source
+            }) else {
+                press.awaiting_attack = false;
+                continue;
+            };
+            if held.on.start_beat == now {
+                continue;
+            }
+            if attacks & (1u128 << press.note.pitch) != 0 {
+                press.awaiting_attack = false;
+            } else {
+                held.on.start_beat = now;
+                press.rolling_beat = Some(now);
+            }
         }
     }
     engine.recording.take = Some(take);

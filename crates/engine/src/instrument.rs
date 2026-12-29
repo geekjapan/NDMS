@@ -400,6 +400,13 @@ impl RoutedMidiCapture {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seam {
+    None,
+    Loop,
+    Edited,
+}
+
 pub(crate) struct MidiRender {
     pub timeline: MidiTimeline,
     pub player: MidiPlayer,
@@ -408,7 +415,7 @@ pub(crate) struct MidiRender {
     preview_releases: Vec<MidiEvent>,
     dispatched_stops: bool,
     loop_releases: Option<Vec<MidiEvent>>,
-    release_at_seam: bool,
+    seam: Seam,
     ordered: Vec<(usize, MidiEvent)>,
     clocks: Vec<ClockPoint>,
     captured_clocks: Vec<(u64, ClockPoint)>,
@@ -439,7 +446,8 @@ pub(crate) fn input_capacity(
         .max(PLAYER_EVENTS)
         // The first block after attaching can also carry the loading MIDI snapshot.
         .checked_add(
-            LIVE_MIDI_CAPACITY
+            // A live retrigger can also close its previous voice.
+            2 * LIVE_MIDI_CAPACITY
                 + MAX_LOADING_REPLAY_EVENTS
                 + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK),
         )
@@ -481,11 +489,16 @@ impl MidiRender {
             preview_releases: allocated(
                 tracks
                     .len()
-                    .saturating_mul(PREVIEW_RELEASE_EVENTS_PER_TRACK),
+                    .saturating_mul(PREVIEW_RELEASE_EVENTS_PER_TRACK)
+                    .max(if loop_releases.is_some() {
+                        PLAYER_EVENTS
+                    } else {
+                        0
+                    }),
             )?,
             dispatched_stops: false,
             loop_releases,
-            release_at_seam: false,
+            seam: Seam::None,
             ordered: allocated(PLAYER_EVENTS)?,
             clocks: allocated(MIX_FRAMES)?,
             captured_clocks: Vec::new(),
@@ -508,18 +521,44 @@ impl MidiRender {
                 || self.preview_capacity && prepared.input_events <= self.input.capacity())
     }
 
-    pub(crate) fn can_continue_arrangement(
+    pub(crate) fn reconcile_arrangement(
         &mut self,
-        timeline: &MidiTimeline,
+        timeline: &mut MidiTimeline,
         player: &mut MidiPlayer,
         frame: u64,
         phase: f64,
     ) -> bool {
+        if self.seam != Seam::None && self.mode != Schedule::Session {
+            // At the landing sample, the outgoing schedule still owns every
+            // release. A rollback and commit may both precede this sample.
+            if self.seam == Seam::Loop {
+                let releases = self.loop_releases.as_deref().unwrap_or_default();
+                if releases.len() > self.preview_releases.capacity().min(PLAYER_EVENTS) {
+                    return false;
+                }
+                self.preview_releases.clear();
+                self.preview_releases.extend(
+                    releases
+                        .iter()
+                        .map(|&event| self.timeline.playback_event(event)),
+                );
+                self.seam = Seam::Edited;
+            }
+            return true;
+        }
+        // Clearing the last clip must still silence an isolated preview immediately.
+        let clear = !timeline.has_arrangement_notes()
+            && self.timeline.has_arrangement_notes()
+            && !self.live.has_engaged_input();
         self.mode == Schedule::Indexed
-            && !self.release_at_seam
-            && self
-                .player
-                .same_arrangement_at(&self.timeline, player, timeline, frame, phase)
+            && !clear
+            && player.reconcile_arrangement(
+                timeline,
+                &mut self.player,
+                &self.timeline,
+                frame..frame.saturating_add(MIX_FRAMES as u64),
+                phase,
+            )
     }
 
     pub(crate) fn swap_preview(
@@ -527,10 +566,18 @@ impl MidiRender {
         prepared: &mut crate::midi_preview::MidiSchedule,
         frame: u64,
         phase: f64,
-    ) {
+    ) -> bool {
         use std::mem::swap;
-        let keep_voices =
-            self.can_continue_arrangement(&prepared.timeline, &mut prepared.player, frame, phase);
+        let keep_voices = !prepared.chase_controllers
+            && self.reconcile_arrangement(
+                &mut prepared.timeline,
+                &mut prepared.player,
+                frame,
+                phase,
+            );
+        if !keep_voices && prepared.preview && self.live.has_pressed_keys() {
+            return false;
+        }
         if !keep_voices && self.preview_releases.is_empty() {
             self.timeline.release_events(|event| {
                 self.preview_releases.push(event);
@@ -540,16 +587,25 @@ impl MidiRender {
         swap(&mut self.player, &mut prepared.player);
         swap(&mut self.loop_releases, &mut prepared.loop_releases);
         if keep_voices {
-            return;
+            if self.seam == Seam::Edited {
+                self.player.clear_note_edit();
+                self.player.sync_arrangement_with_phase(frame, phase);
+                if self.mode == Schedule::Chase {
+                    self.player.wrap_session_with_phase(frame, phase);
+                }
+            }
+            return true;
         }
         self.live.reset(false);
         if let Some(routes) = &mut self.routes {
             routes.reset(false);
         }
+        self.player.clear_note_edit();
         self.player.seek_with_phase(frame, phase);
         self.mode = Schedule::Chase;
         self.dispatched_stops = false;
-        self.release_at_seam = false;
+        self.seam = Seam::None;
+        true
     }
 
     pub(crate) fn start_session_only(&mut self, frame: u64) {
@@ -628,8 +684,9 @@ impl MidiRender {
     }
 
     pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
-        self.release_at_seam = false;
+        self.seam = Seam::None;
         self.preview_releases.clear();
+        self.player.clear_note_edit();
         self.live.reset(release);
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
@@ -657,7 +714,7 @@ impl MidiRender {
             return false;
         }
         self.player.wrap_session_with_phase(landing, phase);
-        self.release_at_seam = true;
+        self.seam = Seam::Loop;
         true
     }
 
@@ -675,7 +732,7 @@ impl MidiRender {
             self.player.wrap_session_with_phase(landing, phase);
             self.mode = Schedule::Chase;
         }
-        self.release_at_seam = true;
+        self.seam = Seam::Loop;
         true
     }
 
@@ -914,7 +971,7 @@ impl MidiRender {
             transitions,
             audio,
             loop_releases,
-            release_at_seam,
+            seam,
             ..
         } = self;
         ordered.clear();
@@ -922,7 +979,9 @@ impl MidiRender {
         transitions.clear();
         audio.clear();
         let mut overflow = false;
-        if *release_at_seam && let Some(releases) = loop_releases {
+        if *seam == Seam::Loop
+            && let Some(releases) = loop_releases
+        {
             for &event in releases
                 .iter()
                 .filter(|event| player.arrangement_source(event.track))
@@ -1022,12 +1081,13 @@ impl MidiRender {
             return false;
         }
         if !previous.uses_player() {
-            self.mode = Schedule::Indexed;
-        } else if !self.continue_session_from(previous) {
+            self.continue_unchanged_schedule(previous);
+            return true;
+        }
+        if !self.continue_session_from(previous) {
             return false;
         }
         self.dispatched_stops = previous.dispatched_stops;
-        self.release_at_seam = previous.release_at_seam;
         true
     }
 
@@ -1078,11 +1138,19 @@ impl MidiRender {
     }
 
     pub(crate) fn continue_unchanged_schedule(&mut self, previous: &mut Self) {
+        if previous.seam != Seam::Edited {
+            self.player.inherit_note_edit(
+                &mut self.timeline,
+                &mut previous.player,
+                &mut previous.timeline,
+            );
+        }
         if previous.uses_player() {
             self.continue_session_from(previous);
         } else {
             self.mode = Schedule::Indexed;
-            self.release_at_seam = previous.release_at_seam;
+            std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
+            self.seam = previous.seam;
         }
         self.dispatched_stops = previous.dispatched_stops;
     }
@@ -1105,7 +1173,7 @@ impl MidiRender {
         std::mem::swap(&mut self.player, &mut previous.player);
         self.mode = Schedule::Session;
         self.dispatched_stops = previous.dispatched_stops;
-        self.release_at_seam = previous.release_at_seam;
+        self.seam = previous.seam;
         true
     }
 
@@ -1168,7 +1236,7 @@ impl MidiRender {
         std::mem::swap(&mut self.player, &mut previous.player);
         std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
         self.mode = previous.mode;
-        self.release_at_seam = previous.release_at_seam;
+        self.seam = previous.seam;
         true
     }
 
@@ -1243,7 +1311,7 @@ impl MidiRender {
     }
 
     pub fn finish_block(&mut self) {
-        self.release_at_seam = false;
+        self.seam = Seam::None;
         self.preview_releases.clear();
         if self.mode == Schedule::Chase && !self.player.has_articulation_holds() {
             self.mode = Schedule::Indexed;
@@ -1261,9 +1329,7 @@ impl MidiRender {
     ) -> Option<&mut Vec<MidiEvent>> {
         let mut overflow = false;
         self.input.clear();
-        if self.live.preview {
-            // The transport is stopped. Only the live input runs through this graph.
-        } else if self.uses_player() {
+        if !self.live.preview && !self.preview_releases.is_empty() {
             let first = self
                 .preview_releases
                 .partition_point(|event| event.track < track);
@@ -1273,6 +1339,10 @@ impl MidiRender {
             {
                 overflow |= !push_bounded(&mut self.input, event);
             }
+        }
+        if self.live.preview {
+            // The transport is stopped. Only the live input runs through this graph.
+        } else if self.uses_player() {
             let first = self
                 .ordered
                 .partition_point(|(_, event)| event.track < track);
@@ -1280,10 +1350,13 @@ impl MidiRender {
                 if event.track != track {
                     break;
                 }
-                overflow |= !push_bounded(&mut self.input, event);
+                overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
             }
         } else {
-            if self.release_at_seam
+            for event in self.player.note_edit_events(track, start) {
+                overflow |= !push_bounded(&mut self.input, event);
+            }
+            if self.seam == Seam::Loop
                 && let Some(releases) = &self.loop_releases
             {
                 let first = releases.partition_point(|event| event.track < track);
@@ -1291,7 +1364,7 @@ impl MidiRender {
                     .iter()
                     .take_while(|event| event.track == track)
                 {
-                    overflow |= !push_bounded(&mut self.input, event);
+                    overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
                 }
             }
             let articulation_enabled = self.articulation_enabled[track];
@@ -1310,7 +1383,7 @@ impl MidiRender {
                     {
                         return;
                     }
-                    overflow |= !push_bounded(&mut self.input, event);
+                    overflow |= !push_bounded(&mut self.input, self.timeline.playback_event(event));
                 },
             );
         }
