@@ -224,6 +224,14 @@ pub(crate) fn run_midi(
     run_entry::<true>(machine, image, entry, signal, None, budget, send)
 }
 
+fn charge(budget: &mut usize, start: usize, length: usize) -> Result<(), Error> {
+    *budget = budget.checked_sub(length).ok_or(Error::Instruction {
+        instruction: start,
+        reason: "runtime instruction budget",
+    })?;
+    Ok(())
+}
+
 fn run_entry<const MIDI: bool>(
     machine: &mut Machine,
     image: &Image,
@@ -234,9 +242,15 @@ fn run_entry<const MIDI: bool>(
     mut send: impl FnMut([f64; 6], bool),
 ) -> Result<(), Error> {
     use Op::*;
-    *budget = budget
-        .checked_sub(entry.cost)
-        .ok_or(Error::Limit("runtime instruction budget"))?;
+    if MIDI {
+        *budget = budget
+            .checked_sub(entry.cost)
+            .ok_or(Error::Limit("runtime instruction budget"))?;
+    } else {
+        // Jumps only go forward. Charge the first pass here and each loop
+        // repeat below, including instructions with zero static weight.
+        charge(budget, entry.start, entry.length)?;
+    }
     let r = &mut machine.registers;
     // Constructors put a literal zero in the ID field. An incoming ID can also equal zero.
     let mut literal_zero = [false; MAX_REGISTERS];
@@ -254,6 +268,8 @@ fn run_entry<const MIDI: bool>(
                 r[current.index] += 1.0;
                 if MIDI {
                     literal_zero[current.index] = false;
+                } else {
+                    charge(budget, current.start, current.end - current.start)?;
                 }
                 pc = current.start;
             }

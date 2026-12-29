@@ -5,7 +5,7 @@
 use crate::format::{Image, Kind, MAX_PARAMETERS, MAX_SAMPLES, Role};
 use crate::intrinsics::{self, SampleView};
 use crate::midi::{Midi, Timing};
-use crate::verify::{self, MAX_BLOCK_COST};
+use crate::verify::{self, MAX_BLOCK_COST, MAX_COST_PER_ENTRY};
 use crate::vm::{self, Machine, Signal, VoiceMemory};
 use crate::{Error, Frame, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, Program, SavedState};
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
@@ -14,6 +14,13 @@ use std::sync::Arc;
 pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 512;
 const MAX_BORROWED_SAMPLE_BYTES: usize = 16 << 20;
 const MAX_BPM: f64 = 1000.0;
+const CALL_BUDGET: usize = 2 * MAX_COST_PER_ENTRY;
+
+// Nota reserves room for init and block, then twice the verified cost of the
+// current render. Each fading instance computes its own budget.
+fn render_budget(cost_per_sample: usize, frames: usize, voices: usize) -> usize {
+    CALL_BUDGET + 2 * cost_per_sample.max(1) * frames * voices
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessContext {
@@ -170,7 +177,6 @@ impl Instrument {
         image: &Image,
         signal: &mut Signal<'_>,
         event: MidiEventKind,
-        budget: &mut usize,
     ) -> Result<(), Error> {
         match event {
             MidiEventKind::NoteOn {
@@ -195,13 +201,14 @@ impl Instrument {
                 voice.released = 0;
                 if let Some(entry) = image.entry(Role::VoiceOn) {
                     signal.event = note.fields();
+                    let mut budget = CALL_BUDGET;
                     vm::run(
                         machine,
                         image,
                         entry,
                         signal,
                         Some(&mut voice.memory),
-                        budget,
+                        &mut budget,
                     )?;
                 }
             }
@@ -219,13 +226,14 @@ impl Instrument {
                         note.release = true;
                         if let Some(entry) = image.entry(Role::VoiceOff) {
                             signal.event = note.fields();
+                            let mut budget = CALL_BUDGET;
                             vm::run(
                                 machine,
                                 image,
                                 entry,
                                 signal,
                                 Some(&mut voice.memory),
-                                budget,
+                                &mut budget,
                             )?;
                         }
                     }
@@ -307,17 +315,11 @@ impl Instance {
         }
         let image = &program.image;
         verify::memory(image, rate)?;
-        let scalar_cost = image
-            .entry(Role::Process)
-            .or(image.entry(Role::VoiceProcess))
-            .map_or(0, |entry| entry.cost);
-        let setup_cost = image.entry(Role::Init).map_or(0, |entry| entry.cost)
-            + image.entry(Role::Block).map_or(0, |entry| entry.cost);
-        let sample_cost = scalar_cost * image.voices.max(1)
-            + image.params.len()
-            + image.buffers.len()
-            + image.voices;
-        if setup_cost + sample_cost * max_block > MAX_BLOCK_COST {
+        if image.kind == Kind::Midi
+            && image.entry(Role::Init).map_or(0, |entry| entry.cost)
+                + (image.params.len() + image.buffers.len()) * max_block
+                > MAX_BLOCK_COST
+        {
             return Err(Error::Limit("aggregate processing cost per block"));
         }
         let machine = Machine::new(image, rate)?;
@@ -701,7 +703,7 @@ impl Instance {
     ) -> Result<(), Error> {
         let image = &self.program.image;
         let entry = image.entry(Role::Process).ok_or(Error::WrongKind)?;
-        let mut budget = MAX_BLOCK_COST;
+        let mut budget = render_budget(entry.cost, frames.len(), 1);
         let mut signal = Signal {
             globals: context.globals(self.rate, frames.len()),
             ..Default::default()
@@ -794,7 +796,7 @@ impl Instance {
         let image = &self.program.image;
         let entry = image.entry(Role::VoiceProcess).ok_or(Error::WrongKind)?;
         let inst = self.instrument.as_mut().ok_or(Error::WrongKind)?;
-        let mut budget = MAX_BLOCK_COST;
+        let mut budget = render_budget(entry.cost, frames, image.voices);
         let sample_views = views(&self.samples);
         let mut signal = Signal {
             globals: context.globals(self.rate, frames),
@@ -825,13 +827,7 @@ impl Instance {
                 .is_some_and(|event| event.frame_offset as usize == index)
             {
                 let event = events.next().ok_or(Error::Fault("event iteration"))?;
-                inst.event(
-                    &mut self.machine,
-                    image,
-                    &mut signal,
-                    event.kind,
-                    &mut budget,
-                )?;
+                inst.event(&mut self.machine, image, &mut signal, event.kind)?;
             }
             self.machine.smooth(image);
             let mut sum = [0.0; 2];
