@@ -66,7 +66,7 @@ enum Waiting {
     /// A key or the palette, with the arguments of its form.
     Asked {
         generation: u64,
-        intent: Intent,
+        intent: Box<Intent>,
     },
 }
 
@@ -101,7 +101,7 @@ pub(super) struct Movement {
 
 enum Next {
     Control(Option<f64>, Active),
-    Asked(Intent),
+    Asked(Box<Intent>),
 }
 
 #[derive(Default)]
@@ -152,7 +152,7 @@ impl Runs {
         }
         self.queue.push_back(Waiting::Asked {
             generation: session.stamp().generation,
-            intent,
+            intent: Box::new(intent),
         });
         Ok(())
     }
@@ -169,7 +169,7 @@ impl Runs {
                         continue;
                     }
                     // The last run may have moved the project on. The tool is checked again.
-                    if let Intent::RunPalette { tool, .. } = &mut intent {
+                    if let Intent::RunPalette { tool, .. } = &mut *intent {
                         tool.stamp = stamp;
                     }
                     return Some(Next::Asked(intent));
@@ -369,7 +369,7 @@ impl ScriptPanel {
             return;
         };
         let (waiting, intent) = match next {
-            Next::Asked(intent) => (None, intent),
+            Next::Asked(intent) => (None, *intent),
             Next::Control(value, active) => {
                 let id = active.id.clone();
                 let waiting = active.clone();

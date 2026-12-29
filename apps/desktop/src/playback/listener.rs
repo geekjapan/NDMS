@@ -10,7 +10,7 @@ pub(crate) struct ListenerGraph {
     tracks: Vec<(usize, &'static str, Value)>,
     pub(super) transport: Vec<(&'static str, Value)>,
     /// Where the device states that `tracks` names are kept.
-    devices: Option<ProjectDocument>,
+    devices: Option<Box<ProjectDocument>>,
 }
 
 impl PartialEq for ListenerGraph {
@@ -38,7 +38,9 @@ impl ListenerGraph {
             for key in ["instrument", "devices", "midiEffects"] {
                 if track[key] != before["tracks"][i][key] {
                     graph.tracks.push((i, key, track[key].clone()));
-                    graph.devices.get_or_insert_with(|| preview.clone());
+                    graph
+                        .devices
+                        .get_or_insert_with(|| Box::new(preview.clone()));
                 }
             }
         }
@@ -74,7 +76,7 @@ impl ListenerGraph {
             }
         }
         self.devices
-            .as_ref()
+            .as_deref()
             .unwrap_or(&document)
             .with_manifest(data)
             .map_err(|error| error.to_string())

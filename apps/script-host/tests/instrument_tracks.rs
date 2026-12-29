@@ -99,7 +99,7 @@ fn builtin_tracks_can_be_inspected_and_edited_in_the_run_that_creates_them() {
 #[test]
 fn invalid_and_read_only_creation_reject_the_entire_script() {
     let host = host();
-    let mut session = ProjectSession::new(ProjectDocument::new());
+    let session = ProjectSession::new(ProjectDocument::new());
     let stamp = session.stamp();
     let cancel = Cancellation::default();
     let before = session.document().manifest().clone();

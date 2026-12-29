@@ -293,7 +293,7 @@ fn replacing_an_external_midi_instrument_releases_its_saved_role_in_the_same_run
 #[test]
 fn failure_in_a_later_command_rolls_back_creation_on_an_empty_project() {
     let host = host();
-    let mut session = ProjectSession::new(ProjectDocument::new());
+    let session = ProjectSession::new(ProjectDocument::new());
     let before = session.document().manifest().clone();
     let stamp = session.stamp();
     let cancel = Cancellation::default();
