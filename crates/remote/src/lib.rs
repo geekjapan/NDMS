@@ -894,7 +894,10 @@ impl RemoteHub {
             .on_track(Some(track))?
             .devices
             .iter()
-            .find(|d| d.id() == Some(device))?;
+            .find(|d| d.device == device)?;
+        if row.pages.iter().all(|page| page.knobs.is_empty()) {
+            return None;
+        }
         row.pages
             .iter()
             .map(|page| {
@@ -902,7 +905,7 @@ impl RemoteHub {
                     .iter()
                     .map(|knob| match knob.binding {
                         ControlBinding::DeviceParameter { parameter, .. } => Some(parameter),
-                        ControlBinding::RackMacro { .. } => None,
+                        _ => None,
                     })
                     .collect()
             })
@@ -929,23 +932,31 @@ impl RemoteHub {
         if core.controls.stamp != Some(stamp) {
             return BTreeSet::new();
         }
-        core.connections
-            .values()
+        core.macro_peers()
+            .filter(|peer| peer.selection.macro_pages != 0)
             .filter_map(|peer| {
-                if peer.is_closed()
-                    || peer.selection.screen != "Macros"
-                    || peer.selection.macro_pages == 0
-                    || peer
-                        .device
-                        .as_deref()
-                        .and_then(|id| core.pairing.device(id))
-                        .is_none()
-                {
-                    return None;
-                }
                 let track = peer.selection.track?;
                 let (id, kind) = peer.control_cursor.shown_device(&core.controls, track)?;
                 Some((track, id, kind))
+            })
+            .collect()
+    }
+
+    /// Plug-in parameters on the pages phones have open, whose values the host must keep fresh.
+    pub fn watched_hosted(&self, stamp: Stamp) -> BTreeSet<(DeviceId, u32)> {
+        let core = lock(&self.core);
+        if core.controls.stamp != Some(stamp) {
+            return BTreeSet::new();
+        }
+        core.macro_peers()
+            .filter_map(|peer| {
+                let controls = core.controls.on_track(peer.selection.track)?;
+                peer.control_cursor.valid(controls).page(controls)
+            })
+            .flat_map(|page| &page.knobs)
+            .filter_map(|knob| match knob.binding {
+                ControlBinding::HostedParameter { device, parameter } => Some((device, parameter)),
+                _ => None,
             })
             .collect()
     }
@@ -1049,13 +1060,15 @@ impl Peer {
         }
         let phone = phone?;
         let learning = phone.pending.is_some();
-        if (learning && phase != 1) || (!learning && !phone.writing && phase != 2) {
+        if learning && phase != 1 {
             return None;
         }
-        Some(HostAction::PhoneControls {
-            moves: phone.moves(track, kind, bindings, values),
-            learning,
-        })
+        let mut moves = phone.moves(track, kind, bindings, values);
+        if !learning && !phone.writing && phase != 2 {
+            // The project takes one edit per gesture. A plug-in editor hears every step.
+            moves.retain(|step| step.default.as_ref().is_some_and(ControlBinding::is_hosted));
+        }
+        (!moves.is_empty()).then_some(HostAction::PhoneControls { moves, learning })
     }
 
     fn release_pedals(
@@ -1146,6 +1159,17 @@ impl Core {
                 Some((id, peer.selection.track?, name))
             })
             .collect()
+    }
+
+    fn macro_peers(&self) -> impl Iterator<Item = &Peer> {
+        self.connections.values().filter(|peer| {
+            !peer.is_closed()
+                && peer.selection.screen == "Macros"
+                && peer
+                    .device
+                    .as_deref()
+                    .is_some_and(|id| self.pairing.device(id).is_some())
+        })
     }
 
     fn close_listener(&mut self, private: bool) {
@@ -1965,7 +1989,7 @@ impl Core {
                         .control_cursor
                         .valid(surface)
                         .page(surface)
-                        .and_then(|page| page.knobs.get(usize::from(i)))
+                        .and_then(|page| page.knob(usize::from(i)))
                         .map(|knob| knob.binding.clone());
                     return peer.control(
                         session,

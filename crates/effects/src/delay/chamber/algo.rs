@@ -117,13 +117,6 @@ impl Control {
         let rt60 = self.decay_bands().into_iter().fold(0.0_f32, f32::max);
         f64::from(rt60) * 2.0 + 0.6
     }
-
-    pub fn flight_frames(&self, rate: f64) -> usize {
-        let mode = &MODES[self.mode];
-        let scale = f64::from(self.size) * f64::from(mode.times[LINES - 1]);
-        let diffusion = 79.2 * f64::from(mode.diffusion * self.size.sqrt());
-        ((scale + diffusion + 10.0) * 0.001 * rate).ceil() as usize
-    }
 }
 
 struct Pitch {
@@ -188,6 +181,8 @@ pub(super) struct Algo {
     pitch_hp: Frame,
     pitch_lp: Frame,
     primed: bool,
+    /// The loop gains, held for a chunk.
+    gains: Option<[[f32; 3]; LINES]>,
 }
 
 impl Algo {
@@ -222,6 +217,7 @@ impl Algo {
             pitch_hp: [0.0; 2],
             pitch_lp: [0.0; 2],
             primed: false,
+            gains: None,
         }
     }
 
@@ -247,8 +243,27 @@ impl Algo {
         }
     }
 
+    pub fn start_chunk(&mut self) {
+        self.gains = None;
+    }
+
+    /// Keep the LFO on the unit circle.
+    pub fn end_chunk(&mut self) {
+        let magnitude = self.phase[0]
+            .mul_add(self.phase[0], self.phase[1] * self.phase[1])
+            .sqrt();
+        if magnitude > 1.0e-6 {
+            self.phase = self.phase.map(|value| value / magnitude);
+        } else {
+            self.phase = [1.0, 0.0];
+        }
+    }
+
     #[allow(clippy::needless_range_loop)]
     pub fn process(&mut self, frames: &mut [Frame], c: &Control) {
+        if frames.is_empty() {
+            return;
+        }
         let rate = self.rate;
         let mode = &MODES[c.mode];
         let target = mode
@@ -268,16 +283,19 @@ impl Algo {
             }
             self.primed = true;
         }
-        let decay = c.decay_bands();
-        let gains: [[f32; 3]; LINES] = std::array::from_fn(|i| {
-            let loop_seconds =
-                (f64::from(self.voices[i].delay) + f64::from(ALLPASS_MS[i]) * 0.001 * rate) / rate;
-            decay.map(|rt| {
-                if c.freeze {
-                    1.0
-                } else {
-                    (10.0_f64.powf(-3.0 * loop_seconds / f64::from(rt)) as f32).min(0.9999)
-                }
+        let voices = &self.voices;
+        let gains = *self.gains.get_or_insert_with(|| {
+            let decay = c.decay_bands();
+            std::array::from_fn(|i| {
+                let loop_seconds =
+                    (f64::from(voices[i].delay) + f64::from(ALLPASS_MS[i]) * 0.001 * rate) / rate;
+                decay.map(|rt| {
+                    if c.freeze {
+                        1.0
+                    } else {
+                        (10.0_f64.powf(-3.0 * loop_seconds / f64::from(rt)) as f32).min(0.9999)
+                    }
+                })
             })
         });
         let low_c = one_pole(250.0, rate);
@@ -423,14 +441,6 @@ impl Algo {
                     hf_c.mul_add(output[channel] - self.hf[channel], self.hf[channel]);
             }
             *frame = self.hf;
-        }
-        let magnitude = self.phase[0]
-            .mul_add(self.phase[0], self.phase[1] * self.phase[1])
-            .sqrt();
-        if magnitude > 1.0e-6 {
-            self.phase = self.phase.map(|value| value / magnitude);
-        } else {
-            self.phase = [1.0, 0.0];
         }
     }
 }

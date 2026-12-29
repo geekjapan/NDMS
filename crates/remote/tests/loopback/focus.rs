@@ -397,6 +397,7 @@ fn macro_steps_include_groups_skip_returns_and_only_move_the_host_while_followin
     let mut controls = controls_for(&session);
     let make_device = |device| {
         let mut row = controls[0].devices[0].clone();
+        row.device = device;
         for knob in row.pages.iter_mut().flat_map(|page| &mut page.knobs) {
             if let ndms_remote::ControlBinding::DeviceParameter { device: id, .. } =
                 &mut knob.binding

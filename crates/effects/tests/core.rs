@@ -442,6 +442,84 @@ fn zero_eq_blocks_keep_meter_time_and_resume_through_band_and_gain_changes() {
 }
 
 #[test]
+fn eq_automation_starts_at_its_first_value_and_glides_from_the_edit() {
+    let noise = |frames| -> Vec<Frame> {
+        (0..frames)
+            .map(|i| {
+                [
+                    (i * 17 % 113) as f32 / 256.0 - 0.2,
+                    (i * 13 % 97) as f32 / 256.0 - 0.2,
+                ]
+            })
+            .collect()
+    };
+    let play = |eq: &mut Effect, frames| {
+        let mut pcm = noise(frames);
+        process(eq, &mut pcm, frames, 48_000, 120.0);
+        pcm
+    };
+    // Band 3 gain of EQ-8 and Dynamic EQ-8.
+    const GAIN: usize = 13;
+    for kind in [0, 13] {
+        let mut automated = Effect::prepare(&config(kind, &[]), 48_000, 512).unwrap();
+        let mut authored = Effect::prepare(&config(kind, &[(GAIN, -12.0)]), 48_000, 512).unwrap();
+        for _ in 0..2 {
+            automated.set_parameter(GAIN as u32, -12.0);
+            assert_eq!(
+                play(&mut automated, 512),
+                play(&mut authored, 512),
+                "{kind}"
+            );
+            automated.set_parameter(GAIN as u32, 6.0);
+            automated.reset();
+            authored.reset();
+        }
+    }
+
+    // A settled EQ-8 does not run its 16-frame control interval.
+    let after = |frames| {
+        let mut eq = Effect::prepare(&config(0, &[]), 48_000, 743).unwrap();
+        play(&mut eq, frames);
+        eq.set_parameter(GAIN as u32, 12.0);
+        play(&mut eq, 512)
+    };
+    assert_eq!(after(743), after(736));
+}
+
+#[test]
+fn chamber_holds_its_output_gain_for_each_chunk_of_the_native_call() {
+    // Dry only, so the input level shows the output gain.
+    let mut chamber = Effect::prepare(&config(20, &[(1, 0.0)]), 48_000, 4096).unwrap();
+    let mut render = |calls: &[usize]| {
+        chamber.reset();
+        chamber.set_parameter(39, 0.3);
+        let mut pcm = vec![[0.5; 2]; calls.iter().sum()];
+        let mut left = pcm.len();
+        let mut rest = &mut pcm[..];
+        for &call in calls {
+            let (now, after) = std::mem::take(&mut rest).split_at_mut(call);
+            chamber.set_ramp_frames(left);
+            process(&mut chamber, now, call, 48_000, 120.0);
+            left -= call;
+            rest = after;
+        }
+        pcm
+    };
+    let whole = render(&[1000]);
+    for (chunk, frames) in whole.chunks(64).enumerate() {
+        assert!(
+            frames.iter().all(|frame| *frame == frames[0]),
+            "chunk {chunk}"
+        );
+        assert!(
+            chunk == 0 || frames[0][0] < whole[chunk * 64 - 1][0],
+            "chunk {chunk}"
+        );
+    }
+    assert_eq!(render(&[25, 256, 63, 1, 400, 255]), whole);
+}
+
+#[test]
 fn legacy_eq3_and_panner_resume_after_silence() {
     let old = config(
         16,
@@ -533,5 +611,39 @@ fn callback_memory_remains_prepared_across_tempo_and_parameter_changes() {
             audio.fill([0.25, -0.5]);
         }
         assert_eq!(HEAP_OPERATIONS.replace(None), Some(0));
+    }
+}
+
+#[test]
+fn waking_inside_a_call_does_not_allocate() {
+    for kind in [1, 7, 9, 13, 18, 20, 21, 23, 24, 25] {
+        let mut effect = Effect::prepare(&config(kind, &[]), 48_000, 256).unwrap();
+        let mut frame = 0;
+        let mut run = |audio: &mut [Frame], left: usize| {
+            effect.set_ramp_frames(left);
+            effect.process(
+                audio,
+                ProcessContext {
+                    start_frame: frame,
+                    beat: frame as f64 / 24_000.0,
+                    bpm: 120.0,
+                    playing: true,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+            frame += audio.len() as u64;
+            effect.is_idle()
+        };
+        HEAP_OPERATIONS.set(Some(0));
+        let asleep = (0..400).any(|_| run(&mut [[0.0; 2]; 256], 256));
+        for left in [1024, 768, 512] {
+            run(&mut [[0.0; 2]; 256], left);
+        }
+        let mut sound = [[0.25, -0.5]; 256];
+        run(&mut sound, 256);
+        assert_eq!(HEAP_OPERATIONS.replace(None), Some(0), "kind {kind}");
+        // Auto Pan has no tail to wait for.
+        assert_eq!(asleep, kind != 9, "kind {kind}");
     }
 }
