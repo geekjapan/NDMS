@@ -222,6 +222,9 @@ fn every_rack_effect_window_shows_its_own_processor_and_not_its_sibling() {
     // These open on a pitch, an LFO phase, a transfer curve, an impulse or a stored loop.
     // None of them moves with the input level.
     const LEVEL_FREE: [i32; 8] = [10, 12, 15, 20, 23, 24, 25, 30];
+    // Meters sink and histories scroll while no audio arrives (Delay, Dynamic EQ-8), so two
+    // pictures compare only at the same time.
+    let _clock = ndms_effects::ManualClock::new();
     let mut wrong = Vec::new();
     for kind in (0..31).filter(|&kind| has_panel(kind)) {
         let picture = |gains, meters: bool| {
