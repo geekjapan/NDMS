@@ -84,8 +84,15 @@ pub(crate) fn install(ctx: &Context, prefs: &Preferences) {
             .iter()
             .map(|&(id, _, _, scope, default)| (id, scope, default))
             .chain(
-                [EditDuplicate, EditSelectAll, EditDelete]
-                    .map(|id| (id, Roll, id.clip_default().unwrap())),
+                [
+                    EditDuplicate,
+                    EditSelectAll,
+                    EditDelete,
+                    EditCut,
+                    EditCopy,
+                    EditPaste,
+                ]
+                .map(|id| (id, Roll, id.clip_default().unwrap())),
             )
         {
             let key = key(scope, default);
