@@ -270,8 +270,7 @@ fn audio_input(
         target.session,
         (track, index),
         tracks,
-        layout,
-        None,
+        (layout, None),
         language,
         commands,
     ) {
@@ -290,7 +289,15 @@ pub(crate) fn record_input_menu(
     language: Language,
     commands: &mut Vec<Command>,
 ) {
-    record_input_choices(ui, session, target, tracks, None, None, language, commands);
+    record_input_choices(
+        ui,
+        session,
+        target,
+        tracks,
+        (None, None),
+        language,
+        commands,
+    );
 }
 
 /// The input of an audio track beside its levels in the header, read as `name`
@@ -309,8 +316,7 @@ pub(crate) fn record_input_picker(
         session,
         target,
         tracks,
-        None,
-        Some(name),
+        (None, Some(name)),
         language,
         commands,
     );
@@ -321,8 +327,10 @@ fn record_input_choices(
     session: &ndms_session::ProjectSession,
     (track, index): (TrackId, usize),
     tracks: &[Value],
-    layout: Option<crate::record::input_setup::InputLayout<'_>>,
-    header: Option<&str>,
+    (layout, header): (
+        Option<crate::record::input_setup::InputLayout<'_>>,
+        Option<&str>,
+    ),
     language: Language,
     commands: &mut Vec<Command>,
 ) -> bool {

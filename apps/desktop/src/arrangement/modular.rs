@@ -106,8 +106,7 @@ impl ModularHeaders<'_> {
                                 track,
                                 song,
                                 &outline,
-                                top,
-                                false,
+                                (top, false),
                             );
                         }
                     },

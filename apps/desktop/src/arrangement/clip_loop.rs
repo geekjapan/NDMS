@@ -314,7 +314,7 @@ impl ClipPopup {
                         ui.add(primary_button(tr("Apply"))).clicked()
                     })
                     .inner;
-                if !apply && !(enter && typing) {
+                if !(apply || enter && typing) {
                     return None;
                 }
                 let applied = parse_loop(fields, target.clip.end - target.clip.start)
