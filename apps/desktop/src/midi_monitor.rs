@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::Context;
-use ndms_session::{Command, ProjectSession, TrackId};
+use eframe::egui::{Context, Key, Modifiers, Popup, Response, SetOpenCommand, Ui};
+use ndms_session::{Command, ControllerTarget, ProjectSession, TrackId};
 
 pub(crate) mod card_learn;
 pub(crate) mod cue_learn;
@@ -28,6 +28,32 @@ pub(crate) fn controller_menu(
 ) {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller::controller_menu(_ui, _control);
+}
+
+/// The Controller submenu of a control that already has a menu.
+pub(crate) fn target_item(_ui: &mut Ui, _target: ControllerTarget) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::target_item(_ui, _target);
+}
+
+/// The Controller menu of a control without one (ControllerContextMenu.cs 43-68).
+pub(crate) fn target_menu(_response: &Response, _target: ControllerTarget) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::target_menu(_response, _target);
+}
+
+/// A menu that opens on a right-click, or on Shift+F10 while the control has the focus.
+fn context_menu(response: &Response, contents: impl FnOnce(&mut Ui)) {
+    let mut popup = Popup::context_menu(response);
+    if response.enabled()
+        && response.has_focus()
+        && response
+            .ctx
+            .input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::F10))
+    {
+        popup = popup.open_memory(SetOpenCommand::Bool(true));
+    }
+    popup.show(contents);
 }
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;

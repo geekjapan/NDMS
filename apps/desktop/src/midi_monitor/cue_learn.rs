@@ -3,10 +3,18 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{Context, Id, Response};
-use ndms_session::{Stamp, TrackId};
+use ndms_session::{ControllerTarget, Stamp, TrackId};
 
 const AVAILABLE: &str = "cue-midi-learn-available";
 const PICK: &str = "cue-midi-learn-pick";
+
+/// The transport buttons with a Controller menu, as in MainWindow.axaml.cs 219-221.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Transport {
+    Play,
+    Stop,
+    Record,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Pick {
@@ -26,14 +34,30 @@ pub(super) fn prepare(ctx: &Context, stamp: Option<Stamp>) {
 }
 
 pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
-    if let Some(stamp) = available(response) {
-        response.context_menu(|ui| learn_item(ui, track, stamp));
+    let target = track.map_or(ControllerTarget::CueLevel, ControllerTarget::Cue);
+    match available(response) {
+        Some(stamp) => super::context_menu(response, |ui| {
+            learn_item(ui, track, stamp);
+            super::target_item(ui, target);
+        }),
+        None => super::target_menu(response, target),
     }
+}
+
+pub(crate) fn transport_menu(response: &Response, button: Transport) {
+    super::target_menu(
+        response,
+        match button {
+            Transport::Play => ControllerTarget::Play,
+            Transport::Stop => ControllerTarget::Stop,
+            Transport::Record => ControllerTarget::Record,
+        },
+    );
 }
 
 pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
     let mut reset = false;
-    response.context_menu(|ui| {
+    super::context_menu(response, |ui| {
         if ui.button("Type value…").clicked() {
             ui.memory_mut(|memory| memory.request_focus(field));
             ui.close();
@@ -45,6 +69,7 @@ pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
         if let Some(stamp) = available(response) {
             learn_item(ui, None, stamp);
         }
+        super::target_item(ui, ControllerTarget::CueLevel);
     });
     reset
 }

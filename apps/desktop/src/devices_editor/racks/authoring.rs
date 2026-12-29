@@ -5,7 +5,9 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, Ui};
 use ndms_engine::RackAddress;
 use ndms_racks::{Chain, RackKind, RackState};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
+use ndms_session::{
+    Command, ControllerTarget, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId,
+};
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
@@ -108,6 +110,28 @@ pub(super) struct RackEditor<'a> {
 }
 
 impl<'a> RackEditor<'a> {
+    /// The Controller menu of a control on the rack itself. A nested rack has none
+    /// (RackCard.RightPanel.cs 142, RackCardView.Drum.cs 630).
+    fn controller_menu(
+        &self,
+        response: &egui::Response,
+        target: impl FnOnce(DeviceId) -> ControllerTarget,
+    ) {
+        if self.outer_chain.is_none() {
+            crate::midi_monitor::target_menu(response, target(self.rack));
+        }
+    }
+
+    fn switch_menu(&self, response: &egui::Response, chain: usize, solo: bool) {
+        self.controller_menu(response, |rack| {
+            if solo {
+                ControllerTarget::ChainSolo(rack, chain)
+            } else {
+                ControllerTarget::ChainMute(rack, chain)
+            }
+        });
+    }
+
     pub(super) fn show_hosted(
         &mut self,
         ui: &mut Ui,
@@ -546,9 +570,10 @@ impl RackControls {
                 });
             }
             if self.kind != RackKind::Midi {
-                scalar(ui, "Rack gain", self.gain, 0.0..=4.0, |volume| {
+                let gain = scalar(ui, "Rack gain", self.gain, 0.0..=4.0, |volume| {
                     edit.apply(RackEdit::SetRackGain { volume });
                 });
+                edit.controller_menu(&gain, ControllerTarget::RackGain);
             }
             match self.kind {
                 RackKind::Audio => {
@@ -848,9 +873,12 @@ impl ChainControls {
         } else {
             ("Chain gain", self.gain, 4.0)
         };
-        scalar(ui, label, value, 0.0..=max, |volume| {
+        let gain = scalar(ui, label, value, 0.0..=max, |volume| {
             mix.volume = Some(volume)
         });
+        if !midi {
+            edit.controller_menu(&gain, |rack| ControllerTarget::ChainGain(rack, chain));
+        }
         if midi {
             integer(ui, "Transpose", self.transpose, -48..=48, |transpose| {
                 mix.transpose = Some(transpose as i16)
@@ -884,8 +912,8 @@ impl ChainControls {
                 {
                     continue;
                 }
-                let _ = solo;
-                check(ui, label, value, |value| *change = Some(value));
+                let button = check(ui, label, value, |value| *change = Some(value));
+                edit.switch_menu(&button, chain, solo);
             }
         });
         if mix != Mix::default() {
@@ -1121,13 +1149,22 @@ fn edit_name(ui: &mut Ui, label: &str, original: &str, stamp: Stamp) -> Option<S
     .inner
 }
 
-fn scalar(ui: &mut Ui, label: &str, value: f32, range: RangeInclusive<f64>, set: impl FnOnce(f64)) {
+fn scalar(
+    ui: &mut Ui,
+    label: &str,
+    value: f32,
+    range: RangeInclusive<f64>,
+    set: impl FnOnce(f64),
+) -> egui::Response {
     ui.horizontal_wrapped(|ui| {
         ui.label(theme::secondary(label));
-        if let Some(value) = mixer::number(ui, f64::from(value), range, 0.01, 3, label) {
+        let (value, field) = mixer::number_response(ui, f64::from(value), range, 0.01, 3, label);
+        if let Some(value) = value {
             set(value);
         }
-    });
+        field
+    })
+    .inner
 }
 
 fn integer(
@@ -1164,8 +1201,10 @@ fn zone(ui: &mut Ui, label: &str, bounds: [i32; 2]) -> [Option<u8>; 2] {
     changed
 }
 
-fn check(ui: &mut Ui, label: &str, mut value: bool, set: impl FnOnce(bool)) {
-    if ui.checkbox(&mut value, label).changed() {
+fn check(ui: &mut Ui, label: &str, mut value: bool, set: impl FnOnce(bool)) -> egui::Response {
+    let response = ui.checkbox(&mut value, label);
+    if response.changed() {
         set(value);
     }
+    response
 }
