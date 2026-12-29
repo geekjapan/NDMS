@@ -135,8 +135,7 @@ impl DeviceActionRequest {
                 DeviceKind::Audio,
                 None,
                 18,
-            )
-            | (Command::Numbered(DeviceAction { id: 0, .. }), DeviceKind::Audio, None, 4) => {
+            ) => {
                 return Err("Matching a master insert is unavailable".into());
             }
             (Command::Numbered(action), DeviceKind::Audio, _, _)
@@ -174,27 +173,29 @@ impl DeviceActionRequest {
         match (target, readback) {
             (
                 DeviceActionTarget::Audio {
-                    track: Some(track),
+                    track,
                     slot,
                     kind: 4,
                     action: DeviceAction { id: 0, .. },
                 },
                 DeviceActionReadback::UtilityGain { live, gain },
             ) => {
-                let gain = gain
-                    .ok_or("Nota Utility has no measurement above −70 dB to match")?
-                    .db();
+                let gain = gain.ok_or("Nota Utility has no measurement above −70 dB to match")?;
                 let id = session
-                    .device_id_at_track_index(track, DeviceKind::Audio, slot)
+                    .device_id(self.device.track, DeviceKind::Audio, slot)
                     .ok_or("The measured Nota Utility is no longer present")?;
-                if node["params"][0].as_f64().unwrap_or_default() as f32 != gain {
+                if track.is_none() {
+                    session
+                        .set_master_utility_gain(session.stamp(), id, gain)
+                        .map_err(super::session_error)?;
+                } else if node["params"][0].as_f64().unwrap_or_default() as f32 != gain.db() {
                     session
                         .apply(
                             session.stamp(),
                             &[Edit::SetDeviceParameter {
                                 device: id,
                                 index: 0,
-                                value: f64::from(gain),
+                                value: f64::from(gain.db()),
                             }],
                         )
                         .map_err(super::session_error)?;
