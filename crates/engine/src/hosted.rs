@@ -1012,8 +1012,29 @@ impl HostedProcessor {
         &mut self,
         frames: &mut [Frame],
         start: u64,
+        events: &[MidiEvent],
+        sidechain: Option<Sidechain<'_>>,
+    ) {
+        self.process_block(frames, start, events, sidechain, None);
+    }
+
+    pub(crate) fn process_instrument(
+        &mut self,
+        frames: &mut [Frame],
+        start: u64,
+        events: &[MidiEvent],
+        timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        self.process_block(frames, start, events, None, timeline);
+    }
+
+    fn process_block(
+        &mut self,
+        frames: &mut [Frame],
+        start: u64,
         mut events: &[MidiEvent],
         sidechain: Option<Sidechain<'_>>,
+        timeline: Option<&ndms_midi::MidiTimeline>,
     ) {
         let key = sidechain.filter(|_| self.accepts_sidechain());
         let gain = key.map_or(1., |key| 10_f32.powf(key.gain_db.clamp(-24., 24.) * 0.05));
@@ -1046,7 +1067,7 @@ impl HostedProcessor {
                         break;
                     }
                     self.invalid_tile |= event.frame_offset as usize != index
-                        || (!self.invalid_tile && !midi.push(event, offset));
+                        || (!self.invalid_tile && !midi.push(event, offset, timeline));
                     events = rest;
                 }
             }
@@ -1081,7 +1102,8 @@ impl HostedProcessor {
                 if event.frame_offset as usize != frames.len() {
                     break;
                 }
-                self.invalid_tile |= !self.invalid_tile && !midi.push(event, self.tile_offset);
+                self.invalid_tile |=
+                    !self.invalid_tile && !midi.push(event, self.tile_offset, timeline);
             }
         }
         self.check_offline_events();

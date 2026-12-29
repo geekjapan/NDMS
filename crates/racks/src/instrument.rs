@@ -156,6 +156,13 @@ impl Branch {
     }
 }
 
+/// MIDI effects can change durations while preserving per-note expression routes.
+#[derive(Clone, Copy, Default)]
+pub struct NoteTimelines<'a> {
+    pub expression: Option<&'a MidiTimeline>,
+    pub lengths: Option<&'a MidiTimeline>,
+}
+
 pub struct InstrumentRack {
     branches: Vec<Branch>,
     scratch: Vec<Frame>,
@@ -1093,6 +1100,22 @@ impl InstrumentRack {
         output: &mut [Frame],
         (events, timeline): (&[MidiEvent], Option<&MidiTimeline>),
         context: ProcessContext<'a>,
+        sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+        admit: impl Fn(usize, &MidiEvent) -> bool,
+        pool: Option<&ThreadPool>,
+    ) {
+        let sources = NoteTimelines {
+            expression: timeline,
+            lengths: timeline,
+        };
+        self.process_with_routes(output, (events, sources), context, sidechain, admit, pool);
+    }
+
+    pub fn process_with_routes<'a>(
+        &mut self,
+        output: &mut [Frame],
+        (events, timeline): (&[MidiEvent], NoteTimelines<'_>),
+        context: ProcessContext<'a>,
         mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
         admit: impl Fn(usize, &MidiEvent) -> bool,
         pool: Option<&ThreadPool>,
@@ -1162,7 +1185,7 @@ impl InstrumentRack {
     fn block<'a>(
         &mut self,
         output: &mut [Frame],
-        (events, timeline): (&[MidiEvent], Option<&MidiTimeline>),
+        (events, timeline): (&[MidiEvent], NoteTimelines<'_>),
         context: ProcessContext<'a>,
         sidechain: &mut SidechainResolver<'a, '_>,
         admit: &dyn Fn(usize, &MidiEvent) -> bool,
@@ -1197,7 +1220,7 @@ impl InstrumentRack {
                 .map_or(0, |pad| pad.group)
         });
         let routing = BlockRouting {
-            timeline,
+            timeline: timeline.lengths,
             events,
             plain_events,
             pads: &self.pad_groups,
@@ -1208,6 +1231,7 @@ impl InstrumentRack {
         };
         let dsp = BlockDsp {
             context,
+            timeline: timeline.expression,
             samples_per_beat: spb,
             readback: self.readback.as_ref(),
         };
@@ -1343,6 +1367,7 @@ impl BlockRouting<'_> {
 #[derive(Clone, Copy)]
 struct BlockDsp<'audio, 'rack> {
     context: ProcessContext<'audio>,
+    timeline: Option<&'rack MidiTimeline>,
     samples_per_beat: f64,
     readback: Option<&'rack RackReadback>,
 }
@@ -1395,14 +1420,27 @@ impl Branch {
                 }
             }
             Some(Source::Drum(nested)) => {
-                nested.process_with_sidechains(scratch, events, context, |path| match path {
-                    &[pad] => sidechain(&[(index, 0), pad]),
-                    _ => None,
-                });
+                nested.process_with_routes(
+                    scratch,
+                    (
+                        events,
+                        NoteTimelines {
+                            expression: dsp.timeline,
+                            lengths: None,
+                        },
+                    ),
+                    context,
+                    |path| match path {
+                        &[pad] => sidechain(&[(index, 0), pad]),
+                        _ => None,
+                    },
+                    |_, _| true,
+                    None,
+                );
             }
             Some(Source::Hosted(host)) => {
                 scratch.fill([0.0; 2]);
-                host.process(scratch, events, context);
+                host.process_with_routes(scratch, events, context, dsp.timeline);
             }
             None => return,
         }
@@ -1613,6 +1651,17 @@ fn route_pad(
             {
                 event.kind
             }
+            MidiEventKind::Expression {
+                note_id,
+                pitch,
+                dimension,
+                value,
+            } if hosted && pitch == pad.trigger => MidiEventKind::Expression {
+                note_id,
+                pitch: tuned(pitch),
+                dimension,
+                value,
+            },
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,

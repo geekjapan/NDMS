@@ -917,6 +917,11 @@ pub enum Command {
         note: NoteId,
         beat: f64,
     },
+    #[serde(skip)]
+    SetNoteBendRoute {
+        note: NoteId,
+        route: ndms_engine::BendRoute,
+    },
     SetNoteExpression {
         note: NoteId,
         dimension: ExpressionDimension,

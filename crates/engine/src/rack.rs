@@ -453,7 +453,9 @@ impl TrackInstrument {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            Self::Hosted(hosted) => hosted.process(frames, start, events),
+            Self::Hosted(hosted) => {
+                hosted.process_instrument(frames, start, events, keys.notes.expression)
+            }
             Self::Leaf(leaf) => {
                 leaf.set_transport(beat, rate * 60.0 / bpm, !keys.stopped);
                 leaf.process_with_key_offline(frames, events, keys.direct, keys.pool);
@@ -472,9 +474,9 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
-                rack.process_routed_with_timeline(
+                rack.process_with_routes(
                     frames,
-                    (events, keys.timeline),
+                    (events, keys.notes),
                     ProcessContext {
                         start_frame: start,
                         beat,

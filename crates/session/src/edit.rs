@@ -1172,6 +1172,16 @@ impl<'a> Candidate<'a> {
                 bypassed,
             } => lilt::edit(self, *clip, notes, Some(*bypassed))?,
             RemoveNoteLilt { clip, notes } => lilt::edit(self, *clip, notes, None)?,
+            SetNoteBendRoute { note, route } => {
+                let (position, index) = self.note_position(*note)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::BendRoute {
+                        index,
+                        route: *route,
+                    },
+                )?;
+            }
             SetNoteExpression {
                 note,
                 dimension,
@@ -1345,6 +1355,7 @@ impl<'a> Candidate<'a> {
                     | SetNoteVelocity { .. }
                     | SetNoteArticulation { .. }
                     | SetNoteExpression { .. }
+                    | SetNoteBendRoute { .. }
                     | TransformMidiNotes { .. }
                     | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
@@ -1678,6 +1689,9 @@ impl<'a> Candidate<'a> {
             }
         }
         for peer in peers {
+            if let NoteEdit::BendRoute { index, route } = edit {
+                lilt::check_destination(&self.tracks()[peer.track], self.clip(peer), index, route)?;
+            }
             let clip = self.ids.clip(peer).id;
             let change = edit.apply(clip, list(self.clip_mut(peer)?, "notes")?)?;
             match change {
@@ -2040,6 +2054,10 @@ enum NoteEdit<'a> {
     Delete {
         index: usize,
     },
+    BendRoute {
+        index: usize,
+        route: ndms_engine::BendRoute,
+    },
     Expression {
         index: usize,
         dimension: ExpressionDimension,
@@ -2082,6 +2100,7 @@ impl NoteEdit<'_> {
             | Self::Split { index, .. }
             | Self::Delete { index }
             | Self::Vibrato { index, .. }
+            | Self::BendRoute { index, .. }
             | Self::StoreLilt { index, .. }
             | Self::Lilt { index, .. }
             | Self::Resize { index, .. }
@@ -2167,6 +2186,10 @@ impl NoteEdit<'_> {
                 curve,
             } => {
                 pitch_expression::store(&mut notes[index], settings, curve)?;
+                Ok(NoteIdentityChange::Keep)
+            }
+            Self::BendRoute { index, route } => {
+                lilt::set_route(&mut notes[index], route)?;
                 Ok(NoteIdentityChange::Keep)
             }
             Self::StoreLilt { index, take } => {

@@ -3,6 +3,7 @@
 // Scheduling behavior derived from Nota ea4778c2.
 
 mod articulation;
+mod bend_route;
 mod clip;
 mod manifest;
 pub mod mpe;
@@ -10,6 +11,7 @@ mod pedal;
 mod player;
 
 pub use articulation::{articulation_buffer_check, articulation_pending_check};
+pub use bend_route::BendRoute;
 pub use pedal::PedalRoutes;
 
 use ndms_project::ProjectDocument;
@@ -331,6 +333,7 @@ pub struct MidiTimeline {
     has_articulations: bool,
     arrangement_tracks: Vec<Vec<usize>>,
     arrangement_notes: Vec<Option<NoteIndex>>,
+    bend_routes: Vec<Option<BendRoute>>,
     edit: player::EditIndex,
     duration: u64,
     scenes: Vec<Scene>,
@@ -674,6 +677,12 @@ impl MidiTimeline {
                 });
         window_max + chase_max + releases.max(seam_releases) + controls + latches
             <= MAX_BLOCK_EVENTS
+    }
+
+    /// Look up the current arrangement or Session route for a playing voice.
+    pub fn bend_route(&self, note_id: u64) -> Option<BendRoute> {
+        let source = self.edit.source(note_id) >> 32;
+        self.bend_routes.get(source as usize).copied().flatten()
     }
 
     pub fn arrangement_note_length_beats(&self, note_id: u64) -> Option<f64> {

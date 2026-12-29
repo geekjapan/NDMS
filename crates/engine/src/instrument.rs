@@ -1525,6 +1525,7 @@ impl MidiRender {
                         instrument.instrument.output_manages_note_releases(),
                     ),
                     instrument.instrument.custom_device().is_some(),
+                    Some(&self.timeline),
                 )?;
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {
@@ -1596,7 +1597,10 @@ impl MidiRender {
         }
         crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {
-            timeline: clip_lengths.then_some(&self.timeline),
+            notes: ndms_racks::NoteTimelines {
+                expression: Some(&self.timeline),
+                lengths: clip_lengths.then_some(&self.timeline),
+            },
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
             stopped: self.live.preview,

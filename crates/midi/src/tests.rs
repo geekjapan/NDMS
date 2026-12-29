@@ -1547,3 +1547,60 @@ fn live_follow_scene_uses_current_global_switch_and_scene_interval() {
         );
     }
 }
+
+#[test]
+fn bend_routes_follow_arrangement_and_slot_ids_without_reusing_muted_notes() {
+    use crate::BendRoute;
+    let midi = timeline(
+        json!([{"type":1,"midiClips":[{"lengthBeats":1,"notes":[
+            {"pitch":60,"length":1,"muted":true},
+            {"pitch":61,"length":1,"mpe":{"bend":[0,1],"bendRoute":[0,65]}},
+            {"pitch":62,"length":1,"mpe":{"pressure":[0,1],"bendRoute":[0,1536]}},
+            {"pitch":63,"length":1,"mpe":{"bend":[0,1],"bendRoute":[0,31]}}
+        ]}],"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[
+            {"pitch":65,"length":1,"mpe":{"bend":[0,-5],"bendRoute":[0,308736]}}
+        ]}]}]),
+        json!({"launchQuant":0}),
+    );
+    let routes: Vec<_> = notes(&arrangement(&midi, 64))
+        .into_iter()
+        .filter_map(|(_, on, pitch, id)| on.then_some((pitch, midi.bend_route(id))))
+        .collect();
+    assert_eq!(
+        routes,
+        [(61, BendRoute::new(1, 2, None)), (62, None), (63, None)]
+    );
+    let mut player = midi.new_player();
+    player.queue_scene(&midi, 0).unwrap();
+    let mut attacks = Vec::new();
+    player
+        .process(&midi, 1050, |event| {
+            if let MidiEventKind::NoteOn { note_id, .. } = event.kind {
+                attacks.push(midi.bend_route(note_id));
+            }
+        })
+        .unwrap();
+    assert_eq!(attacks, [BendRoute::new(0, 48, Some(74)); 3]);
+    assert_eq!(midi.bend_route(u64::MAX), None);
+}
+
+#[test]
+fn bend_route_packing_matches_nota_channel_range_and_cc_limits() {
+    use crate::BendRoute;
+    for (packed, channel, range, cc) in [
+        (65, 1, 2, None),
+        (1536, 0, 48, None),
+        (4128, 0, 1, Some(0)),
+        (494608, 16, 96, Some(119)),
+    ] {
+        let route = BendRoute::from_packed(packed).unwrap();
+        assert_eq!(
+            (route.channel(), route.range(), route.controller()),
+            (channel, range, cc)
+        );
+        assert_eq!(BendRoute::new(channel, range, cc).unwrap().packed(), packed);
+    }
+    for invalid in [0, 1, 32 + 17, 97 << 5, (121 << 12) + 65, u32::MAX] {
+        assert_eq!(BendRoute::from_packed(invalid), None);
+    }
+}

@@ -95,6 +95,15 @@ pub trait HostedInstrument: Send + std::any::Any {
         events: &[ndms_midi::MidiEvent],
         context: ProcessContext<'_>,
     );
+    fn process_with_routes(
+        &mut self,
+        frames: &mut [Frame],
+        events: &[ndms_midi::MidiEvent],
+        context: ProcessContext<'_>,
+        _timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        self.process(frames, events, context);
+    }
     fn latency_frames(&self) -> usize;
     fn reset(&mut self);
     fn can_continue_from(&self, _previous: &dyn HostedInstrument) -> bool {
