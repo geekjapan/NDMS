@@ -375,3 +375,5 @@ fn f2082_denial_expiry_invalid_login_and_redirect_never_persist() {
     assert_eq!(screen.server.count(), 9);
     assert_eq!(vault.writes.load(SeqCst), 0);
 }
+
+mod submission;

@@ -626,6 +626,26 @@ impl Language {
             "Connections" => "接続",
             "GitHub for public theme submissions" => "テーマの公開投稿に使う GitHub アカウント",
             "Connect to GitHub" => "GitHub に接続",
+            "Submit theme…" => "テーマを投稿…",
+            "Review theme submission" => "テーマの投稿内容を確認",
+            "This creates a public fork if needed, commits the theme and opens a pull request. Project files are excluded." => {
+                "必要に応じて公開フォークを作り、テーマをコミットしてプルリクエストを作成します。プロジェクトファイルは送りません。"
+            }
+            "Preview public JSON" => "公開する JSON を確認",
+            "I own this theme and agree to publish it." => {
+                "自分が権利を持つテーマです。公開に同意します。"
+            }
+            "Open pull request" => "プルリクエストを作成",
+            "Cancel submission" => "投稿をキャンセル",
+            "Submitting the theme…" => "テーマを投稿しています…",
+            "This theme ID is already published." => "このテーマ ID は公開済みです。",
+            "View pull request" => "プルリクエストを表示",
+            "The submission failed. Check the registry and your fork before retrying." => {
+                "投稿できませんでした。レジストリと自分のフォークを確認してから再試行してください。"
+            }
+            "Could not prepare the theme for publication." => {
+                "テーマの投稿データを作成できませんでした。"
+            }
             "Disconnect" => "切断",
             "Copy code" => "コードをコピー",
             "Open GitHub" => "GitHub を開く",
@@ -3182,6 +3202,12 @@ impl Settings {
             return;
         }
         let close = apply || cancel || modal.should_close();
+        if !close && let Some(theme) = self.appearance_editor.submission.take() {
+            self.connections.review(&theme);
+            self.page = Page::Connections;
+            self.reveal_settings_page = true;
+            ctx.request_repaint();
+        }
         if close || self.page != Page::Connections {
             self.connections.leave();
         }

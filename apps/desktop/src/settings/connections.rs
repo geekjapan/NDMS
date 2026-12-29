@@ -2,6 +2,7 @@
 // Adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod github;
+mod submission;
 #[cfg(test)]
 mod tests;
 mod vault;
@@ -16,6 +17,7 @@ use std::{
     },
     time::Duration,
 };
+use submission::Submission;
 
 struct Token(String);
 
@@ -53,6 +55,8 @@ enum Error {
     Status(u16),
     NoSavedAccount,
     ForgetFailed,
+    InvalidTheme,
+    SubmissionFailed,
 }
 
 enum Stage {
@@ -61,6 +65,7 @@ enum Stage {
     Restoring,
     Saving,
     Forgetting,
+    Submitting,
 }
 
 impl Stage {
@@ -73,6 +78,7 @@ enum Outcome {
     Authorized(Account),
     Connected(Account, bool),
     Forgotten,
+    Submitted(Submission),
 }
 
 enum Message {
@@ -116,7 +122,8 @@ impl Drop for Connections {
 #[derive(Default)]
 pub(super) struct Connections {
     client: Option<Client>,
-    account: Option<(Account, bool)>,
+    account: Option<(Arc<Account>, bool)>,
+    submission: Option<Submission>,
     job: Option<Job>,
     error: Option<Error>,
 }
@@ -138,6 +145,7 @@ impl Connections {
                 vault: vault::system(id),
             }),
             account: None,
+            submission: None,
             job: None,
             error: None,
         }
@@ -196,6 +204,7 @@ impl Connections {
 
     fn disconnect(&mut self, ctx: &egui::Context) {
         let saved = self.account.take().is_some_and(|(_, saved)| saved);
+        self.submission = None;
         self.error = None;
         if saved {
             self.forget(ctx);
@@ -226,6 +235,7 @@ impl Connections {
             Err(TryRecvError::Disconnected) => Err(Error::Failed),
         };
         let restoring = matches!(job.stage, Stage::Restoring);
+        let submitting = matches!(job.stage, Stage::Submitting);
         self.job = None;
         match result {
             Ok(Outcome::Authorized(account)) => {
@@ -235,20 +245,29 @@ impl Connections {
                         Ok(Outcome::Connected(account, saved))
                     });
                 } else {
-                    self.account = Some((account, false));
+                    self.account = Some((Arc::new(account), false));
                 }
             }
-            Ok(Outcome::Connected(account, saved)) => self.account = Some((account, saved)),
+            Ok(Outcome::Connected(account, saved)) => {
+                self.account = Some((Arc::new(account), saved))
+            }
             Ok(Outcome::Forgotten) => {}
+            Ok(Outcome::Submitted(receipt)) => self.submission = Some(receipt),
             Err(Error::Status(401)) if restoring => {
                 self.forget(ctx);
                 self.error = Some(Error::Status(401));
             }
+            Err(Error::Status(401)) if submitting => {
+                self.disconnect(ctx);
+                self.error = Some(Error::Status(401));
+            }
+            Err(_) if submitting => self.error = Some(Error::SubmissionFailed),
             Err(error) => self.error = Some(error),
         }
     }
 
     pub(super) fn leave(&mut self) {
+        self.submission = None;
         if self.job.as_ref().is_some_and(|job| job.stage.cancellable()) {
             self.job = None;
         }
@@ -287,8 +306,16 @@ impl Connections {
                 Stage::Forgetting => {
                     ui.label(tr("Removing the saved connection…"));
                 }
+                Stage::Submitting => {
+                    ui.label(tr("Submitting the theme…"));
+                }
             }
-            if job.stage.cancellable() && ui.button(tr("Cancel connection")).clicked() {
+            let cancel = if matches!(job.stage, Stage::Submitting) {
+                "Cancel submission"
+            } else {
+                "Cancel connection"
+            };
+            if job.stage.cancellable() && ui.button(tr(cancel)).clicked() {
                 self.leave();
             }
             return;
@@ -301,6 +328,10 @@ impl Connections {
                 }
                 Error::Status(401) => "GitHub rejected the connection. Connect again.",
                 Error::Incomplete => "Approval was denied or the code expired.",
+                Error::InvalidTheme => "Could not prepare the theme for publication.",
+                Error::SubmissionFailed => {
+                    "The submission failed. Check the registry and your fork before retrying."
+                }
                 _ => "GitHub request failed. Try again.",
             };
             ui.label(tr(text));
@@ -320,6 +351,8 @@ impl Connections {
             }));
             if ui.button(tr("Disconnect")).clicked() {
                 self.disconnect(ui.ctx());
+            } else {
+                self.show_submission(ui, translation);
             }
         } else {
             ui.label(tr("GitHub’s public_repo permission allows writes to public repositories. NDMS uses it only for theme submissions you approve."));
