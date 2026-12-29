@@ -1186,15 +1186,19 @@ impl DeviceEditor {
         } else {
             "device-card"
         };
-        ui.scope_builder(
-            egui::UiBuilder::new().id((id, chain.session.stamp().generation, card.id)),
-            |ui| {
-                let _text = theme::device_card_text(ui);
-                self.card_contents(ui, card, chain, commands, dock, placement);
-            },
-        )
-        .response
-        .rect
+        let rect = ui
+            .scope_builder(
+                egui::UiBuilder::new().id((id, chain.session.stamp().generation, card.id)),
+                |ui| {
+                    let _text = theme::device_card_text(ui);
+                    self.card_contents(ui, card, chain, commands, dock, placement);
+                },
+            )
+            .response
+            .rect;
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::card(ui, rect, card.id);
+        rect
     }
 
     fn card_contents(

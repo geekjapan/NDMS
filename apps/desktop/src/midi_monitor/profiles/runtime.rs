@@ -65,6 +65,12 @@ impl Pickup {
         self.written = accept.then_some(value);
         accept
     }
+
+    /// The target and the hardware position while the control has not picked up.
+    pub fn waiting(&self) -> Option<(Target, f64)> {
+        self.target
+            .zip(self.previous.filter(|_| self.written.is_none()))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +271,13 @@ impl Runtime {
         self.pickup.clear();
     }
 
+    pub fn waiting(&self) -> impl Iterator<Item = (Target, f64)> + '_ {
+        self.pickup
+            .values()
+            .filter(|_| self.pickup_enabled())
+            .filter_map(Pickup::waiting)
+    }
+
     pub fn pickup_enabled(&self) -> bool {
         self.active
             .as_ref()
@@ -317,13 +330,17 @@ impl Runtime {
     }
 
     pub fn has_knobs(&self) -> bool {
+        self.has_role(|role| matches!(role, Role::Knob(_)))
+    }
+
+    pub fn has_faders(&self) -> bool {
+        self.has_role(|role| matches!(role, Role::Fader(_)))
+    }
+
+    fn has_role(&self, is: impl Fn(Role) -> bool) -> bool {
         self.active.as_ref().is_some_and(|profile| {
-            profile.protocol.is_some()
-                || profile
-                    .controls
-                    .values()
-                    .chain(profile.extended.values())
-                    .any(|decl| matches!(decl.role, Role::Knob(_)))
+            let mut controls = profile.controls.values().chain(profile.extended.values());
+            profile.protocol.is_some() || controls.any(|decl| is(decl.role))
         })
     }
 

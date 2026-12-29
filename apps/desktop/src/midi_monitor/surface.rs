@@ -104,6 +104,10 @@ impl Surface {
         }
     }
 
+    pub(super) fn waiting(&self) -> impl Iterator<Item = (Target, f64)> + '_ {
+        self.pickup.iter().filter_map(Pickup::waiting)
+    }
+
     pub(super) fn reset_pickup(&mut self) {
         self.pickup = Default::default();
     }

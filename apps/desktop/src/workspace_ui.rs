@@ -811,6 +811,7 @@ impl Desktop {
             now,
             mixer_fits: false,
             reveal_mixer: false,
+            readout: crate::midi_monitor::marks::readout(ctx),
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
         transport.mixer_fits =

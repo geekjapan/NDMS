@@ -10,7 +10,7 @@ use super::{Controller, DeviceKnob, Monitor, profiles::Mode};
 use crate::devices_editor::DeviceEditor;
 
 impl Controller {
-    fn active_for_remote(&self) -> bool {
+    pub(super) fn is_active(&self) -> bool {
         (self.input_connected() || self.test.is_some())
             && !self.listening_paused
             && self.profile.active.is_some()
@@ -18,10 +18,25 @@ impl Controller {
 }
 
 impl Monitor {
+    /// Every controller that runs its profile, the one that leads first.
+    pub(super) fn active(&self) -> impl Iterator<Item = &Controller> + Clone {
+        [&self.controller, &self.companion]
+            .into_iter()
+            .chain(self.simulated.values())
+            .filter(|controller| controller.is_active())
+    }
+
+    pub(super) fn active_mut(&mut self) -> impl Iterator<Item = &mut Controller> {
+        [&mut self.controller, &mut self.companion]
+            .into_iter()
+            .chain(self.simulated.values_mut())
+            .filter(|controller| controller.is_active())
+    }
+
     pub(crate) fn follow_remote_track(&mut self, workspace: &crate::Workspace, track: TrackId) {
         let Some(lead) = [&mut self.controller, &mut self.companion]
             .into_iter()
-            .find(|c| c.active_for_remote() && c.profile.has_knobs())
+            .find(|c| c.is_active() && c.profile.has_knobs())
         else {
             return;
         };
@@ -54,7 +69,7 @@ impl Monitor {
             }))
         });
         for controller in [&mut self.controller, &mut self.companion] {
-            if controller.active_for_remote()
+            if controller.is_active()
                 && controller.profile.has_knobs()
                 && controller.profile.knob_mode() == Mode::Device
             {
@@ -72,11 +87,8 @@ impl Monitor {
         track: Option<TrackId>,
         editor: &DeviceEditor,
     ) -> Option<ControllerFocus> {
-        let active = [&self.controller, &self.companion]
-            .into_iter()
-            .filter(|c| c.active_for_remote());
-        let runtime = &active.clone().find(|c| c.profile.has_knobs())?.profile;
-        let controller = match active.count() {
+        let runtime = &self.active().find(|c| c.profile.has_knobs())?.profile;
+        let controller = match self.active().count() {
             1 => runtime.active.as_ref()?.name.clone(),
             count => format!("{count} controllers"),
         };
@@ -118,7 +130,7 @@ impl Monitor {
             .map(|(_, controller)| controller);
         let controller = physical
             .chain(simulated)
-            .filter(|controller| controller.active_for_remote())
+            .filter(|controller| controller.is_active())
             .find(|controller| port.is_some() || controller.profile.has_knobs());
         let page = controller
             .unwrap_or(&Controller::default())

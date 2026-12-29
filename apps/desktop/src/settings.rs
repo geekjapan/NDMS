@@ -922,6 +922,14 @@ impl Language {
             "Randomize" => "ランダム化",
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
+            "No track" => "トラックなし",
+            "No device" => "デバイスなし",
+            "Show device" => "デバイスを表示",
+            "Device" => "デバイス",
+            "Volume" => "音量",
+            "Click to change what the controller knobs move." => {
+                "クリックしてコントローラーのつまみの対象を変更します。"
+            }
             "Freeze or unfreeze track" => "トラックをフリーズまたは解除",
             "No editable notes outside the active scale." => {
                 "有効なスケールの外に編集可能なノートがありません。"

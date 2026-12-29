@@ -2400,6 +2400,8 @@ impl Arrangement {
             }
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let header = response.clone();
         let response = if let Some(status) = live_status {
             let description = format!("{} · {status}", track_menu.language.text("Live freeze"));
             ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -2956,6 +2958,8 @@ impl Arrangement {
                 commands,
             );
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::track_row(ui, &header, rect, track.id);
     }
 
     #[expect(

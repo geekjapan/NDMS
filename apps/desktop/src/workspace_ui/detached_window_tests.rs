@@ -10,6 +10,7 @@ use egui::{
 use super::*;
 
 mod clip_scope;
+mod controller_focus;
 mod device_chain;
 mod modular;
 mod worn_paint;

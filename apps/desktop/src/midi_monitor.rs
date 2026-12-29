@@ -15,6 +15,8 @@ pub(crate) mod hosted;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mapping;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) mod marks;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod session_launch;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use controller::*;
@@ -936,6 +938,7 @@ impl crate::Desktop {
                 });
             controller.surface_feedback(readback);
         }
+        self.midi_monitor.publish_marks(ctx, self);
     }
 
     fn update_minilab_output(&mut self, ctx: &Context, recording: bool) {
@@ -1567,6 +1570,29 @@ fn keylab_for_test(manifest: serde_json::Value) -> (crate::Desktop, Context) {
     monitor.controller.rematch_profile(&monitor.profiles);
     monitor.controller.profile.pickup_choice = Some(false);
     (app, ctx)
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+impl Monitor {
+    /// Connect a synthetic port by its name. It stays connected after its packets.
+    pub(crate) fn plug_for_test(
+        &mut self,
+        session: &ProjectSession,
+        name: &str,
+        packets: &[[u8; 3]],
+    ) {
+        self.controller.preferences.source = Some(mapping::Port {
+            id: 10,
+            name: name.into(),
+        });
+        self.controller.rematch_profile(&self.profiles);
+        let now = ndms_io::midi_host_time();
+        let packets = packets.iter().map(|&packet| (now, packet));
+        self.controller.queue_timed_for_test(session, packets, true);
+    }
 }
 
 #[cfg(all(
