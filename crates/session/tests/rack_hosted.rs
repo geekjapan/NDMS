@@ -264,3 +264,127 @@ fn example_plist() -> &'static [u8] {
         0, 73,
     ]
 }
+
+#[test]
+fn f2237_hosted_instrument_rack_state_is_bound_to_the_activated_child() {
+    use ndms_session::{RackEdit, RackHostedAddress};
+    let plugin = PluginId::Vst3([7; 16]);
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(Chain {
+        instrument: Child {
+            plugin_id: plugin.to_string(),
+            ..child(-1, b"instrument")
+        },
+        effects: vec![Child {
+            plugin_id: PluginId::Vst2(9).to_string(),
+            ..child(-1, b"insert")
+        }],
+        ..Chain::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":3,"state":reference}}]
+        }))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let address = RackHostedAddress {
+        drum: None,
+        chain: 0,
+        slot: None,
+    };
+    assert!(session.rack_hosted_id(rack, address).is_none());
+    let command = |edit| Command::EditRack { rack, edit };
+    session
+        .apply(
+            session.stamp(),
+            &[command(RackEdit::ActivateHostedChild {
+                chain: 0,
+                slot: None,
+                plugin_id: plugin,
+            })],
+        )
+        .unwrap();
+    let device = session.rack_hosted_id(rack, address).unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let change = || {
+        command(RackEdit::SetHostedEffectState {
+            device,
+            plugin_id: plugin,
+            expected_state: b"instrument".as_slice().into(),
+            bytes: b"edited".to_vec(),
+        })
+    };
+    session.apply(session.stamp(), &[change()]).unwrap();
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!(
+        after.chains[0].instrument.payload.bytes(),
+        Some(b"edited".as_slice())
+    );
+    assert_eq!(after.chains[0].effects, before.chains[0].effects);
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &[change()]).is_err());
+    assert_eq!(session.stamp(), stamp);
+    session.undo(stamp).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+    let assign = |plugin_id, slot, parameter| {
+        command(RackEdit::AddMapping {
+            macro_index: 1,
+            target: ndms_session::RackMappingTarget::Hosted {
+                chain: 0,
+                slot,
+                plugin_id,
+                parameter,
+                parameter_count: 1,
+            },
+            min: 1.0,
+            max: 0.0,
+        })
+    };
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &[assign(plugin, None, 1)]).is_err());
+    assert!(session.apply(stamp, &[assign(plugin, Some(0), 0)]).is_err());
+    session
+        .apply(
+            stamp,
+            &[
+                assign(plugin, None, 0),
+                assign(PluginId::Vst2(9), Some(0), 0),
+            ],
+        )
+        .unwrap();
+    let mapped = session.rack_state(rack).unwrap();
+    assert_eq!(
+        mapped
+            .mappings
+            .iter()
+            .map(|m| (m.device, m.parameter))
+            .collect::<Vec<_>>(),
+        [(-1, 0), (0, 0)]
+    );
+    assert_eq!(mapped.chains, after.chains);
+    session
+        .apply(
+            session.stamp(),
+            &[command(RackEdit::DuplicateChain { chain: 0, index: 1 })],
+        )
+        .unwrap();
+    assert!(
+        session
+            .rack_hosted_id(
+                rack,
+                RackHostedAddress {
+                    chain: 1,
+                    ..address
+                }
+            )
+            .is_none()
+    );
+    assert_eq!(session.rack_hosted_id(rack, address), Some(device));
+}
