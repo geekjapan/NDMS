@@ -8,8 +8,8 @@ use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ProjectTempo, RecordingConfig, RecordingError, RecordingSpan, TakeFrame, passes::Passes,
-    spool::MAX_TAKES,
+    ProjectTempo, RecordingConfig, RecordingError, RecordingSpan, SessionSpan, TakeFrame,
+    passes::Passes, spool::MAX_TAKES,
 };
 
 /// The song loop on the clock of a tempo edit.
@@ -175,7 +175,7 @@ impl LoopClock {
         &self.epochs[next.saturating_sub(1)]
     }
 
-    pub(crate) fn lap_at(&self, frame: u64) -> u64 {
+    pub fn lap_at(&self, frame: u64) -> u64 {
         let epoch = self.epoch_at(frame);
         epoch.lap + epoch.passes.pass_at(frame)
     }
@@ -193,7 +193,7 @@ impl LoopClock {
     }
 
     /// The transport position of a capture frame, in frames of the tempo that plays there.
-    fn position(&self, frame: u64) -> u64 {
+    pub fn position(&self, frame: u64) -> u64 {
         let passes = &self.epoch_at(frame).passes;
         let pass = passes.pass_at(frame);
         let start = passes.capture_start(pass).unwrap_or(frame);
@@ -300,6 +300,38 @@ impl LoopClock {
             frame = end;
         }
         played
+    }
+
+    /// What a Session slot launched on frame `launch` plays in each lap of `frames`.
+    pub fn slot_spans(
+        &self,
+        opening: &TempoMap,
+        launch: u64,
+        frames: Range<u64>,
+        capture: Option<ndms_midi::SlotCapture>,
+    ) -> Result<Vec<(SessionSpan, Range<u64>)>, RecordingError> {
+        let spans = self.laps(frames.end)?.into_iter().filter_map(|lap| {
+            let played = lap.start.max(frames.start)..lap.end;
+            if played.is_empty() {
+                return None;
+            }
+            let start_beat = self.beat(opening, played.start);
+            let end_beat = self.reached(opening, played.end);
+            let beats = |frames| self.played_beats(opening, frames);
+            let span = SessionSpan {
+                start_beat,
+                end_beat: if end_beat > start_beat {
+                    end_beat
+                } else {
+                    // A slower tempo took the playhead back past the start.
+                    start_beat + beats(played.clone())
+                },
+                phase: capture.map_or(0.0, |capture| capture.phase()) + beats(launch..played.start),
+                gain: capture.map_or(1.0, |capture| capture.gain()),
+            };
+            Some((span, played))
+        });
+        Ok(spans.collect())
     }
 
     /// The laps that `end` cuts, as capture frames.

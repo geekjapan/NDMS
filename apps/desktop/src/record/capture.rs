@@ -618,8 +618,8 @@ struct Session {
     played: Vec<PlayedSlot>,
     clock: Vec<SessionTempoAnchor>,
     wraps: Vec<SessionWrap>,
-    /// Take frames ahead of the graph position since a tempo edit, modulo 2^64.
-    shift: u64,
+    /// Take frames ahead of the graph position since a wrap or a tempo edit, modulo 2^64.
+    offset: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -649,7 +649,7 @@ impl Session {
             played: Vec::new(),
             clock: Vec::new(),
             wraps: Vec::new(),
-            shift: 0,
+            offset: 0,
         }
     }
 
@@ -1480,6 +1480,7 @@ impl Capture {
         let Ok(tempo) = project.playback_tempo() else {
             return Vec::new();
         };
+        let laps = self.laps();
         let (tempo, anchors) = self.clock(&tempo);
         let beat = |frame| SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo);
         let end = self
@@ -1506,7 +1507,12 @@ impl Capture {
             .flat_map(|(track, slot)| {
                 let (launch, stop) = slot.frames;
                 let frames = launch.max(begin)..stop.min(end);
-                let linear = (session.wraps.is_empty() && !frames.is_empty()).then(|| {
+                let edited = laps.and_then(|(clock, opening)| {
+                    let spans = clock.slot_spans(opening, launch, frames.clone(), slot.capture);
+                    spans.ok()
+                });
+                let straight = laps.is_none() && session.wraps.is_empty();
+                let linear = (straight && !frames.is_empty()).then(|| {
                     SessionSpan::played(
                         launch,
                         frames.clone(),
@@ -1516,7 +1522,7 @@ impl Capture {
                         (anchors, self.rate, tempo),
                     )
                 });
-                let wrapped = (!session.wraps.is_empty()).then(|| {
+                let wrapped = (laps.is_none() && !session.wraps.is_empty()).then(|| {
                     SessionWrap::spans(
                         &session.wraps,
                         launch..stop,
@@ -1527,6 +1533,7 @@ impl Capture {
                 });
                 (linear.into_iter())
                     .chain(wrapped.into_iter().flatten())
+                    .chain(edited.into_iter().flatten().map(|(span, _)| span))
                     .map(move |span| super::SessionClipPreview {
                         track,
                         scene: slot.scene,
@@ -1625,12 +1632,7 @@ impl Capture {
             }
             return;
         }
-        let offset = session
-            .wraps
-            .last()
-            .map_or(0, |wrap| wrap.frame - wrap.landing);
-        let shift = session.shift;
-        let offset = offset.wrapping_add(shift);
+        let offset = session.offset;
         match event.kind {
             SessionEventKind::TakeTempo { next, frame, clock } => {
                 self.take_tempo_event(next, frame, clock);
@@ -1638,6 +1640,11 @@ impl Capture {
             SessionEventKind::Wrapped { end, landing } => {
                 let frame = end.wrapping_add(offset);
                 let wrap = SessionWrap { frame, landing };
+                session.offset = frame.wrapping_sub(landing);
+                if self.tempo.played.is_some() {
+                    // The laps of an edited loop follow from its tempo edits.
+                    return;
+                }
                 session.wraps.push(wrap);
                 if self.stop.is_none_or(|(stop, _)| frame < stop)
                     && self.span.punch_out.is_none_or(|stop| frame < stop)
@@ -1674,7 +1681,8 @@ impl Capture {
                 }
             }
             SessionEventKind::Tempo(tempo) => {
-                let frame = tempo.frame.wrapping_add(shift);
+                self.tempo.scene = true;
+                let frame = tempo.frame.wrapping_add(offset);
                 if (!exclusive || frame >= self.span.start)
                     && self.stop.is_none_or(|(stop, _)| frame < stop)
                     && self.span.punch_out.is_none_or(|end| frame < end)
@@ -1763,8 +1771,8 @@ impl Capture {
         clock: ndms_realtime::SessionTempo,
     ) {
         if let Some(session) = &mut self.session {
-            let frame = frame.wrapping_add(session.shift);
-            session.shift = frame.wrapping_sub(clock.frame);
+            let frame = frame.wrapping_add(session.offset);
+            session.offset = frame.wrapping_sub(clock.frame);
             self.reach_tempo(next, frame, clock.beat(), clock.bpm());
         }
     }
@@ -1830,8 +1838,12 @@ impl Capture {
             && self.arrangement_beat().is_some()
     }
 
-    pub(super) fn loop_midi_replay(&self) -> Option<(ndms_recording::MidiReplay, u32)> {
-        Some((self.recorder.midi_replay(self.now)?, self.rate))
+    /// The laps so far, their rate, and the tempo before the first edit of this take, if any.
+    pub(super) fn loop_midi_replay(
+        &self,
+    ) -> Option<(ndms_recording::MidiReplay, u32, Option<TempoMap>)> {
+        let opening = self.laps().map(|(_, opening)| opening.clone());
+        Some((self.recorder.midi_replay(self.now)?, self.rate, opening))
     }
 
     pub(super) fn arrangement_midi_previews(
@@ -1868,7 +1880,13 @@ impl Capture {
             .into_iter()
             .filter_map(|preview| {
                 let beat = |frame| self.beat_at_sample(frame, tempo);
-                MidiTake::arrangement(session, &preview, self.span, now, self.rate, beat, replace)
+                let part = |frame| match self.laps() {
+                    Some((clock, _)) => clock.unrolled(frame),
+                    None => self.span.take_frame(frame, false),
+                };
+                let begin = self.span.punch_in.unwrap_or(self.span.start);
+                let part = (begin, part);
+                MidiTake::arrangement(session, &preview, part, now, self.rate, beat, replace)
             })
             .collect()
     }
@@ -2011,6 +2029,28 @@ impl Capture {
             && (session.waiting_for_snapshot || session.incomplete)
         {
             return None;
+        }
+        if let Some((clock, opening)) = self.laps() {
+            // The transport wraps at its own loop end inside an audio lap.
+            let audio = self.input.is_some() || self.bus.is_some();
+            let lap = if audio { take } else { clock.unrolled(frame)? };
+            let passed = lap.frame - lap.start;
+            let next_frame = frame.saturating_add(lap.remaining);
+            let next_beat = clock.reached(opening, frame.saturating_add(1));
+            return Some(ParameterPosition {
+                stamp: self.origin.stamp,
+                index: lap.index,
+                frame,
+                beat: if exclusive_end {
+                    next_beat
+                } else {
+                    clock.beat(opening, frame)
+                },
+                next_beat,
+                start_beat: clock.beat(opening, frame - passed),
+                end_beat: clock.reached(opening, next_frame),
+                next_frame,
+            });
         }
         let (tempo, anchors) = self.clock(tempo);
         let beat = |frame| SessionTempoAnchor::beat_at_frame(anchors, frame, self.rate, tempo);
