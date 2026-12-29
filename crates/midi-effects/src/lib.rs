@@ -12,7 +12,7 @@ mod settings;
 mod velocity;
 
 pub use arp::StepCc;
-pub use observation::MidiEffectObserver;
+pub use observation::{DeviceWrites, MidiEffectObserver};
 pub use random::dice_histogram;
 pub use scale::{SCALE_MASKS, followed_scale};
 pub use settings::{MidiEffectKind, Parameter};
@@ -319,6 +319,23 @@ impl Device {
         }
     }
 
+    /// Take over what Learn and Follow Key wrote. The project that this device was prepared
+    /// from may not have the last values, and a reset keeps them too.
+    fn take_writes(&mut self, previous: &mut Self) {
+        if let (Effect::Scale(next), Effect::Scale(old)) = (&mut self.effect, &mut previous.effect)
+            && let Some(observer) = &previous.observer
+        {
+            let kept = observer.kept();
+            std::mem::swap(&mut next.writes, &mut old.writes);
+            for index in next.writes.after(kept) {
+                self.settings.params[index] = previous.settings.params[index];
+            }
+            if let Some(observer) = &self.observer {
+                observer.keep(kept);
+            }
+        }
+    }
+
     fn publish(&mut self) {
         let Some(observer) = &self.observer else {
             return;
@@ -608,10 +625,12 @@ impl MidiChain {
         ) else {
             return;
         };
+        next.take_writes(old);
         if self.sample_rate != previous.sample_rate
             || next.settings.kind != old.settings.kind
             || next.settings.bypassed != old.settings.bypassed
         {
+            next.publish();
             return;
         }
         self.clock = previous.clock;
@@ -619,6 +638,7 @@ impl MidiChain {
         if let (Effect::Scale(next), Effect::Scale(prepared)) = (&mut next.effect, &mut old.effect)
         {
             std::mem::swap(&mut next.window, &mut prepared.window);
+            std::mem::swap(&mut next.writes, &mut prepared.writes);
         }
         if let (Effect::Random(next), Effect::Random(prepared)) =
             (&mut next.effect, &mut old.effect)
@@ -651,6 +671,9 @@ impl MidiChain {
             }
             if let Some(observer) = &active.observer {
                 active.restart_pending |= observer.take_restart();
+                if let Some(prepared) = &prepared.observer {
+                    prepared.keep(observer.kept());
+                }
             }
             std::mem::swap(&mut active.observer, &mut prepared.observer);
             if let (Effect::Random(active), Effect::Random(prepared)) =

@@ -25,6 +25,7 @@ pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_la
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
+mod played_parameters;
 pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};

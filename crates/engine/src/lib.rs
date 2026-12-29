@@ -37,7 +37,7 @@ pub use midi_keys::{ScaleSource, auto_shift_scale_source};
 mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;
-pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
+pub use ndms_midi_effects::{DeviceWrites, MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod loop_fade;
 mod metronome;
 mod modulation;

@@ -378,7 +378,8 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        self.device_meters = super::DeviceMeters::observe(&mut renderer, stamp).unwrap();
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
         self.graph_target = Some(stamp);

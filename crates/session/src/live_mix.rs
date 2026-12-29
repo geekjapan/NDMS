@@ -25,6 +25,8 @@ pub(super) enum LiveMix {
     Tempo,
     Meter,
     Loop,
+    /// A value that a playing MIDI effect wrote to its own parameter.
+    Played(crate::played::PlayedParameter),
 }
 
 /// A control a listener can keep or temporarily override. Mute and solo share state.
@@ -87,7 +89,7 @@ impl LiveMix {
             Self::Tempo => &["bpm"],
             Self::Meter => &["timeSigNumerator", "timeSigDenominator"],
             Self::Loop => &["loopOn", "loopStart", "loopEnd"],
-            Self::Send(..) => &[],
+            Self::Send(..) | Self::Played(_) => &[],
         }
     }
 
@@ -99,7 +101,7 @@ impl LiveMix {
             | Self::Pan(track)
             | Self::Name(track)
             | Self::Color(track) => track,
-            Self::Tempo | Self::Meter | Self::Loop => return Ok(None),
+            Self::Tempo | Self::Meter | Self::Loop | Self::Played(_) => return Ok(None),
         };
         snapshot
             .ids
@@ -370,6 +372,17 @@ impl ProjectSession {
 
 impl Snapshot {
     pub(super) fn keep_live_mix(&self, live: &Self, mix: &[LiveMix]) -> Result<Self, SessionError> {
+        if mix
+            .iter()
+            .any(|control| matches!(control, LiveMix::Played(_)))
+        {
+            let mixer: Vec<_> = mix
+                .iter()
+                .filter(|control| !matches!(control, LiveMix::Played(_)))
+                .copied()
+                .collect();
+            return self.keep_played(live, mix)?.keep_live_mix(live, &mixer);
+        }
         if mix.is_empty() {
             return Ok(self.clone());
         }
