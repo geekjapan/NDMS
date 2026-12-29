@@ -57,7 +57,7 @@ mod mixer_meter;
 pub use mixer_meter::{MixerLevel, MixerMeterReader};
 pub mod freeze_blob;
 mod prepare;
-pub use prepare::FrozenPlaybackSource;
+pub use prepare::{FrozenPlaybackSource, FrozenPlaybackSources};
 mod rack;
 mod rack_observation;
 mod routing_activity;
@@ -466,10 +466,11 @@ impl Renderer {
     }
 
     /// Prepare graph topology and clip geometry with externally managed warp caches.
+    /// Pass (track, PCM, latency in frames) tuples or saved [FrozenPlaybackSources].
     pub fn prepare_with_warp(
         doc: &ProjectDocument,
         sample_rate: impl Into<f64>,
-        frozen: impl IntoIterator<Item = FrozenPlaybackSource>,
+        frozen: impl Into<FrozenPlaybackSources>,
         custom: &CustomPrograms,
         fallback: StreamingPolicy,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
@@ -478,7 +479,7 @@ impl Renderer {
         Self::prepare_sources(
             doc,
             sample_rate,
-            frozen,
+            frozen.into().0,
             custom,
             fallback,
             overrides,
@@ -622,7 +623,7 @@ impl Renderer {
         inserts: Vec<PreparedHostedInsert>,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = FrozenPlaybackSource>,
+        frozen: impl Into<FrozenPlaybackSources>,
     ) -> Result<Self, RenderError> {
         let hosted = HostedInserts::bind(doc, f64::from(rate), inserts)?;
         Self::prepare_hosted(doc, rate, hosted, custom, policy, frozen)
@@ -638,12 +639,12 @@ impl Renderer {
         hosted: HostedInserts,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = FrozenPlaybackSource>,
+        frozen: impl Into<FrozenPlaybackSources>,
     ) -> Result<Self, RenderError> {
         prepare::renderer(
             doc,
             rate,
-            prepare::frozen_tracks(frozen)?,
+            prepare::frozen_tracks(frozen.into().0)?,
             hosted,
             custom,
             StreamConfig {
@@ -1859,7 +1860,7 @@ impl Renderer {
         let source = match node {
             NodeId::Track(index) => match self.tracks.get(index)? {
                 TrackSource::Instrument(source) => source.instrument.latency_frames(),
-                TrackSource::Frozen { latency, .. } => return Some(latency.unwrap_or(0)),
+                TrackSource::Frozen { latency, .. } => return Some(latency.frames()),
                 _ => 0,
             },
             NodeId::Master => 0,
@@ -2616,7 +2617,7 @@ enum TrackSource {
     ParallelAudio(parallel::Block),
     Frozen {
         audio: prepare::FrozenAudio,
-        latency: Option<usize>,
+        latency: ndms_mixer::SourceTiming,
     },
     Instrument(Box<PlayedInstrument>),
     Silent,

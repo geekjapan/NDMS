@@ -29,12 +29,12 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         9 => orbit::small,
         10 => auto_shift::small,
         11 => beat_repeat::small,
-        16 => eq3::small,
         14 => levels::small_ceiling,
         18 => levels::small_level,
         12 => crush::small,
         27 => color::small,
         23..=25 => modulation::small,
+        16 => eq3::small,
         _ => return None,
     })
 }

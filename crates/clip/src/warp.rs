@@ -476,7 +476,19 @@ impl WarpPlayback {
         }
         // Split pieces read the original stretch on its frame grid, even after repeated cuts.
         let source_window = retained_source
-            .filter(|source| source.from <= from && source.to >= to && source.to <= total)
+            .filter(|source| {
+                // A direction change can put the saved cut at the opposite end of the
+                // stretch. In that case render this piece from its own play window.
+                let head = if reversed {
+                    source.to - to
+                } else {
+                    from - source.from
+                };
+                source.from <= from
+                    && source.to >= to
+                    && source.to <= total
+                    && (source.beat + head - start_beat).abs() <= 1e-6
+            })
             .or(source_window);
         let source = source_window.unwrap_or_else(|| RetainedWarpSource {
             beat: start_beat,

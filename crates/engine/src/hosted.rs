@@ -351,7 +351,7 @@ impl HostedOfflineRenderer {
         ),
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = crate::FrozenPlaybackSource>,
+        frozen: impl Into<crate::FrozenPlaybackSources>,
     ) -> Result<Self, RenderError> {
         Self::prepare_with_frozen_in_mode(
             document, rate, inserts, racks, custom, policy, frozen, true,
@@ -373,7 +373,7 @@ impl HostedOfflineRenderer {
         ),
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = crate::FrozenPlaybackSource>,
+        frozen: impl Into<crate::FrozenPlaybackSources>,
         offline_mode: bool,
     ) -> Result<Self, RenderError> {
         let (rack_effects, rack_instruments) = racks;
