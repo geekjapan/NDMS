@@ -395,12 +395,21 @@ fn compare_chord_edit(routed: bool, retune: bool) {
     }
     let edited = chord(json!(updated), routed);
     let reference = chord(json!(reference), routed);
+    compare_note_edit(base, edited, reference, retune);
+}
+
+fn compare_note_edit(
+    base: ProjectDocument,
+    edited: ProjectDocument,
+    reference: ProjectDocument,
+    preview: bool,
+) {
     let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
     let mut plain = Renderer::prepare(&reference, RATE).unwrap();
     control.play();
-    let commit_block = if retune { 9 } else { 6 };
-    for block in 0..56 {
-        if block == 6 && retune {
+    let commit_block = if preview { 9 } else { 6 };
+    for block in 0..64 {
+        if block == 6 && preview {
             control
                 .preview_midi(FIRST, MidiPreview::prepare(&edited, RATE.into()).unwrap())
                 .unwrap();
@@ -493,4 +502,57 @@ fn editing_at_the_wrap_releases_the_outgoing_chord_and_preserves_live_input() {
             }
         }
     }
+}
+
+#[test]
+fn unisons_keep_their_own_expression_when_a_shorter_voice_is_deleted() {
+    let short = json!({"pitch":60,"start":0.0,"length":0.2,"mpe":{"bend":[0,3]}});
+    let long = json!({"pitch":60,"start":0.0,"length":0.5,"mpe":{"bend":[0,-2,0.4,0]}});
+    let other = json!({"pitch":60,"start":0.0,"channel":2,"length":0.25});
+    let base = chord(json!([short, long, other]), false);
+    let edited = chord(json!([other, long]), false);
+    let reference = chord(
+        json!([
+            {"pitch":60,"start":0.0,"length":0.125,"mpe":{"bend":[0,3]}},long,other
+        ]),
+        false,
+    );
+    compare_note_edit(base, edited, reference, false);
+}
+
+#[test]
+fn a_newly_audible_note_picks_up_its_bend_at_the_edit() {
+    let held = json!({"pitch":60,"start":0.0,"length":0.5});
+    let base = chord(json!([held]), false);
+    let edited = chord(
+        json!([
+            held,{"pitch":64,"start":0.0,"length":0.25,"mpe":{"bend":[0,5]}}
+        ]),
+        false,
+    );
+    let reference = chord(
+        json!([
+            held,{"pitch":64,"start":0.125,"length":0.125,"mpe":{"bend":[0,5]}}
+        ]),
+        false,
+    );
+    compare_note_edit(base, edited, reference, false);
+}
+
+#[test]
+fn shifting_4096_held_ids_keeps_their_sound_and_frees_a_slot_for_an_overlapping_unison() {
+    let mut notes: Vec<_> = (0..4096)
+        .map(|n| {
+            json!({
+                "pitch":48+n%16, "channel":1+(n/16)%16, "start":0, "length":0.375
+            })
+        })
+        .collect();
+    let base = chord(json!(notes), false);
+    let extra = json!({"pitch":48,"start":0.15,"length":0.125});
+    notes.push(extra);
+    let reference = chord(json!(notes), false);
+    notes.rotate_right(1);
+    let edited = chord(json!(notes), false);
+    compare_note_edit(base, edited, reference, false);
 }
