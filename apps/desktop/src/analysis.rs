@@ -6,6 +6,7 @@ mod clip_midi;
 mod clip_stems;
 mod jobs;
 mod mcp;
+mod models;
 mod sharing;
 pub(crate) use {
     clip::ClipAnalysis,

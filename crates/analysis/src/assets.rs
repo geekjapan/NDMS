@@ -39,18 +39,32 @@ pub struct Pin<'a> {
 }
 
 #[cfg(feature = "onnx")]
-pub(crate) const E5_MODEL: Pin<'static> = Pin {
+pub const E5_MODEL: Pin<'static> = Pin {
     name: "model_quantized.onnx",
     bytes: 118_308_185,
     sha256: "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
 };
 
 #[cfg(feature = "onnx")]
-pub(crate) const E5_TOKENIZER: Pin<'static> = Pin {
+pub const E5_TOKENIZER: Pin<'static> = Pin {
     name: "tokenizer.json",
     bytes: 17_082_730,
     sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
 };
+
+#[cfg(feature = "onnx")]
+pub const RUNTIME_NOTICES: [Pin<'static>; 2] = [
+    Pin {
+        name: "license.txt",
+        bytes: 1094,
+        sha256: "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+    },
+    Pin {
+        name: "third-party-notices.txt",
+        bytes: 333022,
+        sha256: "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6",
+    },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimePin {
@@ -145,6 +159,15 @@ pub fn availability(
         Err(AnalysisError::Asset(status)) => Ok(status),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(feature = "onnx")]
+pub fn verified_asset(
+    path: &Path,
+    pin: Pin<'_>,
+    job: &mut Job<'_>,
+) -> Result<Vec<u8>, AnalysisError> {
+    checked_bytes(path, pin, true, job)
 }
 
 pub(crate) fn checked_bytes(
