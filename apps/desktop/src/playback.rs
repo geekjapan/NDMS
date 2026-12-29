@@ -29,6 +29,8 @@ pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
+#[cfg(test)]
+pub(crate) use remote::preview_mix;
 mod routing_edit;
 #[cfg(all(test, target_os = "linux"))]
 mod sample_rate_tests;

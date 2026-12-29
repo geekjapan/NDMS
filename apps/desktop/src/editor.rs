@@ -240,10 +240,18 @@ enum NoteDragKind {
     },
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AutomationChange {
+    Range(f64),
+    Point { beat: f64, value: f64 },
+    Bend(f64),
+}
+
 pub(crate) struct AutomationPreview {
     pub(crate) gesture: (egui::Id, u64),
-    pub(crate) shift: f64,
+    pub(crate) change: AutomationChange,
     pub(crate) target: ndms_session::AutomationTarget,
+    pub(crate) device_lane: Option<(ndms_engine::NodeId, usize)>,
     pub(crate) commands: Vec<Command>,
 }
 

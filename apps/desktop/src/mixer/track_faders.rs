@@ -8,10 +8,33 @@ use eframe::egui::accesskit::{Action, ActionData};
 
 use ndms_engine::{MixTarget, MixerAutomation, NodeId, prepare_mixer_automation};
 use ndms_project::ProjectDocument;
+use ndms_remote::Fader;
 
 use super::*;
 use crate::control_automation::Control;
 use ndms_session::{AutomationLaneKey, AutomationTarget};
+
+const TOUCH: &str = "mixer-strip-touch";
+
+pub(super) fn take_touch(ctx: &egui::Context, stamp: Stamp) -> Option<(Fader, f64)> {
+    ctx.data_mut(|data| data.remove_temp::<Option<(Stamp, Fader, f64)>>(Id::new(TOUCH)))
+        .flatten()
+        .filter(|(owner, ..)| *owner == stamp)
+        .map(|(_, fader, value)| (fader, value))
+}
+
+pub(super) fn automated(
+    session: &ProjectSession,
+    track: Option<TrackId>,
+    key: AutomationLaneKey,
+) -> bool {
+    matches!(
+        crate::control_automation::lane_status(session, track, |lane| {
+            AutomationLaneKey::from_lane(lane) == Some(key)
+        }),
+        Some((Some(_), None))
+    )
+}
 
 pub(super) struct Values {
     pub(super) gain: f64,
@@ -121,6 +144,40 @@ impl Target {
             Self::Pan => Command::SetPan { track, value },
         }
     }
+
+    fn touch(
+        self,
+        ui: &Ui,
+        response: &egui::Response,
+        session: &ProjectSession,
+        track: TrackId,
+        preview: Option<Drag>,
+        value: f64,
+    ) -> Option<f64> {
+        if (!response.drag_started() && preview.is_none())
+            || ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape))
+        {
+            return None;
+        }
+        let stamp = session.stamp();
+        let released = response.drag_stopped_by(egui::PointerButton::Primary)
+            && ui.input(|input| input.pointer.primary_released());
+        if !value.is_finite() || (!released && !response.dragged_by(egui::PointerButton::Primary)) {
+            return None;
+        }
+        crate::record::parameters::touch(ui.ctx(), stamp, self.command(track, value), released);
+        if !released {
+            let fader = match self {
+                Self::Gain => Fader::Volume(track),
+                Self::Pan => Fader::Pan(track),
+            };
+            ui.data_mut(|data| data.insert_temp(Id::new(TOUCH), Some((stamp, fader, value))));
+            return None;
+        }
+        (preview?.start == value
+            && automated(session, Some(track), self.automation(session, track).key))
+        .then_some(value)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -164,14 +221,7 @@ pub(super) fn slider(
     let rail = project_focus(ui, rail);
     let field = project_focus(ui, field);
     let response = rail.union(field);
-    if let Some((value, released)) = pointer_touch(ui, &response, value, start) {
-        crate::record::parameters::touch(
-            ui.ctx(),
-            stamp,
-            target.command(track.id, value),
-            released,
-        );
-    }
+    let takeover = target.touch(ui, &response, session, track.id, preview, value);
     if let Some(value) = edited(
         ui,
         key,
@@ -182,7 +232,9 @@ pub(super) fn slider(
         if reset { default } else { value },
         reset,
         pointer_edit,
-    ) {
+    )
+    .or(takeover)
+    {
         input.commands.push(target.command(track.id, value));
     }
 }
@@ -266,7 +318,9 @@ pub(super) fn compact_gain(
         });
         let offset = f64::from(delta * 66.0 / area.height() / if fine { 10.0 } else { 1.0 });
         let db = (20.0 * start.log10()).max(-60.0) + offset;
-        value = if db <= -60.0 {
+        value = if delta == 0.0 {
+            start
+        } else if db <= -60.0 {
             0.0
         } else {
             10.0_f64.powf(db / 20.0).min(1.5)
@@ -389,14 +443,7 @@ pub(super) fn compact_gain(
         return;
     }
     let response = response.union(field);
-    if let Some((value, released)) = pointer_touch(ui, &response, value, start) {
-        crate::record::parameters::touch(
-            ui.ctx(),
-            stamp,
-            target.command(track.id, value),
-            released,
-        );
-    }
+    let takeover = target.touch(ui, &response, session, track.id, preview, value);
     if let Some(value) = edited(
         ui,
         key,
@@ -407,7 +454,9 @@ pub(super) fn compact_gain(
         value,
         reset,
         pointer_edit,
-    ) {
+    )
+    .or(takeover)
+    {
         input.commands.push(target.command(track.id, value));
     }
 }
