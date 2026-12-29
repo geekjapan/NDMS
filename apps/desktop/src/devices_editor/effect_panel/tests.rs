@@ -930,6 +930,15 @@ fn type_graph(
     at: impl FnOnce(Rect) -> Pos2,
     entries: &[(&str, usize, f64)],
 ) {
+    type_graph_at(kind, tab, |output| at(plot(output)), entries)
+}
+
+fn type_graph_at(
+    kind: u32,
+    tab: Option<&str>,
+    at: impl FnOnce(&FullOutput) -> Pos2,
+    entries: &[(&str, usize, f64)],
+) {
     let ctx = editor::test_context();
     let mut song = session(kind);
     let initial = song.document().manifest().clone();
@@ -938,7 +947,7 @@ fn type_graph(
         let at = editor::text_position(&draw(&song, vec![]).0.shapes, label);
         draw(&song, click(at, PointerButton::Primary, Modifiers::NONE));
     }
-    let at = at(plot(&draw(&song, vec![]).0));
+    let at = at(&draw(&song, vec![]).0);
     let edits = draw(&song, click(at, PointerButton::Primary, Modifiers::ALT)).1;
     assert!(edits.is_empty(), "kind {kind} {edits:?}");
     for (i, &(text, index, expected)) in entries.iter().enumerate() {
@@ -1107,4 +1116,26 @@ fn f2014_vocoder_edges_take_frequencies_at_the_markers() {
         |r| egui::pos2(egui::lerp(r.x_range(), fraction(80.) as f32), r.center().y),
         &[("200 Hz", 1, 10f64.log(50.)), ("5 kHz", 2, 2.5f64.log(10.))],
     );
+}
+
+#[test]
+fn f2014_eq_band_enters_frequency_gain_and_q_in_band_order() {
+    for (kind, hz, base) in [(0, 300_f64, 10), (13, 120., 10)] {
+        type_graph(
+            kind,
+            None,
+            |r| {
+                let x = egui::lerp(
+                    (r.left() + 8.)..=(r.right() - 8.),
+                    (hz / 20.).log10() as f32 / 3.,
+                );
+                egui::pos2(x, r.center().y - 6.5)
+            },
+            &[
+                ("1.2 kHz", base + 2, 1200.),
+                ("-7 dB", base + 3, -7.),
+                ("2.75", base + 4, 2.75),
+            ],
+        );
+    }
 }
