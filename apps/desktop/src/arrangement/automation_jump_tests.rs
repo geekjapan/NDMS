@@ -200,7 +200,10 @@ fn automation_bend_hits_the_rendered_curve_including_utility_steps() {
                     });
                 },
             );
-            (output, result.commands)
+            let preview = arrangement
+                .automation_preview(session.stamp())
+                .map(|preview| preview.commands.clone());
+            (output, result.commands, preview)
         };
         let output = frame(&session, vec![], Modifiers::NONE).0;
         let points: Vec<_> = output
@@ -237,11 +240,9 @@ fn automation_bend_hits_the_rendered_curve_including_utility_steps() {
                 vec![Event::PointerMoved(start), button(start, true)],
                 Modifiers::ALT,
             );
-            assert!(
-                frame(&session, vec![Event::PointerMoved(end)], Modifiers::ALT)
-                    .1
-                    .is_empty()
-            );
+            let (_, changes, preview) =
+                frame(&session, vec![Event::PointerMoved(end)], Modifiers::ALT);
+            assert!(changes.is_empty());
             if cancel {
                 frame(
                     &session,
@@ -255,7 +256,14 @@ fn automation_bend_hits_the_rendered_curve_including_utility_steps() {
                     Modifiers::NONE,
                 );
             }
-            frame(&session, vec![button(end, false)], Modifiers::NONE).1
+            let (_, changes, after) = frame(&session, vec![button(end, false)], Modifiers::NONE);
+            assert!(after.is_none());
+            if cancel {
+                assert!(preview.is_some());
+            } else {
+                assert_eq!(preview.unwrap_or_default(), changes);
+            }
+            changes
         };
         let off = pos2(mid.x - 36., right.y + 4.);
         assert!(bend(off, mid, false).is_empty());

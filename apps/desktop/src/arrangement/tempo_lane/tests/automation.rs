@@ -581,3 +581,44 @@ fn f1020_tempo_duplicate_keeps_a_step_and_its_boundary_curve() {
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(ui.tempo_points(), original);
 }
+
+#[test]
+fn breakpoint_wins_over_segment_and_drag_stays_between_neighbours() {
+    let mut ui = panel();
+    let canvas = rect(&ui.frame(vec![], Modifiers::NONE), "Keys automation · Pan");
+    let left = at(canvas, 4., -0.5);
+    let free = at(canvas, 5.125, 0.5);
+    ui.drag(left, free, Modifiers::ALT);
+    assert_eq!(points(&ui)[0]["beat"], 5.125);
+    assert!(points(&ui)[0]["curve"].as_f64().unwrap_or_default().abs() < 1e-9);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.frame(
+        vec![
+            Event::PointerMoved(left),
+            pointer(left, PointerButton::Primary, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+    );
+    ui.frame(vec![Event::PointerMoved(free)], Modifiers::SHIFT);
+    ui.frame(
+        vec![pointer(
+            free,
+            PointerButton::Primary,
+            false,
+            Modifiers::SHIFT,
+        )],
+        Modifiers::SHIFT,
+    );
+    assert_eq!(points(&ui)[0]["beat"], 5.);
+    assert!((points(&ui)[0]["value"].as_f64().unwrap() + 0.25).abs() < 1e-6);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.drag(left, at(canvas, 9., -0.25), Modifiers::NONE);
+    assert!(points(&ui)[0]["beat"].as_f64().unwrap() < 8.);
+    assert_eq!(points(&ui)[1]["beat"], 8.);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.click(left, PointerButton::Secondary);
+    assert_eq!(points(&ui).len(), 1);
+    assert_eq!(points(&ui)[0]["beat"], 8.);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(points(&ui).len(), 2);
+}

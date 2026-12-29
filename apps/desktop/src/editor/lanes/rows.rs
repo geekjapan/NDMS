@@ -45,6 +45,7 @@ struct Row {
     hosted: Option<HostedFocus>,
     edit: Lanes,
     drag: Option<Drag>,
+    bend_preview: Option<AutomationPreview>,
     visible: bool,
     selection_target: Option<AutomationTarget>,
     paste_beat: Option<f64>,
@@ -66,7 +67,7 @@ struct Control {
 #[derive(Clone, Copy)]
 enum Drag {
     Point(usize),
-    Bend(usize),
+    Bend { index: usize, started: u64 },
 }
 
 struct Owner<'a> {
@@ -499,6 +500,7 @@ impl Row {
 
     fn clear_drag(&mut self) {
         self.drag = None;
+        self.bend_preview = None;
         self.edit.cancel_range_gesture();
     }
 }
@@ -587,9 +589,14 @@ impl ArrangementLanes {
     }
 
     pub(crate) fn preview(&self, stamp: Stamp) -> Option<&AutomationPreview> {
-        self.rows
-            .values()
-            .find_map(|row| row.edit.automation_preview(stamp))
+        if self.stamp != Some(stamp) {
+            return None;
+        }
+        self.rows.values().find_map(|row| {
+            row.bend_preview
+                .as_ref()
+                .or_else(|| row.edit.automation_preview(stamp))
+        })
     }
 
     pub(crate) fn picker(
@@ -783,28 +790,19 @@ impl ArrangementLanes {
         }
         let overridden = owner.override_index(|lane| owner.lane_key(lane) == Some(key));
         let mut context_action = None;
-        if response.secondary_clicked()
-            && let Some((control, points)) = &data
-            && let Some(pointer) = response.interact_pointer_pos()
-            && let Some(index) = (segment::Plot {
-                scale,
-                rect: rect.shrink2(vec2(0., 4.)),
-                lane: control.lane,
-            })
-            .hit(points, pointer)
-        {
-            let left = points[index];
-            if left.curve != 0. {
-                out.push(Command::SetAutomationPoint {
-                    target: control.lane.target,
-                    beat: left.time,
-                    point: Some(AutomationPoint {
-                        value: left.value,
-                        curve: 0.,
-                    }),
+        let handled = response.secondary_clicked()
+            && response
+                .interact_pointer_pos()
+                .zip(data.as_ref())
+                .is_some_and(|(pointer, (control, points))| {
+                    segment::Plot {
+                        scale,
+                        rect: rect.shrink2(vec2(0., 4.)),
+                        lane: control.lane,
+                    }
+                    .secondary_click(points, pointer, out)
                 });
-            }
-        } else {
+        if !handled {
             if response.secondary_clicked() {
                 row.paste_beat = response
                     .interact_pointer_pos()
@@ -937,6 +935,7 @@ impl Row {
         overridden: bool,
         out: &mut Vec<Command>,
     ) {
+        self.bend_preview = None;
         let area = response.rect;
         let segment::Plot { lane, rect, scale } = plot;
         if !rect.is_positive() {
@@ -944,8 +943,12 @@ impl Row {
         }
         let [lo, hi] = lane.range;
         let pos = |p: Point| plot.pos(p);
-        let value = |p: Pos2| {
+        let value = |p: Pos2, fine_from: Option<f64>| {
             let mut t = f64::from((rect.bottom() - p.y) / rect.height()).clamp(0., 1.);
+            if let Some(start) = fine_from {
+                let base = (start - lo) / (hi - lo);
+                t = base + (t - base) * 0.25;
+            }
             if lane.levels > 1 {
                 let steps = f64::from(lane.levels - 1);
                 t = (t * steps).round() / steps;
@@ -955,7 +958,14 @@ impl Row {
         let bypass = ui.input(|i| i.modifiers.alt);
         let beat = |p: Pos2| {
             let beat = scale.beat(p.x).max(0.);
-            if bypass { beat } else { grid.snap(beat) }
+            // Pedal switches retain their event timing, including sub-grid taps.
+            if lane.holds_between_points() {
+                (beat * 1024.).round() / 1024.
+            } else if bypass {
+                beat
+            } else {
+                grid.snap(beat)
+            }
         };
         let band = |[start, end]: [f64; 2]| {
             Rect::from_min_max(
@@ -974,17 +984,7 @@ impl Row {
                 Rect::from_two_pos(a, b).expand(7.).contains(p)
             })
         };
-        let near = |p: Pos2| {
-            points
-                .iter()
-                .enumerate()
-                .filter_map(|(i, point)| {
-                    let distance = pos(*point).distance_sq(p);
-                    (distance <= 49.).then_some((i, distance))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i)
-        };
+        let near = |p| plot.point_at(points, p);
 
         let mut painter = ui.painter().with_clip_rect(area);
         if overridden {
@@ -1059,7 +1059,7 @@ impl Row {
                 let index = near(p);
                 let time = index.map_or_else(|| beat(p), |i| points[i].time);
                 let point = index.is_none().then(|| AutomationPoint {
-                    value: value(p),
+                    value: value(p, None),
                     curve: 0.,
                 });
                 if !on_jump(p)
@@ -1080,7 +1080,10 @@ impl Row {
                 } else if let Some(index) = near(press) {
                     Some(Drag::Point(index))
                 } else if bend {
-                    plot.hit(points, press).map(Drag::Bend)
+                    plot.hit(points, press).map(|index| Drag::Bend {
+                        index,
+                        started: ui.ctx().cumulative_frame_nr(),
+                    })
                 } else {
                     None
                 };
@@ -1094,25 +1097,44 @@ impl Row {
                 let edited = view.to_mut();
                 match drag {
                     Drag::Point(index) => {
-                        let time = beat(p);
-                        if time.is_finite()
-                            && !points
-                                .iter()
-                                .enumerate()
-                                .any(|(i, point)| i != index && point.time == time)
-                        {
-                            edited[index].time = time;
+                        // Beat-addressed changes cannot merge two points. Stop on the
+                        // last representable beat before a neighbour instead.
+                        let from = index
+                            .checked_sub(1)
+                            .map_or(0., |i| points[i].time.next_up());
+                        let to = points
+                            .get(index + 1)
+                            .map_or(f64::MAX, |pt| pt.time.next_down());
+                        if from <= to {
+                            edited[index].time = beat(p).clamp(from, to);
                         }
-                        edited[index].value = value(p);
-                        edited.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
+                        let fine = ui
+                            .input(|i| i.modifiers.shift)
+                            .then_some(points[index].value);
+                        edited[index].value = value(p, fine);
                     }
-                    Drag::Bend(index) => {
+                    Drag::Bend { index, started } => {
                         let a = points[index];
                         let b = points[index + 1];
                         let moved =
                             lo + f64::from((rect.bottom() - p.y) / rect.height()) * (hi - lo);
                         edited[index].curve = crate::arrangement::bend(a.value, b.value, moved);
                         highlighted = Some(index);
+                        if !released && edited[index].curve != a.curve {
+                            self.bend_preview = Some(AutomationPreview {
+                                gesture: (response.id, started),
+                                shift: edited[index].curve - a.curve,
+                                target: lane.target,
+                                commands: vec![Command::SetAutomationPoint {
+                                    target: lane.target,
+                                    beat: a.time,
+                                    point: Some(AutomationPoint {
+                                        value: a.value,
+                                        curve: edited[index].curve,
+                                    }),
+                                }],
+                            });
+                        }
                     }
                 }
                 if released {

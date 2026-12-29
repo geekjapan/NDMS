@@ -52,6 +52,48 @@ impl Plot<'_> {
         )
     }
 
+    pub fn point_at(self, points: &[Point], p: Pos2) -> Option<usize> {
+        points
+            .iter()
+            .enumerate()
+            .filter_map(|(i, point)| {
+                let distance = self.pos(*point).distance_sq(p);
+                (distance <= 49.).then_some((i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    pub fn secondary_click(self, points: &[Point], p: Pos2, out: &mut Vec<Command>) -> bool {
+        let target = self.lane.target;
+        if let Some(index) = self.point_at(points, p) {
+            let beat = points[index].time;
+            if !jump_beats(points).any(|time| time == beat) {
+                out.push(Command::SetAutomationPoint {
+                    target,
+                    beat,
+                    point: None,
+                });
+            }
+            return true;
+        }
+        let Some(index) = self.hit(points, p) else {
+            return false;
+        };
+        let left = points[index];
+        if left.curve != 0. {
+            out.push(Command::SetAutomationPoint {
+                target,
+                beat: left.time,
+                point: Some(AutomationPoint {
+                    value: left.value,
+                    curve: 0.,
+                }),
+            });
+        }
+        true
+    }
+
     pub fn hit(self, points: &[Point], p: Pos2) -> Option<usize> {
         if self.lane.holds_between_points() {
             return None;
