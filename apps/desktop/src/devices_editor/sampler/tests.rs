@@ -786,7 +786,7 @@ fn sampler_analyzes_selected_pcm_and_commits_slice_edits_once() {
     let (_, shapes) = h.waveform();
     card_test::text_position(&shapes, "Sensitivity");
     let start = card_test::text_position(&shapes, "55%");
-    let end = start + egui::vec2(80., 0.);
+    let end = start + egui::vec2(100., 0.);
     for events in [
         vec![Event::PointerMoved(start), button(start, true)],
         vec![Event::PointerMoved(end)],
@@ -864,15 +864,53 @@ fn sampler_detects_tempo_off_thread_and_discards_stale_results() {
 
 #[test]
 fn sampler_analyzes_each_trimmed_window_from_its_own_start() {
-    let sample = Sample::new(Arc::new(Audio {
+    let audio = Audio {
         sample_rate: 48000,
         frames: analysis_signal(),
-    }))
-    .unwrap();
-    assert_eq!(
-        sample.transient_cuts(11700, 96000),
-        vec![36000, 60000, 84000]
-    );
+    };
+    // Reference outputs from SamplerAnalysis.cs and AudioOnsets.cs at ea4778c2.
+    for (a, b, ordinary, sensitive, high_bpm) in [
+        (
+            0,
+            96000,
+            vec![12000, 36000, 60000, 84000],
+            vec![12000, 21360, 36000, 60000, 84000],
+            Some(150.),
+        ),
+        (
+            11700,
+            96000,
+            vec![36000, 60000, 84000],
+            vec![21300, 36000, 60000, 84000],
+            Some(120.),
+        ),
+        (21500, 23500, vec![], vec![21740], None),
+        (
+            12100,
+            63300,
+            vec![36000, 60000],
+            vec![21460, 36000, 60000],
+            Some(120.),
+        ),
+    ] {
+        for sensitivity in [1, 55, 100] {
+            let actual = source::transients(&audio, a, b, sensitivity);
+            let expected = if sensitivity == 100 {
+                &sensitive
+            } else {
+                &ordinary
+            };
+            assert_eq!(&actual, expected, "{a}..{b} at {sensitivity}%");
+            let bpm = if sensitivity == 100 {
+                high_bpm
+            } else if ordinary.is_empty() {
+                None
+            } else {
+                Some(120.)
+            };
+            assert_eq!(source::tempo(&actual, 48_000.), bpm);
+        }
+    }
 }
 
 #[test]
@@ -890,8 +928,14 @@ fn sampler_transient_cuts_detect_stereo_attacks_and_follow_playable_range() {
             .collect(),
     }))
     .unwrap();
-    assert_eq!(sample.transient_cuts(0, 12_000), vec![2800, 8300]);
-    assert_eq!(sample.transient_cuts(3000, 12_000), vec![8300]);
+    assert_eq!(
+        source::transients(&sample.audio, 0, 12_000, 55),
+        vec![2800, 8300]
+    );
+    assert_eq!(
+        source::transients(&sample.audio, 3000, 12_000, 55),
+        vec![8300]
+    );
 }
 
 #[test]

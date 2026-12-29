@@ -563,12 +563,20 @@ fn number(
 fn sample_page(
     ui: &mut Ui,
     chain: Chain<'_>,
-    sample: &Sample,
+    sample: &mut Sample,
     program: &mut SamplerProgram,
     controls: Controls<'_>,
     commands: &mut Vec<Command>,
     target: Target<'_>,
 ) {
+    let stamp = chain.session.stamp();
+    if let Some(job) = &sample.pending {
+        if job.matches(ui, stamp) {
+            ui.disable();
+        } else {
+            sample.pending = None;
+        }
+    }
     let tempo = chain.session.document().manifest()["transport"]["bpm"]
         .as_f64()
         .unwrap_or(120.0);
@@ -640,10 +648,9 @@ fn sample_page(
             }
         }
     });
-    controls.set_bounds(commands, bounds, next, n);
-
     controls.flag(ui, commands, "Reverse", 6);
-    slicing::show(ui, sample, program, next, next.0[..2] != bounds.0[..2]);
+    next = slicing::show(ui, stamp, sample, program, bounds, next);
+    controls.set_bounds(commands, bounds, next, n);
     if program.playback != SamplerPlayback::Repitch {
         warp_editor(ui, program, n, sample.rate(), tempo);
     }

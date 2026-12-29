@@ -56,7 +56,7 @@ impl Source {
         ctx: &Context,
         generation: u64,
         input: Input<'_>,
-    ) -> Option<Result<&Sample, &str>> {
+    ) -> Option<Result<&mut Sample, &str>> {
         if let Some((_, receiver)) = &self.pending {
             let result = match receiver.try_recv() {
                 Ok(result) => Some(result),
@@ -82,8 +82,8 @@ impl Source {
             }
             return self
                 .current
-                .as_ref()
-                .map(|(_, result)| result.as_ref().map_err(String::as_str));
+                .as_mut()
+                .map(|(_, result)| result.as_mut().map_err(|err| err.as_str()));
         }
         self.current = None;
         if self.pending.is_none() {
@@ -117,16 +117,16 @@ impl Source {
             }
         }
         self.current
-            .as_ref()
-            .map(|(_, result)| result.as_ref().map_err(String::as_str))
+            .as_mut()
+            .map(|(_, result)| result.as_mut().map_err(|err| err.as_str()))
     }
 }
 
 pub(super) struct Sample {
-    audio: Arc<Audio>,
+    pub(super) audio: Arc<Audio>,
     peaks: Vec<Vec<[f32; 2]>>,
     zeros: Vec<u32>,
-    transients: Vec<usize>,
+    pub(super) pending: Option<super::slicing::Pending>,
     pub(super) trim: Option<[usize; 2]>,
 }
 
@@ -215,12 +215,11 @@ impl Sample {
         } else {
             None
         };
-        let transients = transients(&audio);
         Ok(Self {
             audio,
             peaks,
             zeros,
-            transients,
+            pending: None,
             trim,
         })
     }
@@ -248,17 +247,6 @@ impl Sample {
             .filter(|frame| bounds.contains(frame))
             .min_by_key(|frame| frame.abs_diff(target))
             .unwrap_or(target)
-    }
-
-    pub(super) fn transient_cuts(&self, start: usize, end: usize) -> Vec<i64> {
-        self.transients
-            .iter()
-            .copied()
-            .skip_while(|&frame| frame <= start)
-            .take_while(|&frame| frame < end)
-            .take(63)
-            .map(|frame| frame as i64)
-            .collect()
     }
 
     pub(super) fn peaks(&self, start: usize, end: usize) -> [f32; 2] {
@@ -296,71 +284,92 @@ fn extent(values: &[[f32; 2]]) -> [f32; 2] {
     })
 }
 
-// Nota's time-domain detector compares 20 ms log-energy windows using a 5 ms
-// hop, then locates the first sample of each attack. The loader runs it once.
-fn transients(audio: &Audio) -> Vec<usize> {
+// AudioOnsets.Detect + SamplerAnalysis.Transients at ea4778c2. Windows and
+// the refractory gap are relative to the selected PCM, not the whole source.
+pub(super) fn transients(audio: &Audio, start: usize, end: usize, sensitivity: u8) -> Vec<i64> {
+    let frames = &audio.frames[start..end];
     let rate = f64::from(audio.sample_rate);
-    let hop = ((rate * 0.005) as usize).max(16);
+    let hop = ((rate * 0.005) as usize).max(1);
     let width = ((rate * 0.020) as usize).max(hop);
-    if audio.frames.len() < width.saturating_add(3 * hop) {
-        return Vec::new();
+    let count = frames.len().saturating_sub(width) / hop;
+    let amplitude = |[l, r]: &[f32; 2]| l.abs().max(r.abs());
+    let search = ((rate * 0.025).round_ties_even() as usize).max(1);
+    let refine = |early: usize| {
+        let neighborhood = &frames[early..(early + search + 1).min(frames.len())];
+        let peak = neighborhood.iter().map(amplitude).fold(0., f32::max);
+        if peak < 1e-5 {
+            return None;
+        }
+        let offset = neighborhood
+            .iter()
+            .position(|frame| amplitude(frame) >= 0.12 * peak)?;
+        (early + offset > 0).then_some((start + early + offset) as i64)
+    };
+    if count <= 2 {
+        return refine(0).into_iter().collect();
     }
-    let amplitude = |[left, right]: [f32; 2]| f64::from(left.abs().max(right.abs()));
-    let power = |frame| amplitude(frame).powi(2);
-    let mut energy = audio.frames[..width]
-        .iter()
-        .copied()
-        .map(power)
-        .sum::<f64>();
-    let mut previous = (1e-9 + energy / width as f64).ln();
-    let mut flux = vec![0.0];
-    for start in (hop..=audio.frames.len() - width).step_by(hop) {
-        let offset = start + width - hop;
-        let old = audio.frames[start - hop..start]
+    let mut previous = 0.;
+    let mut flux = Vec::with_capacity(count);
+    for i in 0..count {
+        let energy: f64 = frames[i * hop..i * hop + width]
             .iter()
-            .copied()
-            .map(power)
-            .sum::<f64>();
-        let new = audio.frames[offset..offset + hop]
-            .iter()
-            .copied()
-            .map(power)
-            .sum::<f64>();
-        energy = (energy - old + new).max(0.0);
+            .map(|frame| f64::from(amplitude(frame)).powi(2))
+            .sum();
         let envelope = (1e-9 + energy / width as f64).ln();
-        flux.push((envelope - previous).max(0.0));
+        flux.push(if i == 0 {
+            0.
+        } else {
+            (envelope - previous).max(0.)
+        });
         previous = envelope;
     }
-    let mean_radius = ((0.120 * rate / hop as f64) as usize).max(3);
-    let gap = ((0.050 * rate) as usize).max(hop);
-    let search = ((0.025 * rate).round() as usize).max(1);
-    let mut transients = Vec::new();
-    for i in 1..flux.len() - 1 {
-        let early = i * hop;
-        if flux[i] < flux[i - 1]
-            || flux[i] <= flux[i + 1]
-            || transients.last().is_some_and(|&frame| early < frame + gap)
-        {
+    let radius = ((0.120 * rate / hop as f64) as usize).max(3);
+    let gap = ((0.050 * rate / hop as f64) as usize).max(1);
+    let margin = 0.75 - 0.69 * (f64::from(sensitivity) / 100.);
+    let mut next = 1;
+    let mut cuts = Vec::new();
+    for i in 1..count - 1 {
+        if i < next || flux[i] < flux[i - 1] || flux[i] <= flux[i + 1] {
             continue;
         }
-        let local = &flux[i.saturating_sub(mean_radius)..=(i + mean_radius).min(flux.len() - 1)];
-        if flux[i] <= local.iter().sum::<f64>() / local.len() as f64 + (0.75 - 0.69 * 0.55) {
-            continue;
-        }
-        let neighborhood = &audio.frames[early..(early + search + 1).min(audio.frames.len())];
-        let peak = neighborhood
-            .iter()
-            .copied()
-            .map(amplitude)
-            .fold(0.0, f64::max);
-        if peak >= 1e-5
-            && let Some(offset) = neighborhood
-                .iter()
-                .copied()
-                .position(|frame| amplitude(frame) >= peak * 0.12)
-        {
-            transients.push(early + offset);
+        let local = &flux[i.saturating_sub(radius)..=(i + radius).min(count - 1)];
+        if flux[i] > local.iter().sum::<f64>() / local.len() as f64 + margin {
+            next = i + gap;
+            if let Some(frame) = refine(i * hop)
+                && cuts.last().is_none_or(|&last| frame > last)
+            {
+                cuts.push(frame);
+            }
         }
     }
-    transients
+    cuts
+}
+
+pub(super) fn tempo(onsets: &[i64], rate: f64) -> Option<f64> {
+    if onsets.len() < 2 {
+        return None;
+    }
+    let mut best = 0.;
+    let mut best_score = 0.;
+    for bpm in 60..=180 {
+        let bpm = f64::from(bpm);
+        let period = 60. * rate / bpm;
+        let mut score = 0.;
+        for &[a, b] in onsets.array_windows() {
+            let beats = (b - a) as f64 / period;
+            let division = (beats * 4.).round_ties_even().max(1.) * 0.25;
+            let weight = if matches!(division, 0.5 | 1.) {
+                1.
+            } else {
+                0.55
+            };
+            score += (1. - (division - beats).abs() * 16.).max(0.) * weight;
+        }
+        score *= 1. - (120. - bpm).abs() / 400.;
+        if score > best_score {
+            best_score = score;
+            best = bpm;
+        }
+    }
+    (best_score >= (onsets.len() - 1) as f64 * 0.4).then_some(best)
 }
