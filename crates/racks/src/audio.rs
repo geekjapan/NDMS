@@ -1061,3 +1061,6 @@ impl Processor for AudioRack {
         self.tail
     }
 }
+
+#[cfg(test)]
+mod tests;
