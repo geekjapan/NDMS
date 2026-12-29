@@ -2,6 +2,7 @@
 // MIDI wire behavior follows Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_engine::{ExpressionDimension, ExternalMidiEvent, MidiEventKind, PedalRoutes};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 struct Member {
@@ -11,6 +12,7 @@ struct Member {
 
 pub(super) struct Voices {
     pub(super) fixed: Option<u8>,
+    notes: BTreeMap<(u64, u8), u8>,
     held: [[u8; 128]; 16],
     pedals: [u8; 16],
     pedal_routes: [PedalRoutes; 2],
@@ -21,6 +23,7 @@ impl Voices {
     pub(super) fn new(channel: u8) -> Self {
         Self {
             fixed: channel.checked_sub(1),
+            notes: BTreeMap::new(),
             held: [[0; 128]; 16],
             pedals: [0; 16],
             pedal_routes: Default::default(),
@@ -75,6 +78,8 @@ impl Voices {
                 velocity,
             } if pitch < 128 && velocity > 0.0 => {
                 let channel = if let Some(channel) = self.fixed {
+                    let count = self.notes.entry((note_id, pitch)).or_default();
+                    *count = count.saturating_add(1);
                     channel
                 } else {
                     let available = !(occupied | self.members());
@@ -114,6 +119,15 @@ impl Voices {
                 pitch,
                 velocity,
             } if pitch < 128 => {
+                if self.fixed.is_some() {
+                    let Some(count) = self.notes.get_mut(&(note_id, pitch)) else {
+                        return true;
+                    };
+                    *count -= 1;
+                    if *count == 0 {
+                        self.notes.remove(&(note_id, pitch));
+                    }
+                }
                 let ch = match self
                     .fixed
                     .or_else(|| note_channel(note_id).map(|ch| ch as u8))
@@ -197,6 +211,7 @@ impl Voices {
                         return self.release(send);
                     }
                     self.held[ch].fill(0);
+                    self.notes.clear();
                 }
             }
             _ => {}
@@ -224,11 +239,12 @@ impl Voices {
             }
         }
         self.mpe.fill(None);
+        self.notes.clear();
         self.pedal_routes.fill(PedalRoutes::default());
         true
     }
 }
 
-fn word(status: u8, first: u8, second: u8) -> u32 {
+pub(super) fn word(status: u8, first: u8, second: u8) -> u32 {
     0x2000_0000 | u32::from(status) << 16 | u32::from(first & 127) << 8 | u32::from(second & 127)
 }

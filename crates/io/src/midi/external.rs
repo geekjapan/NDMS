@@ -4,21 +4,26 @@
 mod voices;
 
 use std::{
+    collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use ndms_engine::{ExternalMidiClock, ExternalMidiEvent, ExternalMidiOutput};
+use ndms_engine::{
+    ExternalMidiClock, ExternalMidiEvent, ExternalMidiLive, ExternalMidiOutput, MidiEventKind,
+    Renderer,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::{MidiEvent, MidiOutput};
 use voices::Voices;
 
 const IDLE: Duration = Duration::from_millis(1);
+const PROBE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 struct Timed {
@@ -32,141 +37,230 @@ struct Gate {
     enabled: AtomicBool,
     stop: AtomicBool,
     failed: AtomicBool,
+    replacement: Mutex<Option<Vec<Route>>>,
+}
+
+#[derive(Default)]
+struct Status {
+    epoch: AtomicU64,
+    dropped: AtomicU64,
 }
 
 struct Source {
     queue: Producer<Timed>,
-    epoch: Arc<AtomicU64>,
+    status: Arc<Status>,
     gate: Arc<Gate>,
+    clock: Arc<ExternalMidiClock>,
 }
 
-impl ExternalMidiOutput for Source {
-    fn submit(&mut self, events: &[ExternalMidiEvent], sample_rate: f64) {
-        if events.is_empty()
-            || !(sample_rate > 0.0 && sample_rate <= f64::from(u32::MAX))
-            || !self.gate.enabled.load(Acquire)
-            || self.gate.stop.load(Relaxed)
-            || self.gate.failed.load(Relaxed)
-        {
+impl Source {
+    fn enqueue(&mut self, events: &[ExternalMidiEvent], due: impl Fn(u32) -> Instant) {
+        if events.is_empty() || !self.gate.enabled.load(Acquire) || self.gate.stop.load(Relaxed) {
             return;
         }
-        let start = Instant::now();
-        let epoch = self.epoch.load(Acquire);
-        for &event in events {
-            let due = start + ExternalMidiClock::event_delay(event.frame_offset, sample_rate);
+        let epoch = self.status.epoch.load(Acquire);
+        if self.gate.failed.load(Acquire) {
+            self.status.dropped.fetch_add(events.len() as u64, Relaxed);
+            return;
+        }
+        for (i, &event) in events.iter().enumerate() {
+            let due = due(event.frame_offset);
             if self.queue.push(Timed { epoch, due, event }).is_err() {
-                // Missing a release must not leave an already sounding note running.
+                self.status
+                    .dropped
+                    .fetch_add((events.len() - i) as u64, Relaxed);
                 self.flush();
                 break;
             }
         }
     }
+}
+
+impl ExternalMidiOutput for Source {
+    fn submit(&mut self, events: &[ExternalMidiEvent], sample_rate: f64) {
+        if !(sample_rate > 0.0 && sample_rate <= f64::from(u32::MAX)) {
+            return;
+        }
+        let start = Instant::now();
+        self.enqueue(events, |offset| {
+            start + ExternalMidiClock::event_delay(offset, sample_rate)
+        });
+    }
+
+    fn submit_at(
+        &mut self,
+        events: &[ExternalMidiEvent],
+        rate: f64,
+        start: u64,
+        _: ExternalMidiLive<'_>,
+    ) {
+        if !events.is_empty() {
+            let clock = self.clock.clone();
+            self.enqueue(events, |offset| {
+                clock.wall_due(start.saturating_add(u64::from(offset)), rate)
+            });
+        }
+    }
+
+    fn flush_at_loop_boundary(&mut self) {
+        let due = self.clock.wall_boundary();
+        self.enqueue(
+            &[ExternalMidiEvent {
+                frame_offset: 0,
+                track: 0,
+                role: 0,
+                channel: 0,
+                kind: MidiEventKind::AllNotesOff,
+            }],
+            |_| due,
+        );
+    }
 
     fn flush(&mut self) {
-        self.epoch.fetch_add(1, Release);
+        self.status.epoch.fetch_add(1, Release);
     }
 }
 
 struct Route {
     queue: Consumer<Timed>,
-    epoch: Arc<AtomicU64>,
+    status: Arc<Status>,
     seen: u64,
     pending: Option<Timed>,
     voices: Voices,
+    clock: Arc<ExternalMidiClock>,
 }
 
 impl Route {
-    fn next(&mut self, now: Instant) -> Option<Timed> {
+    fn next(&mut self, now: Instant) -> Option<(Instant, u8)> {
         for _ in 0..256 {
             let message = self.pending.take().or_else(|| self.queue.pop().ok())?;
             if self.seen != message.epoch {
+                if self.status.epoch.load(Acquire) == message.epoch {
+                    self.pending = Some(message);
+                    return None;
+                }
                 continue;
             }
-            if message.due > now {
-                self.pending = Some(message);
-                return None;
-            }
-            return Some(message);
+            self.pending = Some(message);
+            return (message.due <= now)
+                .then_some((message.due, message.event.kind.order_priority()));
         }
         None
     }
+}
 
-    fn release(&mut self, send: &mut impl FnMut(u32) -> bool) -> bool {
-        self.pending = None;
-        self.voices.release(send)
+/// A single destination owned and probed by the MIDI output thread.
+pub trait ExternalMidiPort {
+    fn present(&self) -> bool;
+    fn send(&mut self, word: u32) -> bool;
+}
+
+impl ExternalMidiPort for MidiOutput {
+    fn present(&self) -> bool {
+        self.is_present()
+    }
+
+    fn send(&mut self, word: u32) -> bool {
+        MidiEvent::new(0, &[word]).is_ok_and(|event| self.send(event).is_ok())
     }
 }
 
-/// Owns a worker for the exact output approved by the desktop owner.
 pub struct ExternalMidiSink {
     worker: Option<JoinHandle<()>>,
     gate: Arc<Gate>,
-    epochs: Vec<Arc<AtomicU64>>,
+    tracks: BTreeMap<usize, Arc<Status>>,
 }
 
 impl ExternalMidiSink {
+    pub fn open(id: i32) -> std::io::Result<Self> {
+        Self::with_port(move || MidiOutput::open(id).ok())
+    }
+
+    pub fn with_port<P: ExternalMidiPort>(
+        open: impl FnMut() -> Option<P> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let gate = Arc::new(Gate::default());
+        let worker_gate = gate.clone();
+        let worker = thread::Builder::new()
+            .name("ndms-midi-output".into())
+            .spawn(move || dispatch(&worker_gate, open))?;
+        Ok(Self {
+            worker: Some(worker),
+            gate,
+            tracks: BTreeMap::new(),
+        })
+    }
+
     pub fn start(
         id: i32,
-        renderer: &mut ndms_engine::Renderer,
+        renderer: &mut Renderer,
         routes: impl IntoIterator<Item = (usize, u8)>,
     ) -> std::io::Result<Option<Self>> {
-        let gate = Arc::new(Gate::default());
-        let mut epochs = Vec::new();
+        let mut sink = Self::open(id)?;
+        sink.attach(renderer, Arc::default(), routes);
+        Ok((!sink.tracks.is_empty()).then_some(sink))
+    }
+
+    pub fn attach(
+        &mut self,
+        renderer: &mut Renderer,
+        clock: Arc<ExternalMidiClock>,
+        routes: impl IntoIterator<Item = (usize, u8)>,
+    ) {
+        self.tracks.clear();
         let mut ready = Vec::new();
         for (track, channel) in routes
             .into_iter()
             .filter(|(_, channel)| *channel <= 16)
             .take(32)
         {
-            let epoch = Arc::new(AtomicU64::new(0));
+            let status = Arc::new(Status::default());
             let (queue, consumer) = RingBuffer::new(4096);
             let source = Source {
                 queue,
-                epoch: epoch.clone(),
-                gate: gate.clone(),
+                status: status.clone(),
+                gate: self.gate.clone(),
+                clock: clock.clone(),
             };
             if renderer.connect_external_midi(track, Box::new(source)) {
-                epochs.push(epoch.clone());
+                self.tracks.insert(track, status.clone());
                 ready.push(Route {
                     queue: consumer,
-                    epoch,
+                    status,
                     seen: 0,
                     pending: None,
                     voices: Voices::new(channel),
+                    clock: clock.clone(),
                 });
             }
         }
-        if ready.is_empty() {
-            return Ok(None);
+        if !ready.is_empty() {
+            renderer.bind_external_midi_clock(clock, true);
         }
-        let worker_gate = gate.clone();
-        let worker = thread::Builder::new()
-            .name("ndms-midi-output".into())
-            .spawn(move || {
-                dispatch(ready, &worker_gate, || {
-                    let mut port = MidiOutput::open(id).ok()?;
-                    Some(move |word| {
-                        MidiEvent::new(0, &[word]).is_ok_and(|event| port.send(event).is_ok())
-                    })
-                });
-            })?;
-        Ok(Some(Self {
-            worker: Some(worker),
-            gate,
-            epochs,
-        }))
+        *self.gate.replacement.lock().unwrap() = Some(ready);
+        self.worker.as_ref().unwrap().thread().unpark();
     }
 
     pub fn set_playing(&self, playing: bool) {
         if self.gate.enabled.swap(playing, AcqRel) && !playing {
-            for epoch in &self.epochs {
-                epoch.fetch_add(1, Release);
+            for status in self.tracks.values() {
+                status.epoch.fetch_add(1, Release);
             }
         }
     }
 
     pub fn failed(&self) -> bool {
         self.gate.failed.load(Acquire)
+    }
+
+    pub fn dropped(&self, track: usize) -> u64 {
+        self.tracks
+            .get(&track)
+            .map_or(0, |s| s.dropped.load(Relaxed))
+    }
+
+    pub fn attached(&self, track: usize) -> bool {
+        self.tracks.contains_key(&track)
     }
 }
 
@@ -180,66 +274,182 @@ impl Drop for ExternalMidiSink {
     }
 }
 
-fn dispatch<SendWord: FnMut(u32) -> bool>(
-    mut routes: Vec<Route>,
-    gate: &Gate,
-    open: impl FnOnce() -> Option<SendWord>,
-) {
-    let mut open = Some(open);
-    let mut output = None;
-    let mut configured = false;
-    // Member channels belong to the shared physical port. Fixed routes reserve their channel.
-    let fixed = routes
-        .iter()
-        .filter_map(|route| route.voices.fixed)
-        .fold(1_u16, |mask, channel| mask | (1 << channel));
-    let mut healthy = true;
-    while !gate.stop.load(Acquire) && healthy {
-        let now = Instant::now();
-        for index in 0..routes.len() {
+#[derive(Default)]
+struct Recovery {
+    releases: Vec<Voices>,
+    sustain: u16,
+    all_off: u16,
+}
+
+impl Recovery {
+    fn finish(&mut self, port: &mut impl ExternalMidiPort) -> bool {
+        for voices in &mut self.releases {
+            if !voices.release(&mut |word| port.send(word)) {
+                return false;
+            }
+        }
+        self.releases.clear();
+        for channel in 0..16 {
+            for (mask, cc) in [(&mut self.sustain, 64), (&mut self.all_off, 123)] {
+                let bit = 1 << channel;
+                if *mask & bit != 0 {
+                    if !port.send(voices::word(0xb0 | channel, cc, 0)) {
+                        return false;
+                    }
+                    *mask &= !bit;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct Device<P> {
+    output: Option<P>,
+    configured: bool,
+    used: u16,
+    probe: Instant,
+    recovery: Recovery,
+}
+
+impl<P: ExternalMidiPort> Device<P> {
+    fn disconnect(&mut self, gate: &Gate, routes: &mut [Route]) {
+        self.output = None;
+        self.configured = false;
+        self.probe = Instant::now() + PROBE;
+        if gate.failed.swap(true, AcqRel) {
+            return;
+        }
+        for route in routes {
+            let channel = route.voices.fixed.map_or(0, |fixed| fixed + 1);
+            self.recovery
+                .releases
+                .push(std::mem::replace(&mut route.voices, Voices::new(channel)));
+            route.pending = None;
+            route.status.epoch.fetch_add(1, Release);
+        }
+        self.recovery.sustain = self.used;
+        self.recovery.all_off = self.used;
+        self.used = 0;
+    }
+
+    fn maintain(
+        &mut self,
+        gate: &Gate,
+        routes: &mut [Route],
+        open: &mut impl FnMut() -> Option<P>,
+    ) {
+        if Instant::now() < self.probe {
+            return;
+        }
+        self.probe = Instant::now() + PROBE;
+        if gate.failed.load(Acquire) {
+            if let Some(mut port) = open()
+                && self.recovery.finish(&mut port)
+            {
+                self.output = Some(port);
+                gate.failed.store(false, Release);
+            }
+        } else if self.output.as_ref().is_some_and(|output| !output.present()) {
+            self.disconnect(gate, routes);
+        }
+    }
+
+    fn flush(&mut self, gate: &Gate, routes: &mut [Route], all: bool) {
+        for route in &mut *routes {
+            let epoch = route.status.epoch.load(Acquire);
+            if all || epoch != route.seen {
+                route.pending = route.pending.filter(|message| message.epoch == epoch);
+                route.seen = epoch;
+                if let Some(port) = &mut self.output
+                    && !route.voices.release(&mut |word| port.send(word))
+                {
+                    self.disconnect(gate, routes);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn drain(
+        &mut self,
+        gate: &Gate,
+        routes: &mut [Route],
+        fixed: u16,
+        open: &mut impl FnMut() -> Option<P>,
+    ) {
+        let Some(first) = routes.first() else { return };
+        let now = Instant::now().min(first.clock.wall_ready_through());
+        for _ in 0..256 {
+            if !gate.enabled.load(Acquire) || gate.stop.load(Acquire) || gate.failed.load(Acquire) {
+                return;
+            }
+            let Some((_, index)) = routes
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, r)| r.next(now).map(|due| (due, i)))
+                .min()
+            else {
+                return;
+            };
             let (before, group) = routes.split_at_mut(index);
             let (route, after) = group.split_first_mut().unwrap();
-            let epoch = route.epoch.load(Acquire);
-            if epoch != route.seen || !gate.enabled.load(Acquire) {
-                if let Some(send) = &mut output {
-                    healthy &= route.release(send);
-                }
-                route.seen = epoch;
+            let message = route.pending.take().unwrap();
+            if route.status.epoch.load(Acquire) != message.epoch {
+                return;
             }
-            for _ in 0..256 {
-                if !healthy || !gate.enabled.load(Acquire) || gate.stop.load(Acquire) {
-                    break;
-                }
-                let Some(message) = route.next(now) else {
-                    break;
-                };
-                if route.epoch.load(Acquire) != message.epoch {
-                    break;
-                }
-                if let Some(connect) = open.take() {
-                    output = connect();
-                }
-                let Some(send) = &mut output else {
-                    healthy = false;
-                    break;
-                };
-                let occupied = before
-                    .iter()
-                    .chain(after.iter())
-                    .fold(fixed, |mask, other| mask | other.voices.members());
-                healthy &= route
+            if self.output.is_none() {
+                self.output = open();
+            }
+            let occupied = before
+                .iter()
+                .chain(after.iter())
+                .fold(fixed, |mask, other| mask | other.voices.members());
+            let sent = self.output.as_mut().is_some_and(|port| {
+                route
                     .voices
-                    .deliver(message.event, occupied, &mut configured, send);
+                    .deliver(message.event, occupied, &mut self.configured, &mut |word| {
+                        if !port.send(word) {
+                            return false;
+                        }
+                        self.used |= 1 << ((word >> 16) & 15);
+                        true
+                    })
+            });
+            if !sent {
+                route.status.dropped.fetch_add(1, Relaxed);
+                self.disconnect(gate, routes);
+                return;
             }
         }
+    }
+}
+
+fn dispatch<P: ExternalMidiPort>(gate: &Gate, mut open: impl FnMut() -> Option<P>) {
+    let mut device = Device {
+        output: None,
+        configured: false,
+        used: 0,
+        probe: Instant::now(),
+        recovery: Recovery::default(),
+    };
+    let mut routes = Vec::new();
+    let mut fixed = 1;
+    while !gate.stop.load(Acquire) {
+        let next = gate.replacement.lock().unwrap().take();
+        device.flush(gate, &mut routes, next.is_some());
+        if let Some(next) = next {
+            routes = next;
+            fixed = routes
+                .iter()
+                .filter_map(|route| route.voices.fixed)
+                .fold(1, |mask, channel| mask | (1 << channel));
+        }
+        device.maintain(gate, &mut routes, &mut open);
+        device.drain(gate, &mut routes, fixed, &mut open);
         thread::park_timeout(IDLE);
     }
-    if let Some(send) = &mut output {
-        for route in &mut routes {
-            route.release(send);
-        }
-    }
-    gate.failed.store(!healthy, Release);
+    device.flush(gate, &mut routes, true);
 }
 
 #[cfg(test)]
@@ -265,7 +475,8 @@ mod tests {
         let (queue, mut pending) = RingBuffer::new(4);
         let mut source = Source {
             queue,
-            epoch: Arc::new(AtomicU64::new(0)),
+            status: Arc::default(),
+            clock: Arc::default(),
             gate,
         };
         let note = event(MidiEventKind::NoteOn {
@@ -292,52 +503,43 @@ mod tests {
 
     #[test]
     fn mcp_external_midi_worker_only_opens_for_enabled_events_and_flushes_on_revoke() {
-        let gate = Arc::new(Gate::default());
-        let captured = Mutex::new(Vec::new());
-        let opens = AtomicU64::new(0);
-        let (queue, consumer) = RingBuffer::new(4);
-        let epoch = Arc::new(AtomicU64::new(0));
-        let mut source = Source {
-            queue,
-            epoch: epoch.clone(),
-            gate: gate.clone(),
-        };
-        let note = event(MidiEventKind::NoteOn {
-            note_id: 3,
-            pitch: 60,
-            velocity: 100.0 / 127.0,
-        });
-        source.submit(&[note], 48_000.0);
-        let route = Route {
-            queue: consumer,
-            epoch,
-            seen: 0,
-            pending: None,
-            voices: Voices::new(3),
-        };
-        thread::scope(|scope| {
-            let handle = scope.spawn(|| {
-                dispatch(vec![route], &gate, || {
-                    opens.fetch_add(1, Relaxed);
-                    Some(|word| {
-                        captured.lock().unwrap().push(word);
-                        true
-                    })
-                });
-            });
-            assert_eq!(opens.load(Relaxed), 0);
-            gate.enabled.store(true, Release);
-            source.submit(&[note], 48_000.0);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while captured.lock().unwrap().is_empty() && Instant::now() < deadline {
-                thread::park_timeout(IDLE);
+        struct Capture(Arc<Mutex<Vec<u32>>>);
+        impl ExternalMidiPort for Capture {
+            fn present(&self) -> bool {
+                true
             }
-            gate.stop.store(true, Release);
-            handle.thread().unpark();
-            handle.join().unwrap();
-        });
+            fn send(&mut self, word: u32) -> bool {
+                self.0.lock().unwrap().push(word);
+                true
+            }
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(AtomicU64::new(0));
+        let count = opens.clone();
+        let log = captured.clone();
+        let mut sink = ExternalMidiSink::with_port(move || {
+            count.fetch_add(1, Relaxed);
+            Some(Capture(log.clone()))
+        })
+        .unwrap();
+        let doc = ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":19},
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"velocity":100.0/127.0,"start":0,"length":1}]}]}]
+        })).unwrap();
+        let mut graph = Renderer::prepare(&doc, 48000).unwrap();
+        sink.attach(&mut graph, Arc::default(), [(0, 3)]);
+        graph.process(&mut [[0.; 2]; 128]);
+        assert_eq!(opens.load(Relaxed), 0);
+        graph.seek(0);
+        sink.set_playing(true);
+        graph.process(&mut [[0.; 2]; 128]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while captured.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::park_timeout(IDLE);
+        }
+        drop(sink);
         assert_eq!(opens.load(Relaxed), 1);
-        assert_eq!(captured.into_inner().unwrap(), [0x2092_3c64, 0x2082_3c00]);
+        assert_eq!(*captured.lock().unwrap(), [0x2092_3c64, 0x2082_3c00]);
     }
 
     #[test]
