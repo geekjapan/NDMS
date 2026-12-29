@@ -209,3 +209,53 @@ fn f0691_held_at_start_keeps_its_pitch_and_velocity_until_focus_loss() {
     assert!((notes[0]["velocity"].as_f64().unwrap() - 100. / 127.).abs() < 1e-6);
     assert!(notes[0]["length"].as_f64().unwrap() < clip["lengthBeats"].as_f64().unwrap());
 }
+
+#[test]
+fn f0120_record_targets_the_selection_or_last_recordable_row_without_follow_selection() {
+    for (selected, expected) in [(1, 1), (0, 2), (3, 2)] {
+        let (ctx, mut app, _root) = fixture(json!([
+            {"type":3,"editLink":true},
+            {"type":1,"groupId":0},
+            {"type":1,"groupId":0},
+            {"type":2,"returnIndex":0}
+        ]));
+        let ws = app.workspace.as_mut().unwrap();
+        ws.arrangement
+            .select(ws.session.track_id(selected).unwrap());
+        assert!(!app.settings.current.arm_on_select);
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(
+            app.recording.accepts_live_input(),
+            "{:?}",
+            app.recording.message
+        );
+        assert!(!app.tempo_recording.transport_armed);
+        frame(&mut app, &ctx, vec![key(Key::A, true)]);
+        std::thread::sleep(Duration::from_millis(10));
+        frame(&mut app, &ctx, vec![key(Key::A, false)]);
+        let saved = finish(app, &ctx);
+        for (i, track) in saved["tracks"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(track["armed"] == true, i == expected);
+            assert_eq!(
+                track["midiClips"][0]["notes"][0]["pitch"] == 60,
+                i == expected
+            );
+        }
+    }
+}
+
+#[test]
+fn f0120_record_does_not_replace_a_missing_explicit_input_or_arm_for_session_launches() {
+    for launches in [false, true] {
+        let (ctx, mut app, _root) = fixture(json!([
+            {"type":1},{"type":1,"armed":!launches,"midiInputUid":"missing"}
+        ]));
+        app.recording.settings.session_slots = launches;
+        let before = app.workspace.as_ref().unwrap().session.stamp();
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(!app.recording.busy());
+        assert!(!app.tempo_recording.transport_armed);
+        assert_eq!(before, app.workspace.as_ref().unwrap().session.stamp());
+        assert!(app.recording.message.is_some());
+    }
+}
