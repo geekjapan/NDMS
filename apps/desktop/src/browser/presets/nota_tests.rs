@@ -12,8 +12,9 @@ use serde_json::json;
 
 use super::*;
 
-#[path = "../../../../../crates/mcp/tests/support/synthetic_sf2.rs"]
-mod synthetic_sf2;
+mod synthetic_sf2 {
+    include!("../../../../../crates/mcp/tests/support/synthetic_sf2.rs");
+}
 
 /// A folder for the preset file and its samples.
 struct Folder {
