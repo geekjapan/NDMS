@@ -712,7 +712,7 @@ fn unlocked_random() -> MidiChain {
     prepare(json!([{"kind":5,"params":p}]))
 }
 
-/// A track's devices are reset on their first block (RenderMidiAndSynth.cpp:604-611). Those
+/// A track's devices are reset on their first block (RenderMidiAndSynth.cpp:654-661). Those
 /// inside an instrument rack are not (RackInstrument.cpp:377-392), so they start at pass 0.
 #[test]
 fn random_counts_its_passes_from_the_first_roll_like_the_pinned_engine() {

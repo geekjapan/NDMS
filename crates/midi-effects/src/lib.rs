@@ -767,14 +767,21 @@ impl MidiChain {
         }
     }
 
-    /// Count a chain inside an instrument rack from its first playback.
+    /// Count a chain inside an instrument rack from its first playback. The pinned engine resets
+    /// only a track's own devices on their first block (RenderMidiAndSynth.cpp:654-661).
     pub fn nested(mut self) -> Self {
+        self.forget_roll();
+        self
+    }
+
+    /// The transport was stopped while the last blocks ran, so the reset of a seek that follows
+    /// starts no new Random pass (RenderBlockLoop.cpp:429-445).
+    pub fn forget_roll(&mut self) {
         for device in &mut self.devices {
             if let Effect::Random(random) = &mut device.effect {
-                random.play_first_pass();
+                random.forget_roll();
             }
         }
-        self
     }
 
     pub fn set_sample_phase(&mut self, phase: f64) {

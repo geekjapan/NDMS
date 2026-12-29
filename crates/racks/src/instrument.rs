@@ -816,6 +816,12 @@ impl InstrumentRack {
         self.branches.iter().any(|branch| branch.midi.is_some())
     }
 
+    pub fn midi_forget_roll(&mut self) {
+        for midi in self.branches.iter_mut().filter_map(|b| b.midi.as_mut()) {
+            midi.forget_roll();
+        }
+    }
+
     pub fn midi_set_sample_phase(&mut self, phase: f64) {
         for branch in &mut self.branches {
             if let Some(midi) = &mut branch.midi {

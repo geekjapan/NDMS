@@ -174,10 +174,8 @@ impl Random {
         }
     }
 
-    /// The pinned engine resets a track's devices on their first block
-    /// (RenderMidiAndSynth.cpp:604-611), but not those inside an instrument rack, so a rack's
-    /// first roll is pass 0.
-    pub(crate) fn play_first_pass(&mut self) {
+    /// The blocks since the last stop were no roll, so the next reset starts no pass.
+    pub(crate) fn forget_roll(&mut self) {
         self.rolled = false;
     }
 
