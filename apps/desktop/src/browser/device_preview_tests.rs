@@ -848,3 +848,7 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
         assert!(prepared_audio(&ctx, &mut app) == preview);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "tests/preview_monitor.rs"]
+mod preview_monitor;
