@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ndms_engine::{RenderError, Renderer};
 use ndms_project::{ProjectDocument, ProjectError};
-use ndms_transport::{MeterMap, TempoMap, TimeError};
+use ndms_transport::{MeterMarker, TempoMap, TimeError};
 use serde_json::{Value, json};
 use tempfile::{Builder, NamedTempFile};
 use thiserror::Error;
@@ -101,13 +101,12 @@ impl Default for ExportOptions {
     }
 }
 
-/// Returns the frame at which the optional one-bar export tail ends.
-pub fn one_bar_tail_end(tempo: &TempoMap, meter: &MeterMap, end: u64, sample_rate: u32) -> u64 {
+/// Returns the frame at which the optional one-bar export tail ends. Nota counts that bar
+/// with the numerator of the base signature, even when the song has time-signature markers
+/// (ExportWindow.cs 48 and 217, Meter.cs 19 at ea4778c2).
+pub fn one_bar_tail_end(tempo: &TempoMap, base: MeterMarker, end: u64, sample_rate: u32) -> u64 {
     let end_beat = tempo.frame_to_beat(end, sample_rate);
-    // A bar line can round down by half a frame at the export rate.
-    let marker_beat = tempo.beat_at_seconds((end as f64 + 0.5) / f64::from(sample_rate));
-    let marker = meter.screen_bars().at_beat(marker_beat).marker;
-    tempo.beat_to_frame(end_beat + marker.beats_per_bar(), sample_rate)
+    tempo.beat_to_frame(end_beat + f64::from(base.numerator), sample_rate)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,8 +456,8 @@ impl<'a, R: ExportRenderer> Offline<'a, R> {
         const MAX_EXACT_FRAME: u64 = 1 << 53;
         if options.one_bar_tail {
             let tempo = TempoMap::from_manifest(doc.manifest())?;
-            let meter = MeterMap::from_manifest(doc.manifest())?;
-            range.end = one_bar_tail_end(&tempo, &meter, range.end, options.sample_rate);
+            let base = MeterMarker::base(doc.manifest());
+            range.end = one_bar_tail_end(&tempo, base, range.end, options.sample_rate);
         }
         if range.end >= MAX_EXACT_FRAME || range.end < range.start {
             return Err(ExportError::Invalid("range exceeds the timeline limit"));
