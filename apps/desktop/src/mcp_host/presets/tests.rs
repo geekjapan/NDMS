@@ -439,7 +439,8 @@ fn f2254_rack_presets_restore_children_and_samples_without_carrying_plugin_appro
         );
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 
-        if kind != DeviceKind::Instrument {
+        // An audio rack may go to Master (PresetStore.cs:19-20). Its own test loads one there.
+        if kind == DeviceKind::Midi {
             assert_ne!(apply(&mut app, &ctx, path, json!(0)), "");
             assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
         }

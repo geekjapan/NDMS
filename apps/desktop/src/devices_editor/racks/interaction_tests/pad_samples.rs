@@ -143,9 +143,14 @@ fn f1621_files_fill_the_pads_that_follow_up_to_the_end_of_the_bank() {
     assert_eq!(test.pads(), first);
 
     // Only two pads are left in the bank from the fifteenth one.
-    test.drop_files("D3", &files);
+    let more = [
+        test.wav("fifteen.wav", 0.25),
+        test.wav("sixteen.wav", 0.5),
+        test.wav("beyond.wav", 0.75),
+    ];
+    test.drop_files("D3", &more);
     let mut both = first.to_vec();
-    both.extend([pad(50, "low", 0.25), pad(51, "mid", 0.5)]);
+    both.extend([pad(50, "fifteen", 0.25), pad(51, "sixteen", 0.5)]);
     assert_eq!(test.pads(), both);
 
     // A file that cannot be read leaves its pad alone, and the drop says so.

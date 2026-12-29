@@ -38,8 +38,8 @@ impl Sections {
 
     pub fn fit(self, layout: StripLayout, height: f32) -> Shown {
         let [devices, io, sends] = match layout {
-            StripLayout::Full => [84., 20., 33.],
-            StripLayout::Compact => [18., 18., 31.],
+            StripLayout::Full => [84., 20., 18.],
+            StripLayout::Compact => [18., 18., 16.],
         };
         let mut deficit = layout.devices_height() - height;
         for (mode, size) in [(self.devices, devices), (self.io, io), (self.sends, sends)] {
@@ -126,8 +126,6 @@ pub(super) fn io_row(ui: &mut Ui, track: &Track, routing: &Value, song: &Song) {
         .on_hover_text(text);
 }
 
-const SEND_ROW: f32 = 12.;
-
 pub(super) fn send_bars(
     ui: &mut Ui,
     track: &Track,
@@ -136,22 +134,21 @@ pub(super) fn send_bars(
     stamp: Stamp,
     input: &mut MixerInput,
 ) {
-    // One bar above the other, each as wide as the strip (MixerView.cs, SendsRow).
-    ui.spacing_mut().interact_size.y = SEND_ROW;
-    for (bus, letter) in ["A", "B"].into_iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            ui.add_sized([10., SEND_ROW], egui::Label::new(digits(letter, 9.)));
-            ui.spacing_mut().slider_width = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 12.;
+        ui.spacing_mut().item_spacing.x = 2.;
+        ui.spacing_mut().slider_width = (ui.available_width() - 24.) / 2.;
+        for (bus, letter) in ["A", "B"].into_iter().enumerate() {
+            ui.label(digits(letter, 9.));
             let Some(target) = returns[bus].filter(|target| target.id != track.id) else {
-                let (rect, _) = ui
-                    .allocate_exact_size(vec2(ui.spacing().slider_width, SEND_ROW), Sense::hover());
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.spacing().slider_width, 12.), Sense::hover());
                 ui.painter().hline(
                     rect.x_range(),
                     rect.center().y,
                     Stroke::new(2., color(LINE)),
                 );
-                return;
+                continue;
             };
             let gain = routing["sends"][bus].as_f64().unwrap_or(0.);
             let name = format!("{} send {letter} to {}", track.title, target.title);
@@ -166,8 +163,8 @@ pub(super) fn send_bars(
                     value,
                 });
             }
-        });
-    }
+        }
+    });
 }
 
 // Keep the slider's keyboard and accessibility support. Pointer edits are relative,

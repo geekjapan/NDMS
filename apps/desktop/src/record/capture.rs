@@ -797,7 +797,7 @@ impl Capture {
             && midi_routes.is_empty()
         {
             return Err(if armed_midi && slot.is_some() {
-                "The track's MIDI input matches no selected source and channel.".into()
+                "No selected MIDI source and channel matches the track's MIDI input.".into()
             } else if armed_midi {
                 "No armed MIDI track matches the selected MIDI source and channel.".into()
             } else if disabled_tracks != 0 {

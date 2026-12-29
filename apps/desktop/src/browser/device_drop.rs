@@ -483,6 +483,11 @@ impl Request {
                         plugin_id: *plugin_id,
                         name: name.clone(),
                     },
+                    Source::PluginPreset { .. } => {
+                        let devices = &session.document().manifest()["master"]["devices"];
+                        let end = devices.as_array().map_or(0, Vec::len);
+                        self.source.insert(session, TrackId::MASTER, end)?
+                    }
                     _ => Command::AppendMasterBuiltinEffect {
                         kind: self.source.builtin().expect("built-in Master effect"),
                         preset: self.source.patch()?,

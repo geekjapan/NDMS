@@ -910,7 +910,7 @@ fn f1621_one_choice_maps_a_macro_to_every_pad_and_to_every_pad_with_an_effect() 
     let ctx = test_context();
     let (mut editor, edits) = map_on_pads(&ctx, &session, track, rack, "All 3 pads • Gain");
     assert!(edits.is_empty());
-    let edits = click(&ctx, &mut editor, &session, track, "Reassign");
+    let edits = click(&ctx, &mut editor, &session, track, "Confirm reassign");
     assert_eq!(session.stamp(), stamp);
     apply(&mut session, &edits);
     let mut kept = all;
@@ -981,6 +981,7 @@ fn f1659_the_knobs_of_a_custom_effect_can_be_mapped_before_approval() {
     assert_eq!(session.rack_state(rack).unwrap(), before);
 
     // On the card, a pick sweeps 30 % around the value that the knob holds.
+    let ctx = test_context();
     let mut editor = DeviceEditor {
         selected: Some(rack),
         ..DeviceEditor::default()

@@ -385,6 +385,12 @@ impl Playback {
         clock
     }
 
+    /// Let the keyboard see what the stepped clock has rendered, as a frame of the app does.
+    #[cfg(test)]
+    pub(crate) fn observe_test_clock(&mut self) {
+        self.snapshot = Some(self.output.as_mut().unwrap().control().snapshot());
+    }
+
     #[cfg(test)]
     pub(crate) fn test_pressed_pitches(&mut self, track: usize) -> u128 {
         let stamp = self.graph_target.expect("test graph");

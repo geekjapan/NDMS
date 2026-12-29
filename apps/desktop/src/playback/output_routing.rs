@@ -343,15 +343,13 @@ pub(super) fn pair_picker(
                     // Nota keeps such a pair as a row of its own that cannot be picked
                     // (PreferencesWindow.Outputs.cs:69-85, 106-113).
                     ui.add_enabled_ui(false, |ui| {
-                        let _ = ui.selectable_label(true, &selected);
+                        let _ = pair_row(ui, true, &selected);
                     });
                 }
                 for choice in choices(channels) {
                     ui.add_enabled_ui(other.is_none_or(|p| !p.overlaps(choice)), |ui| {
-                        if ui
-                            .selectable_label(choice == current, pair_label(choice, names))
-                            .clicked()
-                        {
+                        let label = pair_label(choice, names);
+                        if pair_row(ui, choice == current, &label).clicked() {
                             *pair = choice;
                         }
                     });
@@ -360,6 +358,16 @@ pub(super) fn pair_picker(
             .response
             .labelled_by(caption.id);
     });
+}
+
+/// A selectable row that also tells screen readers whether it is the current one.
+fn pair_row(ui: &mut Ui, picked: bool, label: &str) -> egui::Response {
+    let row = ui.selectable_label(picked, label);
+    row.widget_info(|| {
+        let kind = egui::WidgetType::SelectableLabel;
+        egui::WidgetInfo::selected(kind, ui.is_enabled(), picked, label)
+    });
+    row
 }
 
 pub(crate) fn channel_label(pair: ChannelPair) -> String {
@@ -897,11 +905,11 @@ mod tests {
         ] {
             let found = rows.iter().find(|row| row.0 == label);
             let &(_, off, toggled) = found.unwrap_or_else(|| panic!("{label} in {rows:?}"));
-            assert_eq!(off, disabled, "{label}");
+            assert_eq!(off, disabled, "{label} in {rows:?}");
             assert_eq!(
                 toggled == Some(egui::accesskit::Toggled::True),
                 picked,
-                "{label}"
+                "{label} in {rows:?}"
             );
         }
         assert_eq!(rows.len(), 4, "{rows:?}");

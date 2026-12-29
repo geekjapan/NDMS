@@ -90,8 +90,8 @@ enum StripLayout {
 impl StripLayout {
     fn devices_height(self) -> f32 {
         match self {
-            Self::Full => 304.,
-            Self::Compact => 210.,
+            Self::Full => 289.,
+            Self::Compact => 195.,
         }
     }
 
@@ -753,7 +753,7 @@ fn strip(
                 }
             }
             if shown.sends && returns[..2].iter().any(Option::is_some) {
-                ui.scope(|ui| sections::send_bars(ui, track, routing, returns, stamp, input));
+                sections::send_bars(ui, track, routing, returns, stamp, input);
             }
             optional += ui.cursor().top() - section_top;
             if !compact && !shown.devices {
