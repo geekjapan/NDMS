@@ -186,14 +186,13 @@ pub(super) fn controls(
     let clip = target.id;
     let enabled = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let mut timing = Timing::read(target, source.clone(), enabled, material_beats);
-    let split = !target.data["warpSourceWindow"].is_null();
     let editable = timing
         .as_ref()
-        .is_some_and(|t| ClipWarp::edit_bounds(target.data, t.warp.beats).is_some());
+        .is_some_and(|t| ClipWarp::editable(target.data, t.warp.beats));
     let mut warp_toggled = false;
     let mode = ClipWarpMode::from_clip(target.data).ok();
     let detecting = detector.running();
-    let detectable = editable && !split && mode.is_some() && detecting.is_none();
+    let detectable = editable && mode.is_some() && detecting.is_none();
     ui.horizontal_wrapped(|ui| {
         let mut warp = enabled || detecting == Some(Goal::Enable);
         if ui
@@ -237,7 +236,6 @@ pub(super) fn controls(
         .and_then(|timing| timing.bpm(rate));
     ui.add_enabled_ui(
         editable
-            && !split
             && !warp_toggled
             && mode.is_some()
             && rate > 0.0
@@ -503,10 +501,8 @@ pub(super) fn waveform(
         )
     });
     let stamp = target.session.stamp();
-    let editable = ClipWarp::edit_bounds(target.data, timing.warp.beats)
-        .is_some_and(|[first, last]| first <= begin && end <= last)
+    let editable = ClipWarp::editable(target.data, timing.warp.beats)
         && ClipWarpMode::from_clip(target.data).is_ok();
-    let tempo_editable = editable && target.data["warpSourceWindow"].is_null();
     let (focused, escape, down, pressed, alt) = ui.input(|input| {
         (
             input.focused,
@@ -900,7 +896,7 @@ pub(super) fn waveform(
                     index,
                 ))
                 .max_rect(bounds);
-            let mut chip = ui.new_child(if tempo_editable {
+            let mut chip = ui.new_child(if editable {
                 builder
             } else {
                 builder.disabled()
@@ -921,7 +917,7 @@ pub(super) fn waveform(
             let label = format!("Warp segment {} BPM", index + 1);
             ui.ctx()
                 .accesskit_node_builder(response.id, |node| node.set_label(label));
-            if canceled || !tempo_editable || edit.owns_pointer || commit {
+            if canceled || !editable || edit.owns_pointer || commit {
                 continue;
             }
             if pressed

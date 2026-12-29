@@ -382,7 +382,7 @@ fn editing_the_material_keeps_loop_phase_split_timing_and_audio_across_history()
 }
 
 #[test]
-fn editing_split_warp_markers_cannot_escape_the_retained_source_window() {
+fn editing_a_split_warp_leaves_the_stretch_made_before_the_cut() {
     for reversed in [false, true] {
         let (_root, mut session, clip) = fixture(json!({"warpEnabled":1,"reversed":reversed}));
         session
@@ -407,22 +407,24 @@ fn editing_split_warp_markers_cannot_escape_the_retained_source_window() {
             warp: warp.clone(),
             play_window,
         };
+        // Nota widens, re-marks and unwarps a half: ClipWarpOps.cpp 776-799 and 890-935.
         for edit in [
             trim([0., 1.]),
             trim([0.5, 0.]),
             Command::SetAudioClipWarp { clip, warp: None },
         ] {
-            assert!(session.apply(session.stamp(), &[edit]).is_err());
+            session.apply(session.stamp(), &[edit]).unwrap();
+            let edited = &session.document().manifest()["tracks"][0]["audioClips"][0];
+            assert!(edited["warpSourceWindow"].is_null());
+            session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &before);
         }
         session.apply(session.stamp(), &[trim([0.5, 3.5])]).unwrap();
         let after = session.document().manifest().clone();
         let edited = &after["tracks"][0]["audioClips"][0];
         assert_eq!(edited["warpMarkers"][1]["beat"], 1.25);
-        assert_eq!(
-            edited["warpSourceWindow"],
-            before["tracks"][0]["audioClips"][0]["warpSourceWindow"]
-        );
+        // Nota reuses the earlier stretch only for the same markers: ClipWarpOps.cpp 128-140.
+        assert!(edited["warpSourceWindow"].is_null());
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &before);
         session.redo(session.stamp()).unwrap();

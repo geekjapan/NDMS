@@ -254,6 +254,96 @@ fn f0945_detect_tempo_spans_the_whole_clip_evenly_and_keeps_the_warp_mode() {
     assert_eq!(panel.detected(), "100.00 BPM");
 }
 
+/// A clip warped to 125 BPM and cut at beat 3. Its halves share the stretch made before the cut.
+fn split_halves(reversed: bool) -> Panel {
+    let mut panel = Panel::new(json!({
+        "warpEnabled": 1,
+        "warpMode": 1,
+        "warpBeats": 10.0,
+        "reversed": reversed,
+        "warpMarkers": [{"src": 0, "beat": 0}, {"src": BEAT * 8, "beat": 10}],
+    }));
+    let track = panel.session.track_id(0).unwrap();
+    let clip = panel.session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    panel.apply(&[Command::SplitAudioClipAtBeat {
+        clip,
+        beat: 3.0,
+        fade_at_cut: false,
+    }]);
+    assert!(panel.clip()["warpSourceWindow"].is_object());
+    panel
+}
+
+#[test]
+fn f0945_a_split_half_detects_its_whole_source_and_plays_all_of_it() {
+    for reversed in [false, true] {
+        for (button, mode, markers) in [("Detect tempo", 1, 2), ("To transients", 0, 9)] {
+            let mut panel = split_halves(reversed);
+            let before = panel.session.document().manifest().clone();
+            panel.click(button);
+            let edits = panel.settle();
+            panel.apply(&edits);
+            let clip = panel.clip();
+            assert_eq!(clip["warpMarkers"].as_array().unwrap().len(), markers);
+            assert_eq!(clip["warpBeats"], 8.0, "{button}");
+            assert_eq!(clip["warpMode"], mode, "{button}");
+            for window in ["warpPlayStart", "warpPlayEnd"] {
+                assert_eq!(clip[window].as_f64().unwrap_or(0.0), 0.0, "{button}");
+            }
+            assert!(clip["warpSourceWindow"].is_null(), "{button}");
+            assert_eq!(panel.detected(), "100.00 BPM");
+            let after = panel.session.document().manifest().clone();
+            panel.session.undo(panel.session.stamp()).unwrap();
+            assert_eq!(panel.session.document().manifest(), &before);
+            panel.session.redo(panel.session.stamp()).unwrap();
+            assert_eq!(panel.session.document().manifest(), &after);
+        }
+    }
+}
+
+#[test]
+fn f0945_a_split_half_can_drop_its_warp_and_get_the_same_markers_back() {
+    let mut panel = split_halves(false);
+    let half = panel.clip();
+    let (toggle, _) = panel.control("Warp");
+    let mut click = || {
+        let request = ActionRequest {
+            action: Action::Click,
+            target: toggle,
+            data: None,
+        };
+        let (_, edits) = panel.frame(0, vec![Event::AccessKitActionRequest(request)]);
+        panel.apply(&edits);
+        panel.clip()
+    };
+    let bypassed = click();
+    assert_eq!(bypassed["warpEnabled"], 0);
+    let restored = click();
+    assert_eq!(restored["warpEnabled"], 1);
+    for field in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
+        assert_eq!(bypassed[field], half[field], "{field}");
+        assert_eq!(restored[field], half[field], "{field}");
+    }
+}
+
+#[test]
+fn f0945_a_split_half_takes_a_new_recorded_tempo() {
+    let mut panel = split_halves(false);
+    let (target, _) = panel.control("Double recorded tempo");
+    let request = ActionRequest {
+        action: Action::Click,
+        target,
+        data: None,
+    };
+    let (_, edits) = panel.frame(0, vec![Event::AccessKitActionRequest(request)]);
+    panel.apply(&edits);
+    let clip = panel.clip();
+    assert_eq!(clip["warpBeats"], 20.0);
+    assert_eq!(clip["warpPlayStart"].as_f64().unwrap_or(0.0), 0.0);
+    assert_eq!(clip["warpPlayEnd"], 6.0);
+    assert!(clip["warpSourceWindow"].is_null());
+}
+
 #[test]
 fn f0945_audio_without_a_pulse_is_left_alone() {
     let mut panel = Panel::with_audio(json!({}), vec![[0.2; 2]; RATE * 2]);

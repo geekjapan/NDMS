@@ -3711,7 +3711,7 @@ fn edit_waveform_adsr(
 fn source_editable(data: &Value) -> bool {
     data["warpEnabled"].as_i64().unwrap_or(0) == 0
         && data["warpSourceWindow"].is_null()
-        && ndms_session::ClipWarp::edit_bounds(data, 0.).is_some()
+        && ndms_session::ClipWarp::editable(data, 0.)
 }
 
 fn audio_trim(
