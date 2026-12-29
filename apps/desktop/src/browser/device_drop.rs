@@ -191,7 +191,9 @@ impl Target {
                 unfrozen_track_node(session, track).is_some() && rack.accepts(source)
             }
             Self::Master => {
-                stage == DeviceKind::Audio && source.builtin().is_some_and(|kind| kind != 28)
+                stage == DeviceKind::Audio
+                    && (source.plugin().is_some()
+                        || source.builtin().is_some_and(|kind| kind != 28))
             }
             Self::NewTrack { .. } => stage == DeviceKind::Instrument,
         }
@@ -282,10 +284,15 @@ impl Request {
                 created_track = Some(track);
             }
             Target::Master => {
-                let kind = self.source.builtin().expect("built-in Master effect");
-                commands.push(Command::AppendMasterBuiltinEffect {
-                    kind,
-                    preset: self.source.patch()?,
+                commands.push(match &self.source {
+                    Source::Plugin(_, plugin_id, name) => Command::AppendMasterHostedEffect {
+                        plugin_id: *plugin_id,
+                        name: name.clone(),
+                    },
+                    _ => Command::AppendMasterBuiltinEffect {
+                        kind: self.source.builtin().expect("built-in Master effect"),
+                        preset: self.source.patch()?,
+                    },
                 });
             }
             Target::Rack { rack, .. } => {
@@ -366,9 +373,6 @@ impl Request {
         let current = &node["instrument"];
         let activation = matches!(placement, Placement::ActivateInstrument);
         let special = hosted(current) || current["kind"] == 20;
-        if special && !activation {
-            return Err("Drop onto an empty instrument track to keep the current hosted or Custom instrument.".into());
-        }
         if matches!(current["kind"].as_i64(), Some(3 | 4)) {
             let device = session
                 .device_id(track, DeviceKind::Instrument, 0)
@@ -408,7 +412,7 @@ impl Request {
             } else {
                 if !empty
                     && !pristine_instrument(current)
-                    && (activation || self.source.builtin().is_none())
+                    && (activation || special || self.source.builtin().is_none())
                 {
                     let device = session
                         .device_id(track, DeviceKind::Instrument, 0)
@@ -419,7 +423,7 @@ impl Request {
             }
         }
         self.apply_preset(track, 0, commands)?;
-        if activation && !empty {
+        if (activation || special) && !empty {
             let preview = session
                 .preview(self.stamp, commands)
                 .map_err(|error| error.to_string())?;
@@ -699,8 +703,10 @@ pub(crate) fn timeline_drop(
         return false;
     };
     let target = if drag.source.stage() == DeviceKind::Instrument
-        && track_node(session, track).is_some_and(|node| node["type"] != 1)
-    {
+        && track_node(session, track).is_some_and(|node| {
+            node["type"] != 1
+                || (!place_after && matches!(node["instrument"]["kind"].as_i64(), Some(3 | 4)))
+        }) {
         Target::NewTrack {
             beat,
             after: place_after.then_some(track),
