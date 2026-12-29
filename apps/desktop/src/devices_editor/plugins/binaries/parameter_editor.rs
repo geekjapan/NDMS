@@ -66,6 +66,7 @@ impl Screen {
                 },
                 |ctx| {
                     let mut actions = vec![];
+                    app.tick_live_plugin_moves(ctx);
                     app.poll_plugin_editor(ctx, &mut actions);
                     app.dispatch_frame_actions(ctx, actions);
                     app.tick_project_save(ctx);
@@ -138,6 +139,44 @@ impl Screen {
             );
             thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    fn until(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !ready(self) {
+            self.draw(vec![]);
+            assert!(start.elapsed() < WORKER_TIMEOUT, "timed out: {what}");
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The project keeps a finished movement by itself.
+    fn kept(&mut self) {
+        self.until("the moved settings to reach the project", |screen| {
+            !screen.app.device_editor.has_live_moves()
+        });
+    }
+
+    fn unload(&mut self) {
+        self.input("Unload plug-in parameters", None);
+        self.until("the editor to unload", |screen| {
+            !screen.app.device_editor.has_plugin_editor()
+        });
+    }
+
+    fn window_open(&self) -> bool {
+        let editor = self.app.device_editor.plugins.editor.as_ref();
+        editor.unwrap().phase == super::super::Phase::EditorOpen
+    }
+
+    fn revision(&self) -> u64 {
+        self.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .stamp()
+            .revision
     }
 
     fn input(&mut self, label: &str, value: Option<f64>) {
@@ -224,47 +263,39 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str, native: bool)
     screen.input("Close editor", None);
     screen.input("Open editor", None);
     screen.wait("25 %");
-    assert_eq!(
-        screen.app.workspace.as_ref().unwrap().session.stamp(),
-        before
-    );
-    assert_eq!(
-        screen
-            .app
-            .device_editor
-            .plugins
-            .editor
-            .as_ref()
-            .unwrap()
-            .phase
-            == super::super::Phase::EditorOpen,
-        native
-    );
+    screen.kept();
+    assert_eq!(screen.revision(), before.revision + 1);
+    assert_eq!(screen.window_open(), native);
     screen.input("Save preset", None);
     screen.input("Save to Presets", None);
     screen.wait("Preset saved.");
-    assert_eq!(
-        screen.app.workspace.as_ref().unwrap().session.stamp(),
-        before
-    );
-    screen.input("Close without saving", None);
-    screen.wait("Open editor");
+    assert_eq!(screen.revision(), before.revision + 1);
     screen.app.browser.configure(Some(library.path().into()));
+    // Loading a preset keeps the window, and the editor takes the new sound.
+    screen.input(parameter, Some(0.75));
+    screen.wait("75 %");
     screen.input("Load preset", None);
     screen.input(&format!("Load {name}"), None);
     screen.wait("Preset loaded.");
-    assert_eq!(
-        screen
-            .app
-            .workspace
-            .as_ref()
-            .unwrap()
-            .session
-            .stamp()
-            .revision,
-        before.revision + 1
-    );
+    screen.wait("25 %");
+    assert_eq!(screen.window_open(), native);
+    assert_eq!(screen.revision(), before.revision + 3);
+    // Undo returns to the movement before the preset, and then to the settings before it.
     screen.app.dispatch(Action::Undo, &screen.ctx);
+    screen.wait("75 %");
+    screen.app.dispatch(Action::Undo, &screen.ctx);
+    screen.wait("25 %");
+    assert_eq!(screen.window_open(), native);
+    let before_load = screen.revision();
+    screen.unload();
+    screen.wait("Open editor");
+    screen.input("Load preset", None);
+    screen.input(&format!("Load {name}"), None);
+    screen.wait("Preset loaded.");
+    assert_eq!(screen.revision(), before_load + 1);
+    for _ in 0..2 {
+        screen.app.dispatch(Action::Undo, &screen.ctx);
+    }
     assert!(
         screen
             .app
@@ -276,7 +307,9 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str, native: bool)
             .manifest()["tracks"][1]["devices"][0]["state"]
             .is_null()
     );
-    screen.app.dispatch(Action::Redo, &screen.ctx);
+    for _ in 0..2 {
+        screen.app.dispatch(Action::Redo, &screen.ctx);
+    }
     let state = |screen: &Screen| {
         let doc = screen.app.workspace.as_ref().unwrap().session.document();
         let node = &doc.manifest()["tracks"][1]["devices"][0];
@@ -313,7 +346,7 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str, native: bool)
     screen.wait("25 %");
     screen.input(parameter, Some(0.5));
     screen.wait("50 %");
-    screen.input("Save plug-in settings", None);
+    screen.unload();
     screen.wait("Open editor");
     let saved = state(&screen).unwrap();
     screen.app.dispatch(Action::Undo, &screen.ctx);
@@ -325,11 +358,11 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str, native: bool)
     screen.wait("50 %");
     screen.input(parameter, Some(0.75));
     screen.wait("75 %");
-    screen.input("Close without saving", None);
-    screen.wait("Open editor");
-    assert_eq!(state(&screen).as_ref(), Some(&saved));
-    screen.input("Open editor", None);
+    // Undo takes back the movement, and the open editor follows.
+    screen.app.dispatch(Action::Undo, &screen.ctx);
     screen.wait("50 %");
+    assert_eq!(state(&screen).as_ref(), Some(&saved));
+    assert_eq!(screen.window_open(), native);
     screen.input(parameter, Some(0.75));
     screen.wait("75 %");
     let dir = tempfile::tempdir().unwrap();
@@ -524,14 +557,14 @@ fn f1706_full_instrument_card_saves_and_recalls_without_enabling_processing() {
     screen.input("Save preset", None);
     screen.input("Save to Presets", None);
     screen.wait("Preset saved.");
-    screen.input("Close without saving", None);
+    screen.unload();
     screen.wait("Open editor");
     screen.app.browser.configure(Some(library.path().into()));
     screen.input("Load preset", None);
     screen.input(&format!("Load {name}"), None);
     screen.wait("Preset loaded.");
     let session = &screen.app.workspace.as_ref().unwrap().session;
-    assert_eq!(session.stamp().revision, before.revision + 1);
+    assert_eq!(session.stamp().revision, before.revision + 2);
     let node = &session.document().manifest()["tracks"][1]["instrument"];
     assert_eq!(node["bypassed"], true);
     assert_eq!(node["preset"]["name"], name);
@@ -557,7 +590,9 @@ fn f1706_full_instrument_card_saves_and_recalls_without_enabling_processing() {
     assert_eq!(output[..7], [[0.; 2]; 7]);
     assert_eq!(output[7..], [[0.25; 2]; BLOCK_FRAMES - 7]);
     host.close().unwrap();
-    screen.app.dispatch(Action::Undo, &screen.ctx);
+    for _ in 0..2 {
+        screen.app.dispatch(Action::Undo, &screen.ctx);
+    }
     assert!(
         screen
             .app
@@ -569,10 +604,12 @@ fn f1706_full_instrument_card_saves_and_recalls_without_enabling_processing() {
             .manifest()["tracks"][1]["instrument"]["state"]
             .is_null()
     );
-    screen.app.dispatch(Action::Redo, &screen.ctx);
+    for _ in 0..2 {
+        screen.app.dispatch(Action::Redo, &screen.ctx);
+    }
     screen.input("Load plug-in parameters", None);
     screen.wait("25 %");
-    screen.input("Close without saving", None);
+    screen.unload();
     screen.wait("Open editor");
 }
 
@@ -674,8 +711,7 @@ fn exercise_touch(master: bool) {
                 .is_none()
         );
     }
-    assert_eq!(session.document().manifest(), &before);
-    screen.input("Save plug-in settings", None);
+    screen.unload();
     screen.wait("Load plug-in parameters");
     let session = &screen.app.workspace.as_ref().unwrap().session;
     let after = session.document().manifest().clone();
@@ -717,6 +753,12 @@ fn exercise_touch(master: bool) {
     );
     screen.input("Load plug-in parameters", None);
     screen.wait("25 %");
-    screen.input("Close without saving", None);
+    let stamp = screen.app.workspace.as_ref().unwrap().session.stamp();
+    screen.unload();
     screen.wait("Load plug-in parameters");
+    assert_eq!(
+        screen.app.workspace.as_ref().unwrap().session.stamp(),
+        stamp,
+        "an unchanged editor adds no edit"
+    );
 }

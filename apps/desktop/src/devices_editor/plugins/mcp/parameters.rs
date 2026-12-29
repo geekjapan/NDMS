@@ -138,7 +138,7 @@ impl PluginInspector {
     fn available_for_parameters(&self, target: &Target, session: &ProjectSession) -> bool {
         self.editor
             .as_ref()
-            .is_none_or(|e| e.target.device != target.device)
+            .is_none_or(|e| e.target.device != target.device || e.takes_settings())
             && self
                 .pending_open
                 .as_ref()

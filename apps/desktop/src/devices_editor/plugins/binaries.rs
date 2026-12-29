@@ -963,11 +963,12 @@ mod tests {
             claims: vec![],
             claim_version: 0,
             keys: vec![],
+            follow: Default::default(),
         });
         let ctx = Context::default();
         ctx.enable_accesskit();
         let draw = |inspector: &mut PluginInspector, events| {
-            assert!(inspector.poll(&ctx, Some(&session)).is_none());
+            inspector.poll(&ctx, Some(&session));
             ctx.run(
                 egui::RawInput {
                     events,
@@ -1020,18 +1021,39 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(button(&revoked, label).is_none());
         }
-        draw(&mut inspector, click(&revoked, "Save plug-in settings"));
-        assert!(matches!(commands.try_recv(), Ok(HostCommand::Save(_))));
-        send.send(HostEvent::Saved {
-            bytes: vec![42],
-            picture: Some(vec![1, 2, 3]),
-            changed: vec![],
-            close_warning: None,
-        })
-        .unwrap();
-        let Some(DeviceEditorEdit::HostedState { commands, .. }) =
-            inspector.poll(&ctx, Some(&session))
-        else {
+        draw(&mut inspector, click(&revoked, "Unload plug-in parameters"));
+        draw(&mut inspector, vec![]);
+        assert!(matches!(commands.try_recv(), Ok(HostCommand::CloseWindow)));
+        send.send(HostEvent::Window { open: false }).unwrap();
+        let closing = draw(&mut inspector, vec![]);
+        assert!(button(&closing, "Open editor").is_none());
+        let mut devices = crate::devices_editor::DeviceEditor {
+            plugins: inspector,
+            ..Default::default()
+        };
+        assert!(devices.poll_live_moves(&ctx, &session, false).is_none());
+        let Ok(HostCommand::Capture(None, reply)) = commands.try_recv() else {
+            panic!("the last settings are not read");
+        };
+        reply
+            .send(Ok(super::super::follow::Captured {
+                snapshot: super::super::project_save::Snapshot {
+                    picture: Some(vec![1, 2, 3]),
+                    state: ndms_plugins::PluginState::from_bytes(plugin, vec![42]).unwrap(),
+                    values: vec![],
+                },
+                changed: true,
+            }))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let kept = loop {
+            if let Some(kept) = devices.poll_live_moves(&ctx, &session, false) {
+                break kept;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let Some(DeviceEditorEdit::HostedState { commands, .. }) = kept.unwrap().edit else {
             panic!("expected a saved VST state");
         };
         assert!(matches!(

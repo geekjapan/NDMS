@@ -373,6 +373,10 @@ impl DeviceEditor {
         Vec::new()
     }
 
+    pub(crate) fn take_touched_moves(&mut self) -> Vec<(Command, bool)> {
+        Vec::new()
+    }
+
     pub(crate) fn begin_project_snapshot(
         &mut self,
         _session: &ProjectSession,
@@ -388,12 +392,7 @@ impl DeviceEditor {
         unreachable!("plug-in editors are unavailable on this platform")
     }
 
-    pub(crate) fn finish_project_snapshot(
-        &mut self,
-        _session: Option<&ProjectSession>,
-        _captured: bool,
-    ) {
-    }
+    pub(crate) fn finish_project_snapshot(&mut self, _captured: bool) {}
 
     pub(crate) fn editor_input(
         &mut self,
@@ -441,6 +440,7 @@ impl DeviceEditor {
 
     pub(crate) fn mcp_plugin_editor(
         &mut self,
+        _ctx: &egui::Context,
         request: ndms_mcp::HostRequest,
         session: &ProjectSession,
     ) {
@@ -559,11 +559,7 @@ impl DeviceEditor {
         }
     }
 
-    pub(crate) fn poll_plugin(
-        &mut self,
-        ctx: &egui::Context,
-        session: Option<&ProjectSession>,
-    ) -> Option<DeviceEditorEdit> {
+    pub(crate) fn poll_plugin(&mut self, ctx: &egui::Context, session: Option<&ProjectSession>) {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -571,7 +567,7 @@ impl DeviceEditor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        return self.plugins.poll(ctx, session);
+        self.plugins.poll(ctx, session);
         #[cfg(not(any(
             target_os = "macos",
             all(
@@ -579,10 +575,31 @@ impl DeviceEditor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )))]
-        {
-            let _ = (ctx, session);
-            None
-        }
+        let _ = (ctx, session);
+    }
+
+    /// Follow only the open editor, which stays in use while a take records.
+    pub(crate) fn poll_open_editor(
+        &mut self,
+        ctx: &egui::Context,
+        session: Option<&ProjectSession>,
+    ) {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.plugins.poll_editor(ctx, session);
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        let _ = (ctx, session);
     }
 
     pub(crate) fn stage_device_draft(
@@ -3485,7 +3502,7 @@ mod tests {
         let card = text_position(&shapes, "Apple Lowpass");
         frame(&ctx, &mut editor, &session, track, Some(card));
         let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
-        assert!(editor.poll_plugin(&ctx, Some(&session)).is_none());
+        editor.poll_plugin(&ctx, Some(&session));
         assert!(editor.poll_runtime_approval().is_none());
         assert_eq!(
             session.document().manifest()["tracks"][0]["devices"][0]["bypassed"],
@@ -3515,6 +3532,6 @@ mod tests {
             commands.as_slice(),
             [Command::SetDeviceBypass { device: edited, bypassed: false }] if *edited == device
         ));
-        assert!(editor.poll_plugin(&ctx, Some(&session)).is_none());
+        editor.poll_plugin(&ctx, Some(&session));
     }
 }

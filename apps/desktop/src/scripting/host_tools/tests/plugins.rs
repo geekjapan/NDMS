@@ -128,6 +128,7 @@ fn f2315_script_native_editor_waits_for_real_window_and_close() {
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.scripts.host_job.is_some() {
             assert!(Instant::now() < deadline);
+            app.tick_live_plugin_moves(&ctx);
             app.poll_plugin_editor(&ctx, &mut vec![]);
             app.scripts
                 .poll_host(&app.workspace.as_ref().unwrap().session, &ctx);

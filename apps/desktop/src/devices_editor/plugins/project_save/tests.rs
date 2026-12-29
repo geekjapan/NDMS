@@ -63,6 +63,7 @@ impl Fixture {
             claims: Vec::new(),
             claim_version: 0,
             keys: Vec::new(),
+            follow: Default::default(),
         });
         Self {
             root,
@@ -79,7 +80,7 @@ impl Fixture {
         &self.app.workspace.as_ref().unwrap().session
     }
 
-    fn reply_channel(&mut self) -> (Option<Snapshot>, SyncSender<SnapshotReply>) {
+    fn reply_channel(&mut self) -> (Option<Snapshot>, SyncSender<SnapshotResult>) {
         self.app.tick_project_save(&self.ctx);
         let HostCommand::Snapshot(previous, reply) = self.requests.try_recv().unwrap() else {
             panic!("project save should request a snapshot");
@@ -87,24 +88,64 @@ impl Fixture {
         (previous, reply)
     }
 
-    fn finish_native_capture(&mut self, reply: SyncSender<SnapshotReply>, result: SnapshotResult) {
-        self.events.send(HostEvent::Window { open: false }).unwrap();
-        reply
-            .send(SnapshotReply {
-                closed_native: true,
-                result,
-            })
-            .unwrap();
+    fn finish_native_capture(&mut self, reply: SyncSender<SnapshotResult>, result: SnapshotResult) {
+        reply.send(result).unwrap();
         self.app.tick_project_save(&self.ctx);
     }
 
-    fn assert_reopens(&mut self) {
-        assert!(matches!(self.requests.try_recv(), Ok(HostCommand::Reopen)));
-        self.events.send(HostEvent::Window { open: true }).unwrap();
-        self.app
-            .device_editor
-            .poll_plugin(&self.ctx, self.app.workspace.as_ref().map(|w| &w.session));
+    /// The hand moves parameter 17 in the window.
+    #[cfg(target_os = "macos")]
+    fn window_moves(&mut self) {
+        self.events
+            .send(HostEvent::Moved(
+                0,
+                ndms_plugins::EditorMoves {
+                    values: vec![(17, 0.75)],
+                    gestures: vec![(17, true), (17, false)],
+                    state_changed: false,
+                },
+            ))
+            .unwrap();
+        self.app.poll_plugin_editor(&self.ctx, &mut Vec::new());
+    }
+
+    /// Answer as the plug-in process until the editor is gone.
+    #[cfg(target_os = "macos")]
+    fn unload(&mut self, last: Snapshot) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.app.device_editor.has_plugin_editor() {
+            self.app.poll_plugin_editor(&self.ctx, &mut Vec::new());
+            self.app.tick_live_plugin_moves(&self.ctx);
+            match self.requests.try_recv() {
+                Ok(HostCommand::CloseWindow) => {
+                    self.events.send(HostEvent::Window { open: false }).unwrap();
+                }
+                Ok(HostCommand::Capture(_, reply)) => {
+                    let _ = reply.send(Ok(follow::Captured {
+                        snapshot: last.clone(),
+                        changed: true,
+                    }));
+                }
+                Ok(HostCommand::Close) => self.events.send(HostEvent::Closed).unwrap(),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "the editor stays loaded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_window_stays(&mut self) {
         self.assert_retained_editor();
+        assert_eq!(
+            self.app
+                .device_editor
+                .plugins
+                .editor
+                .as_ref()
+                .unwrap()
+                .phase,
+            Phase::EditorOpen
+        );
     }
 
     fn assert_retained_editor(&mut self) {
@@ -153,13 +194,13 @@ fn project_save_waits_and_persists_the_open_editor_without_redundant_edits() {
     let editor = fixture.app.device_editor.plugins.editor.as_ref().unwrap();
     editor
         .request
-        .try_send(HostCommand::SetParameter { id: 0, value: 1.0 })
+        .try_send(HostCommand::ReadParameters(vec![0]))
         .unwrap();
     fixture.app.dispatch(Action::Save, &fixture.ctx);
     fixture.app.tick_project_save(&fixture.ctx);
     assert!(matches!(
         fixture.requests.try_recv(),
-        Ok(HostCommand::SetParameter { .. })
+        Ok(HostCommand::ReadParameters(_))
     ));
     let (applied, reply) = fixture.reply_channel();
     assert!(applied.is_none());
@@ -174,7 +215,7 @@ fn project_save_waits_and_persists_the_open_editor_without_redundant_edits() {
         Some(snapshot(1).state.as_bytes())
     );
     assert!(!fixture.session().is_dirty());
-    fixture.assert_reopens();
+    fixture.assert_window_stays();
 
     let saved_stamp = fixture.session().stamp();
     fixture.app.dispatch(Action::Save, &fixture.ctx);
@@ -185,7 +226,7 @@ fn project_save_waits_and_persists_the_open_editor_without_redundant_edits() {
         Ok(snapshot(1).changed_since(Some(&applied), &applied.values)),
     );
     assert_eq!(fixture.session().stamp(), saved_stamp);
-    fixture.assert_reopens();
+    fixture.assert_window_stays();
 
     fixture.app.dispatch(Action::Undo, &fixture.ctx);
     assert!(fixture.session().is_dirty());
@@ -212,7 +253,7 @@ fn project_save_as_keeps_the_editor_attached_to_the_copy() {
         Some(snapshot(2).state.as_bytes())
     );
     assert_eq!(saved_state(&fixture.source), None);
-    fixture.assert_reopens();
+    fixture.assert_window_stays();
 }
 
 #[test]
@@ -278,10 +319,7 @@ fn project_save_as_refuses_failed_disconnected_or_stale_editor_state() {
         let (_, reply) = fixture.reply_channel();
         match failure {
             "failed" => reply
-                .send(SnapshotReply {
-                    closed_native: true,
-                    result: Err("fixture could not read state".into()),
-                })
+                .send(Err("fixture could not read state".into()))
                 .unwrap(),
             "disconnected" => drop(reply),
             "stale" => {
@@ -298,10 +336,7 @@ fn project_save_as_refuses_failed_disconnected_or_stale_editor_state() {
                     )
                     .unwrap();
                 reply
-                    .send(SnapshotReply {
-                        closed_native: true,
-                        result: Ok(snapshot(4).changed_since(None, &[])),
-                    })
+                    .send(Ok(snapshot(4).changed_since(None, &[])))
                     .unwrap();
             }
             "replacement" => {
@@ -310,10 +345,7 @@ fn project_save_as_refuses_failed_disconnected_or_stale_editor_state() {
                 editor.phase = Phase::Opening;
                 assert!(
                     reply
-                        .send(SnapshotReply {
-                            closed_native: true,
-                            result: Ok(snapshot(4).changed_since(None, &[]))
-                        })
+                        .send(Ok(snapshot(4).changed_since(None, &[])))
                         .is_err()
                 );
             }
@@ -383,7 +415,7 @@ fn project_save_cancelled_while_waiting_retains_unsaved_settings_and_allows_retr
     assert!(!destination.exists());
     assert!(fixture.session().is_dirty());
     assert_eq!(saved_state(&fixture.source), None);
-    fixture.assert_reopens();
+    fixture.assert_window_stays();
 
     let Some(Modal::Changes(transition)) = fixture.app.modal.take() else {
         unreachable!()
@@ -447,7 +479,7 @@ fn project_save_write_failure_preserves_the_captured_settings_and_cancels_leave(
     ));
     assert!(fixture.session().is_dirty());
     assert_eq!(saved_state(&fixture.source), None);
-    fixture.assert_reopens();
+    fixture.assert_window_stays();
 }
 
 #[test]
@@ -551,10 +583,7 @@ fn quit_dialog_waits_for_plugin_state_and_ignores_a_replaced_session() {
                     .app
                     .replace(crate::project_template::new(), &fixture.ctx);
                 let replacement = fixture.session().stamp();
-                let _ = reply.send(SnapshotReply {
-                    closed_native: true,
-                    result: Ok(snapshot(9).changed_since(None, &[])),
-                });
+                let _ = reply.send(Ok(snapshot(9).changed_since(None, &[])));
                 fixture.app.tick_project_save(&fixture.ctx);
                 assert_eq!(fixture.session().stamp(), replacement);
                 assert!(!fixture.app.exit_approved);
@@ -592,7 +621,7 @@ fn synthetic_editor_info() -> PluginInfo {
 }
 
 #[test]
-fn project_save_reopens_parameters_if_the_previous_native_view_is_unavailable() {
+fn project_save_keeps_the_window_and_a_missing_view_falls_back_to_parameters() {
     let mut fixture = Fixture::new();
     fixture.ctx.enable_accesskit();
     let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
@@ -604,16 +633,20 @@ fn project_save_reopens_parameters_if_the_previous_native_view_is_unavailable() 
         .dispatch(Action::SaveAs { version: false }, &fixture.ctx);
     let (_, reply) = fixture.reply_channel();
     fixture.finish_native_capture(reply, Ok(snapshot(3).changed_since(None, &[])));
-    assert!(matches!(
-        fixture.requests.try_recv(),
-        Ok(HostCommand::Reopen)
-    ));
+    fixture.assert_window_stays();
+    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
+    editor.phase = Phase::Opening;
+    fixture
+        .events
+        .send(HostEvent::Window { open: false })
+        .unwrap();
     fixture
         .events
         .send(HostEvent::EditorUnavailable("missing view".into()))
         .unwrap();
 
-    // The worker queued its close before the save completed. Neither response needs a visible card.
+    // The worker queued its close before the window opened again. Neither response needs a visible
+    // card.
     let mut frame = || {
         fixture.ctx.run(Default::default(), |ctx| {
             fixture.app.poll_plugin_editor(ctx, &mut vec![]);
@@ -717,18 +750,39 @@ fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
     assert_eq!(saved_state(&fixture.source), None);
 
     fixture.app.dispatch(Action::Save, &fixture.ctx);
+    fixture.app.tick_live_plugin_moves(&fixture.ctx);
     fixture.app.tick_project_save(&fixture.ctx);
     assert!(
         matches!(fixture.requests.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [98])
     );
+    fixture.app.tick_live_plugin_moves(&fixture.ctx);
     fixture.app.tick_project_save(&fixture.ctx);
     assert!(matches!(
         fixture.requests.try_recv(),
         Ok(HostCommand::SetMidiParameters(values)) if values == BTreeMap::from([(98, -40.0)])
     ));
     assert_eq!(saved_state(&fixture.source), None);
-    let (_, reply) = fixture.reply_channel();
-    fixture.finish_native_capture(reply, Ok(snapshot(40).changed_since(None, &[])));
+    // The movement becomes one edit first. The save then finds nothing new in the editor.
+    fixture.app.tick_live_plugin_moves(&fixture.ctx);
+    let Ok(HostCommand::Capture(None, reply)) = fixture.requests.try_recv() else {
+        panic!("the moved settings are not read");
+    };
+    reply
+        .send(Ok(follow::Captured {
+            snapshot: snapshot(40),
+            changed: true,
+        }))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fixture.app.device_editor.has_live_moves() {
+        fixture.app.tick_live_plugin_moves(&fixture.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fixture.app.tick_project_save(&fixture.ctx);
+    let (applied, reply) = fixture.reply_channel();
+    let applied = applied.unwrap();
+    fixture.finish_native_capture(reply, Ok(snapshot(40).changed_since(Some(&applied), &[])));
     assert_eq!(
         saved_state(&fixture.source).as_deref(),
         Some(snapshot(40).state.as_bytes())
@@ -959,27 +1013,22 @@ fn rack_editor_case(case: RackEditorCase) {
         case,
         RackEditorCase::Revoke | RackEditorCase::RevokeBeforeSaved
     ) {
-        if matches!(case, RackEditorCase::RevokeBeforeSaved) {
-            click(&mut fixture, request, "Save plug-in settings");
-            assert!(matches!(
-                fixture.requests.try_recv(),
-                Ok(HostCommand::Save(None))
-            ));
-        }
+        let reply = matches!(case, RackEditorCase::RevokeBeforeSaved).then(|| {
+            fixture.window_moves();
+            fixture.app.device_editor.undo_live_moves();
+            fixture.app.tick_live_plugin_moves(&fixture.ctx);
+            let Ok(HostCommand::Capture(None, reply)) = fixture.requests.try_recv() else {
+                panic!("the moved settings are not read");
+            };
+            reply
+        });
         click(&mut fixture, request, "Revoke processing approval");
-        if matches!(case, RackEditorCase::RevokeBeforeSaved) {
-            fixture
-                .events
-                .send(HostEvent::Saved {
-                    picture: None,
-                    bytes: snapshot(7).state.as_bytes().to_vec(),
-                    changed: vec![17],
-                    close_warning: None,
-                })
-                .unwrap();
-            let mut deferred = Vec::new();
-            fixture.app.poll_plugin_editor(&fixture.ctx, &mut deferred);
-            assert!(deferred.is_empty());
+        if let Some(reply) = reply {
+            let _ = reply.send(Ok(follow::Captured {
+                snapshot: snapshot(7),
+                changed: true,
+            }));
+            fixture.app.tick_live_plugin_moves(&fixture.ctx);
             assert_eq!(fixture.session().stamp(), request.stamp);
         }
         fixture
@@ -1002,12 +1051,7 @@ fn rack_editor_case(case: RackEditorCase) {
         assert!(
             fixture
                 .events
-                .send(HostEvent::Saved {
-                    picture: None,
-                    bytes: snapshot(7).state.as_bytes().to_vec(),
-                    changed: vec![17],
-                    close_warning: None,
-                })
+                .send(HostEvent::Window { open: false })
                 .is_err()
         );
         let loaded = ProjectSession::new(ProjectDocument::open(&fixture.source).unwrap());
@@ -1033,39 +1077,12 @@ fn rack_editor_case(case: RackEditorCase) {
             let (prior, reply) = fixture.reply_channel();
             assert!(prior.is_none());
             fixture.finish_native_capture(reply, Ok(delta));
-            fixture.assert_reopens();
+            fixture.assert_window_stays();
         }
         RackEditorCase::EditorSave => {
-            click(&mut fixture, request, "Save plug-in settings");
-            assert!(matches!(
-                fixture.requests.try_recv(),
-                Ok(HostCommand::Save(None))
-            ));
-            let (captured, changed) = delta.unwrap();
-            fixture
-                .events
-                .send(HostEvent::Saved {
-                    picture: None,
-                    bytes: captured.state.as_bytes().to_vec(),
-                    changed,
-                    close_warning: None,
-                })
-                .unwrap();
-            let edit = fixture
-                .app
-                .device_editor
-                .poll_plugin(
-                    &fixture.ctx,
-                    fixture
-                        .app
-                        .workspace
-                        .as_ref()
-                        .map(|workspace| &workspace.session),
-                )
-                .unwrap();
-            fixture
-                .app
-                .dispatch(Action::DeviceEditorEdit(edit), &fixture.ctx);
+            fixture.window_moves();
+            click(&mut fixture, request, "Unload plug-in parameters");
+            fixture.unload(snapshot(7));
             assert!(!fixture.app.device_editor.has_plugin_editor());
             fixture.app.dispatch(Action::Save, &fixture.ctx);
         }
@@ -1203,7 +1220,7 @@ fn f1706_project_save_persists_state_and_picture_in_one_step_and_refreshes_just_
         let mut current = snapshot(2);
         current.picture = Some(image.to_vec());
         fixture.finish_native_capture(reply, Ok(current.changed_since(previous.as_ref(), &[])));
-        fixture.assert_reopens();
+        fixture.assert_window_stays();
         assert!(!fixture.session().is_dirty());
         assert!(
             !fixture
@@ -1289,7 +1306,7 @@ fn f1706_project_save_persists_state_and_picture_in_one_step_and_refreshes_just_
     let mut retry = snapshot(2);
     retry.picture = Some(first.clone());
     fixture.finish_native_capture(reply, Ok(retry.changed_since(previous.as_ref(), &[])));
-    fixture.assert_reopens();
+    fixture.assert_window_stays();
     assert!(fixture.session().is_dirty());
     assert_eq!(
         read(&ProjectDocument::open(&fixture.source).unwrap()),
@@ -1408,7 +1425,7 @@ fn f0100_note_stays_with_the_pending_editor_save_and_cannot_leak_after_cancellat
         }
         let state = snapshot(if cancel { 1 } else { 2 });
         fixture.finish_native_capture(reply, Ok(state.changed_since(None, &[])));
-        fixture.assert_reopens();
+        fixture.assert_window_stays();
     }
     let index = ndms_history::read_history(&fixture.source).unwrap();
     assert_eq!(index.versions.len(), 1);

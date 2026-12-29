@@ -2,19 +2,22 @@
 // Mapped plug-in moves follow Nota's ControlApplier.cs and MidiLearnService.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-//! MIDI Learn moves for approved plug-ins that play while their editor is closed.
+//! Moves of plug-ins that play, from MIDI Learn and from an open editor.
 //!
-//! A move reaches the playing plug-in at once. After a pause, an isolated host applies the moved
-//! values to the saved settings, because the playing one also carries automation. While automation
-//! records, the move goes to the parameter's lane instead.
+//! A move reaches the playing plug-in at once. After a pause, the open editor or an isolated host
+//! gives the new settings to the project, because the playing plug-in also carries automation.
+//! While automation records, the move goes to the parameter's lane instead.
 
 use ndms_plugins::ParameterTouches;
 
+use super::follow::{CapturedReply, Heard, Turn, heard};
 use super::*;
 use crate::playback::{Playback, PlayingDevice};
 
 /// `ControlApplier.MixPause`. One movement is one undo step.
 const PAUSE: Duration = Duration::from_secs(1);
+/// A plug-in can forget to report the end of a gesture.
+const HELD_STILL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Live {
@@ -25,6 +28,8 @@ pub(super) struct Live {
     /// Automation records now.
     writing: bool,
     recorded: Vec<Command>,
+    /// Moves of a hand, which stop writing when it lets go.
+    touched: Vec<(Command, bool)>,
 }
 
 struct Playing {
@@ -54,14 +59,39 @@ struct Unautomated {
 struct Moves {
     target: Target,
     values: BTreeMap<u32, f32>,
+    /// The values that take over from automation.
+    by_hand: BTreeSet<u32>,
+    settings: Settings,
     last: Instant,
     job: Option<Job>,
 }
 
+/// Settings of an open editor that its parameters may not show.
+#[derive(Clone, Copy, Default, PartialEq, PartialOrd)]
+enum Settings {
+    #[default]
+    Unchanged,
+    /// The window closed. Look at them once.
+    Check,
+    /// The plug-in reported a change.
+    Changed,
+}
+
 struct Job {
     values: BTreeMap<u32, f32>,
+    settings: Settings,
     cancel: Arc<OpenCancellation>,
-    result: Receiver<Result<Vec<u8>, String>>,
+    result: Receiver<Result<Kept, String>>,
+}
+
+/// New settings for the project.
+struct Kept {
+    bytes: Vec<u8>,
+    snapshot: Option<Snapshot>,
+    /// They differ from the project's settings.
+    changed: bool,
+    /// The playing plug-in cannot reach them through its parameters.
+    reload: bool,
 }
 
 impl Drop for Job {
@@ -71,10 +101,12 @@ impl Drop for Job {
 }
 
 /// Settings from one finished movement, ready to become one project edit.
-struct LiveSettings {
+pub(super) struct LiveSettings {
     device: hosted::Device,
-    edit: DeviceEditorEdit,
+    pub(super) edit: Option<DeviceEditorEdit>,
     values: BTreeMap<u32, f32>,
+    snapshot: Option<Snapshot>,
+    reload: bool,
 }
 
 impl Playing {
@@ -114,9 +146,144 @@ impl Playing {
     }
 }
 
+impl Moves {
+    fn unsaved(&self) -> bool {
+        !self.values.is_empty()
+            || self.settings == Settings::Changed
+            || (self.job.as_ref()).is_some_and(|job| job.settings == Settings::Changed)
+    }
+}
+
 impl Live {
     pub(super) fn moved(&self, device: DeviceId) -> bool {
+        (self.moves.iter()).any(|moves| moves.target.device == device && moves.unsaved())
+    }
+
+    /// Whether the project still waits for something from this device, or has to look at it.
+    pub(super) fn follows(&self, device: DeviceId) -> bool {
         self.moves.iter().any(|moves| moves.target.device == device)
+    }
+
+    fn moves_of(&mut self, target: &Target, now: Instant) -> &mut Moves {
+        let device = target.device;
+        let index = (self.moves.iter()).position(|moves| moves.target.device == device);
+        let index = index.unwrap_or_else(|| {
+            self.moves.push(Moves {
+                target: target.clone(),
+                values: BTreeMap::new(),
+                by_hand: BTreeSet::new(),
+                settings: Settings::Unchanged,
+                last: now,
+                job: None,
+            });
+            self.moves.len() - 1
+        });
+        &mut self.moves[index]
+    }
+
+    /// Play a value now and keep it for the project. A lane only yields to a hand.
+    pub(super) fn keep_move(
+        &mut self,
+        session: &ProjectSession,
+        target: &Target,
+        (parameter, value): (u32, f32),
+        by_hand: bool,
+        now: Instant,
+    ) {
+        if let Some(playing) = self.playing_mut(target.device) {
+            if by_hand
+                || !session.hosted_parameter_automated(target.device, target.plugin, parameter)
+            {
+                playing.hold(parameter, value);
+            } else {
+                playing.touches.keep(parameter, value);
+            }
+        }
+        let moves = self.moves_of(target, now);
+        moves.last = now;
+        moves.values.insert(parameter, value);
+        if by_hand {
+            moves.by_hand.insert(parameter);
+        }
+    }
+
+    /// The open editor may hold settings that no parameter shows. A plug-in reported them, or its
+    /// window closed.
+    pub(super) fn settings_changed(&mut self, target: &Target, reported: bool) {
+        let settings = if reported {
+            Settings::Changed
+        } else {
+            Settings::Check
+        };
+        let moves = self.moves_of(target, Instant::now());
+        if moves.settings < settings {
+            moves.settings = settings;
+        }
+    }
+
+    /// Give a move by hand to automation recording. Returns false when it stays an ordinary move.
+    pub(super) fn record_turn(
+        &mut self,
+        session: &ProjectSession,
+        target: &Target,
+        turn: &Turn,
+    ) -> bool {
+        let device = target.midi_device();
+        let normalized = self.playing_mut(device.id).and_then(|playing| {
+            let mut rows = playing.info.parameters.iter();
+            hosted::normalized(turn.value, rows.find(|row| row.id == turn.parameter)?)
+        });
+        let Some(command) = normalized.and_then(|normalized| {
+            self.record(session, device, (turn.parameter, turn.value), normalized)
+        }) else {
+            return false;
+        };
+        self.touched.push((command, turn.released));
+        true
+    }
+
+    fn record(
+        &mut self,
+        session: &ProjectSession,
+        device: hosted::Device,
+        (parameter, value): (u32, f32),
+        normalized: f64,
+    ) -> Option<Command> {
+        if !self.writing {
+            return None;
+        }
+        let playing = self.playing_mut(device.id)?;
+        let command = Command::RecordHostedParameter {
+            device: device.id,
+            plugin: device.plugin,
+            parameter,
+            value: normalized,
+            before: playing.before(parameter),
+        };
+        session.recordable_parameter(&command)?;
+        playing.touch(parameter, value);
+        playing.held.remove(&parameter);
+        playing
+            .recording
+            .entry(parameter)
+            .or_insert(Recorded {
+                value,
+                new_lane: !session.hosted_parameter_automated(device.id, device.plugin, parameter),
+            })
+            .value = value;
+        // The lane records this movement from here, so its unsaved start is not an edit of its own.
+        if let Some(index) = (self.moves.iter()).position(|moves| moves.target.device == device.id)
+        {
+            let moves = &mut self.moves[index];
+            moves.by_hand.remove(&parameter);
+            if moves.values.remove(&parameter).is_some() {
+                moves.job = None;
+                if !moves.unsaved() {
+                    self.moves.swap_remove(index);
+                }
+            }
+        }
+        Some(command)
     }
 
     /// Play the values that a movement replaced.
@@ -127,6 +294,14 @@ impl Live {
                 playing.held.remove(parameter);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn target_of(&self, plugin: PluginId) -> Option<Target> {
+        let mut playing = self.playing.iter();
+        playing
+            .find(|playing| playing.target.plugin == plugin)
+            .map(|playing| playing.target.clone())
     }
 
     fn playing_mut(&mut self, device: DeviceId) -> Option<&mut Playing> {
@@ -148,17 +323,22 @@ impl crate::devices_editor::DeviceEditor {
             plugins.live = Live::default();
             return;
         };
-        let approvals: HashMap<_, _> = playback.insert_hosted_approvals(session).collect();
+        let approvals: HashMap<_, _> = playback.all_hosted_approvals(session).collect();
         let current = |target: &Target| {
             target.matches(session, &plugins.binaries, &plugins.rack_approved)
                 && approvals
                     .get(&(target.generation, target.device, target.plugin))
                     .is_some_and(|binary| same_binary(binary.as_ref(), target.binary.as_ref()))
         };
+        // An open editor keeps its moves for the project, even when its plug-in does not play.
+        let edited = |target: &Target| {
+            (plugins.editor.as_ref()).is_some_and(|editor| editor.target.device == target.device)
+                && target.matches(session, &plugins.binaries, &plugins.rack_approved)
+        };
         let live = &mut plugins.live;
         let (moves, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut live.moves)
             .into_iter()
-            .partition(|moves| current(&moves.target));
+            .partition(|moves| current(&moves.target) || edited(&moves.target));
         live.moves = moves;
         for moves in dropped {
             live.put_back(&moves);
@@ -176,7 +356,7 @@ impl crate::devices_editor::DeviceEditor {
                 track: device.track,
                 device: device.id,
                 generation: device.generation,
-                saved: SavedState::Insert(state),
+                saved: state,
                 plugin: device.plugin,
                 binary,
             };
@@ -212,7 +392,8 @@ impl crate::devices_editor::DeviceEditor {
         }
     }
 
-    /// Every plug-in a mapped control can reach. An open editor keeps its device to itself.
+    /// Every plug-in a mapped control can reach. An open editor answers for its own device, and a
+    /// rack answers for the plug-ins inside it through its macros.
     pub(crate) fn hosted_midi_surfaces(
         &self,
         session: &ProjectSession,
@@ -223,40 +404,40 @@ impl crate::devices_editor::DeviceEditor {
                     .live
                     .playing
                     .iter()
-                    .filter(|playing| !self.plugins.editing(playing.target.device))
+                    .filter(|playing| {
+                        matches!(playing.target.saved, SavedState::Insert(_))
+                            && !self.plugins.editing(playing.target.device)
+                    })
                     .map(Playing::surface),
             ),
         )
     }
 
-    pub(super) fn move_playing(&mut self, edit: &hosted::Edit, now: Instant) {
-        if self.plugins.editing(edit.address.device.id) {
+    /// Play a move of a mapped control and keep it. An open editor takes the same value.
+    pub(super) fn move_playing(
+        &mut self,
+        session: &ProjectSession,
+        edit: &hosted::Edit,
+        now: Instant,
+    ) {
+        let plugins = &mut self.plugins;
+        let device = edit.address.device;
+        if plugins.opening(device.id) {
             return;
         }
-        let live = &mut self.plugins.live;
-        let Some(playing) = live.playing_mut(edit.address.device.id) else {
+        let (target, moved) = if let Some(playing) = plugins.live.playing_mut(device.id) {
+            (playing.target.clone(), playing.surface().value(edit))
+        } else if let Some(editor) = plugins.editor_of(device.id) {
+            let surface = editor.parameters.midi_surface(device);
+            (
+                editor.target.clone(),
+                surface.and_then(|surface| surface.value(edit)),
+            )
+        } else {
             return;
         };
-        let Some((parameter, value)) = playing.surface().value(edit) else {
-            return;
-        };
-        playing.hold(parameter, value);
-        let target = playing.target.clone();
-        match live
-            .moves
-            .iter_mut()
-            .find(|moves| moves.target.device == target.device)
-        {
-            Some(moves) => {
-                moves.values.insert(parameter, value);
-                moves.last = now;
-            }
-            None => live.moves.push(Moves {
-                target,
-                values: BTreeMap::from([(parameter, value)]),
-                last: now,
-                job: None,
-            }),
+        if let Some(moved) = moved {
+            plugins.live.keep_move(session, &target, moved, true, now);
         }
     }
 
@@ -268,52 +449,28 @@ impl crate::devices_editor::DeviceEditor {
         std::mem::take(&mut self.plugins.live.recorded)
     }
 
-    /// Give a move to automation recording. Returns false when it stays an ordinary move.
+    /// Moves of a hand for automation, and whether it let go.
+    pub(crate) fn take_touched_moves(&mut self) -> Vec<(Command, bool)> {
+        std::mem::take(&mut self.plugins.live.touched)
+    }
+
+    /// Give a move of a mapped control to automation recording. Returns false when it stays an
+    /// ordinary move.
     pub(super) fn record_playing(&mut self, session: &ProjectSession, edit: &hosted::Edit) -> bool {
         let live = &mut self.plugins.live;
         let device = edit.address.device;
-        if !live.writing {
-            return false;
-        }
-        let Some(playing) = live.playing_mut(device.id) else {
-            return false;
-        };
-        let Some((parameter, value)) = playing.surface().value(edit) else {
+        let Some(moved) =
+            (live.playing_mut(device.id)).and_then(|playing| playing.surface().value(edit))
+        else {
             return false;
         };
-        let command = Command::RecordHostedParameter {
-            device: device.id,
-            plugin: device.plugin,
-            parameter,
-            value: edit.normalized,
-            before: playing.before(parameter),
-        };
-        if session.recordable_parameter(&command).is_none() {
+        let Some(command) = live.record(session, device, moved, edit.normalized) else {
             return false;
-        }
-        playing.touch(parameter, value);
-        playing.held.remove(&parameter);
-        playing
-            .recording
-            .entry(parameter)
-            .or_insert(Recorded {
-                value,
-                new_lane: !session.hosted_parameter_automated(device.id, device.plugin, parameter),
-            })
-            .value = value;
-        // The lane records this movement from here, so its unsaved start is not an edit of its own.
-        if let Some(index) = live
-            .moves
-            .iter()
-            .position(|moves| moves.target.device == device.id)
-            && live.moves[index].values.remove(&parameter).is_some()
-        {
-            live.moves[index].job = None;
-            if live.moves[index].values.is_empty() {
-                live.moves.swap_remove(index);
-            }
-        }
+        };
         live.recorded.push(command);
+        if let Some(editor) = self.plugins.editor_of(device.id) {
+            editor.record(moved);
+        }
         true
     }
 
@@ -364,6 +521,10 @@ impl crate::devices_editor::DeviceEditor {
     }
 
     pub(crate) fn has_live_moves(&self) -> bool {
+        self.plugins.live.moves.iter().any(Moves::unsaved)
+    }
+
+    fn follows_live_moves(&self) -> bool {
         !self.plugins.live.moves.is_empty()
     }
 
@@ -372,27 +533,62 @@ impl crate::devices_editor::DeviceEditor {
     }
 
     /// Prepare the settings of finished movements. `flush` does not wait for the pause.
-    fn poll_live_moves(
+    pub(super) fn poll_live_moves(
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
         flush: bool,
     ) -> Option<Result<LiveSettings, String>> {
-        let opening = self
-            .plugins
-            .pending_open
-            .as_ref()
-            .map(|(target, _)| target.device);
-        let live = &mut self.plugins.live;
-        for index in 0..live.moves.len() {
-            let moves = &mut live.moves[index];
+        let plugins = &mut self.plugins;
+        let opening = (plugins.pending_open.as_ref()).map(|(target, _)| target.device);
+        let mut moves = std::mem::take(&mut plugins.live.moves);
+        // Only an editor can tell more than the moved values.
+        moves.retain(|moves| {
+            moves.job.is_some()
+                || !moves.values.is_empty()
+                || plugins.editor_of(moves.target.device).is_some()
+        });
+        plugins.live.moves = moves;
+        for index in 0..plugins.live.moves.len() {
+            let moves = &plugins.live.moves[index];
+            let device = moves.target.device;
             let Some(job) = &moves.job else {
-                let wait = PAUSE.saturating_sub(moves.last.elapsed());
-                if flush || opening == Some(moves.target.device) || wait.is_zero() {
-                    moves.job = Some(Job::start(ctx, session, &moves.target, &moves.values));
+                let held = moves.last.elapsed();
+                let playing = (plugins.live.playing.iter()).any(|p| p.target.device == device);
+                let editor = plugins
+                    .editor
+                    .as_mut()
+                    .filter(|e| e.target.device == device && e.phase != Phase::CaptureFailed);
+                let pause = if editor.as_ref().is_some_and(|editor| editor.held()) {
+                    HELD_STILL
                 } else {
+                    PAUSE
+                };
+                let wait = pause.saturating_sub(held);
+                let now = flush
+                    || opening == Some(device)
+                    || editor.as_ref().is_some_and(|editor| editor.unloading());
+                if !now && !wait.is_zero() {
                     ctx.request_repaint_after(wait);
+                    continue;
                 }
+                let source = match editor {
+                    None => Source::Saved,
+                    Some(editor) => {
+                        let Some(reply) = editor.capture_settings() else {
+                            ctx.request_repaint_after(Duration::from_millis(10));
+                            continue;
+                        };
+                        Source::Editor {
+                            reply,
+                            recorded: editor.recorded().clone(),
+                            playing,
+                        }
+                    }
+                };
+                let moves = &mut plugins.live.moves[index];
+                moves.job = Some(Job::start(ctx, session, moves, source));
+                moves.settings = Settings::Unchanged;
                 continue;
             };
             let result = match job.result.try_recv() {
@@ -401,21 +597,9 @@ impl crate::devices_editor::DeviceEditor {
                 Err(TryRecvError::Disconnected) => Err("The plug-in worker stopped.".into()),
             };
             return Some(match result {
-                Ok(bytes) => {
-                    let values = moves.job.take().expect("polled job").values.clone();
-                    Ok(LiveSettings {
-                        device: moves.target.midi_device(),
-                        edit: moves.target.state_edit(
-                            bytes,
-                            values.keys().copied().collect(),
-                            None,
-                        ),
-                        values,
-                    })
-                }
+                Ok(kept) => Ok(plugins.live_settings(session, index, kept)),
                 Err(error) => {
-                    let device = moves.target.device;
-                    self.discard_live_moves(device);
+                    self.discard_live_moves(session, device);
                     Err(error)
                 }
             });
@@ -423,7 +607,7 @@ impl crate::devices_editor::DeviceEditor {
         None
     }
 
-    fn discard_live_moves(&mut self, device: DeviceId) {
+    fn discard_live_moves(&mut self, session: &ProjectSession, device: DeviceId) {
         let live = &mut self.plugins.live;
         let Some(index) = live
             .moves
@@ -434,14 +618,17 @@ impl crate::devices_editor::DeviceEditor {
         };
         let moves = live.moves.swap_remove(index);
         live.put_back(&moves);
+        self.plugins.discard_editor_changes(session, device);
     }
 
-    /// The project has these settings now. Later moves of the same device stay pending.
+    /// The project has these settings now. Later moves of the same device stay pending. With
+    /// `last`, only later moves by hand do, since a plug-in can keep moving its own parameters.
     /// Returns the state before and after the edit.
     fn finish_live_moves(
         &mut self,
         session: &ProjectSession,
         settings: &LiveSettings,
+        last: bool,
     ) -> Option<[SavedState; 2]> {
         let device = settings.device.id;
         let plugins = &mut self.plugins;
@@ -453,11 +640,20 @@ impl crate::devices_editor::DeviceEditor {
         let moves = &mut plugins.live.moves[index];
         let next = moves.target.current_state(session)?;
         let previous = std::mem::replace(&mut moves.target.saved, next.clone());
+        let by_hand = &moves.by_hand;
+        moves.values.retain(|parameter, value| {
+            settings.values.get(parameter) != Some(&*value)
+                && (!last || by_hand.contains(parameter))
+        });
+        let values = &moves.values;
         moves
-            .values
-            .retain(|parameter, value| settings.values.get(parameter) != Some(&*value));
-        if moves.values.is_empty() {
+            .by_hand
+            .retain(|parameter| values.contains_key(parameter));
+        if moves.values.is_empty() && (last || moves.settings == Settings::Unchanged) {
             plugins.live.moves.swap_remove(index);
+        }
+        if let Some(editor) = plugins.editor_of(device) {
+            editor.kept(next.clone(), settings.snapshot.clone(), &settings.values);
         }
         if let Some((target, _)) = &mut plugins.pending_open
             && target.device == device
@@ -518,6 +714,8 @@ impl crate::Desktop {
         }
         if !self.device_editor.has_live_moves() {
             self.device_editor.plugins.live.undo = false;
+        }
+        if !self.device_editor.follows_live_moves() {
             return;
         }
         let flush = self.pending_project_save.is_some() || self.device_editor.plugins.live.undo;
@@ -536,7 +734,7 @@ impl crate::Desktop {
             .poll_live_moves(ctx, &workspace.session, flush)
         {
             None => return,
-            Some(Ok(settings)) => self.commit_live_move(ctx, &settings),
+            Some(Ok(settings)) => self.commit_live_move(ctx, &settings, flush),
             Some(Err(error)) => Err(error),
         };
         if let Err(error) = result {
@@ -553,22 +751,36 @@ impl crate::Desktop {
         }
     }
 
-    fn commit_live_move(&mut self, ctx: &Context, settings: &LiveSettings) -> Result<(), String> {
+    fn commit_live_move(
+        &mut self,
+        ctx: &Context,
+        settings: &LiveSettings,
+        last: bool,
+    ) -> Result<(), String> {
+        let routing = (settings.reload && self.playback.has_graph())
+            .then(|| crate::playback::RoutingEdit::before(self.current_session()));
         let session = &mut self.workspace.as_mut().expect("polled moves").session;
         let before = (session.stamp(), session.automation_override_count());
-        if let Err(error) = settings.edit.apply(session) {
-            self.device_editor.discard_live_moves(settings.device.id);
+        if let Some(edit) = &settings.edit
+            && let Err(error) = edit.apply(session)
+        {
+            self.device_editor
+                .discard_live_moves(session, settings.device.id);
             return Err(error.to_string());
         }
         let after = (session.stamp(), session.automation_override_count());
-        if let Some([SavedState::Insert(previous), SavedState::Insert(saved)]) =
-            self.device_editor.finish_live_moves(session, settings)
+        if let Some([previous, saved]) = self
+            .device_editor
+            .finish_live_moves(session, settings, last)
+            && !settings.reload
         {
             self.playback
-                .adopt_saved_state(settings.device, previous.as_deref(), saved.as_deref());
+                .adopt_saved_state(settings.device, &previous, &saved);
         }
         if before.0 != after.0 {
-            let change = if before.1 == after.1 {
+            let change = if settings.reload {
+                Self::classify_edit(routing, session, self.playback.playing, false)
+            } else if before.1 == after.1 {
                 crate::playback::GraphChange::PreserveRender
             } else {
                 crate::playback::GraphChange::Routing
@@ -577,37 +789,107 @@ impl crate::Desktop {
         }
         Ok(())
     }
+
+    fn current_session(&self) -> &ProjectSession {
+        &self.workspace.as_ref().expect("polled moves").session
+    }
 }
 
 impl PluginInspector {
     fn editing(&self, device: DeviceId) -> bool {
-        self.editor
-            .as_ref()
-            .is_some_and(|editor| editor.target.device == device)
-            || self
-                .pending_open
-                .as_ref()
-                .is_some_and(|(target, _)| target.device == device)
+        (self.editor.as_ref()).is_some_and(|editor| editor.target.device == device)
+            || self.opening(device)
+    }
+
+    fn opening(&self, device: DeviceId) -> bool {
+        (self.pending_open.as_ref()).is_some_and(|(target, _)| target.device == device)
+    }
+
+    /// Turn finished settings into the edit that the project still needs.
+    fn live_settings(
+        &mut self,
+        session: &ProjectSession,
+        index: usize,
+        kept: Kept,
+    ) -> LiveSettings {
+        let moves = &mut self.live.moves[index];
+        let device = moves.target.midi_device();
+        let values = moves.job.take().expect("polled job").values.clone();
+        let changed: Vec<_> = (values.keys().copied())
+            .filter(|parameter| moves.by_hand.contains(parameter))
+            .collect();
+        let target = moves.target.clone();
+        let mut snapshot = kept.snapshot;
+        let picture = (snapshot.as_mut())
+            .and_then(|snapshot| snapshot.picture.take())
+            .filter(|_| {
+                (self.editor_of(device.id)).is_some_and(|editor| {
+                    editor.parameters.picture_consent.load(Ordering::Acquire) % 2 != 0
+                })
+            });
+        // A lane yields to the hand even when the hand returns to the saved value.
+        let needed = kept.changed
+            || picture.is_some()
+            || changed.iter().any(|&parameter| {
+                session.hosted_parameter_automated(device.id, device.plugin, parameter)
+            });
+        LiveSettings {
+            device,
+            edit: needed.then(|| target.state_edit(kept.bytes, changed, picture)),
+            values,
+            snapshot: snapshot.filter(|_| needed),
+            reload: kept.reload,
+        }
     }
 }
 
+/// Where the new settings come from.
+enum Source {
+    /// The saved settings with the moved values.
+    Saved,
+    /// The open editor, which can also hold settings that no parameter shows.
+    Editor {
+        reply: Receiver<CapturedReply>,
+        /// Values that automation recorded in this editor.
+        recorded: BTreeMap<u32, f32>,
+        playing: bool,
+    },
+}
+
 impl Job {
-    fn start(
-        ctx: &Context,
-        session: &ProjectSession,
-        target: &Target,
-        values: &BTreeMap<u32, f32>,
-    ) -> Self {
+    fn start(ctx: &Context, session: &ProjectSession, moves: &Moves, source: Source) -> Self {
         let cancel = Arc::new(OpenCancellation::default());
         let (tx, result) = mpsc::sync_channel(1);
         let run = {
             let ctx = ctx.clone();
             let doc = session.document().clone();
-            let target = target.clone();
-            let values = values.clone();
+            let target = moves.target.clone();
+            let values = moves.values.clone();
+            let reported = moves.settings == Settings::Changed;
             let cancel = cancel.clone();
             move || {
-                let _ = tx.send(settings_with(&doc, &target, &values, &cancel));
+                let _ = tx.send(match source {
+                    Source::Saved => {
+                        settings_with(&doc, &target, &values, &cancel).map(|bytes| Kept {
+                            bytes,
+                            snapshot: None,
+                            changed: true,
+                            reload: false,
+                        })
+                    }
+                    Source::Editor {
+                        reply,
+                        mut recorded,
+                        playing,
+                    } => {
+                        recorded.extend(&values);
+                        editor_settings(
+                            &reply,
+                            (playing, reported, values.is_empty()),
+                            |settings| compare(&doc, &target, &recorded, settings, &cancel),
+                        )
+                    }
+                });
                 ctx.request_repaint();
             }
         };
@@ -616,11 +898,64 @@ impl Job {
             .name("ndms-plugin-moves".into())
             .spawn(run);
         Self {
-            values: values.clone(),
+            values: moves.values.clone(),
+            settings: moves.settings,
             cancel,
             result,
         }
     }
+}
+
+/// Decide whether the project needs the editor's settings, and whether the playing plug-in has to
+/// load them.
+fn editor_settings(
+    reply: &Receiver<CapturedReply>,
+    (playing, reported, unmoved): (bool, bool, bool),
+    compare: impl FnOnce(&PluginState) -> Result<Heard, String>,
+) -> Result<Kept, String> {
+    let captured = (reply.recv()).map_err(|_| "The plug-in editor stopped.".to_owned())??;
+    let mut changed = captured.changed;
+    let mut reload = false;
+    if changed && (playing || unmoved && !reported) {
+        // Without an answer, loading the settings is the safe way to hear them.
+        let heard = compare(&captured.snapshot.state).unwrap_or(Heard::No);
+        if unmoved && !reported && heard != Heard::No {
+            changed = false;
+        }
+        reload = playing && changed && (heard == Heard::No || reported && heard == Heard::Unknown);
+    }
+    Ok(Kept {
+        bytes: captured.snapshot.state.as_bytes().to_vec(),
+        snapshot: Some(captured.snapshot),
+        changed,
+        reload,
+    })
+}
+
+fn compare(
+    doc: &ProjectDocument,
+    target: &Target,
+    values: &BTreeMap<u32, f32>,
+    settings: &PluginState,
+    cancel: &OpenCancellation,
+) -> Result<Heard, String> {
+    let initial = target.initial_state(doc)?;
+    let mut host = open_moved(target, cancel)?;
+    let heard = heard(&mut host, initial.as_ref(), values, settings);
+    let heard = heard.and_then(|heard| host.close().map(|()| heard));
+    heard.map_err(|error| error.to_string())
+}
+
+fn open_moved(target: &Target, cancel: &OpenCancellation) -> Result<PluginHost, String> {
+    PluginHost::open_cancellable(
+        &editor_worker()?,
+        target.plugin,
+        target.binary.as_ref(),
+        48_000,
+        LOAD_WAIT,
+        cancel,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn settings_with(
@@ -630,15 +965,7 @@ fn settings_with(
     cancel: &OpenCancellation,
 ) -> Result<Vec<u8>, String> {
     let initial = target.initial_state(doc)?;
-    let mut host = PluginHost::open_cancellable(
-        &editor_worker()?,
-        target.plugin,
-        target.binary.as_ref(),
-        48_000,
-        LOAD_WAIT,
-        cancel,
-    )
-    .map_err(|error| error.to_string())?;
+    let mut host = open_moved(target, cancel)?;
     let bytes = (|| {
         if let Some(state) = initial {
             host.restore_state(&state)?;

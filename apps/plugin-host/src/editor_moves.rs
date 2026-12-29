@@ -51,7 +51,9 @@ impl Known {
         let mut moves = unit.take_editor_signals();
         for (id, known) in ids(unit).into_iter().zip(known) {
             let value = read(unit, id);
-            if value.to_bits() == known.to_bits() {
+            // A hand that only holds a knob still tells where the knob is.
+            let touched = moves.gestures.iter().any(|(touched, _)| *touched == id);
+            if !touched && value.to_bits() == known.to_bits() {
                 continue;
             }
             if !value.is_nan() {

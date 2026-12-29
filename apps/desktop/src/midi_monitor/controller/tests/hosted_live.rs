@@ -17,6 +17,9 @@ use crate::{
     midi_monitor::hosted,
 };
 
+#[cfg(target_os = "linux")]
+mod editor;
+
 const WAIT: Duration = Duration::from_secs(10);
 const EFFECT_CC: u8 = 7;
 const INSTRUMENT_CC: u8 = 8;
@@ -53,6 +56,10 @@ impl Rig {
 
     /// The optional lane holds the effect gain at one value.
     fn build(format: BinaryFormat, place: Place, lane: Option<f64>) -> Self {
+        Self::with_macros(format, place, lane, true)
+    }
+
+    fn with_macros(format: BinaryFormat, place: Place, lane: Option<f64>, macros: bool) -> Self {
         let keyed = place == Place::Keyed;
         let variables = match (format, keyed) {
             _ if place == Place::Shell => ["NDMS_TEST_VST2_SHELL"; 2],
@@ -110,8 +117,10 @@ impl Rig {
         let mut document = ProjectDocument::new();
         let mut source = json!({"kind": -1, "pluginId": instrument, "bypassed": false});
         if place == Place::Rack {
+            let mut state = rack(instrument, effect);
+            state.mappings.retain(|_| macros);
             let (staged, state) = document
-                .with_plugin_state(&rack(instrument, effect).encode().unwrap())
+                .with_plugin_state(&state.encode().unwrap())
                 .unwrap();
             document = staged;
             source = json!({"kind": 3, "state": state});
@@ -122,6 +131,7 @@ impl Rig {
             state.kind = ndms_racks::RackKind::Audio;
             state.chains[0].instrument = ndms_racks::Child::default();
             state.mappings.remove(0);
+            state.mappings.retain(|_| macros);
             let (staged, state) = document
                 .with_plugin_state(&state.encode().unwrap())
                 .unwrap();
@@ -214,7 +224,11 @@ impl Rig {
 
     fn all_play(&self) -> bool {
         let outside_racks = (0..2).filter(|index| !self.in_rack(*index)).count();
-        self.app.playback.playing_devices(self.session()).count() == outside_racks
+        let playing = self.app.playback.playing_devices(self.session());
+        playing
+            .filter(|device| matches!(device.state, crate::playback::SavedState::Insert(_)))
+            .count()
+            == outside_racks
     }
 
     fn scan(&mut self, index: usize) -> ApprovedBinary {
@@ -339,6 +353,14 @@ impl Rig {
 
     /// Values of the lane on one device's first parameter.
     fn lane(&self, index: usize) -> Vec<f64> {
+        self.lane_points(index, "value")
+    }
+
+    fn lane_beats(&self, index: usize) -> Vec<f64> {
+        self.lane_points(index, "beat")
+    }
+
+    fn lane_points(&self, index: usize, key: &str) -> Vec<f64> {
         let device = [-1, 0][index];
         self.owner(index)["automation"]
             .as_array()
@@ -347,7 +369,7 @@ impl Rig {
             .find(|lane| lane["deviceIndex"] == device)
             .into_iter()
             .flat_map(|lane| lane["points"].as_array().unwrap())
-            .map(|point| point["value"].as_f64().unwrap())
+            .map(|point| point[key].as_f64().unwrap())
             .collect()
     }
 
@@ -842,7 +864,7 @@ fn gamepad_moves_play_and_record(format: BinaryFormat) {
             (true, false, true, &[]),
             &mut app.device_editor,
         );
-        app.record_hosted_moves();
+        app.record_hosted_moves(&rig.ctx);
     };
     pull(&mut rig, 1.0);
     pull(&mut rig, 0.5);
@@ -927,6 +949,15 @@ fn moves_record_into_a_lane(format: BinaryFormat, place: Place) {
         .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
     rig.play();
     rig.settle(full);
+    // A busy machine records the lanes over a longer time, and they need as long to play.
+    let end = [0, 1]
+        .into_iter()
+        .flat_map(|index| rig.lane_beats(index))
+        .fold(0.0, f64::max);
+    while rig.app.playback.playing && rig.app.playback.beat < end {
+        rig.frame();
+        std::thread::sleep(Duration::from_millis(4));
+    }
     rig.settle(level);
 }
 

@@ -73,7 +73,7 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
     let mut inspector = PluginInspector::default();
     let mut width = 275.0;
     let draw = |inspector: &mut PluginInspector, width, events| {
-        assert!(inspector.poll(&ctx, Some(&session)).is_none());
+        inspector.poll(&ctx, Some(&session));
         ctx.run(
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -119,6 +119,7 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
         claims: Vec::new(),
         claim_version: 0,
         keys: Vec::new(),
+        follow: Default::default(),
     });
     events
         .send(HostEvent::Info {
@@ -220,7 +221,7 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
     draw(&mut inspector, width, vec![edit]);
     assert!(matches!(
         commands.try_recv(),
-        Ok(HostCommand::SetParameter { id: 3, value: 0.75 })
+        Ok(HostCommand::SetMidiParameters(values)) if values == BTreeMap::from([(3, 0.75)])
     ));
     let focus = inspector.focus.take().unwrap();
     assert_eq!(focus.stamp, session.stamp());
@@ -277,7 +278,7 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
     draw(&mut inspector, width, vec![button(true), button(false)]);
     assert!(matches!(
         commands.try_recv(),
-        Ok(HostCommand::SetParameter { id: 3, value: 0.5 })
+        Ok(HostCommand::SetMidiParameters(values)) if values == BTreeMap::from([(3, 0.5)])
     ));
     events
         .send(HostEvent::Parameters(vec![(
@@ -499,12 +500,6 @@ fn check_parameter_touch(sidechain: bool) {
     );
 
     choose("Reset to default");
-    assert!(
-        commands
-            .try_iter()
-            .any(|command| matches!(command, HostCommand::SetParameter { id: 3, value: 0.4 }))
-    );
-
     choose("Delete automation");
     let Some((stamp, Request::Delete(command))) = control_automation::take(&ctx) else {
         panic!("expected a hosted lane edit");
@@ -520,6 +515,16 @@ fn check_parameter_touch(sidechain: bool) {
     assert_eq!(
         session.document().manifest()["tracks"][0]["automation"][1]["points"][0]["value"],
         0.3
+    );
+    // Neither the touch nor the menu changed the plug-in. Only the reset did, in one movement.
+    assert_eq!(
+        card.take_turns(),
+        [Turn {
+            parameter: 3,
+            value: 0.4,
+            by_hand: true,
+            released: true,
+        }]
     );
 }
 
@@ -581,6 +586,7 @@ fn hosted_card_can_extend_skip_and_retry_only_the_loading_device() {
         claims: Vec::new(),
         claim_version: 0,
         keys: Vec::new(),
+        follow: Default::default(),
     });
     let frame = |inspector: &mut PluginInspector, slot, events| {
         ctx.run(

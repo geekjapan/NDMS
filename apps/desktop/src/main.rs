@@ -1487,18 +1487,9 @@ impl Desktop {
             self.device_editor.poll_project_snapshot(ctx, session)
             && let Some(save) = self.pending_project_save.take()
         {
-            let generation = save.generation;
             let captured = result.is_ok();
             self.complete_project_save(ctx, save, result);
-            let session = self
-                .workspace
-                .as_ref()
-                .filter(|workspace| {
-                    !self.exit_approved && workspace.session.stamp().generation == generation
-                })
-                .map(|workspace| &workspace.session);
-            self.device_editor
-                .finish_project_snapshot(session, captured);
+            self.device_editor.finish_project_snapshot(captured);
         }
     }
 
@@ -1725,7 +1716,9 @@ impl Desktop {
 
     fn check_version_copy(&self) -> Result<(), &'static str> {
         if self.device_editor.has_plugin_editor() {
-            return Err("Save the plug-in settings and close its editor before copying a version.");
+            return Err(
+                "The open editor can hold new plug-in settings. Unload the plug-in parameters before copying a version.",
+            );
         }
         if self.uncommitted_moves() || self.strata_busy() {
             return Err("Finish editing before copying a version.");
@@ -2152,13 +2145,7 @@ impl Desktop {
         ))]
         self.device_editor.set_plugin_preferences(&self.settings);
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
-        match self.device_editor.poll_plugin(ctx, session) {
-            Some(edit @ devices_editor::DeviceEditorEdit::HostedState { .. }) => {
-                self.dispatch(Action::DeviceEditorEdit(edit), ctx);
-            }
-            Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
-            None => {}
-        }
+        self.device_editor.poll_plugin(ctx, session);
         #[cfg(any(
             target_os = "macos",
             all(
@@ -5434,7 +5421,7 @@ impl Desktop {
                         .midi_event(ctx, selected, note, channel, number, value)
                 },
             );
-            self.record_hosted_moves();
+            self.record_hosted_moves(ctx);
             let profile_action = self.midi_monitor.take_profile_action();
             for launch in launches {
                 self.controller_launch(ctx, launch);
@@ -6306,6 +6293,10 @@ impl WindowApp for Desktop {
             )
         ))]
         self.tick_live_plugin_moves(ctx);
+        if self.recording.capturing() && !self.exit_approved {
+            let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+            self.device_editor.poll_open_editor(ctx, session);
+        }
         if !self.recording.capturing() && !self.strata_busy() && !self.exit_approved {
             if let Some(action) = self.device_editor.poll_custom_action() {
                 let result = self.apply_custom_device_action(action, ctx);

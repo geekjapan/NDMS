@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::mpsc::TrySendError;
 use std::task::Poll;
 use std::time::Instant;
 
@@ -15,15 +14,9 @@ pub(super) struct Snapshot {
 
 pub(super) type SnapshotResult = Result<Option<(Snapshot, Vec<u32>)>, String>;
 
-pub(super) struct SnapshotReply {
-    pub(super) closed_native: bool,
-    pub(super) result: SnapshotResult,
-}
-
 pub(super) struct Capture {
     started: Instant,
-    reply: Option<Receiver<SnapshotReply>>,
-    reopen: bool,
+    reply: Option<Receiver<SnapshotResult>>,
 }
 
 impl Snapshot {
@@ -90,12 +83,11 @@ impl crate::devices_editor::DeviceEditor {
         if editor.phase == Phase::CaptureFailed {
             return Err("The plug-in editor stopped before saving its settings. Dismiss it to discard those settings.".into());
         }
-        if matches!(
-            editor.phase,
-            Phase::Opening | Phase::Saving | Phase::Closing | Phase::ClosingWindow
-        ) || editor.capture.is_some()
-            || editor.mcp.is_some()
-        {
+        // A closing editor gave its last settings to the project already.
+        if editor.phase == Phase::Closing {
+            return Ok(false);
+        }
+        if editor.phase == Phase::Opening || editor.capture.is_some() || editor.mcp.is_some() {
             return Err(
                 "Wait for the plug-in editor to finish its current operation and retry.".into(),
             );
@@ -103,7 +95,6 @@ impl crate::devices_editor::DeviceEditor {
         editor.capture = Some(Capture {
             started: Instant::now(),
             reply: None,
-            reopen: false,
         });
         Ok(true)
     }
@@ -169,57 +160,44 @@ impl crate::devices_editor::DeviceEditor {
             })),
         }
     }
-    pub(crate) fn finish_project_snapshot(
-        &mut self,
-        session: Option<&ProjectSession>,
-        captured: bool,
-    ) {
+
+    pub(crate) fn finish_project_snapshot(&mut self, captured: bool) {
         let Some(editor) = &mut self.plugins.editor else {
             return;
         };
-        let Some(capture) = editor.capture.take() else {
-            return;
-        };
-        if editor.phase == Phase::CaptureFailed {
-            if captured {
-                self.plugins.editor = None;
-            }
-            return;
-        }
-        if capture.reopen
-            && session.is_some_and(|session| {
-                editor
-                    .target
-                    .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
-            })
-            && editor.request.try_send(HostCommand::Reopen).is_ok()
-        {
-            editor.phase = Phase::Opening;
+        if editor.capture.take().is_some() && editor.phase == Phase::CaptureFailed && captured {
+            self.plugins.editor = None;
         }
     }
 }
 
 impl ActiveEditor {
     fn poll_snapshot(&mut self) -> Poll<SnapshotResult> {
-        let Some(capture) = self.capture.as_mut() else {
+        let Some((started, waiting)) =
+            (self.capture.as_ref()).map(|capture| (capture.started, capture.reply.is_none()))
+        else {
             return Poll::Ready(Err("The plug-in editor changed during save.".into()));
         };
-        if capture.reply.is_none() {
-            if !self.parameters.flush_midi(&self.request) {
-                if capture.started.elapsed() < WORKER_TIMEOUT {
-                    return Poll::Pending;
-                }
-                return Poll::Ready(Err("Timed out sending MIDI changes to the plug-in.".into()));
+        if waiting {
+            let late = started.elapsed() >= WORKER_TIMEOUT;
+            if !self.flush() {
+                return if late {
+                    Poll::Ready(Err("Timed out sending changes to the plug-in.".into()))
+                } else {
+                    Poll::Pending
+                };
             }
             let (reply, receiver) = mpsc::sync_channel(1);
             match self
                 .request
                 .try_send(HostCommand::Snapshot(self.snapshot.clone(), reply))
             {
-                Ok(()) => capture.reply = Some(receiver),
-                Err(TrySendError::Full(_)) if capture.started.elapsed() < WORKER_TIMEOUT => {
-                    return Poll::Pending;
+                Ok(()) => {
+                    if let Some(capture) = &mut self.capture {
+                        capture.reply = Some(receiver);
+                    }
                 }
+                Err(TrySendError::Full(_)) if !late => return Poll::Pending,
                 Err(TrySendError::Full(_)) => {
                     return Poll::Ready(Err("Timed out reading the plug-in settings.".into()));
                 }
@@ -229,16 +207,15 @@ impl ActiveEditor {
                 }
             }
         }
-        match capture.reply.as_ref().expect("enqueued capture").try_recv() {
-            Ok(reply) => {
-                if reply.result.is_err() {
+        let reply = (self.capture.as_ref()).and_then(|capture| capture.reply.as_ref());
+        match reply.expect("enqueued capture").try_recv() {
+            Ok(result) => {
+                if result.is_err() {
                     self.phase = Phase::CaptureFailed;
                 }
-                capture.reopen = reply.closed_native;
-                Poll::Ready(reply.result)
+                Poll::Ready(result)
             }
-            // Closing, saving and reading each automated value have separate worker deadlines.
-            // Keep the reply until we know whether the native window needs to be reopened.
+            // Saving and reading each automated value have separate worker deadlines.
             Err(TryRecvError::Empty) => Poll::Pending,
             Err(TryRecvError::Disconnected) => {
                 self.phase = Phase::CaptureFailed;

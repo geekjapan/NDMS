@@ -175,9 +175,10 @@ fn f1669_approved_insert_renders_native_changes_across_undo_and_redo() {
     assert!(before[0] > 0. && before[1] < 0.);
     app.settings.current.save_plugin_card_pictures = false;
     app.poll_plugin_editor(&ctx, &mut vec![]);
-    press(&mut app, "Save plug-in settings");
+    press(&mut app, "Unload plug-in parameters");
     wait_for("desktop to apply the edited gain", || {
         app.poll_plugin_editor(&ctx, &mut vec![]);
+        app.tick_live_plugin_moves(&ctx);
         (!app.device_editor.has_plugin_editor() && !pid.exists()).then_some(())
     });
     let edited = before.map(|value| value * 0.5);
@@ -436,13 +437,25 @@ fn project_save_as_restores_native_vst3_editor_state() {
     assert_eq!(restored.parameter(0).unwrap(), 0.5);
     assert_saved_gain(&mut restored, &copy, 0.25);
 
+    // Saving leaves the window alone. Its picture is taken when it closes.
     let doc = ProjectDocument::open(&copy).unwrap();
-    let reference = doc.manifest()["tracks"][1]["devices"][0]["preview"]
-        .as_str()
-        .expect("opt-in should capture the first native window");
-    let picture = ndms_session::read_hosted_plugin_preview(&doc, reference).unwrap();
+    assert!(doc.manifest()["tracks"][1]["devices"][0]["preview"].is_null());
+    assert!(pid.exists() && find_window(EDITOR).is_some());
+    let send = |app: &mut Desktop, command, phase| {
+        let editor = app.device_editor.plugins.editor.as_mut().unwrap();
+        editor.request.try_send(command).unwrap();
+        editor.phase = phase;
+    };
+    send(&mut app, HostCommand::CloseWindow, Phase::ClosingWindow);
+    let picture = wait_for("the picture of the closed window", || {
+        poll_editor(&mut app, &ctx);
+        let doc = app.workspace.as_ref().unwrap().session.document();
+        let reference = doc.manifest()["tracks"][1]["devices"][0]["preview"].as_str()?;
+        ndms_session::read_hosted_plugin_preview(doc, reference)
+    });
     assert!(super::super::picture::valid_capture(&picture));
 
+    send(&mut app, HostCommand::Reopen, Phase::Opening);
     let reopened_pid = click_fixture(&mut app, &ctx);
     app.request_transition(Transition::New, &ctx);
     let Some(Modal::Changes(transition)) = app.modal.take() else {
@@ -549,11 +562,11 @@ fn click_fixture(app: &mut Desktop, ctx: &Context) -> PathBuf {
 }
 
 fn poll_editor(app: &mut Desktop, ctx: &Context) {
-    let edit = app.device_editor.poll_plugin(
+    app.tick_live_plugin_moves(ctx);
+    app.device_editor.poll_plugin(
         ctx,
         app.workspace.as_ref().map(|workspace| &workspace.session),
     );
-    assert!(edit.is_none(), "project save must capture the native edit");
     if let Some((_, notice)) = &app.device_editor.plugins.notice {
         panic!("{notice}");
     }

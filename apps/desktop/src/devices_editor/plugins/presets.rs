@@ -45,15 +45,23 @@ impl PluginInspector {
         if let Some(name) = loaded {
             ui.label(theme::secondary(format!("Preset · {name}")));
         }
-        let (save, load) = ui.horizontal_wrapped(|ui| {
-            let save = ui.add_enabled(!pending && can_save, egui::Button::new("Save preset"))
-                .on_disabled_hover_text("Load plug-in parameters first or wait for the current edit to finish.")
-                .clicked();
-            let load = ui.add_enabled(!pending && editor.is_none(), egui::Button::new("Load preset"))
-                .on_disabled_hover_text("Save plug-in settings or close without saving before replacing this sound.")
-                .clicked();
-            (save, load)
-        }).inner;
+        let (save, load) = ui
+            .horizontal_wrapped(|ui| {
+                let save = ui
+                    .add_enabled(!pending && can_save, egui::Button::new("Save preset"))
+                    .on_disabled_hover_text(
+                        "Load plug-in parameters first or wait for the current edit to finish.",
+                    )
+                    .clicked();
+                // PluginEditorWindow.axaml.cs keeps its window while a preset replaces the sound.
+                let can_load = editor.is_none_or(ActiveEditor::takes_settings);
+                let load = ui
+                    .add_enabled(!pending && can_load, egui::Button::new("Load preset"))
+                    .on_disabled_hover_text("Plug-in is busy. Try again.")
+                    .clicked();
+                (save, load)
+            })
+            .inner;
         if !save && !load {
             return;
         }
@@ -121,18 +129,22 @@ impl crate::Desktop {
         let Some(mut dialog) = inspector.preset.take() else {
             return;
         };
-        let target = &dialog.target;
-        let device = target.device;
+        let device = dialog.target.device;
         let Some(session) = self.workspace.as_ref().map(|w| &w.session) else {
             return;
         };
         let loading = matches!(dialog.action, Action::Load);
+        // A movement in the open editor can still reach the project while this list shows.
+        if loading && let Some(editor) = inspector.editor_of(device) {
+            dialog.target = editor.target.clone();
+        }
+        let target = &dialog.target;
         if !target.matches(session, &inspector.binaries, &inspector.rack_approved)
             || (loading
                 && (inspector
                     .editor
                     .as_ref()
-                    .is_some_and(|e| e.target.device == device)
+                    .is_some_and(|e| e.target.device == device && !e.takes_settings())
                     || inspector
                         .pending_open
                         .as_ref()
@@ -175,6 +187,11 @@ impl crate::Desktop {
                 }
             }
         }
+        // The last movement becomes an edit of its own, so Undo returns to it.
+        let can_load = !inspector.live.moved(device);
+        if loading && !can_load {
+            ctx.request_repaint_after(POLL);
+        }
         let mut command = None;
         let mut saved = false;
         let modal = egui::Modal::new("hosted-preset".into()).show(ctx, |ui| {
@@ -215,7 +232,8 @@ impl crate::Desktop {
                             ui.label(theme::secondary("No presets for this plug-in yet."));
                         }
                         for (name, state) in presets {
-                            if ui.button(format!("Load {name}")).clicked() {
+                            let load = egui::Button::new(format!("Load {name}"));
+                            if ui.add_enabled(can_load, load).clicked() {
                                 command = Some(Command::ApplyHostedPreset {
                                     track: target.track,
                                     index,

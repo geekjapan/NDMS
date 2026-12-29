@@ -31,7 +31,7 @@ pub(crate) mod hosted_loading;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-pub(crate) use hosted_live::PlayingDevice;
+pub(crate) use hosted_live::{PlayingDevice, SavedState};
 mod listener;
 pub(crate) use listener::ListenerGraph;
 mod mapped_session;
