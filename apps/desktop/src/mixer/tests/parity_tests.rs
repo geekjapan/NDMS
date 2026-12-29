@@ -574,3 +574,67 @@ fn automation_focus_follows_builtin_and_hosted_controls_without_writing_a_curve(
         json!([{"beat":1,"value":0.3}])
     );
 }
+
+#[test]
+fn f2418_solo_over_mute_and_a_second_solo_leave_the_fader_as_the_only_step() {
+    let mut dock = Dock::new(
+        document(json!([
+            {"type":1,"name":"Lead","mute":true,"volume":1.0},
+            {"type":1,"name":"Second"}
+        ])),
+        vec2(1160., 760.),
+    );
+    let first = dock.frame(vec![]);
+    let gain = control(&first, "Lead gain, linear multiplier value").0;
+    dock.frame(vec![action(
+        gain,
+        Action::SetValue,
+        Some(ActionData::NumericValue(0.5)),
+    )]);
+    let mut activate = |label: &str| {
+        let frame = dock.frame(vec![]);
+        dock.frame(vec![click(&frame, label)]);
+        dock.frame(vec![])
+    };
+    activate("Solo Lead");
+    activate("Solo Second");
+    let undone = activate("Undo");
+    assert_eq!(
+        control(&undone, "Lead gain, linear multiplier value")
+            .1
+            .numeric_value(),
+        Some(1.0)
+    );
+    for label in ["Solo Lead", "Solo Second"] {
+        assert_eq!(
+            control(&undone, label).1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+    }
+    let unsolo = activate("Solo Lead");
+    assert_eq!(
+        control(&unsolo, "Mute Lead").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    activate("Mute Second");
+    let redone = activate("Redo");
+    assert_eq!(
+        control(&redone, "Lead gain, linear multiplier value")
+            .1
+            .numeric_value(),
+        Some(0.5)
+    );
+    for label in ["Mute Lead", "Mute Second"] {
+        assert_eq!(
+            control(&redone, label).1.toggled(),
+            Some(accesskit::Toggled::True)
+        );
+    }
+    for label in ["Solo Lead", "Solo Second"] {
+        assert_eq!(
+            control(&redone, label).1.toggled(),
+            Some(accesskit::Toggled::False)
+        );
+    }
+    assert!(!dock.session().can_redo());
+}

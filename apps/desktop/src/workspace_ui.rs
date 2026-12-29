@@ -2171,11 +2171,11 @@ impl Desktop {
             dock::MAIN_HEIGHT
         };
         let edge = dock::Edge::Mixer(fitted);
-        let height = edge.size(
-            ctx,
-            &mut self.settings.current.dock_sizes.mixer,
-            available - main_height,
-        );
+        let mut cap = available - main_height;
+        if !detail_docked {
+            cap = cap.max(fitted.minimum.min(available - dock::LEAST_MAIN_HEIGHT));
+        }
+        let height = edge.size(ctx, &mut self.settings.current.dock_sizes.mixer, cap);
         egui::TopBottomPanel::bottom("mixer-dock")
             .resizable(false)
             .exact_height(height + grip as f32)
@@ -2237,37 +2237,24 @@ impl Desktop {
                 if !self.show_mixer || self.detached {
                     return;
                 }
-                let mut strips = |ui: &mut Ui| {
-                    let selected = mixer_selection(workspace);
-                    let result = mixer::show_with_stereo(
-                        ui,
-                        &workspace.song,
-                        &workspace.session,
-                        selected,
-                        self.playback.mixer_meters(&workspace.session),
-                        self.playback.playing,
-                        self.playback.mixer_stereo(&workspace.session),
-                        Some(mixer::Readback {
-                            folded_groups: &workspace.arrangement.folded_groups,
-                            beat: self.playback.beat,
-                            master: self.playback.mixer_master_controls(&workspace.session),
-                            cue: self.playback.cue_monitor(&workspace.session),
-                        }),
-                        mixer::CueOutput::read(&self.playback),
-                    );
-                    take_mixer(result, workspace, actions);
-                };
-                if height < heights.minimum {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mixer-dock-vertical")
-                        .min_scrolled_height(0.)
-                        .show(ui, |ui| {
-                            ui.set_max_height(mixer::heights(ctx, ctx.viewport_id()).minimum);
-                            strips(ui);
-                        });
-                } else {
-                    strips(ui);
-                }
+                let selected = mixer_selection(workspace);
+                let result = mixer::show_with_stereo(
+                    ui,
+                    &workspace.song,
+                    &workspace.session,
+                    selected,
+                    self.playback.mixer_meters(&workspace.session),
+                    self.playback.playing,
+                    self.playback.mixer_stereo(&workspace.session),
+                    Some(mixer::Readback {
+                        folded_groups: &workspace.arrangement.folded_groups,
+                        beat: self.playback.beat,
+                        master: self.playback.mixer_master_controls(&workspace.session),
+                        cue: self.playback.cue_monitor(&workspace.session),
+                    }),
+                    mixer::CueOutput::read(&self.playback),
+                );
+                take_mixer(result, workspace, actions);
                 if heights != dock::mixer_heights(ctx)
                     && ctx.current_pass_index() == 0
                     && ctx.input(|input| input.events.is_empty())

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::editor::ClipPanelSide;
 
 pub(super) const MAIN_HEIGHT: f32 = 170.0;
+/// The least that Nota leaves above a docked Mixer (MainWindow.axaml:517).
+pub(super) const LEAST_MAIN_HEIGHT: f32 = 120.0;
 pub(super) const DETAIL_MAIN_HEIGHT: f32 = 224.0;
 pub(super) const MIXER_HEADER: f32 = 32.;
 pub(super) const WINDOW_HEADER: f32 = 36.;

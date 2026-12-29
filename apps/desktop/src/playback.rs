@@ -887,6 +887,8 @@ pub struct Playback {
     mixer_levels: Vec<Option<MixerLevel>>,
     mixer_master_level: Option<(GraphStamp, MixerLevel)>,
     unpublished_non_routing_edit: Option<GraphChange>,
+    /// Faders the running graph took over from a later revision, until a new graph replaces it.
+    held_mix: Vec<(ndms_session::AutomationTarget, f64)>,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
     preferred: device_settings::Preference,
@@ -2626,6 +2628,7 @@ impl Playback {
         self.mixer_levels.clear();
         self.mixer_master_level = None;
         self.unpublished_non_routing_edit = None;
+        self.held_mix.clear();
         self.hosted_install = None;
         self.custom_audio_attach.clear();
         self.edit_after_custom_audio_attach = None;
@@ -2977,6 +2980,7 @@ impl Playback {
     fn install_bindings(&mut self, mut bindings: GraphBindings) {
         let target = bindings.target;
         self.external_midi.playing(self.playing);
+        self.held_mix.clear();
         self.hosted_workers = bindings.workers;
         self.render_extent = Some((target, bindings.duration));
         self.disk_observer = bindings.disk_observer;
@@ -3348,6 +3352,7 @@ impl Playback {
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
                         self.unpublished_non_routing_edit = None;
+                        self.held_mix.clear();
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }
