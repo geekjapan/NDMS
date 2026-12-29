@@ -153,8 +153,9 @@ fn instrument_picker_replaces_in_one_undo_and_preserves_indexed_controls() {
     }
 }
 
+// Nota offers Replace on every instrument card (`DeviceChainView.Clipboard.cs` 586).
 #[test]
-fn hosted_custom_and_frozen_instruments_have_no_replacement_picker() {
+fn hosted_and_custom_instruments_have_a_replacement_picker_and_frozen_ones_have_none() {
     let session = ProjectSession::new(
         ProjectDocument::new()
             .with_manifest(json!({
@@ -169,16 +170,215 @@ fn hosted_custom_and_frozen_instruments_have_no_replacement_picker() {
     );
     let ctx = test_context();
     let mut editor = DeviceEditor::default();
-    for index in 0..3 {
+    for (index, replace) in [(0, true), (1, true), (2, false)] {
         let track = session.track_id(index).unwrap();
         let (shapes, commands) = frame(&ctx, &mut editor, &session, track, None);
         assert!(commands.is_empty());
-        for label in ["Choose instrument", "Replace instrument"] {
-            assert!(
-                find_text_position(&shapes, label).is_none(),
-                "track {index}"
-            );
+        assert!(
+            find_text_position(&shapes, "Choose instrument").is_none(),
+            "track {index}"
+        );
+        assert_eq!(
+            find_text_position(&shapes, "Replace instrument").is_some(),
+            replace,
+            "track {index}"
+        );
+    }
+}
+
+fn plugin(byte: u8, name: &str) -> ndms_plugins::PluginDescriptor {
+    ndms_plugins::PluginDescriptor {
+        id: ndms_plugins::PluginId::Vst3([byte; 16]),
+        name: name.into(),
+        sidechain: None,
+        vendor: None,
+        category: None,
+        instrument: true,
+        version: 1,
+    }
+}
+
+/// Picks `path` from the instrument menu and returns the request the menu leaves for the app.
+fn pick(
+    ctx: &Context,
+    editor: &mut DeviceEditor,
+    session: &ProjectSession,
+    path: &[&str],
+) -> device_drop::Request {
+    let track = session.track_id(0).unwrap();
+    for label in path {
+        let (shapes, _) = frame(ctx, editor, session, track, None);
+        let at = text_position(&shapes, label);
+        frame_with_events(ctx, editor, session, track, vec![Event::PointerMoved(at)]);
+        let (_, commands) = frame(ctx, editor, session, track, Some(at));
+        assert!(commands.is_empty(), "{label}: {commands:?}");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(request) = device_drop::Request::take(ctx) {
+            return request;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{path:?} left no request"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+}
+
+#[test]
+fn instrument_menu_lists_enabled_plugins_and_swaps_a_plugin_in_one_undo() {
+    let shown = plugin(1, "Zither");
+    let hidden = plugin(2, "Hidden");
+    let effect = ndms_plugins::PluginDescriptor {
+        instrument: false,
+        ..plugin(3, "Echo box")
+    };
+    let visibility: crate::settings::plugin_visibility::Visibility =
+        serde_json::from_value(json!({"disabled":[hidden.id.to_string()]})).unwrap();
+    for (instrument, path, expected) in [
+        (
+            json!({"kind":6}),
+            ["Replace instrument", "Plug-ins", "Zither (VST3)"].as_slice(),
+            json!({"kind":-1,"pluginId":shown.id.to_string()}),
+        ),
+        (
+            json!({"kind":-1,"pluginId":plugin(9, "Old").id.to_string()}),
+            &["Replace instrument", "Aurora"],
+            json!({"kind":5}),
+        ),
+        (
+            json!({"kind":-1,"pluginId":plugin(9, "Old").id.to_string()}),
+            &["Replace instrument", "Instrument Rack"],
+            json!({"kind":3}),
+        ),
+    ] {
+        let ctx = test_context();
+        let mut editor = DeviceEditor {
+            palette_catalog_fixture: vec![shown.clone(), hidden.clone(), effect.clone()],
+            rack_plugin_visibility: visibility.clone(),
+            ..Default::default()
+        };
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[{"type":1,"instrument":instrument}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        let request = pick(&ctx, &mut editor, &session, path);
+        for name in ["Hidden (VST3)", "Echo box (VST3)"] {
+            let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+            assert!(find_text_position(&shapes, name).is_none(), "{name}");
+        }
+        let plan = request.plan(&session).unwrap();
+        assert!(plan.confirmation.is_none(), "{path:?}");
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let after = &session.document().manifest()["tracks"][0]["instrument"];
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&after[key], value, "{path:?}");
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}
+
+// Nota DeviceChainView.Move.cs, ReplaceInstrumentMenu.
+#[test]
+fn instrument_menu_lists_instruments_by_name_then_racks_then_plugins() {
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        palette_catalog_fixture: vec![plugin(1, "Zither")],
+        ..Default::default()
+    };
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":-2}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let picker = text_position(&shapes, "Choose instrument");
+    frame(&ctx, &mut editor, &session, track, Some(picker));
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let order = [
+        "Custom Instrument",
+        "External MIDI",
+        "Aurora",
+        "Consort",
+        "Mosaic",
+        "Rhythm",
+        "Volt",
+        "Drum Rack",
+        "Instrument Rack",
+    ]
+    .map(|name| text_position(&shapes, name).y);
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+#[test]
+fn swapping_a_plugin_asks_before_it_clears_automation() {
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,
+                    "instrument":{"kind":-1,"pluginId":plugin(9, "Old").id.to_string()},
+                    "automation":[{"target":3,"deviceIndex":-1,"paramIndex":0,
+                                   "points":[{"beat":1,"value":0.5}]}]}]
+            }))
+            .unwrap(),
+    );
+    let request = pick(
+        &ctx,
+        &mut editor,
+        &session,
+        &["Replace instrument", "Aurora"],
+    );
+    let question = request.plan(&session).unwrap().confirmation.unwrap();
+    assert!(question.contains("automation"), "{question}");
+}
+
+#[test]
+fn instrument_menu_gives_rhythm_its_default_kit_in_one_undo() {
+    for (instrument, picker) in [
+        (json!({"kind":-2}), "Choose instrument"),
+        (json!({"kind":6}), "Replace instrument"),
+        (json!({"kind":3}), "Replace instrument"),
+    ] {
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[{"type":1,"instrument":instrument}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        let request = pick(&ctx, &mut editor, &session, &[picker, "Rhythm"]);
+        let plan = request.plan(&session).unwrap();
+        assert!(plan.confirmation.is_none(), "{instrument}");
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        assert_eq!(
+            session
+                .rhythm_state(track)
+                .unwrap()
+                .factory_kit_id
+                .as_deref(),
+            Some(crate::browser::DEFAULT_RHYTHM_KIT)
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
     }
 }
 
