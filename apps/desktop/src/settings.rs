@@ -1080,9 +1080,15 @@ impl Language {
             "Choose a plug-in scan folder" => "プラグインの検索フォルダーを選択",
             "Restore scan defaults" => "既定の検索フォルダーを復元",
             "Checking previous plug-in scans…" => "過去の検査結果を照合中…",
-            "Some previous plug-in scans could not be verified." => "一部の検査結果を照合できませんでした。",
-            "Some plug-in scan results could not be saved." => "一部の検査結果を保存できませんでした。",
-            "Previous failures skipped. Rescan to retry." => "前回失敗した候補を除外しました。再スキャンで再試行できます。除外数",
+            "Some previous plug-in scans could not be verified." => {
+                "一部の検査結果を照合できませんでした。"
+            }
+            "Some plug-in scan results could not be saved." => {
+                "一部の検査結果を保存できませんでした。"
+            }
+            "Previous failures skipped. Rescan to retry." => {
+                "前回失敗した候補を除外しました。再スキャンで再試行できます。除外数"
+            }
             "Find plug-in candidates" => "プラグインの候補を探す",
             "Cancel folder search" => "フォルダー検索をキャンセル",
             "The folder search was cancelled." => "フォルダー検索をキャンセルしました。",

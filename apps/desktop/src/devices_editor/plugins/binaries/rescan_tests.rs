@@ -56,7 +56,11 @@ fn f2076_explicit_rescan_retries_the_first_failure_and_preserves_class_scope() {
     let source = root.path().join("retry.so");
     fs::copy(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap(), &source).unwrap();
     for expected in [None, Some(PluginId::Vst2(1))] {
-        let mut inspector = BinaryInspector::default();
+        let state = tempfile::tempdir().unwrap();
+        let mut inspector = BinaryInspector {
+            store: Arc::new(Store::new(Some(state.path()))),
+            ..BinaryInspector::default()
+        };
         approve(
             &mut inspector,
             &session,
@@ -67,6 +71,8 @@ fn f2076_explicit_rescan_retries_the_first_failure_and_preserves_class_scope() {
         );
         assert!(inspector.browser_catalog(generation).next().is_none());
         assert!(inspector.mcp_catalog(generation).is_empty());
+        let catalog = state.path().join("plugin-catalog-v1");
+        assert!(!catalog.exists(), "the scanner did not run");
         let jobs = inspector.inventory_jobs();
         assert_eq!(jobs.len(), 1, "the failed approval must be retryable");
         inspector.inventory =
@@ -80,6 +86,11 @@ fn f2076_explicit_rescan_retries_the_first_failure_and_preserves_class_scope() {
             inspector.inventory_report.as_ref().unwrap().0.failed,
             usize::from(expected.is_some())
         );
+        let entry = fs::read_dir(catalog).unwrap().next().unwrap().unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+        assert_eq!(record["failed"], false, "the scanner read the binary");
+        assert_eq!(record["plugins"][0]["name"], "NDMS Gain");
         inspector.poll(&ctx, None);
         assert!(inspector.inventory_jobs().is_empty());
     }

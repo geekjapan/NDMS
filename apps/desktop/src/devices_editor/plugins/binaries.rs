@@ -481,7 +481,7 @@ impl BinaryInspector {
             }
             if matches!(
                 outcome,
-                Outcome::Failed | Outcome::NoAnswer | Outcome::Timeout
+                Outcome::Failed | Outcome::NoAnswer | Outcome::Timeout | Outcome::Unavailable
             ) {
                 return;
             }
@@ -499,7 +499,7 @@ impl BinaryInspector {
                 .map(|info| (info.id, info))
                 .collect(),
             Outcome::OutOfScope | Outcome::Expired => HashMap::new(),
-            Outcome::Failed | Outcome::NoAnswer | Outcome::Timeout => return,
+            Outcome::Failed | Outcome::NoAnswer | Outcome::Timeout | Outcome::Unavailable => return,
         };
         let mut changed = false;
         for id in ids {

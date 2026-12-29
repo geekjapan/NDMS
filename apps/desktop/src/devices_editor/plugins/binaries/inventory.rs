@@ -41,6 +41,7 @@ pub(super) enum Outcome {
     Expired,
     Timeout,
     NoAnswer,
+    Unavailable,
     Failed,
 }
 
@@ -66,7 +67,7 @@ impl Counts {
             Outcome::Found(_) => self.refreshed += 1,
             Outcome::OutOfScope | Outcome::Expired => self.removed += 1,
             Outcome::Timeout => self.timed_out += 1,
-            Outcome::NoAnswer | Outcome::Failed => self.failed += 1,
+            Outcome::NoAnswer | Outcome::Unavailable | Outcome::Failed => self.failed += 1,
         }
     }
 }
@@ -155,7 +156,7 @@ impl Scan {
                         match roots.contains(approval.format(), approval.source_path()) {
                             Some(true) => {}
                             Some(false) => return Outcome::OutOfScope,
-                            None => return Outcome::Failed,
+                            None => return Outcome::Unavailable,
                         }
                     }
                     let result = scanner.as_ref().map_or_else(
@@ -170,18 +171,13 @@ impl Scan {
                         },
                     );
                     match result {
-                        Ok(mut descriptors) => {
-                            if let Classes::Retry(Some(expected)) = job.classes {
-                                descriptors.retain(|item| item.id == expected);
-                            }
-                            if descriptors.is_empty() {
-                                Outcome::Failed
-                            } else {
-                                Outcome::Found(descriptors)
-                            }
-                        }
+                        Ok(descriptors) if descriptors.is_empty() => Outcome::Failed,
+                        Ok(descriptors) => Outcome::Found(descriptors),
                         Err(_) if running.cancelled() => Outcome::Failed,
                         Err(_) if approval.validate_for_launch().is_err() => Outcome::Expired,
+                        Err(PluginError::Io(_) | PluginError::InvalidRequest(_)) => {
+                            Outcome::Unavailable
+                        }
                         Err(PluginError::Timeout) => Outcome::Timeout,
                         Err(PluginError::WorkerExit(_) | PluginError::Protocol(_)) => {
                             Outcome::NoAnswer
@@ -189,17 +185,23 @@ impl Scan {
                         Err(_) => Outcome::Failed,
                     }
                 };
-                let report = |job: &Job, outcome: Outcome| {
-                    match &outcome {
+                let report = |job: &Job, mut outcome: Outcome| {
+                    match &mut outcome {
                         Outcome::Found(items) => {
-                            store.record(&job.approval, job.from_settings, Some(items))
+                            // The catalog describes the binary. Only return the requested class
+                            // to the project that originally approved a specific device.
+                            store.record(&job.approval, job.from_settings, Some(items));
+                            if let Classes::Retry(Some(expected)) = job.classes {
+                                items.retain(|item| item.id == expected);
+                                if items.is_empty() {
+                                    outcome = Outcome::Failed;
+                                }
+                            }
                         }
-                        Outcome::Timeout | Outcome::NoAnswer | Outcome::Failed
-                            if scanner.is_ok() =>
-                        {
+                        Outcome::Timeout | Outcome::NoAnswer | Outcome::Failed => {
                             store.record(&job.approval, job.from_settings, None)
                         }
-                        _ => {}
+                        Outcome::OutOfScope | Outcome::Expired | Outcome::Unavailable => {}
                     }
                     counts_for_log.lock().unwrap().record(&outcome);
                     let _ = tx.send(Event::Completed(job.clone(), outcome));
@@ -419,6 +421,33 @@ mod tests {
         );
         assert_eq!(ran.load(Ordering::Relaxed), 1);
         assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn f1676_missing_worker_does_not_mark_the_binary_as_broken() {
+        let root = tempfile::tempdir().unwrap();
+        let scanner = root.path().join("unavailable");
+        let scan = Scan::start_with(
+            vec![Job {
+                approval: fixture(root.path()),
+                from_settings: false,
+                classes: Classes::Retry(None),
+            }],
+            Roots::default(),
+            None,
+            Arc::new(Store::new(Some(root.path()))),
+            move || Ok(scanner),
+        )
+        .unwrap();
+        let Event::Completed(_, outcome) =
+            scan.events.recv_timeout(Duration::from_secs(3)).unwrap()
+        else {
+            panic!("missing job result");
+        };
+        let mut counts = Counts::default();
+        counts.record(&outcome);
+        assert_eq!(counts.failed, 1);
+        assert!(!root.path().join("plugin-catalog-v1").exists());
     }
 
     #[test]
