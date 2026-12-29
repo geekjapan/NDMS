@@ -182,7 +182,7 @@ impl Roll {
     fn painted_muted(&mut self, pos: Pos2) -> bool {
         self.frame(Vec::new()).0.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, Shape::Rect(shape)
-                if shape.fill == MUTED && shape.rect.contains(pos))
+                if shape.fill == themed(MUTED) && shape.rect.contains(pos))
         })
     }
 
@@ -610,7 +610,7 @@ fn generate_preview_cancel_and_selected_span_commit_hold_linked_note_identity() 
         .shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            Shape::Rect(shape) if shape.fill == AMBER_WELL => Some(shape.rect),
+            Shape::Rect(shape) if shape.fill == themed(AMBER_WELL) => Some(shape.rect),
             _ => None,
         })
         .collect();
@@ -625,7 +625,7 @@ fn generate_preview_cancel_and_selected_span_commit_hold_linked_note_identity() 
     let cancelled = roll.frame(Vec::new()).0;
     assert!(
         !cancelled.shapes.iter().any(|clipped| {
-            matches!(&clipped.shape, Shape::Rect(shape) if shape.fill == AMBER_WELL && shape.rect.width() > 200.0)
+            matches!(&clipped.shape, Shape::Rect(shape) if shape.fill == themed(AMBER_WELL) && shape.rect.width() > 200.0)
         }),
         "Escape left the note preview visible"
     );

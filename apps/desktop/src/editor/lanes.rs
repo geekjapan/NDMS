@@ -10,7 +10,7 @@ use ndms_session::{
 use serde_json::Value;
 
 use super::{SelectedClip, array, numeric_edit};
-use crate::theme::*;
+use crate::theme::{color as themed, *};
 
 mod bend;
 pub(super) mod controller;
@@ -371,7 +371,7 @@ impl Lanes {
         }
         if self.collision {
             ui.colored_label(
-                DANGER,
+                themed(DANGER),
                 if jump_beats(&points).next().is_some() {
                     "Range moves are unavailable when points share a beat."
                 } else {
@@ -384,7 +384,7 @@ impl Lanes {
             time,
             range: value_range,
             height: ui.available_height().clamp(48.0, 250.0),
-            tone: AMBER,
+            tone: themed(AMBER),
             cursor: None,
         };
         if let Some(edit) = self.graph(
@@ -453,7 +453,7 @@ impl Lanes {
             return None;
         }
         let painter = ui.painter().with_clip_rect(area);
-        painter.rect_filled(area, 3.0, WELL);
+        painter.rect_filled(area, 3.0, themed(WELL));
         let screen = |point: Point| {
             let x = (point.time - plot.time[0]) / (plot.time[1] - plot.time[0]);
             let y = (point.value - plot.range[0]) / (plot.range[1] - plot.range[0]);
@@ -488,7 +488,11 @@ impl Lanes {
             .cursor
             .filter(|beat| (plot.time[0]..=plot.time[1]).contains(beat))
         {
-            painter.vline(x_at(cursor), rect.y_range(), Stroke::new(1.0, AMBER));
+            painter.vline(
+                x_at(cursor),
+                rect.y_range(),
+                Stroke::new(1.0, themed(AMBER)),
+            );
         }
         let selection = self.automation_range;
         let current = automation.as_ref().map(|(lane, _)| lane.current);
@@ -519,13 +523,17 @@ impl Lanes {
                 _ => self.automation_range,
             };
             if let Some([from, to]) = visible {
-                painter.rect_filled(band(from, to), 0.0, AMBER_WELL);
+                painter.rect_filled(band(from, to), 0.0, themed(AMBER_WELL));
             }
             interaction
         } else {
             Interaction::Inactive
         };
-        painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
+        painter.hline(
+            rect.x_range(),
+            rect.center().y,
+            Stroke::new(1.0, themed(GRID)),
+        );
         let preview = match (controller, controller_edit) {
             (Some(cc), Some((controls, out))) => self.controller_edit(
                 ui, &response, target, cc, &plot, rect, points, controls, out,
@@ -556,13 +564,13 @@ impl Lanes {
             draw(&painter, shifted, plot.tone);
             if let Some([from, to]) = selection {
                 let band = band(from, to);
-                draw(&painter.with_clip_rect(band), points, MUTED);
+                draw(&painter.with_clip_rect(band), points, themed(MUTED));
                 painter.text(
                     band.center_top() + vec2(0.0, 6.0),
                     Align2::CENTER_TOP,
                     label,
                     readable(10.0),
-                    INK,
+                    themed(INK),
                 );
             }
         } else {
@@ -570,7 +578,7 @@ impl Lanes {
             if let Some(preview) = &preview
                 && let Some(point) = preview.iter().find(|p| !points.contains(p))
             {
-                painter.circle_filled(screen(*point), 4.0, INK);
+                painter.circle_filled(screen(*point), 4.0, themed(INK));
             }
         }
         painter.text(
@@ -578,7 +586,7 @@ impl Lanes {
             Align2::RIGHT_TOP,
             label,
             readable(10.0),
-            MUTED,
+            themed(MUTED),
         );
         if controller.is_some() || !matches!(interaction, Interaction::Inactive) {
             return None;
@@ -623,8 +631,8 @@ impl Lanes {
             && let Some(pointer) = ui.input(|i| i.pointer.latest_pos())
         {
             let new = location(pointer, old.curve);
-            painter.line_segment([screen(old), screen(new)], Stroke::new(1.0, INK));
-            painter.circle_filled(screen(new), 4.0, INK);
+            painter.line_segment([screen(old), screen(new)], Stroke::new(1.0, themed(INK)));
+            painter.circle_filled(screen(new), 4.0, themed(INK));
             if matches!(id, Graph::Expression(..)) && response.dragged_by(primary) {
                 return Some(PointEdit::Preview { old, new });
             }
@@ -700,7 +708,7 @@ fn draw_curve(
             continue;
         }
         let stroke = if style.highlighted == Some(index) {
-            Stroke::new(2.5, INK)
+            Stroke::new(2.5, themed(INK))
         } else {
             Stroke::new(1.5, color)
         };
