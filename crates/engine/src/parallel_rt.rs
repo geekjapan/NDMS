@@ -64,6 +64,8 @@ struct Shared {
     request: AtomicU64,
     stopped: AtomicBool,
     device_grant: AtomicU64,
+    callback: CallbackPages,
+    callback_worker_pages: AtomicU64,
     workgroup: std::sync::OnceLock<crate::workgroup::DeviceWorkgroup>,
     #[cfg(test)]
     deferred_passes: AtomicU64,
@@ -512,6 +514,8 @@ impl Page {
         if !render(&mut pcm) {
             return false;
         }
+        // Pair with try_copy's acquire fence if it observes any replaced sample.
+        fence(Ordering::Release);
         for (sample, [left, right]) in self.samples.iter().zip(pcm) {
             sample.store(
                 u64::from(left.to_bits()) | (u64::from(right.to_bits()) << 32),
@@ -548,6 +552,65 @@ impl Drop for Publication<'_> {
     fn drop(&mut self) {
         self.page.version.fetch_add(1, Ordering::Release);
         self.page.state.store(self.result, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct CallbackPages(AtomicU64);
+
+impl CallbackPages {
+    const INACTIVE: u64 = 0;
+    const EMPTY: u64 = 1;
+
+    fn begin(&self) {
+        self.0.store(Self::EMPTY, Ordering::Release);
+    }
+
+    fn end(&self) {
+        self.0.store(Self::INACTIVE, Ordering::Release);
+    }
+
+    fn request(&self, start: u64, frames: usize) {
+        if self.0.load(Ordering::Relaxed) == Self::INACTIVE {
+            return;
+        }
+        let request = if frames == 0 {
+            Self::EMPTY
+        } else {
+            let first = page_at(start);
+            let last = page_at(start.saturating_add((frames - 1) as u64));
+            ((first + 1) << 1) | u64::from(last != first)
+        };
+        self.0.store(request, Ordering::Release);
+    }
+
+    fn assist(&self, shared: &Shared, tracks: &[Arc<PreparedTrack>]) -> bool {
+        let request = self.0.load(Ordering::Acquire);
+        if request <= Self::EMPTY {
+            return false;
+        }
+        let first = (request >> 1) - 1;
+        let last = first + (request & 1);
+        let mut worked = false;
+        for page in first..=last {
+            for track in tracks.iter().rev() {
+                if shared.stopped.load(Ordering::Relaxed)
+                    || self.0.load(Ordering::Acquire) != request
+                {
+                    return worked;
+                }
+                if !track.clips.is_empty()
+                    && !track.disk
+                    && !track.suspended.load(Ordering::Relaxed)
+                    && track.render_page(page)
+                {
+                    shared.callback_worker_pages.fetch_add(1, Ordering::Relaxed);
+                    shared.worker_pages.fetch_add(1, Ordering::Relaxed);
+                    worked = true;
+                }
+            }
+        }
+        worked
     }
 }
 
@@ -591,8 +654,8 @@ fn run_worker_with_instruments(
             {
                 worker.follow(device);
             }
+            let mut worked = shared.callback.assist(shared, tracks);
             let first = page_at(shared.request.load(Ordering::Acquire));
-            let mut worked = false;
             'pages: for relative in 0..LOOKAHEAD_PAGES {
                 let page = first + relative as u64;
                 for (track, instrument) in tracks.iter().zip(instruments.iter_mut()) {

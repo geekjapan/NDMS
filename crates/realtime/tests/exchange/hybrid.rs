@@ -401,3 +401,60 @@ fn queued_audio_slot_takes_only_its_track_live_and_stops_on_the_same_frame() {
     let serial = render(false);
     assert_eq!(serial, render(true));
 }
+
+#[test]
+#[ignore = "release-mode device callbacks after alternating cold seeks"]
+fn cold_callback_timing() {
+    let doc = monitored_project(16, 64);
+    let mut manifest = doc.manifest().clone();
+    for row in &mut manifest["tracks"].as_array_mut().unwrap()[..16] {
+        let clips = row["audioClips"].as_array_mut().unwrap();
+        for mut clip in clips.clone() {
+            clip["startBeat"] = json!(clip["startBeat"].as_f64().unwrap() + 8192.0 / 24000.0);
+            clips.push(clip);
+        }
+    }
+    let doc = doc.with_manifest(manifest).unwrap();
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let (mut control, mut audio, observer) = device(&doc, true);
+    let observer = observer.unwrap();
+    let mut timings = [Duration::ZERO; 120];
+    let mut serial_times = timings;
+    let mut late = 0;
+    let mut actual = [0.0; 1024];
+    let mut expected = actual;
+    for i in 0..128 {
+        let frame = 256 + (i % 2) as u64 * 8192;
+        reference.seek(frame);
+        control.seek(frame);
+        let began = Instant::now();
+        callback(&mut serial, &mut expected, 0.75);
+        let solo = began.elapsed();
+        let began = Instant::now();
+        callback(&mut audio, &mut actual, 0.75);
+        let elapsed = began.elapsed();
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|v| *v != 0.0));
+        assert_eq!(control.snapshot(), reference.snapshot());
+        assert!(control.snapshot().playing && !control.snapshot().render_faulted);
+        if i >= 8 {
+            serial_times[i - 8] = solo;
+            timings[i - 8] = elapsed;
+            late += usize::from(elapsed.as_secs_f64() > 256.0 / f64::from(RATE));
+        }
+    }
+    timings.sort_unstable();
+    serial_times.sort_unstable();
+    let stats = observer.stats(true);
+    assert_eq!(observer.failed_workers(), 0);
+    println!(
+        "cold_serial_ns={} cold_auto_ns={} cold_p99_ns={} late={} hits={} misses={} callback_worker_pages={}",
+        serial_times[60].as_nanos(),
+        timings[60].as_nanos(),
+        timings[118].as_nanos(),
+        late,
+        stats.cache_hits,
+        stats.cache_misses,
+        observer.callback_worker_pages()
+    );
+}

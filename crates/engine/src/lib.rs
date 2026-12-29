@@ -980,7 +980,7 @@ impl Renderer {
     ) {
         let start = self.position;
         if let Some(hybrid) = &self.hybrid {
-            hybrid.begin_span(self, preview);
+            hybrid.begin_span(self, output.len(), preview);
         }
         self.position = start.saturating_add(output.len() as u64);
         if let Some((clock, realtime)) = &self.external_midi_clock {

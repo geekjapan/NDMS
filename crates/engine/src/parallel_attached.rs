@@ -83,6 +83,16 @@ pub struct HybridObserver {
 }
 
 impl HybridObserver {
+    /// Pages published by workers for current device spans, excluding background lookahead.
+    pub fn callback_worker_pages(&self) -> u64 {
+        self.shared.callback_worker_pages.load(Ordering::Relaxed)
+    }
+
+    /// Worker failures stop future cache reads. The mixer can still use its live sources.
+    pub fn failed_workers(&self) -> u64 {
+        self.shared.failed_workers.load(Ordering::Acquire)
+    }
+
     pub fn stats(&self, playing: bool) -> HybridStatistics {
         let active = playing
             && !self.shared.stopped.load(Ordering::Acquire)
@@ -127,7 +137,7 @@ impl HybridLease {
         }
     }
 
-    pub(crate) fn begin_span(&self, renderer: &Renderer, preview: bool) {
+    pub(crate) fn begin_span(&self, renderer: &Renderer, frames: usize, preview: bool) {
         let shared = &self.control.shared;
         let live = preview || !renderer.arrangement_running || renderer.tempo.sample_phase() != 0.0;
         let midi = renderer.midi.as_ref();
@@ -156,6 +166,10 @@ impl HybridLease {
         }
         shared.suspended_tracks.store(suspended, Ordering::Relaxed);
         shared.request.store(renderer.position, Ordering::Release);
+        let active = self.control.tracks.len() - suspended;
+        shared
+            .callback
+            .request(renderer.position, if active > 1 { frames } else { 0 });
     }
 
     fn source(&self, index: usize) -> Option<&PreparedTrack> {
@@ -379,6 +393,7 @@ impl Renderer {
     pub fn begin_device_hybrid_callback(&self) -> Option<Instant> {
         let hybrid = self.hybrid.as_ref()?;
         hybrid.control.shared.grant_device_time(Duration::ZERO);
+        hybrid.control.shared.callback.begin();
         Some(Instant::now())
     }
 
@@ -387,6 +402,7 @@ impl Renderer {
         if let Some(hybrid) = &self.hybrid {
             let period = Duration::from_secs_f64(frames as f64 / self.sample_rate);
             let shared = &hybrid.control.shared;
+            shared.callback.end();
             shared.request.store(self.position, Ordering::Release);
             shared.grant_device_time(lookahead_time(period, began.elapsed()));
         }
@@ -512,6 +528,72 @@ mod tests {
         assert!(!lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
         shared.grant_device_time(lookahead_time(period, time(400)));
         assert!(lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn foreground_workers_only_publish_pages_for_the_current_span_without_a_grant() {
+        let doc = fixture();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        let observer = renderer
+            .enable_device_hybrid(&doc, 0, Default::default())
+            .unwrap()
+            .unwrap();
+        let began = renderer.begin_device_hybrid_callback().unwrap();
+        let frame = (2 * CACHE_PAGES * MIX_FRAMES) as u64 + 231;
+        renderer.seek(frame);
+        let hybrid = renderer.hybrid.as_ref().unwrap();
+        hybrid.begin_span(&renderer, 64, false);
+        hybrid
+            .control
+            .wait_until_ready(frame, 64, Duration::from_secs(2))
+            .unwrap();
+        let next = page_at(frame) + 2;
+        assert!(
+            hybrid
+                .control
+                .tracks
+                .iter()
+                .all(|t| !t.slot(next).ready(next))
+        );
+        let mut pcm = [[0.; 2]; 64];
+        renderer
+            .process_device_observed(&mut pcm, None, |_, _, _| {}, |_| {})
+            .unwrap();
+        renderer.finish_device_hybrid_callback(64, began);
+        assert_eq!(observer.stats(true).cache_hits, 2);
+        assert_eq!(observer.stats(true).cache_misses, 0);
+    }
+
+    #[test]
+    fn a_busy_page_falls_back_to_the_entire_source_span_once() {
+        let doc = fixture();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        let observer = renderer
+            .enable_device_hybrid(&doc, 0, Default::default())
+            .unwrap()
+            .unwrap();
+        let track = renderer.hybrid.as_ref().unwrap().control.tracks[0].clone();
+        let mut serial = Renderer::prepare(&doc, 48_000).unwrap();
+        let mut expected = [[0.; 2]; 64];
+        let mut actual = expected;
+        serial.seek(230);
+        serial.process(&mut expected);
+        let began = renderer.begin_device_hybrid_callback().unwrap();
+        renderer.seek(230);
+        let replacement = CACHE_PAGES as u64 + 1;
+        assert!(track.slot(replacement).try_publish(replacement, |pcm| {
+            renderer
+                .process_device_observed(&mut actual, None, |_, _, _| {}, |_| {})
+                .unwrap();
+            pcm.fill([0.75; 2]);
+        }));
+        renderer.finish_device_hybrid_callback(64, began);
+        assert_ne!(expected[27], [0.0; 2]);
+        assert_eq!(actual, expected);
+        assert_eq!(renderer.position(), serial.position());
+        assert_eq!(observer.stats(true).cache_misses, 1);
+        assert_eq!(observer.stats(true).drop_ticks, 0);
+        assert_eq!(observer.failed_workers(), 0);
     }
 
     #[test]
