@@ -297,3 +297,34 @@ fn folding_between_note_preview_and_the_audio_block_still_plays_the_preview() {
         control.reclaim();
     }
 }
+
+#[test]
+fn a_future_note_preview_keeps_the_voice_then_plays_the_new_pitch_without_allocating() {
+    let base = document(Some(60), false);
+    let mut manifest = base.manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"start":0.125,"length":0.125,"pitch":72,"velocity":0.8}));
+    let edited = base.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
+    let (mut reference, mut plain) = connect(Renderer::prepare(&edited, RATE).unwrap(), FIRST);
+    reference.play();
+    control.play();
+    for block in 0..60 {
+        if block == 5 {
+            control
+                .preview_midi(
+                    FIRST,
+                    MidiPreview::prepare(&edited, f64::from(RATE)).unwrap(),
+                )
+                .unwrap();
+        }
+        let mut expected = [[0.0; 2]; 128];
+        let mut actual = expected;
+        plain.process(&mut expected);
+        assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+        assert!(!control.midi_preview_rejected());
+        assert!(actual == expected, "voice changed in block {block}");
+    }
+}
