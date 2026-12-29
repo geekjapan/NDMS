@@ -244,20 +244,22 @@ fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
 #[test]
 fn loop_wrap_does_not_run_the_indexed_controller_reset_pass() {
     let midi = loop_with_controllers(17, false);
-    let mut player = midi.new_player();
-    player.wrap_arrangement(107999, Some(119000));
-    let mut events = Vec::new();
-    player.process(&midi, 128, |e| events.push(e)).unwrap();
-    assert!(
-        events
+    for previous_end in [Some(119000), None] {
+        let mut player = midi.new_player();
+        player.wrap_arrangement(107999, previous_end);
+        let mut events = Vec::new();
+        player.process(&midi, 128, |e| events.push(e)).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.frame_offset == 1 && matches!(e.kind, MidiEventKind::NoteOff { .. }))
+        );
+        let controls: Vec<_> = events
             .iter()
-            .any(|e| e.frame_offset == 1 && matches!(e.kind, MidiEventKind::NoteOff { .. }))
-    );
-    let controls: Vec<_> = events
-        .iter()
-        .filter_map(|e| control_value(e.kind))
-        .collect();
-    assert_eq!(controls, [(64, 0)]);
+            .filter_map(|e| control_value(e.kind))
+            .collect();
+        assert_eq!(controls, [(64, 0)]);
+    }
 }
 
 #[test]
