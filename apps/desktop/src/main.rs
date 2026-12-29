@@ -2790,10 +2790,10 @@ impl Desktop {
                             session,
                             writing.then_some(playback.beat),
                             |target| parameter_recording.owns(stamp, target),
-                            |session, track| {
+                            |session, track, chain| {
                                 let sender = playback
                                     .continuing_meters(session)
-                                    .and_then(|m| m.instrument_actions(session, track).cloned());
+                                    .and_then(|m| m.actions(session, track, chain).cloned());
                                 let end = writing.then(|| {
                                     let rate = playback
                                         .active_render_sample_rate()

@@ -210,8 +210,8 @@ fn f2204_reset_fires_on_the_current_processor_and_never_on_a_replacement() {
             &mut session,
             None,
             |_| false,
-            |_, id| {
-                assert_eq!(id, track);
+            |_, id, chain| {
+                assert_eq!((id, chain), (track, None));
                 (Some(actions.clone()), None)
             },
         )
@@ -234,13 +234,99 @@ fn f2204_reset_fires_on_the_current_processor_and_never_on_a_replacement() {
                 &mut session,
                 None,
                 |_| false,
-                |_, _| panic!("a stale edit must not resolve another queue")
+                |_, _, _| panic!("a stale edit must not resolve another queue")
             )
             .is_err()
     );
     assert_eq!(session.stamp(), stamp);
     instrument.process(&mut frames, &[]);
     assert!(phase() > first);
+}
+
+/// PendulumSynth.cpp:197-200 puts the balls back and clears the control wherever it plays.
+#[test]
+fn f1189_reset_in_a_rack_fires_each_time_and_is_never_saved() {
+    use ndms_racks::{Chain, InstrumentRack, RackKind, RackState};
+    use ndms_session::DeviceKind;
+
+    let mut rack = RackState::empty(RackKind::Instrument);
+    let mut chain = Chain::default();
+    chain.instrument.kind = KIND;
+    rack.chains = vec![chain];
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":reference}}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let state = session.rack_state(rack).unwrap();
+    let tempo = ndms_transport::TempoMap::constant(120.).unwrap();
+    let mut playing =
+        InstrumentRack::prepare(session.document(), &state, 48_000, 1024, &tempo).unwrap();
+    let readback = playing.observe();
+    let sender = readback.instrument_actions(0).unwrap();
+    let phase = || {
+        let mut scope = [0.; PENDULUM_SCOPE_VALUES];
+        let n = readback.instrument_scope(0, &mut scope);
+        PendulumSnapshot::read(&scope[..n]).unwrap().balls[0].phase
+    };
+    let mut frames = [[0.; 2]; 1024];
+    let context = ndms_effects::ProcessContext {
+        start_frame: 0,
+        beat: 0.,
+        bpm: 120.,
+        playing: false,
+        beats_per_bar: 4.,
+        sidechain: None,
+    };
+    let mut render = || playing.process(&mut frames, &[], context);
+    render();
+    let first = phase();
+    assert!(first > 0.);
+    for round in 0..2 {
+        render();
+        assert!(phase() > first, "{round}");
+        let mut staged = None;
+        let args = json!({
+            "device":{"track":track,"chain":"instrument","rack":{"chain":0,"kind":"instrument"}},
+            "raw":[{"id":"reset","value":1}],
+        });
+        let transport = crate::TransportView::default();
+        let stamp = session.stamp();
+        edit_parameters(
+            &args,
+            &mut session,
+            stamp,
+            transport,
+            &Default::default(),
+            |_, edit| {
+                staged = Some(edit);
+                Ok(())
+            },
+        )
+        .unwrap();
+        staged
+            .unwrap()
+            .commit_with_playback(
+                &mut session,
+                None,
+                |_| false,
+                |_, id, chain| {
+                    assert_eq!((id, chain), (track, Some(0)));
+                    (Some(sender.clone()), None)
+                },
+            )
+            .unwrap();
+        render();
+        assert_eq!(phase(), first, "{round}");
+        let state = session.rack_state(rack).unwrap();
+        let saved = state.chains[0].instrument.payload.bytes();
+        let saved = saved.filter(|bytes| !bytes.is_empty());
+        let values = ndms_instruments::parameter_values(KIND, saved).unwrap();
+        assert_eq!(values[RESET], 0., "{round}");
+    }
 }
 
 #[test]
@@ -255,7 +341,7 @@ fn f2204_reset_records_one_frame_with_other_edits_and_rejects_a_busy_queue() {
             session,
             Some(0.25),
             |_| false,
-            |_, _| (Some(sender.clone()), Some(end)),
+            |_, _, _| (Some(sender.clone()), Some(end)),
         )
     };
     for _ in 0..20 {

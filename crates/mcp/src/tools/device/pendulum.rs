@@ -88,6 +88,7 @@ const READOUTS: &[(&str, &str)] = &[
     ("barNotes", "object[]"),
 ];
 
+pub(super) const KIND: i32 = 8;
 pub(super) const RESET: usize = 25;
 
 /// Reset is consumed once by the renderer. Never latch the trigger into a saved patch.

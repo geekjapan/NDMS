@@ -589,8 +589,8 @@ impl Call {
                         session,
                         None,
                         |_| false,
-                        |session, track| {
-                            let sender = meters.and_then(|m| m.instrument_actions(session, track));
+                        |session, track, chain| {
+                            let sender = meters.and_then(|m| m.actions(session, track, chain));
                             (sender.cloned(), None)
                         },
                     )?;

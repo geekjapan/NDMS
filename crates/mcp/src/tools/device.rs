@@ -1115,7 +1115,7 @@ pub(super) fn query(
 pub struct DeviceParameterEdit {
     commands: Vec<Command>,
     preview: EditPreview,
-    restart: Option<TrackId>,
+    restart: Option<(TrackId, Option<usize>)>,
 }
 
 impl DeviceParameterEdit {
@@ -1126,11 +1126,12 @@ impl DeviceParameterEdit {
         recording_beat: Option<f64>,
         lane_owned: impl FnMut(AutomationTarget) -> bool,
     ) -> Result<(), String> {
-        self.commit_with_playback(session, recording_beat, lane_owned, |_, _| (None, None))
+        self.commit_with_playback(session, recording_beat, lane_owned, |_, _, _| (None, None))
     }
 
-    /// Resolve the current Pendulum queue and pulse end at commit time. An idle
-    /// project has no running phases to restart, so it needs no pending action.
+    /// Resolve the queue and pulse end of a track's current Pendulum, or of the one in a chain
+    /// of its rack, at commit time. An idle project has no running phases to restart, so it
+    /// needs no pending action.
     pub fn commit_with_playback(
         self,
         session: &mut ProjectSession,
@@ -1139,6 +1140,7 @@ impl DeviceParameterEdit {
         playback: impl FnOnce(
             &ProjectSession,
             TrackId,
+            Option<usize>,
         ) -> (Option<ndms_effects::ActionSender>, Option<f64>),
     ) -> Result<(), String> {
         if self.preview.stamp() != session.stamp() {
@@ -1148,7 +1150,7 @@ impl DeviceParameterEdit {
         }
         let (sender, reset_end) = self
             .restart
-            .map(|track| playback(session, track))
+            .map(|(track, chain)| playback(session, track, chain))
             .unwrap_or_default();
         let mut writes = Vec::new();
         for command in self.commands {
@@ -1231,9 +1233,14 @@ pub(crate) fn edit_parameters(
     {
         return Err("This device interface requires raw parameter edits".into());
     }
+    let mut pendulum_chain = None;
     let parameters = if let Some(address) = target.address.rack {
         let rack = session.rack_state(target.id).map_err(session_error)?;
-        rack_parameters(rack_child(&rack, address)?, address)?
+        let child = rack_child(&rack, address)?;
+        if address.kind == DeviceKind::Instrument && child.kind == pendulum::KIND {
+            pendulum_chain = Some(address.chain);
+        }
+        rack_parameters(child, address)?
     } else {
         target.parameters(session.document())?
     };
@@ -1266,8 +1273,10 @@ pub(crate) fn edit_parameters(
             }
             _ => parameter_changes(target.has_eq3_profile(), &parameters, values, raw)?,
         };
-        if profile == Some(Profile::Pendulum) && pendulum::take_restart(&mut changes) {
-            restart = Some(target.address.track);
+        if (profile == Some(Profile::Pendulum) || pendulum_chain.is_some())
+            && pendulum::take_restart(&mut changes)
+        {
+            restart = Some((target.address.track, pendulum_chain));
         }
         changes
             .into_iter()

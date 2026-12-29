@@ -582,6 +582,20 @@ impl DeviceMeters {
         reader.instrument_actions(index)
     }
 
+    /// The queue of a track's instrument, or of the one in a chain of its rack.
+    pub(crate) fn actions(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        chain: Option<usize>,
+    ) -> Option<&ndms_effects::ActionSender> {
+        let Some(chain) = chain else {
+            return self.instrument_actions(session, track);
+        };
+        let rack = self.rack(session, track, ndms_engine::RackAddress::Instrument)?;
+        rack.instrument_actions(chain)
+    }
+
     pub(crate) fn pendulum(
         &self,
         session: &ProjectSession,
