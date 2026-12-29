@@ -17,6 +17,7 @@ use super::{
     tools::Tool,
 };
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
+use crate::settings::Language;
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
     AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
@@ -180,9 +181,10 @@ pub(super) fn controls(
     wave: &Waveform,
     source: Range<f64>,
     material_beats: f64,
-    detector: &mut Detector,
+    (detector, language): (&mut Detector, Language),
     out: &mut Vec<Command>,
 ) -> Option<Timing> {
+    let tr = |english| language.text(english);
     let clip = target.id;
     let enabled = target.data["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let mut timing = Timing::read(target, source.clone(), enabled, material_beats);
@@ -196,7 +198,7 @@ pub(super) fn controls(
     ui.horizontal_wrapped(|ui| {
         let mut warp = enabled || detecting == Some(Goal::Enable);
         if ui
-            .add_enabled(detectable, egui::Checkbox::new(&mut warp, "Warp"))
+            .add_enabled(detectable, egui::Checkbox::new(&mut warp, tr("Warp")))
             .changed()
         {
             warp_toggled = true;
@@ -214,9 +216,9 @@ pub(super) fn controls(
         }
         let mut selected = mode;
         ui.add_enabled_ui(editable, |ui| {
-            let label = ui.label(secondary("Warp mode"));
+            let label = ui.label(secondary(tr("Warp mode")));
             egui::ComboBox::from_id_salt("warp-mode")
-                .selected_text(mode.map_or("Unknown mode", |mode| MODE_LABELS[mode as usize]))
+                .selected_text(mode.map_or(tr("Unknown mode"), |mode| MODE_LABELS[mode as usize]))
                 .show_ui(ui, |ui| {
                     for mode in ClipWarpMode::ALL {
                         ui.selectable_value(&mut selected, Some(mode), MODE_LABELS[mode as usize]);
@@ -244,17 +246,17 @@ pub(super) fn controls(
             ui.horizontal_wrapped(|ui| {
                 let authored = current.unwrap_or(0.0);
                 let stamp = target.session.stamp();
-                let label = ui.label(secondary("Tempo"));
+                let label = ui.label(secondary(tr("Tempo")));
                 let field = ui
                     .push_id(
                         ("source-bpm", target.id, stamp.generation, stamp.revision),
-                        |ui| source_bpm_field(ui, authored, label.id),
+                        |ui| source_bpm_field(ui, authored, label.id, language),
                     )
                     .inner;
                 let mut commit = field.0;
                 for (text, label, multiplier) in [
-                    ("÷2", "Halve recorded tempo", 0.5),
-                    ("×2", "Double recorded tempo", 2.0),
+                    ("÷2", tr("Halve recorded tempo"), 0.5),
+                    ("×2", tr("Double recorded tempo"), 2.0),
                 ] {
                     let next = current
                         .map(|bpm| bpm * multiplier)
@@ -304,17 +306,17 @@ pub(super) fn controls(
                     Goal::Transients,
                 ),
             ] {
-                if ui.button(label).on_hover_text(hint).clicked() {
+                if ui.button(tr(label)).on_hover_text(tr(hint)).clicked() {
                     detector.start(ui.ctx(), target, wave, source.clone(), goal);
                 }
             }
         });
     });
     ui.horizontal(|ui| {
-        let label = ui.label(secondary("Detected"));
+        let label = ui.label(secondary(tr("Detected")));
         let found = detector.found.filter(|(_, bpm)| *bpm > 0.0);
         let value = match (detecting, found) {
-            (Some(Goal::Tempo | Goal::Transients), _) => secondary("Detecting…"),
+            (Some(Goal::Tempo | Goal::Transients), _) => secondary(tr("Detecting…")),
             (_, Some((_, bpm))) => RichText::new(format!("{bpm:.2} BPM")),
             _ => RichText::new("—").color(themed(SUBTLE)),
         };
@@ -323,7 +325,12 @@ pub(super) fn controls(
     if enabled { timing } else { None }
 }
 
-fn source_bpm_field(ui: &mut Ui, authored: f64, label: egui::Id) -> (Option<f64>, Option<f64>) {
+fn source_bpm_field(
+    ui: &mut Ui,
+    authored: f64,
+    label: egui::Id,
+    language: Language,
+) -> (Option<f64>, Option<f64>) {
     let id = ui.make_persistent_id("source-bpm-drag");
     let draft: Option<(f64, egui::Pos2)> = ui.data(|data| data.get_temp(id));
     let mut value = draft.map_or(authored, |(value, _)| value);
@@ -345,7 +352,7 @@ fn source_bpm_field(ui: &mut Ui, authored: f64, label: egui::Id) -> (Option<f64>
                 .update_while_editing(false),
         )
         .labelled_by(label)
-        .on_hover_text("Recorded tempo. Drag to adjust or click to enter BPM.");
+        .on_hover_text(language.text("Recorded tempo. Drag to adjust or click to enter BPM."));
     let (canceled, keyboard_commit) = ui.input(|input| {
         (
             !input.focused || input.key_pressed(Key::Escape),
@@ -458,6 +465,7 @@ pub(super) fn waveform(
     drag: &mut Option<MarkerDrag>,
     tools: &mut AudioTools,
     adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
+    language: Language,
     out: &mut Vec<Command>,
 ) -> Option<crate::edit_grid::GridScale> {
     let meter = audio_tools::local_meter(target);
@@ -486,7 +494,7 @@ pub(super) fn waveform(
         },
     );
     let rect = response.rect;
-    let response = response.on_hover_text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.");
+    let response = response.on_hover_text(language.text("Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap."));
     let tool = tools.tool(ui, &response);
     let envelope = tools.envelope();
     response.widget_info(|| {
@@ -494,9 +502,9 @@ pub(super) fn waveform(
             WidgetType::Button,
             true,
             if envelope {
-                "Audio clip envelope"
+                language.text("Audio clip envelope")
             } else {
-                "Warp waveform"
+                language.text("Warp waveform")
             },
         )
     });
@@ -914,8 +922,12 @@ pub(super) fn waveform(
                         .update_while_editing(false),
                 )
                 .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                .on_hover_text("Segment BPM. Drag up or down to adjust, or click to enter BPM.");
-            let label = format!("Warp segment {} BPM", index + 1);
+                .on_hover_text(
+                    language.text("Segment BPM. Drag up or down to adjust, or click to enter BPM."),
+                );
+            let label = language
+                .text("Warp segment {number} BPM")
+                .replace("{number}", &(index + 1).to_string());
             ui.ctx()
                 .accesskit_node_builder(response.id, |node| node.set_label(label));
             if canceled || !editable || edit.owns_pointer || commit {

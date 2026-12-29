@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::arrangement::Selection;
 use crate::editor::Editor;
+use crate::settings::Language;
 use crate::song::{Assets, Song, Waveform};
 
 const SAMPLE: &str = "samples/hits.wav";
@@ -447,4 +448,43 @@ fn f0945_a_rewarped_clip_plays_its_old_warp_until_the_new_one_takes_over_in_plac
     );
     let loud = |block: &[[f32; 2]]| block.iter().any(|frame| frame[0].abs() > 0.05);
     assert!(heard.chunks(BLOCK).all(loud), "no silent block");
+}
+
+#[test]
+fn f0945_the_warp_controls_speak_the_chosen_language() {
+    let mut panel = Panel::new(json!({}));
+    panel.click("Detect tempo");
+    let warped = panel.settle();
+    panel.apply(&warped);
+    let labels = |panel: &mut Panel| {
+        let (nodes, _) = panel.frame(0, vec![]);
+        let mut labels: Vec<_> = nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .map(str::to_owned)
+            .collect();
+        labels.sort();
+        labels
+    };
+    let pairs = [
+        ("Warp", "ワープ"),
+        ("Warp mode", "ワープの方式"),
+        ("Tempo", "テンポ"),
+        ("Halve recorded tempo", "元のテンポを半分にする"),
+        ("Double recorded tempo", "元のテンポを倍にする"),
+        ("Detect tempo", "テンポを検出"),
+        ("To transients", "アタックに合わせる"),
+        ("Detected", "検出したテンポ"),
+        ("Warp waveform", "ワープの波形"),
+    ];
+    let english = labels(&mut panel);
+    panel.editor.language = Language::Japanese;
+    let japanese = labels(&mut panel);
+    for (before, after) in pairs {
+        assert!(english.iter().any(|label| label == before), "{before}");
+        assert!(japanese.iter().any(|label| label == after), "{after}");
+        // The clip panel's own section header still says "Warp".
+        let english_left = japanese.iter().any(|label| label == before);
+        assert!(before == "Warp" || !english_left, "{before}");
+    }
 }

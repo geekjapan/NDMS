@@ -345,6 +345,7 @@ impl Desktop {
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());
+            workspace.editor.language = self.settings.preview().ui_language();
             workspace.editor.single_click_adds_note =
                 self.settings.current.piano_roll_single_click_adds_note;
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;

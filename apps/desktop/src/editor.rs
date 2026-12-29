@@ -147,6 +147,7 @@ pub(crate) struct Editor {
     pitch_expression: pitch_expression::Controls,
     floating: bool,
     pub(crate) pressed_pitches: u128,
+    pub(crate) language: crate::settings::Language,
     pub(crate) single_click_adds_note: bool,
     pub(crate) label_all_notes: bool,
     pub(crate) show_time: bool,
@@ -3370,7 +3371,7 @@ impl Editor {
                                 wave,
                                 source,
                                 material.length,
-                                &mut self.warp_detector,
+                                (&mut self.warp_detector, self.language),
                                 out,
                             );
                         } else {
@@ -3407,7 +3408,7 @@ impl Editor {
                     wave,
                     source,
                     material.length,
-                    &mut self.warp_detector,
+                    (&mut self.warp_detector, self.language),
                     out,
                 );
             }
@@ -3453,6 +3454,7 @@ impl Editor {
                 &mut self.warp_drag,
                 &mut self.audio_tools,
                 (&mut self.adsr_drag, adsr_handles, value_preview),
+                self.language,
                 out,
             );
             return;
