@@ -1734,7 +1734,7 @@ impl ScriptPanel {
                 intent = Some(Intent::Import(path));
             }
             if let Some(notice) = self.authoring_notice {
-                ui.colored_label(theme::role("Success"), notice);
+                ui.colored_label(theme::role("TextSecondary"), notice); // NotaTheme.axaml:1248
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1967,7 +1967,7 @@ impl ScriptPanel {
                 .or(intent);
             self.invalidate_edited_review();
             if let Some(notice) = self.authoring_notice {
-                ui.colored_label(theme::role("Success"), notice);
+                ui.colored_label(theme::role("TextSecondary"), notice); // NotaTheme.axaml:1248
             }
             if !self.reviewing_editor() {
                 self.console.show(ui);
@@ -2271,11 +2271,7 @@ impl ScriptPanel {
                             "Pause monitoring",
                         ),
                     };
-                    if action.removes_mappings() {
-                        ui.colored_label(theme::role("Danger"), message);
-                    } else {
-                        ui.label(message);
-                    }
+                    ui.label(message); // ConfirmWindow.cs:37
                     [label, "Cancel"]
                 } else if let Some(request) = confirmation.staged.transport_action() {
                     if matches!(request, PlaybackAction::PreviewFile { .. })
@@ -2292,10 +2288,7 @@ impl ScriptPanel {
                         ndms_scripts::HistoryAction::Redo => "Redo",
                     };
                     if available {
-                        ui.colored_label(
-                            theme::role("Danger"),
-                            format!("{verb} one project edit?"),
-                        );
+                        ui.label(format!("{verb} one project edit?"));
                         ui.label(theme::secondary(
                             "This can change an edit made outside this script.",
                         ));
@@ -2316,13 +2309,10 @@ impl ScriptPanel {
                             let name = session.document().manifest()["tracks"][index]["name"]
                                 .as_str()
                                 .unwrap_or("Mosaic");
-                            ui.colored_label(
-                                theme::role("Danger"),
-                                format!(
-                                    "Replace the Mosaic program on track {} ({name})?",
-                                    index + 1
-                                ),
-                            );
+                            ui.label(format!(
+                                "Replace the Mosaic program on track {} ({name})?",
+                                index + 1
+                            ));
                         } else {
                             ui.strong("Import the selected instrument into a new Mosaic track?");
                         }

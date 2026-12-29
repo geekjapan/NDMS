@@ -1841,9 +1841,10 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
             .then_some((text, bounds))
     });
     let (number, number_bounds) = error_number.expect("error line number should be visible");
+    // CodeEditor.cs:39
     assert_eq!(
         number.galley.job.sections[0].format.color,
-        theme::role("Danger")
+        theme::role("TextTertiary")
     );
     assert!(output.shapes.iter().any(|shape| {
         let Shape::Rect(mark) = &shape.shape else {

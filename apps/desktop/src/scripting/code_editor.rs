@@ -207,11 +207,7 @@ fn paint_gutter(
                 Align2::RIGHT_CENTER,
                 line.to_string(),
                 font.clone(),
-                if error_line == Some(line) {
-                    theme::role("Danger")
-                } else {
-                    theme::role("TextTertiary") // CodeEditor.cs:39
-                },
+                theme::role("TextTertiary"), // CodeEditor.cs:39
             );
         }
         starts_line = visual.ends_with_newline;
