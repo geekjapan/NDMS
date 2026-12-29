@@ -440,9 +440,25 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         painter.vline(
             left,
             y - high.clamp(-1.0, 1.0) * height..=y - low.clamp(-1.0, 1.0) * height,
-            Stroke::new(1.0, ink.gamma_multiply(if active { 0.65 } else { 0.25 })),
+            Stroke::new(
+                1.0,
+                ink.gamma_multiply_u8(if active {
+                    0xA6
+                } else if wave.slices.is_some() {
+                    0x38
+                } else {
+                    0x40
+                }),
+            ),
         );
     }
+    // SamplerViews.cs:585-597 and SamplerSliceWave.cs:388-391.
+    let hot_edge = drag.map(|drag| drag.marker).or_else(|| {
+        response
+            .hover_pos()
+            .filter(|&pos| wave.slices.is_some() && !over_bar && !over_reset(pos))
+            .and_then(marker_at)
+    });
     for (i, &frame) in display
         .0
         .iter()
@@ -453,7 +469,8 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         if px < rect.left() || px > rect.right() {
             continue;
         }
-        let color = role(if i < 2 {
+        let hot = matches!(hot_edge, Some(Marker::Edge(edge)) if edge == i);
+        let color = role(if i < 2 && !hot {
             "TextSecondary"
         } else {
             "AccentBright"
@@ -595,17 +612,16 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             .filter(|drag| matches!(drag.marker, Marker::Warp(i) if i == index))
             .map_or(frame, |drag| drag.frame as f64);
         let px = x(frame);
+        let hot = hot_warp == Some(index)
+            || drag.is_some_and(|d| matches!(d.marker, Marker::Warp(i) if i == index));
         painter.vline(
             px,
             rect.top() + 19.0..=rect.bottom(),
-            Stroke::new(1.0, teal.gamma_multiply_u8(0x90)),
+            Stroke::new(1.0, teal.gamma_multiply_u8(if hot { 0xFF } else { 0x90 })),
         );
-        painter.circle_filled(egui::pos2(px, rect.top() + 16.), 3.0, teal);
-        if (rect.left()..=rect.right()).contains(&px)
-            && (index % 2 == 0
-                || hot_warp == Some(index)
-                || drag.is_some_and(|d| matches!(d.marker, Marker::Warp(i) if i == index)))
-        {
+        let pin = if hot { role("AccentBright") } else { teal };
+        painter.circle_filled(egui::pos2(px, rect.top() + 16.), 3.0, pin);
+        if (rect.left()..=rect.right()).contains(&px) && (index % 2 == 0 || hot) {
             let label = format!("{:.1}", beat + 1.);
             let align = if px > rect.center().x {
                 Align2::RIGHT_TOP
@@ -617,7 +633,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
                 align,
                 label.trim_end_matches(".0"),
                 FontId::monospace(9.),
-                teal,
+                if hot { role("TextPrimary") } else { teal },
             );
         }
     }
