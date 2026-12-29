@@ -3,6 +3,8 @@
 // Adapted from MosaicTools.cs and PresetService.cs at ea4778c2.
 
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ndms_racks::{Payload, RackKind, RackState};
 
@@ -109,14 +111,23 @@ impl PreparedMosaicPresetProgram {
 
 #[derive(Clone, Debug)]
 pub struct PreparedFactoryMosaicPreset {
-    program: Option<String>,
-    samples: std::sync::Arc<Vec<PreparedAudio>>,
+    program: PreparedProgram,
+    samples: Arc<Vec<PreparedAudio>>,
     overrides: Vec<(&'static str, f32)>,
+}
+
+#[derive(Clone, Debug)]
+enum PreparedProgram {
+    Preset(Option<String>),
+    Relink {
+        layout: Arc<MosaicLayout>,
+        path: PathBuf,
+    },
 }
 
 impl PartialEq for PreparedFactoryMosaicPreset {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.samples, &other.samples)
+        Arc::ptr_eq(&self.samples, &other.samples)
     }
 }
 
@@ -137,16 +148,13 @@ impl PreparedFactoryMosaicPreset {
                 if cancelled() {
                     return Err(SessionError::InvalidEdit("Mosaic preparation cancelled"));
                 }
-                samples.push(PreparedAudio::stage(
-                    std::sync::Arc::new(sample.render()),
-                    2,
-                )?);
+                samples.push(PreparedAudio::stage(Arc::new(sample.render()), 2)?);
             }
             validate_install(&factory.text, &samples)?;
             program = Some(factory.text);
         }
         Ok(Self {
-            program,
+            program: PreparedProgram::Preset(program),
             samples: samples.into(),
             overrides,
         })
@@ -162,15 +170,38 @@ impl PreparedFactoryMosaicPreset {
         ndms_instruments::mosaic_program_summary(&program)?;
         program_state(None, "", &overrides)?;
         Ok(Self {
-            program: Some(program),
+            program: PreparedProgram::Preset(Some(program)),
             samples: samples.into(),
             overrides,
         })
     }
 
+    /// Copy the selected SoundFont's exact sample extents without reimporting the preset.
+    pub fn relink_soundfont(
+        layout: Arc<MosaicLayout>,
+        path: &Path,
+        file: std::fs::File,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, SessionError> {
+        let samples = layout.copy_soundfont_samples(path, file, cancelled)?;
+        Ok(Self {
+            program: PreparedProgram::Relink {
+                layout,
+                path: path.to_owned(),
+            },
+            samples: samples.into(),
+            overrides: Vec::new(),
+        })
+    }
+
     /// Return only the ordinals and numeric fields used by script edits.
     pub fn script_snapshot(&self) -> Result<String, SessionError> {
-        script_mosaic_snapshot(self.program.as_deref().unwrap_or_default())
+        let PreparedProgram::Preset(program) = &self.program else {
+            return Err(SessionError::InvalidEdit(
+                "SoundFont relink requires an existing map",
+            ));
+        };
+        script_mosaic_snapshot(program.as_deref().unwrap_or_default())
     }
 
     pub fn parameter_overrides(&self) -> &[(&'static str, f32)] {
@@ -192,20 +223,26 @@ impl PreparedFactoryMosaicPreset {
                 "expected a native instrument rack",
             ));
         }
-        let replaced = self
-            .program
-            .as_ref()
-            .map(|_| rack_reset_slots(rack, chain))
+        let replaced = (!matches!(self.program, PreparedProgram::Preset(None)))
+            .then(|| rack_reset_slots(rack, chain))
             .transpose()?;
-        install_chain(
-            candidate,
-            position.track,
-            rack,
-            chain,
-            self.program.as_deref(),
-            &self.samples,
-            &self.overrides,
-        )?;
+        match &self.program {
+            PreparedProgram::Preset(program) => install_chain(
+                candidate,
+                position.track,
+                rack,
+                chain,
+                program.as_deref(),
+                &self.samples,
+                &self.overrides,
+            )?,
+            PreparedProgram::Relink { layout, path } => {
+                let old = rack_mosaic_state(rack, chain)?;
+                let state =
+                    relink_state(candidate, position.track, old, layout, path, &self.samples)?;
+                rack.chains[chain].instrument.payload = Payload::Bytes(state);
+            }
+        }
         register_samples(candidate, &self.samples);
         Ok(replaced)
     }
@@ -226,15 +263,41 @@ impl PreparedFactoryMosaicPreset {
                 },
             );
         }
-        install_preset(
-            candidate,
-            track,
-            None,
-            self.program.as_deref(),
-            &self.samples,
-            &self.overrides,
-        )
+        match &self.program {
+            PreparedProgram::Preset(program) => install_preset(
+                candidate,
+                track,
+                None,
+                program.as_deref(),
+                &self.samples,
+                &self.overrides,
+            ),
+            PreparedProgram::Relink { layout, path } => {
+                let index = checked_track(candidate, track)?;
+                let node = &candidate.manifest["tracks"][index]["instrument"];
+                let old = crate::device::read_native_state_from(&candidate.document, node)?
+                    .ok_or(SessionError::InvalidEdit("Missing Mosaic program"))?;
+                let state = relink_state(candidate, index, &old, layout, path, &self.samples)?;
+                register_samples(candidate, &self.samples);
+                let reference = candidate.stage_tracked_state(&state)?;
+                set_program_reference(candidate, index, reference)
+            }
+        }
     }
+}
+
+fn relink_state(
+    candidate: &mut Candidate<'_>,
+    index: usize,
+    old: &[u8],
+    layout: &MosaicLayout,
+    path: &Path,
+    samples: &[PreparedAudio],
+) -> Result<Vec<u8>, SessionError> {
+    let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
+    let offset = attach(instrument, candidate.document.to_mut(), samples)?;
+    let program = layout.relinked_soundfont(authoring_program(Some(old))?, path, offset)?;
+    Ok(with_mosaic_program(Some(old), &program)?)
 }
 
 fn install_preset(

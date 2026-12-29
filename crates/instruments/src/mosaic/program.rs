@@ -4,6 +4,7 @@
 
 mod cache;
 mod load;
+mod relink;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -78,6 +79,7 @@ impl Zone {
 pub struct MosaicLayout {
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
+    soundfont: Option<relink::LinkedFont>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -95,9 +97,10 @@ impl MosaicLayout {
             return Ok(Self {
                 groups: Vec::new(),
                 zones: Vec::new(),
+                soundfont: None,
             });
         }
-        let (program, _) = Program::parse(text)?;
+        let (program, files) = Program::parse(text)?;
         let mut names = text.lines().filter_map(|line| {
             let mut fields = line.split_ascii_whitespace();
             (fields.next() == Some("group")).then(|| {
@@ -129,6 +132,7 @@ impl MosaicLayout {
         Ok(Self {
             groups,
             zones: program.zone_layout(),
+            soundfont: relink::LinkedFont::read(text, files),
         })
     }
 }
@@ -226,6 +230,7 @@ impl MosaicReadback {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Reference {
     reference: String,
     index: i32,
