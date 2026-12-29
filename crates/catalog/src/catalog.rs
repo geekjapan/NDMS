@@ -123,6 +123,9 @@ impl Package {
         }
         match self.key.kind {
             Kind::Plugin if !desktop => Some("External plug-in binaries are listed for reference"),
+            Kind::Plugin if !valid_version(Kind::Plugin, &self.version) => {
+                Some("Unsupported plug-in version")
+            }
             Kind::Plugin if self.detail.trim().is_empty() => {
                 Some("A VST3 provider must be declared")
             }
@@ -150,6 +153,16 @@ impl Package {
     }
 
     pub fn is_newer_than(&self, version: &str, sha256: &str) -> bool {
+        if self.key.kind == Kind::Plugin
+            && let (Some(newer), Some(older)) =
+                (plugin_version(&self.version), plugin_version(version))
+        {
+            return newer
+                .0
+                .cmp_precedence(&older.0)
+                .then(newer.1.cmp(&older.1))
+                .is_gt();
+        }
         match (parse_version(&self.version), parse_version(version)) {
             (Some(newer), Some(older)) => {
                 let precedence = newer.cmp_precedence(&older);
@@ -267,7 +280,18 @@ impl Catalog {
 
     pub fn desktop_unavailable_reason(&self, package: &Package) -> Option<&'static str> {
         if package.key.kind == Kind::Plugin && !self.source.is_file() {
-            return Some("Choose a local catalog for VST3 packages");
+            if self.source.registry_kind() != Some(Kind::Plugin) {
+                return Some("Choose the Nota plug-in index or a local catalog for VST3 packages");
+            }
+            if let Some(url) = package.asset_location()
+                && !url
+                    .split_once("/releases/download/")
+                    .is_some_and(|(repo, _)| {
+                        repo.eq_ignore_ascii_case(package.publisher_source.trim_end_matches('/'))
+                    })
+            {
+                return Some("The VST3 ZIP must come from the publisher's GitHub releases");
+            }
         }
         package.desktop_unavailable_reason().or_else(|| {
             (self.source.registry_kind().is_some()
@@ -370,7 +394,27 @@ fn sample_revision(input: &str) -> bool {
 }
 
 pub(crate) fn valid_version(kind: Kind, version: &str) -> bool {
-    parse_version(version).is_some() || (kind == Kind::SamplePack && sample_revision(version))
+    match kind {
+        Kind::Plugin => plugin_version(version).is_some(),
+        Kind::SamplePack if sample_revision(version) => true,
+        _ => parse_version(version).is_some(),
+    }
+}
+
+fn plugin_version(input: &str) -> Option<(semver::Version, u64)> {
+    if let Some(version) = parse_version(input) {
+        return Some((version, 0));
+    }
+    let numeric = input.strip_prefix('v').unwrap_or(input);
+    if input.len() > 64
+        || !numeric
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return None;
+    }
+    let (base, build) = numeric.rsplit_once('.')?;
+    Some((semver::Version::parse(base).ok()?, build.parse().ok()?))
 }
 
 pub(crate) fn parse_version(input: &str) -> Option<semver::Version> {
@@ -596,7 +640,6 @@ fn parse_package(source: &Source, kind: Kind, entry: Value) -> Result<Package, E
             })
         }
     };
-    // Several public plug-ins use four-part build numbers. They are never staged.
     let reference_build = source.registry_kind() == Some(Kind::Plugin)
         && kind == Kind::Plugin
         && (1..=64).contains(&version.len())
@@ -610,7 +653,9 @@ fn parse_package(source: &Source, kind: Kind, entry: Value) -> Result<Package, E
     if entry.author.is_empty() {
         entry.author = entry.developer;
     }
-    if entry.source.is_empty() {
+    if source.registry_kind() == Some(Kind::Plugin) {
+        entry.source = entry.repo;
+    } else if entry.source.is_empty() {
         entry.source = if !entry.repo.is_empty() {
             entry.repo
         } else if kind == Kind::Skill {
@@ -771,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn public_catalog_kinds_are_fixed_and_plugin_builds_are_for_display_only() {
+    fn public_catalog_kinds_are_fixed_and_builds_without_assets_are_for_display_only() {
         let data = br#"{"schema":1,"plugins":[{"id":"reference","name":"Reference",
             "versions":[{"version":"2.0.0.1"}]}]}"#;
         let parse = |kind| Catalog::from_bytes(Source::nota(kind), data, &Cancellation::default());

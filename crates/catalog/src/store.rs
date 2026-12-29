@@ -267,7 +267,9 @@ impl Store {
                 .iter()
                 .find(|package| &package.key == key)
                 .ok_or(Error::Unavailable)?;
-            let unavailable = if desktop {
+            let unavailable = if desktop && package.key.kind == Kind::Plugin {
+                catalog.desktop_unavailable_reason(package)
+            } else if desktop {
                 package.desktop_unavailable_reason()
             } else {
                 package.unavailable_reason()
@@ -278,9 +280,6 @@ impl Store {
                 } else {
                     Error::Unavailable
                 });
-            }
-            if package.key.kind == Kind::Plugin && !catalog.source.is_file() {
-                return Err(Error::Invalid("VST3 ZIPs require a local file catalog"));
             }
             if let Some(asset) = package.asset.as_ref()
                 && asset.inline.is_none()
