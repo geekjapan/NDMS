@@ -2819,7 +2819,14 @@ impl BrowserState {
                 return Err(error);
             }
         }
-        changed |= self.factory_kits.pump(ctx, session)?;
+        // A browser kit either replaces an existing kit or appends a new instrument track.
+        let next_track = crate::song::array(&session.document().manifest()["tracks"]).len();
+        if self.factory_kits.pump(ctx, session)? {
+            if let Some(added) = session.track_id(next_track) {
+                self.remember_instrument_track(session.stamp(), added);
+            }
+            changed = true;
+        }
         if changed {
             self.dismiss_device_audition();
         }

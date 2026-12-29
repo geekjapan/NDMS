@@ -501,8 +501,12 @@ impl super::BrowserState {
                     }
             )
         }) {
-            self.devices.last_instrument = Some((session.stamp().generation, track));
+            self.remember_instrument_track(session.stamp(), track);
         }
+    }
+
+    pub(crate) fn remember_instrument_track(&mut self, stamp: ndms_session::Stamp, track: TrackId) {
+        self.devices.last_instrument = Some((stamp.generation, track));
     }
 }
 

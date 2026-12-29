@@ -1296,3 +1296,37 @@ fn f1706_browser_requires_a_visible_approved_plugin_with_the_saved_role_at_commi
         assert!(!app.device_editor.has_plugin_editor());
     }
 }
+
+#[test]
+fn fx_without_selection_follows_the_track_created_by_a_browser_kit() {
+    use crate::devices_editor::factory_kits::BrowserKit;
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::Instruments);
+    let ws = app.workspace.as_mut().unwrap();
+    let session = &mut ws.session;
+    let kit = ndms_instruments::factory_kits::factory_kits()
+        .first()
+        .unwrap();
+    BrowserKit::new(session.stamp(), kit, true).enqueue(&ctx, session, None);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !app.browser.pump(&ctx, session, None, 0.0).unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let added = app.browser.take_factory_kit_track().unwrap();
+    assert_eq!(session.track_id(1), Some(added));
+    ws.arrangement.selection = None;
+    let before = session.document().manifest().clone();
+    activate_device(&ctx, &mut app, Tab::MidiEffects, "Arp");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.document().manifest().clone();
+    assert_eq!(
+        crate::song::array(&after["tracks"][1]["midiEffects"]).len(),
+        1
+    );
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
