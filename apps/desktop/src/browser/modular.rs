@@ -5,7 +5,7 @@
 use eframe::egui::{self, Button, PointerButton, TextEdit, Ui};
 use ndms_session::{Stamp, TrackId};
 
-use super::BrowserTarget;
+use super::{BrowserTarget, results};
 use crate::palette::MODULAR_NODES;
 use crate::theme::{secondary, strong};
 use crate::workspace_ui::project_focus;
@@ -61,56 +61,69 @@ impl Browser {
         });
 
         ui.label(strong("Modular nodes", 14.0));
-        let label = ui.label(secondary("Search nodes"));
-        ui.add(TextEdit::singleline(&mut self.query).desired_width(f32::INFINITY))
-            .labelled_by(label.id);
-        if track.is_none() {
-            ui.label(secondary("Select an editable track to add nodes."));
-        } else {
-            ui.label(secondary("Double-click or press Enter to add a node."));
-        }
+        let (count, search) = results::search(
+            ui,
+            TextEdit::singleline(&mut self.query).id_salt("node-search"),
+            "Search nodes",
+            0.0,
+        );
         let words: Vec<_> = self
             .query
             .split_whitespace()
             .map(str::to_lowercase)
             .collect();
-        egui::ScrollArea::vertical()
-            .id_salt("modular-nodes")
-            .show(ui, |ui| {
-                let mut matched = false;
-                for (kind, (&(name, aliases), (category, description))) in
-                    MODULAR_NODES.iter().zip(DETAILS).enumerate()
+        let nodes: Vec<_> = MODULAR_NODES
+            .into_iter()
+            .zip(DETAILS)
+            .enumerate()
+            .filter(|(_, ((name, aliases), (category, _)))| {
+                let extra = match *name {
+                    "Envelope Follower" => "sidechain pump volume",
+                    _ => "",
+                };
+                let searchable = format!("{name} {category} {aliases} {extra}").to_lowercase();
+                words.iter().all(|word| searchable.contains(word))
+            })
+            .collect();
+        results::count(ui, count, nodes.len(), "Matching nodes");
+        results::status(ui, nodes.len(), "node", "nodes", "");
+        if nodes.is_empty() {
+            results::empty(ui, results::height(ui), results::NO_MATCHES);
+            return;
+        }
+        if track.is_none() {
+            ui.label(secondary("Select an editable track to add nodes."));
+        } else {
+            ui.label(secondary("Double-click or press Enter to add a node."));
+        }
+        let mut list = egui::ScrollArea::vertical().id_salt("modular-nodes");
+        if search.changed() {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        list.show(ui, |ui| {
+            for (kind, ((name, _), (category, description))) in nodes {
+                let kind = kind as u8;
+                let caption = format!("{name} · {category}");
+                let response =
+                    ui.add(Button::selectable(self.selected == Some(kind), caption).wrap());
+                let response = project_focus(ui, response.on_hover_text(description));
+                ui.label(secondary(description));
+                if response.clicked() {
+                    self.selected = Some(kind);
+                }
+                let activate = response.double_clicked()
+                    || (response.clicked() && !response.clicked_by(PointerButton::Primary));
+                if activate
+                    && !target.blocked
+                    && let Some(track) = track
                 {
-                    let searchable = format!("{name} {category} {aliases}").to_lowercase();
-                    if !words.iter().all(|word| searchable.contains(word)) {
-                        continue;
-                    }
-                    matched = true;
-                    let kind = kind as u8;
-                    let caption = format!("{name} · {category}");
-                    let response =
-                        ui.add(Button::selectable(self.selected == Some(kind), caption).wrap());
-                    let response = project_focus(ui, response.on_hover_text(description));
-                    ui.label(secondary(description));
-                    if response.clicked() {
-                        self.selected = Some(kind);
-                    }
-                    let activate = response.double_clicked()
-                        || (response.clicked() && !response.clicked_by(PointerButton::Primary));
-                    if activate
-                        && !target.blocked
-                        && let Some(track) = track
-                    {
-                        self.insert = Some(Insert {
-                            stamp: session.stamp(),
-                            track,
-                            kind,
-                        });
-                    }
+                    self.insert = Some(Insert {
+                        stamp: session.stamp(),
+                        track,
+                        kind,
+                    });
                 }
-                if !matched {
-                    ui.label(secondary("No matching nodes."));
-                }
-            });
+            }
+        });
     }
 }

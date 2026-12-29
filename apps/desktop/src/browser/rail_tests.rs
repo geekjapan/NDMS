@@ -255,6 +255,71 @@ fn f1734_manual_links_reveal_the_corresponding_browser_tab() {
 }
 
 #[test]
+fn f1734_modular_aliases_match_one_node_and_enter_replays_the_same_kind() {
+    let mut rail = Rail::new(project());
+    rail.app.view = View::Modular;
+    rail.draw(vec![]);
+    rail.activate("Search nodes", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text(
+        "SIDECHAIN pump volume duck modulator".into(),
+    )]);
+    let label = "Envelope Follower · Modulator";
+    assert!(rail.node(label).is_some());
+    assert!(rail.node("LFO · Modulator").is_none());
+    rail.activate(label, accesskit::Action::Focus);
+    for action in rail.draw(vec![key(Key::Enter)]) {
+        rail.app.dispatch(action, &rail.ctx);
+    }
+    let follower = json!([{"id":0, "kind":1}]);
+    assert_eq!(rail.modulators(), &follower);
+    rail.app.dispatch(Action::Undo, &rail.ctx);
+    assert!(rail.modulators().is_null());
+    rail.app.dispatch(Action::Redo, &rail.ctx);
+    assert_eq!(rail.modulators(), &follower);
+}
+
+#[test]
+fn f1767_modular_counts_follow_search_clear_and_reopen() {
+    let mut rail = Rail::new(project());
+    rail.app.view = View::Modular;
+    rail.draw(vec![]);
+    let check = |rail: &Rail, n: &str, status: &str| {
+        let search = rail.node("Search nodes").unwrap().1.bounds().unwrap();
+        let badge = rail
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.value() == Some(n) && node.description() == Some("Matching nodes"))
+                    .then(|| node.bounds().unwrap())
+            })
+            .unwrap_or_else(|| panic!("Missing node count {n}"));
+        assert!(badge.x0 > search.x0 && badge.y0 < search.y1 && badge.y1 > search.y0);
+        assert!(rail.node(status).unwrap().1.bounds().unwrap().y0 > badge.y0);
+    };
+    check(&rail, "7", "7 nodes");
+    rail.activate("Search nodes", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("modulator".into())]);
+    check(&rail, "3", "3 nodes");
+    rail.draw(vec![Event::Text(" wobble".into())]);
+    check(&rail, "1", "1 node");
+    rail.draw(vec![Event::Text(" no-hit".into())]);
+    check(&rail, "0", "0 nodes");
+    assert!(rail.node("No matches").is_some());
+    rail.app.browser_visible = false;
+    rail.draw(vec![]);
+    rail.app.browser_visible = true;
+    rail.draw(vec![]);
+    check(&rail, "0", "0 nodes");
+    rail.activate("Search nodes", accesskit::Action::Focus);
+    let mut select_all = key(Key::A);
+    if let Event::Key { modifiers, .. } = &mut select_all {
+        *modifiers = Modifiers::COMMAND;
+    }
+    rail.draw(vec![select_all, key(Key::Backspace)]);
+    check(&rail, "7", "7 nodes");
+}
+
+#[test]
 fn f1734_modular_remembers_its_tab_and_keyboard_adds_an_undoable_node() {
     let mut rail = Rail::new(project());
     rail.draw(vec![]);
