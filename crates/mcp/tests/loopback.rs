@@ -4084,6 +4084,22 @@ fn sample_roots_persist_without_reopening_metadata_grants() {
             (1, 48, 48_000)
         );
     }
+    let reapproved = prepared_samples::review_sample(
+        &mut server,
+        &mut session,
+        &asset,
+        "load_sampler_sample",
+        json!({"trackId":sampler,"path":reference,"rootNote":54}),
+        true,
+    );
+    assert_eq!(result(&reapproved), true);
+    owner(&mut server, &mut session, |client| {
+        let view = result(&client.tool("get_sampler_info", json!({"trackId":sampler}), None));
+        assert_eq!(view["rootNote"], 54);
+        assert_eq!(view["frames"], 48);
+        let other = client.tool("get_grain_info", json!({"trackId":grain}), None);
+        assert_eq!(other["result"]["isError"], true);
+    });
 }
 
 #[test]

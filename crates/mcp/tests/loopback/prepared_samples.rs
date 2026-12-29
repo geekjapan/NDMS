@@ -209,3 +209,134 @@ fn failed_sampler_positions_roll_back_profile_and_raw_edits_together() {
         }
     });
 }
+
+pub(super) fn review_sample(
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    asset: &PreparedAudio,
+    tool: &str,
+    args: Value,
+    approve: bool,
+) -> Value {
+    let before = session.stamp();
+    let client = Client(server.local_addr());
+    thread::scope(|scope| {
+        let call = scope.spawn(move || client.tool(tool, args, None));
+        let deadline = Instant::now() + TIMEOUT;
+        let mut reviews = 0;
+        while !call.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    reviews += 1;
+                    let preview = request
+                        .prepare_sample_load(session, None)
+                        .unwrap()
+                        .prepare(asset.clone())
+                        .unwrap();
+                    assert_eq!(session.stamp(), before);
+                    if approve {
+                        preview.commit(session).unwrap();
+                    } else {
+                        preview.reject(ndms_mcp::HostRequestError::Denied);
+                    }
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let reply = call.join().unwrap();
+        assert_eq!(reviews, 1, "{reply}");
+        reply
+    })
+}
+
+#[test]
+fn rack_sample_load_waits_for_approval_and_undoes_the_exact_chain() {
+    use ndms_mcp::{ApprovedSample, ApprovedSampleCatalog, SampleKind, TempoSource};
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::DeviceKind;
+
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains = vec![
+        Chain::default(),
+        Chain {
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            gain: 0.25,
+            ..Chain::default()
+        },
+    ];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":state}}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let original = session.rack_state(device).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let asset = signal();
+    server
+        .set_sample_catalog(Some(
+            ApprovedSampleCatalog::new(
+                vec![ApprovedSample {
+                    id: "rack".into(),
+                    name: "Sample 2".into(),
+                    kind: SampleKind::OneShot,
+                    bpm: 0.,
+                    key: None,
+                    duration_sec: 2.,
+                    bpm_source: TempoSource::Unknown,
+                    timbre: None,
+                }],
+                0,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let reference = "ndms-sample:rack";
+    server
+        .set_sample_load_publication(session.stamp(), true, &[reference.into()])
+        .unwrap();
+    server.poll(&mut session);
+    let args = json!({"trackId":track,"chain":1,"rootNote":51,"path":reference});
+    let before = session.stamp();
+    let refused = review_sample(
+        &mut server,
+        &mut session,
+        &asset,
+        "load_chain_sample",
+        args.clone(),
+        false,
+    );
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(session.stamp(), before);
+    assert_eq!(session.rack_state(device).unwrap(), original);
+    let approved = review_sample(
+        &mut server,
+        &mut session,
+        &asset,
+        "load_chain_sample",
+        args,
+        true,
+    );
+    assert_eq!(result(&approved), true);
+    let stored = session.rack_state(device).unwrap();
+    let sample = stored.chains[1].sampler.as_ref().unwrap();
+    assert_eq!(
+        (sample.root, sample.frames, sample.channels),
+        (51, 16_000, 2)
+    );
+    assert_eq!(stored.chains[1].gain, 0.25);
+    assert_eq!(stored.chains[0], original.chains[0]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), stored);
+}
