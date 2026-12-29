@@ -68,7 +68,7 @@ use ndms_engine::{
 };
 use ndms_engine::{
     HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
-    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy,
+    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy, TrackMap,
 };
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
@@ -179,6 +179,7 @@ struct GraphRequest {
     mosaic: crate::song::MosaicPreparation,
     target: GraphStamp,
     destination: GraphDestination,
+    tracks: Vec<TrackId>,
     hosted_attach: Option<ndms_realtime::HostedAttachRequest>,
     _cancel: CancelPreparation,
 }
@@ -920,6 +921,8 @@ pub struct Playback {
     pub beat: f64,
     pub playing: bool,
     arrangement_bus_recording: bool,
+    /// The tracks of the last published graph, while a take continues on every later one.
+    take_tracks: Option<Vec<TrackId>>,
     arrangement_play_anchor: f64,
     pub(crate) transport_epoch: u64,
     // Unlike callback state, explicit commands do not advance as an owned stop settles.
@@ -2838,7 +2841,12 @@ impl Playback {
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
-            change = if matches!(
+            change = if self.take_tracks.is_some()
+                && (change == GraphChange::TakeTempo
+                    || self.unpublished_non_routing_edit == Some(GraphChange::TakeTempo))
+            {
+                GraphChange::TakeTempo
+            } else if matches!(
                 self.unpublished_non_routing_edit,
                 Some(GraphChange::ListenerTempo | GraphChange::TakeTempo)
             ) && matches!(
@@ -3112,6 +3120,7 @@ impl Playback {
         let GraphRequest {
             target,
             destination,
+            tracks,
             hosted_attach,
             ..
         } = self.pending.take().expect("polled prepared graph job");
@@ -3251,6 +3260,9 @@ impl Playback {
                             .and_then(|request| control.publish_hosted_attach(request, renderer))
                             .map(Some)
                     } else {
+                        if let Some(previous) = &self.take_tracks {
+                            control.carry_take(target, TrackMap::new(previous, &tracks));
+                        }
                         match change {
                             GraphChange::Routing
                             | GraphChange::Presentation
@@ -3292,6 +3304,9 @@ impl Playback {
                     };
                     match result {
                         Ok(None) => {
+                            if let Some(published) = &mut self.take_tracks {
+                                *published = tracks;
+                            }
                             self.listener_graph = match destination {
                                 GraphDestination::Listener { preview, .. } => preview,
                                 _ => ListenerGraph::default(),
@@ -4469,6 +4484,7 @@ fn prepare_graph_document(
         mosaic,
         target,
         destination,
+        tracks: track_order(session),
         hosted_attach: None,
         _cancel: CancelPreparation(cancel),
     })
@@ -4705,6 +4721,10 @@ fn request_slot_state(
             break;
         }
     }
+}
+
+pub(crate) fn track_order(session: &ProjectSession) -> Vec<TrackId> {
+    (0..).map_while(|index| session.track_id(index)).collect()
 }
 
 fn stamp(session: &ProjectSession) -> GraphStamp {

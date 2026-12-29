@@ -5,7 +5,6 @@ use ndms_recording::{ProjectTempo, SessionTempoAnchor};
 use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 
-use super::super::Origin;
 use super::{Capture, GraphStamp};
 
 /// A project revision whose tempo the take has not reached yet.
@@ -92,14 +91,11 @@ impl Capture {
         before: TempoMap,
         loss: Option<u64>,
     ) {
-        let mut origin = Origin::from_session(project);
-        origin.parameters = std::mem::take(&mut self.origin.parameters);
-        self.origin = origin;
+        self.follow_edit(project);
         let stamp = stamp(project);
         let bpm = project.document().manifest()["transport"]["bpm"]
             .as_f64()
             .unwrap_or(120.0);
-        self.tempo.graph = Some(stamp);
         self.tempo.edits.push(Edit {
             stamp,
             previous: (!before.has_tempo_lane()).then(|| before.bpm_at(0.0)),

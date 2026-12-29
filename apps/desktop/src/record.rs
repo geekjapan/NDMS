@@ -3,6 +3,7 @@
 mod arming;
 pub(crate) mod automation_loop;
 mod capture;
+mod edits;
 mod history;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
@@ -32,6 +33,7 @@ use ndms_io::AudioDeviceInfo;
 use ndms_project::ProjectDocument;
 use ndms_recording::{Recording, RecordingError};
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_transport::TempoMap;
 
 use self::capture::{AudioSource, Capture, CaptureReport, Settings};
 use self::input_setup::{InputLayout, device_picker, devices, physical_label};
@@ -43,6 +45,8 @@ use crate::{Action, Desktop, Workspace, files};
 
 #[cfg(test)]
 mod arrangement_tests;
+#[cfg(test)]
+mod live_edit_tests;
 #[cfg(test)]
 mod live_tempo_tests;
 #[cfg(test)]
@@ -56,6 +60,8 @@ pub(crate) mod tempo_follow_tests;
 #[cfg(test)]
 mod transport_tests;
 
+/// A take's laps and punch points are fixed in samples when it starts.
+const LOOP_REGION: [&str; 3] = ["loopOn", "loopStart", "loopEnd"];
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
@@ -103,6 +109,11 @@ struct Origin {
     manual_bpm: Option<f64>,
     parameter_snapshot: ndms_session::CommandSnapshot,
     parameters: std::collections::BTreeMap<usize, Vec<parameters::Write>>,
+    tempo: Option<TempoMap>,
+    /// The tracks by the take's own indices: the order it started with, then later additions.
+    tracks: Vec<TrackId>,
+    /// Where those tracks are now, once the project was edited during the take.
+    landing: Option<Vec<Option<usize>>>,
 }
 
 impl Origin {
@@ -113,7 +124,49 @@ impl Origin {
             manual_bpm: session.manual_tempo_bpm(),
             parameter_snapshot: session.command_snapshot(),
             parameters: Default::default(),
+            tempo: session.playback_tempo().ok(),
+            tracks: crate::playback::track_order(session),
+            landing: None,
         }
+    }
+
+    /// Whether an edit after this origin leaves the take's clock and loop region alone.
+    fn same_clock(&self, session: &ProjectSession) -> bool {
+        let before = &self.document.manifest()["transport"];
+        let after = &session.document().manifest()["transport"];
+        self.stamp.generation == session.stamp().generation
+            && self.tempo == session.playback_tempo().ok()
+            && LOOP_REGION.iter().all(|&key| before[key] == after[key])
+    }
+
+    /// Land the same take on an edited project.
+    fn follow(&mut self, session: &ProjectSession) {
+        let next = Self::from_session(session);
+        for track in next.tracks {
+            if !self.tracks.contains(&track) {
+                self.tracks.push(track);
+            }
+        }
+        let landing = self.tracks.iter().map(|&track| session.track_index(track));
+        *self = Self {
+            parameters: std::mem::take(&mut self.parameters),
+            landing: Some(landing.collect()),
+            tracks: std::mem::take(&mut self.tracks),
+            ..next
+        };
+    }
+
+    /// The take's index of every track in the project's order.
+    fn take_order(&self, session: &ProjectSession) -> Vec<usize> {
+        crate::playback::track_order(session)
+            .into_iter()
+            .map(|track| {
+                self.tracks
+                    .iter()
+                    .position(|&own| own == track)
+                    .expect("a take track")
+            })
+            .collect()
     }
 
     fn prepare(
@@ -134,6 +187,12 @@ impl Origin {
             recording.prepare_for_adoption(&snapshot, snapshot.stamp())
         };
         candidate.map_err(|error| error.to_string())
+    }
+
+    fn place_tracks(&self, recording: &mut Recording) {
+        if let Some(landing) = &self.landing {
+            recording.follow_tracks(landing.clone());
+        }
     }
 
     fn prepare_edit(&self, recording: &Recording) -> Result<PreparedTake, String> {
@@ -1013,6 +1072,8 @@ impl Desktop {
             self.midi_monitor.end_automation_pass();
         }
         self.recording.phase = Phase::Capturing(Box::new(capture));
+        self.playback
+            .follow_take(self.workspace.as_ref().map(|workspace| &workspace.session));
         Ok(())
     }
 
@@ -1227,6 +1288,7 @@ impl Desktop {
                         }
                     }
                 }
+                self.playback.follow_take(None);
                 let mut stopped = capture.stop_streams();
                 if self.recording.retry.is_none()
                     && let Some(origin) = stopped.arrangement_origin_mut()
@@ -1284,14 +1346,16 @@ impl Desktop {
             }
             Phase::Finishing(receiver, journal) => match receiver.try_recv() {
                 Ok(finished) => {
+                    let journal = journal.clone();
+                    let Some(finished) = self.land_on_edited_project(ctx, finished) else {
+                        return;
+                    };
                     self.recording.open = true;
                     if let Some(retry) = self.recording.retry.take() {
-                        let journal = journal.clone();
                         self.finish_retry(retry, finished, &journal);
                         return;
                     }
                     if let Some(active) = self.recording.active_slot.take() {
-                        let journal = journal.clone();
                         self.recording.phase = Phase::Idle;
                         self.finish_slot_recording(ctx, active, finished, &journal);
                         self.recording.clear_finished_slot_take();

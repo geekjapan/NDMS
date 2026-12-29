@@ -457,6 +457,7 @@ impl Recorder {
             last,
             latest,
             replace: self.preview_replace_start(&previews, now),
+            tracks: None,
         })
     }
 

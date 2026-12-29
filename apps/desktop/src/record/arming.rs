@@ -89,7 +89,7 @@ impl Desktop {
         let mut stop = false;
         for (track, index, value) in updates {
             if !value && let Phase::Capturing(capture) = &mut self.recording.phase {
-                stop |= capture.disarm_midi(index);
+                stop |= capture.disarm_midi(track);
             }
             if value == (rows[index]["armed"] == true) {
                 pending.tracks.remove(&track);
@@ -133,9 +133,7 @@ impl Desktop {
             && origin.stamp == stamp
             && let Some(workspace) = &self.workspace
         {
-            let mut armed = Origin::from_session(&workspace.session);
-            armed.parameters = std::mem::take(&mut origin.parameters);
-            *origin = armed;
+            origin.follow(&workspace.session);
         }
     }
 }

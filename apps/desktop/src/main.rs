@@ -2227,6 +2227,7 @@ impl Desktop {
     }
 
     fn revision_changed_for_graph(&mut self, ctx: &Context, change: GraphChange) {
+        self.carry_take_edit();
         let Some(workspace) = &mut self.workspace else {
             return;
         };

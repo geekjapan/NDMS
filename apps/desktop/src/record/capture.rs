@@ -40,6 +40,7 @@ fn capture_midi_channels(
     route.channels_for(uid) & selected_channel
 }
 
+mod live_edit;
 mod live_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
@@ -490,6 +491,7 @@ pub(super) struct Capture {
     session: Option<Session>,
     monitoring: bool,
     tempo: live_tempo::LiveTempo,
+    edits: live_edit::LiveEdits,
 }
 
 #[derive(Clone, Copy)]
@@ -1108,6 +1110,7 @@ impl Capture {
                 session,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: Default::default(),
             },
             output_monitor,
         ))
@@ -1175,6 +1178,7 @@ impl Capture {
             session: Some(session),
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         })
     }
 
@@ -1245,6 +1249,7 @@ impl Capture {
                 session: session_capture,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: Default::default(),
             },
             stream.midi,
         )
@@ -1398,6 +1403,7 @@ impl Capture {
                 session: None,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: Default::default(),
             },
             None,
         ))
@@ -1466,7 +1472,10 @@ impl Capture {
                         capture,
                     }),
             )
-            .filter_map(|slot| Some((project.track_id(slot.track)?, slot)))
+            .filter_map(|slot| {
+                let track = self.track_id(slot.track)?;
+                project.track_index(track).map(|_| (track, slot))
+            })
             .flat_map(|(track, slot)| {
                 SessionWrap::spans(
                     &session.wraps,
@@ -1527,7 +1536,12 @@ impl Capture {
         }
     }
 
-    pub(super) fn session_event(&mut self, event: SessionEvent) {
+    pub(super) fn session_event(&mut self, mut event: SessionEvent) {
+        match &mut event.kind {
+            SessionEventKind::TakeCarried { next, .. } => self.reach_edit(*next),
+            SessionEventKind::Transition(change) => change.track = self.take_track(change.track),
+            _ => {}
+        }
         let exclusive = self.performance_only();
         let Some(session) = &mut self.session else {
             return;
@@ -1778,7 +1792,11 @@ impl Capture {
     }
 
     pub(super) fn loop_midi_replay(&self) -> Option<(ndms_recording::MidiReplay, u32)> {
-        Some((self.recorder.midi_replay(self.now)?, self.rate))
+        let mut replay = self.recorder.midi_replay(self.now)?;
+        if let Some(landing) = &self.origin.landing {
+            replay.follow_tracks(landing.clone());
+        }
+        Some((replay, self.rate))
     }
 
     pub(super) fn arrangement_midi_previews(
@@ -1815,7 +1833,16 @@ impl Capture {
             .into_iter()
             .filter_map(|preview| {
                 let beat = |frame| self.beat_at_sample(frame, tempo);
-                MidiTake::arrangement(session, &preview, self.span, now, self.rate, beat, replace)
+                let track = self.project_track(session, preview.track())?;
+                MidiTake::arrangement(
+                    (session, track),
+                    &preview,
+                    self.span,
+                    now,
+                    self.rate,
+                    beat,
+                    replace,
+                )
             })
             .collect()
     }
@@ -1831,7 +1858,10 @@ impl Capture {
         None
     }
 
-    pub(super) fn disarm_midi(&mut self, _track: usize) -> bool {
+    pub(super) fn disarm_midi(&mut self, track: ndms_session::TrackId) -> bool {
+        let Some(_track) = self.origin.tracks.iter().position(|&own| own == track) else {
+            return false;
+        };
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if (self.arrangement_beat.is_some() || self.rolling())
             && let Some(midi) = &self.midi
@@ -2004,15 +2034,6 @@ impl Capture {
 
     pub(super) fn belongs_to(&self, stamp: Stamp) -> bool {
         self.origin.stamp == stamp
-    }
-
-    /// Land this take in the project that a mixer step in the history produced.
-    pub(super) fn follow_history(&mut self, session: &ProjectSession) {
-        self.origin = Origin::from_session(session);
-        self.tempo.graph = Some(GraphStamp {
-            generation: self.origin.stamp.generation,
-            revision: self.origin.stamp.revision,
-        });
     }
 
     pub(super) fn keep_parameters(&mut self) {
@@ -2471,7 +2492,10 @@ impl Finalize {
                 ));
             }
         }
-        let recording = self.recorder.finish(self.end);
+        let mut recording = self.recorder.finish(self.end);
+        if let Ok(take) = &mut recording {
+            self.origin.place_tracks(take);
+        }
         let prepared = recording
             .as_ref()
             .ok()
@@ -3887,6 +3911,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         }));
         control.seek(start);
         control.play();
@@ -4393,6 +4418,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         }));
         app.dispatch(
             Action::Recording(super::super::RecordingAction::SetLoopMode { replace: true }),
@@ -4668,6 +4694,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         }));
         app.recording.recovery_root = Some(root.path().to_owned());
         app.retry_take(None);

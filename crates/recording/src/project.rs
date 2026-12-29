@@ -1110,6 +1110,8 @@ pub struct MidiReplay {
     pub(crate) last: u64,
     pub(crate) latest: u64,
     pub(crate) replace: Option<u64>,
+    // Where the take's tracks are now, once the project was edited during the take.
+    pub(crate) tracks: Option<Vec<Option<usize>>>,
 }
 
 impl MidiReplay {
@@ -1117,8 +1119,14 @@ impl MidiReplay {
         self.replace
     }
 
+    /// Preview on a project whose tracks changed during the take, as `Recording::follow_tracks`.
+    pub fn follow_tracks(&mut self, tracks: Vec<Option<usize>>) {
+        self.tracks = Some(tracks);
+    }
+
     pub fn unchanged_since(&self, previous: &Self) -> bool {
         self.last == previous.last
+            && self.tracks == previous.tracks
             && self.latest == previous.latest
             && self.replace == previous.replace
             && self.lanes.len() == previous.lanes.len()
@@ -1170,7 +1178,14 @@ impl MidiReplay {
             let Some(Event::Midi { event, .. }) = events.first() else {
                 continue;
             };
-            let track = track_as(tracks, event.track, 1)?;
+            let index = match &self.tracks {
+                Some(tracks) => match tracks.get(event.track).copied().flatten() {
+                    Some(index) => index,
+                    None => continue,
+                },
+                None => event.track,
+            };
+            let track = track_as(tracks, index, 1)?;
             MidiLane {
                 events: &events,
                 takes: &takes,
@@ -1179,7 +1194,7 @@ impl MidiReplay {
                 cue,
                 end: PassEnd::Open,
             }
-            .place(event.track, track, &mut pass)?;
+            .place(index, track, &mut pass)?;
         }
         pass.apply_to(&mut manifest)?;
         Ok(document.with_session_manifest(manifest)?)

@@ -311,6 +311,12 @@ impl Playback {
         self.playing.then_some(snapshot.playing)
     }
 
+    /// Carry the running take through every graph published from now on, starting from the graph
+    /// of this project. `None` lets the next publication end it.
+    pub(crate) fn follow_take(&mut self, session: Option<&ndms_session::ProjectSession>) {
+        self.take_tracks = session.map(super::track_order);
+    }
+
     pub(crate) fn finish_arrangement_rolling(&mut self) {
         self.arrangement_bus_recording = false;
     }
@@ -522,6 +528,7 @@ impl Playback {
     }
 
     /// The clock of a take that continues from revision `first` while `expected` is prepared.
+    /// The outgoing graph keeps playing if that preparation fails.
     pub(super) fn take_clock(
         &mut self,
         first: u64,
@@ -529,8 +536,9 @@ impl Playback {
     ) -> Option<ndms_realtime::Snapshot> {
         let output = self.output.as_mut()?;
         let clock = output.control().snapshot();
-        (self.graph_target == Some(expected)
-            && clock.stamp.generation == expected.generation
+        (self.graph_target.is_some_and(|target| {
+            target.generation == expected.generation && target.revision <= expected.revision
+        }) && clock.stamp.generation == expected.generation
             && (first..=expected.revision).contains(&clock.stamp.revision)
             && !clock.closed
             && !clock.faulted

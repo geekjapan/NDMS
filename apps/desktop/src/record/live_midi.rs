@@ -221,7 +221,7 @@ impl MidiTake {
     }
 
     pub(super) fn arrangement(
-        session: &ProjectSession,
+        (session, index): (&ProjectSession, usize),
         preview: &TakePreview,
         span: RecordingSpan,
         now: i128,
@@ -229,9 +229,9 @@ impl MidiTake {
         beat: impl Fn(i128) -> f64,
         replace: Option<u64>,
     ) -> Option<Self> {
-        let track = session.track_id(preview.track())?;
+        let track = session.track_id(index)?;
         let begin = span.punch_in.unwrap_or(span.start);
-        let row = &session.document().manifest()["tracks"][preview.track()];
+        let row = &session.document().manifest()["tracks"][index];
         let target_clip = ndms_recording::midi_recording_target(
             crate::song::array(&row["midiClips"]),
             beat(begin.into()),
