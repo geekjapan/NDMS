@@ -2928,17 +2928,11 @@ impl BrowserState {
                                     .import(&path)
                                     .map(|()| "Custom device imported.")
                             }),
-                        devices::SavedAction::Export(entry) => crate::files::choose_destination(
-                            "Export saved device",
-                            "Custom device",
-                            "notadevice",
-                            None,
-                        )
-                        .map(|path| {
+                        devices::SavedAction::Export(entry, path) => Some(
                             self.saved_devices
                                 .export(&path, &entry)
-                                .map(|()| "Saved device exported.")
-                        }),
+                                .map(|()| "Saved device exported."),
+                        ),
                         devices::SavedAction::ConfirmTrash(entry) => {
                             self.devices.confirm_trash(entry);
                             ctx.request_repaint();

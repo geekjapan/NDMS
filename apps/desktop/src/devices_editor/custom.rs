@@ -11,6 +11,7 @@ use ndms_session::{Command, ProjectSession, Stamp};
 
 use crate::custom_devices::{
     Action, Device, Notice, ReplacementReview, Review, SampleSlots, Target,
+    export::Confirmation,
     library::{Card, CardLibrary},
     source_edit,
 };
@@ -53,6 +54,7 @@ struct Selection {
     remembered: bool,
     library: CardLibrary,
     save_name: Option<String>,
+    export: Option<Confirmation<Option<Arc<Review>>>>,
     feedback: Option<Result<&'static str, String>>,
     draft: Option<Draft>,
     replacement: Option<Box<ReplacementReview>>,
@@ -161,11 +163,16 @@ impl Inspector {
         {
             match asset {
                 Asset::Export => {
+                    let (path, reviewed) = Confirmation::select(
+                        &mut selection.export,
+                        path,
+                        selection.review.clone(),
+                    )?;
                     return Some(Action::Export {
                         stamp,
                         device,
                         path,
-                        reviewed: selection.review.clone(),
+                        reviewed,
                     });
                 }
                 Asset::Source(kind) => match crate::custom_devices::import::draft(&path, kind) {
@@ -348,6 +355,7 @@ impl Inspector {
                 remembered: false,
                 library: CardLibrary::default(),
                 save_name: None,
+                export: None,
                 feedback: None,
                 draft: None,
                 replacement: None,
@@ -374,11 +382,21 @@ impl Inspector {
             }
             selection.library = CardLibrary::default();
             selection.save_name = None;
+            selection.export = None;
             selection.telemetry = None;
             selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
             self.faceplate.refresh();
+        }
+        if let Some((path, reviewed)) = Confirmation::show(&mut selection.export, ui) {
+            self.request = Some(Action::Export {
+                stamp,
+                device,
+                path,
+                reviewed,
+            });
+            ui.ctx().request_repaint();
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {

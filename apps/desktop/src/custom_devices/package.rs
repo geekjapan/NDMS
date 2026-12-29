@@ -203,46 +203,32 @@ pub(super) fn serialize(package: &Package) -> Result<String, String> {
     Ok(text)
 }
 
-pub(super) fn export(path: &Path, package: &Package) -> Result<(), String> {
+pub(super) fn export(
+    destination: &super::export::Destination,
+    package: &Package,
+) -> Result<(), String> {
     use std::io::Write;
 
+    let path = destination.path();
     if !path.is_absolute() || !has_extension(path) {
         return Err("Select a local .notadevice destination.".into());
     }
-    let parent = path
-        .parent()
-        .ok_or("Select a local .notadevice destination.")?;
-    let mut output = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| format!("Could not stage the device export: {}", error.kind()))?;
-    {
-        let mut writer = std::io::BufWriter::new(output.as_file_mut());
+    destination.write(|file| {
+        let mut writer = std::io::BufWriter::new(file);
         serde_json::to_writer(&mut writer, package)
             .map_err(|error| format!("Could not write the device export: {error}"))?;
-        writer
-            .flush()
-            .map_err(|error| format!("Could not write the device export: {}", error.kind()))?;
-    }
-    if output
-        .as_file()
-        .metadata()
-        .map_err(|e| e.to_string())?
-        .len()
-        > PACKAGE_LIMIT as u64
-    {
-        return Err("The device export exceeds the package size limit.".into());
-    }
-    output
-        .as_file()
-        .sync_all()
-        .map_err(|error| format!("Could not finish the device export: {}", error.kind()))?;
-    output.persist_noclobber(path).map_err(|error| {
-        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-            "A file already exists at the selected device export destination.".into()
-        } else {
-            format!("Could not save the device export: {}", error.error.kind())
+        writer.flush().map_err(|error| error.to_string())?;
+        if writer
+            .get_ref()
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len()
+            > PACKAGE_LIMIT as u64
+        {
+            return Err("The device export exceeds the package size limit.".into());
         }
-    })?;
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(super) fn has_extension(path: &Path) -> bool {

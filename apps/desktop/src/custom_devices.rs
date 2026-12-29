@@ -3,6 +3,7 @@
 mod bundle;
 mod controller;
 mod diagnostics;
+pub(crate) mod export;
 pub(crate) use bundle::SOURCE_LIMIT;
 pub(crate) use diagnostics::fault_status;
 pub(crate) mod import;
@@ -18,7 +19,6 @@ pub(crate) use source_share::ReviewedAudioSource;
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use ndms_custom::{Approval, Kind, Program, ProgramDescription, ProgramDigest, SavedState};
@@ -90,7 +90,7 @@ pub(crate) enum Action {
     Export {
         stamp: Stamp,
         device: Device,
-        path: PathBuf,
+        path: export::Destination,
         reviewed: Option<Arc<Review>>,
     },
     Library {

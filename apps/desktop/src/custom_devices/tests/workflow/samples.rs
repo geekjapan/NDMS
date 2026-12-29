@@ -228,7 +228,7 @@ fn f2392_picking_a_long_wav_is_one_edit_and_a_stale_job_cannot_replace_the_newer
             editor.session().stamp(),
             device(editor.session(), kind),
             Some(&source),
-            &package,
+            &crate::custom_devices::export::Destination::new(&package),
         )
         .unwrap();
     let other = root.join("other.nota");

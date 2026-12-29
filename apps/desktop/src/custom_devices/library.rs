@@ -12,7 +12,7 @@ use ndms_custom::{Kind, ProgramDigest};
 use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 use ndms_session::{Command, DeviceKind, EditPreview, ProjectSession, Stamp, TrackId};
 
-use super::{Device, Review, package};
+use super::{Device, Review, export::Destination, package};
 use package::{DraftFile, Package};
 
 mod samples;
@@ -337,7 +337,7 @@ impl Library {
         stamp: Stamp,
         device: Device,
         reviewed: Option<&Review>,
-        path: &Path,
+        path: &Destination,
     ) -> Result<(), String> {
         if stamp != session.stamp() {
             return Err("The project changed. Open the current device before continuing.".into());
@@ -365,7 +365,7 @@ impl Library {
         package::export(path, &package)
     }
 
-    pub(crate) fn export(&self, path: &Path, entry: &Entry) -> Result<(), String> {
+    pub(crate) fn export(&self, path: &Destination, entry: &Entry) -> Result<(), String> {
         let package = self.recheck(entry)?;
         package.draft(entry.kind)?;
         package::export(path, &package)

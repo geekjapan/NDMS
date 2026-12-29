@@ -22,6 +22,7 @@ use super::{
     library::normalize,
     results, tags,
 };
+use crate::custom_devices::export::{Confirmation, Destination as ExportDestination};
 use crate::custom_devices::library::{Entry as SavedEntry, Library as SavedLibrary, TrashPage};
 use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
 use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
@@ -101,7 +102,7 @@ fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
 
 pub(super) enum SavedAction {
     Import,
-    Export(SavedEntry),
+    Export(SavedEntry, ExportDestination),
     Refresh,
     LibraryPage(Option<String>),
     ConfirmTrash(SavedEntry),
@@ -118,6 +119,7 @@ pub(super) struct State {
     tag_editor: tags::Editor,
     last_row_click: Option<(egui::Id, f64)>,
     confirm_trash: Option<SavedEntry>,
+    export: Option<Confirmation<SavedEntry>>,
     trash_page: Option<TrashPage>,
 }
 
@@ -1127,7 +1129,18 @@ impl State {
                                         ui.close();
                                     }
                                     if ui.button("Export…").clicked() {
-                                        saved_action = Some(SavedAction::Export((*entry).clone()));
+                                        if let Some(path) = crate::files::choose_destination(
+                                            "Export saved device",
+                                            "Custom device",
+                                            "notadevice",
+                                            None,
+                                        ) && let Some((path, entry)) = Confirmation::select(
+                                            &mut self.export,
+                                            path,
+                                            (*entry).clone(),
+                                        ) {
+                                            saved_action = Some(SavedAction::Export(entry, path));
+                                        }
                                         ui.close();
                                     }
                                     if ui
@@ -1203,6 +1216,9 @@ impl State {
                 page.filter.retain_known(&options.tags);
             }
             changed = true;
+        }
+        if let Some((path, entry)) = Confirmation::show(&mut self.export, ui) {
+            saved_action = Some(SavedAction::Export(entry, path));
         }
         let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
         (changed, commands, trash_action.or(saved_action))

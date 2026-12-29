@@ -8,6 +8,7 @@ use ndms_session::{Command, ProjectSession, TrackKind};
 
 use crate::custom_devices::{
     Review,
+    export::Destination,
     library::{Card, Library},
 };
 
@@ -139,8 +140,8 @@ fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
         .unwrap();
     let saved = library.entries()[0].clone();
     let share = root.join("Shared.notadevice");
-    library.export(&share, &saved).unwrap();
-    assert!(library.export(&share, &saved).is_err());
+    library.export(&Destination::new(&share), &saved).unwrap();
+    assert!(library.export(&Destination::new(&share), &saved).is_err());
     let raw = fs::read_to_string(&share).unwrap();
     let mut original: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let id = original["id"].as_str().unwrap().to_owned();
@@ -324,7 +325,9 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     let restored = reopened.entries()[0].clone();
 
     let exported = root.join("TenMinute.notadevice");
-    reopened.export(&exported, &restored).unwrap();
+    reopened
+        .export(&Destination::new(&exported), &restored)
+        .unwrap();
     let encoded = fs::metadata(&exported).unwrap().len();
     assert!(encoded > u64::from(pcm_bytes) * 4 / 3);
     if pcm_bytes >= 600 * 48_000 * 4 {
@@ -424,7 +427,7 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     let corrupt_export = root.join("Corrupt.notadevice");
     assert!(
         reopened
-            .export(&corrupt_export, &restored)
+            .export(&Destination::new(&corrupt_export), &restored)
             .unwrap_err()
             .contains("fingerprint")
     );
@@ -452,7 +455,7 @@ fn f2402_library_trash_refuses_replaced_files_and_collisions_and_keeps_embedded_
         .unwrap();
     let entry = library.entries()[0].clone();
     let shared = root.join("Export.notadevice");
-    library.export(&shared, &entry).unwrap();
+    library.export(&Destination::new(&shared), &entry).unwrap();
     let bytes = fs::read(&shared).unwrap();
     let package: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let filename = format!("{}.notadevice", package["id"].as_str().unwrap());
@@ -849,7 +852,7 @@ fn f2402_system_trash_refusal_returns_the_intact_instrument_to_the_library() {
         .unwrap();
     let entry = library.entries()[0].clone();
     let shared = root.join("Before.notadevice");
-    library.export(&shared, &entry).unwrap();
+    library.export(&Destination::new(&shared), &entry).unwrap();
     for success_without_move in [false, true] {
         library.mock_system_trash = Some(if success_without_move {
             |_| true
@@ -861,7 +864,7 @@ fn f2402_system_trash_refusal_returns_the_intact_instrument_to_the_library() {
         assert!(library.trash_page(None).unwrap().entries.is_empty());
         assert_eq!(library.entries(), std::slice::from_ref(&entry));
         let after = root.join(format!("After{success_without_move}.notadevice"));
-        library.export(&after, &entry).unwrap();
+        library.export(&Destination::new(&after), &entry).unwrap();
         assert_eq!(fs::read(&shared).unwrap(), fs::read(after).unwrap());
     }
     // An OS helper can move the file and then fail to report success. Recovery
@@ -890,7 +893,7 @@ fn f2402_system_trash_refusal_returns_the_intact_instrument_to_the_library() {
     let restored = library.trash_page(None).unwrap().entries.pop().unwrap();
     library.restore_from_trash(&restored).unwrap();
     let after = root.join("Restored.notadevice");
-    library.export(&after, &entry).unwrap();
+    library.export(&Destination::new(&after), &entry).unwrap();
     assert_eq!(fs::read(&shared).unwrap(), fs::read(after).unwrap());
 
     library.move_to_trash(&entry).unwrap();
