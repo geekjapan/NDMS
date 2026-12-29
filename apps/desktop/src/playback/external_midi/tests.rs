@@ -118,12 +118,10 @@ fn local_outputs_play_and_record_without_mcp_and_remain_silent_during_export() {
     take.seal();
     drop(take);
     playback.finish_arrangement_rolling();
-    playback.stop();
-    until(|| log.lock().unwrap().len() >= 6);
+    // Leave both destinations live while the offline graph renders the same onsets.
+    assert!(playback.playing);
     let before = log.lock().unwrap().clone();
-    for release in [(2, 0x2082_3c00), (2, 0x2082_4400), (-7, 0x208f_3e00)] {
-        assert!(before.contains(&release), "{before:x?}");
-    }
+    assert_eq!(before.len(), 3);
     let folder = tempfile::tempdir().unwrap();
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let report = ndms_export::export_mix(
@@ -139,7 +137,14 @@ fn local_outputs_play_and_record_without_mcp_and_remain_silent_during_export() {
     assert_eq!(report.frames, 1024);
     assert!(ndms_export::freeze_track(session.document(), 0, 1024, 48_000, &cancelled).is_err());
     assert_eq!(*log.lock().unwrap(), before);
+    playback.stop();
+    until(|| log.lock().unwrap().len() >= 6);
     playback.replace_project();
+    let sent = log.lock().unwrap().clone();
+    assert_eq!(sent.len(), 6);
+    for release in [(2, 0x2082_3c00), (2, 0x2082_4400), (-7, 0x208f_3e00)] {
+        assert!(sent.contains(&release), "{sent:x?}");
+    }
     assert!(!playback.midi_output_status(&session, 2, 0).enabled);
 }
 
