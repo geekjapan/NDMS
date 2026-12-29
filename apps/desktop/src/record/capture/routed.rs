@@ -394,12 +394,18 @@ impl Take {
                 .map(|&(time, _)| time)
                 .filter(|&time| time < until);
             // The player's input comes first in a block. What is held when the take begins
-            // comes before anything that happens there.
+            // comes before anything that happens there, but the song has stopped before it starts.
             let next = sent.into_iter().chain(key).min();
+            let stopping = !self.live
+                && sent.is_some()
+                && sent == next
+                && (self.moments.front())
+                    .is_some_and(|moment| moment.stopped && moment.rolling.is_none());
             if !self.live
                 && let Some(begins) = begins
                 && begins < until
                 && next.is_none_or(|time| time >= begins)
+                && !(stopping && next == Some(begins))
             {
                 self.take_over_seeds();
                 while let Some((_, event)) = played
@@ -410,7 +416,7 @@ impl Take {
                 self.begin(begins, recorder);
                 continue;
             }
-            if key.is_some() && key == next {
+            if key.is_some() && key == next && !stopping {
                 let (time, event) = played.next().expect("peeked");
                 self.key(time, event, recorder);
             } else if let Some(time) = sent {

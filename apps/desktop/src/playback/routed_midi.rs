@@ -224,10 +224,15 @@ impl Sources {
             self.controls
                 .retain(|&(source, _), _| next.effects.contains_key(&source) && !changed(source));
         }
-        // A new graph starts clips over without letting go of anything. A stop or a jump of
-        // the rolling song clears what a source sent before it (RenderBlockLoop.cpp:429-445).
-        let jumped = self.rolling.is_some()
-            && (moment.stopped || moment.restarted && moment.routing.is_none());
+        // A new graph starts clips over without letting go of anything, and so does a loop. A
+        // stop or a jump of the rolling song resets a source (RenderBlockLoop.cpp:429-445), and
+        // so does another slot (RenderMidiAndSynth.cpp:595-617). That ends the keys that
+        // somebody holds on it as well.
+        let wrapped = (self.rolling.zip(moment.rolling))
+            .is_some_and(|(last, next)| last.looped != next.looped);
+        let same_graph = moment.routing.is_none() && !wrapped;
+        let reset = self.rolling.is_some() && (moment.stopped || same_graph);
+        let jumped = reset && (moment.stopped || moment.restarted);
         if moment.stopped {
             self.rolling = None;
         }
@@ -247,7 +252,7 @@ impl Sources {
         };
         for press in self.notes.extract_if(.., |press| {
             (moment.stopped || moment.restarted || restarted.contains(&press.source))
-                && !press.live()
+                && (reset || !press.live())
                 && !sent(press)
         }) {
             changes.released.push(key(&press));
@@ -423,9 +428,25 @@ impl RoutedMidiHub {
         let items: Vec<_> = self.waiting.drain(..ready).collect();
         let mut routing = Arc::clone(&self.sources.routing);
         for items in items.chunk_by(|left, right| left.clock == right.clock) {
-            let moment = self.moment(items, &mut routing, &mut batch.lost);
-            self.sources.apply(&moment);
-            batch.moments.push(Arc::new(moment));
+            // The clock stands still while nothing is rendered, so the song can stop and start at
+            // the same time. What the stop ends is over when a take from the stop begins.
+            let after = |from, found: fn(&RoutedMidiKind) -> bool| {
+                (items.iter().enumerate().skip(from))
+                    .find_map(|(at, item)| found(&item.kind).then_some(at))
+            };
+            let started =
+                after(0, |kind| matches!(kind, RoutedMidiKind::Stopped)).and_then(|stop| {
+                    after(stop, |kind| matches!(kind, RoutedMidiKind::Rolling { .. }))
+                });
+            let (stopped, items) = items.split_at(started.unwrap_or(0));
+            for items in [stopped, items]
+                .into_iter()
+                .filter(|items| !items.is_empty())
+            {
+                let moment = self.moment(items, &mut routing, &mut batch.lost);
+                self.sources.apply(&moment);
+                batch.moments.push(Arc::new(moment));
+            }
         }
         if batch.lost {
             // A missing release would hold its note for good.

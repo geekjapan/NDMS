@@ -438,6 +438,31 @@ fn f0694_a_session_slot_of_the_source_is_recorded_as_it_plays() {
 }
 
 #[test]
+fn f0694_a_slot_note_held_through_a_jump_is_in_the_next_take() {
+    // RenderBlockLoop.cpp:427-429 leaves a source alone while it plays a slot.
+    let slot = json!({"sessionSlots": [{
+        "scene": 0, "lengthBeats": 8.0,
+        "notes": [{"start":0.0,"length":7.0,"pitch":67,"velocity":0.5}]
+    }]});
+    let mut song = Song::open(pair(slot, json!({})));
+    song.play();
+    let track = song.track(SOURCE);
+    song.act(Action::Studio(StudioPlayback::LaunchSlot {
+        track,
+        scene: 0,
+    }));
+    song.steps(20);
+    song.app.playback.seek(16.0);
+    song.steps(4);
+    song.record();
+    song.steps(47);
+    let tracks = song.finish();
+    let found = notes(&tracks[TAKE]["midiClips"]);
+    let pitches: Vec<_> = found.iter().map(|note| note.2).collect();
+    assert_eq!(pitches, [67], "{found:?}");
+}
+
+#[test]
 fn f0694_every_loop_pass_of_a_source_is_recorded() {
     // The second note crosses the end of the loop, where its clip lets go of it.
     let source = json!({"midiClips": clip(&[(0.25, 0.25, 60), (0.75, 1.0, 64)])});
@@ -878,17 +903,67 @@ fn f0694_the_last_move_of_a_controller_wins_and_any_pedal_holds() {
 }
 
 #[test]
-fn f0694_a_jump_or_a_stop_ends_what_clips_hold_and_keeps_live_keys_down() {
+fn f0694_a_jump_or_a_stop_ends_everything_that_a_source_sent() {
+    // RenderBlockLoop.cpp:429-445 resets the output of the source, with the keys somebody holds.
+    let rolling_on = |frame, looped| RoutedMidiKind::Rolling { frame, looped };
+    for next in [RoutedMidiKind::Stopped, rolling_on(90_000, 0)] {
+        let mut desk = rolling(three());
+        desk.sends(START + 100, 0, clip_note(1, 60, true));
+        desk.sends(START + 100, 2, on(1, 64));
+        desk.sends(START + 100, 0, LiveMidiKind::controller(1, 0.5));
+        desk.at(START + 1_000, next);
+        desk.at(START + 1_000, RoutedMidiKind::Restarted);
+        desk.sends(START + 2_000, 2, off(1, 64));
+        let clip = desk.finish(6_000);
+        assert_eq!(edges(&clip), [(100, 1_000, 60), (100, 1_000, 64)], "{clip}");
+        assert_eq!(curve(&clip, 1), [(100, 0.5), (1_000, 0.0)], "{clip}");
+    }
+}
+
+#[test]
+fn f0694_another_clip_of_a_source_ends_its_live_keys_and_a_loop_wrap_does_not() {
+    // RenderMidiAndSynth.cpp:595-617 resets the output of a source whose slot changes.
     let mut desk = rolling(three());
-    desk.sends(START + 100, 0, clip_note(1, 60, true));
+    desk.sends(START + 100, 0, on(1, 60));
     desk.sends(START + 100, 2, on(1, 64));
-    desk.sends(START + 100, 0, LiveMidiKind::controller(1, 0.5));
-    desk.at(START + 1_000, RoutedMidiKind::Stopped);
-    desk.at(START + 1_000, RoutedMidiKind::Restarted);
-    desk.sends(START + 2_000, 2, off(1, 64));
+    let wrap = RoutedMidiKind::Rolling {
+        frame: 0,
+        looped: 1_000,
+    };
+    desk.at(START + 1_000, wrap);
+    desk.sends(START + 1_000, 0, LiveMidiKind::AllNotesOff);
+    desk.sends(START + 2_000, 0, LiveMidiKind::AllNotesOff);
+    desk.sends(START + 3_000, 0, off(1, 60));
+    desk.sends(START + 3_000, 2, off(1, 64));
     let clip = desk.finish(6_000);
-    assert_eq!(edges(&clip), [(100, 1_000, 60), (100, 2_000, 64)], "{clip}");
-    assert_eq!(curve(&clip, 1), [(100, 0.5), (1_000, 0.0)], "{clip}");
+    assert_eq!(edges(&clip), [(100, 2_000, 60), (100, 3_000, 64)], "{clip}");
+}
+
+#[test]
+fn f0694_a_key_held_through_a_stop_or_a_jump_is_not_in_the_next_take() {
+    for jump in [false, true] {
+        let mut song = Song::open(pair(json!({}), json!({})));
+        song.play();
+        song.live(SOURCE, on(1, 60));
+        song.steps(20);
+        if jump {
+            song.app.playback.seek(4.0);
+        } else {
+            song.app.playback.stop();
+        }
+        song.steps(4);
+        song.record();
+        song.steps(4);
+        song.live(SOURCE, on(2, 62));
+        song.steps(20);
+        song.live(SOURCE, off(1, 60));
+        song.live(SOURCE, off(2, 62));
+        song.steps(4);
+        let tracks = song.finish();
+        let found = notes(&tracks[TAKE]["midiClips"]);
+        let pitches: Vec<_> = found.iter().map(|note| note.2).collect();
+        assert_eq!(pitches, [62], "jump {jump}: {found:?}");
+    }
 }
 
 #[test]

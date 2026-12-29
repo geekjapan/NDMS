@@ -344,6 +344,27 @@ fn close(
     lane.notes.len() != before
 }
 
+/// A jump of the rolling song ends the keys that somebody holds on a source, like everything
+/// else that the source sent (RenderBlockLoop.cpp:429-445). The renderer ends its clip notes.
+pub(crate) fn jump(engine: &mut Engine, beat: f64) {
+    let played = crate::transport::record_position(engine);
+    let rolling = engine.playing();
+    clear_presses(&mut engine.recording, !rolling);
+    if rolling && let Some(take) = &mut engine.recording.take {
+        // A slot runs on through the jump.
+        let beat = if take.slots.is_empty() { beat } else { played };
+        for lane in &mut take.midi {
+            take.midi_dirty |= close(
+                lane,
+                take.pass,
+                beat,
+                &mut engine.note_expressions,
+                |note| note.token.is_some_and(|token| token >> 63 != 0),
+            );
+        }
+    }
+}
+
 pub(crate) fn clear_presses(state: &mut super::RecordingState, keep_live: bool) {
     state
         .routed_presses
@@ -418,9 +439,74 @@ mod tests {
         NotaResult, access, change,
         live_midi::{nota_track_note_off, nota_track_note_on},
         nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
+        nota_transport_seek, nota_transport_stop,
         recording::nota_engine_set_recording,
         transport::{nota_transport_set_loop, nota_transport_set_loop_record_mode},
     };
+
+    #[test]
+    fn f0694_a_jump_of_the_rolling_song_ends_a_live_key_of_the_source() {
+        // RenderBlockLoop.cpp:429-445 resets the source's output, and RenderMidiAndSynth.cpp:948-965
+        // ends the recorded note at the new position.
+        let handle = nota_engine_create();
+        let (source, destination) = access(handle, (0, 0), (0, 0), |engine| {
+            engine.set_bpm(120.0).unwrap();
+            let track = json!({"type": 1, "instrument": {"kind": 0}});
+            let source = engine.add_track_row(track).unwrap();
+            let destination = engine
+                .add_track_row(json!({
+                    "type": 1, "instrument": {"kind": 0}, "armed": true,
+                    "midiFromTracks": [engine.track_index(source).unwrap()]
+                }))
+                .unwrap();
+            (source, destination)
+        });
+        let render = |frames| {
+            let mut output = vec![0.0; frames as usize * 2];
+            assert_eq!(
+                unsafe {
+                    nota_engine_render_offline_at(handle, output.as_mut_ptr(), frames, 48_000.0)
+                },
+                NotaResult::Ok
+            );
+        };
+        let held = || access(handle, 0, 0, |engine| engine.recording.routed_presses.len());
+        render(256);
+        assert_eq!(nota_engine_set_recording(handle, 1), NotaResult::Ok);
+        render(24_000);
+        assert_eq!(nota_track_note_on(handle, source, 64, 0.8), NotaResult::Ok);
+        render(12_000);
+        assert_eq!(held(), 1);
+        assert_eq!(nota_transport_seek(handle, 4.0), NotaResult::Ok);
+        assert_eq!(held(), 0);
+        render(12_000);
+        assert_eq!(nota_track_note_off(handle, source, 64), NotaResult::Ok);
+        render(256);
+        assert_eq!(nota_engine_set_recording(handle, 0), NotaResult::Ok);
+        let recorded = access(handle, None, None, |engine| {
+            let index = engine.track_index(destination).unwrap();
+            let clip = &engine.document().manifest()["tracks"][index]["midiClips"][0];
+            let start = clip["startBeat"].as_f64().unwrap_or(0.0);
+            let [note] = &clip["notes"].as_array().unwrap()[..] else {
+                panic!("{clip}");
+            };
+            Some((
+                note["pitch"].as_i64().unwrap(),
+                start + note["start"].as_f64().unwrap(),
+                note["length"].as_f64().unwrap(),
+            ))
+        });
+        // Without a jump a held key stays, also through a seek of the stopped song.
+        assert_eq!(nota_transport_stop(handle), NotaResult::Ok);
+        render(256);
+        assert_eq!(nota_track_note_on(handle, source, 67, 0.8), NotaResult::Ok);
+        render(256);
+        assert_eq!(held(), 1);
+        assert_eq!(nota_transport_seek(handle, 2.0), NotaResult::Ok);
+        assert_eq!(held(), 1);
+        nota_engine_destroy(handle);
+        assert_eq!(recorded, Some((64, 1.0, 3.0)));
+    }
 
     #[test]
     fn routed_replace_applies_after_a_wrap_inside_the_render_block() {

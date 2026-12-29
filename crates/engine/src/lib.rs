@@ -1783,10 +1783,8 @@ impl Renderer {
                 .midi
                 .as_mut()
                 .is_some_and(|midi| midi.seek_session(frame, phase));
-        if let Some(midi) = &mut self.midi {
-            midi.routed_capture.restarted = true;
-        }
         if !session_seek && let Some(midi) = &mut self.midi {
+            midi.routed_capture.restarted = true;
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
         self.mixer.reset();
@@ -1811,6 +1809,12 @@ impl Renderer {
                 continue;
             }
             if let TrackSource::Instrument(source) = track {
+                if session_seek
+                    && source.wire.is_some()
+                    && let Some(midi) = &mut self.midi
+                {
+                    midi.end_source(frame, index);
+                }
                 if rolling {
                     source.release_for_playback_seek();
                 } else {

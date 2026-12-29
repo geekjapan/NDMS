@@ -923,6 +923,21 @@ impl MidiRender {
         }
     }
 
+    /// Report that a source starts over while others play their slots on.
+    pub(crate) fn end_source(&mut self, frame: u64, track: usize) {
+        if self.routed_capture.enabled() {
+            let kind = MidiEventKind::AllNotesOff;
+            let event = MidiEvent {
+                frame_offset: 0,
+                track,
+                role: 0,
+                channel: 0,
+                kind,
+            };
+            self.routed_capture.push(frame, None, event);
+        }
+    }
+
     pub(crate) fn seek_session(&mut self, frame: u64, phase: f64) -> bool {
         if self.mode != Schedule::Session || !self.player.has_session_source() {
             return false;
