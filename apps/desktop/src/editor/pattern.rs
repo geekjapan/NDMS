@@ -476,8 +476,8 @@ impl Pattern {
         let previous_page = self.page_beat;
         let mut scroll_to_pitch = None;
         let width = (ui.available_width() - ROW_HEADER - 18.0).max(MIN_STEP_WIDTH);
-        let meter = target.song.bars.at_beat(target.clip.start).marker;
-        let beats_per_bar = meter.beats_per_bar();
+        let bar = crate::edit_grid::project_bar(target.session);
+        let beats_per_bar = f64::from(bar);
         let mut first = 0.0;
         let mut end = length;
         let mut beat_width = 0.0;
@@ -842,7 +842,7 @@ impl Pattern {
             self.set_all_steps(&layout, res, out);
         }
         if let Some(left) = grid_left {
-            pattern_ruler(ui, ruler, left, first..end, beat_width, meter, cursor);
+            pattern_ruler(ui, ruler, left, first..end, beat_width, bar, cursor);
             if let Some(beat) = cursor.filter(|beat| (first..end).contains(beat)) {
                 let x = left + (beat - first) as f32 * beat_width;
                 ui.painter().with_clip_rect(grid.inner_rect).vline(
@@ -906,7 +906,7 @@ fn pattern_ruler(
     left: f32,
     page: std::ops::Range<f64>,
     beat_width: f32,
-    meter: ndms_transport::MeterMarker,
+    beats_per_bar: u32,
     cursor: Option<f64>,
 ) {
     let hint = Rect::from_min_max(row.min, pos2(left, row.bottom())).intersect(row);
@@ -921,22 +921,21 @@ fn pattern_ruler(
     }
     let painter = ui.painter().with_clip_rect(row);
     let x = |beat: f64| left + ((beat - page.start) as f32 * beat_width);
-    let unit = 4. / f64::from(meter.denominator);
-    let count = u64::from(meter.numerator);
-    let from = (page.start / unit - EPS).ceil() as u64;
-    let to = (page.end / unit - EPS).ceil() as u64;
+    let count = u64::from(beats_per_bar);
+    let from = (page.start - EPS).ceil() as u64;
+    let to = (page.end - EPS).ceil() as u64;
     let mut next_label = f32::NEG_INFINITY;
     for tick in from..to {
         let beat = tick % count;
         let bar = tick / count + 1;
-        let px = x(tick as f64 * unit);
+        let px = x(tick as f64);
         let height = if beat == 0 { 7. } else { 4. };
         painter.vline(
             px,
             (row.bottom() - height)..=row.bottom(),
             egui::Stroke::new(1., SUBTLE),
         );
-        let bar_x = x(bar as f64 * meter.beats_per_bar());
+        let bar_x = x((bar * count) as f64);
         if beat == 0 || (px >= next_label && bar_x - px > 30.) {
             let label = if beat == 0 {
                 bar.to_string()
