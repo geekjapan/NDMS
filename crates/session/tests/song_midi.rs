@@ -322,6 +322,55 @@ fn f0772_only_valid_phone_rows_can_replace_a_binding_and_midi_can_reclaim_it() {
 }
 
 #[test]
+fn a_built_in_instrument_control_keeps_its_nota_id_and_refuses_an_unknown_one() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"Keys","instrument":{"kind":16}}]}))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let target = |parameter| SongMidiTarget::Device {
+        device,
+        parameter,
+        custom: None,
+    };
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &[mapping(target(9999), 17)]).is_err());
+    assert_eq!(session.stamp(), stamp);
+    session.apply(stamp, &[mapping(target(1), 17)]).unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut doc = save_as(session.document(), &temp.path().join("keys.nota")).unwrap();
+    let row = doc.midi_map_rows()[0].clone();
+    assert_eq!(
+        [&row["Kind"], &row["DeviceIndex"], &row["ParamIndex"]],
+        [&json!(1), &json!(-1), &json!(1)]
+    );
+    assert_eq!(row["ParamId"], "hard");
+    for (id, index, expected) in [
+        ("hard", 5, Some(1)),
+        ("gone", 1, None),
+        ("", 2, Some(2)),
+        ("", 9999, None),
+    ] {
+        let row = &mut doc.edit_midi_map().unwrap()[0];
+        row["ParamId"] = json!(id);
+        row["ParamIndex"] = json!(index);
+        let reopened = ProjectSession::new(doc.clone());
+        let read = reopened
+            .song_midi_mappings()
+            .next()
+            .map(|learned| match learned.target {
+                SongMidiTarget::Device { parameter, .. } => parameter,
+                _ => panic!("an instrument control"),
+            });
+        assert_eq!(read, expected, "{id:?} at {index}");
+    }
+}
+
+#[test]
 fn f1037_gamepad_controls_and_transport_buttons_travel_with_the_song() {
     let mut document = project().document().clone();
     let record = json!({"Kind":10,"SourceKind":1,"Number":60});
