@@ -375,6 +375,76 @@ fn pattern_row_mute_solo_and_clear_change_the_clip_notes() {
 }
 
 #[test]
+fn pattern_paint_inherits_mute_and_solo_without_copying_expression() {
+    let mut editor = PatternUi::new();
+    let mute = editor.text("M", Some("C4"));
+    let commands = editor.click(mute, Modifiers::NONE);
+    editor.apply(&commands);
+    let before = editor.notes().clone();
+    let first = editor.text("02", Some("C4"));
+    let last = editor.text("04", Some("C4"));
+    assert!(editor.pointer(first, true, Modifiers::NONE).is_empty());
+    let commands = editor.pointer(last, false, Modifiers::NONE);
+    editor.apply(&commands);
+    let painted = editor.notes().clone();
+    assert_eq!(array(&painted).len(), 6);
+    for note in &array(&painted)[3..] {
+        assert_eq!(note["muted"], true);
+        assert!(note.get("mpe").is_none());
+    }
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &painted);
+
+    // Only E4 plays. A Shift-click in an empty row must respect that solo.
+    let empty = editor.text("01", Some("D4"));
+    let commands = editor.click(empty, Modifiers::SHIFT);
+    editor.apply(&commands);
+    assert_eq!(editor.notes()[6]["muted"], true);
+    let audible = editor.text("02", Some("E4"));
+    let commands = editor.click(audible, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_ne!(editor.notes()[7]["muted"], true);
+    let after = editor.notes().clone();
+    editor.reopen();
+    assert_eq!(editor.notes(), &after);
+}
+
+#[test]
+fn pattern_switching_solo_restores_even_an_empty_set_of_previous_mutes() {
+    let mut editor = PatternUi::new();
+    for name in ["E4", "C4", "C4"] {
+        let solo = editor.text("S", Some(name));
+        let commands = editor.click(solo, Modifiers::NONE);
+        editor.apply(&commands);
+    }
+    assert!(array(editor.notes()).iter().all(|n| n["muted"] != true));
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes()[2]["muted"], true);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    assert!(array(editor.notes()).iter().all(|n| n["muted"] != true));
+}
+
+#[test]
+fn pattern_partly_muted_pitch_is_not_a_solo() {
+    let mut editor = PatternUi::new();
+    let clip = editor
+        .session
+        .clip_id(editor.selection.track, ndms_session::ClipKind::Midi, 0)
+        .unwrap();
+    let ids = editor.session.note_ids(clip).unwrap();
+    let mute = [ids[0], ids[2]].map(|note| Command::SetNoteMute { note, muted: true });
+    editor.apply(&mute);
+    for row in ["C4", "D4"] {
+        let cell = editor.text("02", Some(row));
+        let commands = editor.click(cell, Modifiers::NONE);
+        editor.apply(&commands);
+        assert_ne!(array(editor.notes()).last().unwrap()["muted"], true);
+    }
+}
+
+#[test]
 fn pattern_command_wheel_nudges_a_hit_and_escape_cancels_a_stroke() {
     let mut editor = PatternUi::new();
     let point = editor.text("01", Some("C4"));
