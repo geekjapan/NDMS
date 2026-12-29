@@ -285,7 +285,7 @@ fn held_controls_reach_racks_at_every_place_in_the_graph() {
     }
 }
 
-/// PerformInstrumentParam and SetMidiEffectParameter write the engine on every move of the knob.
+/// Nota writes the engine on every move of a knob (InstrumentEdit.cs:49, GenericMidiBody.cs:43).
 #[test]
 fn held_controls_reach_a_track_instrument_and_its_midi_devices() {
     let instrument = EffectTarget::Instrument { track: 0 };

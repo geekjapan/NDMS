@@ -370,6 +370,8 @@ impl Macros {
     }
 
     pub(super) fn show_slots(&self, ui: &mut Ui, edit: &mut RackEditor<'_>, graphs: bool) {
+        // RackCard.Macros.cs:62 and, for the pads' own view, MacroPanel.cs:152.
+        let default = if graphs { 0. } else { 0.5 };
         for (index, name) in self.names.iter().enumerate() {
             let title = self.title(index);
             egui::CollapsingHeader::new(collapse_title(ui, &title))
@@ -386,7 +388,8 @@ impl Macros {
                             theme::AMBER,
                         );
                         level.hold(edit.held(RackControl::Macro), index);
-                        level.response.labelled_by(label.id);
+                        let response = level.response.clone().labelled_by(label.id);
+                        edit.macro_lane(ui, &response, index, default);
                         if let Some(value) = level.committed {
                             edit.apply(RackEdit::SetMacro {
                                 index,
@@ -408,13 +411,15 @@ impl Macros {
                     }
                     let held = (edit.held(RackControl::Macro), index);
                     let value = self.values[index];
-                    indexed_scalar(ui, "Macro value", value, 0.0..=1.0, held, |value| {
-                        edit.apply(RackEdit::SetMacro {
-                            index,
-                            value: Some(value),
-                            name: None,
+                    let field =
+                        indexed_scalar(ui, "Macro value", value, 0.0..=1.0, held, |value| {
+                            edit.apply(RackEdit::SetMacro {
+                                index,
+                                value: Some(value),
+                                name: None,
+                            });
                         });
-                    });
+                    edit.macro_lane(ui, &field, index, default);
                     ui.horizontal_wrapped(|ui| {
                         if graphs
                             && ui

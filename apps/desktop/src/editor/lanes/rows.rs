@@ -173,7 +173,7 @@ impl<'a> Owner<'a> {
                     plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)?;
                 return Some(Address(3, slot, i64::from(parameter)));
             }
-            if self.node["instrument"]["kind"] == 20 {
+            if slot == -1 && self.node["instrument"]["kind"] == 20 {
                 let track = self.id()?;
                 let stage = DeviceKind::Instrument;
                 let id = self.session.device_id(track, stage, 0)?;
@@ -185,7 +185,7 @@ impl<'a> Owner<'a> {
                     controls.instrument_slot(lane["pluginParamId"].as_str()?)? as i64,
                 ));
             }
-            return AutomationLaneKey::named_instrument(self.node, lane).map(LaneKey::from);
+            return AutomationLaneKey::named_control(self.node, lane).map(LaneKey::from);
         }
         LaneKey::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
     }
@@ -203,7 +203,7 @@ impl<'a> Owner<'a> {
             return Some(&[]);
         };
         if lanes.next().is_some()
-            || if matches!(key, Address(2, -1, _) | Address(3, _, _)) {
+            || if lane["target"] == 3 {
                 lane["suppressRead"] == true
             } else {
                 AutomationLaneKey::concealed(lane)
@@ -451,6 +451,7 @@ impl<'a> Owner<'a> {
                     },
                 ))
             })
+            .chain(self.macros(kind, slot, node))
             .chain(self.rack_controls(kind, slot, node, index))
     }
 

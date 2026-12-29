@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A macro drag writes the lane that Nota writes (RackCard.Macros.cs:87-91, MacroPanel.cs:160-163).
+//! A macro drag writes the lane that Nota writes (RackCard.Macros.cs:80-91, MacroPanel.cs:160-163).
 
 use ndms_engine::{EffectTarget, NodeId, RackAddress, RackControl};
 use serde_json::{Value, json};
 
 use super::audition::{button, escape};
 use super::held::{Place, at, open, play, reveal};
-use super::{Action, Command, DesktopTest, egui};
+use super::{Action, Command, DesktopTest, DeviceKind, ProjectDocument, egui};
+use crate::control_automation::Request;
 use crate::devices_editor::take_effect_previews;
+use ndms_session::{AutomationPoint, AutomationTarget};
 
 /// Start or stop writing at one beat of a running transport.
 fn write_at(test: &mut DesktopTest, beat: f64) {
@@ -174,6 +176,127 @@ fn record(place: Place, label: &str) {
         recorded.manifest(),
         "{name}"
     );
+
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("recorded.nota");
+    ndms_storage::save_as(test.session().document(), &bundle).unwrap();
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    assert!(
+        play(&reopened, &[]) == play(&recorded, &[]),
+        "{name}: another sound after saving"
+    );
+    let mut reopened = DesktopTest::with_project(reopened);
+    assert_eq!(lanes(&reopened, place), rows, "{name}: saved lane");
+    reopened.dispatch(vec![Action::SelectTrack(reopened.track)]);
+}
+
+fn macro_target(test: &DesktopTest, place: Place) -> AutomationTarget {
+    let track = test.session().track_id(0).unwrap();
+    let kind = match place {
+        Place::Master => return AutomationTarget::MasterDevice { index: 0, param: 0 },
+        Place::Insert => DeviceKind::Audio,
+        Place::Midi => DeviceKind::Midi,
+        _ => DeviceKind::Instrument,
+    };
+    AutomationTarget::Device {
+        device: test.session().device_id(track, kind, 0).unwrap(),
+        param: 0,
+    }
+}
+
+/// Every control that MidiLearn.Bind tags gets an automation marker (MidiLearn.cs:200-203,
+/// RackCard.Macros.cs:95, MacroPanel.cs:168). A double-click on the knob gives the default.
+fn lane_controls(place: Place, default: f64) {
+    let mut test = open(place, &macros(place));
+    let target = macro_target(&test, place);
+    let at = reveal(&mut test, "Macro value");
+    let press = vec![egui::Event::PointerMoved(at), button(at, true)];
+    let followed = test.frame(press).1.into_iter().any(
+        |action| matches!(action, Action::ControlAutomation(_, Request::Follow(t)) if t == target),
+    );
+    assert!(followed, "{place:?}: the lane follows a touch");
+    test.frame(vec![button(at, false)]);
+
+    let point = Command::SetAutomationPoint {
+        target,
+        beat: 1.,
+        point: Some(AutomationPoint {
+            value: 0.75,
+            curve: 0.,
+        }),
+    };
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![point],
+    )]);
+    let automated = test.session().document().manifest().clone();
+    let marked = |test: &mut DesktopTest| {
+        reveal(test, "Macro value");
+        let (tree, _) = test.frame(vec![]);
+        tree.nodes
+            .iter()
+            .filter(|(_, node)| node.description() == Some("Automated"))
+            .count()
+    };
+    let controls = if place == Place::Kit { 1 } else { 2 };
+    assert_eq!(marked(&mut test), controls, "{place:?}: marker");
+
+    let choose = |test: &mut DesktopTest, item: &str| {
+        let at = reveal(test, "Macro value");
+        for pressed in [true, false] {
+            test.frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        test.open_control(item);
+        test.frame(vec![]);
+    };
+    test.app.view = crate::View::Session;
+    choose(&mut test, "Show automation");
+    assert!(
+        test.app.view == crate::View::Arrangement,
+        "{place:?}: the lane is shown"
+    );
+    choose(&mut test, "Reset to default");
+    let rack = match place {
+        Place::Master => test.session().master_audio_device_id(0).unwrap(),
+        _ => match target {
+            AutomationTarget::Device { device, .. } => device,
+            _ => unreachable!(),
+        },
+    };
+    let value = test.session().rack_state(rack).unwrap().macro_values[0];
+    assert_eq!(f64::from(value), default, "{place:?}: default");
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().document().manifest(), &automated);
+
+    choose(&mut test, "Delete automation");
+    assert!(
+        lanes(&test, place).as_array().is_none_or(Vec::is_empty),
+        "{place:?}: deleted"
+    );
+    assert_eq!(marked(&mut test), 0, "{place:?}");
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().document().manifest(), &automated);
+}
+
+#[test]
+fn a_rack_macro_marks_shows_resets_and_deletes_its_lane() {
+    for (place, default) in [
+        (Place::Keys, 0.),
+        (Place::Kit, 0.5),
+        (Place::Insert, 0.),
+        (Place::Master, 0.),
+        (Place::Midi, 0.),
+    ] {
+        lane_controls(place, default);
+    }
 }
 
 #[test]

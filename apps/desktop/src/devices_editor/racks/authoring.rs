@@ -5,9 +5,13 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, Ui};
 use ndms_engine::{RackAddress, RackControl};
 use ndms_racks::{Chain, HostedEffectAddress, RackKind, RackState};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
+use ndms_session::{
+    AutomationLaneKey, AutomationTarget, Command, DeviceId, DeviceKind, ProjectSession, RackEdit,
+    Stamp, TrackId,
+};
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
+use crate::control_automation::Control;
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
@@ -233,6 +237,44 @@ impl<'a> RackEditor<'a> {
             audition.with_macro_lanes(self.rack)
         } else {
             audition
+        }
+    }
+
+    /// The marker and menu of a macro's lane. Nota binds no macro of a rack inside a rack
+    /// (MacroPanel.cs:168).
+    fn macro_lane(&self, ui: &Ui, response: &egui::Response, index: usize, default: f64) {
+        let (stage, slot) = match self.address {
+            _ if self.outer_chain.is_some() => return,
+            RackAddress::Instrument => (2, -1),
+            RackAddress::Audio(slot) => (2, slot as i64),
+            RackAddress::Midi(slot) => (4, slot as i64),
+            RackAddress::Drum(_) => return,
+        };
+        let track = (self.track != TrackId::MASTER).then_some(self.track);
+        let control = Control {
+            session: self.session,
+            track,
+            key: AutomationLaneKey(stage, slot, index as i64),
+            target: match (track, self.address) {
+                (None, RackAddress::Audio(slot)) => AutomationTarget::MasterDevice {
+                    index: slot,
+                    param: index,
+                },
+                _ => AutomationTarget::Device {
+                    device: self.rack,
+                    param: index,
+                },
+            },
+            reset: self.command(RackEdit::SetMacro {
+                index,
+                value: Some(default),
+                name: None,
+            }),
+        };
+        if stage == 4 {
+            control.show(ui, response);
+        } else {
+            control.named(ui, response, ndms_racks::MACRO_IDS[index]);
         }
     }
 
@@ -1190,7 +1232,7 @@ fn indexed_scalar(
     range: RangeInclusive<f64>,
     (held, index): (Audition, usize),
     set: impl FnOnce(f64),
-) {
+) -> egui::Response {
     ui.horizontal_wrapped(|ui| {
         ui.label(theme::secondary(label));
         let (changed, response, touch) =
@@ -1200,7 +1242,9 @@ fn indexed_scalar(
         {
             set(value);
         }
-    });
+        response
+    })
+    .inner
 }
 
 fn integer(
