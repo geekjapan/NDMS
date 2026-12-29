@@ -1217,3 +1217,90 @@ fn reviewed_version_copies_require_the_approved_history_before_publication() {
     ndms_history::checkout_version_pinned(&source, &version.id, &dest, Some(reviewed)).unwrap();
     assert_eq!(read_history(&dest).unwrap().head, Some(version.id));
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn checkout_into_an_empty_folder_is_atomic_and_only_for_a_version_copy() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.nota");
+    let document = fixture(&source, 39);
+    let first = commit_version(&source, None).unwrap().unwrap();
+    let newer = temp.path().join("newer.nota");
+    save_version(&changed(&document, "B", SAMPLE_B), &newer, None).unwrap();
+    let before = read_history(&newer).unwrap();
+    let destination = temp.path().join("empty.NOTA");
+    fs::create_dir(&destination).unwrap();
+    let original = fs::metadata(&destination).unwrap();
+    let reviewed = ndms_history::ReviewedHistory {
+        index: &before,
+        identity: {
+            let info = fs::metadata(&newer).unwrap();
+            (info.dev(), info.ino())
+        },
+    };
+    assert!(save_version(&document, &destination, None).is_err());
+    assert!(
+        ndms_history::checkout_version_pinned(&newer, &first.id, &destination, Some(reviewed))
+            .is_err()
+    );
+
+    let existing = temp.path().join("existing.nota");
+    fs::write(&existing, b"keep").unwrap();
+    let link = temp.path().join("link.nota");
+    symlink(&destination, &link).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(temp.path(), &alias).unwrap();
+    fs::create_dir(temp.path().join("inner")).unwrap();
+    let nested = newer.join("nested.nota");
+    fs::create_dir(&nested).unwrap();
+    for path in [
+        &newer,
+        &nested,
+        &existing,
+        &link,
+        &temp.path().join("other"),
+        &nested.join("../outside.nota"),
+        &alias.join("inner/copy.nota"),
+    ] {
+        assert!(
+            checkout_version(&newer, &first.id, path).is_err(),
+            "{path:?}"
+        );
+    }
+    assert_eq!(fs::read(&existing).unwrap(), b"keep");
+    assert!(link.is_symlink());
+    assert!(!newer.join("outside.nota").exists());
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(checkout_version(&newer, &first.id, &destination).is_err());
+    fs::set_permissions(&destination, original.permissions()).unwrap();
+    let hidden = destination.join(".keep");
+    fs::write(&hidden, b"occupied").unwrap();
+    assert!(checkout_version(&newer, &first.id, &destination).is_err());
+    assert_eq!(fs::read(&hidden).unwrap(), b"occupied");
+    fs::remove_file(hidden).unwrap();
+
+    let sample = newer.join(SAMPLE_A);
+    let data = fs::read(&sample).unwrap();
+    fs::remove_file(&sample).unwrap();
+    assert!(
+        matches!(checkout_version(&newer, &first.id, &destination), Err(HistoryError::Io { path, .. }) if path.ends_with(SAMPLE_A))
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    assert_eq!(fs::metadata(&destination).unwrap().ino(), original.ino());
+    fs::write(&sample, &data).unwrap();
+
+    let copy = checkout_version(&newer, &first.id, &destination).unwrap();
+    assert_eq!(copy.manifest()["tracks"][0]["name"], "A");
+    assert_eq!(fs::read(destination.join(SAMPLE_A)).unwrap(), data);
+    let restored = read_history(&destination).unwrap();
+    assert_eq!(restored.head, Some(first.id));
+    assert_eq!(restored.versions, before.versions);
+    assert_eq!(read_history(&newer).unwrap(), before);
+    assert_eq!(
+        ProjectDocument::open(&newer).unwrap().manifest()["tracks"][0]["name"],
+        "B"
+    );
+    assert_eq!(fs::metadata(&destination).unwrap().mode() & 0o077, 0);
+}

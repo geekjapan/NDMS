@@ -426,7 +426,8 @@ pub fn save_version_pinned(
     note: Option<&str>,
     reviewed: Option<ReviewedHistory<'_>>,
 ) -> Result<ProjectDocument, HistoryError> {
-    let (destination, stage) = io::destination_stage(destination, document.root())?;
+    let (target, stage) =
+        io::destination_stage(destination, document.root(), io::DestinationMode::New)?;
     let prepared = stage.path().join("project.nota");
     ndms_storage::save_as(document, &prepared)?;
     if let Some(reviewed) = reviewed
@@ -455,7 +456,8 @@ pub fn save_version_pinned(
     if let Some(reviewed) = reviewed {
         reviewed.verify_source(document.root())?;
     }
-    io::publish_bundle(&prepared, &destination)?;
+    io::publish_bundle(&prepared, &target)?;
+    let destination = target.path;
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     crate::working_copy::tests::pause("after-version", &destination);
     Ok(ProjectDocument::open(&destination)?)
@@ -492,7 +494,12 @@ pub fn checkout_version_pinned(
         .iter()
         .find(|v| v.id == version_id)
         .ok_or_else(|| HistoryError::UnknownVersion(version_id.to_owned()))?;
-    let (destination, stage) = io::destination_stage(destination, &root)?;
+    let mode = if reviewed.is_some() {
+        io::DestinationMode::New
+    } else {
+        io::DestinationMode::VersionCopy
+    };
+    let (target, stage) = io::destination_stage(destination, &root, mode)?;
     let prepared = stage.path().join("project.nota");
     ndms_storage::private::create_dir(&prepared).map_err(|e| io::io_at(&prepared, e))?;
     for entry in fs::read_dir(&root).map_err(|e| io::io_at(&root, e))? {
@@ -548,7 +555,8 @@ pub fn checkout_version_pinned(
     if let Some(reviewed) = reviewed {
         reviewed.verify_identity(&root)?;
     }
-    io::publish_bundle(&prepared, &destination)?;
+    io::publish_bundle(&prepared, &target)?;
+    let destination = target.path;
     #[cfg(test)]
     tests::pause_checkout("after-publication", &destination);
     Ok(ProjectDocument::open(&destination)?)
@@ -978,11 +986,22 @@ mod tests {
             panic!("checkout did not reach the selected checkpoint");
         }
 
-        for phase in ["before-manifest", "after-manifest", "after-publication"] {
+        for (phase, existing) in [
+            ("before-manifest", false),
+            ("after-manifest", false),
+            ("after-publication", false),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ("after-manifest", true),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ("after-publication", true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             let source = root.join("source.nota");
             let visible = root.join("restored.nota");
+            if existing {
+                fs::create_dir(&visible).unwrap();
+            }
             fs::create_dir(&source).unwrap();
             let mut history = Vec::new();
             for (tempo, sidecar) in [(100, "old-sidecar"), (120, "new-sidecar")] {
@@ -1020,7 +1039,10 @@ mod tests {
             );
 
             let after_publication = phase == "after-publication";
-            assert_eq!(visible.exists(), after_publication, "{phase}");
+            assert_eq!(visible.exists(), existing || after_publication, "{phase}");
+            if existing && !after_publication {
+                assert_eq!(fs::read_dir(&visible).unwrap().count(), 0);
+            }
             assert_eq!(
                 stage.join(MANIFEST).is_file(),
                 phase != "before-manifest",
