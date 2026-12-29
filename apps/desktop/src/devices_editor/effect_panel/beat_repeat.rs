@@ -20,6 +20,63 @@ const SCOPE_LEN: usize = WAVE + 128;
 const FILTER_LOW: f64 = 50.0;
 const FILTER_HIGH: f64 = 18_000.0;
 
+const REPEAT: usize = 15;
+const LATCH: usize = 16;
+
+fn repeat_button(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let key = ui.id().with("held-repeat");
+    let held = ui.data(|data| data.get_temp::<ndms_session::Stamp>(key)) == Some(panel.stamp);
+    let on = panel.value(REPEAT) >= 0.5;
+    let latch = panel.value(LATCH) >= 0.5;
+    let response = ui
+        .add(egui::Button::selectable(held || on, "Repeat").sense(Sense::click_and_drag()))
+        .on_hover_text(if latch {
+            "Toggle repeat"
+        } else {
+            "Hold to repeat the current slice"
+        });
+    controls.automation(ui, panel, REPEAT, &response, None);
+    let pressed = (response.is_pointer_button_down_on() || response.clicked())
+        && ui.input(|i| i.pointer.primary_pressed());
+    if latch {
+        if pressed || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary)) {
+            panel.set(REPEAT, f64::from(!on));
+        }
+        return;
+    }
+    let cancelled = !response.enabled()
+        || ui.input(|i| {
+            !i.focused || i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed()
+        });
+    let holding = !cancelled
+        && (held || pressed)
+        && response.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.primary_down());
+    if holding {
+        ui.data_mut(|data| data.insert_temp(key, panel.stamp));
+        panel.preview(REPEAT, 1.);
+    } else if held {
+        ui.data_mut(|data| data.remove::<ndms_session::Stamp>(key));
+    }
+    if cancelled || !(holding || held) {
+        return;
+    }
+    if crate::record::parameters::graph_recording(ui.ctx(), panel.stamp) {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            panel.stamp,
+            ndms_session::Command::SetDeviceParameter {
+                device: panel.card.id,
+                index: REPEAT,
+                value: f64::from(holding),
+            },
+            !holding,
+        );
+    } else if !holding {
+        panel.set(REPEAT, 0.);
+    }
+}
+
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let (bar, interval, grid) = timing(panel);
     timeline(ui, panel, bar, interval, grid);
@@ -31,20 +88,15 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             "Interval",
             &["1/8", "1/4", "1/2", "1 Bar", "2 Bars", "4 Bars"],
         );
-        if panel.value(16) >= 0.5 {
-            let repeating = panel.value(15) >= 0.5;
-            let response = ui.selectable_label(repeating, "Repeat");
-            controls.automation(ui, panel, 15, &response, None);
-            if response.clicked() {
-                panel.set(15, f64::from(!repeating));
-            }
-        } else if ui
-            .add_enabled(
-                panel.observer.is_some() && panel.card.value["bypassed"] != true,
-                egui::Button::new("Trigger"),
-            )
-            .on_hover_text("Trigger one repeat burst")
-            .clicked()
+        repeat_button(ui, panel, controls);
+        if panel.value(LATCH) < 0.5
+            && ui
+                .add_enabled(
+                    panel.observer.is_some() && panel.card.value["bypassed"] != true,
+                    egui::Button::new("Trigger"),
+                )
+                .on_hover_text("Trigger one repeat burst")
+                .clicked()
         {
             panel.device_action(1, 0, 0.0);
         }
@@ -69,7 +121,14 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Timeline", "Slices", "Filter"]) {
         1 => slices(ui, panel, interval, grid),
         2 => filter(ui, panel, interval, grid),
-        _ => timeline(ui, panel, bar, interval, grid),
+        _ => {
+            timeline(ui, panel, bar, interval, grid);
+            let controls = Controls::new(panel);
+            ui.horizontal_wrapped(|ui| {
+                repeat_button(ui, panel, &controls);
+                controls.toggle(ui, panel, LATCH, "Latch");
+            });
+        }
     }
 }
 
@@ -462,3 +521,6 @@ mod tests {
         assert!(response(cutoff, cutoff, 2.0, 1).abs() < 1e-10);
     }
 }
+
+#[cfg(test)]
+mod performance;
