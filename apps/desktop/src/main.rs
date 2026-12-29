@@ -1744,21 +1744,27 @@ impl Desktop {
         commands: &[Command],
         manual: bool,
     ) -> bool {
-        let open = self.settings.current.open_plugin_editor_on_insert
-            && commands
-                .iter()
-                .any(|command| hosted_insertion(command).is_some());
-        let mut previous = None;
+        let insertion = commands.iter().find_map(hosted_insertion);
+        let destination = match commands {
+            [
+                Command::PasteDeviceClipboard {
+                    destination: ndms_session::DeviceClipboardDestination::Track { track, .. },
+                    ..
+                }
+                | Command::TransferDeviceCard {
+                    track, copy: true, ..
+                }
+                | Command::MoveDeviceToTrack {
+                    track, copy: true, ..
+                },
+            ] => Some(*track),
+            _ => insertion.map(|(track, _)| track),
+        };
+        let mut inserted = None;
         let mut accepted = false;
         let mut drops_arp_link = false;
         self.edit(ctx, |session| {
-            if open {
-                previous = Some(
-                    session
-                        .device_order()
-                        .collect::<std::collections::BTreeSet<_>>(),
-                );
-            }
+            let previous = destination.map(|_| session.device_order().collect::<std::collections::BTreeSet<_>>());
             drops_arp_link = commands
                 .iter()
                 .all(|command| matches!(command, Command::MoveDeviceToTrack { .. } | Command::TransferDeviceCard { .. }))
@@ -1773,25 +1779,35 @@ impl Desktop {
                 session.apply(stamp, commands)
             };
             accepted = result.is_ok();
+            if accepted && let Some((track, previous)) = destination.zip(previous) {
+                inserted = session.device_order().find_map(|device| {
+                    if previous.contains(&device) {
+                        return None;
+                    }
+                    let plugin = session.plugin_id(device).ok()??;
+                    session.hosted_device(track, device, plugin)?;
+                    Some((track, device, plugin))
+                });
+            }
             result
         });
-        if accepted
-            && let Some(previous) = previous
-            && let Some(workspace) = self.workspace.as_ref()
+        if let Some((track, device, plugin)) = inserted
+            && let Some(workspace) = self.workspace.as_mut()
         {
-            let session = &workspace.session;
-            for (track, plugin) in commands.iter().filter_map(hosted_insertion) {
-                if let Some(device) = session.device_order().find(|&device| {
-                    !previous.contains(&device)
-                        && session.hosted_device(track, device, plugin).is_some()
-                }) && self
-                    .device_editor
-                    .open_inserted_plugin(session, track, device, plugin)
-                {
-                    ctx.request_repaint();
-                    break;
-                }
+            if workspace.selected_track() != Some(track) {
+                workspace.arrangement.select(track);
             }
+            let session = &workspace.session;
+            self.device_editor
+                .select_palette_device(session.stamp(), track, device);
+            if self.settings.current.open_plugin_editor_on_insert
+                && insertion == Some((track, plugin))
+            {
+                self.device_editor
+                    .open_inserted_plugin(session, track, device, plugin);
+            }
+            self.show_devices_detail();
+            ctx.request_repaint();
         }
         if accepted && drops_arp_link && self.notice.is_none() {
             self.status("Arp CC assignments to effects on the original track were cleared.");

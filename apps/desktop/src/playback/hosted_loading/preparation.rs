@@ -192,3 +192,81 @@ fn f1669_approved_instrument_is_ready_before_output_and_plays_its_first_note() {
         assert_eq!(events().matches("open ").count(), 4);
     });
 }
+
+#[test]
+fn f1669_duplicate_has_its_own_approval_and_does_not_reload_the_original() {
+    with_host(|ctx, binary| {
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(gate(), ctx, false));
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        app.dispatch(
+            DesktopAction::Commands(vec![Command::InsertNamedHostedPlugin {
+                track,
+                plugin_id: PluginId::Vst2(42),
+                name: "Gain".into(),
+                index: Some(0),
+            }]),
+            ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        let source = approval(session, binary, DeviceKind::Audio, 0);
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: source.clone(),
+                enable: true,
+            },
+            ctx,
+        );
+        wait_ready(&mut app, ctx, 1);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let snapshot = session
+            .snapshot_track_devices([source.device])
+            .unwrap()
+            .remove(0);
+        app.dispatch(
+            DesktopAction::Commands(vec![Command::PasteDeviceClipboard {
+                destination: ndms_session::DeviceClipboardDestination::Track { track, index: 1 },
+                snapshot,
+            }]),
+            ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        let copy = approval(session, binary, DeviceKind::Audio, 1);
+        assert_ne!(copy.device, source.device);
+        assert_eq!(
+            app.device_editor.palette_anchor(session, track),
+            Some(copy.device)
+        );
+        assert!(!app.device_editor.has_plugin_editor());
+        assert_eq!(app.playback.hosted_plan(session).unwrap().inserts.len(), 1);
+        wait_ready(&mut app, ctx, 1);
+        assert_eq!(events().matches("open ").count(), 1);
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: copy,
+                enable: false,
+            },
+            ctx,
+        );
+        wait_ready(&mut app, ctx, 2);
+        assert_eq!(events().matches("open ").count(), 2);
+        app.dispatch(DesktopAction::Undo, ctx);
+        wait_ready(&mut app, ctx, 1);
+        app.dispatch(DesktopAction::Redo, ctx);
+        wait_ready(&mut app, ctx, 1);
+        assert_eq!(events().matches("open ").count(), 2);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            app.playback
+                .hosted_load_status(session)
+                .contains_key(&(track, source.device))
+        );
+    });
+}

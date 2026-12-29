@@ -1025,6 +1025,11 @@ impl PluginInspector {
                     "Processing allowed for this project session.",
                 ));
             } else {
+                ui.label(theme::secondary(if card.stage == DeviceKind::Instrument {
+                    "Without approval, this instrument stays silent."
+                } else {
+                    "Without approval, audio passes through this effect."
+                }));
                 let enable = card.value["bypassed"] == true
                     && ui.button("Allow and enable this plug-in")
                         .on_hover_text("Allow audio processing for this device in this project session and turn off bypass.")

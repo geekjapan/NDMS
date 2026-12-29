@@ -865,12 +865,19 @@ mod tests {
             assert_eq!(devices[1]["bypassed"], true);
         };
         check(&app, false);
-        for label in ["First", "Allow and enable this plug-in"] {
-            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-            let point = text_position(&shapes, label);
-            let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
-            assert!(commands.is_empty());
-        }
+        assert!(app.devices_detail_visible);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(track)
+        );
+        assert_eq!(
+            app.device_editor.palette_anchor(session, track),
+            Some(device)
+        );
+        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+        let point = text_position(&shapes, "Allow and enable this plug-in");
+        let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
+        assert!(commands.is_empty());
         check(&app, false);
         let mut actions = Vec::new();
         app.poll_plugin_editor(&ctx, &mut actions);
