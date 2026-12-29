@@ -162,6 +162,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
         "InstrumentDto" => match key {
             "kind" | "pluginId" | "state" | "preview" | "sidechainSource" | "sidechainPart"
             | "folded" | "bypassed" => Leaf,
+            "auroraTableSerials" => Leaf,
             "mosaicProgramText" => String,
             "preset" => Object("PresetTagDto"),
             "sampler" => Object("SamplerDto"),
@@ -173,7 +174,8 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             _ => Opaque,
         },
         "WavetableDto" => match key {
-            "osc" | "sample" | "name" | "origin" | "frames" | "useCustom" | "missing" => Leaf,
+            "osc" | "sample" | "name" | "origin" | "frames" | "useCustom" | "missing"
+            | "truncatedLength" | "truncatedFrames" => Leaf,
             _ => Opaque,
         },
         "MosaicSampleRef" => match key {
