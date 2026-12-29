@@ -856,3 +856,115 @@ fn f2331_keystroke_arriving_with_a_proposal_belongs_to_the_original_editor() {
         PATCH
     );
 }
+
+impl Headless {
+    fn center(&mut self, label: &str) -> egui::Pos2 {
+        let b = self.control(label).1.bounds().unwrap();
+        egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.)
+    }
+
+    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        self.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        self.frame(vec![egui::Event::PointerMoved(to)]);
+        self.frame(vec![button(to, false)]);
+    }
+
+    fn type_into(&mut self, hint: &str, value: &str) {
+        let target = self
+            .frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.placeholder() == Some(hint))
+            .unwrap_or_else(|| panic!("missing {hint}"))
+            .0;
+        self.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target,
+            data: None,
+        })]);
+        self.frame(vec![egui::Event::Text(value.into())]);
+    }
+
+    fn patch(&self) -> Value {
+        serde_json::from_str(&self.panel.draft.as_ref().unwrap().asset.source).unwrap()
+    }
+}
+
+#[test]
+fn f2344_drag_changes_only_layout_once_at_zoom_and_survives_project_history() {
+    let mut app = Headless::new();
+    let source = PATCH.replace(
+        r#""tempo":[40,80]"#,
+        r#""tempo":[40,80,7],"start":[-170,80],"number":[250,80]"#,
+    );
+    app.panel
+        .stage_mcp_patch(&app.session, None, &source, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("Save to project");
+    app.click("Edit");
+    let before = app.session.stamp();
+    let card = "tempo\nop.set_tempo";
+    let position = app.center(card);
+    app.drag(position, position + egui::vec2(20., -30.));
+    let mut expected: Value = serde_json::from_str(&source).unwrap();
+    expected["layout"]["tempo"] = json!([60, 50, 7]);
+    assert_eq!(app.patch(), expected);
+    app.click("Undo patch edit");
+    assert_eq!(app.panel.draft.as_ref().unwrap().asset.source, source);
+    assert!(app.control("Undo patch edit").1.is_disabled());
+    app.click("Redo patch edit");
+    app.click("Zoom in");
+    let pos = app.center(card);
+    let offset = pos - app.center("start\nevent.run");
+    assert!(offset.x > 230.);
+    app.drag(pos, pos + offset * 0.2);
+    expected["layout"]["tempo"] = json!([106, 44, 7]);
+    assert_eq!(app.patch(), expected);
+    app.click("Fit all");
+    assert_eq!(app.session.stamp(), before);
+    app.click("Save to project");
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    app.session.redo(app.session.stamp()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Layout.nota");
+    ndms_storage::save_as(app.session.document(), &path).unwrap();
+    app.session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    app.click("Edit");
+    assert_eq!(app.patch(), expected);
+    let delta = app.center(card) - app.center("start\nevent.run");
+    assert!((delta.x - 276.).abs() < 1. && (delta.y + 36.).abs() < 1.);
+}
+
+#[test]
+fn f2344_block_search_places_and_removes_a_box_with_its_coordinates() {
+    let mut app = Headless::new();
+    app.panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.type_into("Find a block", "Set Tempo");
+    app.click("Add block");
+    let data = app.patch();
+    assert_eq!(data["blocks"][3]["type"], "op.set_tempo");
+    assert!(data["layout"]["block1"].is_array());
+    assert_ne!(data["layout"]["block1"], data["layout"]["tempo"]);
+    app.click("Remove block");
+    assert!(app.patch()["layout"].get("block1").is_none());
+    app.click("Undo patch edit");
+    assert_eq!(app.patch(), data);
+}

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, LazyLock};
 
-use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, vec2};
+use eframe::egui::{self, Ui};
 use ndms_scripts::{
     CallableTool, Fingerprint, MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ParameterKind,
     ToolDeclaration, ToolPatchPorts, preview_tool_patch_with_tools, tool_patch_block_kinds,
@@ -15,6 +15,8 @@ use ndms_session::ProjectSession;
 use serde_json::{Value, json};
 
 use crate::theme;
+
+mod board;
 
 const HISTORY_LIMIT: usize = 32;
 
@@ -87,6 +89,8 @@ pub(super) struct Editor {
     pub(super) raw: bool,
     pub(super) edited: bool,
     palette: String,
+    search: String,
+    board: board::Board,
     selected: Option<String>,
     output: Option<(String, &'static str)>,
     field: Option<(String, String)>,
@@ -125,6 +129,12 @@ impl Graph {
             .ok_or("Expected a list of wires.")?;
         if blocks.len() > MAX_TOOL_PATCH_BLOCKS || wires.len() > MAX_TOOL_PATCH_WIRES {
             return Err("Patch exceeds its block or wire limit.");
+        }
+        if data
+            .get("layout")
+            .is_some_and(|layout| !layout.is_object() && !layout.is_null())
+        {
+            return Err("Expected a layout object.");
         }
         let mut ids = HashSet::new();
         if blocks.iter().any(|block| {
@@ -184,8 +194,10 @@ impl Graph {
         }
         let id = (1..=MAX_TOOL_PATCH_BLOCKS)
             .map(|number| format!("block{number}"))
-            .find(|id| self.block(id).is_none())
-            .expect("fewer blocks than available IDs");
+            .find(|id| self.block(id).is_none() && self.0["layout"].get(id).is_none())
+            .ok_or("No free block ID.")?;
+        let position = self.free_position();
+        self.place(&id, position);
         self.0["blocks"]
             .as_array_mut()
             .expect("checked blocks")
@@ -307,6 +319,7 @@ fn endpoints(wire: &Value) -> Option<(Endpoint<'_>, Endpoint<'_>)> {
 
 impl Editor {
     pub(super) fn source_changed(&mut self) {
+        self.board = board::Board::default();
         self.undo.clear();
         self.redo.clear();
         self.reset_transient();
@@ -317,6 +330,7 @@ impl Editor {
     }
 
     fn reset_transient(&mut self) {
+        self.board.moving = None;
         self.selected = None;
         self.output = None;
         self.field = None;
@@ -466,23 +480,47 @@ impl Editor {
                 .iter()
                 .map(|t| t.declaration().mcp_name().replacen("user_", "user.", 1))
                 .collect();
-            if self.palette.is_empty()
-                || (self.palette.starts_with("user.") && !users.contains(&self.palette))
-            {
-                self.palette.clone_from(&BLOCK_KINDS[0]);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Find a block")
+                    .desired_width(120.),
+            );
+            let query = self.search.trim().to_lowercase().replace([' ', '_'], "");
+            let matches: Vec<_> = BLOCK_KINDS
+                .iter()
+                .chain(&users)
+                .filter(|kind| {
+                    query.is_empty() || kind.to_lowercase().replace('_', "").contains(&query)
+                })
+                .collect();
+            if !matches.contains(&&self.palette) {
+                self.palette = matches
+                    .first()
+                    .map_or_else(String::new, |kind| (*kind).clone());
             }
             egui::ComboBox::from_id_salt("tool-patch-block-kind")
-                .selected_text(&self.palette)
+                .selected_text(if matches.is_empty() {
+                    "No matches"
+                } else {
+                    &self.palette
+                })
                 .show_ui(ui, |ui| {
-                    for kind in BLOCK_KINDS.iter().chain(&users) {
-                        if ui.selectable_label(&self.palette == kind, kind).clicked() {
+                    for kind in &matches {
+                        if ui
+                            .selectable_label(&self.palette == *kind, kind.as_str())
+                            .clicked()
+                        {
                             self.palette.clone_from(kind);
                         }
                     }
                 });
-            if ui.button("Add block").clicked() {
+            if ui
+                .add_enabled(!matches.is_empty(), egui::Button::new("Add block"))
+                .clicked()
+            {
                 match graph.add(&self.palette) {
                     Ok(id) => {
+                        self.board.reveal = true;
                         self.selected = Some(id);
                         self.field = None;
                         changed = true;
@@ -506,7 +544,7 @@ impl Editor {
         {
             self.output = None;
         }
-        self.board(ui, &graph);
+        changed |= self.board(ui, &mut graph);
         if let Some(id) = self.selected.clone() {
             changed |= self.inspector(ui, &mut graph, &id, session, tools);
         }
@@ -571,66 +609,6 @@ impl Editor {
             }
             None => {}
         }
-    }
-
-    fn board(&mut self, ui: &mut Ui, graph: &Graph) {
-        let columns = ((ui.available_width() / 190.0) as usize).clamp(1, 4);
-        egui::ScrollArea::vertical()
-            .id_salt("tool-patch-board")
-            .max_height(180.0)
-            .show(ui, |ui| {
-                let mut rects = HashMap::new();
-                let wires = ui.painter().add(Shape::Noop);
-                egui::Grid::new("tool-patch-blocks")
-                    .spacing(vec2(25.0, 16.0))
-                    .show(ui, |ui| {
-                        for (index, block) in graph.blocks().iter().enumerate() {
-                            let id = block["id"].as_str().expect("checked block ID");
-                            let kind = block["type"].as_str().expect("checked block type");
-                            let selected = self.selected.as_deref() == Some(id);
-                            let card = ui
-                                .push_id(id, |ui| {
-                                    ui.add_sized(
-                                        [155.0, 32.0],
-                                        egui::Button::selectable(selected, format!("{id}\n{kind}")),
-                                    )
-                                })
-                                .inner;
-                            let card = card.on_hover_text(format!("{id} · {kind}"));
-                            if card.clicked() && !selected {
-                                self.selected = Some(id.to_owned());
-                                self.field = None;
-                            }
-                            rects.insert(id, card.rect);
-                            if index % columns == columns - 1 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                let mut shapes = Vec::new();
-                for (from, to, kind) in graph.connections() {
-                    let (Some(from), Some(to_box)) = (rects.get(from.0), rects.get(to.0)) else {
-                        continue;
-                    };
-                    let event = kind == Some(WireKind::Event);
-                    let offset = vec2(0.0, if event { -3.0 } else { 3.0 });
-                    let points = wire_points(from.translate(offset), to_box.translate(offset));
-                    if event {
-                        shapes.extend(Shape::dashed_line(
-                            &points,
-                            Stroke::new(1.5, theme::GREEN),
-                            4.0,
-                            3.0,
-                        ));
-                    } else {
-                        shapes.push(Shape::line(
-                            points.to_vec(),
-                            Stroke::new(1.5, Color32::LIGHT_BLUE),
-                        ));
-                    }
-                }
-                ui.painter().set(wires, Shape::Vec(shapes));
-            });
     }
 
     fn inspector(
@@ -866,12 +844,6 @@ fn select_value(
         selected
     })
     .inner
-}
-
-fn wire_points(from: Rect, to: Rect) -> [Pos2; 4] {
-    let start = from.right_center();
-    let end = to.left_center();
-    [start, start + vec2(10.0, 0.0), end - vec2(10.0, 0.0), end]
 }
 
 #[cfg(test)]
