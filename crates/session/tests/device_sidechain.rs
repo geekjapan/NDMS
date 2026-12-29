@@ -391,3 +391,164 @@ fn rack_child_with_an_audio_part_key_cannot_switch_to_midi_trigger() {
         }
     }
 }
+
+#[test]
+fn hosted_keys_round_trip_and_undo_without_touching_plugin_data() {
+    use ndms_plugins::PluginId;
+    use ndms_session::DeviceKind;
+    for plugin in [PluginId::Vst2(42), PluginId::Vst3([23; 16])] {
+        let original = json!({"formatVersion":39, "tracks":[
+            {"type":0,"devices":[{"builtinKind":-1,"pluginId":plugin,"pluginName":"Key",
+                "bypassed":true,"futureField":{"retain":[1,2]}},{"builtinKind":1}]},
+            {"type":1,"instrument":{"kind":12}}
+        ]});
+        let mut session =
+            ProjectSession::new(ProjectDocument::new().with_manifest(original).unwrap());
+        let original = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        let source = session.track_id(1).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let key = |source, part| Command::SetTrackSidechain {
+            track,
+            device_index: Some(0),
+            source: Some(source),
+            part,
+            tap_pre: Some(true),
+            gain_db: None,
+        };
+        let levels = |device, mix| Command::SetHostedSidechainLevels {
+            device,
+            gain_db: -6.,
+            mix,
+        };
+        for invalid in [
+            key(track, None),
+            key(source, Some(8)),
+            levels(device, f64::NAN),
+            levels(session.device_id(track, DeviceKind::Audio, 1).unwrap(), 0.5),
+        ] {
+            assert!(session.apply(session.stamp(), &[invalid]).is_err());
+            assert_eq!(session.document().manifest(), &original);
+        }
+        session
+            .apply(
+                session.stamp(),
+                &[key(source, Some(3)), levels(device, 0.25)],
+            )
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let save = temp.path().join("hosted.nota");
+        ndms_storage::save_as(session.document(), &save).unwrap();
+        let reopened = ProjectDocument::open(&save).unwrap();
+        let saved = &reopened.manifest()["tracks"][0]["devices"][0];
+        assert_eq!(saved["sidechainSource"], 1);
+        assert_eq!(saved["sidechainPart"], 3);
+        assert_eq!(saved["sidechainTapPre"], true);
+        assert_eq!(saved["sidechainGain"], -6.);
+        assert_eq!(saved["sidechainMix"], 0.25);
+        assert_eq!(saved["futureField"]["retain"], json!([1, 2]));
+        assert_eq!(saved["pluginId"], json!(plugin));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(
+            &session.document().manifest()["tracks"][0]["devices"][0],
+            saved
+        );
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceSidechain {
+                    device,
+                    source: None,
+                }],
+            )
+            .unwrap();
+        let off = &session.document().manifest()["tracks"][0]["devices"][0];
+        assert_eq!(off["sidechainSource"], -1);
+        assert!(off.get("sidechainPart").is_none());
+        assert_eq!(off["sidechainMix"], 0.25);
+    }
+}
+
+#[test]
+fn reciprocal_hosted_track_keys_are_undoable_but_part_feedback_is_rejected() {
+    use ndms_session::DeviceKind;
+    let effect = json!({"builtinKind":-1,"pluginId":"vst2:4e444732"});
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":0,"devices":[effect]},
+                    {"type":1,"instrument":{"kind":12},"devices":[effect]}
+                ]
+            }))
+            .unwrap(),
+    );
+    let original = session.document().manifest().clone();
+    let first = session.track_id(0).unwrap();
+    let second = session.track_id(1).unwrap();
+    let key = |part| Command::SetTrackSidechain {
+        track: first,
+        device_index: Some(0),
+        source: Some(second),
+        part,
+        tap_pre: None,
+        gain_db: None,
+    };
+    let back = Command::SetDeviceSidechain {
+        device: session.device_id(second, DeviceKind::Audio, 0).unwrap(),
+        source: Some(first),
+    };
+    session.apply(session.stamp(), &[key(None), back]).unwrap();
+    assert!(session.apply(session.stamp(), &[key(Some(0))]).is_err());
+    let main = |track, target| Command::SetTrackOutput {
+        track,
+        output: ndms_session::TrackOutput::Track { track: target },
+    };
+    assert!(
+        session
+            .apply(session.stamp(), &[main(first, second), main(second, first)])
+            .is_err()
+    );
+    let both = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &both);
+}
+
+#[test]
+fn hosted_and_builtin_effects_share_the_sixteen_source_limit() {
+    use ndms_session::DeviceKind;
+    let mut tracks = vec![json!({"type":0}); 18];
+    let mut devices: Vec<_> = (1..=16)
+        .map(|source| {
+            json!({
+                "builtinKind":1,"sidechainSource":source
+            })
+        })
+        .collect();
+    devices.push(json!({"builtinKind":-1,"pluginId":"vst2:4e444732"}));
+    tracks[0]["devices"] = json!(devices);
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":tracks
+            }))
+            .unwrap(),
+    );
+    let device = session
+        .device_id_at_track_index(0, DeviceKind::Audio, 16)
+        .unwrap();
+    let route = |source| Command::SetDeviceSidechain { device, source };
+    assert!(
+        session
+            .apply(session.stamp(), &[route(session.track_id(17))])
+            .is_err()
+    );
+    session
+        .apply(session.stamp(), &[route(session.track_id(16))])
+        .unwrap();
+    assert_eq!(session.sidechain_routes().len(), 16);
+}

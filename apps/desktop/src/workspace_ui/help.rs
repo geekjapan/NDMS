@@ -41,6 +41,15 @@ pub(crate) struct Dialog {
 }
 
 impl Dialog {
+    pub(super) fn from_command(about: bool) -> Self {
+        Self {
+            page: if about { Page::About } else { Page::WhatsNew },
+            source: None,
+            releases: release_notes::Range::Current,
+            initial_focus: true,
+        }
+    }
+
     pub(crate) fn startup(seen: Option<&str>) -> Option<Self> {
         release_notes::Range::unseen(seen).map(|releases| Self {
             page: Page::WhatsNew,
@@ -126,25 +135,39 @@ impl Dialog {
 pub(super) fn menu(
     ui: &mut Ui,
     language: &Translation,
+    prefs: &crate::settings::Preferences,
     actions: &mut Vec<Action>,
     return_focus: Option<Id>,
 ) -> Id {
+    use crate::settings::Shortcut;
     let mut page = None;
     let mut opened_docs = false;
     let menu = ui.menu_button(language.text("Help"), |ui| {
-        let docs = ui.button(language.text("Documentation"));
+        let button = |ui: &mut Ui, title, id| {
+            let button = egui::Button::new(language.text(title));
+            let shortcut = prefs.label(ui.ctx(), id);
+            ui.add(if shortcut.is_empty() {
+                button
+            } else {
+                button.shortcut_text(shortcut)
+            })
+        };
+        let docs = button(ui, "Documentation", Shortcut::Documentation);
         if project_focus(ui, docs).clicked() {
             documentation::Page::Home.open(ui.ctx());
             opened_docs = true;
             ui.close();
         }
-        let update = ui.button(language.text("Check for updates…"));
+        let update = button(ui, "Check for updates…", Shortcut::CheckUpdates);
         if project_focus(ui, update).clicked() {
             actions.push(Action::OpenUpdates { check: true });
             ui.close();
         }
-        for item in [Page::WhatsNew, Page::About] {
-            let response = ui.button(language.text(item.title()));
+        for (item, id) in [
+            (Page::WhatsNew, Shortcut::WhatsNew),
+            (Page::About, Shortcut::About),
+        ] {
+            let response = button(ui, item.title(), id);
             if project_focus(ui, response).clicked() {
                 page = Some(item);
                 ui.close();

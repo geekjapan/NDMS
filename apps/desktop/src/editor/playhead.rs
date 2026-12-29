@@ -305,13 +305,13 @@ impl Editor {
             let bar = (target.song.bars.at_beat(start).marker.beats_per_bar() * 4.)
                 .round()
                 .max(1.) as u64;
-            painter.rect_filled(ruler, 0., WELL);
+            painter.rect_filled(ruler, 0., themed(WELL));
             painter.text(
                 pos2(left + 8., ruler.bottom()),
                 Align2::LEFT_BOTTOM,
                 format!("{}.{}.{}", ticks / bar, ticks % bar / 4, ticks % bar % 4),
                 numeric(9.),
-                INK,
+                themed(INK),
             );
             true
         } else {
@@ -324,7 +324,11 @@ impl Editor {
             let x = grid.x(beat - clips.origin);
             if dragging || ruler.x_range().expand(1.).contains(x) {
                 let x = (x - 2.).clamp(left, (ruler.right() - 5.).max(left));
-                painter.rect_filled(Rect::from_min_size(pos2(x, top), vec2(5., 7.)), 0., MUTED);
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(x, top), vec2(5., 7.)),
+                    0.,
+                    themed(MUTED),
+                );
             }
         }
     }

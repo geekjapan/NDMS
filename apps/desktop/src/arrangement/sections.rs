@@ -288,13 +288,8 @@ impl Arrangement {
             });
         }
         self.section_menu(&response, stamp, &sections, scale, song, result);
-        if response.has_focus()
-            && let Some(range) = self.time_range.clone()
-        {
-            self.range_keys(ui, session, song, range, &mut result.commands);
-            if let Some(action) = ui.input_mut(clipboard_shortcut) {
-                self.apply_clipboard(session, song, self.playhead, action, &mut result.commands);
-            }
+        if self.time_range.is_some() {
+            self.clip_keys(ui, &response, session, song, &mut result.commands);
         }
         if response.double_clicked()
             && let Some((index, _)) = hovered

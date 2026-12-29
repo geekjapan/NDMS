@@ -418,7 +418,16 @@ fn f1964_help_shows_the_check_then_opens_only_the_fixed_release_page() {
         .finish_check(&view.ctx, &mut settings.current);
     let result = view.frame(vec![]);
     assert_eq!(
-        text(&result, "新しいバージョン").unwrap().live(),
+        tree(&result)
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.role() == egui::accesskit::Role::Label
+                    && node.value() == Some("新しいバージョン")
+            })
+            .expect("update status label")
+            .live(),
         Some(egui::accesskit::Live::Polite)
     );
     let link = control(&result, "新しいバージョン v2.1.0");

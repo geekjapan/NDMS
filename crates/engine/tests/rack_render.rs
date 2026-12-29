@@ -2,6 +2,8 @@
 
 #[path = "rack_render/bend.rs"]
 mod bend;
+#[path = "rack_render/grain.rs"]
+mod grain;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -1367,4 +1369,84 @@ fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
         .map(|(a, b)| (a - b).abs())
         .fold(0_f32, f32::max);
     assert!(peak < 2e-6, "error after lane removal: {peak}");
+}
+
+#[test]
+fn observing_midi_instrument_and_audio_racks_preserves_pcm_without_heap_operations() {
+    use ndms_racks::EmbeddedSample;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut instrument_rack = RackState::empty(RackKind::Instrument);
+    instrument_rack.chains.push(Chain {
+        instrument: Child {
+            kind: 1,
+            ..Default::default()
+        },
+        sampler: Some(EmbeddedSample {
+            root: 60,
+            loop_enabled: false,
+            channels: 1,
+            frames: 4096,
+            sample_rate: f64::from(RATE),
+            samples: vec![0.25; 4096],
+        }),
+        ..Default::default()
+    });
+    let mut midi = RackState::empty(RackKind::Midi);
+    midi.chains.push(Chain::default());
+    let mut audio = RackState::empty(RackKind::Audio);
+    audio.chains = vec![
+        Chain {
+            pan: -1.,
+            ..Default::default()
+        },
+        Chain {
+            pan: 1.,
+            ..Default::default()
+        },
+    ];
+    let parallel = audio.encode().unwrap();
+    audio.mode = 1;
+    let mut track = instrument(3, "instrument", json!([note(60, 103, 0, 4096)]));
+    track["midiEffects"] = json!([{"kind":6,"state":"plugin-states/midi"}]);
+    track["devices"] = json!([
+        {"builtinKind":5,"state":"plugin-states/parallel"},
+        {"builtinKind":5,"state":"plugin-states/series"}
+    ]);
+    let doc = project(
+        root.path(),
+        json!([track]),
+        &[
+            ("instrument", &instrument_rack.encode().unwrap()),
+            ("midi", &midi.encode().unwrap()),
+            ("parallel", &parallel),
+            ("series", &audio.encode().unwrap()),
+        ],
+    );
+    let reference = tap(&doc, 0, 2048, 64);
+    assert!(reference.iter().flatten().any(|&x| x != 0.0));
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let observers = renderer.observe_racks();
+    assert_eq!(observers.len(), 4);
+    let mut signal = [[0.0; 2]; 2048];
+    let mut main = [[0.0; 2]; 64];
+    HEAP_OPS.set(Some(0));
+    for block in signal.chunks_mut(64) {
+        renderer.process_track_tap(&mut main, 0, block).unwrap();
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(
+        signal
+            .iter()
+            .flatten()
+            .zip(reference.iter().flatten())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    for observer in observers {
+        assert!(
+            observer.readback.chain_level(0).unwrap() > 0.,
+            "{:?}",
+            observer.address
+        );
+    }
 }

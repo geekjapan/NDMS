@@ -610,23 +610,28 @@ pub(crate) fn stop(
         .filter(|slot| only_track.is_none_or(|track| slot.track == track))
         .collect();
     let mut landed = Vec::new();
-    for slot in &targets {
-        cancel_pending(engine, *slot);
-        match land(engine, &mut take, *slot) {
-            Ok(true) => landed.push(*slot),
-            Ok(false) => {}
-            Err(error) => {
-                engine.recording.take = Some(take);
-                return Err(error);
-            }
+    // One Stop ends one edit. A lane stopped earlier keeps its own history.
+    let grouped = targets.len() > 1;
+    if grouped {
+        engine.history.begin_group();
+    }
+    let result: Result<(), NotaResult> = targets.into_iter().try_for_each(|slot| {
+        cancel_pending(engine, slot);
+        if land(engine, &mut take, slot)? {
+            landed.push(slot);
         }
         take.slots.retain(|target| target.track != slot.track);
         take.audio.retain(|lane| lane.track != slot.track);
         take.midi.retain(|lane| lane.track != slot.track);
+        Ok(())
+    });
+    if grouped {
+        engine.history.end_group();
     }
     if !take.slots.is_empty() {
         engine.recording.take = Some(take);
     }
+    result?;
     if relaunch {
         for slot in landed {
             let index = session::locate(engine, slot.track, slot.scene)?;
@@ -980,6 +985,164 @@ mod tests {
             None
         );
         assert_eq!(playing_scene(&engine, track), Some(0));
+    }
+
+    #[test]
+    fn f0152_audio_retry_trims_both_lanes_at_the_same_quantum_and_undo_keeps_the_media() {
+        use crate::recording::queue_input;
+        use std::path::Path;
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
+        engine.track_io.test_input_channels = 2;
+        let tracks = [engine.add_track().unwrap(), engine.add_track().unwrap()];
+        engine
+            .edit_manifest(|project| {
+                project["session"]["launchQuant"] = json!(1.0);
+                for (i, track) in project["tracks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .enumerate()
+                {
+                    track["inputFirst"] = json!(i + 1);
+                    track["inputWidth"] = json!(1);
+                }
+                Ok(())
+            })
+            .unwrap();
+        for &track in &tracks {
+            assert!(start(&mut engine, track, 0).unwrap());
+        }
+        let mut block = [[0.0; 2]; 128];
+        engine.render_arrangement(&mut block, None, false).unwrap();
+        queue_input(&mut engine, &[0.75; 256], 2).unwrap();
+        drain_queued(&mut engine).unwrap();
+        let old = engine.recording.take.take().unwrap();
+        assert!(retry(&mut engine, &old).unwrap());
+        let boundary = engine.session_renderer().unwrap().arrangement_frame_at(1.0);
+        let skip = (boundary - engine.frame()) as usize;
+        let mut input = vec![0.875; skip * 2];
+        input.extend([0.25, -0.5].repeat(512));
+        queue_input(&mut engine, &input, 2).unwrap();
+        for _ in 0..(skip + 512).div_ceil(block.len()) {
+            engine.render_arrangement(&mut block, None, false).unwrap();
+        }
+        stop(&mut engine, None, false).unwrap();
+        let verify = |engine: &Engine| {
+            for (&track, value) in tracks.iter().zip([0.25, -0.5]) {
+                let slot = session::slot(engine, track, 0).unwrap();
+                let sample = engine
+                    .sample_by_path(Path::new(slot["audio"]["sample"].as_str().unwrap()))
+                    .unwrap();
+                assert_eq!(sample.frame_count(), 512);
+                assert!(
+                    sample
+                        .pcm(0..512)
+                        .unwrap()
+                        .iter()
+                        .all(|&pair| pair == [value; 2])
+                );
+            }
+        };
+        verify(&engine);
+        engine.undo().unwrap();
+        assert!(
+            tracks
+                .iter()
+                .all(|&track| session::slot(&engine, track, 0).is_none())
+        );
+        engine.redo().unwrap();
+        verify(&engine);
+    }
+
+    #[test]
+    fn f0152_retry_keeps_landed_slots_and_restarts_all_remaining_midi_at_the_boundary() {
+        use crate::recording::{controller::record_control, record_expression, record_midi};
+        use ndms_midi::{ExpressionDimension, MidiEventKind};
+        let mut engine = Engine::new();
+        engine.set_mode(true, Some(48_000.0)).unwrap();
+        let tracks = [
+            instrument(&mut engine),
+            instrument(&mut engine),
+            instrument(&mut engine),
+        ];
+        engine
+            .edit_manifest(|project| {
+                project["sceneCount"] = json!(3);
+                project["session"]["launchQuant"] = json!(1.0);
+                Ok(())
+            })
+            .unwrap();
+        let block = |engine: &mut Engine| {
+            engine
+                .render_arrangement(&mut [[0.0; 2]; 128], None, false)
+                .unwrap();
+        };
+        let capture = |engine: &mut Engine, tracks: &[i32], pitch: u8, value: u8| {
+            for &track in tracks {
+                record_midi(engine, track, pitch, 0.75, true, -1);
+                record_control(
+                    engine,
+                    track,
+                    0,
+                    MidiEventKind::ControlChange {
+                        controller: 11,
+                        value,
+                    },
+                )
+                .unwrap();
+            }
+            block(engine);
+            for &track in tracks {
+                record_expression(engine, track, -1, pitch, ExpressionDimension::Pressure, 0.5)
+                    .unwrap();
+            }
+            block(engine);
+            for &track in tracks {
+                record_midi(engine, track, pitch, 0., false, -1);
+            }
+        };
+        for (scene, &track) in tracks.iter().enumerate() {
+            assert!(start(&mut engine, track, scene as i32).unwrap());
+        }
+        block(&mut engine);
+        capture(&mut engine, &tracks, 54, 32);
+        stop(&mut engine, Some(tracks[0]), false).unwrap();
+        let saved = session::slot(&engine, tracks[0], 0).unwrap().clone();
+        assert_eq!(saved["notes"][0]["pitch"], 54);
+        let old = engine.recording.take.take().unwrap();
+        assert!(retry(&mut engine, &old).unwrap());
+        let boundary = engine.session_renderer().unwrap().arrangement_frame_at(1.0);
+        assert!(slot_recording(&engine, tracks[0]).is_none());
+        for &track in &tracks[1..] {
+            assert_eq!(
+                slot_recording(&engine, track).unwrap().start_frame,
+                boundary
+            );
+        }
+        capture(&mut engine, &tracks[1..], 60, 64);
+        let blocks = (boundary - engine.frame()) / 128 + 1;
+        for _ in 0..blocks {
+            block(&mut engine);
+        }
+        capture(&mut engine, &tracks[1..], 72, 127);
+        stop(&mut engine, None, false).unwrap();
+        for scene in [1, 2] {
+            let slot = session::slot(&engine, tracks[scene], scene as i32).unwrap();
+            let notes = slot["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert_eq!(notes[0]["pitch"], 72);
+            assert_eq!(notes[0]["mpe"]["pressure"][1], 0.5);
+            assert_eq!(slot["controllers"][0]["values"], json!([1.0]));
+        }
+        assert_eq!(session::slot(&engine, tracks[0], 0), Some(&saved));
+        let landed = engine.document().manifest().clone();
+        engine.undo().unwrap();
+        assert_eq!(session::slot(&engine, tracks[0], 0), Some(&saved));
+        assert!(session::slot(&engine, tracks[1], 1).is_none());
+        assert!(session::slot(&engine, tracks[2], 2).is_none());
+        engine.redo().unwrap();
+        assert_eq!(engine.document().manifest(), &landed);
     }
 
     #[test]

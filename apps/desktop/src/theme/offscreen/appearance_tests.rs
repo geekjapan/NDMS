@@ -41,6 +41,82 @@ fn painted(output: &FullOutput, matches: impl Fn(&Shape) -> bool) -> bool {
 }
 
 #[test]
+fn f1898_piano_keys_device_cards_and_mixer_switch_with_the_palette_and_skin() {
+    use ThemePreviewSurface::*;
+    let ctx = Context::default();
+    let mut app = sample_desktop(false, PianoRoll);
+    let frame = |app: &mut Desktop, surface| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+                ..Default::default()
+            },
+            |ctx| draw(app, ctx, surface),
+        )
+    };
+    let check = |app: &mut Desktop, data: &serde_json::Value| {
+        let color = |role: &str| Color32::from_hex(data["colors"][role].as_str().unwrap()).unwrap();
+        let roll = frame(app, PianoRoll);
+        for key in ["KeyWhite", "KeyBlack"] {
+            assert!(
+                painted(&roll, |shape| matches!(shape, Shape::Rect(r)
+                if r.rect.size() == vec2(43.,12.) && r.fill == color(key))),
+                "{key} {}",
+                data["name"]
+            );
+        }
+        let device = frame(app, DeviceRack);
+        assert!(
+            painted(&device, |s| matches!(s, Shape::Rect(r)
+            if r.fill == color("SurfaceCard") && r.rect.width() > 60.)),
+            "device {}",
+            data["name"]
+        );
+        let mixer = frame(app, Mixer);
+        assert!(
+            painted(&mixer, |s| matches!(s, Shape::Rect(r)
+            if r.fill == color("Panel") && r.rect.height() > 50. && r.rect.width() < 220.)),
+            "mixer {}",
+            data["name"]
+        );
+    };
+    for classic in [false, true] {
+        app.settings.current.classic = classic;
+        for palette in theme::Palette::LIGHT
+            .into_iter()
+            .chain(theme::Palette::DARK)
+        {
+            let appearance = &mut app.settings.current.appearance;
+            if palette.is_light() {
+                appearance.color_mode = theme::ColorMode::Light;
+                appearance.light = palette;
+            } else {
+                appearance.color_mode = theme::ColorMode::Dark;
+                appearance.dark = Some(palette);
+            }
+            app.settings.apply_stored_appearance(&ctx);
+            check(&mut app, palette.data(classic));
+        }
+    }
+    let mut data = theme::Palette::StudioLight.data(false).clone();
+    data["id"] = json!("paint-fixture");
+    for (role, color) in [
+        ("KeyWhite", "#FFEEDD"),
+        ("KeyBlack", "#C4C5C6"),
+        ("SurfaceCard", "#FFF9FF"),
+        ("Panel", "#F8EEFF"),
+    ] {
+        data["colors"][role] = json!(color);
+    }
+    let skin = ThemeDraft::parse(&data.to_string()).unwrap();
+    let preview =
+        theme::SkinPreview::wear_user(&ctx, AppearanceLook::Classic, &skin, true).unwrap();
+    check(&mut app, &data);
+    drop(preview);
+    check(&mut app, theme::Palette::EmberGraphite.data(true));
+}
+
+#[test]
 fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels() {
     let ctx = Context::default();
     theme::install_offscreen(&ctx, false);
@@ -118,11 +194,21 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
     let expect_viewports = |root: &FullOutput, classic, settings_open| {
         let children = children.borrow();
         assert_eq!(children.len(), 3);
-        let backdrop = theme::surface(theme::BASE, classic);
-        let ink = theme::surface(theme::INK, classic);
+        let backdrop = Color32::from_rgb(0x1E, 0x1F, 0x22);
+        let ink = Color32::from_rgb(0xE8, 0xE9, 0xEB);
+        let panel = if classic {
+            Color32::from_rgb(0x2B, 0x2D, 0x31)
+        } else {
+            Color32::from_rgb(0x26, 0x28, 0x2C)
+        };
+        assert_eq!(ctx.style().visuals.window_fill, panel);
         for (title, label, text_color) in [
             ("NDMS Clip Editor", "Dock clip editor", ink),
-            ("Mixer · NDMS", "Dock mixer", theme::MUTED),
+            (
+                "Mixer · NDMS",
+                "Dock mixer",
+                Color32::from_rgb(0xC0, 0xC4, 0xC9),
+            ),
             (
                 "Synth · Keys",
                 if settings_open {
@@ -183,8 +269,8 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
             .focus,
         current_id,
     );
-    let accent = theme::surface(theme::AMBER, true);
-    let selection = theme::surface(theme::AMBER_WELL, true);
+    let accent = Color32::from_rgb(0xFF, 0x9F, 0x1C);
+    let selection = Color32::from_rgb(0x4D, 0x3F, 0x2E);
     let control_paint = |label, fill: Color32, stroke: Color32| {
         let (_, node) = node(&focused, label);
         let bounds = node.bounds().unwrap();
@@ -199,7 +285,7 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
         );
     };
     control_paint("Current", selection, accent);
-    control_paint("Classic", selection, theme::surface(theme::LINE, true));
+    control_paint("Classic", selection, Color32::from_rgb(0x45, 0x48, 0x4E));
 
     frame(&mut app, vec![widget(&focused, "Current", Action::Click)]);
     let current = frame(&mut app, vec![]);
@@ -211,7 +297,10 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
     let restored = frame(&mut app, vec![]);
     assert!(!app.settings.is_open());
     assert!(!app.settings.preview().classic);
-    assert_eq!(ctx.style().visuals.panel_fill, theme::BASE);
+    assert_eq!(
+        ctx.style().visuals.panel_fill,
+        Color32::from_rgb(0x1E, 0x1F, 0x22)
+    );
     expect_viewports(&restored, false, false);
 }
 
@@ -287,7 +376,7 @@ fn built_in_appearance_paints_arrangement_and_cancels_or_reloads_preferences() {
     assert_eq!(ctx.theme(), Theme::Dark);
     assert_eq!(ctx.zoom_factor(), 1.0);
     assert_eq!(ctx.style().text_styles[&TextStyle::Body].size, 13.0);
-    assert_eq!(ctx.style().visuals.window_fill, theme::PANEL);
+    assert_eq!(ctx.style().visuals.window_fill, color(0x26, 0x28, 0x2C));
     assert!(!contains_fill(&page, ember_track));
 
     app.settings.open();
@@ -397,13 +486,20 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let stock_field = if classic { 3 } else { 4 };
         let stock = frame(&mut app, Arrangement);
         let stock_clip = clip(&stock, stock_field).expect("selected Arrangement clip");
-        let stock_subbeats = lines(&stock, Color32::from_rgb(35, 38, 41), 1.0);
-        let stock_beats = lines(&stock, Color32::from_rgb(40, 43, 47), 1.0);
-        let stock_accents = lines(&stock, theme::GRID, 2.0);
+        let grid = Color32::from_rgb(0x3A, 0x3C, 0x41);
+        let abyss = Color32::from_rgb(0x17, 0x18, 0x1A);
+        let well = if classic {
+            Color32::from_rgb(0x34, 0x36, 0x3b)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+        };
+        let stock_subbeats = lines(&stock, Color32::from_rgb(36, 37, 40), 1.0);
+        let stock_beats = lines(&stock, Color32::from_rgb(42, 44, 48), 1.0);
+        let stock_accents = lines(&stock, grid, 2.0);
         assert!(!stock_beats.is_empty());
         assert!(!stock_subbeats.is_empty());
         assert!(!stock_accents.is_empty());
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
 
         let templates = theme::templates();
         let mut draft = if classic {
@@ -422,8 +518,8 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(app.settings.try_mcp_theme(&ctx, &default));
         let default_frame = frame(&mut app, Arrangement);
         assert_eq!(clip(&default_frame, stock_field), Some(stock_clip));
-        assert_eq!(lines(&default_frame, theme::GRID, 2.0), stock_accents);
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert_eq!(lines(&default_frame, grid, 2.0), stock_accents);
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
 
         let bar = Color32::from_rgb(0xff, 0x33, 0x99);
         let mut single = draft.clone();
@@ -437,11 +533,11 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&amended, bar, 2.0), stock_accents);
         assert!(!lines(&amended, bar, 1.0).is_empty());
         assert_eq!(
-            lines(&amended, Color32::from_rgb(35, 38, 41), 1.0),
+            lines(&amended, Color32::from_rgb(36, 37, 40), 1.0),
             stock_subbeats
         );
         assert_eq!(clip(&amended, stock_field), Some(stock_clip));
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
 
         let mut cross_look = if classic {
             templates.studio.data()
@@ -495,9 +591,14 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(beats, stock_beats);
         assert!(beats.iter().all(|points| !stock_subbeats.contains(points)));
         assert!(lines(&arrangement, beat, 2.0).is_empty());
+        let control = if classic {
+            Color32::from_rgb(0x34, 0x36, 0x3B)
+        } else {
+            Color32::from_rgb(0x30, 0x32, 0x37)
+        };
         assert!(painted(&arrangement, |shape| {
             matches!(shape, Shape::Rect(r)
-                if r.corner_radius.nw == 12 && r.fill == theme::CONTROL && r.stroke.width == 1.)
+                if r.corner_radius.nw == 12 && r.fill == control && r.stroke.width == 1.)
         }));
         assert!(panel(
             &frame(&mut app, TopBar),
@@ -505,7 +606,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
             8
         ));
         let mixer = frame(&mut app, Mixer);
-        assert!(panel(&mixer, theme::WELL, 9));
+        assert!(panel(&mixer, well, 9));
         assert!(painted(&mixer, |shape| {
             matches!(shape, Shape::Rect(r) if r.rect.width() == 5. && r.rect.height() == 16. && r.corner_radius == egui::CornerRadius::ZERO)
         }));
@@ -533,10 +634,10 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let restored = frame(&mut app, Arrangement);
         assert_eq!(clip(&restored, stock_field), Some(stock_clip));
         assert_eq!(clip(&restored, 12), None);
-        assert_eq!(lines(&restored, theme::GRID, 2.0), stock_accents);
+        assert_eq!(lines(&restored, grid, 2.0), stock_accents);
         assert!(!panel(&restored, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
-        assert!(panel(&frame(&mut app, Mixer), theme::WELL, 2));
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(panel(&frame(&mut app, Mixer), well, 2));
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
         assert!(!panel(
             &frame(&mut app, DeviceRack),
             Color32::from_rgb(0x22, 0x33, 0x55),
@@ -592,7 +693,8 @@ fn f1916_mcp_try_on_paints_active_controls_and_accented_labels() {
     let active = Color32::from_rgb(0x11, 0x43, 0x72);
     let accent_ink = Color32::from_rgb(0x2a, 0x01, 0x28);
     let stock = frame(vec![]).0;
-    assert!(ink(&stock, Color32::BLACK));
+    let studio_ink = Color32::from_rgb(0x17, 0x18, 0x1A);
+    assert!(ink(&stock, studio_ink));
 
     let mut draft = theme::templates().studio.data().clone();
     draft["colors"]["SurfaceActive"] = json!("#114372");
@@ -623,11 +725,11 @@ fn f1916_mcp_try_on_paints_active_controls_and_accented_labels() {
     app.settings.revert_mcp_theme();
     let restored = frame(vec![press(true)]).0;
     assert!(!button_has_fill(&restored, active));
-    assert!(ink(&restored, Color32::BLACK));
+    assert!(ink(&restored, studio_ink));
 
     {
         let _preview = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &draft, false).unwrap();
-        assert!(ink(&frame(vec![press(false)]).0, Color32::BLACK));
+        assert!(ink(&frame(vec![press(false)]).0, studio_ink));
     }
 
     let mut paired = theme::templates().studio.data().clone();

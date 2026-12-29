@@ -12,6 +12,15 @@ use std::{
 #[test]
 #[ignore = "requires the official Python MCP SDK and Pillow on the local Python"]
 fn offscreen_theme_preview_through_mcp_sdk() {
+    for (accent, name) in [
+        (theme::Accent::Orange, "orange"),
+        (theme::Accent::Aqua, "aqua"),
+    ] {
+        check_sdk_preview(accent, name);
+    }
+}
+
+fn check_sdk_preview(accent: theme::Accent, name: &str) {
     let mut server =
         McpServer::start_with_toolsets(0, Toolsets::parse("settings").unwrap()).unwrap();
     let mut reviews = Reviews {
@@ -20,6 +29,7 @@ fn offscreen_theme_preview_through_mcp_sdk() {
         ..Default::default()
     };
     let mut settings = Settings::default();
+    settings.current.appearance.accent = accent;
     let document = ProjectDocument::new();
     let mut manifest = document.manifest().clone();
     manifest["tracks"] = serde_json::json!([{"name":"Private owner track sentinel","type":1}]);
@@ -32,6 +42,7 @@ fn offscreen_theme_preview_through_mcp_sdk() {
         .arg("-B")
         .arg(probe)
         .arg(server.local_addr().to_string())
+        .arg(name)
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(45);
@@ -49,7 +60,14 @@ fn offscreen_theme_preview_through_mcp_sdk() {
             TransportView::default(),
             |_, _| unreachable!(),
             |_, _| unreachable!(),
-            |_, request| reviews.submit(request, stamp, settings.offscreen_appearance().into()),
+            |_, request| {
+                reviews.submit(
+                    request,
+                    stamp,
+                    settings.offscreen_appearance().into(),
+                    &settings,
+                )
+            },
         );
         std::thread::sleep(Duration::from_millis(8));
     };

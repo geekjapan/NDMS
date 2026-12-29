@@ -2,26 +2,32 @@
 
 use super::*;
 
+pub(super) fn main_pair(requested: ChannelPair, channels: u16) -> ChannelPair {
+    let left = requested.left;
+    let adjacent = ChannelPair {
+        left,
+        right: if requested.right == left {
+            left
+        } else {
+            left.saturating_add(1)
+        },
+    };
+    adjacent
+        .available(channels)
+        .or_else(|| ChannelPair::default().available(channels))
+        .unwrap_or_default()
+}
+
 pub(super) struct Routing {
     physical: OutputConfig,
     latency_ns: u64,
-    mono_mix: Option<(OutputConfig, Vec<f32>)>,
 }
 
 impl Routing {
-    pub(super) fn new(physical: OutputConfig, frames: u32) -> Self {
-        let mono_mix = (physical.pair.left == physical.pair.right).then(|| {
-            let mut mix = physical.clone();
-            mix.channels = if mix.cue_pair.is_some() { 4 } else { 2 };
-            mix.pair = ChannelPair::default();
-            mix.cue_pair = mix.cue_pair.map(|_| ChannelPair { left: 2, right: 3 });
-            let scratch = vec![0.0; frames as usize * usize::from(mix.channels)];
-            (mix, scratch)
-        });
+    pub(super) fn new(physical: OutputConfig) -> Self {
         let latency_ns = input::asio::latency_ns(physical.latency_frames, physical.sample_rate);
         Self {
             physical,
-            mono_mix,
             latency_ns,
         }
     }
@@ -37,42 +43,14 @@ impl Routing {
         counters
             .callback_host_time
             .store(callback_ns.saturating_add(self.latency_ns), Relaxed);
-        let (main, cue) = counters.output_pairs(&self.physical);
-        if main.left != main.right {
-            write_routed_output(
-                endpoint,
-                output,
-                &self.physical,
-                counters,
-                monitor,
-                (main, cue),
-                std::convert::identity,
-            );
-            return;
-        }
-
-        // Only the initial route can be mono. Live edits require a supported stereo pair.
-        let (mix, scratch) = self.mono_mix.as_mut().expect("initial mono output mix");
-        write_routed_output(
+        write_output(
             endpoint,
-            scratch,
-            mix,
+            output,
+            &self.physical,
             counters,
             monitor,
-            (mix.pair, mix.cue_pair),
             std::convert::identity,
         );
-        output.fill(0.0);
-        for (dst, src) in output
-            .chunks_exact_mut(usize::from(self.physical.channels))
-            .zip(scratch.chunks_exact(usize::from(mix.channels)))
-        {
-            dst[usize::from(main.left)] = 0.5 * (src[0] + src[1]);
-            if let Some(cue) = cue {
-                dst[usize::from(cue.left)] = src[2];
-                dst[usize::from(cue.right)] = src[3];
-            }
-        }
     }
 }
 
@@ -89,20 +67,17 @@ fn f2062_mono_asio_route_switches_to_stereo_on_the_next_block() {
     );
     let (_, _, mut monitor) = monitor::connect();
     let counters = Counters::default();
-    let mut routing = Routing::new(
-        OutputConfig {
-            device_id: "asio:synthetic".into(),
-            device_name: "Synthetic ASIO".into(),
-            sample_rate: 48_000,
-            channels: 5,
-            pair: ChannelPair { left: 4, right: 4 },
-            cue_pair: Some(ChannelPair { left: 2, right: 3 }),
-            buffer_frames: Some(1),
-            latency_frames: Some(12),
-            sample_format: "ASIO".into(),
-        },
-        1,
-    );
+    let mut routing = Routing::new(OutputConfig {
+        device_id: "asio:synthetic".into(),
+        device_name: "Synthetic ASIO".into(),
+        sample_rate: 48_000,
+        channels: 5,
+        pair: ChannelPair { left: 4, right: 4 },
+        cue_pair: Some(ChannelPair { left: 2, right: 3 }),
+        buffer_frames: Some(1),
+        latency_frames: Some(12),
+        sample_format: "ASIO".into(),
+    });
     control
         .play_after_count_in(
             3,

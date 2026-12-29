@@ -496,26 +496,38 @@ impl Audio {
 
     /// Write canonical IEEE float32 WAV to an open writer. The caller owns publication and sync.
     pub fn write_wav_to(&self, mut output: impl Write, channels: u16) -> Result<(), MediaError> {
+        Self::write_wav_header(&mut output, self.sample_rate, self.frames.len(), channels)?;
+        self.write_wav_pcm(output, channels)
+    }
+
+    /// Begin a float WAV whose PCM is supplied in blocks.
+    pub fn write_wav_header(
+        mut output: impl Write,
+        rate: u32,
+        frames: usize,
+        channels: u16,
+    ) -> Result<(), MediaError> {
         if !matches!(channels, 1 | 2) {
             return Err(MediaError::UnsupportedWav("expected mono or stereo"));
         }
-        if self.sample_rate == 0 {
-            return Err(MediaError::InvalidSampleRate(self.sample_rate));
+        if rate == 0 {
+            return Err(MediaError::InvalidSampleRate(rate));
         }
-        let header = wav_header(
-            self.sample_rate,
-            self.frames.len(),
-            channels,
-            Encoding::Float32,
-        )?;
+        output.write_all(&wav_header(rate, frames, channels, Encoding::Float32)?)?;
+        Ok(())
+    }
+
+    /// Append one block of validated little-endian float PCM without a header.
+    pub fn write_wav_pcm(&self, mut output: impl Write, channels: u16) -> Result<(), MediaError> {
+        if !matches!(channels, 1 | 2) {
+            return Err(MediaError::UnsupportedWav("expected mono or stereo"));
+        }
         #[cfg(target_endian = "little")]
         if channels == 2 {
             self.validate()?;
-            output.write_all(&header)?;
             output.write_all(self.stereo_pcm_le())?;
             return Ok(());
         }
-        output.write_all(&header)?;
 
         let channels = usize::from(channels);
         let mut bytes = [0_u8; 64 * 1024];

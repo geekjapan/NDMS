@@ -126,8 +126,6 @@ pub(super) fn envelopes(ui: &mut Ui, controls: &mut Controls<'_>) {
             ] {
                 controls.number(ui, &format!("{prefix}{id}"), title);
             }
-            let exp = if index == 0 { "envexp" } else { "env2exp" };
-            controls.toggle(ui, exp, "Exponential");
         });
     }
 }

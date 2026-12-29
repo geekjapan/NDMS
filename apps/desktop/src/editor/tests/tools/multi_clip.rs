@@ -345,6 +345,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 .selected_notes
                 .extend(&roll.session.note_ids(clip).unwrap()[..3]);
         }
+        let selected = roll.editor.selected_notes.clone();
         roll.generate(tool, transform);
         assert!(roll.control("More…").1.is_empty());
         match tool {
@@ -365,10 +366,10 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         }
         assert!(roll.control("More…").1.is_empty());
         let replace = tool_preview(&roll).unwrap_or_else(|| panic!("{tool}: no Replace preview"));
-        assert!(roll.control("New seed").1.is_empty());
+        set_numeric(&mut roll, "Seed 1", 2.0);
         let rerolled = tool_preview(&roll);
         if matches!(tool, "Rhythm" | "Seed" | "Melodic Steps" | "Randomize") {
-            assert_ne!(rerolled.as_ref(), Some(&replace), "{tool}: New seed");
+            assert_ne!(rerolled.as_ref(), Some(&replace), "{tool}: seed 2");
         } else {
             assert_eq!(
                 rerolled.as_ref(),
@@ -402,11 +403,20 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
             let replace_notes = array(&replace["tracks"][track]["midiClips"][0]["notes"]);
             let add_notes = array(&add["tracks"][track]["midiClips"][0]["notes"]);
             assert_ne!(replace_notes, original, "{tool}, track {track}: Replace");
-            assert_eq!(
-                &add_notes[..original.len()],
-                original,
-                "{tool}, track {track}: Add"
-            );
+            // Nota 0.64.1 shortens the earlier note when Add retriggers its pitch.
+            let lengths = match tool {
+                "Arpeggiate" => [0.5, 0.06, 0.2],
+                "Ornament" => [0.125, 0.03, 0.1],
+                "Quantize" => [0.6, 0.06, if track == 0 { 0.12 } else { 0.07 }],
+                _ => [0.6, 0.06, 0.2],
+            };
+            for (index, length) in lengths.into_iter().enumerate() {
+                let mut updated = add_notes[index].clone();
+                close(&updated["length"], length);
+                updated["length"] = original[index]["length"].clone();
+                assert_eq!(updated, original[index], "{tool}, track {track}: Add");
+            }
+            assert_eq!(add_notes[3], original[3]);
             assert!(
                 replace_notes.contains(&original[3]),
                 "{tool}, track {track}: unselected note"
@@ -475,6 +485,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 "{tool}: Add would duplicate existing notes"
             );
         } else {
+            assert!(roll.editor.selected_notes.is_empty());
             roll.apply(&commands);
             assert_eq!(roll.session.document().manifest(), &add, "{tool}: Add");
             roll.undo();
@@ -483,6 +494,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 &before,
                 "{tool}: undo Add"
             );
+            roll.editor.selected_notes = selected.clone();
         }
 
         assert!(roll.control("More…").1.is_empty());
@@ -491,10 +503,12 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
         let (_, commands) = roll.control("Apply");
+        assert!(roll.editor.selected_notes.is_empty());
         roll.apply(&commands);
         assert_eq!(roll.session.document().manifest(), &replace, "{tool}");
         roll.undo();
         assert_eq!(roll.session.document().manifest(), &before, "{tool}");
+        roll.editor.selected_notes = selected;
 
         assert!(roll.control("More…").1.is_empty());
         assert!(roll.control("New seed").1.is_empty());
@@ -505,4 +519,49 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         assert_eq!(roll.session.document().manifest(), &before, "{tool}");
         assert!(!roll.session.can_undo());
     }
+}
+
+#[test]
+fn f1880_remove_out_of_scale_honours_scale_and_locks_and_undoes_linked_notes_together() {
+    use crate::settings::Shortcut::RollRemoveOutOfScale;
+    let mut roll = selected_roll_with(|manifest| {
+        manifest["tracks"][1]["midiClips"][0]["notes"][0]["pitch"] = json!(66);
+    });
+    let song = Song::read(&roll.session, &roll.assets);
+    let before = roll.session.document().manifest().clone();
+    let available = |r: &Roll| {
+        r.editor
+            .has_out_of_scale_notes(&r.session, &song, Some(r.selection))
+    };
+    let remove = |r: &mut Roll| {
+        r.editor
+            .roll_command(&r.session, &song, r.selection, RollRemoveOutOfScale)
+    };
+    assert!(!available(&roll));
+    assert!(remove(&mut roll).is_err());
+    roll.editor.scale.enabled = true;
+    let clip = roll
+        .session
+        .clip_id(roll.session.track_id(1).unwrap(), ClipKind::Midi, 0)
+        .unwrap();
+    assert_eq!(remove(&mut roll).unwrap().len(), 2);
+    roll.editor.multi_clip.locked.insert(clip);
+    assert!(available(&roll));
+    let edits = remove(&mut roll).unwrap();
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    for i in 0..2 {
+        assert_eq!(roll.notes(i).len(), 2);
+        assert_eq!(
+            roll.notes(i)[0],
+            before["tracks"][0]["midiClips"][i]["notes"][0]
+        );
+        assert_eq!(roll.notes(i)[1]["pitch"], 62);
+    }
+    let after = roll.session.document().manifest().clone();
+    assert_eq!(after["tracks"][1], before["tracks"][1]);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
 }

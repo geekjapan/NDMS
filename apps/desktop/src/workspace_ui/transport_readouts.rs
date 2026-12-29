@@ -16,7 +16,7 @@ pub(super) struct Clock {
     pub bpm: f64,
     pub meter: MeterMarker,
     pub meter_locked: bool,
-    scene_meter: Option<MeterMarker>,
+    pub(super) scene_meter: Option<MeterMarker>,
     seconds: f64,
 }
 
@@ -85,9 +85,9 @@ pub(super) fn position(
     };
     let name = language.text("Switch between bars and time");
     let value = format!("{text} {}", language.text(unit));
-    let label = digits(&value, 15.0).color(AMBER);
+    let label = digits(&value, 15.0).color(color(AMBER));
     let response = ui
-        .add_sized([117.0, 30.0], egui::Button::new(label).fill(CONTROL))
+        .add_sized([117.0, 30.0], egui::Button::new(label).fill(color(CONTROL)))
         .on_hover_text(name);
     let response = project_focus(ui, response);
     response.widget_info(|| {

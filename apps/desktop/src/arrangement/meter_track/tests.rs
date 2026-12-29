@@ -212,7 +212,13 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
     ui.app.editor_visible = true;
     ui.app.dispatch(Action::Seek(8.75), &ui.ctx);
     let reopened = ui.frame(vec![]);
-    let grids = click(&mut ui, at(&reopened, "Phrase"), PointerButton::Primary);
+    // Select the clip before returning to the second meter. A stopped lane click seeks.
+    let ruler = bounds(control(&reopened, "Seek using time ruler").1);
+    let point = pos2(ruler.left() + 3. * 48., at(&reopened, "Phrase").y);
+    click(&mut ui, point, PointerButton::Primary);
+    assert_eq!(ui.app.playback.beat, 3.);
+    ui.app.dispatch(Action::Seek(8.75), &ui.ctx);
+    let grids = ui.frame(vec![]);
     assert!(!paints_text(&grids, "Time signatures", SCREEN));
     assert_eq!(
         control(&grids, "Time signature numerator")
@@ -227,10 +233,10 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
         Some(8.)
     );
 
-    let accent_at = |x: f32, y: f32| {
+    let accent_at = |role, x: f32, y: f32| {
         paints(&grids, |shape, clip| {
             matches!(shape, Shape::LineSegment { points: [top, bottom], stroke }
-                if stroke.width == 2.0 && stroke.color == GRID
+                if stroke.width == 2.0 && stroke.color == grid_ink(role)
                     && (top.x - x).abs() < 0.05 && (bottom.x - x).abs() < 0.05
                     && top.y < y && bottom.y > y && clip.contains(pos2(x, y)))
         })
@@ -238,8 +244,13 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
     let ruler = bounds(control(&grids, "Seek using time ruler").1);
     let x = |beat: f32| ruler.left() + beat * 48.;
     let track_y = at(&grids, "Bus").y;
-    assert!(accent_at(x(8.5), track_y) && accent_at(x(10.), track_y));
-    assert!(!accent_at(x(7.5), track_y) && !accent_at(x(9.), track_y));
+    for (beat, accented) in [(7.5, false), (8.5, true), (9., false), (10., true)] {
+        assert_eq!(
+            accent_at("GridBar", x(beat), track_y),
+            accented,
+            "beat {beat}"
+        );
+    }
 
     let roll = grids
         .platform_output
@@ -271,9 +282,14 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
     let bar4 = bar_x("4");
     let beat_width = (bar3 - bar2) / 4.;
     assert!((bar4 - bar3 - 1.5 * beat_width).abs() < 0.05);
-    assert!(accent_at(bar3 + 0.5 * beat_width, roll.center().y));
-    assert!(accent_at(bar4 + 0.5 * beat_width, roll.center().y));
-    assert!(!accent_at(bar3 + beat_width, roll.center().y));
+    // Nota draws accents with GridBar in the arrangement and BorderStrong in the roll.
+    for (x, accented) in [
+        (bar3 + 0.5 * beat_width, true),
+        (bar4 + 0.5 * beat_width, true),
+        (bar3 + beat_width, false),
+    ] {
+        assert_eq!(accent_at("BorderStrong", x, roll.center().y), accented);
+    }
 }
 
 fn unmarked(numerator: u32, denominator: u32) -> Harness {
@@ -575,9 +591,9 @@ fn f0061_unmarked_songs_count_screen_bars_by_the_numerator() {
         assert_eq!(signature(&shown), (bar, f64::from(denominator), true));
         let ruler = bounds(control(&shown, "Seek using time ruler").1);
         let x = |beat: f32| ruler.left() + beat * 48.;
-        assert_grid_line(&shown, x(numerator as f32), GRID);
-        assert_grid_line(&shown, x(numerator as f32 - 1.), mix(CANVAS, GRID, 0.80));
-        assert_grid_line(&shown, x(0.5), mix(CANVAS, GRID, 0.55));
+        assert_grid_line(&shown, x(numerator as f32), "GridBar");
+        assert_grid_line(&shown, x(numerator as f32 - 1.), "GridBeat");
+        assert_grid_line(&shown, x(0.5), "GridSubBeat");
 
         let workspace = ui.workspace();
         assert_eq!(
@@ -637,9 +653,9 @@ fn f0061_automated_tempo_rules_unmarked_bars_at_their_written_length() {
     assert!((ruler_beat(&shown, "2") - 3.5).abs() < 0.01);
     assert!(paints_text(&shown, "2.2.50 bars", SCREEN));
     let ruler = bounds(control(&shown, "Seek using time ruler").1);
-    assert_grid_line(&shown, ruler.left() + 3.5 * 48., GRID);
-    assert_grid_line(&shown, ruler.left() + 3. * 48., mix(CANVAS, GRID, 0.80));
-    assert_grid_line(&shown, ruler.left() + 2.5 * 48., mix(CANVAS, GRID, 0.55));
+    assert_grid_line(&shown, ruler.left() + 3.5 * 48., "GridBar");
+    assert_grid_line(&shown, ruler.left() + 3. * 48., "GridBeat");
+    assert_grid_line(&shown, ruler.left() + 2.5 * 48., "GridSubBeat");
 }
 
 /// Only the numerator reaches Nota's arrangement and clip editors (Meter.cs 21-29,

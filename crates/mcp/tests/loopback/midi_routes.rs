@@ -63,13 +63,13 @@ fn mcp_midi_routes_require_scope_and_refuse_stale_devices_or_running_transport()
     )));
 
     let mut view = MidiRouteView {
-        selected_output: None,
-        allow_output_edit: false,
+        selected_outputs: Vec::new(),
         generation: session.stamp().generation,
         selected_inputs: vec![SelectedMidiInput {
             project_uid: "raw-private-hardware".into(),
             handle: 7,
-            available: true,
+            name: String::new(),
+            availability: ndms_mcp::MidiInputAvailability::Available,
         }],
         allow_input_edit: false,
         allow_role_edit: false,
@@ -184,8 +184,7 @@ fn mcp_output_roles_are_undoable_and_never_delete_a_followed_role() {
         McpServer::start_with_toolsets(0, Toolsets::parse("arrangement").unwrap()).unwrap();
     let client = Client(server.local_addr());
     let mut view = MidiRouteView {
-        selected_output: None,
-        allow_output_edit: false,
+        selected_outputs: Vec::new(),
         generation: session.stamp().generation,
         selected_inputs: Vec::new(),
         allow_input_edit: false,

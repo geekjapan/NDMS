@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    MixTarget, MixerError, NodeId,
+    EffectId, MixTarget, MixerError, NodeId, SourceLatency, SourceTiming,
     automation::{Automation, Control, ParameterLane, ParameterTarget},
     pan::PanLaw,
 };
@@ -28,6 +28,8 @@ pub(crate) struct Strip {
     pub kind: Kind,
     pub parent: Option<usize>,
     pub main: Option<usize>,
+    pub source_latency: SourceTiming,
+    pub latency: usize,
     pub return_bus: Option<usize>,
     pub mute: bool,
     pub solo: bool,
@@ -53,7 +55,8 @@ pub(crate) struct KeySpec {
 
 #[derive(Debug)]
 pub(crate) struct Insert {
-    pub slot: Option<usize>,
+    pub id: EffectId,
+    pub latency: usize,
     pub key: Option<KeySpec>,
     pub rack_keys: Vec<((usize, usize), KeySpec)>,
     pub lanes: Vec<ParameterLane>,
@@ -61,24 +64,44 @@ pub(crate) struct Insert {
 
 pub(crate) struct Manifest {
     pub strips: Vec<Strip>,
+    /// Ordinary routing compensates each live strip to this latency before its fader.
+    pub flat_latency: Option<usize>,
     pub law: PanLaw,
     pub cue_gain: f32,
 }
 
 impl Manifest {
-    pub fn read(doc: &Value, inserts: bool) -> Result<Self, MixerError> {
+    pub fn read(
+        doc: &Value,
+        inserts: bool,
+        mut source_latency: impl FnMut(usize) -> SourceTiming,
+        mut effect_latency: impl FnMut(EffectId) -> usize,
+    ) -> Result<Self, MixerError> {
         let tracks = list(doc, "tracks")?;
         let track_count = tracks.len();
         let mut strips = Vec::with_capacity(track_count + 1);
+        let mut main_routing = false;
+        let mut max_latency = 0;
+        let mut min_print = usize::MAX;
         for (index, node) in tracks.iter().enumerate() {
-            strips.push(Strip::read(
-                NodeId::Track(index),
-                node,
-                track_count,
-                inserts,
-            )?);
+            let mut strip = Strip::read(NodeId::Track(index), node, track_count, inserts)?;
+            main_routing |= !node["mainOutput"].is_null()
+                || matches!(strip.kind, Kind::Group | Kind::Return)
+                    && strip.sends.iter().any(|&gain| gain != 0.0);
+            if matches!(strip.kind, Kind::Audio | Kind::Instrument) {
+                strip.source_latency = source_latency(index);
+            }
+            strip.prepare_latency(&mut effect_latency)?;
+            max_latency = max_latency.max(strip.latency);
+            if let SourceLatency::Frozen(Some(frames)) = strip.source_latency.source {
+                min_print = min_print.min(frames);
+                main_routing |= frames > u16::MAX as usize;
+            }
+            strips.push(strip);
         }
+        main_routing |= min_print < max_latency;
         let mut master = Strip::read(NodeId::Master, &doc["master"], track_count, inserts)?;
+        master.prepare_latency(&mut effect_latency)?;
         master.volume.base = number(&doc["transport"], "masterVolume", 1.0)?;
         master.volume.curve = read_curve(doc, "masterVolumeAutomation")?;
         strips.push(master);
@@ -90,6 +113,7 @@ impl Manifest {
         };
         Ok(Self {
             strips,
+            flat_latency: (!main_routing).then_some(max_latency),
             law,
             cue_gain: number(&doc["mixer"], "cueVolume", 1.0)?.clamp(0.0, 2.0),
         })
@@ -97,6 +121,21 @@ impl Manifest {
 }
 
 impl Strip {
+    fn prepare_latency(
+        &mut self,
+        effect_latency: &mut impl FnMut(EffectId) -> usize,
+    ) -> Result<(), MixerError> {
+        self.latency = self.source_latency.frames();
+        for insert in &mut self.effects {
+            insert.latency = effect_latency(insert.id);
+            self.latency = self
+                .latency
+                .checked_add(insert.latency)
+                .ok_or(MixerError::LatencyOverflow)?;
+        }
+        Ok(())
+    }
+
     fn read(
         id: NodeId,
         node: &Value,
@@ -149,6 +188,8 @@ impl Strip {
             kind,
             parent,
             main,
+            source_latency: SourceLatency::Live(0).into(),
+            latency: 0,
             return_bus,
             mute: setting(node, "mute", false)?,
             solo: setting(node, "solo", false)?,
@@ -194,7 +235,11 @@ impl Strip {
             }
             if !setting(device, "bypassed", false)? {
                 strip.effects.push(Insert {
-                    slot: Some(index),
+                    id: EffectId {
+                        node: id,
+                        slot: Some(index),
+                    },
+                    latency: 0,
                     key: read_key(device, track_count)?,
                     rack_keys: Vec::new(),
                     lanes: Vec::new(),
@@ -267,7 +312,7 @@ impl Strip {
             let Some(insert) = strip
                 .effects
                 .iter_mut()
-                .find(|insert| insert.slot == Some(host))
+                .find(|insert| insert.id.slot == Some(host))
             else {
                 continue;
             };
@@ -295,7 +340,11 @@ impl Strip {
                 return unsupported(format!("{id:?} sidechain needs an insert processor"));
             }
             strip.effects = vec![Insert {
-                slot: None,
+                id: EffectId {
+                    node: id,
+                    slot: None,
+                },
+                latency: 0,
                 key,
                 rack_keys: Vec::new(),
                 lanes: Vec::new(),
@@ -358,7 +407,7 @@ impl Strip {
                     if let Some(effect) = self
                         .effects
                         .iter_mut()
-                        .find(|effect| effect.slot == Some(slot))
+                        .find(|effect| effect.id.slot == Some(slot))
                     {
                         let parameter = if target == 2 {
                             let index = setting(lane, "paramIndex", -1)?;

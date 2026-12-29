@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use eframe::egui::{self, RichText, Ui};
-use ndms_export::{ExportFormat, ExportOptions, one_bar_tail_end};
+use ndms_export::{ExportFormat, ExportOptions, StemDestination, StemRouting};
 use ndms_transport::{MeterMap, TempoMap};
 
 use crate::settings::Translation;
@@ -21,11 +21,14 @@ enum RangeMode {
 
 pub(crate) struct ExportForm {
     pub(super) draft: ExportDraft,
+    new_folder: String,
+    has_groups: bool,
     range: RangeMode,
     custom_start: String,
     custom_end: String,
     loop_beats: (f64, f64),
     full_end: f64,
+    pub(super) tail_beats: f64,
     meter: MeterMap,
     tempo: TempoMap,
 }
@@ -34,13 +37,24 @@ impl ExportDraft {
     pub(crate) fn options_at(&self, tempo: &TempoMap) -> ExportOptions {
         let mut options = self.options.clone();
         if let Some(beats) = self.beats {
+            // A submitted beat range includes the release. Round its total duration only once.
             options.range = Some(frame_range(tempo, options.sample_rate, beats));
+            options.one_bar_tail = false;
         }
         options
     }
 }
 
 impl ExportForm {
+    pub(crate) fn open(workspace: &Workspace, playback: &crate::playback::Playback) -> Self {
+        let mut form = Self::new(workspace);
+        if let Some(meter) = super::transport_readouts::Clock::read(workspace, playback).scene_meter
+        {
+            form.tail_beats = f64::from(meter.numerator);
+        }
+        form
+    }
+
     pub(crate) fn new(workspace: &Workspace) -> Self {
         let transport = &workspace.session.document().manifest()["transport"];
         let meter = workspace.song.bars.clone();
@@ -50,19 +64,35 @@ impl ExportForm {
             .filter(|&(start, end)| {
                 start.is_finite() && end.is_finite() && start >= 0.0 && end > start
             })
-            .unwrap_or_else(|| (0.0, meter.beat_at_bar(4)));
+            // MainWindow.Files.cs uses the first 16 beats for an unset loop.
+            .unwrap_or((0.0, 16.0));
         Self {
             draft: ExportDraft {
                 mode: files::ExportMode::Mix,
-                options: ExportOptions::default(),
+                options: ExportOptions {
+                    format: ExportFormat::Wav24,
+                    one_bar_tail: true,
+                    stem_destination: StemDestination::ExistingFolder,
+                    ..Default::default()
+                },
                 beats: None,
-                stems_folder: format!("{} stems", workspace.title()),
+                stems_folder: String::new(),
             },
+            new_folder: format!("{} stems", workspace.title()),
+            has_groups: crate::song::array(&workspace.session.document().manifest()["tracks"])
+                .iter()
+                .any(|track| track["type"] == 3),
             range: RangeMode::Loop,
             custom_start: position_text(&meter, loop_beats.0),
             custom_end: position_text(&meter, loop_beats.1),
             loop_beats,
-            full_end: workspace.end_beat(),
+            // Playback duration also includes the renderer's estimated effect tails.
+            full_end: workspace.song.end_beat,
+            // ExportWindow snapshots the transport numerator when the dialog opens.
+            tail_beats: transport["timeSigNumerator"]
+                .as_i64()
+                .unwrap_or(4)
+                .clamp(1, 32) as f64,
             meter,
             tempo: workspace.song.tempo.clone(),
         }
@@ -71,6 +101,13 @@ impl ExportForm {
     pub(super) fn show(&mut self, ui: &mut Ui, translation: &Translation) -> Option<bool> {
         let draft = &mut self.draft;
         let tr = |s: &'static str| translation.text(s);
+        let label = |english: &'static str, japanese: &'static str| {
+            if translation.uses_japanese() {
+                japanese
+            } else {
+                tr(english)
+            }
+        };
         let formats = [
             (ExportFormat::WavF32, "WAV 32-bit float"),
             (ExportFormat::Wav24, "WAV 24-bit PCM"),
@@ -90,7 +127,7 @@ impl ExportForm {
         let format = formats
             .iter()
             .find(|(format, _)| *format == options.format)
-            .map_or("WAV 32-bit float", |(_, label)| *label);
+            .map_or("WAV 24-bit PCM", |(_, label)| *label);
         egui::Grid::new("export-settings")
             .num_columns(2)
             .spacing([16.0, 9.0])
@@ -160,13 +197,45 @@ impl ExportForm {
                     ui.end_row();
                 }
                 if draft.mode == files::ExportMode::Stems {
-                    let label = ui.label(secondary(tr("New folder name")));
-                    crate::theme::text_edit(
-                        ui,
-                        egui::TextEdit::singleline(&mut draft.stems_folder).desired_width(208.0),
-                    )
-                    .labelled_by(label.id);
+                    ui.label(secondary(label("Folder", "保存先")));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut options.stem_destination,
+                            StemDestination::ExistingFolder,
+                            label("Selected folder", "選択したフォルダー"),
+                        );
+                        ui.selectable_value(
+                            &mut options.stem_destination,
+                            StemDestination::NewFolder,
+                            label("New subfolder", "新規サブフォルダー"),
+                        );
+                    });
                     ui.end_row();
+                    if options.stem_destination == StemDestination::NewFolder {
+                        let name = ui.label(secondary(tr("New folder name")));
+                        text_edit(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.new_folder).desired_width(208.0),
+                        )
+                        .labelled_by(name.id);
+                        ui.end_row();
+                    }
+                    if self.has_groups {
+                        ui.label(secondary(label("Group routing", "グループ経路")));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut options.stem_routing,
+                                StemRouting::Nota,
+                                "Nota 0.64.1",
+                            );
+                            ui.selectable_value(
+                                &mut options.stem_routing,
+                                StemRouting::GroupMix,
+                                label("Include members", "メンバーを含める"),
+                            );
+                        });
+                        ui.end_row();
+                    }
                 }
                 ui.label(secondary(tr("Range")));
                 ui.horizontal(|ui| {
@@ -192,6 +261,15 @@ impl ExportForm {
                     }
                 }
             });
+        if draft.mode == files::ExportMode::Stems
+            && self.has_groups
+            && options.stem_routing == StemRouting::Nota
+        {
+            ui.label(secondary(label(
+                "Nota mutes groups and members in separate passes. Both can be silent.",
+                "Nota はグループとメンバーを交互にミュートするため、両方とも無音になることがあります。",
+            )));
+        }
         ui.separator();
         ui.checkbox(&mut options.normalize, tr("Normalize to −1 dBTP"));
         ui.checkbox(&mut options.one_bar_tail, tr("Add a one-bar tail"));
@@ -212,8 +290,8 @@ impl ExportForm {
             )));
         }
         let rate = options.sample_rate;
-        let valid_range = if let Some((start, end)) = beats
-            && (end > start || self.range == RangeMode::Full)
+        let output_beats = if let Some((start, end)) = beats
+            && end > start
         {
             let frames = frame_range(&self.tempo, rate, (start, end));
             let seconds = frames.end.saturating_sub(frames.start) as f64 / f64::from(rate);
@@ -222,12 +300,13 @@ impl ExportForm {
                 position_text(&self.meter, start),
                 position_text(&self.meter, end),
             )));
-            let output_end = if options.one_bar_tail {
-                one_bar_tail_end(&self.tempo, &self.meter, frames.end, rate)
+            let end = if options.one_bar_tail {
+                end + self.tail_beats
             } else {
-                frames.end
+                end
             };
-            let frames = output_end.saturating_sub(frames.start);
+            let output = frame_range(&self.tempo, rate, (start, end));
+            let frames = output.end - output.start;
             let seconds = frames as f64 / f64::from(rate);
             let megabytes = estimated_bytes(options, frames) / 1_000_000.0;
             let file_label = if draft.mode == files::ExportMode::Stems {
@@ -239,7 +318,7 @@ impl ExportForm {
                 "{} · {seconds:.1} s · ≈ {megabytes:.2} MB · {file_label}",
                 tr("Estimated output"),
             )));
-            frames > 0
+            Some((start, end))
         } else {
             let error = if beats.is_none() {
                 tr("Enter a valid bar and beat.")
@@ -247,26 +326,28 @@ impl ExportForm {
                 tr("End must be after start.")
             };
             ui.label(RichText::new(error).color(DANGER));
-            false
+            None
         };
-        let valid_name =
-            draft.mode == files::ExportMode::Mix || files::valid_folder_name(&draft.stems_folder);
+        let create_folder = draft.mode == files::ExportMode::Stems
+            && options.stem_destination == StemDestination::NewFolder;
+        let valid_name = !create_folder || files::valid_folder_name(&self.new_folder);
         ui.add_space(7.0);
         ui.horizontal(|ui| {
             if ui.add(quiet_button(tr("Cancel"))).clicked() {
                 Some(false)
             } else if ui
                 .add_enabled(
-                    valid_range && valid_name,
+                    output_beats.is_some() && valid_name,
                     primary_button(tr("Choose destination…")),
                 )
                 .on_disabled_hover_text(tr("Enter a valid range and folder name."))
                 .clicked()
             {
-                draft.beats = if self.range == RangeMode::Full {
-                    None
+                draft.beats = output_beats;
+                draft.stems_folder = if create_folder {
+                    self.new_folder.clone()
                 } else {
-                    beats
+                    String::new()
                 };
                 Some(true)
             } else {
@@ -278,7 +359,10 @@ impl ExportForm {
 }
 
 fn frame_range(tempo: &TempoMap, rate: u32, (start, end): (f64, f64)) -> Range<u64> {
-    tempo.beat_to_frame(start, rate)..tempo.beat_to_frame(end, rate)
+    // AudioExporter.FramesFor rounds the duration once, independently of the seek.
+    let first = tempo.beat_to_frame(start, rate);
+    let frames = ((tempo.seconds_at(end) - tempo.seconds_at(start)) * f64::from(rate)).ceil();
+    first..first.saturating_add(frames as u64)
 }
 
 fn position_text(meter: &MeterMap, position: f64) -> String {

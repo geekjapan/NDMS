@@ -61,7 +61,7 @@ impl Panel {
     }
 
     pub(super) fn pick(&mut self, section: Section) {
-        if section.envelope() {
+        if section.envelope() || section == Section::Adsr {
             self.passing = Some(section);
         } else {
             self.passing = None;
@@ -69,8 +69,15 @@ impl Panel {
         }
     }
 
-    pub(super) fn envelope(&mut self, on: bool) {
-        self.passing = on.then_some(Section::EnvelopePoints);
+    pub(super) fn adsr_selected(self) -> bool {
+        self.shown && self.passing.unwrap_or(self.picked) == Section::Adsr
+    }
+
+    pub(super) fn lead(&mut self, section: Option<Section>) {
+        if self.picked == Section::Adsr {
+            self.picked = Section::Clip;
+        }
+        self.passing = section;
     }
 }
 

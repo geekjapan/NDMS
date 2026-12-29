@@ -131,7 +131,7 @@ fn shift_toggle_additive_marquee_and_primary_select_all_follow_grid_focus() {
     let mut roll = Roll::new();
     let [first, second, third] = roll.notes();
     let centers = |roll: &mut Roll| {
-        roll.rects(AMBER)
+        roll.rects(themed(AMBER))
             .into_iter()
             .map(|rect| rect.center())
             .collect::<Vec<_>>()
@@ -203,7 +203,7 @@ fn group_drag_previews_without_writing_and_commits_bounded_offsets_in_one_undo()
     for note in [first, second, third] {
         let expected = note.translate(shift);
         assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-            Shape::Rect(rect) if rect.fill == AMBER_WELL
+            Shape::Rect(rect) if rect.fill == themed(AMBER_WELL)
                 && rect.rect.min.distance(expected.min) < 0.01
                 && rect.rect.max.distance(expected.max) < 0.01
         )));
@@ -239,18 +239,18 @@ fn cancelled_drag_preserves_selection_and_deleted_notes_invalidate_active_gestur
     assert!(roll.frame(vec![Event::PointerMoved(finish)]).1.is_empty());
     assert!(roll.key(Key::Escape, Modifiers::NONE).is_empty());
     assert!(roll.button(finish, false, Modifiers::NONE).is_empty());
-    assert_eq!(roll.rects(AMBER).len(), 2);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 2);
     assert!(!roll.session.can_undo());
 
     roll.button(start, true, Modifiers::NONE);
     roll.frame(vec![Event::PointerMoved(finish)]);
     roll.apply(&[Command::DeleteNote { note: ids[0] }]);
     assert!(roll.button(finish, false, Modifiers::NONE).is_empty());
-    assert_eq!(roll.rects(AMBER).len(), 1);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 1);
     let nudged = roll.key(Key::ArrowRight, Modifiers::NONE);
     assert!(matches!(&nudged[..], [Command::MoveNote { note, .. }] if *note == ids[1]));
 
-    let start = roll.rects(AMBER)[0].center();
+    let start = roll.rects(themed(AMBER))[0].center();
     roll.button(start, true, Modifiers::NONE);
     roll.frame(vec![Event::PointerMoved(finish)]);
     assert!(roll.frame(vec![Event::PointerGone]).1.is_empty());
@@ -271,7 +271,7 @@ fn trimmed_group_never_moves_in_the_opposite_direction_or_jumps_to_a_boundary() 
     let [_, second, _] = roll.notes();
     roll.click(second.center(), Modifiers::NONE);
     roll.key(Key::A, Modifiers::COMMAND);
-    assert_eq!(roll.rects(AMBER).len(), 3);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 3);
     assert!(roll.key(Key::ArrowLeft, Modifiers::NONE).is_empty());
     assert!(roll.key(Key::ArrowRight, Modifiers::NONE).is_empty());
     let start = second.center();
@@ -381,7 +381,7 @@ fn horizontal_nudge_and_delete_edit_the_selection_in_one_undo_each() {
     let delete = roll.key(Key::Delete, Modifiers::NONE);
     roll.apply(&delete);
     assert_eq!(roll.ids().len(), 1);
-    assert!(roll.rects(AMBER).is_empty());
+    assert!(roll.rects(themed(AMBER)).is_empty());
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.session.document().manifest(), &before);
     assert!(!roll.session.can_undo());
@@ -495,7 +495,7 @@ fn group_duplicate_button_and_shortcuts_select_copies_and_commit_once() {
             notes.extend([late, early]);
         }
         assert_eq!(roll.session.document().manifest(), &expected);
-        assert_eq!(roll.rects(AMBER).len(), 2);
+        assert_eq!(roll.rects(themed(AMBER)).len(), 2);
         assert_eq!(
             roll.key(Key::ArrowUp, Modifiers::SHIFT),
             [
@@ -518,7 +518,7 @@ fn group_duplicate_button_and_shortcuts_select_copies_and_commit_once() {
             }]
         );
         assert!(roll.key(Key::Escape, Modifiers::NONE).is_empty());
-        assert!(roll.rects(AMBER).is_empty());
+        assert!(roll.rects(themed(AMBER)).is_empty());
         roll.session.undo(roll.session.stamp()).unwrap();
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
@@ -556,7 +556,7 @@ fn group_duplicate_rejects_the_entire_batch_on_linked_collision_or_clip_end() {
         let before = roll.session.document().manifest().clone();
         assert!(roll.key(Key::D, Modifiers::COMMAND).is_empty());
         feedback(roll, message);
-        assert_eq!(roll.rects(AMBER).len(), 2);
+        assert_eq!(roll.rects(themed(AMBER)).len(), 2);
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
     }
@@ -674,11 +674,11 @@ fn wheel_preserves_the_selection_and_undo_groups_live_changes_until_idle() {
     roll.wheel(first, vec2(0., 50.), Modifiers::SHIFT);
     let adjusted = [104. / 127., 78. / 127., 0.7];
     assert_eq!(roll.velocities(), adjusted);
-    assert_eq!(roll.rects(AMBER).len(), 2);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 2);
     roll.tick += 37;
     roll.wheel(third, vec2(0., -50.), Modifiers::SHIFT);
     assert_eq!(roll.velocities(), [104. / 127., 78. / 127., 88. / 127.]);
-    assert_eq!(roll.rects(AMBER).len(), 2);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 2);
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.velocities(), adjusted);
     roll.session.undo(roll.session.stamp()).unwrap();
@@ -846,4 +846,43 @@ fn f0495_wheel_speed_persists_off_fractional_and_double_steps() {
             assert_eq!(roll.velocities(), [0.8, 0.6, 0.7]);
         }
     }
+}
+
+#[test]
+fn f2043_roll_remap_moves_only_selected_notes_and_reloads_both_bindings() {
+    let mut roll = Roll::new();
+    let chord = |key| egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, key);
+    let prefs: crate::settings::Preferences = serde_json::from_value(json!({
+        "shortcuts": {"roll.transposeUp": chord(Key::K)},
+        "alternate_shortcuts": {"roll.transposeUp": chord(Key::J)}
+    }))
+    .unwrap();
+    let reloaded = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+    editor_keys::install(&roll.ctx, &reloaded);
+    let [first, second, _] = roll.notes();
+    let initial = roll.session.document().manifest().clone();
+    let mods = Modifiers::COMMAND | Modifiers::ALT;
+    assert!(roll.key(Key::K, mods).is_empty());
+    roll.click(first.center(), Modifiers::NONE);
+    roll.click(second.center(), Modifiers::SHIFT);
+    assert!(roll.key(Key::ArrowUp, Modifiers::NONE).is_empty());
+    let edits = roll.key(Key::K, mods);
+    assert_eq!(edits.len(), 2);
+    assert_eq!(roll.key(Key::J, mods), edits);
+    roll.apply(&edits);
+    let after = roll.session.document().manifest().clone();
+    for clip in 0..2 {
+        let notes = &after["tracks"][0]["midiClips"][clip]["notes"];
+        assert_eq!(notes[0]["pitch"], 61);
+        assert_eq!(notes[1]["pitch"], 59);
+        assert_eq!(notes[2]["pitch"], 61);
+        assert_eq!(
+            notes[0]["mpe"],
+            initial["tracks"][0]["midiClips"][clip]["notes"][0]["mpe"]
+        );
+    }
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &initial);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
 }

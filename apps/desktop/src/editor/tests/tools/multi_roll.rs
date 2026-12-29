@@ -845,7 +845,7 @@ fn track_mode_edits_the_whole_track_and_external_references_are_read_only() {
     roll.editor.reference_clips = std::mem::take(&mut roll.editor.tool_clips);
     let song = Song::read(&roll.session, &roll.assets);
     let own = track_color(song.tracks[0].color).gamma_multiply(0.8);
-    let ghost = mix(WELL, track_color(song.tracks[1].color), 0.25);
+    let ghost = mix(themed(WELL), track_color(song.tracks[1].color), 0.25);
     let painted = |output: &egui::FullOutput, fill| {
         output
             .shapes
@@ -1499,7 +1499,9 @@ fn expression_lane(roll: &mut Roll, name: &str) -> Rect {
         .into_iter()
         .find_map(|s| match s.shape {
             Shape::Rect(r)
-                if r.fill == WELL && r.rect.top() > canvas.bottom() && r.rect.height() > 15. =>
+                if r.fill == themed(WELL)
+                    && r.rect.top() > canvas.bottom()
+                    && r.rect.height() > 15. =>
             {
                 Some(r.rect)
             }
@@ -2315,6 +2317,65 @@ fn f0495_command_drag_copies_linked_expression_or_crosses_a_clip_seam() {
 }
 
 #[test]
+fn f0495_save_shortcut_settles_a_fresh_paste_before_the_project_snapshot() {
+    let mut roll = selected_roll(false, false);
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest()["tracks"].clone();
+    let at_note = at(canvas, 5.75, 62);
+    assert!(roll.click(at_note, Modifiers::NONE).is_empty());
+    assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+    let paste = key(&mut roll, Key::V, Modifiers::COMMAND);
+    roll.apply(&paste);
+    assert_eq!(roll.notes(0).len(), 3);
+    let placed = roll.ids(0)[2];
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Placement.nota");
+    let ctx = roll.ctx;
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(roll.session.document().clone(), &ctx);
+    let workspace = app.workspace.as_mut().unwrap();
+    workspace.session = roll.session;
+    workspace.editor = roll.editor;
+    let modifiers = Modifiers::COMMAND;
+    let mut input = egui::RawInput {
+        modifiers,
+        events: [true, false]
+            .map(|pressed| Event::Key {
+                key: Key::S,
+                physical_key: Some(Key::S),
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .into(),
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    let mut actions = Vec::new();
+    let _ = ctx.run(input, |ctx| app.shortcuts(ctx, &mut actions));
+    assert!(matches!(actions.as_slice(), [crate::Action::Save]));
+    crate::files::TEST_DESTINATION.with_borrow_mut(|dest| *dest = Some(path.clone()));
+    app.dispatch(actions.pop().unwrap(), &ctx);
+    assert_eq!(app.path(), Some(path.as_path()));
+    let saved = crate::ProjectDocument::open(&path).unwrap();
+    assert_eq!(saved.manifest()["tracks"], before);
+    assert!(!app.dirty());
+    let workspace = app.workspace.as_mut().unwrap();
+    assert!(
+        workspace
+            .editor
+            .settle_note_placement(workspace.session.stamp())
+            .is_empty()
+    );
+    assert!(workspace.editor.selected_notes.contains(&placed));
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert!(app.dirty());
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert!(!app.dirty());
+}
+
+#[test]
 fn f0495_placed_notes_cover_only_their_owner_when_released_or_saved() {
     for save in [false, true] {
         let mut roll = selected_roll(false, false);
@@ -2613,6 +2674,81 @@ fn f0138_q_does_not_erase_an_unselected_note_when_the_selection_is_released() {
     }
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn f0138_palette_quantize_settles_paste_once_and_rejects_stale_actions() {
+    use crate::{Action, Desktop, settings::Shortcut};
+    for (original, needs_move) in [(2.69, true), (2.75, false)] {
+        let mut roll = Roll::with_note_fixture(false, |notes| {
+            notes[2]["start"] = json!(original);
+        });
+        roll.click(roll.at(2.9, 62), Modifiers::NONE);
+        assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+        let paste = key(&mut roll, Key::V, Modifiers::COMMAND);
+        roll.apply(&paste);
+        let stacked = roll.session.document().manifest().clone();
+        let copy = roll.ids(0)[3];
+        let clip = roll
+            .session
+            .clip_id(roll.selection.track, ClipKind::Midi, 0)
+            .unwrap();
+        let ctx = roll.ctx;
+        let mut app = Desktop::empty(None, vec![]);
+        app.replace(roll.session.document().clone(), &ctx);
+        let ws = app.workspace.as_mut().unwrap();
+        ws.session = roll.session;
+        ws.editor = roll.editor;
+        ws.refresh();
+        ws.arrangement.selection = Some(roll.selection);
+        let stamp = ws.session.stamp();
+        let mut stale = stamp;
+        stale.revision -= 1;
+        let request = app
+            .command_action(Shortcut::RollQuantize, &ctx, egui::ViewportId::ROOT)
+            .unwrap();
+        assert!(matches!(&request, Action::RollCommand(s, c, _) if *s == stamp && *c == clip));
+        app.dispatch(
+            Action::RollCommand(stale, clip, Shortcut::RollQuantize),
+            &ctx,
+        );
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        app.dispatch(request, &ctx);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().session.stamp().revision,
+            stamp.revision + if needs_move { 2 } else { 1 }
+        );
+        let check = |app: &Desktop, expected| {
+            let ws = app.workspace.as_ref().unwrap();
+            let notes = ws.session.note_ids(clip).unwrap();
+            assert_eq!(notes.len(), 3);
+            assert_eq!(notes[2], copy);
+            close(
+                &ws.session.document().manifest()["tracks"][0]["midiClips"][0]["notes"][2]["start"],
+                expected,
+            );
+        };
+        check(&app, 2.75);
+        if needs_move {
+            app.dispatch(Action::Undo, &ctx);
+            check(&app, original);
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &stacked
+        );
+        app.dispatch(Action::Redo, &ctx);
+        if needs_move {
+            app.dispatch(Action::Redo, &ctx);
+        }
+        check(&app, 2.75);
+    }
 }
 
 #[test]

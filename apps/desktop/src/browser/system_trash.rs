@@ -43,7 +43,7 @@ impl Item {
                 let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
                 let (file, current) = directory.open_file_with_identity(name)?;
                 if *identity != current {
-                    return Err(io::Error::other("Preset copy changed before the move."));
+                    return Err(io::Error::other("Preset file changed before the move."));
                 }
                 Ok((path, file))
             }
@@ -86,31 +86,19 @@ impl SystemTrash {
         self.start(Item::Project(target))
     }
 
-    pub(super) fn send_preset_copy(
+    pub(super) fn start_preset(
         &mut self,
         settings: &Path,
         preset: &super::presets::Preset,
     ) -> Result<(), String> {
-        let create_copy = || -> io::Result<Item> {
-            let folder = settings.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            let directory = ndms_scripts::LibraryDirectory::open(folder, false)?;
-            let copy = directory.stage_with(|file| {
-                serde_json::to_writer_pretty(file, preset)?;
-                Ok(())
-            })?;
-            let identity = copy.file_identity()?;
-            let name = format!(
-                "NDMS-Preset-{}.json",
-                chrono::Utc::now().format("%Y%m%d-%H%M%S-%f")
-            );
-            copy.publish_new(&name)?;
-            Ok(Item::Preset {
-                path: folder.join(name),
-                directory,
-                identity,
-            })
-        };
-        self.start(create_copy().map_err(|e| e.to_string())?)
+        let (directory, name, identity) = preset
+            .checked_preset_file(settings, true)
+            .map_err(|e| e.to_string())?;
+        self.start(Item::Preset {
+            path: directory.path().join(name),
+            directory,
+            identity,
+        })
     }
 
     fn start(&mut self, item: Item) -> Result<(), String> {
@@ -141,8 +129,8 @@ impl SystemTrash {
                 if matches!(item, Item::Preset { .. }) {
                     return match remaining {
                         Err(e) if e.kind() == io::ErrorKind::NotFound && accepted =>
-                            Ok("Copy sent to System Trash. Restore the preset from Preset Trash.".into()),
-                        Ok(_) => Err(format!("Preset saved in Preset Trash. System Trash unavailable. Copy retained at {}.", path.display())),
+                            Ok("Preset file moved to System Trash. Restore the preset from Preset Trash.".into()),
+                        Ok(_) => Err(format!("System Trash unavailable. Restore from Preset Trash. Preset file retained at {}.", path.display())),
                         _ => Err("Move unconfirmed. Restore the preset from Preset Trash.".into()),
                     };
                 }

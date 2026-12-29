@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::Duration;
-
 use eframe::egui::{self, Button, Id, Ui};
-use ndms_engine::RackAddress;
 use ndms_racks::{RackKind, RackReadback};
 use ndms_session::{DeviceId, FactoryKitDestination, ProjectSession, RackEdit, Stamp, TrackId};
 
@@ -106,13 +103,7 @@ pub(in crate::devices_editor::racks) fn show(
     dock: Option<DockControls>,
     open: &mut Option<ChildOpen>,
 ) {
-    let address = outer_chain.map_or(RackAddress::Instrument, RackAddress::Drum);
-    let readback = edit
-        .meters
-        .and_then(|meters| meters.rack(edit.session, edit.track, address));
-    if readback.is_some() {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-    }
+    let readback = edit.readback(ui);
     let state_id =
         ui.make_persistent_id(("drum-rack", edit.stamp.generation, edit.rack, outer_chain));
     let mut selection = ui
@@ -452,21 +443,32 @@ fn pad_grid(
                             super::RackPlacement::Chain,
                         );
                         edit.browser_drop(ui, response.rect, rack.controls.kind, placement);
-                    }
-                    if edit.outer_chain.is_none()
-                        && chain.is_none_or(|index| {
-                            let pad = &rack.chains[index].controls;
-                            !pad.has_instrument || pad.instrument == 1
-                        })
-                    {
-                        crate::browser::ClipSample::drop_on(
-                            ui,
-                            response.rect,
-                            ndms_session::PreparedSampleTarget::RackInsert {
-                                rack: edit.rack,
-                                drum_pad: Some(pitch),
-                            },
-                        );
+                        if crate::browser::device_drop::unfrozen_track_node(
+                            edit.session,
+                            edit.track,
+                        )
+                        .is_some()
+                        {
+                            let target = match edit.outer_chain {
+                                Some(outer_chain) => {
+                                    ndms_session::PreparedSampleTarget::NestedDrumPad {
+                                        rack: edit.rack,
+                                        outer_chain,
+                                        note: pitch,
+                                    }
+                                }
+                                None => ndms_session::PreparedSampleTarget::RackInsert {
+                                    rack: edit.rack,
+                                    drum_pad: Some(pitch),
+                                },
+                            };
+                            crate::card_actions::rack_sample::drop_on(
+                                ui,
+                                response.rect,
+                                edit.stamp,
+                                target,
+                            );
+                        }
                     }
                     if response.clicked() {
                         response.request_focus();

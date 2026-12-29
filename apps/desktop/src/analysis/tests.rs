@@ -91,6 +91,42 @@ fn compressed_calibration_uses_the_same_analysis_input() {
 }
 
 #[test]
+fn standalone_stems_use_the_same_duration_limit_before_model_loading() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("standalone.wav");
+    for frames in [4_799, 48_000 * 600, 48_000 * 600 + 1] {
+        let mut file = fs::File::create(&path).unwrap();
+        Audio::write_wav_header(&mut file, 48_000, frames, 2).unwrap();
+        file.set_len(44 + frames as u64 * 8).unwrap();
+        drop(file);
+        let cancel = Cancellation::default();
+        let result = jobs::run(
+            Operation::Separation,
+            &path,
+            &[],
+            Some(scratch.path()),
+            &mut Job {
+                cancellation: &cancel,
+                progress: &mut |p| {
+                    if p.completed > 0 && frames >= 48_000 * 600 {
+                        cancel.cancel();
+                    }
+                },
+            },
+        );
+        match frames {
+            4_799 => assert!(
+                matches!(result, Err(AnalysisError::Audio(message)) if message.contains("short"))
+            ),
+            28_800_000 => assert!(matches!(result, Err(AnalysisError::Cancelled))),
+            _ => assert!(
+                matches!(result,Err(AnalysisError::Audio(message)) if message.contains("10 minutes"))
+            ),
+        }
+    }
+}
+
+#[test]
 fn incomplete_assets_and_cancelled_audio_do_not_enable_inference() {
     let scratch = tempfile::tempdir().unwrap();
     fs::write(scratch.path().join(Model::BasicPitch.pin().name), b"broken").unwrap();
@@ -272,22 +308,15 @@ fn real_pinned_models_create_editable_projects_and_leave_originals_intact() {
     let Output::Stems(stems) = &separation else {
         panic!("expected stereo stems")
     };
-    assert!(stems.tracks.iter().all(|stem| {
-        stem.sample_rate == original_audio.sample_rate
-            && stem.frames.len() == original_audio.frames.len()
-            && stem
-                .frames
-                .iter()
-                .flatten()
-                .all(|sample| sample.is_finite())
-    }));
-    assert!(
-        stems
-            .tracks
-            .iter()
-            .flat_map(|stem| stem.frames.iter().flatten())
-            .any(|sample| sample.abs() > 1.0e-4)
-    );
+    let mut audible = false;
+    for asset in stems.iter() {
+        let stem = Audio::read(asset.path()).unwrap();
+        assert_eq!(stem.sample_rate, original_audio.sample_rate);
+        assert_eq!(stem.frames.len(), original_audio.frames.len());
+        assert!(stem.frames.iter().flatten().all(|s| s.is_finite()));
+        audible |= stem.frames.iter().flatten().any(|s| s.abs() > 1e-4);
+    }
+    assert!(audible);
     let stem_project = scratch.path().join("stems.nota");
     jobs::save(&separation, &stem_project, &cancellation).unwrap();
     let stem_document = ndms_project::ProjectDocument::open(&stem_project).unwrap();

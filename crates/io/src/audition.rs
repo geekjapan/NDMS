@@ -10,9 +10,26 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 pub(crate) type Frames = Arc<dyn AsRef<[[f32; 2]]> + Send + Sync>;
 
+mod stream;
+pub use stream::PreviewStream;
+
+enum Source {
+    Memory(Frames),
+    Stream(Box<PreviewStream>),
+}
+
+impl Source {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Memory(frames) => frames.as_ref().as_ref().len() as u64,
+            Self::Stream(stream) => stream.len,
+        }
+    }
+}
+
 struct Voice {
     id: u64,
-    samples: Frames,
+    samples: Source,
     sample_rate: u32,
     player: Option<Arc<PlayerState>>,
 }
@@ -38,9 +55,16 @@ pub struct SamplePreview {
     id: u64,
     sample_rate: u32,
     last_frame: u64,
+    reader: Option<Arc<stream::Reader>>,
 }
 
 impl SamplePreview {
+    pub fn read_failed(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(|reader| reader.failed.load(Ordering::Acquire))
+    }
+
     /// Read up to 2048 recent mono frames of this preview after resampling and
     /// gain, before mixing with the project. Returns the output sample rate.
     pub fn read_scope(&self, output: &mut [f32]) -> Option<u32> {
@@ -100,6 +124,9 @@ impl SamplePreview {
 
 impl Drop for SamplePreview {
     fn drop(&mut self) {
+        if let Some(reader) = &self.reader {
+            reader.cancelled.store(true, Ordering::Release);
+        }
         let _ = self
             .active
             .compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Relaxed);
@@ -148,7 +175,7 @@ pub(crate) fn connect() -> (Control, Mix) {
 
 impl Control {
     pub(crate) fn play(&mut self, samples: Frames, sample_rate: u32) -> bool {
-        let Some(id) = self.enqueue(samples, sample_rate, None) else {
+        let Some(id) = self.enqueue(Source::Memory(samples), sample_rate, None) else {
             return false;
         };
         self.legacy = Some(id);
@@ -163,10 +190,42 @@ impl Control {
         repeat: bool,
         gain: f32,
     ) -> Option<SamplePreview> {
+        self.start(Source::Memory(samples), sample_rate, start, repeat, gain)
+    }
+
+    pub(crate) fn start_stream(
+        &mut self,
+        stream: PreviewStream,
+        sample_rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Option<SamplePreview> {
+        self.start(
+            Source::Stream(Box::new(stream)),
+            sample_rate,
+            start,
+            repeat,
+            gain,
+        )
+    }
+
+    fn start(
+        &mut self,
+        samples: Source,
+        sample_rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Option<SamplePreview> {
         if !(0.0..=1.0).contains(&gain) {
             return None;
         }
-        let last_frame = samples.as_ref().as_ref().len().checked_sub(1)? as u64;
+        let last_frame = samples.len().checked_sub(1)?;
+        let reader = match &samples {
+            Source::Memory(_) => None,
+            Source::Stream(stream) => Some(stream.reader.clone()),
+        };
         let start = start.min(last_frame);
         let state = Arc::new(PlayerState {
             position: AtomicU64::new((start as f64).to_bits()),
@@ -184,16 +243,17 @@ impl Control {
             id,
             sample_rate,
             last_frame,
+            reader,
         })
     }
 
     fn enqueue(
         &mut self,
-        samples: Frames,
+        samples: Source,
         sample_rate: u32,
         player: Option<Arc<PlayerState>>,
     ) -> Option<u64> {
-        if sample_rate == 0 || samples.as_ref().as_ref().is_empty() {
+        if sample_rate == 0 || samples.len() == 0 {
             return None;
         }
         self.reclaim();
@@ -265,12 +325,12 @@ impl Mix {
     pub(crate) fn render(&mut self, frames: &mut [[f32; 2]], rate: u32) {
         let Some(voice) = self
             .voice
-            .as_ref()
+            .as_mut()
             .filter(|voice| voice.id == self.active.load(Ordering::Acquire))
         else {
             return;
         };
-        let source = voice.samples.as_ref().as_ref();
+        let end = voice.samples.len() as f64;
         let step = f64::from(voice.sample_rate) / f64::from(rate);
         let mut repeat = false;
         let mut gain = 1.0;
@@ -279,12 +339,14 @@ impl Mix {
             scope_end = player.scope_end.load(Ordering::Relaxed);
             let seek = player.seek.swap(NO_SEEK, Ordering::AcqRel);
             if seek != NO_SEEK {
+                if let Source::Stream(stream) = &voice.samples {
+                    stream.seek(seek);
+                }
                 self.position = seek as f64;
             }
             repeat = player.repeat.load(Ordering::Relaxed);
             gain = f32::from_bits(player.gain.load(Ordering::Relaxed));
         }
-        let end = source.len() as f64;
         for frame in frames {
             if self.position >= end {
                 if !repeat {
@@ -292,12 +354,24 @@ impl Mix {
                 }
                 self.position %= end;
             }
-            let index = self.position as usize;
-            let sample = source[index];
-            let next = source
-                .get(index + 1)
-                .copied()
-                .unwrap_or_else(|| if repeat { source[0] } else { [0.0; 2] });
+            let index = self.position as u64;
+            let [sample, next] = match &mut voice.samples {
+                Source::Memory(frames) => {
+                    let source = frames.as_ref().as_ref();
+                    let next = source
+                        .get(index as usize + 1)
+                        .copied()
+                        .unwrap_or_else(|| if repeat { source[0] } else { [0.0; 2] });
+                    [source[index as usize], next]
+                }
+                Source::Stream(stream) => {
+                    // An underrun leaves the project mix and preview playhead untouched.
+                    let Some(pair) = stream.pair(index, repeat) else {
+                        break;
+                    };
+                    pair
+                }
+            };
             let mix = (self.position - index as f64) as f32;
             let mut mono = 0.0;
             for channel in 0..2 {
@@ -535,7 +609,7 @@ fn callback_can_retire_a_full_queue_then_accept_one_in_flight_preview() {
         ui.pending
             .push(Voice {
                 id,
-                samples: sample.clone(),
+                samples: Source::Memory(sample.clone()),
                 sample_rate: 48_000,
                 player: None
             })

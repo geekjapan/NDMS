@@ -75,7 +75,7 @@ impl Ports {
                 };
                 match endpoint.state {
                     Availability::Missing | Availability::Unknown => {
-                        endpoint.name.clone_from(&port.name);
+                        endpoint.name = crate::settings::midi_port_label(&inventory.inputs, port);
                         endpoint.state = if settings
                             .current
                             .approved_midi_ports()

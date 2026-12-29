@@ -588,17 +588,23 @@ impl AdsrDrag {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
+pub(crate) enum EditorShape {
+    Adsr(ClipAdsr),
+    Volume(std::sync::Arc<[ndms_session::ClipEnvelopePoint]>),
+}
+
+#[derive(Clone, PartialEq)]
 struct EditorPreview {
     clip: ClipId,
     stamp: Stamp,
-    shape: ClipAdsr,
+    shape: EditorShape,
     viewport: ViewportId,
     press: Pos2,
 }
 
-pub(super) fn publish_editor_preview(ctx: &Context, draft: Option<(ClipId, Stamp, ClipAdsr)>) {
-    let id = Id::new("clip-editor-adsr-preview");
+pub(super) fn publish_editor_preview(ctx: &Context, draft: Option<(ClipId, Stamp, EditorShape)>) {
+    let id = Id::new("clip-editor-shape-preview");
     let value = draft.and_then(|(clip, stamp, shape)| {
         Some(EditorPreview {
             clip,
@@ -624,9 +630,9 @@ pub(super) fn publish_editor_preview(ctx: &Context, draft: Option<(ClipId, Stamp
     }
 }
 
-pub(crate) fn editor_preview(ctx: &Context, clip: ClipId, stamp: Stamp) -> Option<ClipAdsr> {
+pub(crate) fn editor_preview(ctx: &Context, clip: ClipId, stamp: Stamp) -> Option<EditorShape> {
     let draft =
-        ctx.data(|data| data.get_temp::<EditorPreview>(Id::new("clip-editor-adsr-preview")))?;
+        ctx.data(|data| data.get_temp::<EditorPreview>(Id::new("clip-editor-shape-preview")))?;
     if (draft.clip, draft.stamp) != (clip, stamp)
         || !ctx.input_for(draft.viewport, |input| {
             input.focused

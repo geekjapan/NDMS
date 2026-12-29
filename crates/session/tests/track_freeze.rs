@@ -923,3 +923,102 @@ fn legacy_live_freeze_shared_strip_does_not_bind_a_stale_pair() {
         LEGACY_LINKS
     );
 }
+
+#[test]
+fn f1858_bounce_overwrites_only_the_covered_audio_in_one_undoable_edit() {
+    let pcm = |document: &ProjectDocument| {
+        Renderer::prepare(document, 48000)
+            .unwrap()
+            .render(4800, 37)
+            .unwrap()
+            .frames
+    };
+    let mut s = session();
+    let source = s.track_id(0).unwrap();
+    let target = s.track_id(1).unwrap();
+    let signal = |frames, value| {
+        ndms_project::PreparedAudio::stage(
+            std::sync::Arc::new(Audio {
+                sample_rate: 48000,
+                frames: vec![value; frames],
+            }),
+            2,
+        )
+        .unwrap()
+    };
+    let old = s
+        .command_snapshot()
+        .preview_bounced_audio(source, target, 0., signal(4800, [0.125; 2]))
+        .unwrap();
+    s.commit_preview(old).unwrap();
+    let before = s.document().manifest().clone();
+    let original = pcm(s.document());
+    let new = s
+        .command_snapshot()
+        .preview_bounced_audio(source, target, 1200. / 24000., signal(2400, [0.5, -0.25]))
+        .unwrap();
+    assert_eq!(s.document().manifest(), &before);
+    s.commit_preview(new).unwrap();
+    let after = s.document().manifest();
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    let clips = after["tracks"][1]["audioClips"].as_array().unwrap();
+    assert_eq!(clips.len(), 3);
+    assert_eq!(clips[2]["name"], "Left");
+    assert_eq!(clips[2]["lengthFrames"], 2400);
+    assert_eq!(clips[0]["lengthFrames"], 1200);
+    assert_eq!(clips[1]["sourceOffsetFrames"].as_f64(), Some(3600.));
+    assert_eq!(clips[1]["lengthFrames"], 1200);
+    let output = pcm(s.document());
+    assert_eq!(original[..1200 - 144], output[..1200 - 144]);
+    assert_eq!(original[3600 + 144..], output[3600 + 144..]);
+    assert!(
+        output[1200 + 144..3600 - 144]
+            .iter()
+            .all(|frame| frame[0] > 0.2 && frame[1] < -0.1)
+    );
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Bounced.nota");
+    ndms_storage::save_as(s.document(), &path).unwrap();
+    assert_eq!(pcm(&ProjectDocument::open(&path).unwrap()), output);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(s.document().manifest(), &before);
+    assert_eq!(pcm(s.document()), original);
+    s.redo(s.stamp()).unwrap();
+    assert_eq!(pcm(s.document()), output);
+}
+
+#[test]
+fn f1858_stale_paste_or_frozen_target_keeps_the_original_audio() {
+    let mut s = session();
+    let source = s.track_id(0).unwrap();
+    let target = s.track_id(1).unwrap();
+    let asset = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(Audio {
+            sample_rate: 48000,
+            frames: vec![[0.25; 2]; 480],
+        }),
+        2,
+    )
+    .unwrap();
+    let delayed = s
+        .command_snapshot()
+        .preview_bounced_audio(source, target, 0., asset.clone())
+        .unwrap();
+    s.apply(s.stamp(), &[freeze(&s, 1, [0.125; 2])]).unwrap();
+    let before = s.document().manifest().clone();
+    let stamp = s.stamp();
+    assert!(s.commit_preview(delayed).is_err());
+    assert!(
+        s.command_snapshot()
+            .preview_bounced_audio(source, target, 0., asset.clone())
+            .is_err()
+    );
+    assert!(
+        s.command_snapshot()
+            .preview_bounced_audio(source, s.track_id(2).unwrap(), 0., asset.clone())
+            .is_err()
+    );
+    assert!(s.document().prepared_audio(asset.path()).is_none());
+    assert_eq!(s.document().manifest(), &before);
+    assert_eq!(s.stamp(), stamp);
+}

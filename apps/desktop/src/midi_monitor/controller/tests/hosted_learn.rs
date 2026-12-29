@@ -57,6 +57,7 @@ fn device_for(session: &ProjectSession, plugin: PluginId) -> hosted::Device {
 fn info() -> PluginInfo {
     PluginInfo {
         descriptor: PluginDescriptor {
+            sidechain: None,
             id: PLUGIN,
             name: "Synthetic effect".into(),
             vendor: None,

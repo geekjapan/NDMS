@@ -12,8 +12,8 @@ use crate::settings::{atomic_text, data_directory, read_text};
 
 const FILE: &str = "audio.json";
 
-fn read(directory: &Path) -> io::Result<Value> {
-    let Some(text) = read_text(directory, FILE)? else {
+pub(super) fn read(directory: &Path, file: &str) -> io::Result<Value> {
+    let Some(text) = read_text(directory, file)? else {
         return Ok(json!({}));
     };
     let data: Value = serde_json::from_str(&text)?;
@@ -25,10 +25,14 @@ fn read(directory: &Path) -> io::Result<Value> {
 
 impl AudioState {
     pub(crate) fn configured() -> Self {
-        data_directory()
-            .and_then(|dir| read(&dir).ok())
+        let Some(dir) = data_directory() else {
+            return Self::default();
+        };
+        let mut state = read(&dir, FILE)
             .map(|data| Self::from_preferences(&data))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        state.midi.load_preferences(&dir);
+        state
     }
 
     fn from_preferences(data: &Value) -> Self {
@@ -70,7 +74,7 @@ impl AudioState {
     }
 
     fn write_preferences(&self, directory: &Path) -> io::Result<()> {
-        let mut data = read(directory)?;
+        let mut data = read(directory, FILE)?;
         data["outputDeviceUid"] = json!(self.output_uid);
         data["inputDeviceUid"] = json!(self.input_uid);
         data["sampleRate"] = json!(self.sample_rate);
@@ -122,7 +126,7 @@ mod tests {
             "audioSystem":"asio","asioDriver":"test-driver","asioOutputPair":2,"asioInputPair":4}"#,
         )
         .unwrap();
-        let mut state = AudioState::from_preferences(&read(dir.path()).unwrap());
+        let mut state = AudioState::from_preferences(&read(dir.path(), FILE).unwrap());
         assert!(state.output.is_none());
         assert_eq!(state.input_uid, "test:in");
         assert_eq!(state.output_uid, "test:out");
@@ -137,7 +141,7 @@ mod tests {
         }
         state.buffer_frames = 256;
         state.write_preferences(dir.path()).unwrap();
-        let updated = read(dir.path()).unwrap();
+        let updated = read(dir.path(), FILE).unwrap();
         assert_eq!(updated["future"], json!([7]));
         assert_eq!(updated["asioDriver"], "test-driver");
         assert_eq!(updated["bufferFrames"], 256);
@@ -155,7 +159,7 @@ mod tests {
         let target = dir.path().join("other.json");
         fs::write(&target, "{}").unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join(FILE)).unwrap();
-        assert!(read(dir.path()).is_err());
+        assert!(read(dir.path(), FILE).is_err());
         assert!(AudioState::default().write_preferences(dir.path()).is_err());
         assert_eq!(fs::read_to_string(target).unwrap(), "{}");
     }

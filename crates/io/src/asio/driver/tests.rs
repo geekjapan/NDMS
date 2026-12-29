@@ -104,7 +104,17 @@ impl Device for Mock {
         for buffer in buffers {
             let input = buffer.input != 0;
             let channel = buffer.channel as usize;
-            let width = if !input && channel == 2 { 2 } else { 4 };
+            let code = if input {
+                self.inputs[channel]
+            } else {
+                self.outputs[channel]
+            };
+            let width = match code {
+                0 => 2,
+                code => crate::asio_format::SampleFormat::from_code(code)
+                    .unwrap()
+                    .bytes_per_sample(),
+            };
             let mut halves =
                 std::array::from_fn(|_| vec![0xa5; frames as usize * width].into_boxed_slice());
             if input {
@@ -460,4 +470,64 @@ fn asio_dropout_reports_count_without_interrupting_output_and_reset_on_reconnect
     assert_eq!(route.message(15, 0), 1);
     assert_eq!(route.xrun_count(), 1);
     next.shutdown().unwrap();
+}
+
+#[test]
+fn f2062_reopen_output_three_and_four_on_three_then_four_asio_wires() {
+    use crate::{ChannelPair, Counters, GraphStamp, OutputConfig, asio_output, monitor};
+    let saved = ChannelPair { left: 2, right: 3 };
+    for channels in [4u16, 3, 4] {
+        let route = Route::new();
+        let mut session = Session::new(
+            Mock {
+                inputs: vec![],
+                outputs: vec![19; usize::from(channels)],
+                ..Mock::new()
+            },
+            &route,
+        );
+        let config = session.prepare(Some(48_000), 0, saved.left).unwrap();
+        assert_eq!(config.output_channels.len(), usize::from(channels));
+        let mut routing = asio_output::Routing::new(OutputConfig {
+            device_id: "asio:synthetic".into(),
+            device_name: config.driver_name,
+            sample_rate: config.sample_rate,
+            channels,
+            pair: asio_output::main_pair(saved, channels),
+            cue_pair: None,
+            buffer_frames: Some(config.buffer_frames),
+            latency_frames: Some(config.output_latency),
+            sample_format: "ASIO".into(),
+        });
+        let renderer = crate::Renderer::prepare(&crate::ProjectDocument::new(), 48_000).unwrap();
+        let (mut control, mut endpoint) = ndms_realtime::connect(
+            renderer,
+            GraphStamp {
+                generation: 1,
+                revision: 0,
+            },
+        );
+        let (_, _, mut monitor) = monitor::connect();
+        let counters = Counters::default();
+        control
+            .play_after_count_in(4, Box::new(|main, _| main.fill([0.75, -0.25])))
+            .unwrap();
+        session
+            .start(Box::new(move |_, _, output| {
+                routing.render(&mut endpoint, output, &counters, &mut monitor, 1)
+            }))
+            .unwrap();
+        route.switch(0, || Some(0));
+        assert_eq!(session.device.wire(0, 0), [0; 16]);
+        assert_eq!(session.device.wire(1, 0), [0; 16]);
+        let left = if channels == 3 { 0.25_f32 } else { 0.75 };
+        assert_eq!(session.device.wire(2, 0), left.to_le_bytes().repeat(4));
+        if channels == 4 {
+            assert_eq!(
+                session.device.wire(3, 0),
+                (-0.25_f32).to_le_bytes().repeat(4)
+            );
+        }
+        session.shutdown().unwrap();
+    }
 }

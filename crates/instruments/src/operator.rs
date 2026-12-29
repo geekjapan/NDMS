@@ -15,6 +15,19 @@ use crate::dsp::{
 };
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
+mod scope;
+pub(crate) use scope::Readback;
+
+const MOD_PREVIEW: i32 = 0;
+
+/// While the pointer is down, override CC1 without replacing the patch's wheel value.
+pub fn preview_operator_modulation(
+    sender: &ndms_effects::ActionSender,
+    value: Option<f32>,
+) -> bool {
+    sender.enqueue(MOD_PREVIEW, 45, value.unwrap_or(-1.))
+}
+
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
     kind: 9,
@@ -110,7 +123,7 @@ const ALGORITHMS: [[usize; 4]; 11] = [
     [2, 4, 4, 4],
     [4, 4, 4, 4],
 ];
-const RATIOS: [f64; 16] = [
+pub const RATIOS: [f64; 16] = [
     0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0,
 ];
 
@@ -172,6 +185,8 @@ struct Voice {
 
 pub(crate) struct Operator {
     voices: [Voice; 12],
+    last_voice: usize,
+    tap: scope::Tap,
     pedal: Sustain,
     operators: [Oscillator; 4],
     route: [usize; 4],
@@ -183,9 +198,11 @@ pub(crate) struct Operator {
     key_level: f64,
     mono: bool,
     manual_bend: f32,
+    pitch_preview: Option<f32>,
     bend_range: f32,
     mod_wheel: f32,
     initial_mod_wheel: f32,
+    mod_preview: Option<(f32, usize)>,
     filter_key_track: f64,
     velocity_level: f64,
     filter_mode: usize,
@@ -232,6 +249,8 @@ impl Operator {
         let bend_range = (1.0 + f64::from(p[44]) * 11.0).round() as f32;
         Ok(Self {
             voices: [Voice::default(); 12],
+            last_voice: 0,
+            tap: scope::Tap::new(),
             pedal: Sustain::default(),
             operators,
             route,
@@ -243,9 +262,11 @@ impl Operator {
             key_level: p[41].into(),
             mono: p[42] >= 0.5,
             manual_bend: p[43],
+            pitch_preview: None,
             bend_range,
             mod_wheel: p[45],
             initial_mod_wheel: p[45],
+            mod_preview: None,
             filter_key_track: p[46].into(),
             velocity_level: p[47].into(),
             filter_mode: steps(p[34], 2.0),
@@ -257,6 +278,10 @@ impl Operator {
             global: [0.0; 3],
             last_frequency: 0.0,
         })
+    }
+
+    fn modulation(&self) -> f32 {
+        self.mod_preview.map_or(self.mod_wheel, |(v, _)| v)
     }
 
     fn expression_offsets(&self) -> [f32; 3] {
@@ -282,6 +307,7 @@ impl Operator {
                 })
         };
         let offsets = self.expression_offsets();
+        self.last_voice = index;
         let voice = &mut self.voices[index];
         let legato =
             self.mono && self.glide < 1.0 && voice.active && voice.env[0].stage != Stage::Off;
@@ -338,6 +364,38 @@ impl Operator {
 }
 
 impl VoiceEngine for Operator {
+    fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
+        Some(|id, index| id == MOD_PREVIEW as u32 && index == 45)
+    }
+
+    fn apply_action(&mut self, action: ndms_effects::DeviceAction) {
+        // The card refreshes a held gesture. Closing the window can swallow the release.
+        self.mod_preview = (0.0..=1.0)
+            .contains(&action.value)
+            .then_some((action.value, (self.sample_rate * 0.25) as usize));
+    }
+
+    fn set_live_parameter(&mut self, index: usize, value: f32) {
+        self.mod_preview = None;
+        self.set_automated_parameter(index, value);
+    }
+
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        Some(crate::SynthScope::Operator(self.sample_rate))
+    }
+
+    fn publish_operator_scope(&self, readback: &Readback) {
+        readback.publish(self);
+    }
+
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
+    fn active_voices(&self) -> Option<usize> {
+        Some(self.voices.iter().filter(|voice| voice.active).count())
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let v = f64::from(value);
         match index {
@@ -451,7 +509,10 @@ impl VoiceEngine for Operator {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         let offsets = self.expression_offsets();
-        let semitones = (f64::from(self.manual_bend) - 0.5) * 2. * f64::from(self.bend_range);
+        let straight = self.operators.each_ref().map(|op| op.env.bends == [0.; 3]);
+        let mixed = straight.contains(&false) && straight.contains(&true);
+        let wheel = self.pitch_preview.unwrap_or(self.manual_bend);
+        let semitones = (f64::from(wheel) - 0.5) * 2. * f64::from(self.bend_range);
         let manual_bend = (semitones / 12.0).exp2();
         let inv_rate = self.sample_rate.recip();
         let smoothing = 1.0 - (-1.0 / (0.005 * self.sample_rate)).exp();
@@ -464,11 +525,12 @@ impl VoiceEngine for Operator {
                 * inv_rate)
                 .tan()
         });
+        let depth = 6.0 * self.fm_depth * (1.0 + f64::from(self.modulation()));
         let fm_controls = self.voices.each_ref().map(|voice| {
             let key = f64::from(voice.key.pitch) - 60.0;
             let key_factor = (-self.key_level * key / 24.0).exp2();
             let vel_factor = 1.0 - self.velocity_fm * (1.0 - voice.velocity);
-            6.0 * self.fm_depth * (1.0 + f64::from(self.mod_wheel)) * vel_factor * key_factor
+            depth * vel_factor * key_factor
         });
         for (voice, goal) in self.voices.iter_mut().zip(filter_goals) {
             if voice
@@ -478,7 +540,8 @@ impl VoiceEngine for Operator {
                 voice.filter_coefficients = Some([goal, self.filter_k]);
             }
         }
-        for frame in output {
+        let mut f0 = 0.;
+        for (i, frame) in output.iter_mut().enumerate() {
             let mut mono = 0.0;
             for (index, voice) in self.voices.iter_mut().enumerate() {
                 if !voice.active {
@@ -502,6 +565,10 @@ impl VoiceEngine for Operator {
                 let mut phase_mod = [self.feedback * voice.previous_a, 0.0, 0.0, 0.0];
                 let mut carrier = 0.0;
                 for (op, oscillator) in self.operators.iter().enumerate() {
+                    if mixed && straight[op] {
+                        // Nota's shaped path records the stage origin before advancing even straight siblings.
+                        voice.env[op].trace(oscillator.env.sustain);
+                    }
                     voice.env[op].tick_tracked(&oscillator.env);
                     let sample = waveform(oscillator.wave, voice.phase[op] + phase_mod[op])
                         * oscillator.level
@@ -524,6 +591,9 @@ impl VoiceEngine for Operator {
                     voice.active = false;
                     continue;
                 }
+                if f0 == 0. {
+                    f0 = hz;
+                }
                 let sample = carrier * self.carrier_gain;
                 let a1 = 1.0 / (1.0 + *g * (*g + *k));
                 let [one, two] = voice.filter;
@@ -539,13 +609,33 @@ impl VoiceEngine for Operator {
                     * (1.0 - self.velocity_level * (1.0 - voice.velocity))
                     * (1.0 + 0.5 * pressure)) as f32;
             }
+            if i % 4 == 0 {
+                self.tap.push(mono);
+            }
             let sample = mono * self.volume * 0.4;
             frame[0] += sample;
             frame[1] += sample;
         }
+        self.tap.finish(f0);
+        if let Some((value, remaining)) = self.mod_preview {
+            self.mod_preview = remaining
+                .checked_sub(output.len())
+                .map(|left| (value, left));
+        }
+        let voice = &mut self.voices[self.last_voice];
+        self.tap.envelopes = array::from_fn(|op| {
+            if voice.active {
+                voice.env[op].trace(self.operators[op].env.sustain)
+            } else {
+                [4., 0.]
+            }
+        });
     }
 
     fn reset(&mut self) {
+        self.tap.reset();
+        self.pitch_preview = None;
+        self.mod_preview = None;
         self.voices = [Voice::default(); 12];
         self.pedal = Sustain::default();
         self.global = [0.0; 3];

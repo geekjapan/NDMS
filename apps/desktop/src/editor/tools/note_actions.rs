@@ -234,8 +234,21 @@ impl Editor {
     }
 
     fn quantize_notes(&mut self, clips: &ClipSet<'_>, selected_only: bool) {
+        let moves = self.quantized_moves(clips, selected_only);
+        self.placement.quantize = Some((
+            clips.active.target.session.stamp(),
+            clips.active.target.id,
+            moves,
+        ));
+    }
+
+    pub(in crate::editor) fn quantized_moves(
+        &self,
+        clips: &ClipSet<'_>,
+        selected_only: bool,
+    ) -> Vec<Command> {
         if selected_only && self.selected_notes.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut moves = Vec::new();
         let prefs = self.clip_panel;
@@ -307,10 +320,6 @@ impl Editor {
                 });
             }
         }
-        self.placement.quantize = Some((
-            clips.active.target.session.stamp(),
-            clips.active.target.id,
-            moves,
-        ));
+        moves
     }
 }

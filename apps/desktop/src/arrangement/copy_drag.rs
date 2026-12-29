@@ -15,9 +15,21 @@ pub(super) struct ClipPress {
 pub(super) enum Placement {
     Move,
     Copy { linked: bool },
+    Trim(TrimEdge),
+    Stretch(TrimEdge),
+    Loop,
+    Slip,
 }
 
 impl Placement {
+    pub fn edge(self) -> Option<TrimEdge> {
+        match self {
+            Self::Trim(edge) | Self::Stretch(edge) => Some(edge),
+            Self::Loop => Some(TrimEdge::End),
+            Self::Move | Self::Copy { .. } | Self::Slip => None,
+        }
+    }
+
     pub fn from_press(modifiers: egui::Modifiers) -> Self {
         if modifiers.command || modifiers.ctrl {
             Self::Copy {
@@ -60,19 +72,15 @@ impl PendingCopy {
             };
             placed.push((id, track, index));
         }
-        if let Some((id, track, index)) = placed.pop() {
-            arrangement.select(track);
-            arrangement.selection = Some(Selection {
-                track,
-                clip: Some(index),
-            });
-            arrangement.selected_clip = Some(id);
-            arrangement.additional = placed
+        let isolated =
+            arrangement.picked_alone && arrangement.additional.iter().all(|(_, alone)| *alone);
+        arrangement.select_placed(
+            placed
                 .into_iter()
                 .rev()
-                .map(|(id, _, _)| (id, false))
-                .collect();
-        }
+                .map(|(id, track, index)| (track, index, id)),
+            isolated,
+        );
     }
 }
 
@@ -92,18 +100,20 @@ pub(super) fn targets(
     rows: isize,
 ) -> Option<Vec<CopyTarget>> {
     let delta = scope.iter().fold(delta, |d, item| d.max(-item.clip.start));
-    if scope.is_empty() || rows == 0 && delta.abs() <= 1e-9 {
+    if scope.is_empty()
+        || rows == 0 && delta.abs() <= 1e-9
+        || overlaps_hidden_clip(outline, scope, delta)
+    {
         return None;
     }
     scope
         .iter()
         .map(|item| {
             // Hidden partners can follow in time, but have no visible row to shift.
-            let source = outline.position(item.track);
-            let (row, track) = if source == usize::MAX && rows == 0 {
-                (None, item.track)
+            let (row, track) = if outline.hidden(item.track) {
+                (rows == 0).then_some((None, item.track))?
             } else {
-                let row = source.checked_add_signed(rows)?;
+                let row = outline.position(item.track).checked_add_signed(rows)?;
                 let track = &song.tracks[*outline.rows.get(row)?];
                 if track.kind != item.track.kind {
                     return None;

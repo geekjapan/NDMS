@@ -45,16 +45,17 @@ impl ArrangementLanes {
         use std::collections::HashSet;
         self.card = None;
         let device = surface.device;
-        let Some((slot, node)) = session.hosted_device(device.track, device.id, device.plugin)
-        else {
+        let Some((slot, _)) = crate::devices_editor::parameter_device(
+            session,
+            device.track,
+            device.id,
+            device.plugin,
+        ) else {
             return;
         };
         if device.generation != session.stamp().generation
             || device.plugin != surface.info.descriptor.id
             || surface.info.instrument != slot.is_none()
-            || node["sidechainSource"]
-                .as_i64()
-                .is_some_and(|source| source >= 0)
             || surface.readings.is_empty()
         {
             return;
@@ -101,17 +102,10 @@ impl ArrangementLanes {
 impl Owner<'_> {
     pub(super) fn card_at(&self, slot: i64) -> Option<&Card> {
         self.card
-            .filter(|card| Some(card.track) == self.id() && card.slot == slot)
+            .filter(|card| card.track == self.id().unwrap_or(TrackId::MASTER) && card.slot == slot)
     }
 
-    pub(super) fn grant(&self, slot: usize) -> Option<&ndms_mcp::ApprovedHostedAutomation> {
-        let device = self.node["devices"].get(slot)?;
-        if device["sidechainSource"]
-            .as_i64()
-            .is_some_and(|source| source >= 0)
-        {
-            return None;
-        }
+    pub(super) fn grant(&self, slot: i64) -> Option<&crate::playback::HostedAutomation> {
         let mut matches = self
             .approved
             .iter()
@@ -120,14 +114,14 @@ impl Owner<'_> {
         matches.next().is_none().then_some(effect)
     }
 
-    pub(super) fn accepts(&self, slot: usize, commands: &[Command]) -> bool {
+    pub(super) fn accepts(&self, slot: i64, commands: &[Command]) -> bool {
         let Some(effect) = self.grant(slot) else {
             return false;
         };
         let track = self.track.map(|track| track.number - 1);
         self.session
             .preview(self.session.stamp(), commands)
-            .is_ok_and(|preview| effect.validate(&preview, track, slot).is_ok())
+            .is_ok_and(|preview| effect.accepts(&preview, track, slot))
     }
 }
 
