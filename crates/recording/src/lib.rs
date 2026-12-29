@@ -19,7 +19,9 @@ pub use controllers::{controller_value_at, replace_controller, slice_controller}
 pub use passes::{ProjectLoop, TakeFrame};
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, unroll_midi};
 pub use preview::{PreviewNote, TakePreview};
-pub use project::{MidiReplay, SessionTempoAnchor, midi_recording_target, select_saved_audio_take};
+pub use project::{
+    MidiReplay, ProjectTempo, SessionTempoAnchor, midi_recording_target, select_saved_audio_take,
+};
 pub use spool::{AudioTake, Recording, Take, recover};
 
 use std::path::PathBuf;

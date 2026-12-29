@@ -220,6 +220,8 @@ pub(crate) enum GraphChange {
     MidiNotes,
     Tempo,
     ListenerTempo,
+    /// A listener tempo that the running take continues through.
+    TakeTempo,
     StrataTempo {
         source: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -237,7 +239,7 @@ impl GraphChange {
     fn changes_tempo(self) -> bool {
         matches!(
             self,
-            Self::Tempo | Self::ListenerTempo | Self::StrataTempo { .. }
+            Self::Tempo | Self::ListenerTempo | Self::TakeTempo | Self::StrataTempo { .. }
         )
     }
 }
@@ -2833,10 +2835,17 @@ impl Playback {
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
-            change = if self.unpublished_non_routing_edit == Some(GraphChange::ListenerTempo)
-                && matches!(change, GraphChange::ListenerTempo | GraphChange::Routing)
-            {
-                GraphChange::ListenerTempo
+            change = if matches!(
+                self.unpublished_non_routing_edit,
+                Some(GraphChange::ListenerTempo | GraphChange::TakeTempo)
+            ) && matches!(
+                change,
+                GraphChange::ListenerTempo | GraphChange::TakeTempo | GraphChange::Routing
+            ) {
+                match change {
+                    GraphChange::TakeTempo => change,
+                    _ => GraphChange::ListenerTempo,
+                }
             } else if change.changes_tempo()
                 || self
                     .unpublished_non_routing_edit
@@ -2896,6 +2905,7 @@ impl Playback {
                     change,
                     GraphChange::Routing
                         | GraphChange::ListenerTempo
+                        | GraphChange::TakeTempo
                         | GraphChange::SessionSlotLength(_)
                 );
                 if hold_continues {
@@ -3258,6 +3268,7 @@ impl Playback {
                             GraphChange::ListenerTempo => {
                                 control.publish_listener_tempo(target, renderer)
                             }
+                            GraphChange::TakeTempo => control.publish_take_tempo(target, renderer),
                             GraphChange::StrataTempo { source, effect } => {
                                 control
                                     .publish_strata_tempo(prepared, renderer, source, effect)
@@ -4069,8 +4080,16 @@ impl Playback {
     pub(crate) fn recording_session_clock(
         &mut self,
         request: SessionRequestId,
+        edited: Option<(u64, GraphStamp)>,
     ) -> Option<(u32, Option<u64>)> {
-        self.input_snapshot().map(|(rate, snapshot)| {
+        let clock = match edited {
+            Some((first, expected)) => {
+                let rate = self.output.as_ref()?.sample_rate();
+                self.take_clock(first, expected).map(|clock| (rate, clock))
+            }
+            None => self.input_snapshot(),
+        };
+        clock.map(|(rate, snapshot)| {
             (
                 rate,
                 snapshot

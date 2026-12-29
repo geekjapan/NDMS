@@ -59,6 +59,8 @@ mod samples;
 mod scene_capture;
 mod script_tools;
 #[cfg(test)]
+mod tempo_tests;
+#[cfg(test)]
 mod transfer;
 
 const SESSION_ACTIONS: &[SessionActionKind] = &[

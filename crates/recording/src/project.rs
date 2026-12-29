@@ -14,6 +14,7 @@ use ndms_session::{
     SessionTakePlan, Stamp,
 };
 use ndms_transport::TempoMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
@@ -233,14 +234,23 @@ impl Recording {
         let mut timeline = Timeline::new(self.take_tempo(document)?, self.config.sample_rate);
         let mut manifest = document.manifest().clone();
         let mut opening_bpm = None;
-        if self.config.session_slots && !timeline.map.has_tempo_lane() {
-            let events = event_range(
-                &self.events,
-                0,
-                selected.capture_start + selected.frame_count,
-            );
+        let end = selected.capture_start + selected.frame_count;
+        // An edit on the last boundary moves the take without playing in it.
+        let events = &self.events[..self.events.partition_point(|event| match event {
+            Event::ProjectTempo(change) => change.frame <= end,
+            event => event.frame() < end,
+        })];
+        let edit = events.iter().rev().find_map(|event| match event {
+            Event::ProjectTempo(change) => Some(change),
+            _ => None,
+        });
+        let manual_bpm = match edit {
+            Some(change) => change.held.then_some(change.bpm),
+            None => self.manual_bpm,
+        };
+        if self.config.session_slots && (edit.is_some() || !timeline.map.has_tempo_lane()) {
             let incomplete = self.stats().dropped_session_events > 0;
-            if let Some(bpm) = self.manual_bpm {
+            if let Some(bpm) = manual_bpm {
                 // A held lane stays intact. The live clock still determines the recorded spans.
                 let mut clock = json!({"transport":{"bpm": bpm}});
                 timeline.capture_tempo(events, selected.capture_start, &mut clock, incomplete)?;
@@ -269,7 +279,7 @@ impl Recording {
             let base = document.with_session_manifest(manifest.clone())?;
             let mut media =
                 ndms_session::SessionMedia::new(&base, TempoMap::from_manifest(base.manifest())?);
-            if self.manual_bpm.is_some() {
+            if manual_bpm.is_some() {
                 media.set_playback_clock(timeline.session_tempo.as_ref().unwrap_or(&timeline.map));
             }
             if self.config.session_slots {
@@ -284,7 +294,7 @@ impl Recording {
                     }
                     _ => (selected.start_frame, selected.frame_count),
                 };
-                let span = timeline.beat(start)..timeline.beat(start + frames);
+                let span = timeline.audio_beat(start, 0)..timeline.audio_beat(start, frames);
                 for route in &self.config.audio {
                     pass.punch_audio(&mut media, route.track, span.clone())?;
                 }
@@ -320,7 +330,7 @@ impl Recording {
                 self.place_project_loop_audio(track, route_index, timeline)?;
                 continue;
             }
-            let start = timeline.beat(selected.start_frame);
+            let start = timeline.audio_beat(selected.start_frame, 0);
             let recorded = &selected.audio[route_index];
             let sample = sample_ref(&recorded.path)?;
             let mut clip = json!({
@@ -824,11 +834,39 @@ impl SessionTempoAnchor {
     }
 }
 
+/// A project tempo edit that a take continued through.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct ProjectTempo {
+    pub frame: u64,
+    pub beat: f64,
+    pub bpm: f64,
+    /// The fixed tempo that played up to `frame`, or None while the Tempo lane led.
+    pub previous: Option<f64>,
+    /// The new tempo is held over a Tempo lane, which keeps the project laid out as it was.
+    pub held: bool,
+}
+
+impl ProjectTempo {
+    pub(crate) fn valid(&self) -> bool {
+        crate::spool::valid_session_tempo(self.beat, self.bpm)
+            && self.previous.is_none_or(|bpm| (1.0..=999.0).contains(&bpm))
+    }
+}
+
+/// The clocks at the two ends of a take whose project tempo was edited.
+struct Retimed {
+    opening_bpm: f64,
+    /// The tempo that lays the audio out, or None while the opening lane still does.
+    bpm: Option<f64>,
+    held: bool,
+}
+
 struct Timeline {
     map: TempoMap,
     rate: u32,
     anchors: Vec<SessionTempoAnchor>,
     session_tempo: Option<TempoMap>,
+    retimed: Option<Retimed>,
 }
 
 impl Timeline {
@@ -838,6 +876,7 @@ impl Timeline {
             rate,
             anchors: Vec::new(),
             session_tempo: None,
+            retimed: None,
         }
     }
 
@@ -845,12 +884,33 @@ impl Timeline {
         SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map)
     }
 
+    /// Audio keeps the time it was played at, so its start moves with an edited project tempo.
+    /// A tempo held over the lane moves nothing.
+    fn audio_beat(&self, start: u64, frames: u64) -> f64 {
+        match &self.retimed {
+            None => self.beat(start + frames),
+            Some(Retimed { bpm: None, .. }) => self.map.frame_to_beat(start + frames, self.rate),
+            Some(Retimed {
+                opening_bpm,
+                bpm: Some(bpm),
+                held,
+            }) => {
+                let ratio = if *held { 1.0 } else { bpm / opening_bpm };
+                self.beat(start) * ratio + frames as f64 * bpm / (60.0 * f64::from(self.rate))
+            }
+        }
+    }
+
     fn midi_beat(&self, start: u64, offset: i128) -> f64 {
         if offset >= 0 {
             self.beat(start + offset as u64)
         } else {
             let beat = self.beat(start);
-            beat + offset as f64 * self.map.bpm_at(beat) / (60.0 * f64::from(self.rate))
+            let bpm = match &self.retimed {
+                Some(take) => take.opening_bpm,
+                None => self.map.bpm_at(beat),
+            };
+            beat + offset as f64 * bpm / (60.0 * f64::from(self.rate))
         }
     }
 
@@ -862,16 +922,34 @@ impl Timeline {
         incomplete: bool,
     ) -> Result<Option<f64>, RecordingError> {
         let mut opening = None;
+        let lane = self.map.has_tempo_lane();
+        let mut last_edit = None;
         for event in events {
-            let Event::Tempo {
-                frame,
-                beat,
-                bpm,
-                initial,
-            } = *event
-            else {
-                continue;
+            let (frame, beat, bpm, initial, edit) = match *event {
+                Event::Tempo { .. } if lane && last_edit.is_none() => continue,
+                Event::Tempo {
+                    frame,
+                    beat,
+                    bpm,
+                    initial,
+                } => (frame, beat, bpm, initial, None),
+                Event::ProjectTempo(change) => {
+                    (change.frame, change.beat, change.bpm, false, Some(change))
+                }
+                _ => continue,
             };
+            if let Some(change) = edit {
+                last_edit = Some(change);
+                if let Some(bpm) = change.previous.filter(|_| self.anchors.is_empty()) {
+                    // No callback reported the clock of the opening frame.
+                    let played = frame.saturating_sub(start) as f64;
+                    self.anchors.push(SessionTempoAnchor {
+                        frame: start.min(frame),
+                        beat: beat - played * bpm / (60.0 * f64::from(self.rate)),
+                        bpm,
+                    });
+                }
+            }
             let anchor = SessionTempoAnchor { frame, beat, bpm };
             let inconsistency = match self.anchors.last() {
                 Some(_) if initial => Some("unexpected Session clock snapshot"),
@@ -884,7 +962,10 @@ impl Timeline {
                 {
                     Some("inconsistent Session tempo anchors")
                 }
-                None if !initial && self.map.beat_to_frame(beat, self.rate).abs_diff(frame) > 1 => {
+                None if !initial
+                    && edit.is_none()
+                    && self.map.beat_to_frame(beat, self.rate).abs_diff(frame) > 1 =>
+                {
                     Some("inconsistent first Session tempo anchor")
                 }
                 _ => None,
@@ -913,6 +994,32 @@ impl Timeline {
             self.anchors.push(anchor);
         }
 
+        if let Some(change) = last_edit {
+            // The project already carries the edited tempo. Only later scenes add steps.
+            opening = None;
+            let bpm = if change.held {
+                change.bpm
+            } else {
+                self.map.bpm_at(0.0)
+            };
+            let first = self.anchors.first().expect("anchored project tempo edit");
+            self.retimed = Some(Retimed {
+                opening_bpm: if lane {
+                    self.map.bpm_at(self.map.frame_to_beat(start, self.rate))
+                } else {
+                    first.bpm
+                },
+                bpm: (!lane).then_some(bpm),
+                held: change.held,
+            });
+            if change.held {
+                self.session_tempo = Some(TempoMap::constant(bpm)?);
+            }
+        }
+        let base_bpm = match last_edit {
+            Some(change) if change.held => change.bpm,
+            _ => opening.unwrap_or_else(|| self.map.bpm_at(0.0)),
+        };
         if let Some(bpm) = opening
             && self.map.bpm_at(0.0) != bpm
         {
@@ -925,10 +1032,11 @@ impl Timeline {
         // The live clock has the transport range. Nota clamps only written automation.
         let value = |bpm: f64| f64::from(bpm.clamp(20.0, 300.0) as f32);
         let point = |beat: f64, bpm: f64| json!({"beat": beat, "value": value(bpm), "curve": 0.0});
-        let mut bpm = self.map.bpm_at(0.0);
+        let mut bpm = base_bpm;
         let mut points = vec![point(0.0, bpm)];
         let mut steps = Vec::new();
-        for anchor in self.anchors.iter().filter(|a| a.frame >= start) {
+        let edited = |a: &SessionTempoAnchor| last_edit.is_some_and(|edit| a.frame <= edit.frame);
+        for anchor in (self.anchors.iter()).filter(|a| a.frame >= start && !edited(a)) {
             if anchor.bpm == bpm {
                 continue;
             }
@@ -958,7 +1066,7 @@ impl Timeline {
         let base_bpm = if steps[0].beat <= 1e-9 {
             steps[0].bpm
         } else {
-            self.map.bpm_at(0.0)
+            base_bpm
         };
         if map.bpm_at(0.0) != value(base_bpm)
             || steps

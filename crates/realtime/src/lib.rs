@@ -276,6 +276,7 @@ enum GraphPosition {
     Sample,
     Beat,
     ListenerTempo,
+    TakeTempo,
     StrataTempo {
         source_renderer: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -1003,6 +1004,19 @@ impl Control {
             return Err(PublishError::Recording);
         }
         self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
+    }
+
+    /// Install a tempo-only edit under the running take. Its bus and Session pass continue on the
+    /// next graph from the same rendered sample. The count-in must have finished.
+    pub fn publish_take_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        if self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        self.publish_graph(stamp, renderer, GraphPosition::TakeTempo)
     }
 
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
@@ -2355,8 +2369,10 @@ impl AudioEndpoint {
                 Ok(true)
             };
             let cold_tempo = can_defer
-                && (matches!(graph.position, GraphPosition::ListenerTempo)
-                    || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+                && (matches!(
+                    graph.position,
+                    GraphPosition::ListenerTempo | GraphPosition::TakeTempo
+                ) || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
                     if source_renderer == current.render_stamp
                         && current.renderer.has_strata(effect)))
                 && !graph
@@ -2500,13 +2516,17 @@ impl AudioEndpoint {
                 self.playing = false;
                 0
             };
-            self.session.event(
-                current.stamp,
-                SessionEventKind::GraphReplaced {
-                    next: graph.stamp,
-                    frame: outgoing_position,
-                },
-            );
+            let carries_take =
+                same_generation && matches!(graph.position, GraphPosition::TakeTempo);
+            if !carries_take {
+                self.session.event(
+                    current.stamp,
+                    SessionEventKind::GraphReplaced {
+                        next: graph.stamp,
+                        frame: outgoing_position,
+                    },
+                );
+            }
             let continued_sound = if same_generation {
                 match graph.position {
                     GraphPosition::Session
@@ -2538,13 +2558,13 @@ impl AudioEndpoint {
                             }
                         }),
                     )),
-                    GraphPosition::ListenerTempo => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
+                    GraphPosition::ListenerTempo | GraphPosition::TakeTempo => Some(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             graph
                                 .renderer
                                 .continue_session_tempo_from(&mut current.renderer);
-                        }),
-                    )),
+                        })),
+                    ),
                     GraphPosition::StrataTempo {
                         source_renderer,
                         effect,
@@ -2609,6 +2629,16 @@ impl AudioEndpoint {
             } else {
                 None
             };
+            if carries_take && matches!(continued_sound, Some(Ok(()))) {
+                self.session.carry_tempo(
+                    current.stamp,
+                    &current.renderer,
+                    outgoing_position,
+                    graph.stamp,
+                    &graph.renderer,
+                );
+                self.bus.carry(current.render_stamp, graph.render_stamp);
+            }
             graph
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);

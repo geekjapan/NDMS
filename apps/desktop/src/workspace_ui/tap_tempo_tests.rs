@@ -224,6 +224,77 @@ fn f0140_tap_tempo_discards_gaps_older_than_the_last_eight() {
 }
 
 #[test]
+fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+        }))
+        .unwrap();
+    let mut ui = TransportUi::new(document);
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    ui.app.playback.connect_recording_test_clock(session);
+    ui.app.dispatch(
+        Action::Recording(crate::record::RecordingAction::Start),
+        &ui.ctx,
+    );
+    assert!(ui.app.recording.capturing());
+
+    let press = |ui: &mut TransportUi, time, pos| {
+        ui.frame(time, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+        ui.app.recording_tick(&ui.ctx);
+        ui.frame(time + 0.01, vec![pointer(pos, false)])
+    };
+    let chip = tap_control(&ui.frame(0.0, vec![])).1;
+    press(&mut ui, 0.1, chip.center());
+    let output = press(&mut ui, 0.6, chip.center());
+    assert_eq!(lit_dots(&output, chip), 2);
+
+    ui.width = 470.0;
+    ui.frame(0.7, vec![]);
+    let output = ui.frame(0.8, vec![]);
+    let menu = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("More transport controls"))
+        .and_then(|(_, node)| node.bounds())
+        .unwrap();
+    let menu = pos2(
+        (menu.x0 + menu.x1) as f32 / 2.0,
+        (menu.y0 + menu.y1) as f32 / 2.0,
+    );
+    press(&mut ui, 0.9, menu);
+    let entry = tap_control(&ui.frame(0.95, vec![])).1;
+    press(&mut ui, 1.0, entry.center());
+    press(&mut ui, 1.4, entry.center());
+    let output = ui.frame(1.5, vec![]);
+    assert_eq!(lit_dots(&output, tap_control(&output).1), 4);
+    assert_eq!(
+        ui.app.notice.as_ref().unwrap().message,
+        "Tap tempo · 138 BPM"
+    );
+
+    assert!(ui.app.recording.capturing());
+    assert_eq!(ui.bpm(), 138.0);
+    assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while ui.app.recording.capturing() {
+        ui.app.recording_tick(&ui.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(ui.bpm(), 138.0);
+}
+
+#[test]
 fn f2090_transport_menu_scale_applies_and_round_trips_the_appearance_preference() {
     fn node(output: &FullOutput, label: &str) -> (NodeId, Rect) {
         let (id, node) = output

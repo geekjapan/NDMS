@@ -1204,6 +1204,9 @@ impl Language {
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
+            "Count-in" => "カウントイン",
+            "1 bar" => "1 小節",
+            "2 bars" => "2 小節",
             "4 bars" => "4 小節",
             "8 bars" => "8 小節",
             "16 bars" => "16 小節",
@@ -1609,6 +1612,8 @@ impl Language {
             "4/4 · Common time" => "4/4 · 四拍子",
             "3/4 · Waltz" => "3/4 · ワルツ",
             "Tap tempo" => "タップテンポ",
+            "Applies after recording" => "録音後に適用",
+            "Applies when recording starts" => "録音の開始時に適用",
             "Discard and retry take" => "テイクを破棄して録り直す",
             "Tap the beat to set the tempo" => "拍に合わせてタップしてテンポを設定",
             "Automation" => "オートメーション",
