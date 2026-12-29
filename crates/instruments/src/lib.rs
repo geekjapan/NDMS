@@ -224,6 +224,7 @@ pub(crate) trait VoiceEngine: Send {
     }
 
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
+    fn reserve_automation_tail(&mut self, _: &dyn Fn(&str, f32) -> [f32; 2]) {}
 
     fn event(&mut self, event: &MidiEvent);
     fn render(&mut self, output: &mut [[f32; 2]]);
@@ -413,7 +414,44 @@ impl Instrument {
         sample_rate: impl Into<f64>,
     ) -> Result<Self, InstrumentError> {
         let instrument = track.get("instrument").unwrap_or(&Value::Null);
-        Self::prepare_device(doc, instrument, StateSource::Bundle, sample_rate.into())
+        let mut leaf =
+            Self::prepare_device(doc, instrument, StateSource::Bundle, sample_rate.into())?;
+        if matches!(instrument["kind"].as_i64(), Some(1 | 16 | 17)) {
+            leaf.reserve_automation_tail(track, None);
+        }
+        Ok(leaf)
+    }
+
+    /// Reserve sample- and preset-dependent tails before rendering. A lane peak alone
+    /// cannot bound the combined effect of tuning, pitch tracking and the loaded zones.
+    pub fn reserve_automation_tail(&mut self, track: &Value, chain: Option<usize>) {
+        let (Some(device), Some(lanes)) = (&mut self.device, track["automation"].as_array()) else {
+            return;
+        };
+        device.reserve_automation_tail(&|id, saved| {
+            let mut range = [saved; 2];
+            for lane in lanes {
+                if lane["target"] != 3
+                    || lane["deviceIndex"].as_i64().unwrap_or(-1) != -1
+                    || lane["slot"].as_i64().unwrap_or(-1) != -1
+                    || lane["chain"].as_u64() != chain.map(|i| i as u64)
+                    || lane["suppressRead"] == true
+                    || lane["pluginParamId"] != id
+                {
+                    continue;
+                }
+                for value in lane["points"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|point| point["value"].as_f64())
+                {
+                    let value = value.clamp(0., 1.) as f32;
+                    range = [range[0].min(value), range[1].max(value)];
+                }
+            }
+            range
+        });
     }
 
     /// Prepares an instrument from state bytes carried inside a rack state.

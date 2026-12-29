@@ -480,3 +480,54 @@ fn physical_restarts_the_noise_curve_from_its_current_level_after_a_linear_span(
         2e-6,
     );
 }
+
+#[test]
+fn keys_preset_pedal_accounts_for_the_longest_automated_tone_bar() {
+    let mut values = defaults(16);
+    values[13] = 1.;
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&data(values.clone()))
+        .unwrap();
+    let part = json!({"instrument":{"kind":16,"state":state},"automation":[
+        {"target":3,"pluginParamId":"decay","points":[{"beat":0,"value":1.}]},
+        {"target":3,"pluginParamId":"age","points":[{"beat":0,"value":1.}]}
+    ]});
+    let applied = Instrument::prepare(&doc, &part, RATE).unwrap();
+    values[4] = 1.;
+    values[15] = 1.;
+    assert_eq!(applied.tail_frames(), prepare(16, &values).tail_frames());
+}
+
+#[test]
+fn sliced_sampler_tail_includes_pitch_modulation_for_its_own_chain() {
+    use ndms_instruments::{SamplerProgram, sampler_program_state};
+    let mut program = SamplerProgram::default();
+    program.sliced = true;
+    program.set_cuts(vec![256, 768]);
+    let state = sampler_program_state(&json!({}), None, &program).unwrap();
+    let mut sampler = Instrument::prepare_embedded_sampler(
+        ndms_media::Audio {
+            sample_rate: RATE,
+            frames: vec![[0.1; 2]; 1024],
+        },
+        60,
+        false,
+        Some(&state),
+        RATE,
+    )
+    .unwrap();
+    let lane = |id: &str, v: f32| {
+        json!({"chain":1,"slot":-1,"target":3,"pluginParamId":id,
+        "points":[{"beat":0,"value":v}]})
+    };
+    let track = json!({"automation":[lane("transpose",0.25), lane("lfopitch",0.75)]});
+    let plain = sampler.tail_frames();
+    assert!(plain > 1024);
+    sampler.reserve_automation_tail(&track, Some(0));
+    assert_eq!(plain, sampler.tail_frames());
+    sampler.reserve_automation_tail(&track, Some(1));
+    let bound = sampler.tail_frames();
+    assert!(bound >= 4 * (plain - 1));
+    controls(&mut sampler, &[(2, 0.25), (34, 0.75)]);
+    assert_eq!(sampler.tail_frames(), bound);
+}

@@ -489,6 +489,7 @@ pub(crate) struct Mosaic {
     cc64: bool,
     pedal_down: bool,
     release_frames: [f64; 2],
+    automation_tail: u64,
 }
 
 impl Mosaic {
@@ -548,10 +549,17 @@ impl Mosaic {
             cc64: false,
             pedal_down: false,
             release_frames,
+            automation_tail: 0,
             params,
             controls_changed: false,
             wheel: 0.,
         })
+    }
+
+    fn release_tail(&self, tracking: f64, pitch: f64) -> u64 {
+        // Duration is convex in pitch tracking, so the chord bounds every zone.
+        let frames = self.release_frames[0] * (1. - tracking) + self.release_frames[1] * tracking;
+        (frames / pitch_ratio(pitch)).ceil() as u64
     }
 
     fn note_on(&mut self, pitch: u8, velocity: f32) {
@@ -1232,18 +1240,26 @@ impl VoiceEngine for Mosaic {
         self.rr_step.fill(0);
     }
 
+    fn reserve_automation_tail(&mut self, range: &dyn Fn(&str, f32) -> [f32; 2]) {
+        let control = |i: usize| range(PARAMETERS[i].id, self.params[i]);
+        if control(22)[1] >= 0.5 {
+            let pitch = (f64::from(control(2)[0]) - 0.5) * 48. + f64::from(control(3)[0])
+                - 0.5
+                - (24. * f64::from(control(27)[1])).round();
+            let [low, high] = control(15).map(|track| self.release_tail(f64::from(track), pitch));
+            self.automation_tail = low.max(high);
+        }
+    }
+
     fn tail_frames(&self) -> u64 {
         if self.program.zones.is_empty() {
             return 0;
         }
         let s = &self.settings;
-        let mut tail = s.envelope.tail_frames();
+        let mut tail = s.envelope.tail_frames().max(self.automation_tail);
         if s.release_enabled {
-            // The duration is exponential in pitch tracking, so the chord bounds every zone.
-            let frames = self.release_frames[0] * (1. - s.pitch_track)
-                + self.release_frames[1] * s.pitch_track;
-            let rate = pitch_ratio(s.pitch_shift - f64::from(s.bend_range));
-            tail = tail.max((frames / rate).ceil() as u64);
+            tail =
+                tail.max(self.release_tail(s.pitch_track, s.pitch_shift - f64::from(s.bend_range)));
         }
         tail
     }

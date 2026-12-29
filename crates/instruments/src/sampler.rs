@@ -303,6 +303,7 @@ pub struct Sampler {
     bend_range: f32,
     wheel: f32,
     controls_changed: bool,
+    automation_tail: u64,
     bend_offset: f64,
     glide: f64,
     envelope: Adsr,
@@ -406,6 +407,29 @@ impl Sampler {
             }
         }
         strongest
+    }
+
+    fn slice_tail(&self, range: &dyn Fn(&str, f32) -> [f32; 2]) -> u64 {
+        let Some(audio) = &self.sample else { return 0 };
+        if !self.program.sliced || self.program.policy == Policy::Gate {
+            return 0;
+        }
+        let p = &self.params;
+        let low = |id, saved| f64::from(range(id, saved)[0]);
+        let depth = |id, saved| {
+            let [lo, hi] = range(id, saved);
+            (f64::from(lo) - 0.5).abs().max((f64::from(hi) - 0.5).abs())
+        };
+        let bend_range = (24. * f64::from(range("bendrange", p.bendrange)[1])).round();
+        let slowest = pitch_ratio(
+            (low("transpose", p.transpose) - 0.5) * 48. + low("detune", p.detune) - 0.5
+                + (low("bend", p.bend) - 1.) * 2. * bend_range
+                - 128.
+                - depth("lfopitch", p.lfopitch) * 48.
+                - depth("penvamt", p.penvamt) * 96.,
+        );
+        (audio.frames.len() as f64 * self.sample_rate / (f64::from(audio.sample_rate) * slowest))
+            .ceil() as u64
     }
 
     pub fn prepare(
@@ -532,6 +556,7 @@ impl Sampler {
             bend_range,
             wheel: 0.,
             controls_changed: false,
+            automation_tail: 0,
             bend_offset: (f64::from(params.bend) - 0.5) * 2.0 * f64::from(bend_range),
             filter_cutoff: exp_map(params.cutoff, 20.0, 20000.0),
             filter_k: 2.0 - 1.9 * f64::from(params.resonance),
@@ -971,22 +996,18 @@ impl crate::VoiceEngine for Sampler {
                     && (self.program.one_shot_pad || self.voice_mode != 1)))
     }
 
+    fn reserve_automation_tail(&mut self, range: &dyn Fn(&str, f32) -> [f32; 2]) {
+        self.automation_tail = self.slice_tail(range);
+    }
+
     fn tail_frames(&self) -> u64 {
-        let Some(audio) = &self.sample else { return 0 };
-        if !self.program.sliced || self.program.policy == Policy::Gate {
-            return self.envelope.tail_frames();
+        if self.sample.is_none() {
+            return 0;
         }
-        let slowest = pitch_ratio(
-            self.pitch_offset + self.bend_offset
-                - f64::from(self.bend_range)
-                - 128.0
-                - f64::from(self.params.lfopitch - 0.5).abs() * 48.0
-                - f64::from(self.params.penvamt - 0.5).abs() * 96.0,
-        );
-        let max_frames = (audio.frames.len() as f64 * self.sample_rate
-            / (f64::from(audio.sample_rate) * slowest))
-            .ceil() as u64;
-        max_frames.max(self.envelope.tail_frames())
+        self.envelope
+            .tail_frames()
+            .max(self.automation_tail)
+            .max(self.slice_tail(&|_, value| [value; 2]))
     }
 
     fn event(&mut self, event: &MidiEvent) {

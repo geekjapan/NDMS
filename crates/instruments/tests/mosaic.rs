@@ -519,3 +519,40 @@ fn mosaic_limits_and_fades_are_applied_to_subsequent_strikes() {
         assert_eq!(m.active_voices(), Some(1));
     });
 }
+
+#[test]
+fn mosaic_prepares_for_the_lowest_automated_release_pitch_without_applying_it() {
+    let root = tempfile::tempdir().unwrap();
+    sample(&root.path().join("fixture.wav"));
+    let node = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let program = "mosaic 1\nfile fixture.wav\nzone f=0 root=60 lm=1\nzone f=0 root=60 klo=60 khi=60 trig=1\n";
+    let row = REGISTRATIONS.iter().find(|r| r.kind == 17).unwrap();
+    let mut values: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
+    values[22] = 0.;
+    let doc = open(root.path(), &node, &state(&values, program));
+    let mut part = track(node);
+    let prepare = |track: &serde_json::Value| Instrument::prepare(&doc, track, RATE).unwrap();
+    let mut plain = prepare(&part);
+    let lane = |id: &str, end: f32| {
+        json!({"target":3,"deviceIndex":-1,"pluginParamId":id,
+        "points":[{"beat":0,"value":0.5},{"beat":1,"value":end}]})
+    };
+    part["automation"] = json!([
+        lane("relon", 1.),
+        lane("transpose", 0.),
+        lane("bendrange", 0.5)
+    ]);
+    let mut automated = prepare(&part);
+    assert!(automated.tail_frames() >= 8 * 3072);
+    let mut a = [[0.; 2]; 1024];
+    let mut b = a;
+    let notes = [note_on(60), note_off(60)];
+    plain.process(&mut a, &notes);
+    automated.process(&mut b, &notes);
+    assert_eq!(a, b);
+    part["automation"][0]["suppressRead"] = json!(true);
+    assert_eq!(prepare(&part).tail_frames(), plain.tail_frames());
+    part["automation"][0]["suppressRead"] = json!(false);
+    part["automation"][0]["chain"] = json!(0);
+    assert_eq!(prepare(&part).tail_frames(), plain.tail_frames());
+}

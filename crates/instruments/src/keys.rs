@@ -468,6 +468,7 @@ pub(crate) struct Keys {
     sample_rate: f64,
     fx: Effects,
     pedal_channels: u16,
+    automation_tail: u64,
     last_note: i32,
     global: [f32; 3],
     fade_samples: usize,
@@ -497,6 +498,7 @@ impl Keys {
             fx: Effects::new(&params, sr),
             params,
             pedal_channels: 0,
+            automation_tail: 0,
             last_note: -1,
             global: [0.0; 3],
             fade_samples: ((0.005 * sr) as usize).max(8),
@@ -762,6 +764,17 @@ impl VoiceEngine for Keys {
         self.fx.reset();
     }
 
+    fn reserve_automation_tail(&mut self, range: &dyn Fn(&str, f32) -> [f32; 2]) {
+        let p = &self.params;
+        self.automation_tail = release_frames(
+            range("pedal", p.pedal)[1] >= 0.5,
+            range("decay", p.decay)[1],
+            range("age", p.age)[1],
+            range("damper", p.damper)[0],
+            self.sample_rate,
+        );
+    }
+
     fn tail_frames(&self) -> u64 {
         release_frames(
             self.params.pedal >= 0.5,
@@ -770,6 +783,7 @@ impl VoiceEngine for Keys {
             self.params.damper,
             self.sample_rate,
         )
+        .max(self.automation_tail)
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
