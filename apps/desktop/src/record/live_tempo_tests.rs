@@ -458,7 +458,7 @@ impl eframe::Storage for Stored {
 }
 
 #[test]
-fn f0140_a_tempo_tapped_during_the_count_in_applies_once_the_take_runs() {
+fn f0140_a_tempo_tapped_during_the_count_in_applies_at_once() {
     let lane = json!([{"target":6,"points":[
         {"beat":0,"value":240},{"beat":6,"value":240},{"beat":6,"value":200}
     ]}]);
@@ -478,14 +478,13 @@ fn f0140_a_tempo_tapped_during_the_count_in_applies_once_the_take_runs() {
         app.playback.beat = 4.0;
         app.recording_action(RecordingAction::Start, &ctx);
         assert!(app.playback.slot_count_pending());
+        run(&mut app, &ctx);
         tap(&mut app, &ctx, 150.0);
-        assert_eq!(
-            app.notice.as_ref().unwrap().message,
-            "Tap tempo · 150 BPM · Applies when recording starts"
-        );
+        assert_eq!(app.notice.as_ref().unwrap().message, "Tap tempo · 150 BPM");
+        assert_ne!(session(&app).stamp(), stamp);
+        assert_eq!(bpm(&app), 150.0);
+        assert!(capture(&app).count_in_waiting());
         while capture(&app).count_in_waiting() {
-            assert_eq!(session(&app).stamp(), stamp);
-            assert_eq!(bpm(&app), 240.0);
             tick(&mut app, &ctx);
             std::thread::sleep(Duration::from_millis(1));
         }

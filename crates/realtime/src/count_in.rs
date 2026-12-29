@@ -69,6 +69,9 @@ impl From<u64> for CountInClock {
 }
 
 impl CountInClock {
+    /// How often one count-in can change its tempo.
+    pub const CHANGES: usize = TEMPOS - 1;
+
     pub fn new(frames: u64) -> Self {
         let entries = std::iter::repeat_with(|| Tempo {
             from: AtomicU64::new(0),
@@ -89,11 +92,6 @@ impl CountInClock {
     /// Whether the callback has picked the count-in up. Its tempo cannot change before.
     pub fn started(&self) -> bool {
         self.0.started.load(Acquire)
-    }
-
-    /// Whether the count-in has to keep its speed from now on.
-    pub fn is_full(&self) -> bool {
-        self.0.len.load(Acquire) == TEMPOS
     }
 
     /// The tempo changes so far.
@@ -151,7 +149,8 @@ impl CountInClock {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Start {
-    Arrangement(Option<(GraphStamp, SessionRequestId)>),
+    /// The Session pass that opens with the take, and the frame that the take was armed on.
+    Arrangement(Option<((GraphStamp, SessionRequestId), u64)>),
     Slot(usize, usize),
 }
 
@@ -266,7 +265,7 @@ impl Control {
         let Some((clock, tempos)) = &mut self.clock else {
             return false;
         };
-        let admitted = clock.started() && *tempos + 1 < TEMPOS;
+        let admitted = clock.started() && *tempos < CountInClock::CHANGES;
         *tempos += usize::from(admitted);
         admitted
     }
@@ -357,6 +356,7 @@ impl Audio {
     }
 
     /// Keep the beats that are left, and the start of the take, on a graph with another tempo.
+    /// The take goes on counting from the frame that it was armed on.
     /// A take whose track is gone stays on the old graph, and does not start.
     pub(crate) fn carry_tempo(
         &mut self,

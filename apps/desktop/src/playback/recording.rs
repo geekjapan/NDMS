@@ -11,12 +11,13 @@ use super::Playback;
 /// 2.7 s at 48 kHz (model/EngineTypes.h 102). Later frames are lost and read as silence.
 const BUS_QUEUE_FRAMES: usize = 1 << 17;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SlotCountIn {
     meter: ndms_transport::MeterMarker,
     pulse_frames: f64,
     beat_frames: f64,
     pub(crate) frames: u64,
+    pub(crate) clock: ndms_realtime::CountInClock,
 }
 
 #[derive(Clone)]
@@ -38,6 +39,12 @@ pub(crate) struct ArrangementRolling {
     stamp: ndms_realtime::GraphStamp,
 }
 
+impl ArrangementCountIn {
+    pub(crate) fn count_in(&self) -> &ndms_realtime::CountInClock {
+        &self.count.clock
+    }
+}
+
 impl SlotCountIn {
     pub(crate) fn new(
         session: &ndms_session::ProjectSession,
@@ -50,20 +57,23 @@ impl SlotCountIn {
             .map_err(|error| error.to_string())?;
         let meter = map.at_beat(beat).marker;
         let bar_frames = meter.beats_per_bar() * f64::from(rate) * 60.0 / bpm;
+        let frames = (bar_frames * f64::from(bars)).round() as u64;
         Ok(Self {
             meter,
             pulse_frames: bar_frames / f64::from(meter.pulses_per_bar()),
             beat_frames: bar_frames / f64::from(meter.numerator),
-            frames: (bar_frames * f64::from(bars)).round() as u64,
+            frames,
+            clock: ndms_realtime::CountInClock::new(frames),
         })
     }
 
     /// Negative bars that count up to the start, such as −2.1 to −1.4 in 4/4
     /// (Nota TransportViewModel.cs 396-405 at ea4778c2).
-    fn readout(self, remaining: u64) -> String {
+    fn readout(&self, remaining: u64) -> String {
         let per_bar = self.meter.numerator;
         // The beat that is sounding counts as left.
-        let left = (remaining as f64 / self.beat_frames - 1e-6).ceil().max(1.0) as u32;
+        let beats = remaining as f64 * self.clock.current().speed / self.beat_frames;
+        let left = (beats - 1e-6).ceil().max(1.0) as u32;
         let (bar, beat) = (left.div_ceil(per_bar), per_bar - (left - 1) % per_bar);
         format!("\u{2212}{bar}.{beat}")
     }
@@ -73,12 +83,16 @@ impl SlotCountIn {
         rate: u32,
         sounds: ndms_engine::ClickSounds,
     ) -> Box<ndms_realtime::CountInMixer> {
-        let mut frame = 0;
+        let mut frame = 0_u64;
         let mut last = None;
         let mut voice = ndms_engine::ClickVoice::default();
         Box::new(move |main, _| {
+            // The callback changes the tempo between blocks.
+            let tempo = self.clock.current();
+            let passed = self.frames as f64 - tempo.left;
             for sample in main {
-                let pulse = (frame as f64 / self.pulse_frames + 1e-9) as u64;
+                let played = passed + (frame - tempo.from) as f64 * tempo.speed;
+                let pulse = (played / self.pulse_frames + 1e-9) as u64;
                 if last != Some(pulse) {
                     voice.trigger(self.meter.click_accent(pulse), rate, &sounds);
                     last = Some(pulse);
@@ -94,7 +108,7 @@ impl Playback {
     /// The position readout while a count-in runs.
     pub(crate) fn count_in_readout(&self) -> Option<String> {
         let remaining = self.output.as_ref()?.count_in_remaining();
-        (remaining != 0).then(|| self.count_in.map(|count| count.readout(remaining)))?
+        (remaining != 0).then(|| Some(self.count_in.as_ref()?.readout(remaining)))?
     }
 
     pub(crate) fn recording_preview_control(&mut self) -> Option<&mut ndms_realtime::Control> {
@@ -512,14 +526,14 @@ impl Playback {
         let output = self.output.as_mut().expect("clock has output");
         let mixer = output.clocked_count_in_mixer(
             plan.clock,
-            plan.count.mixer(plan.rate, self.click_sounds.clone()),
+            (plan.count.clone()).mixer(plan.rate, self.click_sounds.clone()),
         );
         let pass = output
             .control()
             .arm_arrangement_take(
                 plan.stamp,
                 plan.frame,
-                plan.count.frames,
+                plan.count.clock.clone(),
                 mixer,
                 follow_session,
             )
@@ -535,6 +549,8 @@ impl Playback {
         Ok(pass)
     }
 
+    /// Whether the take runs, or `None` once its transport is gone. `take` and `followed` are
+    /// those of `arrangement_rolling_playing`.
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
@@ -668,15 +684,17 @@ impl Playback {
             })
             .ok_or("Playback changed before the Session recording started.")?;
         let output = self.output.as_mut().expect("clock has output");
-        let mixer = output
-            .clocked_count_in_mixer(clock, count_in.mixer(plan.rate, self.click_sounds.clone()));
+        let mixer = output.clocked_count_in_mixer(
+            clock,
+            (count_in.clone()).mixer(plan.rate, self.click_sounds.clone()),
+        );
         output
             .control()
             .play_after_session_count_in(
                 snapshot.stamp,
                 snapshot.position,
                 (plan.track_index, plan.scene),
-                count_in.frames,
+                count_in.clock.clone(),
                 mixer,
             )
             .map_err(|error| error.to_string())?;

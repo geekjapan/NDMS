@@ -745,6 +745,18 @@ impl SessionAudio {
         self.event_loss.fetch_add(1, Ordering::Release);
     }
 
+    /// Open a take's pass on the frame that the take was armed on. A tempo held during its
+    /// count-in can have moved the playhead from there.
+    pub(crate) fn open_take(
+        &mut self,
+        renderer: &Renderer,
+        (stamp, id): (GraphStamp, SessionRequestId),
+        armed: u64,
+    ) {
+        self.capture_slots(renderer, stamp, Some(id));
+        self.shift_capture_clock(armed, renderer.position());
+    }
+
     pub(crate) fn capture_slots(
         &mut self,
         renderer: &Renderer,
