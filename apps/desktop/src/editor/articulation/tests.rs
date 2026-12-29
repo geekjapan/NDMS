@@ -602,9 +602,10 @@ fn leaving_unsaved_map_changes_asks_before_it_discards_them() {
     assert_eq!(draft(&ui).unwrap()["name"], "Brass");
     // Without changes, no question.
     let manager = ui.frame(vec![], vec![]);
-    let manager = ui.click(label(&manager, "New map"));
+    ui.click(label(&manager, "New map"));
     assert_eq!(draft(&ui).unwrap()["name"], "New articulation map");
     assert_eq!(ui.app.articulation.library.len(), library.len() + 1);
+    let manager = ui.frame(vec![], vec![]);
     ui.click(label(&manager, "Winds"));
     let open = ui.app.articulation.draft.as_ref().unwrap();
     assert_eq!(open.opened, shared_map());
