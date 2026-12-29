@@ -16,7 +16,7 @@ mod arrangement;
 mod assistant;
 pub(crate) mod automation;
 pub(crate) mod device;
-mod device_ops;
+pub(crate) mod device_ops;
 pub(crate) mod dsp_source;
 pub(crate) mod kit_tools;
 pub(crate) mod launcher;
@@ -547,8 +547,8 @@ static TOOLS: &[Tool] = &[
     ),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
     tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved audio reference as the Chamber impulse response. Four or more channels load the first four as true stereo, and three channels load the first two.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
-    tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
-    tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
+    tool!("group_devices", ["devices"], Change, "Group a contiguous run of devices into a single rack in one undo step. Plug-ins need project edit permission. Plug-ins and Custom effects need new playback approval inside the rack.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
+    tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix. Plug-ins need project edit permission. Plug-ins and Custom effects need new playback approval.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
     tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
     tool!("set_effect_rack_drywet", ["devices"], Change, "Set the rack dry/wet balance.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
     tool!("set_effect_rack_volume", ["devices"], Change, "Set the overall rack output gain.", "trackId":"integer", "deviceIndex":"integer", "value":"number"),
@@ -1414,8 +1414,8 @@ pub(crate) fn edit(
         | "set_track_input"
         | "ungroup"
         | "consolidate_clips" => arrangement::edit(name, args, session, expected, sample_rate),
-        "group_devices" | "ungroup_rack" | "set_effect_rack_chain_instrument" => {
-            device_ops::edit(name, args, session, expected)
+        "set_effect_rack_chain_instrument" => {
+            device_ops::set_effect_rack_chain_instrument(args, session, expected)
         }
         "set_effect_rack_mode"
         | "set_effect_rack_drywet"

@@ -15,7 +15,9 @@ use std::path::Path;
 use ndms_project::ProjectDocument;
 use ndms_scripts::{Cancellation, Fingerprint, ScriptError, ScriptHost, validate_tool_patch};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, SessionError, TrackId,
+    Command, DeviceId, DeviceKind, PluginId, ProjectSession, RackEdit, RackMacroMapping,
+    SessionError, TrackId,
+    rack_layout::{Chain, Child, Payload, RackKind, RackState},
 };
 use serde_json::json;
 
@@ -128,6 +130,102 @@ fn a_run_edits_audio_racks_after_layout_changes_and_undoes_the_whole_batch() {
     session.undo(result.stamp).unwrap();
     assert_eq!(session.document().manifest(), &manifest);
     assert!(!session.can_undo());
+}
+
+// EffectRackTools.cs:125-126: "Copy a chain right after itself: its devices, select range, mix and
+// its macro mappings." RackCore.cpp:279-309 has no rule about the kind of the copied devices.
+#[test]
+fn f1659_a_chain_with_a_plugin_is_copied_without_its_approval() {
+    let plugin = PluginId::Vst2(0x1234);
+    let mapping = |chain, device| RackMacroMapping {
+        macro_index: 1,
+        chain,
+        device,
+        parameter: 0,
+        min: 0.25,
+        max: 0.75,
+        curve: 0,
+    };
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains = vec![
+        Chain {
+            name: "Source".into(),
+            effects: vec![
+                Child {
+                    kind: -1,
+                    plugin_id: plugin.to_string(),
+                    payload: Payload::Bytes(b"opaque state".to_vec()),
+                    ..Child::default()
+                },
+                Child {
+                    kind: 4,
+                    ..Child::default()
+                },
+            ],
+            select: [3, 90],
+            gain: 0.5,
+            ..Chain::default()
+        },
+        Chain {
+            name: "Later".into(),
+            ..Chain::default()
+        },
+    ];
+    state.mappings = vec![mapping(0, 1), mapping(1, -2)];
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] =
+        json!([{"type":0, "devices":[{"builtinKind":5, "state":reference}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::ActivateHostedEffect {
+                    chain: 0,
+                    slot: 0,
+                    plugin_id: plugin,
+                },
+            }],
+        )
+        .unwrap();
+    let approved = session.rack_effect_id(rack, 0, 0).unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let source = r#"
+        tool({can:'change', run({trackId}) {
+            const copy = nota.duplicate_effect_rack_chain({trackId, deviceIndex:0, chain:0});
+            return {copy, chains:nota.get_effect_rack({trackId, deviceIndex:0}).chains.length};
+        }});
+    "#;
+    let host = host(source);
+    let cancel = Cancellation::default();
+    let run = host
+        .prepare(&session, source, json!({"trackId":track}))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, json!({"copy":1, "chains":3}));
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!(after.chains[0], before.chains[0]);
+    assert_eq!(after.chains[1].effects, before.chains[0].effects);
+    assert_eq!(
+        (after.chains[1].select, after.chains[1].gain),
+        ([3, 90], 0.5)
+    );
+    assert_eq!(after.chains[2], before.chains[1]);
+    assert_eq!(
+        after.mappings,
+        [mapping(0, 1), mapping(2, -2), mapping(1, 1)]
+    );
+    assert_eq!(session.rack_effect_id(rack, 0, 0), Some(approved));
+    assert_eq!(session.rack_effect_id(rack, 1, 0), None);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
 }
 
 #[test]

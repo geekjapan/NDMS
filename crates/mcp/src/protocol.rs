@@ -450,7 +450,12 @@ pub(crate) fn dispatch(
                     .host
                     .plugins
                     .as_ref()
-                    .filter(|_| tool.name == "move_device_to_track")
+                    .filter(|_| {
+                        matches!(
+                            tool.name,
+                            "move_device_to_track" | "group_devices" | "ungroup_rack"
+                        )
+                    })
                     .cloned(),
             });
         }
@@ -556,21 +561,30 @@ impl Call {
             Access::Change | Access::Destroy | Access::MonitorControl => {
                 match self.expected.or(observed) {
                     Some(stamp)
-                        if stamp == session.stamp() && tool.name == "move_device_to_track" =>
+                        if stamp == session.stamp()
+                            && matches!(
+                                tool.name,
+                                "move_device_to_track" | "group_devices" | "ungroup_rack"
+                            ) =>
                     {
-                        let plugins = self.transfer_catalog.as_ref().filter(|grant| {
-                            published
-                                .host
-                                .plugins
-                                .as_ref()
-                                .is_some_and(|current| std::sync::Arc::ptr_eq(grant, current))
-                        });
-                        tools::device::transfer_device(
-                            &self.arguments,
-                            session,
-                            stamp,
-                            plugins.map(AsRef::as_ref),
-                        )
+                        let plugins = self
+                            .transfer_catalog
+                            .as_ref()
+                            .filter(|grant| {
+                                published
+                                    .host
+                                    .plugins
+                                    .as_ref()
+                                    .is_some_and(|current| std::sync::Arc::ptr_eq(grant, current))
+                            })
+                            .map(AsRef::as_ref);
+                        let args = &self.arguments;
+                        match tool.name {
+                            "move_device_to_track" => {
+                                tools::device::transfer_device(args, session, stamp, plugins)
+                            }
+                            name => tools::device_ops::group(name, args, session, stamp, plugins),
+                        }
                     }
                     Some(stamp)
                         if stamp == session.stamp() && tool.name == "set_automation_points" =>

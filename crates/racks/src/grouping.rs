@@ -526,14 +526,14 @@ pub fn group_with_budget(
         }
     }
     if !with_instrument {
-        chain.name = group_chain_name(
-            family,
-            if has_fx {
-                read_i32(&fx[0], "builtinKind", 0)
-            } else {
-                read_i32(&midi[0], "kind", 0)
-            },
-        )
+        chain.name = if has_fx {
+            group_effect_name(
+                read_i32(&fx[0], "builtinKind", 0),
+                fx[0]["pluginName"].as_str(),
+            )
+        } else {
+            group_chain_name(family, read_i32(&midi[0], "kind", 0))
+        }
         .to_owned();
     }
     let mut rack = RackState::empty(kind);
@@ -893,6 +893,15 @@ pub fn ungroup(
             chain_mix_dropped: !mix_default,
         },
     ))
+}
+
+/// A plug-in shows its own name, or "Plugin" without one (PluginEffect.h:35).
+pub fn group_effect_name(kind: i32, plugin: Option<&str>) -> &str {
+    if kind < 0 {
+        plugin.filter(|name| !name.is_empty()).unwrap_or("Plugin")
+    } else {
+        group_chain_name(Family::Effect, kind)
+    }
 }
 
 pub fn group_chain_name(family: Family, kind: i32) -> &'static str {

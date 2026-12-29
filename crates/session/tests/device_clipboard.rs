@@ -532,6 +532,149 @@ fn desktop_group_roundtrips_hosted_instrument_and_bypassed_custom_through_save()
     );
 }
 
+// EngineRackGrouping.cpp:290-304: an audio run takes hosted effects and the Custom audio effect,
+// and Custom MIDI and instruments are refused. EngineRackGrouping.cpp:376-377 names the chain
+// after the first device and PluginEffect.h:35 gives a plug-in's name.
+#[test]
+fn f1647_approved_grouping_takes_plugins_and_custom_audio_and_ends_their_approval() {
+    use ndms_session::{PluginId, rack_layout::GroupFamily};
+    let plugin = PluginId::Vst2(0x2345);
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&[0, 156, 9, 0])
+        .unwrap();
+    let devices = json!([
+        {"builtinKind":-1,"pluginId":plugin,"pluginName":"Wide","bypassed":false,"state":state,
+         "sidechainSource":1},
+        {"builtinKind":28,"bypassed":false,"preset":{"path":"p","name":"n"}},
+        {"builtinKind":4,"bypassed":true}
+    ]);
+    let lane = json!([{"target":3,"deviceIndex":0,"pluginParamId":"vst2-p0","points":[{"beat":1.0,"value":0.3}]}]);
+    for master in [false, true] {
+        let bus = json!({"type":0,"devices":devices,"automation":lane});
+        let manifest = if master {
+            json!({"formatVersion":39,"tracks":[{"type":0},{"type":0}],"master":bus})
+        } else {
+            json!({"formatVersion":39,"tracks":[bus,{"type":0}]})
+        };
+        let mut session = ProjectSession::new(doc.clone().with_manifest(manifest).unwrap());
+        let owner = if master {
+            ndms_session::TrackId::MASTER
+        } else {
+            session.track_id(0).unwrap()
+        };
+        let track = (!master).then_some(owner);
+        let node = |session: &ProjectSession| {
+            let manifest = session.document().manifest();
+            if master {
+                manifest["master"].clone()
+            } else {
+                manifest["tracks"][0].clone()
+            }
+        };
+        let old = session.device_id(owner, DeviceKind::Audio, 0).unwrap();
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        for refused in [None, Some((plugin, DeviceKind::Instrument))] {
+            assert!(
+                session
+                    .group_approved_devices(stamp, track, (-1, 0), false, (0, 3), |id, kind| {
+                        refused == Some((id, kind))
+                    })
+                    .is_err()
+            );
+        }
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        let approved = |id, kind| (id, kind) == (plugin, DeviceKind::Audio);
+        let (_, index) = session
+            .group_approved_devices(stamp, track, (-1, 0), false, (0, 3), approved)
+            .unwrap();
+        assert_eq!(index, 0);
+        let rack = session.device_id(owner, DeviceKind::Audio, 0).unwrap();
+        let grouped = session.rack_state(rack).unwrap();
+        let [chain] = grouped.chains.as_slice() else {
+            panic!("one chain");
+        };
+        assert_eq!(chain.name, "Wide");
+        assert_eq!(chain.effects.len(), 3);
+        assert_eq!(chain.effects[0].plugin_id, plugin.to_string());
+        assert_eq!(chain.effects[0].payload.bytes(), Some(&[0, 156, 9, 0][..]));
+        assert_eq!(
+            chain.effects.iter().map(|fx| fx.bypassed).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        assert_ne!(rack, old);
+        assert_eq!(session.rack_effect_id(rack, 0, 0), None);
+        assert_eq!(session.activated_rack_plugins().count(), 0);
+        let row = node(&session);
+        assert_eq!(row["automation"][0]["chain"], 0);
+        assert_eq!(row["automation"][0]["slot"], 0);
+        assert_eq!(row["nestedSidechains"][0]["source"], 1);
+        let after = session.document().manifest().clone();
+
+        let stamp = session.stamp();
+        assert!(
+            session
+                .ungroup_approved_rack(stamp, track, GroupFamily::Effect, 0, |_, _| false)
+                .is_err()
+        );
+        assert_eq!(session.document().manifest(), &after);
+        let result = session
+            .ungroup_approved_rack(stamp, track, GroupFamily::Effect, 0, approved)
+            .unwrap();
+        assert_eq!(result.restored, 3);
+        let row = node(&session);
+        for field in ["pluginId", "pluginName", "bypassed", "state", "sidechainSource"] {
+            assert_eq!(row["devices"][0][field], devices[0][field], "{field}");
+        }
+        assert_eq!(row["devices"][1], devices[1]);
+        assert_eq!(row["devices"][2], devices[2]);
+        assert_eq!(row["automation"][0]["deviceIndex"], 0);
+        assert!(row["automation"][0]["chain"].is_null());
+        let restored = session.device_id(owner, DeviceKind::Audio, 0).unwrap();
+        assert!(restored != old && restored != rack);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(session.device_id(owner, DeviceKind::Audio, 0), Some(old));
+    }
+}
+
+#[test]
+fn f1647_approved_grouping_keeps_the_pinned_refusals() {
+    for (row, midi, instrument, effects) in [
+        (json!({"type":1,"instrument":{"kind":20}}), (0, 0), true, (0, 0)),
+        (json!({"type":1,"midiEffects":[{"kind":7}]}), (0, 1), false, (0, 0)),
+        (
+            json!({"type":0,"devices":[{"builtinKind":4},{"builtinKind":5}]}),
+            (0, 0),
+            false,
+            (0, 2),
+        ),
+    ] {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion":39,"tracks":[row]}))
+                .unwrap(),
+        );
+        let stamp = session.stamp();
+        assert!(
+            session
+                .group_approved_devices(
+                    stamp,
+                    session.track_id(0),
+                    midi,
+                    instrument,
+                    effects,
+                    |_, _| true
+                )
+                .is_err()
+        );
+        assert_eq!(session.stamp(), stamp);
+    }
+}
+
 #[test]
 fn desktop_group_rejects_unrepresentable_or_unreadable_devices_atomically() {
     for (row, midi, instrument, effects) in [

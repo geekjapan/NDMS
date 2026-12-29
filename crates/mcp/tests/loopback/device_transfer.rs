@@ -289,10 +289,10 @@ fn arp_copy_clears_all_fields_of_a_nested_cc_address() {
     );
 }
 
-const FX: PluginId = PluginId::Vst2(0x2345);
-const SYNTH: PluginId = PluginId::Vst3([0x31; 16]);
+pub(super) const FX: PluginId = PluginId::Vst2(0x2345);
+pub(super) const SYNTH: PluginId = PluginId::Vst3([0x31; 16]);
 
-fn publish(
+pub(super) fn publish(
     server: &mut McpServer,
     session: &ProjectSession,
     entries: &[(PluginId, bool)],

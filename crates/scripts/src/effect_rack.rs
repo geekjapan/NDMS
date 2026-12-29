@@ -24,7 +24,7 @@ pub(crate) struct InsertRack {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RackChains {
-    Audio(Vec<bool>),
+    Audio(usize),
     Midi(Vec<Vec<bool>>),
 }
 
@@ -46,20 +46,7 @@ impl InsertRack {
             };
         *budget = budget.checked_sub(items)?;
         let chains = match family {
-            DeviceKind::Audio => RackChains::Audio(
-                state
-                    .chains
-                    .iter()
-                    .map(|chain| {
-                        std::iter::once(&chain.instrument)
-                            .chain(&chain.effects)
-                            .chain(&chain.midi)
-                            .all(|child| {
-                                child.plugin_id.is_empty() && child.payload.rack().is_none()
-                            })
-                    })
-                    .collect(),
-            ),
+            DeviceKind::Audio => RackChains::Audio(count),
             DeviceKind::Midi => RackChains::Midi(
                 state
                     .chains
@@ -91,7 +78,7 @@ impl InsertRack {
 
     pub(crate) fn appended(family: DeviceKind, kind: i32) -> Option<Self> {
         let chains = match (family, kind) {
-            (DeviceKind::Audio, 5) => RackChains::Audio(Vec::new()),
+            (DeviceKind::Audio, 5) => RackChains::Audio(0),
             (DeviceKind::Midi, 6) => RackChains::Midi(vec![Vec::new()]),
             _ => return None,
         };
@@ -203,7 +190,7 @@ impl Edit {
                 value,
                 ..
             } => {
-                if chain >= chains.len() || !value.is_finite() {
+                if chain >= *chains || !value.is_finite() {
                     return Err("invalid effect rack chain mixer target or value");
                 }
                 let (volume, pan, mute, solo) = match field.to_ascii_lowercase().as_str() {
@@ -236,33 +223,29 @@ impl Edit {
                 volume: unit(value)?,
             },
             Self::AddEffectRackChain { .. } => {
-                require_chain_capacity(chains)?;
-                reply = chains.len().into();
-                chains.push(true);
+                require_chain_capacity(*chains)?;
+                reply = (*chains).into();
+                *chains += 1;
                 RackEdit::AddChain {
                     instrument_kind: None,
                 }
             }
             Self::DuplicateEffectRackChain { chain, .. } => {
-                require_chain_capacity(chains)?;
-                match chains.get(chain) {
-                    Some(true) => (),
-                    Some(false) => {
-                        return Err("cannot duplicate a chain with hosted or nested devices");
-                    }
-                    None => return Err("unknown effect rack chain"),
+                require_chain_capacity(*chains)?;
+                if chain >= *chains {
+                    return Err("unknown effect rack chain");
                 }
                 let index = chain + 1;
                 reply = index.into();
-                chains.insert(index, true);
+                *chains += 1;
                 RackEdit::DuplicateChain { chain, index }
             }
             Self::RemoveEffectRackChain { chain, .. } => {
-                if chain >= chains.len() {
+                if chain >= *chains {
                     return Err("unknown effect rack chain");
                 }
                 reply = true.into();
-                chains.remove(chain);
+                *chains -= 1;
                 RackEdit::RemoveChain { chain }
             }
             Self::SetEffectRackChainInstrument {
@@ -270,7 +253,7 @@ impl Edit {
                 instrument_kind,
                 ..
             } => {
-                if chain >= chains.len() {
+                if chain >= *chains {
                     return Err("unknown effect rack chain");
                 }
                 if matches!(instrument_kind, 3 | 4 | 19 | 20)
@@ -324,8 +307,8 @@ fn unit(value: f64) -> Result<f64, &'static str> {
         .ok_or("invalid effect rack value")
 }
 
-fn require_chain_capacity(chains: &[bool]) -> Result<(), &'static str> {
-    if chains.len() >= 128 {
+fn require_chain_capacity(chains: usize) -> Result<(), &'static str> {
+    if chains >= 128 {
         return Err("effect rack chain capacity reached");
     }
     Ok(())
