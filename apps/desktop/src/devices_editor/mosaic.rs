@@ -198,7 +198,7 @@ impl Editor {
             })
             .is_some_and(|param| param.value() >= 0.5);
 
-        ui.push_id(("mosaic-zones", target, stamp.generation), |ui| {
+        let card = ui.push_id(("mosaic-zones", target, stamp.generation), |ui| {
             let id = ui.id();
             let mut selection = ui
                 .data(|data| data.get_temp::<Selection>(id))
@@ -390,6 +390,10 @@ impl Editor {
             }
             ui.data_mut(|data| data.insert_temp(id, selection));
         });
+        if let Some(import) = import::drop_on(ui, card.response.rect, key) {
+            self.import = Some(import);
+            ui.ctx().request_repaint();
+        }
     }
 }
 

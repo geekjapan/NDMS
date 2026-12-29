@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#[test]
+fn f1273_files_and_instrument_rows_open_mosaic_instead_of_inserting_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("Test Pack");
+    fs::create_dir_all(root.join("samples")).unwrap();
+    let sfz = root.join("Two.sfz");
+    fs::write(&sfz, "<control> label_cc3=Pulse\n#include \"layers.inc\"").unwrap();
+    fs::write(
+        root.join("layers.inc"),
+        r"<group> hicc3=63 <region> key=41 sample=samples\tone.wav
+        <group> locc3=64 <region> key=72 sample=samples\tone.wav",
+    )
+    .unwrap();
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 2048],
+    }
+    .write_wav(&root.join("samples/tone.wav"))
+    .unwrap();
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.browser_visible = true;
+    app.workspace = Some(crate::Workspace::new(ProjectDocument::new(), &ctx, false));
+    app.browser.preferences.sample_player.auto = false;
+    app.browser.approve_folder(&ctx, &root).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.browser.scans.is_empty() {
+        app.poll_panels(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let before = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    app.browser.select_tab(Tab::Instruments);
+    click_label(&ctx, &mut app, "Mosaic · SF2 / SFZ");
+    click_label(&ctx, &mut app, "Two.sfz");
+    assert!(matches!(app.browser.tab, Tab::Files));
+    assert_eq!(app.browser.selected.as_ref(), Some(&sfz));
+    desktop_frame(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Open in Mosaic…");
+    let wait = |app: &mut crate::Desktop, label: &str| {
+        loop {
+            let output = desktop_frame(&ctx, app, vec![]);
+            if label_position(&output, label).is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Missing {label}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut app, "Add Mosaic track");
+    click_label(&ctx, &mut app, "Pulse 0–63");
+    wait(&mut app, "Pulse 64–127");
+    click_label(&ctx, &mut app, "Pulse 64–127");
+    wait(&mut app, "Add Mosaic track");
+    wait(&mut app, "cc3=64");
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    click_label(&ctx, &mut app, "Add Mosaic track");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    assert_eq!(session.mosaic_zone_layout(track).unwrap()[0].keys, [72, 72]);
+    assert!(session.track_id(1).is_none());
+    assert!(app.browser.pending.is_none());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.mosaic_zone_layout(track).unwrap()[0].keys, [72, 72]);
+}
+
+#[test]
+fn f1273_browser_preview_uses_the_first_playable_zone_and_rejects_escaped_dependencies() {
+    mod fixture {
+        include!("../../../../crates/mcp/tests/support/synthetic_sf2.rs");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("Bank");
+    fs::create_dir(&root).unwrap();
+    let sf2 = root.join("Test.SF2");
+    fs::write(&sf2, fixture::synthetic_sf2()).unwrap();
+    let sfz = root.join("Test.SFZ");
+    fs::write(&sfz, "<region> sample=tone.wav key=41 lovel=20 hivel=32").unwrap();
+    let audio = Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.2; 2]; 2400],
+    };
+    audio.write_wav(&root.join("tone.wav")).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for file in [&sf2, &sfz] {
+        let preview = audition::render_mosaic(file, &cancel).unwrap();
+        assert_eq!(preview.frames.len(), 48_000);
+        assert!(
+            preview.frames[..2400]
+                .iter()
+                .flatten()
+                .any(|s| s.abs() > 0.001)
+        );
+        assert!(
+            preview.frames[4800..]
+                .iter()
+                .flatten()
+                .all(|s| s.abs() < 0.00001)
+        );
+    }
+    audio.write_wav(&base.join("outside.wav")).unwrap();
+    fs::write(&sfz, "<region> sample=../outside.wav key=60").unwrap();
+    assert!(audition::render_mosaic(&sfz, &cancel).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&base, root.join("alias")).unwrap();
+        fs::write(&sfz, "<region> sample=alias/outside.wav key=60").unwrap();
+        assert!(audition::render_mosaic(&sfz, &cancel).is_err());
+    }
+}

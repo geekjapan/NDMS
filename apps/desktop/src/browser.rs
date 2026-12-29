@@ -15,6 +15,7 @@ mod import_progress_tests;
 pub(crate) mod kit_samples;
 mod library;
 mod modular;
+pub(crate) mod mosaic;
 mod navigation;
 mod presets;
 mod projects;
@@ -351,6 +352,7 @@ pub(crate) struct BrowserState {
     settings_error: Option<String>,
     dirty: bool,
     library: Vec<Entry>,
+    mosaic_rows: Vec<usize>,
     index: sample_index::Index,
     scanned_directories: BTreeMap<PathBuf, Vec<PathBuf>>,
     files: Files,
@@ -648,6 +650,12 @@ impl BrowserState {
     }
 
     fn rebuild_navigation(&mut self) {
+        self.mosaic_rows = self
+            .library
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| mosaic::supported(&entry.path).then_some(i))
+            .collect();
         let mut roots = self.preferences.roots.clone();
         let mut packs = Vec::new();
         for pack in &self.pack_roots {
@@ -1170,6 +1178,12 @@ impl BrowserState {
                         }
                         Tab::History => self.history.show(ui, session, controls.history),
                         Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => {
+                            if self.tab == Tab::Instruments && !self.mosaic_rows.is_empty() {
+                                self.show_mosaic_files(ui, session.stamp(), target.blocked);
+                                if self.tab == Tab::Files {
+                                    return;
+                                }
+                            }
                             let stage = match self.tab {
                                 Tab::Instruments => DeviceKind::Instrument,
                                 Tab::AudioEffects => DeviceKind::Audio,
@@ -1590,7 +1604,10 @@ impl BrowserState {
                 {
                     toggle = Some(row.path.to_owned());
                 }
-                Some(KeyAction::Enter) if Some(row.path) != project_file && is_midi(row.path) => {
+                Some(KeyAction::Enter)
+                    if Some(row.path) != project_file
+                        && (is_midi(row.path) || mosaic::supported(row.path)) =>
+                {
                     insert = Some(row.path.to_owned());
                 }
                 Some(KeyAction::Audition)
@@ -1817,6 +1834,8 @@ impl BrowserState {
                             }
                             let kind = if row.file.is_none() {
                                 "Folder"
+                            } else if mosaic::supported(row.path) {
+                                "Mosaic instrument"
                             } else if is_midi(row.path) {
                                 "MIDI file"
                             } else {
@@ -1871,6 +1890,11 @@ impl BrowserState {
                                         sound,
                                         stamp: session.stamp(),
                                     });
+                                } else if mosaic::supported(&entry.path) {
+                                    response.dnd_set_drag_payload(mosaic::Instrument::new(
+                                        &entry.path,
+                                        session.stamp(),
+                                    ));
                                 } else if is_midi(&entry.path) {
                                     response.dnd_set_drag_payload(BrowserMidi(entry.path.clone()));
                                 } else {
@@ -1980,7 +2004,9 @@ impl BrowserState {
             });
         }
         if let Some(path) = insert {
-            if is_midi(&path) {
+            if mosaic::supported(&path) {
+                mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+            } else if is_midi(&path) {
                 self.midi_open = Some(path);
             } else {
                 self.insert_sample(
@@ -2028,7 +2054,8 @@ impl BrowserState {
             .as_ref()
             .filter(|path| {
                 kit_samples::Sound::find(path).is_some()
-                    || (supported(path) || is_midi(path)) && self.in_approved_folder(path)
+                    || (supported(path) || is_midi(path) || mosaic::supported(path))
+                        && self.in_approved_folder(path)
             })
             .cloned();
         self.sample_player.select(selection, auto);
@@ -2336,7 +2363,11 @@ impl BrowserState {
                 .then_some(&mut self.preferences.preset_preview.spectrum),
         );
         ui.horizontal_wrapped(|ui| {
-            if is_midi(&path) {
+            if mosaic::supported(&path) {
+                if ui.add(theme::primary_button("Open in Mosaic…")).clicked() {
+                    mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+                }
+            } else if is_midi(&path) {
                 if ui.add(theme::primary_button("Add MIDI track")).clicked() {
                     self.midi_open = Some(path.clone());
                 }
@@ -3004,7 +3035,7 @@ impl BrowserState {
                     self.check_existing_folders();
                     if self.selected.as_deref().is_some_and(|path| {
                         kit_samples::Sound::find(path).is_none()
-                            && (supported(path) || is_midi(path))
+                            && (supported(path) || is_midi(path) || mosaic::supported(path))
                             && (!self.in_approved_folder(path)
                                 || sample_index::signature(path).is_none())
                     }) {
@@ -3268,7 +3299,10 @@ impl BrowserState {
             }
             return Ok(());
         }
-        if !(supported(&source) || matches!(intent, Intent::Audition) && is_midi(&source)) {
+        if !(supported(&source)
+            || matches!(intent, Intent::Audition)
+                && (is_midi(&source) || mosaic::supported(&source)))
+        {
             return Err("Choose a WAV, AIFF, FLAC or MP3 file.".into());
         }
         let canonical = source
@@ -4435,6 +4469,8 @@ mod tests {
             matches!(browser.requests.as_slice(), [Request::RevealFile(file)] if *file == path)
         );
     }
+
+    include!("browser/mosaic_tests.rs");
 
     #[test]
     fn factory_sound_drag_publishes_one_pad_as_audio_and_sampler_input() {

@@ -249,7 +249,14 @@ impl Sample {
             return Self::from_audio(audio, channels, encoding, None);
         }
         let before = signature(&source).ok_or("The selected sample's location changed.")?;
-        let sample = if is_midi(&source) {
+        let sample = if super::mosaic::supported(&source) {
+            Self::from_audio(
+                audition::render_mosaic(&source, cancelled)?,
+                2,
+                None,
+                Some((source.clone(), before)),
+            )?
+        } else if is_midi(&source) {
             Self::from_audio(
                 audition::render_midi(&source, cancelled)?,
                 2,

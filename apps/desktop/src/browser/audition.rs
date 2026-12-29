@@ -494,6 +494,17 @@ fn render_excerpt(
 
 const SAMPLE_RATE: u32 = 48_000;
 
+pub(super) fn render_mosaic(
+    path: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> Result<Audio, String> {
+    let document =
+        crate::devices_editor::MosaicFileImport::preview(path, || cancelled.load(Relaxed))?;
+    let renderer =
+        ndms_engine::Renderer::prepare(&document, SAMPLE_RATE).map_err(|e| e.to_string())?;
+    render_pcm(renderer, SAMPLE_RATE as usize, cancelled)
+}
+
 pub(super) fn render_midi(path: &std::path::Path, cancelled: &AtomicBool) -> Result<Audio, String> {
     const MAX_MIDI_PREVIEW_FRAMES: u64 = 60 * SAMPLE_RATE as u64;
     if cancelled.load(Relaxed) {

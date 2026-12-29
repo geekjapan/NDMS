@@ -666,6 +666,12 @@ pub(crate) fn drop_on(
     stage: Option<DeviceKind>,
     insert_at: Option<f32>,
 ) -> bool {
+    if matches!(target, Target::NewTrack { .. })
+        && let Some(instrument) = super::mosaic::Instrument::drop_on(ui, rect, session.stamp())
+    {
+        instrument.queue(ui.ctx());
+        return true;
+    }
     if matches!(target, Target::Master) && TrackDrop::drop_on(ui, rect, session, TrackId::MASTER) {
         highlight(ui, rect, insert_at);
         return true;

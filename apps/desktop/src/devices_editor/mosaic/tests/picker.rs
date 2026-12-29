@@ -315,8 +315,7 @@ fn f1273_local_picker_adds_one_selected_track_and_rejects_a_stale_session() {
     let session = &app.workspace.as_ref().unwrap().session;
     let before = session.document().manifest().clone();
     let first = session.stamp();
-    app.mosaic_import
-        .open_local(first, path.clone(), Vec::new());
+    app.mosaic_import.open_local(first, path.clone(), false);
     wait(&mut app, "Add Mosaic track");
     click(&mut app, "000:005 Bass");
     click(&mut app, "000:005 Reed");
@@ -334,8 +333,7 @@ fn f1273_local_picker_adds_one_selected_track_and_rejects_a_stale_session() {
     assert_eq!(session.document().manifest(), &before);
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
-    app.mosaic_import
-        .open_local(session.stamp(), path, Vec::new());
+    app.mosaic_import.open_local(session.stamp(), path, false);
     wait(&mut app, "Add Mosaic track");
     let session = &mut app.workspace.as_mut().unwrap().session;
     session.undo(session.stamp()).unwrap();
@@ -353,4 +351,43 @@ fn f1273_local_picker_adds_one_selected_track_and_rejects_a_stale_session() {
             .manifest(),
         &before
     );
+}
+
+#[test]
+fn f1273_browser_drag_replaces_only_the_confirmed_card_and_checks_the_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("Two.sf2");
+    fs::write(&path, font(2)).unwrap();
+    let mut h = Harness::new();
+    let before = h.session.document().manifest().clone();
+    let drop_on_card = |h: &mut Harness, stamp| {
+        let point = plot(&h.render()).center();
+        h.frame(vec![Event::PointerMoved(point), button(point, true)]);
+        egui::DragAndDrop::set_payload(
+            &h.ctx,
+            crate::browser::mosaic::Instrument {
+                path: path.clone(),
+                stamp,
+            },
+        );
+        h.frame(vec![button(point, false)]);
+    };
+    let stamp = h.session.stamp();
+    drop_on_card(
+        &mut h,
+        Stamp {
+            revision: stamp.revision + 1,
+            ..stamp
+        },
+    );
+    text_position(&h.render().shapes, "Load files…");
+    drop_on_card(&mut h, stamp);
+    h.wait_for("Replace program");
+    h.pick("000:005 Bass", "000:005 Reed");
+    assert_eq!(h.session.document().manifest(), &before);
+    h.click_edit("Replace program");
+    assert!(h.session.track_id(1).is_none());
+    h.assert_range(60, 66);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.session.document().manifest(), &before);
 }

@@ -195,6 +195,44 @@ fn replace(target: Target, preset: PreparedFactoryMosaicPreset) -> Command {
     }
 }
 
+pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
+    use crate::browser::mosaic;
+    if let Some(source) = mosaic::Instrument::drop_on(ui, rect, key.0) {
+        return Some(Import {
+            choice: Choice::library(&source.path),
+            ..Import::choosing(key, async move { Some(vec![source.path]) })
+        });
+    }
+    if !ui.is_enabled()
+        || !ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .any(|f| f.path.as_deref().is_some_and(mosaic::supported))
+        })
+    {
+        return None;
+    }
+    let point = crate::midi_drop::external_drop_position(ui)?;
+    if !ui.clip_rect().intersect(rect).contains(point)
+        || ui.ctx().layer_id_at(point) != Some(ui.layer_id())
+    {
+        return None;
+    }
+    let files = ui.input_mut(|i| {
+        i.raw
+            .dropped_files
+            .extract_if(.., |f| {
+                f.path.as_deref().is_some_and(|p| {
+                    mosaic::supported(p) || extension(p, "wav") || extension(p, "inc")
+                })
+            })
+            .filter_map(|f| f.path)
+            .collect()
+    });
+    Some(Import::choosing(key, async move { Some(files) }))
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     active: &mut Option<Import>,
@@ -241,10 +279,12 @@ pub(super) fn show(
                     .clicked()
                 {
                     *active = Some(Import {
-                        choice: info
-                            .preset_index
-                            .map(Choice::Preset)
-                            .unwrap_or_else(|| Choice::Articulation(info.controllers.clone())),
+                        choice: info.preset_index.map(Choice::Preset).unwrap_or_else(|| {
+                            Choice::Articulation(
+                                info.controllers.clone(),
+                                picker::Scope::SelectedFiles,
+                            )
+                        }),
                         ..Import::choosing(key, choose())
                     });
                     ui.ctx().request_repaint();
@@ -380,8 +420,46 @@ impl<T> Import<T> {
 pub(crate) struct FileImport(Import<()>);
 
 impl FileImport {
-    pub(crate) fn new(stamp: Stamp, paths: Vec<PathBuf>) -> Self {
-        Self(Import::choosing((stamp, ()), async move { Some(paths) }))
+    pub(crate) fn new(stamp: Stamp, path: PathBuf, library: bool) -> Self {
+        let choice = if library {
+            Choice::library(&path)
+        } else {
+            Choice::Default
+        };
+        Self(Import {
+            choice,
+            ..Import::choosing((stamp, ()), async move { Some(vec![path]) })
+        })
+    }
+
+    pub(crate) fn preview(
+        path: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<ndms_project::ProjectDocument, String> {
+        let (preset, _) = prepare(&[path.into()], Choice::library(path), &cancelled, |_| {})?;
+        if cancelled() {
+            return Err("Mosaic preview cancelled.".into());
+        }
+        let mut session = ProjectSession::new(ndms_project::ProjectDocument::new());
+        let track = add_track(&mut session, preset)?;
+        let zones = session
+            .mosaic_zone_layout(track)
+            .map_err(|e| e.to_string())?;
+        let zone = zones
+            .iter()
+            .filter(|z| !z.release)
+            .min_by_key(|z| z.root.abs_diff(60))
+            .ok_or("No playable attack zone.")?;
+        let pitch = zone.root.clamp(zone.keys[0], zone.keys[1]);
+        let velocity = 96u8.clamp(zone.velocities[0], zone.velocities[1]).max(1);
+        let mut manifest = session.document().manifest().clone();
+        manifest["tracks"][0]["midiClips"] = json!([{"startBeat":0,"lengthBeats":2,"notes":[{
+            "pitch":pitch,"start":0,"length":1.5,"velocity":f64::from(velocity)/127.
+        }]}]);
+        session
+            .document()
+            .with_manifest(manifest)
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn review(
@@ -482,7 +560,7 @@ fn prepare(
         .iter()
         .filter(|p| extension(p, "sfz") || extension(p, "sf2"));
     if let Some(source) = programs.next() {
-        if programs.next().is_some() {
+        if programs.any(|p| !matches!(choice, Choice::Articulation(..)) || extension(p, "sf2")) {
             return Err("Choose one SFZ or SoundFont at a time.".into());
         }
         return picker::prepare(paths, source, choice, cancelled, update);

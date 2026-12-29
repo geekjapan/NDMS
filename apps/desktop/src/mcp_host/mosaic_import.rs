@@ -312,11 +312,11 @@ pub(crate) struct Imports {
 impl Imports {
     pub(crate) fn choose_local(&mut self, stamp: Stamp) {
         if let Some(inputs) = Inputs::choose() {
-            self.open_local(stamp, inputs.source, Vec::new());
+            self.open_local(stamp, inputs.source, false);
         }
     }
 
-    pub(crate) fn open_local(&mut self, stamp: Stamp, source: PathBuf, dependencies: Vec<PathBuf>) {
+    pub(crate) fn open_local(&mut self, stamp: Stamp, source: PathBuf, library: bool) {
         if self.selection.is_some()
             || self.pending.is_some()
             || self.job.is_some()
@@ -334,8 +334,7 @@ impl Imports {
             options: String::new(),
             error: None,
         };
-        let paths = std::iter::once(source).chain(dependencies).collect();
-        self.local = Some((selection, MosaicFileImport::new(stamp, paths)));
+        self.local = Some((selection, MosaicFileImport::new(stamp, source, library)));
     }
 
     fn review_local(

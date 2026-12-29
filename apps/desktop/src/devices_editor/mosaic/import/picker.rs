@@ -20,7 +20,23 @@ pub(super) enum Choice {
     #[default]
     Default,
     Preset(usize),
-    Articulation(BTreeMap<u8, u8>),
+    Articulation(BTreeMap<u8, u8>, Scope),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    SelectedFiles,
+    Library,
+}
+
+impl Choice {
+    pub fn library(path: &Path) -> Self {
+        if extension(path, "sfz") {
+            Self::Articulation(BTreeMap::new(), Scope::Library)
+        } else {
+            Self::Default
+        }
+    }
 }
 
 struct Controller {
@@ -52,6 +68,7 @@ enum Menu {
     Sfz {
         controllers: Vec<Controller>,
         values: BTreeMap<u8, u8>,
+        scope: Scope,
     },
 }
 
@@ -91,7 +108,7 @@ impl Picker {
     pub fn choice(&self) -> Choice {
         match &self.menu {
             Menu::SoundFont { presets, current } => Choice::Preset(presets[*current].index),
-            Menu::Sfz { values, .. } => Choice::Articulation(values.clone()),
+            Menu::Sfz { values, scope, .. } => Choice::Articulation(values.clone(), *scope),
         }
     }
 
@@ -178,6 +195,7 @@ impl Picker {
             Menu::Sfz {
                 controllers,
                 values,
+                scope,
             } => {
                 let mut choice = None;
                 for cc in controllers {
@@ -194,7 +212,7 @@ impl Picker {
                                     {
                                         let mut next = values.clone();
                                         next.insert(cc.number, lo);
-                                        choice = Some(Choice::Articulation(next));
+                                        choice = Some(Choice::Articulation(next, *scope));
                                     }
                                 }
                             });
@@ -335,9 +353,9 @@ pub(super) fn prepare(
             import.report.missing,
         );
     }
-    let controllers = match choice {
-        Choice::Default => BTreeMap::new(),
-        Choice::Articulation(values) => values,
+    let (controllers, scope) = match choice {
+        Choice::Default => (BTreeMap::new(), Scope::SelectedFiles),
+        Choice::Articulation(values, scope) => (values, scope),
         _ => return Err("Choose a SoundFont for this preset.".into()),
     };
     let root = source.parent().ok_or("Invalid instrument path")?;
@@ -364,8 +382,18 @@ pub(super) fn prepare(
             .get(name)
             .copied()
             .or_else(|| unique_names.get(&name.to_lowercase()).copied().flatten())
+            .cloned()
+            .or_else(|| {
+                let path = Path::new(name);
+                (scope == Scope::Library
+                    && ["inc", "sfz", "wav"].iter().any(|ext| extension(path, ext))
+                    && path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))))
+                .then(|| root.join(path))
+            })
             .ok_or_else(|| format!("Select the referenced file · {name}"))?;
-        let file = open(path).map_err(|e| e.to_string())?;
+        let file = open(&path).map_err(|e| format!("{name} · {e}"))?;
         if opened.insert(path) {
             bytes = bytes.saturating_add(file.metadata().map_err(|e| e.to_string())?.len());
             update(Update::Read(opened.len(), bytes));
@@ -421,6 +449,7 @@ pub(super) fn prepare(
         Menu::Sfz {
             controllers,
             values: cc_state,
+            scope,
         },
     );
     let mut samples = Vec::new();
