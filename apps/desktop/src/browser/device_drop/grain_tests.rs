@@ -132,3 +132,65 @@ fn grain_drop_resets_unnamed_controls_on_rack_chain() {
 fn grain_drop_resets_unnamed_controls_on_nested_pad() {
     check_replacement(Some(RackKind::Drum));
 }
+
+#[test]
+fn grain_user_drop_restores_embedded_audio_and_root_in_one_edit() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ndms_session::preset::{GrainSource, factory_catalog};
+
+    let audio = ndms_media::Audio {
+        sample_rate: 32_000,
+        frames: (0..16_000)
+            .map(|i| [if i % 64 < 32 { 0.4 } else { -0.4 }; 2])
+            .collect(),
+    };
+    let mut wav = Vec::new();
+    audio.write_wav_to(&mut wav, 1).unwrap();
+    let params = factory_catalog()
+        .iter()
+        .find(|p| p.id == "grain/Plain Sampler")
+        .unwrap()
+        .patch(true)
+        .unwrap()
+        .values;
+    let preset: crate::browser::presets::Preset = serde_json::from_value(json!({
+        "name":"Pulse", "family":"Instrument", "kind":10, "params":params,
+        "grain":{"rootNote":49,"wav":STANDARD.encode(&wav)}
+    }))
+    .unwrap();
+    let source = Source::User(preset.palette_patch().unwrap(), preset.name().to_owned());
+    for kind in [None, Some(RackKind::Instrument), Some(RackKind::Drum)] {
+        let (mut session, mut destination) = target(kind);
+        drop_preset(&mut session, &mut destination, factory("grain/Glass Pad"));
+        let previous = play(session.document());
+        drop_preset(&mut session, &mut destination, source.clone());
+        let doc = session.document();
+        let instrument = &doc.manifest()["tracks"][0]["instrument"];
+        let row = if kind.is_some() {
+            &instrument["rackGrainSamples"][0]
+        } else {
+            &instrument["sampler"]
+        };
+        assert_eq!(row["rootNote"], 49);
+        assert!(row["ndmsGrainSource"].is_null());
+        assert_eq!(GrainSource::from_sampler(row), None);
+        let (pcm, channels) = doc
+            .resident_sample(std::path::Path::new(row["sample"].as_str().unwrap()))
+            .unwrap();
+        assert_eq!(channels, 1);
+        assert_eq!(pcm.sample_rate, audio.sample_rate);
+        assert!(pcm.frames == audio.frames);
+        let expected = play(doc);
+        assert!(expected != previous);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pulse.nota");
+        let saved = ndms_storage::save_as(doc, &path).unwrap();
+        session.mark_saved_as(saved).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert!(play(session.document()) == previous);
+        session.redo(session.stamp()).unwrap();
+        assert!(play(session.document()) == expected);
+        drop(session);
+        assert!(play(&ProjectDocument::open(&path).unwrap()) == expected);
+    }
+}
