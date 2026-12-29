@@ -224,13 +224,51 @@ impl Core {
     }
 }
 
+/// Nota keeps interpolating stage trims to the end of the host span, then uses the exact values.
+#[derive(Default)]
+struct TrimRamp {
+    from: [f32; 3],
+    to: Option<[f32; 3]>,
+    frame: usize,
+    span: usize,
+}
+
+impl TrimRamp {
+    fn begin(&mut self, to: [f32; 3], span: usize) {
+        let previous = self.to.unwrap_or(to);
+        let ramping = self.frame < self.span;
+        if ramping && previous == to {
+            return;
+        }
+        self.from = if ramping { self.at_frame() } else { previous };
+        self.to = Some(to);
+        self.frame = 0;
+        self.span = if self.from == to { 0 } else { span };
+    }
+
+    fn next(&mut self) -> Option<[f32; 3]> {
+        (self.frame < self.span).then(|| {
+            self.frame += 1;
+            self.at_frame()
+        })
+    }
+
+    fn at_frame(&self) -> [f32; 3] {
+        let to = self.to.unwrap_or(self.from);
+        let inverse = (self.span.min(crate::RAMP_FRAMES) as f32).recip();
+        let t = (self.frame as f32 * inverse).min(1.0);
+        std::array::from_fn(|s| self.from[s] + (to[s] - self.from[s]) * t)
+    }
+}
+
 pub(super) struct Forge {
     params: [f32; 37],
     rate: f64,
     core: Core,
     os: Oversampler,
     output: Ramp,
-    old_trim: Option<[f32; 3]>,
+    ramp_frames: usize,
+    trim: TrimRamp,
     tone: Frame,
     env: f32,
     phase: f64,
@@ -254,7 +292,8 @@ impl Forge {
             core: Default::default(),
             os: Default::default(),
             output: Default::default(),
-            old_trim: None,
+            ramp_frames: 0,
+            trim: TrimRamp::default(),
             tone: [0.0; 2],
             env: 0.0,
             phase: 0.0,
@@ -436,7 +475,12 @@ impl Processor for Forge {
         self.feed_peak = 0.0;
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
         let p = self.params;
         let amount = db_gain(p[0] * 30.0);
         let routing = (p[6] * 3.0).round() as u8;
@@ -472,11 +516,9 @@ impl Processor for Forge {
             }
             return;
         }
-        self.output
-            .begin(db_gain((p[3] - 0.5) * 48.0), frames.len());
+        self.output.begin(db_gain((p[3] - 0.5) * 48.0), ramp);
         let trim = config.stages.map(|stage| stage.trim);
-        let from = self.old_trim.unwrap_or(trim);
-        let inverse_ramp = (frames.len().min(256) as f32).recip();
+        self.trim.begin(trim, ramp);
         let mut peak = 0.0_f32;
         let mut feed = 0.0_f32;
         let mut last = [0.0; 2];
@@ -500,11 +542,9 @@ impl Processor for Forge {
                 meter.sample(dry);
                 last = [drive, tone];
             }
-            if trim != from {
-                let t = ((i + 1) as f32 * inverse_ramp).min(1.0);
-                for (s, stage) in config.stages.iter_mut().enumerate() {
-                    stage.trim = from[s] + (trim[s] - from[s]) * t;
-                }
+            let trim = self.trim.next().unwrap_or(trim);
+            for (stage, trim) in config.stages.iter_mut().zip(trim) {
+                stage.trim = trim;
             }
             let mut wet = self.os.run(dry, |samples| {
                 let wet = self
@@ -540,7 +580,6 @@ impl Processor for Forge {
                 [self.observed_lfo, last[0], self.env.min(1.0), last[1], bpm],
             );
         }
-        self.old_trim = Some(trim);
         self.feed_peak = if feed > self.feed_peak {
             feed
         } else {

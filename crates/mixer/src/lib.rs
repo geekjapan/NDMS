@@ -94,10 +94,12 @@ pub struct Sidechain<'a> {
     pub mix: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct AuxInput<'a> {
     pub main: Option<&'a [Frame]>,
     pub cue: Option<&'a [Frame]>,
+    /// Gain for each frame of the Main mix, `main` included, ahead of its devices and fader.
+    pub main_gain: Option<&'a [f32]>,
 }
 
 #[derive(Debug, Error)]
@@ -264,7 +266,7 @@ impl Wave<'_> {
             // finished in an earlier step or earlier in this strand.
             unsafe {
                 self.block
-                    .render(self.stages, stage, start, filled, None, processors);
+                    .render(self.stages, stage, start, filled, (None, None), processors);
             }
         }
     }
@@ -295,7 +297,7 @@ impl Block<'_> {
         index: usize,
         start: u64,
         filled: bool,
-        aux: Option<&[Frame]>,
+        (aux, gain): (Option<&[Frame]>, Option<&[f32]>),
         processors: &mut impl Processors,
     ) {
         let frames = self.beats.len();
@@ -353,6 +355,11 @@ impl Block<'_> {
             for (frame, value) in buffer.iter_mut().zip(aux) {
                 frame[0] += value[0];
                 frame[1] += value[1];
+            }
+        }
+        if let Some(gain) = gain {
+            for (frame, gain) in buffer.iter_mut().zip(gain) {
+                *frame = frame.map(|sample| sample * gain);
             }
         }
         match operation {
@@ -771,6 +778,9 @@ impl Mixer {
             for input in [aux.main, aux.cue].into_iter().flatten() {
                 assert_eq!(input.len(), main.len());
             }
+            if let Some(gain) = aux.main_gain {
+                assert_eq!(gain.len(), main.len());
+            }
         }
         let max_block = if self.graph.monitors.is_some() {
             self.beats.len().min(graph::FEEDBACK_FRAMES)
@@ -857,16 +867,15 @@ impl Mixer {
                 if i == self.graph.cue && !cue_active {
                     continue;
                 }
-                let aux = aux.and_then(|aux| {
-                    if i == self.graph.main_input {
-                        aux.main
-                    } else if i == self.graph.cue {
-                        aux.cue
-                    } else {
-                        None
-                    }
-                });
-                let aux = aux.map(|aux| &aux[offset..end]);
+                let (add, gain) = match aux {
+                    Some(aux) if i == self.graph.main_input => (aux.main, aux.main_gain),
+                    Some(aux) if i == self.graph.cue => (aux.cue, None),
+                    _ => (None, None),
+                };
+                let aux = (
+                    add.map(|add| &add[offset..end]),
+                    gain.map(|gain| &gain[offset..end]),
+                );
                 // SAFETY: steps run one at a time on this thread, after the
                 // stages they read.
                 unsafe { mixed.render(stages, i, start, false, aux, processors) };

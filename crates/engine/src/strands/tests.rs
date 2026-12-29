@@ -93,26 +93,29 @@ fn render_input(renderer: &mut Renderer, level: f32) -> Taps {
     let mut taps = Taps::default();
     renderer.begin_device_output_callback(main.len());
     let began = renderer.begin_device_hybrid_callback();
-    renderer
-        .process_device_with_track_monitor(
-            &mut main,
-            Some(&mut cue),
-            |node, _, frames| taps.push(node, frames),
-            |_| {},
-            Some(&mut |track, start, frames| {
-                for (i, frame) in frames.iter_mut().enumerate() {
-                    let t = (start as usize + i) % 213;
-                    let signal = if track < 2 { level } else { 0.25 };
-                    *frame = if t < 129 {
-                        [signal, -signal * 0.5]
-                    } else {
-                        [0.0; 2]
-                    };
-                }
-                true
-            }),
-        )
-        .unwrap();
+    // The device converts its callback in shorter spans.
+    for (main, cue) in main.chunks_mut(128).zip(cue.chunks_mut(128)) {
+        renderer
+            .process_device_with_track_monitor(
+                main,
+                Some(cue),
+                |node, _, frames| taps.push(node, frames),
+                |_| {},
+                Some(&mut |track, start, frames| {
+                    for (i, frame) in frames.iter_mut().enumerate() {
+                        let t = (start as usize + i) % 213;
+                        let signal = if track < 2 { level } else { 0.25 };
+                        *frame = if t < 129 {
+                            [signal, -signal * 0.5]
+                        } else {
+                            [0.0; 2]
+                        };
+                    }
+                    true
+                }),
+            )
+            .unwrap();
+    }
     if let Some(began) = began {
         renderer.finish_device_hybrid_callback(main.len(), began);
     }
@@ -141,6 +144,12 @@ fn same_cycle_workers_match_three_key_levels_and_resume_after_seek_and_detach() 
     press(&mut parallel);
     render_input(&mut parallel, 0.8).check(&expected, "start");
     for level in [0.0, 0.5, 0.1] {
+        // Makeup gain ramps once per callback, not once per span.
+        for renderer in [&mut serial, &mut parallel] {
+            for track in 0..6 {
+                renderer.effects.set_leaf_parameter(track, 4, 12.0 * level);
+            }
+        }
         render_input(&mut parallel, level).check(&render_input(&mut serial, level), "level");
     }
     assert_eq!(observer.stats(true).anticipative_tracks, 0);

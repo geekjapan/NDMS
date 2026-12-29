@@ -436,7 +436,7 @@ pub(super) fn renderer(
     let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
     effects.midi_keys.prepare_scales(&mut prepared);
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
-    let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared)?;
+    let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared, sample_rate)?;
     let instrument_mixer_doc =
         crate::instrument_automation::mixer_document(processing_doc, &prepared)?;
     let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(processing_doc);
@@ -686,6 +686,7 @@ pub(super) fn renderer(
         hybrid: None,
         waves: None,
         worker_pool: None,
+        callback_left: 0,
         mixer,
         effects,
         midi_cc,
@@ -698,6 +699,7 @@ pub(super) fn renderer(
         faulted: false,
         custom_fault: false,
         loop_armed: loop_window.is_some(),
+        loop_fade: crate::loop_fade::LoopFade::new(sample_rate),
         loop_window,
         arrangement_running: true,
         offline_pool: None,

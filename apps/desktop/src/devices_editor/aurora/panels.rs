@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{self, ComboBox, Grid, ScrollArea, Sense, Stroke, Ui, Vec2, pos2};
+use eframe::egui::{self, Grid, ScrollArea, Sense, Stroke, Ui, Vec2, pos2};
 
-use super::{Chain, Controls, theme};
-use crate::mixer;
+use super::{Chain, PERCENT, Unit, row, theme, wheel};
+use crate::devices_editor::fields::{BIPOLAR, Fields};
 
 const SHAPES: &[&str] = &["Sine", "Triangle", "Square", "Sample & hold"];
 const SYNC: &[&str] = &["Free", "1 bar", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
@@ -52,53 +52,37 @@ fn cycle(response: &egui::Response, current: usize, count: usize) -> usize {
     }
 }
 
-fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    // Nested labelled controls need their own line in the narrow dock.
-    if ui.available_width() < 440.0 {
-        add(ui);
-    } else {
-        ui.horizontal_wrapped(add);
-    }
-}
-
-pub(super) fn sub_and_unison(ui: &mut Ui, controls: &mut Controls<'_>) {
+pub(super) fn sub_and_unison(ui: &mut Ui, controls: &mut Fields<'_>) {
     ui.separator();
     row(ui, |ui| {
-        controls.choice(
-            ui,
-            "subwave",
-            "Sub waveform",
-            &["Sine", "Square", "Triangle"],
-        );
-        controls.number(ui, "sublevel", "Sub level");
-        controls.scaled(ui, "suboct", "Sub octave", -3.0, 1.0, "");
-    });
-    row(ui, |ui| {
-        controls.scaled(ui, "unison", "Unison voices", 1.0, 7.0, "");
-        controls.scaled(ui, "unidetune", "Unison detune", 0.0, 50.0, "¢");
-        controls.number(ui, "unispread", "Unison spread");
+        controls.menu(ui, "subwave", "Sub wave", &["Sine", "Square", "Triangle"]);
+        controls.number(ui, "sublevel", "Sub level", PERCENT);
+        controls.number(ui, "suboct", "Sub oct", Unit::Steps(-3.0, 1.0, ""));
+        controls.number(ui, "unison", "Voices", Unit::Steps(1.0, 7.0, ""));
+        controls.number(ui, "unidetune", "Detune", Unit::Range(0.0, 50.0, "c", 0));
+        controls.number(ui, "unispread", "Spread", PERCENT);
     });
 }
 
-pub(super) fn filters(ui: &mut Ui, controls: &mut Controls<'_>) {
-    for (index, [freq, reso]) in [["cutoff", "resonance"], ["fil2freq", "fil2reso"]]
-        .into_iter()
-        .enumerate()
-    {
-        let prefix = if index == 0 { "fil1" } else { "fil2" };
-        ui.collapsing(format!("Filter {} controls", index + 1), |ui| {
-            controls.choice(
+pub(super) fn filters(ui: &mut Ui, controls: &mut Fields<'_>) {
+    for (prefix, title, freq, reso) in [
+        ("fil1", "Filter 1", "cutoff", "resonance"),
+        ("fil2", "Filter 2", "fil2freq", "fil2reso"),
+    ] {
+        row(ui, |ui| {
+            ui.label(theme::strong(title, 12.0));
+            controls.menu(
                 ui,
                 &format!("{prefix}type"),
                 "Type",
                 &["LP", "HP", "BP", "Notch", "Morph"],
             );
-            controls.choice(ui, &format!("{prefix}slope"), "Slope", &["12 dB", "24 dB"]);
-            controls.number(ui, freq, "Cutoff");
-            controls.number(ui, reso, "Resonance");
-            for (id, title) in [("env", "Envelope"), ("lfo", "LFO"), ("key", "Key tracking")] {
-                controls.scaled(ui, &format!("{prefix}{id}"), title, -100.0, 100.0, "%");
-            }
+            controls.menu(ui, &format!("{prefix}slope"), "Slope", &["12 dB", "24 dB"]);
+            controls.number(ui, freq, "Cutoff", Unit::Hertz(20.0, 18_000.0));
+            controls.number(ui, reso, "Reso", PERCENT);
+            controls.number(ui, &format!("{prefix}env"), "Env", BIPOLAR);
+            controls.number(ui, &format!("{prefix}lfo"), "LFO", BIPOLAR);
+            controls.number(ui, &format!("{prefix}key"), "Key", PERCENT);
         });
     }
     row(ui, |ui| {
@@ -107,37 +91,38 @@ pub(super) fn filters(ui: &mut Ui, controls: &mut Controls<'_>) {
             ("routeosc2", "Oscillator 2"),
             ("routesub", "Sub"),
         ] {
-            controls.choice(ui, id, title, &["Filter 1", "Filter 2", "Both", "Dry"]);
+            controls.menu(ui, id, title, &["Filter 1", "Filter 2", "Both", "Dry"]);
         }
-        controls.choice(ui, "filseries", "Filter routing", &["Parallel", "Series"]);
+        controls.menu(ui, "filseries", "Routing", &["Parallel", "Series"]);
     });
 }
 
-pub(super) fn envelopes(ui: &mut Ui, controls: &mut Controls<'_>) {
-    for (index, prefix) in ["", "env2"].into_iter().enumerate() {
-        ui.collapsing(format!("Envelope {} controls", index + 1), |ui| {
-            for (id, title) in [
-                ("attack", "Attack"),
-                ("decay", "Decay"),
-                ("sustain", "Sustain"),
-                ("release", "Release"),
-                ("dcurve", "Decay curve"),
-                ("rcurve", "Release curve"),
+pub(super) fn envelopes(ui: &mut Ui, controls: &mut Fields<'_>) {
+    for (prefix, title) in [("", "Envelope 1"), ("env2", "Envelope 2")] {
+        row(ui, |ui| {
+            ui.label(theme::strong(title, 12.0));
+            for (id, caption, unit) in [
+                ("attack", "A", Unit::Seconds(0.001, 2.0)),
+                ("decay", "D", Unit::Seconds(0.002, 3.0)),
+                ("sustain", "S", PERCENT),
+                ("release", "R", Unit::Seconds(0.002, 4.0)),
+                ("dcurve", "D curve", BIPOLAR),
+                ("rcurve", "R curve", BIPOLAR),
             ] {
-                controls.number(ui, &format!("{prefix}{id}"), title);
+                controls.number(ui, &format!("{prefix}{id}"), caption, unit);
             }
         });
     }
 }
 
-pub(super) fn lfos(ui: &mut Ui, chain: Chain<'_>, controls: &mut Controls<'_>) {
-    let selection = ui.id().with("lfo");
-    let mut selected = ui.data(|data| data.get_temp::<usize>(selection).unwrap_or_default());
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut selected, 0, "LFO 1");
-        ui.selectable_value(&mut selected, 1, "LFO 2");
-    });
-    ui.data_mut(|data| data.insert_temp(selection, selected));
+pub(super) fn lfos(ui: &mut Ui, chain: Chain<'_>, controls: &mut Fields<'_>) {
+    for lfo in 0..2 {
+        ui.push_id(lfo, |ui| lfo_controls(ui, chain, lfo, controls));
+    }
+}
+
+fn lfo_controls(ui: &mut Ui, chain: Chain<'_>, lfo: usize, controls: &mut Fields<'_>) {
+    ui.label(theme::strong(["LFO 1", "LFO 2"][lfo], 12.0));
     let mut samples = [0.0; 128];
     let document = chain.session.document();
     let params: Vec<_> = controls
@@ -149,7 +134,7 @@ pub(super) fn lfos(ui: &mut Ui, chain: Chain<'_>, controls: &mut Controls<'_>) {
         document,
         controls.card.value,
         Some(&params),
-        [0, 0, selected],
+        [0, 0, lfo],
         None,
         &mut samples,
     )
@@ -171,21 +156,26 @@ pub(super) fn lfos(ui: &mut Ui, chain: Chain<'_>, controls: &mut Controls<'_>) {
             .collect();
         ui.painter().add(egui::Shape::line(
             points,
-            Stroke::new(1.5, theme::color(theme::SELECTED)),
+            Stroke::new(1.5, theme::color(theme::INK)),
         ));
     }
     row(ui, |ui| {
-        let prefix = if selected == 0 { "lfo1" } else { "lfo2" };
-        controls.choice(ui, &format!("{prefix}shape"), "Shape", SHAPES);
-        controls.choice(ui, &format!("{prefix}sync"), "Sync", SYNC);
-        controls.number(ui, &format!("{prefix}rate"), "Rate");
-        controls.number(ui, &format!("{prefix}depth"), "Depth");
+        let prefix = ["lfo1", "lfo2"][lfo];
+        let sync = format!("{prefix}sync");
+        controls.menu(ui, &format!("{prefix}shape"), "Shape", SHAPES);
+        controls.menu(ui, &sync, "Sync", SYNC);
+        let rate = match (controls.value(&sync) * (SYNC.len() - 1) as f64).round() as usize {
+            0 => Unit::Hertz(0.05, 20.0),
+            division => Unit::Synced(SYNC[division], 0.05, 20.0),
+        };
+        controls.number(ui, &format!("{prefix}rate"), "Rate", rate);
+        controls.number(ui, &format!("{prefix}depth"), "Depth", PERCENT);
     });
     let destinations = MOTION
         .iter()
         .enumerate()
         .filter(|(index, _)| {
-            (controls.value(&format!("mtx{}_{index}", selected + 2)) - 0.5).abs() > 1e-7
+            (controls.value(&format!("mtx{}_{index}", lfo + 2)) - 0.5).abs() > 1e-7
         })
         .map(|(_, name)| *name)
         .collect::<Vec<_>>();
@@ -194,7 +184,7 @@ pub(super) fn lfos(ui: &mut Ui, chain: Chain<'_>, controls: &mut Controls<'_>) {
     }
 }
 
-pub(super) fn matrix(ui: &mut Ui, controls: &mut Controls<'_>) {
+pub(super) fn matrix(ui: &mut Ui, controls: &mut Fields<'_>) {
     if ui.button("Clear all routes").clicked() {
         for source in 0..SOURCES.len() {
             for destination in 0..MOTION.len() {
@@ -213,21 +203,8 @@ pub(super) fn matrix(ui: &mut Ui, controls: &mut Controls<'_>) {
                 ui.end_row();
                 for (source, name) in SOURCES.iter().enumerate() {
                     ui.label(*name);
-                    for (destination, target) in MOTION.iter().enumerate() {
-                        let id = format!("mtx{source}_{destination}");
-                        let value = controls.value(&id) * 200.0 - 100.0;
-                        ui.push_id((source, destination), |ui| {
-                            if let Some(next) = mixer::number(
-                                ui,
-                                value,
-                                -100.0..=100.0,
-                                1.0,
-                                0,
-                                &format!("{name} to {target}"),
-                            ) {
-                                controls.set(&id, (next + 100.0) / 200.0);
-                            }
-                        });
+                    for destination in 0..MOTION.len() {
+                        controls.number(ui, &format!("mtx{source}_{destination}"), "", BIPOLAR);
                     }
                     ui.end_row();
                 }
@@ -235,61 +212,47 @@ pub(super) fn matrix(ui: &mut Ui, controls: &mut Controls<'_>) {
         });
 }
 
-pub(super) fn effects(ui: &mut Ui, controls: &mut Controls<'_>) {
+pub(super) fn effects(ui: &mut Ui, controls: &mut Fields<'_>) {
     row(ui, |ui| {
         controls.toggle(ui, "fxdriveon", "Drive");
-        controls.choice(ui, "fxdrivemode", "Drive mode", &["Tube", "Tape", "Fold"]);
-        controls.number(ui, "fxdrive", "Drive amount");
-        controls.number(ui, "fxtone", "Tone");
+        controls.menu(ui, "fxdrivemode", "Mode", &["Tube", "Tape", "Fold"]);
+        controls.number(ui, "fxdrive", "Drive", PERCENT);
+        controls.number(ui, "fxtone", "Tone", BIPOLAR);
     });
     row(ui, |ui| {
         controls.toggle(ui, "fxchoruson", "Chorus");
-        controls.choice(ui, "fxchorusvoices", "Chorus voices", &["1×", "2×", "4×"]);
-        controls.number(ui, "fxchorus", "Chorus amount");
-        controls.number(ui, "fxchorusrate", "Rate");
+        controls.menu(ui, "fxchorusvoices", "Voices", &["1×", "2×", "4×"]);
+        controls.number(ui, "fxchorus", "Chorus", PERCENT);
+        controls.number(ui, "fxchorusrate", "Rate", Unit::Hertz(0.1, 6.0));
     });
     row(ui, |ui| {
         controls.toggle(ui, "fxreverbon", "Reverb");
-        controls.choice(
-            ui,
-            "fxreverbmode",
-            "Reverb mode",
-            &["Room", "Hall", "Plate"],
-        );
-        controls.number(ui, "fxreverb", "Reverb amount");
-        controls.number(ui, "fxreverbsize", "Size");
+        controls.menu(ui, "fxreverbmode", "Mode", &["Room", "Hall", "Plate"]);
+        controls.number(ui, "fxreverb", "Reverb", PERCENT);
+        controls.number(ui, "fxreverbsize", "Size", PERCENT);
     });
 }
 
-pub(super) fn global(ui: &mut Ui, show_macros: bool, controls: &mut Controls<'_>) {
+pub(super) fn global(
+    ui: &mut Ui,
+    show_macros: bool,
+    pitch_wheel: Option<wheel::Route<'_>>,
+    controls: &mut Fields<'_>,
+) {
     ui.separator();
-    row(ui, |ui| {
-        controls.scaled(ui, "bend", "Pitch wheel", -100.0, 100.0, "%");
-        controls.number(ui, "modwheel", "Mod wheel");
-    });
+    let pitch = wheel::Pitch::Added(controls.value("bend"));
+    let amount = controls.value("modwheel");
+    let modulates = "Mod wheel · a source in the matrix";
+    controls.wheels(ui, pitch_wheel, pitch, amount, modulates);
     ui.collapsing("Global", |ui| {
-        controls.choice(ui, "mono", "Voices", &["Poly", "Mono"]);
-        let stops = [(1.0 / 11.0, "±2"), (4.0 / 11.0, "±5"), (1.0, "±12")];
-        row(ui, |ui| {
-            ui.label("Pitch-bend range");
-            let value = controls.value("bendrange");
-            let label = format!("±{}", (1.0 + 11.0 * value).round() as u8);
-            ComboBox::from_id_salt("bend-range")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for (stop, label) in stops {
-                        if ui
-                            .selectable_label((value - stop).abs() < 1e-7, label)
-                            .clicked()
-                        {
-                            controls.set("bendrange", stop);
-                            ui.close();
-                        }
-                    }
-                });
+        ui.horizontal_wrapped(|ui| {
+            controls.chips(ui, "mono", "", &["Poly", "Mono"]);
         });
-        controls.number(ui, "gain", "Volume");
-        controls.scaled(ui, "outpan", "Pan", -100.0, 100.0, "%");
+        row(ui, |ui| {
+            controls.number(ui, "bendrange", "Bend", Unit::Steps(1.0, 12.0, "st"));
+            controls.number(ui, "gain", "Volume", PERCENT);
+            controls.number(ui, "outpan", "Pan", Unit::Pan);
+        });
     });
     egui::CollapsingHeader::new("Macros")
         .id_salt(show_macros)
@@ -322,34 +285,25 @@ pub(super) fn global(ui: &mut Ui, show_macros: bool, controls: &mut Controls<'_>
                 } else {
                     text.push_str(" · off");
                 }
+                ui.label(label);
                 row(ui, |ui| {
-                    controls.number(ui, &format!("{prefix}val"), &label);
-                    ui.horizontal_wrapped(|ui| {
-                        let button = ui
-                            .button(text)
-                            .on_hover_text("Click for next target, right-click for previous");
-                        let mut next = cycle(&button, current, MACRO_TARGETS.len());
-                        let menu = ui.menu_button("Target", |ui| {
-                            for (i, (name, _)) in MACRO_TARGETS.iter().enumerate() {
-                                if ui.selectable_value(&mut next, i, *name).clicked() {
-                                    ui.close();
-                                }
+                    controls.number(ui, &format!("{prefix}val"), "Value", PERCENT);
+                    controls.number(ui, &format!("{prefix}amt"), "Amount", BIPOLAR);
+                    let button = ui
+                        .button(text)
+                        .on_hover_text("Click for next target, right-click for previous");
+                    let mut next = cycle(&button, current, MACRO_TARGETS.len());
+                    let menu = ui.menu_button("Target", |ui| {
+                        for (i, (name, _)) in MACRO_TARGETS.iter().enumerate() {
+                            if ui.selectable_value(&mut next, i, *name).clicked() {
+                                ui.close();
                             }
-                        });
-                        if let Some(param) = controls.parameter(&dest) {
-                            super::super::parameters::instrument_control(
-                                ui,
-                                &menu.response,
-                                controls.card,
-                                controls.chain,
-                                param.index,
-                            );
-                        }
-                        if next != current {
-                            controls.set(&dest, next as f64 / limit);
                         }
                     });
-                    controls.scaled(ui, &format!("{prefix}amt"), "Amount", -100.0, 100.0, "%");
+                    controls.control(ui, &menu.response, &dest);
+                    if next != current {
+                        controls.set(&dest, next as f64 / limit);
+                    }
                 });
             }
             let next = (page + 1) % pages.len();

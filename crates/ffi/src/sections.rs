@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession};
+use serde_json::{Value, json};
 
 use crate::{NotaEngine, NotaResult, change};
 
 fn index(value: i32) -> Result<usize, NotaResult> {
     usize::try_from(value).map_err(|_| NotaResult::InvalidArg)
+}
+
+fn with_bpm(document: &ProjectDocument, bpm: Value) -> Result<ProjectDocument, NotaResult> {
+    let mut manifest = document.manifest().clone();
+    manifest["transport"]["bpm"] = bpm;
+    document
+        .with_manifest(manifest)
+        .map_err(|_| NotaResult::InvalidArg)
 }
 
 fn apply(
@@ -14,16 +24,29 @@ fn apply(
 ) -> NotaResult {
     change(handle, |engine| {
         let command = command()?;
+        // Audio is cut on the tempo that plays. The engine keeps a tempo held by hand outside
+        // the project, so the session borrows it for this edit.
+        let held = engine.automation_write.held_tempo();
         engine.edit_document(true, |document| {
-            let mut session = ProjectSession::new(document.clone());
-            let stamp = session.stamp();
-            let next = session
-                .apply(stamp, &[command])
-                .map_err(|_| NotaResult::InvalidArg)?;
+            let invalid = |_| NotaResult::InvalidArg;
+            let mut session = ProjectSession::new(match held {
+                Some(bpm) => with_bpm(document, json!(bpm))?,
+                None => document.clone(),
+            });
+            let mut stamp = session.stamp();
+            if held.is_some() {
+                stamp = session.hold_tempo(stamp).map_err(invalid)?;
+            }
+            let next = session.apply(stamp, &[command]).map_err(invalid)?;
             if next == stamp {
                 return Err(NotaResult::InvalidArg);
             }
-            Ok((session.document().clone(), ()))
+            let edited = session.document();
+            let edited = match held {
+                Some(_) => with_bpm(edited, document.manifest()["transport"]["bpm"].clone())?,
+                None => edited.clone(),
+            };
+            Ok((edited, ()))
         })
     })
 }
