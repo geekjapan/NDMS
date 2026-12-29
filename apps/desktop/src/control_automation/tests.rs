@@ -393,3 +393,81 @@ fn f1028_a_drag_back_to_the_saved_value_leaves_that_value() {
         assert_eq!(value(&cards), before, "{card}");
     }
 }
+
+/// While Record is engaged, a press writes the value it holds from the press to the release, on a
+/// new lane if there is none (EngineAutomationWrite.cpp:201-250, 283-312).
+#[test]
+fn f1028_an_unmoved_press_records_the_value_it_holds() {
+    let hold = |cards: &mut Cards, at: Pos2, escape: bool| {
+        let ctx = cards.ctx.clone();
+        cards.app.dispatch(Action::ToggleTempoRecording, &ctx);
+        cards.time += 1.;
+        let mut step = |beat: f64, act: &dyn Fn(&mut Cards)| {
+            cards.app.playback.playing = true;
+            cards.app.playback.beat = beat;
+            act(cards);
+        };
+        step(2., &|cards| cards.button(at, true));
+        step(2.5, &|cards| {
+            cards.frame(vec![]);
+        });
+        if escape {
+            step(2.75, &|cards| cards.key(Key::Escape));
+        }
+        step(3., &|cards| cards.button(at, false));
+    };
+    let value = |cards: &Cards, beat: f64| {
+        let lane = &cards.session().document().manifest()["tracks"][0]["automation"][0];
+        f64::from(ndms_engine::automation_value_at(lane, beat).unwrap())
+    };
+    for (card, track, saved, caught) in automated_cards() {
+        let mut cards = Cards::new(track.clone());
+        let at = cards.automated()[0];
+        let original = cards.session().document().manifest().clone();
+        hold(&mut cards, at, true);
+        assert_eq!(cards.session().document().manifest(), &original, "{card}");
+
+        let mut cards = Cards::new(track.clone());
+        let (first, last) = (value(&cards, 1.), value(&cards, 4.));
+        hold(&mut cards, at, false);
+        assert!(!cards.session().has_automation_overrides(), "{card}");
+        for (beat, expected) in [
+            (1., first),
+            (2., caught),
+            (2.5, caught),
+            (3., caught),
+            (4., last),
+        ] {
+            let heard = value(&cards, beat);
+            assert!((heard - expected).abs() < 1e-5, "{card} {beat}: {heard}");
+        }
+        assert!(
+            (cards.heard(saved).unwrap() - caught).abs() < 1e-5,
+            "{card}"
+        );
+        let ctx = cards.ctx.clone();
+        cards.app.dispatch(Action::Undo, &ctx);
+        assert_eq!(cards.session().document().manifest(), &original, "{card}");
+    }
+
+    // A control without a lane gets one that keeps its saved value.
+    let mut track = automated_cards()[0].1.clone();
+    track["devices"][0]["params"] = json!([4.]);
+    let mut cards = Cards::new(track);
+    let at = cards.automated()[0];
+    let remove = Command::EditBuiltinAutomation {
+        track: cards.session().track_id(0),
+        expected: AutomationLaneKey(2, 0, 0),
+        action: BuiltinAutomationEdit::Remove { index: 0 },
+    };
+    let (ctx, stamp) = (cards.ctx.clone(), cards.session().stamp());
+    cards
+        .app
+        .dispatch(Action::PanelCommands(stamp, vec![remove]), &ctx);
+    assert!(cards.automated().is_empty());
+    hold(&mut cards, at, false);
+    assert!(!cards.session().has_automation_overrides());
+    for beat in [0., 2., 3., 8.] {
+        assert!((value(&cards, beat) - 4.).abs() < 1e-5, "{beat}");
+    }
+}
