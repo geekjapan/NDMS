@@ -214,7 +214,7 @@ fn f0442_plugin_jack_tracks_scanned_class_even_without_project_edits() {
             .tree
             .nodes
             .iter()
-            .any(|(_, node)| node.label() == Some(name))
+            .any(|(_, node)| node.label() == Some(name) || node.value() == Some(name))
     };
     assert!(!has(&graph, jack));
     graph
@@ -227,6 +227,25 @@ fn f0442_plugin_jack_tracks_scanned_class_even_without_project_edits() {
     assert!(has(&graph, jack));
     assert!(!has(&graph, "Plain · Sidechain in"));
     assert_eq!(stamp, session.stamp());
+    graph.selected = session.track_id(1);
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    assert!(
+        has(&graph, "1 · Stereo"),
+        "{:?}",
+        graph
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()))
+            .collect::<Vec<_>>()
+    );
+    assert!(!has(
+        &graph,
+        "No top-level sidechain-capable effects on this track."
+    ));
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
     let commands = graph.patch(&session, "Source · Output · Sidechain out", jack);
     assert_eq!(commands.len(), 1);
     session.apply_manual(session.stamp(), &commands).unwrap();
@@ -238,6 +257,12 @@ fn f0442_plugin_jack_tracks_scanned_class_even_without_project_edits() {
         .scan_test_effect(&session, BinaryFormat::Vst3, "NDMS_TEST_VST3_FIXTURE");
     graph.frame(&session, vec![]);
     assert!(!has(&graph, jack));
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    assert!(has(
+        &graph,
+        "No top-level sidechain-capable effects on this track."
+    ));
     assert_eq!(session.document().manifest(), &saved);
     session.undo(session.stamp()).unwrap();
     session.redo(session.stamp()).unwrap();

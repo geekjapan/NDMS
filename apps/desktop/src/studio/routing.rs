@@ -439,7 +439,9 @@ fn sidechain_routes(
                 continue;
             };
             found = true;
-            let title = label(&device["name"]).unwrap_or(kind);
+            let title = label(&device["name"])
+                .or_else(|| label(&device["pluginName"]))
+                .unwrap_or(kind);
             ui.push_id(device_id, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let caption = ui.label(format!("{} · {}", slot + 1, title));
