@@ -18,6 +18,35 @@ pub(super) struct Handle {
 }
 
 impl Handle {
+    pub(super) fn hover(
+        response: &egui::Response,
+        grid: RollGeometry<'_>,
+        hit: clip_set::VisibleNote<'_>,
+        point: Pos2,
+    ) {
+        let modifiers = response.ctx.input(|input| input.modifiers);
+        if !modifiers.shift
+            && let Some(handle) = Self::hit(grid, hit.note, hit.offset, hit.rect, point, modifiers)
+        {
+            let (cursor, hint) = match handle.action {
+                Action::Velocity => (
+                    egui::CursorIcon::ResizeVertical,
+                    "Drag up or down to change velocity",
+                ),
+                Action::Start(_) => (
+                    egui::CursorIcon::ResizeHorizontal,
+                    "Drag to move the start and keep the end fixed",
+                ),
+                Action::End(_) => (
+                    egui::CursorIcon::ResizeHorizontal,
+                    "Drag to change note length",
+                ),
+            };
+            response.ctx.set_cursor_icon(cursor);
+            response.clone().on_hover_text_at_pointer(hint);
+        }
+    }
+
     pub(super) fn hit(
         grid: RollGeometry<'_>,
         member: clip_set::RollNote<'_>,

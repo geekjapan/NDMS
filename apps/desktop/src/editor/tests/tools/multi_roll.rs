@@ -1368,6 +1368,36 @@ fn note_start_handle_keeps_the_end_fixed_and_cancel_restores_linked_note_data() 
 }
 
 #[test]
+fn note_handle_cursor_distinguishes_edges_velocity_and_a_cut_loop_repetition() {
+    let mut roll = Roll::new();
+    let hover = |roll: &mut Roll, point| {
+        let (output, commands) = roll.frame(vec![Event::PointerMoved(point)]);
+        assert!(commands.is_empty());
+        output.platform_output.cursor_icon
+    };
+    let upper = roll.at(1., 60) - vec2(0., 4.);
+    let start = roll.at(0.5, 60) + vec2(2., -4.);
+    assert_eq!(hover(&mut roll, upper), egui::CursorIcon::ResizeVertical);
+    assert_eq!(hover(&mut roll, start), egui::CursorIcon::ResizeHorizontal);
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        manifest["tracks"][0]["midiClips"][1]["notes"][0]["length"] = json!(1.);
+        [(0, 1), (1, 0)]
+    });
+    let (canvas, _) = grid(&mut roll);
+    let full_end = at(canvas, 8.25, 58) - vec2(2., 0.);
+    let clipped_end = at(canvas, 10., 58) - vec2(2., 0.);
+    assert_eq!(
+        hover(&mut roll, full_end),
+        egui::CursorIcon::ResizeHorizontal
+    );
+    assert_ne!(
+        hover(&mut roll, clipped_end),
+        egui::CursorIcon::ResizeHorizontal
+    );
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
 fn both_note_edges_resize_across_clips_and_the_first_clip_start_limits_the_selection() {
     for left in [true, false] {
         let mut roll = selected_roll(false, false);

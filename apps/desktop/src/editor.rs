@@ -1316,9 +1316,9 @@ impl Editor {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(if self.single_click_adds_note {
-                    "Click to add a note. Drag its right edge to resize."
+                    "Click to add a note. Drag either edge to resize."
                 } else {
-                    "Double-click to add a note. Drag its right edge to resize."
+                    "Double-click to add a note. Drag either edge to resize."
                 }));
             });
         }
@@ -1826,9 +1826,25 @@ impl Editor {
             }
         }
 
+        let handle_hover = response.hover_pos().filter(|p| {
+            canvas.contains(*p)
+                && !cancelled
+                && !previewing
+                && !scrubbing
+                && !pointer_held
+                && matches!(
+                    self.tools.current(using_secondary),
+                    tools::Tool::Select | tools::Tool::Draw
+                )
+        });
         if clips.multi() {
             let visible = clips.visible(grid);
             self.paint_multi_notes(&body, clips, grid, &visible);
+            if let Some(point) = handle_hover
+                && let Some(hit) = ClipSet::hit(&visible, point)
+            {
+                note_handles::Handle::hover(&response, grid, hit, point);
+            }
             if scrubbing {
                 return;
             }
@@ -1870,7 +1886,11 @@ impl Editor {
         let press = ui
             .input(|i| i.pointer.press_origin())
             .filter(|p| canvas.contains(*p));
-        let hit_pos = if drag_started { press } else { click_pos };
+        let hit_pos = if drag_started {
+            press
+        } else {
+            click_pos.or(handle_hover)
+        };
         let marquee = self.drag.as_ref().and_then(|drag| match drag.kind {
             NoteDragKind::Marquee { .. } => response
                 .interact_pointer_pos()
@@ -1938,6 +1958,17 @@ impl Editor {
             if selected && self.selected_notes.len() > 1 && index == self.note_index {
                 body.rect_stroke(rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
             }
+        }
+        if let Some(point) = handle_hover
+            && let Some((index, rect)) = hit
+            && let Some(note) = clips.active.note(index)
+        {
+            let visible = clip_set::VisibleNote {
+                note,
+                rect: rect.intersect(canvas),
+                offset: 0.,
+            };
+            note_handles::Handle::hover(&response, grid, visible, point);
         }
         if previewing {
             generate.paint_clip(&body, grid, clips, clips.active);
