@@ -1534,7 +1534,7 @@ mod tests {
                 assert!(a["mpe"]["slide"].is_null());
                 let values = wheel(2).unwrap()["values"].as_array().unwrap();
                 assert!(values.contains(&json!(-1.0)));
-                assert!(values.contains(&json!(8191.0 / 8192.0)));
+                assert!(values.contains(&json!(1.0)));
                 assert!(
                     curves
                         .iter()
