@@ -262,29 +262,27 @@ fn an_approved_stop_stores_a_loop_recorded_inside_a_rack() {
     });
     let session = &app.workspace.as_ref().unwrap().session;
     let device = strata(&app);
-    let target = ndms_session::StrataTarget::RackChild {
+    let target = ndms_session::StrataTarget::Rack {
         rack: device,
         outer_chain: None,
         chain: 0,
         slot: 0,
-    };
-    let record = EffectRequest::DeviceAction(ndms_effects::DeviceAction {
-        id: 0,
-        index: 0,
-        value: 0.0,
-    });
-    let child = crate::devices_editor::RackStrata {
-        outer_chain: None,
-        chain: 0,
-        slot: 0,
-        bypassed: false,
     };
     let request = EffectTarget {
         stamp: session.stamp(),
         track: session.track_id(0).unwrap(),
         device,
         slot: 0,
-        request: EffectRequest::RackStrata(child, Box::new(record)),
+        request: EffectRequest::RackStrata {
+            target,
+            rack: ndms_engine::RackAddress::Audio(0),
+            bypassed: false,
+            action: ndms_effects::DeviceAction {
+                id: 0,
+                index: 0,
+                value: 0.0,
+            },
+        },
     };
     app.card_request(&ctx, request).unwrap();
     let recording = |app: &Desktop| {
@@ -296,7 +294,7 @@ fn an_approved_stop_stores_a_loop_recorded_inside_a_rack() {
                 let address = ndms_engine::RackAddress::Audio(0);
                 meters
                     .rack_effect(session, track, address, 0, 0)?
-                    .1
+                    .observer
                     .strata_status()
             })
             .is_some_and(|status| status.recording)

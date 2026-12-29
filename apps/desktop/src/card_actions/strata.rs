@@ -3,125 +3,67 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
-use ndms_effects::{ActionSender, DeviceAction, EffectObserver, StrataStatus};
-use ndms_engine::{EffectId, NodeId, RackAddress};
-use ndms_session::{DeviceKind, ProjectSession, Stamp, StrataLayerEdit, StrataTarget, TrackId};
+use ndms_effects::{DeviceAction, EffectObserver, StrataStatus};
+use ndms_engine::{EffectId, RackAddress};
+use ndms_session::{ProjectSession, Stamp, StrataLayerEdit, StrataTarget, TrackId};
 
-use super::{Completed, EffectRequest, EffectTarget};
-use crate::{Desktop, devices_editor::RackStrata, playback::DeviceMeters};
+use super::Completed;
+use crate::{
+    Desktop,
+    playback::{DeviceMeters, NestedEffect},
+};
 
-/// One Strata effect, as the project stores it and as the running graph addresses it.
+/// One Strata and the processor that runs it.
 #[derive(Clone, Copy)]
 pub(super) struct Place {
-    stamp: Stamp,
-    target: StrataTarget,
-    track: TrackId,
-    /// The insert that runs the effect. The slot is empty for a track's instrument rack.
-    effect: EffectId,
-    rack: Option<(RackAddress, usize, usize)>,
-    bypassed: bool,
+    pub(super) track: TrackId,
+    pub(super) target: StrataTarget,
+    /// The insert, or the rack around it.
+    pub(super) effect: EffectId,
+    pub(super) rack: Option<RackAddress>,
+    pub(super) bypassed: bool,
 }
 
 impl Place {
-    pub(super) fn on_channel(session: &ProjectSession, target: &EffectTarget) -> Option<Self> {
-        Self::find(session, target, DeviceKind::Audio)
-    }
-
-    pub(super) fn in_rack(
-        session: &ProjectSession,
-        target: &EffectTarget,
-        child: RackStrata,
-    ) -> Option<Self> {
-        let RackStrata {
-            outer_chain,
-            chain,
-            slot,
-            bypassed,
-        } = child;
-        let place = [DeviceKind::Audio, DeviceKind::Instrument]
-            .into_iter()
-            .find_map(|stage| Self::find(session, target, stage))?;
-        let address = match place.effect.slot {
-            Some(slot) => RackAddress::Audio(slot),
-            None => outer_chain.map_or(RackAddress::Instrument, RackAddress::Drum),
-        };
-        Some(Self {
-            target: StrataTarget::RackChild {
-                rack: target.device,
-                outer_chain,
-                chain,
-                slot,
-            },
-            rack: Some((address, chain, slot)),
-            bypassed: place.bypassed || bypassed,
-            ..place
-        })
-    }
-
-    fn find(session: &ProjectSession, target: &EffectTarget, stage: DeviceKind) -> Option<Self> {
-        if target.stamp != session.stamp()
-            || session.device_id(target.track, stage, target.slot) != Some(target.device)
-        {
-            return None;
-        }
-        let node = crate::devices_editor::node_id(session, target.track)?;
-        let manifest = session.document().manifest();
-        let owner = match node {
-            NodeId::Master => &manifest["master"],
-            NodeId::Track(track) => &manifest["tracks"][track],
-        };
-        let audio = stage == DeviceKind::Audio;
-        let row = if audio {
-            &owner["devices"][target.slot]
-        } else {
-            &owner["instrument"]
-        };
-        Some(Self {
-            stamp: target.stamp,
-            target: target.device.into(),
-            track: target.track,
-            effect: EffectId {
-                node,
-                slot: audio.then_some(target.slot),
-            },
-            rack: None,
-            bypassed: row["bypassed"] == true,
-        })
-    }
-
     /// Nota watches the tracks and every rack chain for a first loop, but no Master insert
     /// (StrataDeviceBody.cs:108-122, 486-487).
     fn sets_tempo(&self) -> bool {
         self.track != TrackId::MASTER || self.rack.is_some()
     }
 
-    /// The running processor. Rack effects take commands through their own queue.
-    fn live<'a>(
+    fn processor<'a>(
         &self,
         session: &ProjectSession,
         meters: &'a DeviceMeters,
-    ) -> Option<(&'a EffectObserver, Option<&'a ActionSender>)> {
-        match self.rack {
-            Some((rack, chain, slot)) => meters
-                .rack_effect(session, self.track, rack, chain, slot)
-                .map(|(_, observer, actions)| (observer, actions)),
-            None => meters
-                .effect(session, self.track, self.effect.slot?)
-                .map(|(_, observer)| (observer, None)),
+    ) -> Option<NestedEffect<'a>> {
+        match (self.target, self.rack) {
+            (StrataTarget::Rack { chain, slot, .. }, Some(rack)) => {
+                meters.rack_effect(session, self.track, rack, chain, slot)
+            }
+            _ => {
+                let (rate, observer) = meters.effect(session, self.track, self.effect.slot?)?;
+                Some(NestedEffect {
+                    rate,
+                    observer,
+                    actions: None,
+                })
+            }
         }
     }
 }
 
-/// Tells one recorded loop from the next.
+/// Names one loop being recorded, so that an answer for it cannot reach a later loop.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct StrataTake {
+pub(crate) struct Take {
     target: StrataTarget,
-    take: usize,
+    request: Option<ndms_realtime::SessionRequestId>,
+    before: usize,
 }
 
 pub(crate) struct Capture {
+    stamp: Stamp,
     place: Place,
-    /// Commands on a track have a receipt. A rack effect reports through its own status.
+    /// Commands to a rack leave no receipt.
     request: Option<ndms_realtime::SessionRequestId>,
     observer: EffectObserver,
     before: StrataStatus,
@@ -136,67 +78,27 @@ impl Desktop {
         self.strata_capture.is_some() || self.card_job.as_ref().is_some_and(|job| job.storing_loop)
     }
 
-    pub(super) fn strata_request(
-        &mut self,
-        ctx: &Context,
-        place: Place,
-        request: EffectRequest,
-    ) -> Result<(), String> {
-        let request = match request {
-            EffectRequest::RackStrata(_, request) => *request,
-            request => request,
-        };
-        if let EffectRequest::DeviceAction(action) = request {
-            return self.strata_action(ctx, place, action);
-        }
-        if self.card_job.is_some() || self.strata_capture.is_some() {
-            return Err(super::DEVICE_FILE_BUSY.into());
-        }
-        self.export_strata(ctx, request)
-    }
-
-    pub(super) fn export_strata(
-        &mut self,
-        ctx: &Context,
-        request: EffectRequest,
-    ) -> Result<(), String> {
-        match request {
-            EffectRequest::ExportWave(name, audio) => {
-                self.export_card_wave(ctx, name, 2, move || Some(audio))
-            }
-            EffectRequest::ExportWavePrepared(name, prepare) => {
-                self.export_card_wave(ctx, name, 2, prepare)
-            }
-            _ => Err("The action is unavailable for this device.".into()),
-        }
-    }
-
     /// The loop being recorded, or `None` once only storing it remains.
-    pub(crate) fn strata_take(&self) -> Option<StrataTake> {
-        self.strata_capture
-            .as_ref()
-            .filter(|capture| {
-                self.strata_command_pending(capture)
-                    || capture
-                        .observer
-                        .strata_status()
-                        .is_none_or(|status| status.recording || status.queued)
-            })
-            .map(|capture| StrataTake {
-                target: capture.place.target,
-                take: capture.before.take,
-            })
-    }
-
-    fn strata_command_pending(&self, capture: &Capture) -> bool {
-        capture
+    pub(crate) fn strata_take(&self) -> Option<Take> {
+        let capture = self.strata_capture.as_ref()?;
+        let pending = capture
             .request
-            .is_some_and(|id| self.playback.card_action_pending(id))
+            .is_some_and(|request| self.playback.card_action_pending(request));
+        let open = || {
+            let status = capture.observer.strata_status();
+            status.is_none_or(|status| status.recording || status.queued)
+        };
+        (pending || open()).then_some(Take {
+            target: capture.place.target,
+            request: capture.request,
+            before: capture.before.take,
+        })
     }
 
     pub(super) fn strata_action(
         &mut self,
         ctx: &Context,
+        expected: Stamp,
         place: Place,
         action: DeviceAction,
     ) -> Result<(), String> {
@@ -208,13 +110,14 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
-        let expected = place.stamp;
         let target = place.target;
         if self.card_job.is_some()
             || self.strata_capture.as_ref().is_some_and(|old| {
-                old.place.stamp != expected
+                old.stamp != expected
                     || old.place.target != target
-                    || self.strata_command_pending(old)
+                    || old
+                        .request
+                        .is_some_and(|request| self.playback.card_action_pending(request))
             })
         {
             return Err("Finish the current device operation first.".into());
@@ -257,10 +160,10 @@ impl Desktop {
             });
         };
 
-        let (observer, actions) = place
-            .live(session, &meters)
+        let processor = place
+            .processor(session, &meters)
             .ok_or("Waiting for the Strata processor.")?;
-        let observer = observer.clone();
+        let observer = processor.observer.clone();
         let before = observer.strata_status().ok_or("Strata is updating.")?;
         if (action.id >= 6 && (before.recording || layer >= before.layers))
             || ((2..=5).contains(&action.id) && before.layers == 0 && self.strata_capture.is_none())
@@ -268,19 +171,23 @@ impl Desktop {
         {
             return Err("This action is unavailable for the current layers.".into());
         }
-        let request = if let Some(actions) = actions {
-            if !actions.enqueue(action.id as i32, action.index, action.value) {
-                return Err("Strata is still working on earlier commands.".into());
-            }
-            None
-        } else {
+        let request = if place.rack.is_none() {
             Some(
                 self.playback
                     .submit_card_action(session, place.effect, 15, action)?,
             )
+        } else {
+            let sent = processor.actions.is_some_and(|actions| {
+                actions.enqueue(action.id as i32, action.index, action.value)
+            });
+            if !sent {
+                return Err("The device did not take the command.".into());
+            }
+            None
         };
         if before.recording || self.strata_capture.is_some() || !matches!(action.id, 2 | 3) {
             self.strata_capture = Some(Capture {
+                stamp: expected,
                 place,
                 request,
                 observer,
@@ -305,7 +212,7 @@ impl Desktop {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        let expected = capture.place.stamp;
+        let expected = capture.stamp;
         if workspace.session.stamp() != expected
             || !self
                 .playback
@@ -328,7 +235,9 @@ impl Desktop {
             return;
         }
         let status = capture.observer.strata_status();
-        let pending = self.strata_command_pending(&capture);
+        let pending = capture
+            .request
+            .is_some_and(|request| self.playback.card_action_pending(request));
         let Some(status) = status
             .filter(|s| !pending && !s.recording && !s.queued && s.take != capture.before.take)
         else {
@@ -344,7 +253,7 @@ impl Desktop {
                         index: 0,
                         value: 0.0,
                     };
-                    if let Err(error) = self.strata_action(ctx, place, stop) {
+                    if let Err(error) = self.strata_action(ctx, expected, place, stop) {
                         self.error("Could not stop the Strata loop", error);
                     }
                     return;

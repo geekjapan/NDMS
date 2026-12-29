@@ -2,6 +2,8 @@
 // Device graph interactions follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::{EffectObserver, ParameterInfo};
 use ndms_session::{Command, Stamp, TrackId};
@@ -60,7 +62,16 @@ pub(crate) enum Request {
     ExportWave(&'static str, ndms_media::Audio),
     ExportWavePrepared(&'static str, PrepareWave),
     ExportMono(&'static str, u32, Vec<f32>),
+    /// An export read from an effect inside the target rack or Rhythm.
+    ExportChild(Box<Request>),
     DeviceAction(ndms_effects::DeviceAction),
+    /// A loop command for a Strata inside the target rack.
+    RackStrata {
+        target: ndms_session::StrataTarget,
+        rack: ndms_engine::RackAddress,
+        bypassed: bool,
+        action: ndms_effects::DeviceAction,
+    },
     MasterUtilityGain(ndms_effects::UtilityGain),
     LoadIr(Option<std::path::PathBuf>),
     LoadRackIr(
@@ -68,17 +79,6 @@ pub(crate) enum Request {
         Option<std::path::PathBuf>,
     ),
     LoadGrain(std::path::PathBuf),
-    /// A request from Strata in a chain of the target rack.
-    RackStrata(RackStrata, Box<Request>),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct RackStrata {
-    /// The Instrument Rack chain that holds a nested Drum Rack.
-    pub(crate) outer_chain: Option<usize>,
-    pub(crate) chain: usize,
-    pub(crate) slot: usize,
-    pub(crate) bypassed: bool,
 }
 
 pub(super) fn has_panel(kind: i32) -> bool {
@@ -123,8 +123,8 @@ pub(super) enum View<'a> {
         Option<&'a ndms_effects::ChamberIrPreview>,
         preview::Audition,
     ),
-    /// The loop stored in the rack, which has no project file of its own.
-    RackStrata(Option<&'a std::sync::Arc<[u8]>>, preview::Audition),
+    /// The loop stored in the rack, if there is one.
+    RackStrata(Option<&'a Arc<[u8]>>, preview::Audition),
     Compact(bool),
     Xl(f32),
     /// A device inside another device, which has no track slot of its own.
@@ -201,8 +201,8 @@ pub(super) fn show(
                     equalizer::show_as(ui, &mut panel, view.as_ref());
                 } else if let (20, Some(View::RackChamber(destination, ir, _))) = (kind, &view) {
                     chamber::rack(ui, &mut panel, destination.clone(), *ir, compact);
-                } else if let (15, Some(View::RackStrata(state, _))) = (kind, &view) {
-                    strata::rack(ui, &mut panel, *state, compact);
+                } else if let (15, Some(View::RackStrata(saved, _))) = (kind, &view) {
+                    strata::rack(ui, &mut panel, *saved, compact);
                 } else if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
                 } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {

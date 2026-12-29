@@ -11,7 +11,6 @@ use ndms_instruments::{
 use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, PreparedAudioInfo, ProjectDocument};
 use ndms_racks::{Chain, Child, EmbeddedSample, Payload, RackKind, RackState};
-use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -218,7 +217,7 @@ impl Receipt {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), SessionError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), SessionError> {
     if name
         .strip_prefix("Sample ")
         .filter(|ordinal| ordinal.bytes().all(|byte| byte.is_ascii_digit()))
@@ -361,15 +360,9 @@ pub(crate) fn assign(
             slot,
         } => {
             let pos = device::position(candidate, rack)?;
-            let effect = rack_edit::EffectSlot {
-                outer_chain,
-                chain,
-                slot,
-            };
             rack_edit::edit_effect(candidate, rack, |state| {
-                let child = effect.find(state, 20).ok_or(SessionError::InvalidEdit(
-                    "target is not a built-in Chamber effect",
-                ))?;
+                let child =
+                    crate::rack_transactions::builtin_effect(state, outer_chain, chain, slot, 20)?;
                 let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
                 child
                     .params
@@ -891,7 +884,7 @@ pub(crate) fn slice_to_drum_rack(
         })
         .unwrap_or("Slice");
 
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let tempo = edit.audio_clock()?;
     let seconds = tempo.seconds_at(start_beat);
     let offset = |frame: usize| {
         let elapsed = (frame - start) as f64 / f64::from(audio.sample_rate);

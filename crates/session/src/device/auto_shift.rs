@@ -64,10 +64,7 @@ pub(crate) fn sync(edit: &mut Candidate<'_>) {
         .chain([(None, &edit.manifest["master"])])
     {
         for (slot, effect) in items(&bus["devices"]).iter().enumerate() {
-            if effect["builtinKind"] != 10
-                || !effect["pluginId"].is_null()
-                || !effect["state"].is_null()
-            {
+            if effect["builtinKind"] != 10 || !effect["pluginId"].is_null() {
                 continue;
             }
             let id = match track {

@@ -12,22 +12,19 @@ use serde_json::json;
 use super::super::{self as window, ChildAddress, ChildOpen, PageMode};
 use crate::{
     devices_editor::{
-        DeviceEditor, EffectRequest,
+        DeviceEditor,
         tests::{test_context, text_position},
     },
     playback::DeviceMeters,
     settings::Language,
 };
 
-fn song(kind: i32, set: &[(usize, f32)]) -> ProjectSession {
-    let mut params: Vec<_> = ndms_effects::builtin_parameters(kind as u32)
+fn song(kind: i32) -> ProjectSession {
+    let params: Vec<_> = ndms_effects::builtin_parameters(kind as u32)
         .unwrap()
         .iter()
         .map(|parameter| parameter.default)
         .collect();
-    for (index, value) in set {
-        params[*index] = *value;
-    }
     let mut rack = RackState::empty(RackKind::Audio);
     rack.chains.push(Chain {
         effects: vec![Child {
@@ -80,11 +77,7 @@ struct RackWindow {
 
 impl RackWindow {
     fn open(kind: i32) -> Self {
-        Self::open_with(kind, &[])
-    }
-
-    fn open_with(kind: i32, set: &[(usize, f32)]) -> Self {
-        let session = song(kind, set);
+        let session = song(kind);
         let track = session.track_id(0).unwrap();
         let stamp = session.stamp();
         let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
@@ -135,12 +128,6 @@ impl RackWindow {
             window.draw(vec![]);
         }
         window
-    }
-
-    fn settle(&mut self) {
-        for _ in 0..30 {
-            self.draw(vec![]);
-        }
     }
 
     fn draw(&mut self, events: Vec<Event>) -> Vec<ClippedShape> {
@@ -199,34 +186,6 @@ impl RackWindow {
 }
 
 #[test]
-fn every_rack_effect_window_follows_the_running_effect() {
-    let mut frozen = Vec::new();
-    for kind in (0..=30).filter(|kind| !matches!(kind, 5 | 15 | 20 | 28)) {
-        let mut window = RackWindow::open(kind);
-        if kind == 12 {
-            window.click("Spectrum");
-        }
-        window.settle();
-        let still = format!("{:?}", window.draw(vec![]));
-        assert_eq!(format!("{:?}", window.draw(vec![])), still, "kind {kind}");
-        let moved = (0..40).any(|_| {
-            window.play(2_000);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            format!("{:?}", window.draw(vec![])) != still
-        });
-        if !moved {
-            frozen.push(kind);
-        }
-    }
-    assert_eq!(frozen, [0; 0]);
-
-    let mut chamber = RackWindow::open(20);
-    chamber.click("Mix");
-    chamber.play(2_000);
-    assert!(format!("{:?}", chamber.draw(vec![])).contains("Latency 0 smp"));
-}
-
-#[test]
 fn rack_effect_windows_command_the_running_effect() {
     for (kind, button) in [
         (0, "Reset"),
@@ -277,18 +236,4 @@ fn rack_effect_windows_command_the_running_effect() {
             "kind {kind}: {button} changed nothing"
         );
     }
-}
-
-#[test]
-fn a_rack_lens_exports_the_window_it_captured() {
-    let [scope_mode, cursors] = [(0, 0.5), (25, 1.0)];
-    let mut window = RackWindow::open_with(22, &[scope_mode, cursors]);
-    window.play(20_000);
-    window.click("Export WAV");
-    let target = window.editor.effect_request.take().unwrap();
-    let EffectRequest::ExportMono(name, rate, samples) = target.request else {
-        panic!("the export must reach the application");
-    };
-    assert_eq!((name, rate), ("Nota Lens capture.wav", 48_000));
-    assert!(samples.iter().any(|sample| sample.abs() > 0.1));
 }

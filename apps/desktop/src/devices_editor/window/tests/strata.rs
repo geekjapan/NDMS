@@ -157,14 +157,26 @@ fn click(session: &ProjectSession, track: TrackId, running: bool, button: &str) 
         (target.stamp, target.track, target.device, target.slot),
         (stamp, track, device, 0)
     );
-    let EffectRequest::RackStrata(child, request) = target.request else {
-        panic!("the window must address the Strata inside the rack");
-    };
-    assert_eq!(
-        (child.outer_chain, child.chain, child.slot, child.bypassed),
-        (None, 0, 1, false)
-    );
-    *request
+    match target.request {
+        EffectRequest::RackStrata {
+            target,
+            rack,
+            bypassed,
+            action,
+        } => {
+            let strata = ndms_session::StrataTarget::Rack {
+                rack: device,
+                outer_chain: None,
+                chain: 0,
+                slot: 1,
+            };
+            let address = ndms_engine::RackAddress::Audio(0);
+            assert_eq!((target, rack, bypassed), (strata, address, false));
+            EffectRequest::DeviceAction(action)
+        }
+        EffectRequest::ExportChild(request) => *request,
+        _ => panic!("the window must address the Strata inside the rack"),
+    }
 }
 
 #[test]

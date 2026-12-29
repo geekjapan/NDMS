@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, Context, Id, Ui};
 use ndms_catalog::{
     Cancellation, Catalog, Error, Installed, Key, Kind, Package, Plan, Progress, Source, Store,
 };
-use ndms_mcp::{BundledSkill, SkillDocument, bundled_skills};
+use ndms_mcp::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
 use semver::Version;
 
 use crate::settings::Language;
@@ -1176,6 +1176,12 @@ fn matching_bundled_skills(query: &str) -> impl Iterator<Item = BundledSkill> {
     })
 }
 
+/// The bundled skills with the verified ones the user installed.
+pub(crate) fn skill_source(state_root: &Path) -> SkillSource {
+    let store = Store::new(state_root.join("catalog"));
+    SkillSource::new(move || official_skills(&store))
+}
+
 fn official_skills(store: &Store) -> Vec<SkillDocument> {
     store
         .official_skill_snapshot()
@@ -1633,7 +1639,8 @@ mod tests {
             vec![[1. / 32768.; 2]; 48]
         );
         app.downloads_visible = false;
-        wait(&mut app, "2 items");
+        // The emptied Downloaded folder is not listed, only the factory kits.
+        wait(&mut app, "1 sample");
         assert!(app.browser.in_approved_folder(&samples));
         assert!(app.browser.locate_clip_file(audio).is_err());
     }

@@ -175,7 +175,7 @@ fn f0903_external_audio_drop_places_each_format_at_the_same_beat_and_restores_pc
         app.poll_panels(&ctx);
         thread::sleep(Duration::from_millis(2));
     }
-    app.browser.cancel_audio_import();
+    app.browser.cancel_audio_import(&ctx);
     app.poll_panels(&ctx);
     let s = &mut app.workspace.as_mut().unwrap().session;
     let tracks = &s.document().manifest()["tracks"];
@@ -255,7 +255,7 @@ fn f0903_cancel_or_stale_drop_discards_queued_files_and_skips_broken_audio() {
     let before = app.workspace.as_ref().unwrap().session.stamp();
     drop_audio_files(&ctx, &mut app, point, &paths);
     assert!(app.browser.importing_audio());
-    app.browser.cancel_audio_import();
+    app.browser.cancel_audio_import(&ctx);
     app.poll_panels(&ctx);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
     assert!(!app.browser.importing_audio());
@@ -682,7 +682,7 @@ fn f0945_long_import_draws_decoded_audio_only_and_drops_cancelled_or_stale_peaks
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &initial);
         if track.is_none() {
-            app.browser.cancel_audio_import();
+            app.browser.cancel_audio_import(&ctx);
         } else {
             session
                 .apply(stamp, &[Command::SetTempo { bpm: 100. }])

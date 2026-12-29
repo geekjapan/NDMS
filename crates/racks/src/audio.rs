@@ -129,6 +129,10 @@ impl Compensation {
     }
 }
 
+pub(crate) fn has_strata(devices: &[AudioChild]) -> bool {
+    devices.iter().any(AudioChild::is_strata)
+}
+
 /// Move a live built-in effect into an already prepared slot of the same processor.
 pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
     if current.id() == previous.id() && current.latency_frames() == previous.latency_frames() {
@@ -179,6 +183,22 @@ impl AudioRack {
                         std::mem::swap(next, old);
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn has_strata(&self) -> bool {
+        self.chains.iter().any(|chain| has_strata(&chain.devices))
+    }
+
+    /// Keep every running Strata loop when only the tempo changed. The loops move with their
+    /// readback and queued actions.
+    pub fn continue_strata_from(&mut self, previous: &mut Self) {
+        for (next, old) in self.chains.iter_mut().zip(&mut previous.chains) {
+            for (next, old) in next.devices.iter_mut().zip(&mut old.devices) {
+                if next.is_strata() && old.is_strata() {
+                    std::mem::swap(next, old);
                 }
             }
         }
@@ -242,13 +262,6 @@ impl AudioRack {
                     .iter()
                     .any(|child| matches!(child, AudioChild::Effect(effect) if test(effect)))
         })
-    }
-
-    pub fn contains_effect(&self, id: &str) -> bool {
-        self.chains
-            .iter()
-            .flat_map(|chain| &chain.devices)
-            .any(|child| child.is_effect(id))
     }
 
     /// Visits the running built-in effects of every chain.
@@ -790,10 +803,6 @@ impl PreparedChain {
 }
 
 impl AudioChild {
-    pub(crate) fn is_effect(&self, id: &str) -> bool {
-        matches!(self, Self::Effect(effect) if effect.id() == Some(id))
-    }
-
     pub(crate) fn visit_effect_mut(&mut self, visit: &mut dyn FnMut(&mut Effect)) {
         if let Self::Effect(effect) = self {
             visit(effect);
@@ -829,7 +838,7 @@ impl AudioChild {
 
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
-            Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
+            Self::Effect(effect) => (effect.enable_observation(), effect.enable_nested_actions()),
             Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) | Self::Custom(_) => {
                 (None, None)
             }
@@ -890,6 +899,10 @@ impl AudioChild {
         )
         .map_err(RackError::Effect)?;
         Ok(Self::Effect(effect))
+    }
+
+    fn is_strata(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.id() == Some("strata"))
     }
 
     pub(crate) fn set_bar_numerator(&mut self, numerator: u32) {

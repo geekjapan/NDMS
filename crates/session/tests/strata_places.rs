@@ -131,7 +131,7 @@ impl Place {
     fn at(self, device: DeviceId, chain: usize, slot: usize) -> StrataTarget {
         match self {
             Self::Master => device.into(),
-            _ => StrataTarget::RackChild {
+            _ => StrataTarget::Rack {
                 rack: device,
                 outer_chain: matches!(self, Self::NestedDrumRack).then_some(0),
                 chain,
@@ -222,7 +222,7 @@ fn addresses_without_strata_are_rejected_without_an_edit() {
                 place.at(device, 1, 0),
                 place.at(device, 1, 2),
                 place.at(device, 2, 0),
-                StrataTarget::RackChild {
+                StrataTarget::Rack {
                     rack: device,
                     outer_chain: Some(7),
                     chain: 1,

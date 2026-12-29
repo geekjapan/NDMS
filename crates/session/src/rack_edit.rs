@@ -383,31 +383,6 @@ pub(super) fn stage_with_hosted(
     Ok(())
 }
 
-/// An effect inside a rack chain, or inside a Drum Rack nested in an outer chain.
-#[derive(Clone, Copy)]
-pub(crate) struct EffectSlot {
-    pub outer_chain: Option<usize>,
-    pub chain: usize,
-    pub slot: usize,
-}
-
-impl EffectSlot {
-    /// Finds a built-in effect whose state is plain bytes.
-    pub(crate) fn find(self, rack: &mut RackState, builtin: i32) -> Option<&mut Child> {
-        let rack = match self.outer_chain {
-            Some(outer) => rack_transactions::nested_drum(rack, outer).ok()?,
-            None => rack,
-        };
-        rack.chains
-            .get_mut(self.chain)?
-            .effects
-            .get_mut(self.slot)
-            .filter(|fx| {
-                fx.kind == builtin && fx.plugin_id.is_empty() && fx.payload.bytes().is_some()
-            })
-    }
-}
-
 /// Changes one effect and leaves the rest of the stored rack byte for byte.
 pub(crate) fn edit_effect(
     edit: &mut Candidate<'_>,

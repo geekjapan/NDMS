@@ -4,7 +4,6 @@ use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
 use ndms_session::{StrataLayerEdit, StrataStateInfo, StrataTarget, TrackId};
 
 use super::*;
-use crate::devices_editor::RackStrata;
 
 const SLOT: usize = 1;
 
@@ -123,7 +122,7 @@ impl Place {
         if self == Self::Master {
             return device.into();
         }
-        StrataTarget::RackChild {
+        StrataTarget::Rack {
             rack: device,
             outer_chain: self.outer_chain(),
             chain: 0,
@@ -134,21 +133,19 @@ impl Place {
     fn request(self, app: &Desktop, bypassed: bool, id: u32, value: f32) -> EffectTarget {
         let session = &app.workspace.as_ref().unwrap().session;
         let (track, device, slot) = self.device(session);
-        let action = EffectRequest::DeviceAction(ndms_effects::DeviceAction {
+        let action = ndms_effects::DeviceAction {
             id,
             index: 0,
             value,
-        });
-        let request = if self == Self::Master {
-            action
-        } else {
-            let child = RackStrata {
-                outer_chain: self.outer_chain(),
-                chain: 0,
-                slot: SLOT,
+        };
+        let request = match self.address(slot) {
+            None => EffectRequest::DeviceAction(action),
+            Some(rack) => EffectRequest::RackStrata {
+                target: self.target(session),
+                rack,
                 bypassed,
-            };
-            EffectRequest::RackStrata(child, Box::new(action))
+                action,
+            },
         };
         EffectTarget {
             stamp: session.stamp(),
@@ -159,20 +156,26 @@ impl Place {
         }
     }
 
-    fn scope(self, app: &Desktop) -> Option<[f32; 35]> {
+    fn address(self, slot: usize) -> Option<ndms_engine::RackAddress> {
         use ndms_engine::RackAddress;
-        let session = &app.workspace.as_ref().unwrap().session;
-        let (track, _, slot) = self.device(session);
-        let meters = app.playback.device_meters(session)?;
-        let address = match self {
+        match self {
             Self::Master => None,
             Self::MasterRack | Self::AudioRack => Some(RackAddress::Audio(slot)),
             Self::InstrumentRack | Self::DrumRack => Some(RackAddress::Instrument),
             Self::NestedDrumRack => Some(RackAddress::Drum(0)),
-        };
-        let observer = match address {
+        }
+    }
+
+    fn scope(self, app: &Desktop) -> Option<[f32; 35]> {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let (track, _, slot) = self.device(session);
+        let meters = app.playback.device_meters(session)?;
+        let observer = match self.address(slot) {
             None => meters.effect(session, track, slot)?.1,
-            Some(address) => meters.rack_effect(session, track, address, 0, SLOT)?.1,
+            Some(address) => {
+                let effect = meters.rack_effect(session, track, address, 0, SLOT)?;
+                effect.observer
+            }
         };
         let mut scope = [0.0; 35];
         // A read gives up while the audio thread is suspended in the middle of a write.

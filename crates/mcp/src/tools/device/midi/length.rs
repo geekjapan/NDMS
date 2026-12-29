@@ -52,7 +52,7 @@ fn read(p: &[f32], live: &Reading) -> Value {
     let bpm = live
         .session
         .playback_tempo()
-        .map(|t| t.bpm_at(live.beat))
+        .map(|t| t.clock_bpm(live.beat))
         .unwrap_or(120.);
     let beat_ms = 60000. / bpm;
     let mode = label(MODES, p[2]);
