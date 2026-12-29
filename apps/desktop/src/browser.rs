@@ -1584,7 +1584,6 @@ impl BrowserState {
                 offset.clamp((top + row_spacing - height).max(0.0).min(top), top),
             );
         }
-        let default_folder = self.default_folder();
         let mut folder_action = None;
         let mut reveal_file = None;
         let mut dragging_kit = false;
@@ -1794,12 +1793,7 @@ impl BrowserState {
                                 ui.close();
                             }
                             if self.preferences.roots.iter().any(|root| root == row.path)
-                                && let Some(action) = folders::folder_buttons(
-                                    ui,
-                                    row.path,
-                                    default_folder.map(PathBuf::as_path) == Some(row.path),
-                                    !self.folders.unavailable.contains(row.path),
-                                )
+                                && let Some(action) = self.folder_buttons(ui, row.path)
                             {
                                 folder_action = Some(action);
                                 ui.close();
@@ -2817,6 +2811,10 @@ impl BrowserState {
                     {
                         user_dirs::create_default_folder(&folder)
                             .and_then(|()| self.approve_folder(ctx, &folder))
+                            .map(|()| {
+                                self.preferences.default_folder =
+                                    self.preferences.roots.first().cloned()
+                            })
                     } else {
                         Ok(())
                     }

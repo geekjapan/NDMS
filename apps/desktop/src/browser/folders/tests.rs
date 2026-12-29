@@ -375,6 +375,55 @@ fn f1775_folder_labels_defaults_and_removal_persist_through_browser_controls() {
 }
 
 #[test]
+fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_the_choice() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = folder(&root, "First");
+    let second = folder(&root, "Second");
+    let state = root.join("state");
+    let settings = state.join("browser/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, json!({"roots": [first, second]}).to_string()).unwrap();
+    let mut browser = Browser::open(&state, Tab::Settings);
+    browser.wait_for_scans();
+    let frame = browser.frame(vec![]);
+    assert_eq!(browser.state.default_folder(), Some(&first));
+    assert_eq!(browser.state.preferences.default_folder, None);
+    browser.click(&frame, "Use for packs", 0);
+    assert_eq!(
+        Preferences::load(&settings)
+            .unwrap()
+            .default_folder
+            .as_ref(),
+        Some(&first)
+    );
+
+    let offline = root.join("offline");
+    fs::rename(&first, &offline).unwrap();
+    let mut reopened = Browser::open(&state, Tab::Settings);
+    reopened.wait_for_scans();
+    let frame = reopened.frame(vec![]);
+    assert!(has_label(&frame, "First (Unavailable)"));
+    assert_eq!(
+        reopened.state.preferences.default_folder.as_ref(),
+        Some(&first)
+    );
+    assert!(!first.exists() && !second.join("Downloaded").exists());
+    reopened.click(&frame, "Set as default", 0);
+    assert_eq!(
+        Preferences::load(&settings)
+            .unwrap()
+            .default_folder
+            .as_ref(),
+        Some(&second)
+    );
+    let frame = reopened.frame(vec![]);
+    reopened.click(&frame, "Remove from browser", 1);
+    assert_eq!(Preferences::load(&settings).unwrap().default_folder, None);
+    assert!(!reopened.session.can_undo());
+}
+
+#[test]
 fn f1775_new_folders_reject_canonical_duplicates_and_overlap_in_both_directions() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -672,6 +721,10 @@ fn f2085_using_default_folders_requires_a_click_and_survives_restart() {
 
     let mut reopened = open(Tab::Projects);
     assert!(reopened.state.can_open_project(&project, false));
+    assert_eq!(
+        reopened.state.preferences.default_folder.as_ref(),
+        Some(&samples)
+    );
     assert!(reopened.state.in_approved_folder(&samples.join("Drum.wav")));
     assert!(!has_label(
         &reopened.frame(Vec::new()),
