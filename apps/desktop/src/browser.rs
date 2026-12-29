@@ -2635,17 +2635,10 @@ impl BrowserState {
         let display_path = kit_samples::Sound::find(&path)
             .and_then(kit_samples::Sound::path)
             .unwrap_or(&path);
-        ui.add(
-            egui::Label::new(theme::strong(
-                display_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-                13.0,
-            ))
-            .truncate(),
-        )
-        .on_hover_text(display_path.display().to_string());
+        let name = display_path.file_name().unwrap_or_default();
+        self.sample_player
+            .show_name(ui, &name.to_string_lossy())
+            .on_hover_text(display_path.display().to_string());
         self.dirty |= self.sample_player.show(
             ui,
             &mut self.preferences.sample_player,
@@ -2874,15 +2867,18 @@ impl BrowserState {
                         .push(Request::DeviceAudition(generation, plan.clone(), 0.0));
                 }
             }
+            let fit = sample_player::Fit::new(ui, "", "", true);
             self.dirty |= sample_player::auto_button(
                 ui,
                 &mut preferences.auto,
                 tr.text("Play when selecting a preset"),
+                fit,
             );
             self.dirty |= self.preferences.sample_player.controls(
                 ui,
                 active.and_then(Audition::voice),
                 Some(&mut preferences.spectrum),
+                fit,
             );
             if let Some(plan) = current.filter(|plan| plan.preview.effect_kind().is_some()) {
                 let demo = preferences.demo;
