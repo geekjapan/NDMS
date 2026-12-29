@@ -183,6 +183,39 @@ fn pentad_fades_removed_voices_and_changes_the_stack_only_on_the_next_note() {
 }
 
 #[test]
+fn pentad_applies_glide_and_voice_allocation_when_five_slots_are_full() {
+    // Nota ea4778c2: the first stack occupies all five slots. The next
+    // stack either reuses, expands, or fades them according to the lane.
+    let render = |change: Option<(&str, f32)>| {
+        let mut synth = prepared(14, &[("glide", 0.35), ("glidemode", 0.5), ("unison", 1.)]);
+        let mut pcm = [[0.; 2]; 1688];
+        no_allocations(|| {
+            synth.set_transport(0., 24000., true);
+            synth.process(&mut pcm[..509], &[note(0, 69, 127)]);
+            if let Some((id, value)) = change {
+                synth.set_automated_parameter(index(14, id), value);
+            }
+            synth.process(&mut pcm[509..1183], &[]);
+            synth.process(&mut pcm[1183..], &[note(0, 74, 127)]);
+        });
+        pcm
+    };
+    let plain = render(None);
+    for (id, value, reference) in [
+        ("glide", 0.83, [-0.10378799, -0.05025464]),
+        ("glidemode", 0., [-0.034604084, -0.116702095]),
+        ("polyphony", 0.83, [-0.07578738, 0.020360813]),
+        ("alloc", 0.83, [-0.027636914, -0.014980422]),
+    ] {
+        let pcm = render(Some((id, value)));
+        assert!(pcm[..1183] == plain[..1183], "{id}");
+        for (sample, target) in pcm[1301].into_iter().zip(reference) {
+            assert!((sample - target).abs() < 2e-6, "{id}");
+        }
+    }
+}
+
+#[test]
 fn pentad_automated_release_and_shape_can_restore_the_long_rc_tail() {
     let mut live = prepared(
         14,
