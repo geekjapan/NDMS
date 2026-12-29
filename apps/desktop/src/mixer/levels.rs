@@ -54,10 +54,14 @@ pub(super) fn paint(
         std::array::from_fn(|channel| previous.peak[channel].max(values.peak[channel]))
     };
     ui.data_mut(|data| data.insert_temp(id, PeakHold { peak, playing }));
+    let safe = role_color("MeterSafe", GREEN);
+    let caution = role_color("MeterHot", WARNING);
+    let over = role_color("MeterOver", DANGER);
+    let well = role_color("Well", color(WELL));
     for (i, rail) in rails.into_iter().enumerate() {
         let value = |level| coordinate(rail, horizontal, level);
         let painter = ui.painter();
-        painter.rect_filled(rail, radius(RadiusStep::ValueBar, 2), WELL);
+        painter.rect_filled(rail, radius(RadiusStep::ValueBar, 2), well);
         let fill = |from, to, color| {
             if to > from {
                 let filled = if horizontal {
@@ -71,16 +75,16 @@ pub(super) fn paint(
         let level = fraction(values.peak[i]);
         let hot = db_fraction(-6.0);
         let clip = db_fraction(0.0);
-        fill(0.0, level.min(hot), role_color("MeterSafe", GREEN));
-        fill(hot, level.min(clip), role_color("MeterHot", WARNING));
-        fill(clip, level, role_color("MeterOver", DANGER));
+        fill(0.0, level.min(hot), safe);
+        fill(hot, level.min(clip), caution);
+        fill(clip, level, over);
         if values.rms[i] > 0.0 {
             mark(
                 ui,
                 rail.shrink2(vec2(1.0, 1.0)),
                 horizontal,
                 fraction(values.rms[i]),
-                INK,
+                color(INK),
             );
         }
         if values.true_peak[i] > values.peak[i] {
@@ -90,14 +94,22 @@ pub(super) fn paint(
                 horizontal,
                 fraction(values.true_peak[i]),
                 if values.true_peak[i] >= 1.0 {
-                    DANGER
+                    over
                 } else {
-                    AMBER
+                    color(AMBER)
                 },
             );
         }
         if peak[i] > 0.0 {
-            mark(ui, rail, horizontal, fraction(peak[i]), INK);
+            let hold = fraction(peak[i]);
+            let ink = if hold >= clip {
+                over
+            } else if hold >= hot {
+                caution
+            } else {
+                safe
+            };
+            mark(ui, rail, horizontal, hold, ink);
         }
     }
     readings(reading, peak)
@@ -257,7 +269,12 @@ mod tests {
                     .expect("painted meter zone")
             })
         };
-        let stock = zones([GREEN, WARNING, DANGER]);
+        let studio = [
+            egui::Color32::from_rgb(0x6c, 0xc6, 0x73),
+            egui::Color32::from_rgb(0xf2, 0xb5, 0x3c),
+            egui::Color32::from_rgb(0xf0, 0x6a, 0x6e),
+        ];
+        let stock = zones(studio);
         let mut draft = templates().studio.data().clone();
         let changed = [
             (
@@ -283,6 +300,6 @@ mod tests {
         let skin = SkinPreview::apply(&ctx, AppearanceLook::New, &draft, true).unwrap();
         assert_eq!(zones(changed.map(|(_, _, color)| color)), stock);
         drop(skin);
-        assert_eq!(zones([GREEN, WARNING, DANGER]), stock);
+        assert_eq!(zones(studio), stock);
     }
 }

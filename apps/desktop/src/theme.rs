@@ -295,6 +295,7 @@ pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: A
     let palette = appearance.active(ctx.system_theme());
     let light = palette.is_some_and(Palette::is_light);
     builtin::wear(classic, appearance, palette);
+    preview::set_builtin_roles(palette, classic, appearance.accent == Accent::Orange);
     typography::wear(ctx, typography::Typography::stock(classic));
     ctx.set_theme(if light {
         egui::Theme::Light

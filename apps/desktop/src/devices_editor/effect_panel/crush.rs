@@ -8,7 +8,7 @@ use eframe::egui::{self, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui}
 
 use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::parameters::graph_entry::option_clicked;
-use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
+use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, color as themed};
 
 const BITS: usize = 0;
 const RATE: usize = 1;
@@ -148,7 +148,7 @@ fn wave(ui: &Ui, rect: Rect, settings: &Settings, hz: f64, amplitude: f32, level
     let gain = settings.gain() * amplitude;
     let input = |t: f64| (t * (TAU * hz / 100.0)).sin() as f32 * gain;
     for level in [-1.0, -0.5, 0.0, 0.5, 1.0] {
-        p.hline(rect.x_range(), y(level), Stroke::new(1.0, GRID));
+        p.hline(rect.x_range(), y(level), Stroke::new(1.0, themed(GRID)));
     }
     p.add(Shape::line(
         (0..=128)
@@ -157,7 +157,7 @@ fn wave(ui: &Ui, rect: Rect, settings: &Settings, hz: f64, amplitude: f32, level
                 egui::pos2(egui::lerp(rect.x_range(), t as f32), y(input(t)))
             })
             .collect(),
-        Stroke::new(1.0, MUTED),
+        Stroke::new(1.0, themed(MUTED)),
     ));
     // Collapse sub-pixel periods into one display sample at high project rates.
     let period = (100.0 / settings.rate).max(1.0 / f64::from((2.0 * rect.width()).min(512.0)));
@@ -171,7 +171,7 @@ fn wave(ui: &Ui, rect: Rect, settings: &Settings, hz: f64, amplitude: f32, level
         steps.push(egui::pos2(egui::lerp(rect.x_range(), next as f32), level));
         t = next;
     }
-    p.add(Shape::line(steps, Stroke::new(1.7, SOLO)));
+    p.add(Shape::line(steps, Stroke::new(1.7, themed(SOLO))));
 }
 
 fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
@@ -213,13 +213,13 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
     }
     let p = ui.painter().with_clip_rect(plot.rect);
     for hz in [100.0, 1000.0, 10_000.0] {
-        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, GRID));
+        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, themed(GRID)));
     }
     for t in [1.0 / 3.0, 2.0 / 3.0] {
         p.hline(
             rect.x_range(),
             egui::lerp(rect.y_range(), t),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, themed(GRID)),
         );
     }
     // Bands belong to the published Nyquist, even during a pending parameter gesture.
@@ -234,15 +234,15 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
         ui.add(egui::Label::new("No live spectrum").truncate());
     }
     for (hz, y, color) in [
-        (nyquist, rect.top() + 5.0, AMBER),
-        (filter, rect.bottom() - 5.0, SOLO),
+        (nyquist, rect.top() + 5.0, themed(AMBER)),
+        (filter, rect.bottom() - 5.0, themed(SOLO)),
     ] {
         p.vline(x(hz), rect.y_range(), Stroke::new(1.0, color));
         p.circle_filled(egui::pos2(x(hz), y), 3.0, color);
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("Nyquist {nyquist:.0} Hz")).color(AMBER));
-        ui.label(RichText::new(format!("Post filter {filter:.0} Hz")).color(SOLO));
+        ui.label(RichText::new(format!("Nyquist {nyquist:.0} Hz")).color(themed(AMBER)));
+        ui.label(RichText::new(format!("Post filter {filter:.0} Hz")).color(themed(SOLO)));
     });
     panel.graph_fields(
         ui,
@@ -272,14 +272,18 @@ fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
         let band =
             |top, bottom| Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
         if shared < rect.bottom() {
-            p.rect_filled(band(shared, rect.bottom()), 0, INK.gamma_multiply(0.7));
+            p.rect_filled(
+                band(shared, rect.bottom()),
+                0,
+                themed(INK).gamma_multiply(0.7),
+            );
         }
         if output > input + 1.0 && y(output) < shared {
             let hz = frequency((i as f64 + 0.5) / BANDS as f64);
             let color = if hz > nyquist {
-                AMBER
+                themed(AMBER)
             } else {
-                AMBER.gamma_multiply(0.46)
+                themed(AMBER).gamma_multiply(0.46)
             };
             p.rect_filled(band(y(output), shared), 0, color);
         }
@@ -287,7 +291,7 @@ fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
             p.rect_stroke(
                 band(y(input), shared),
                 0,
-                Stroke::new(1.0, MUTED),
+                Stroke::new(1.0, themed(MUTED)),
                 StrokeKind::Inside,
             );
         }
@@ -314,9 +318,20 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
             amplitude_y(rect, output, 1.1),
         )
     };
-    p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, GRID));
-    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, GRID));
-    p.line_segment([point(-1.0, -1.0), point(1.0, 1.0)], Stroke::new(1.0, LINE));
+    p.vline(
+        rect.center().x,
+        rect.y_range(),
+        Stroke::new(1.0, themed(GRID)),
+    );
+    p.hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, themed(GRID)),
+    );
+    p.line_segment(
+        [point(-1.0, -1.0), point(1.0, 1.0)],
+        Stroke::new(1.0, themed(LINE)),
+    );
     let levels = (settings.bits as f32).exp2();
     let gain = settings.gain();
     let response = |input| point(input, settings.quantise(input * gain, levels));
@@ -324,14 +339,14 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
         (0..=240)
             .map(|i| response(i as f32 / 120.0 - 1.0))
             .collect(),
-        Stroke::new(1.8, SOLO),
+        Stroke::new(1.8, themed(SOLO)),
     ));
     if let Some(&peak) = panel
         .scope
         .get(16)
         .filter(|&&peak| peak.is_finite() && peak > 1e-4)
     {
-        p.circle_filled(response((peak / gain).clamp(0.0, 1.0)), 3.0, AMBER);
+        p.circle_filled(response((peak / gain).clamp(0.0, 1.0)), 3.0, themed(AMBER));
     }
     ui.label(format!(
         "Drive {:+.1} dB · {:.0} levels",

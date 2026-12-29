@@ -207,7 +207,7 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
             (
                 "Mixer · NDMS",
                 "Dock mixer",
-                Color32::from_rgb(0xA4, 0xA9, 0xB0),
+                Color32::from_rgb(0xC0, 0xC4, 0xC9),
             ),
             (
                 "Synth · Keys",
@@ -485,14 +485,20 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let stock_field = if classic { 3 } else { 4 };
         let stock = frame(&mut app, Arrangement);
         let stock_clip = clip(&stock, stock_field).expect("selected Arrangement clip");
-        let grid = Color32::from_rgb(0x2A, 0x2C, 0x30);
-        let stock_subbeats = lines(&stock, Color32::from_rgb(36, 38, 41), 1.0);
-        let stock_beats = lines(&stock, Color32::from_rgb(39, 41, 45), 1.0);
+        let grid = Color32::from_rgb(0x3A, 0x3C, 0x41);
+        let abyss = Color32::from_rgb(0x17, 0x18, 0x1A);
+        let well = if classic {
+            Color32::from_rgb(0x34, 0x36, 0x3b)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+        };
+        let stock_subbeats = lines(&stock, Color32::from_rgb(36, 37, 40), 1.0);
+        let stock_beats = lines(&stock, Color32::from_rgb(42, 44, 48), 1.0);
         let stock_accents = lines(&stock, grid, 2.0);
         assert!(!stock_beats.is_empty());
         assert!(!stock_subbeats.is_empty());
         assert!(!stock_accents.is_empty());
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
 
         let templates = theme::templates();
         let mut draft = if classic {
@@ -512,7 +518,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let default_frame = frame(&mut app, Arrangement);
         assert_eq!(clip(&default_frame, stock_field), Some(stock_clip));
         assert_eq!(lines(&default_frame, grid, 2.0), stock_accents);
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
 
         let bar = Color32::from_rgb(0xff, 0x33, 0x99);
         let mut single = draft.clone();
@@ -526,11 +532,11 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&amended, bar, 2.0), stock_accents);
         assert!(!lines(&amended, bar, 1.0).is_empty());
         assert_eq!(
-            lines(&amended, Color32::from_rgb(36, 38, 41), 1.0),
+            lines(&amended, Color32::from_rgb(36, 37, 40), 1.0),
             stock_subbeats
         );
         assert_eq!(clip(&amended, stock_field), Some(stock_clip));
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
 
         let mut cross_look = if classic {
             templates.studio.data()
@@ -599,7 +605,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
             8
         ));
         let mixer = frame(&mut app, Mixer);
-        assert!(panel(&mixer, theme::WELL, 9));
+        assert!(panel(&mixer, well, 9));
         assert!(painted(&mixer, |shape| {
             matches!(shape, Shape::Rect(r) if r.rect.width() == 5. && r.rect.height() == 16. && r.corner_radius == egui::CornerRadius::ZERO)
         }));
@@ -629,8 +635,8 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(clip(&restored, 12), None);
         assert_eq!(lines(&restored, grid, 2.0), stock_accents);
         assert!(!panel(&restored, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
-        assert!(panel(&frame(&mut app, Mixer), theme::WELL, 2));
-        assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
+        assert!(panel(&frame(&mut app, Mixer), well, 2));
+        assert!(panel(&frame(&mut app, TopBar), abyss, 5));
         assert!(!panel(
             &frame(&mut app, DeviceRack),
             Color32::from_rgb(0x22, 0x33, 0x55),
@@ -686,7 +692,8 @@ fn f1916_mcp_try_on_paints_active_controls_and_accented_labels() {
     let active = Color32::from_rgb(0x11, 0x43, 0x72);
     let accent_ink = Color32::from_rgb(0x2a, 0x01, 0x28);
     let stock = frame(vec![]).0;
-    assert!(ink(&stock, Color32::BLACK));
+    let studio_ink = Color32::from_rgb(0x17, 0x18, 0x1A);
+    assert!(ink(&stock, studio_ink));
 
     let mut draft = theme::templates().studio.data().clone();
     draft["colors"]["SurfaceActive"] = json!("#114372");
@@ -717,11 +724,11 @@ fn f1916_mcp_try_on_paints_active_controls_and_accented_labels() {
     app.settings.revert_mcp_theme();
     let restored = frame(vec![press(true)]).0;
     assert!(!button_has_fill(&restored, active));
-    assert!(ink(&restored, Color32::BLACK));
+    assert!(ink(&restored, studio_ink));
 
     {
         let _preview = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &draft, false).unwrap();
-        assert!(ink(&frame(vec![press(false)]).0, Color32::BLACK));
+        assert!(ink(&frame(vec![press(false)]).0, studio_ink));
     }
 
     let mut paired = theme::templates().studio.data().clone();

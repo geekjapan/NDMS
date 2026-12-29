@@ -496,8 +496,11 @@ fn strip(
         }
     };
     let frame = egui::Frame::new()
-        .fill(if selected { SELECTED } else { PANEL })
-        .stroke(Stroke::new(1.0, if selected { SUBTLE } else { LINE }))
+        .fill(color(if selected { SELECTED } else { PANEL }))
+        .stroke(Stroke::new(
+            1.0,
+            color(if selected { SUBTLE } else { LINE }),
+        ))
         .corner_radius(radius(RadiusStep::Group, 5))
         .inner_margin(if compact {
             egui::Margin::symmetric(4, 4)
@@ -707,7 +710,7 @@ fn gain_db(ui: &mut Ui, gain: f64) {
     } else {
         format!("{:+.1} dB", 20.0 * gain.log10()).replace('-', "−")
     };
-    ui.add(egui::Label::new(digits(&db, 10.0).color(MUTED)).truncate())
+    ui.add(egui::Label::new(digits(&db, 10.0).color(color(MUTED))).truncate())
         .on_hover_text(db);
 }
 
@@ -749,7 +752,7 @@ fn track_meter(
             Align2::LEFT_CENTER,
             ["L", "R"][index],
             numeric(8.0),
-            MUTED,
+            color(MUTED),
         );
         Rect::from_min_max(pos2(area.left() + 10.0, y), pos2(area.right(), y + 5.0))
     });
@@ -1280,7 +1283,7 @@ fn master(
                 Align2::CENTER_TOP,
                 letter,
                 numeric(8.0),
-                MUTED,
+                color(MUTED),
             );
         }
         for ordinate in [6, 0, -12, -24, -48, -60] {
@@ -1291,11 +1294,11 @@ fn master(
                 Align2::LEFT_CENTER,
                 value,
                 numeric(9.0),
-                MUTED,
+                color(MUTED),
             );
             painter.line_segment(
                 [pos2(meter.left() - 5.0, y), pos2(meter.left() - 1.0, y)],
-                Stroke::new(1.0, SUBTLE),
+                Stroke::new(1.0, color(SUBTLE)),
             );
         }
         let state = if playing {
@@ -1306,7 +1309,7 @@ fn master(
         ui.label(
             RichText::new(state)
                 .size(10.0)
-                .color(if playing { GREEN } else { MUTED }),
+                .color(color(if playing { GREEN } else { MUTED })),
         );
     });
     device_drop::drop_on(
@@ -1620,7 +1623,7 @@ mod tests {
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(card)
-                    if card.fill == SELECTED
+                    if card.fill == color(SELECTED)
                         && card.corner_radius.nw == 5
                         && shape.clip_rect.contains_rect(card.rect) =>
                 {

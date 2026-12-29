@@ -97,7 +97,7 @@ pub(super) fn plot(output: &FullOutput) -> Rect {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            Shape::Rect(r) if r.fill == WELL => Some(r.rect),
+            Shape::Rect(r) if r.fill == crate::theme::color(WELL) => Some(r.rect),
             _ => None,
         })
         .expect("effect graph")
@@ -175,10 +175,10 @@ fn f1898_light_crush_dial_follows_the_accent_through_drag_undo_and_reopen() {
     let accent = ctx.style().visuals.selection.stroke.color;
     let live = |frame: &FullOutput| {
         frame.shapes.iter().any(|s| {
-        matches!(&s.shape, Shape::Path(path)
-            if path.stroke.width == 2.5 && path.stroke.color == egui::epaint::ColorMode::Solid(accent)
-                && path.visual_bounding_rect().expand(16.).contains(knob))
-    })
+            matches!(&s.shape, Shape::Path(path)
+                if path.stroke.width == 2.5 && path.stroke.color == egui::epaint::ColorMode::Solid(accent)
+                    && path.visual_bounding_rect().expand(16.).contains(knob))
+        })
     };
     assert!(!live(&first));
     assert!(live(&frame(&ctx, &song, vec![Event::PointerMoved(knob)]).0));
