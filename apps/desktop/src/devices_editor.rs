@@ -9,11 +9,13 @@ use serde_json::Value;
 
 use crate::browser::device_drop;
 use crate::settings::Language;
-use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
+use crate::theme::{self, PANEL, SELECTED};
 use crate::workspace_ui::documentation;
 
 mod aurora;
 mod bass;
+#[cfg(test)]
+mod card_colour_tests;
 #[cfg(test)]
 mod card_tests;
 mod clipboard;
@@ -1144,7 +1146,9 @@ impl DeviceEditor {
                                     match (*drag).clone().insert(session, track) {
                                         Ok(command) => commands.push(command),
                                         Err(error) => {
-                                            ui.label(RichText::new(error).color(WARNING));
+                                            ui.label(
+                                                RichText::new(error).color(theme::role("Warning")),
+                                            );
                                         }
                                     }
                                 }
@@ -1350,7 +1354,8 @@ impl DeviceEditor {
         let border = if highlighted {
             ui.visuals().selection.stroke.color
         } else {
-            theme::role_color("BorderDefault", LINE)
+            // NotaThemeService.cs:290
+            theme::role("Seam")
         };
         let fill = if highlighted {
             theme::color(SELECTED)
@@ -1876,7 +1881,11 @@ impl DeviceEditor {
             return;
         }
         if let Some(reason) = unsupported(card) {
-            ui.label(RichText::new(reason).color(WARNING).size(12.0));
+            ui.label(
+                RichText::new(reason)
+                    .color(theme::role("Warning"))
+                    .size(12.0),
+            );
             return;
         }
         if !in_window
@@ -2279,7 +2288,11 @@ impl DeviceEditor {
                             .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
                             ui.collapsing("Automation", |ui| {
-                                ui.label(RichText::new(error).color(WARNING).size(12.0));
+                                ui.label(
+                                    RichText::new(error)
+                                        .color(theme::role("Warning"))
+                                        .size(12.0),
+                                );
                             });
                         }
                     }
@@ -2329,7 +2342,11 @@ impl DeviceEditor {
             }
             Ok(_) => {}
             Err(reason) => {
-                ui.label(RichText::new(reason).color(WARNING).size(12.0));
+                ui.label(
+                    RichText::new(reason)
+                        .color(theme::role("Warning"))
+                        .size(12.0),
+                );
             }
         }
     }
