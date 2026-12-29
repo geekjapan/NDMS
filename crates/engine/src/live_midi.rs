@@ -23,6 +23,7 @@ pub struct LiveMidiEvent {
     revision: u64,
     addressed_controller: bool,
     replayed: bool,
+    carried_release: bool,
     excluded_rack_chains: u128,
 }
 
@@ -33,6 +34,7 @@ impl LiveMidiEvent {
             revision: 0,
             addressed_controller: false,
             replayed: false,
+            carried_release: false,
             excluded_rack_chains: 0,
         }
     }
@@ -132,6 +134,7 @@ impl LiveMidiEvent {
             revision: 0,
             addressed_controller: true,
             replayed: false,
+            carried_release: false,
             excluded_rack_chains: 0,
         }
     }
@@ -391,6 +394,7 @@ pub(crate) struct LiveMidi {
     pressed: Vec<PressedKeys>,
     instruments: Option<InstrumentObserver>,
     block_start: u64,
+    block_len: usize,
     pub(crate) preview: bool,
     engaged: bool,
 }
@@ -432,6 +436,7 @@ impl LiveMidi {
             pressed,
             instruments: None,
             block_start: 0,
+            block_len: 0,
             preview: false,
             engaged: false,
         })
@@ -493,14 +498,9 @@ impl LiveMidi {
         });
     }
 
-    pub(crate) fn begin_block(&mut self, start: u64, preview: bool) {
-        self.block_start = start;
-        self.preview = preview;
-    }
-
     pub(crate) fn finish_block(&mut self, frames: usize) {
         if frames != 0 {
-            for item in self.pending.drain(..) {
+            for item in self.pending.drain(..std::mem::take(&mut self.block_len)) {
                 let event = item.event;
                 self.pressed[event.track].apply(
                     event,
@@ -508,11 +508,15 @@ impl LiveMidi {
                     &self.receipts.pressed[event.track],
                 );
             }
+            for item in &mut self.pending {
+                item.carried_release = item.is_key_release();
+            }
         }
     }
 
     pub(crate) fn reset(&mut self, release: bool) {
         self.pending.clear();
+        self.block_len = 0;
         self.replayed_notes.clear();
         self.engaged = false;
         for (pressed, readback) in self.pressed.iter_mut().zip(&self.receipts.pressed) {
@@ -561,20 +565,20 @@ impl LiveMidi {
 
     pub(crate) fn pending_at(&self, start: u64) -> &[LiveMidiEvent] {
         if start == self.block_start {
-            &self.pending
+            &self.pending[..self.block_len]
         } else {
             &[]
         }
     }
 
     pub(crate) fn merge(&self, input: &mut Vec<MidiEvent>, track: usize, start: u64) -> bool {
-        if start != self.block_start || self.pending.is_empty() {
+        let pending = self.pending_at(start);
+        if pending.is_empty() {
             return true;
         }
         let len = input.len();
         let offset_zero = input.partition_point(|event| event.frame_offset == 0);
-        for event in self
-            .pending
+        for event in pending
             .iter()
             .filter(|batch_item| batch_item.event.track == track)
         {
@@ -647,7 +651,9 @@ impl LiveMidi {
                 readback.held_count.store(count as u8, Relaxed);
             }
         }
-        let mut pending = self.pending.iter().filter(|item| item.event.track == track);
+        let mut pending = self.pending[..self.block_len]
+            .iter()
+            .filter(|item| item.event.track == track);
         for event in events {
             let (controller, value) = match event.kind {
                 MidiEventKind::ControlChange { controller, value } => {
@@ -676,6 +682,62 @@ impl LiveMidi {
             }
             if let Some(slot) = self.receipts.values[track].get(usize::from(controller)) {
                 slot.store(value.to_bits(), Relaxed);
+            }
+        }
+    }
+}
+
+impl crate::instrument::MidiRender {
+    pub(crate) fn begin_live_block(&mut self, start: u64, preview: bool, tracks: &[TrackSource]) {
+        self.live.block_start = start;
+        self.live.preview = preview;
+        // A tap at offset zero needs one whole callback of attack. Keep everything
+        // after its release in FIFO order, even if modulation splits the callback.
+        let pending = &self.live.pending;
+        self.live.block_len = pending.len();
+        let mut presses = 0_u128;
+        let mut releases = 0_u128;
+        for (index, item) in pending.iter().enumerate() {
+            let (MidiEventKind::NoteOn { pitch, .. } | MidiEventKind::NoteOff { pitch, .. }) =
+                item.event.kind
+            else {
+                continue;
+            };
+            if item.replayed {
+                continue;
+            }
+            let bit = 1u128 << pitch;
+            let earlier = &pending[..index];
+            let collision = if item.is_key_release() {
+                if item.carried_release {
+                    releases |= bit;
+                }
+                presses & bit != 0 && earlier.iter().any(|press| {
+                    !press.replayed && press.same_note(item.event)
+                        && matches!(press.event.kind, MidiEventKind::NoteOn { pitch: held, velocity, .. } if held == pitch && velocity > 0.0)
+                })
+            } else {
+                presses |= bit;
+                // A deferred release needs its own block before a second tap.
+                // Fresh release/press pairs can still retarget a held voice.
+                releases & bit != 0 && earlier.iter().any(|release| {
+                    release.carried_release
+                        && item.same_note(release.event)
+                        && matches!(release.event.kind, MidiEventKind::NoteOff { pitch: held, .. }
+                            | MidiEventKind::NoteOn { pitch: held, .. } if held == pitch)
+                })
+            };
+            if !collision {
+                continue;
+            }
+            let preserves_edges = |track| {
+                matches!(tracks.get(track), Some(TrackSource::Instrument(source))
+                    if source.instrument.preserve_live_midi_edges())
+            };
+            if !preserves_edges(item.event.track) && !self.feeds(item.event.track, preserves_edges)
+            {
+                self.live.block_len = index;
+                break;
             }
         }
     }
@@ -761,23 +823,6 @@ impl Renderer {
                     }
                 }
             }
-            let source = item.event.track;
-            let preserves_edges = |track| {
-                matches!(self.tracks.get(track), Some(TrackSource::Instrument(source))
-                    if source.instrument.preserve_live_midi_edges())
-            };
-            if let MidiEventKind::NoteOff { note_id, .. } = item.event.kind
-                && !preserves_edges(source)
-                && !midi.feeds(source, preserves_edges)
-            {
-                midi.live.pending.retain(|queued| {
-                    // A replay stands in for a press already owned by the old renderer.
-                    queued.replayed
-                        || queued.event.track != item.event.track
-                        || queued.event.channel != item.event.channel
-                        || !matches!(queued.event.kind, MidiEventKind::NoteOn { note_id: held, .. } if held == note_id)
-                });
-            }
             if item.excluded_rack_chains == 0
                 && matches!(item.event.kind, MidiEventKind::NoteOn { .. })
             {
@@ -815,6 +860,11 @@ impl Renderer {
             live.pressed.get(item.event.track)?.release_revision(item.event)
         })?;
         Some(origin <= revision)
+    }
+
+    /// Free slots after retaining the previous callback's undelivered input.
+    pub fn live_midi_available(&self) -> usize {
+        LIVE_MIDI_CAPACITY - self.midi.as_ref().map_or(0, |midi| midi.live.pending.len())
     }
 
     pub fn has_pending_live_midi(&self) -> bool {

@@ -240,6 +240,7 @@ enum RendererHandoff {
 #[derive(Clone, Copy)]
 enum SoundEdit {
     Clips,
+    MidiNotes,
     Instrument(usize),
     InstrumentParameter(InstrumentParameterEdit),
 }
@@ -1229,6 +1230,12 @@ impl Engine {
 
     pub(crate) fn track_index(&self, id: i32) -> Option<usize> {
         self.tracks.iter().position(|track| track.id == id)
+    }
+
+    pub(crate) fn rendered_keys(&self, id: i32) -> Option<u128> {
+        let renderer = self.renderer.as_ref()?;
+        let track = self.track_index(id)?;
+        Some(renderer.controller_receipts()?.pressed_pitches(track))
     }
 
     pub(crate) fn rhythm_revision(&self, index: usize) -> u32 {
@@ -2502,6 +2509,12 @@ impl Engine {
                 Some(sample),
             ),
             Some(PendingEdit::SoftwareTempoWrite) => (Some(SoundEdit::Clips), None),
+            None if same_instruments
+                && !self.recording.applying_midi_preview
+                && ndms_engine::MidiPreview::only_notes_changed(&self.document, &document) =>
+            {
+                (Some(SoundEdit::MidiNotes), None)
+            }
             Some(PendingEdit::ModulatorAdded | PendingEdit::FrozenTiming(_)) | None => (
                 same_instruments.then(|| sound_edit(old, new)).flatten(),
                 None,
@@ -2615,6 +2628,7 @@ impl Engine {
             } else if let Some(edit) = sound_edit {
                 match edit {
                     SoundEdit::Clips => GraphClock::Sound(None),
+                    SoundEdit::MidiNotes => GraphClock::MidiNotes,
                     SoundEdit::Instrument(track) => GraphClock::Sound(Some(track)),
                     SoundEdit::InstrumentParameter(edit) => GraphClock::InstrumentParameter(edit),
                 }
@@ -3154,6 +3168,14 @@ impl Engine {
             {
                 match edit {
                     SoundEdit::Clips => renderer.continue_sound_from(&mut previous, None, |_| {}),
+                    SoundEdit::MidiNotes => {
+                        renderer
+                            .observe_instruments()
+                            .map_err(|_| NotaResult::Unknown)?;
+                        if renderer.continue_midi_notes_from(&mut previous) {
+                            retained_tracks.extend(0..self.tracks.len());
+                        }
+                    }
                     SoundEdit::Instrument(track) => {
                         renderer
                             .observe_instruments()
@@ -3738,6 +3760,7 @@ impl Engine {
                 }
                 let frame = renderer.position();
                 self.position.advance(frame, out.len(), loop_landing);
+                crate::recording::finish_taps(self);
                 self.renderer = None;
                 return Ok(());
             }
@@ -3786,6 +3809,7 @@ impl Engine {
             crate::recording::observe_session_clock(&mut self.recording, renderer)?;
         }
         let mut events = renderer.take_routed_capture();
+        crate::recording::finish_taps(self);
         for change in &session_changes {
             crate::recording::session_transition(self, change);
         }

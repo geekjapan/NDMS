@@ -202,6 +202,7 @@ pub(crate) struct RecordingActivity {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphChange {
     Replace,
+    MidiNotes,
     Tempo,
     StrataTempo {
         source: GraphStamp,
@@ -2588,11 +2589,15 @@ impl Playback {
                     }
                 )
             });
-        if self.unpublished_non_routing_edit.is_some() && !only_session_gates_pending
+        let notes_only = change == GraphChange::MidiNotes
+            && self.unpublished_non_routing_edit == Some(GraphChange::MidiNotes);
+        if self.unpublished_non_routing_edit.is_some() && !only_session_gates_pending && !notes_only
             || routing_pending
                 && matches!(
                     change,
-                    GraphChange::SessionGates | GraphChange::SessionSlotLength(_)
+                    GraphChange::SessionGates
+                        | GraphChange::SessionSlotLength(_)
+                        | GraphChange::MidiNotes
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
@@ -2917,7 +2922,9 @@ impl Playback {
                     if (hosted_attach.is_some()
                         || matches!(
                             change,
-                            GraphChange::SessionGates | GraphChange::SessionSlotLength(_)
+                            GraphChange::SessionGates
+                                | GraphChange::SessionSlotLength(_)
+                                | GraphChange::MidiNotes
                         ))
                         && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
                         && next.graph.generation == old.graph.generation
@@ -2977,6 +2984,7 @@ impl Playback {
                             GraphChange::SessionSlotLength(slot) => {
                                 control.publish_session_slot_length(target, renderer, slot)
                             }
+                            GraphChange::MidiNotes => control.publish_midi_notes(target, renderer),
                             GraphChange::Replace => control.publish(target, renderer),
                             GraphChange::Tempo => control.publish_preserving_beat(target, renderer),
                             GraphChange::StrataTempo { source, effect } => {

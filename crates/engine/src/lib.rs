@@ -816,6 +816,9 @@ impl Renderer {
         (mut monitor, offline): (Option<&mut MonitorSource<'_>>, bool),
     ) {
         let preview = preview_position.is_some();
+        if let Some(midi) = &mut self.midi {
+            midi.begin_live_block(self.position, preview, &self.tracks);
+        }
         if !preview {
             self.preview_frame = None;
             self.mixer.hold_automation_at(None);
@@ -982,9 +985,6 @@ impl Renderer {
         self.position = start.saturating_add(output.len() as u64);
         if let Some((clock, realtime)) = &self.external_midi_clock {
             clock.begin_span(start, output.len(), self.sample_rate, *realtime);
-        }
-        if let Some(midi) = &mut self.midi {
-            midi.live.begin_block(start, preview);
         }
         if !self.faulted() {
             let Self {

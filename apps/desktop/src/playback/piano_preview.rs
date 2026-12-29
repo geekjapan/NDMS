@@ -290,6 +290,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn held_note_survives_preview_and_cancel_of_a_future_note() {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[
+                {"type":1,"instrument":{"kind":0},"midiClips":[
+                    {"startBeat":0,"lengthBeats":8,"notes":[
+                        {"pitch":60,"start":0,"length":6,"velocity":0.8}
+                    ]}
+                ]}
+            ]}))
+            .unwrap();
+        let mut session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        let commands = [Command::TransformMidiNotes {
+            clip,
+            changes: Vec::new(),
+            additions: vec![(
+                None,
+                SessionNote {
+                    pitch: 72,
+                    start: 7.0,
+                    length: 0.5,
+                    velocity: 0.85,
+                    articulation: 0,
+                },
+            )],
+        }];
+        let prepare = || {
+            connect(
+                Renderer::prepare(session.document(), 48_000).unwrap(),
+                stamp(&session),
+            )
+        };
+        let (mut control, mut audio) = prepare();
+        let (mut reference, mut plain) = prepare();
+        control.play();
+        reference.play();
+        let mut compare = || {
+            let mut actual = [[0.0; 2]; 512];
+            let mut expected = actual;
+            audio.process(&mut actual);
+            plain.process(&mut expected);
+            assert!(expected.iter().flatten().any(|s| s.abs() > 1e-3));
+            assert!(actual == expected, "preview interrupted the held voice");
+        };
+        for _ in 0..10 {
+            compare();
+        }
+        let ctx = Context::default();
+        let mut preview = PianoPreview::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while preview.submitted.is_none() {
+            preview
+                .update(
+                    &ctx,
+                    Some(&mut control),
+                    Some(Request::piano(&session, 1, &commands)),
+                )
+                .unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        compare();
+        assert!(!control.midi_preview_rejected());
+        preview.update(&ctx, Some(&mut control), None).unwrap();
+        compare();
+        assert!(!session.can_undo());
+
+        for step in 0..3 {
+            let before = crate::playback::RoutingEdit::before(&session);
+            let revision = session.stamp();
+            match step {
+                0 => session.apply(revision, &commands),
+                1 => session.undo(revision),
+                _ => session.redo(revision),
+            }
+            .unwrap();
+            assert!(matches!(
+                crate::Desktop::classify_edit(Some(before), &session, true, false),
+                crate::playback::GraphChange::MidiNotes
+            ));
+            control
+                .publish_midi_notes(
+                    stamp(&session),
+                    Renderer::prepare(session.document(), 48_000).unwrap(),
+                )
+                .unwrap();
+            compare();
+            assert_eq!(control.snapshot().stamp, stamp(&session));
+        }
+    }
+
+    #[test]
     fn stale_worker_completion_cannot_restart_a_cancelled_preview() {
         let doc = ProjectDocument::new()
             .with_manifest(json!({"formatVersion":39,"tracks":[

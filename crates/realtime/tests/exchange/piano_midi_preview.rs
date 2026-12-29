@@ -297,3 +297,64 @@ fn folding_between_note_preview_and_the_audio_block_still_plays_the_preview() {
         control.reclaim();
     }
 }
+
+#[test]
+fn a_future_note_preview_and_commit_play_the_new_pitch_without_interrupting_the_held_voice() {
+    let base = document(Some(60), false);
+    let mut manifest = base.manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"start":0.125,"length":0.125,"pitch":72,"velocity":0.8}));
+    let edited = base.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
+    let (mut reference, mut plain) = connect(Renderer::prepare(&edited, RATE).unwrap(), FIRST);
+    reference.play();
+    control.play();
+    for block in 0..60 {
+        if block == 5 {
+            control
+                .preview_midi(
+                    FIRST,
+                    MidiPreview::prepare(&edited, f64::from(RATE)).unwrap(),
+                )
+                .unwrap();
+        }
+        if block == 10 {
+            control
+                .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
+                .unwrap();
+        }
+        let mut expected = [[0.0; 2]; 128];
+        let mut actual = expected;
+        plain.process(&mut expected);
+        assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+        assert!(!control.midi_preview_rejected());
+        assert!(actual == expected, "voice changed in block {block}");
+    }
+}
+
+#[test]
+fn moving_an_attack_from_the_next_sample_to_the_past_still_starts_the_note() {
+    let edited = document(Some(60), false);
+    let mut manifest = edited.manifest().clone();
+    // At 120 BPM, the first attack is due at frame 3000.
+    manifest["tracks"][0]["midiClips"][0]["notes"][0]["start"] = json!(0.125);
+    let base = edited.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
+    control.play();
+    let mut output = [[0.0; 2]; 500];
+    for _ in 0..6 {
+        audio.process(&mut output);
+        assert_eq!(output, [[0.0; 2]; 500]);
+    }
+    assert_eq!(control.snapshot().position, 3000);
+    control
+        .preview_midi(
+            FIRST,
+            MidiPreview::prepare(&edited, f64::from(RATE)).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert!(output.iter().flatten().any(|sample| sample.abs() > 1e-3));
+}

@@ -30,6 +30,7 @@ pub(crate) enum GraphClock {
     Routing,
     ExternalRoutes,
     Sound(Option<usize>),
+    MidiNotes,
     InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
 
@@ -776,7 +777,7 @@ impl Runtime {
         let clock = if (hosted || self.readback.hosted)
             && matches!(
                 clock,
-                GraphClock::Sound(_) | GraphClock::InstrumentParameter(_)
+                GraphClock::Sound(_) | GraphClock::MidiNotes | GraphClock::InstrumentParameter(_)
             ) {
             // Sound handoffs retain rack readbacks that belong to the previous worker.
             GraphClock::Frame
@@ -830,6 +831,7 @@ impl Runtime {
             GraphClock::SessionGates => control.publish_session_gates(stamp, renderer),
             GraphClock::Routing => control.publish_routing_edit(stamp, renderer),
             GraphClock::ExternalRoutes => control.publish_external_routes(stamp, renderer),
+            GraphClock::MidiNotes => control.publish_midi_notes(stamp, renderer),
             GraphClock::Sound(instrument) => {
                 control.publish_sound_edit(stamp, renderer, instrument)
             }
@@ -843,7 +845,7 @@ impl Runtime {
         }
         if matches!(
             clock,
-            GraphClock::Sound(_) | GraphClock::InstrumentParameter(_)
+            GraphClock::Sound(_) | GraphClock::MidiNotes | GraphClock::InstrumentParameter(_)
         ) {
             // The callback keeps the live audio processors and their readback handles.
             std::mem::swap(&mut readback.effects, &mut self.readback.effects);

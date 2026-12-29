@@ -395,3 +395,6 @@ fn clip_note_read_preserves_ffi_defaults_and_prefix() {
     }
     crate::nota_engine_destroy(engine);
 }
+
+#[cfg(test)]
+mod live;

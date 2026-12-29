@@ -232,6 +232,7 @@ enum GraphPosition {
     Routing,
     ExternalRoutes,
     Sound(Option<usize>),
+    MidiNotes,
     InstrumentParameter(ndms_engine::InstrumentParameterEdit),
 }
 
@@ -966,6 +967,15 @@ impl Control {
         renderer: Renderer,
     ) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::ExternalRoutes)
+    }
+
+    /// Publish a note-only arrangement edit with unchanged track and device identities.
+    pub fn publish_midi_notes(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::MidiNotes)
     }
 
     /// Publish a clip or instrument bypass edit with the same strip layout and inserts.
@@ -2360,6 +2370,14 @@ impl AudioEndpoint {
                             } else {
                                 graph.renderer.seek_for_graph_install(position);
                             }
+                        }),
+                    )),
+                    GraphPosition::MidiNotes => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            graph.renderer.seek_for_graph_install(position);
+                            graph
+                                .renderer
+                                .continue_midi_notes_from(&mut current.renderer);
                         }),
                     )),
                     GraphPosition::Sound(instrument) => Some(std::panic::catch_unwind(

@@ -1224,7 +1224,13 @@ fn fold_midi(
             MidiEventKind::NoteOff { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
                 if let Some(note) = held.remove(&key) {
-                    finish(&mut placement.notes, key, note, frame, velocity);
+                    // Two edges can share the capture clock's last sample.
+                    let end = if frame == note.start {
+                        (frame + 1).min(i128::from(take.frame_count))
+                    } else {
+                        frame
+                    };
+                    finish(&mut placement.notes, key, note, end, velocity);
                 }
             }
             MidiEventKind::AllNotesOff | MidiEventKind::ControlChange { controller: 120 | 123, .. } => {

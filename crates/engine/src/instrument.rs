@@ -508,6 +508,20 @@ impl MidiRender {
                 || self.preview_capacity && prepared.input_events <= self.input.capacity())
     }
 
+    pub(crate) fn can_continue_arrangement(
+        &mut self,
+        timeline: &MidiTimeline,
+        player: &mut MidiPlayer,
+        frame: u64,
+        phase: f64,
+    ) -> bool {
+        self.mode == Schedule::Indexed
+            && !self.release_at_seam
+            && self
+                .player
+                .same_arrangement_at(&self.timeline, player, timeline, frame, phase)
+    }
+
     pub(crate) fn swap_preview(
         &mut self,
         prepared: &mut crate::midi_preview::MidiSchedule,
@@ -515,7 +529,9 @@ impl MidiRender {
         phase: f64,
     ) {
         use std::mem::swap;
-        if self.preview_releases.is_empty() {
+        let keep_voices =
+            self.can_continue_arrangement(&prepared.timeline, &mut prepared.player, frame, phase);
+        if !keep_voices && self.preview_releases.is_empty() {
             self.timeline.release_events(|event| {
                 self.preview_releases.push(event);
             });
@@ -523,6 +539,9 @@ impl MidiRender {
         swap(&mut self.timeline, &mut prepared.timeline);
         swap(&mut self.player, &mut prepared.player);
         swap(&mut self.loop_releases, &mut prepared.loop_releases);
+        if keep_voices {
+            return;
+        }
         self.live.reset(false);
         if let Some(routes) = &mut self.routes {
             routes.reset(false);
