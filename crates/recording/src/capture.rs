@@ -224,7 +224,12 @@ impl MidiInput {
         if !self.shared.arrangement_pickups || frames_before == 0 {
             return 0;
         }
-        self.push_events(generation, self.shared.begin, Some(frames_before), events)
+        self.push_events(
+            generation,
+            self.shared.bounds().start,
+            Some(frames_before),
+            events,
+        )
     }
 
     fn push_events(

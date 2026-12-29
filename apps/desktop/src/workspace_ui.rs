@@ -216,6 +216,7 @@ impl Desktop {
             self.clip_maximized = false;
             self.focus_clip_toggle = false;
         }
+        self.publish_recording_arms(ctx);
         self.live_midi_takes = self.workspace.as_ref().map_or_else(Vec::new, |workspace| {
             self.studio.follow_clip_revision(&workspace.session);
             self.recording.midi_takes(&workspace.session)

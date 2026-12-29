@@ -439,7 +439,7 @@ mod tests {
                 "session": {"launchQuant":1},
                 "sceneCount": 2,
                 "tracks": [{
-                    "type":1, "armed":true, "instrument":{"kind":0},
+                    "type":1, "armed":true, "instrument":{"kind":0}, "midiInputUid":"offline",
                     "sessionSlots":[{"scene":1,"lengthBeats":4,"notes":[]}]
                 }]
             }))

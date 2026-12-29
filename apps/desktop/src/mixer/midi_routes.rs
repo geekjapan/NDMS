@@ -230,7 +230,7 @@ fn filter<'a>(
     project_focus(ui, response);
 }
 
-fn channels(mask: u16) -> String {
+pub(crate) fn channels(mask: u16) -> String {
     if mask == u16::MAX {
         "All channels".into()
     } else if mask == 0 {

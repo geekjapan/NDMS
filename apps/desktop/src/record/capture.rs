@@ -422,6 +422,22 @@ impl CaptureReport {
     }
 }
 
+impl super::RecordingState {
+    pub(crate) fn seed_keyboard(
+        &mut self,
+        _held: impl Iterator<Item = (Option<u64>, ndms_midi::MidiEventKind)> + Clone,
+    ) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        for capture in self.captures_mut() {
+            if let Some(midi) = &mut capture.midi
+                && let Err(error) = midi.seed_keyboard(_held.clone())
+            {
+                capture.report.problem.get_or_insert(error);
+            }
+        }
+    }
+}
+
 pub(super) struct Capture {
     origin: Origin,
     recorder: Recorder,
@@ -668,6 +684,7 @@ impl Capture {
         let mut midi_routes = Vec::new();
         let mut midi_masks = std::collections::BTreeMap::<i32, Vec<(usize, u16)>>::new();
         let mut pad_masks = Vec::new();
+        let mut virtual_masks = Vec::new();
         let mut armed_midi = false;
         for (index, track) in tracks.iter().enumerate() {
             if track["armed"].as_bool() != Some(true)
@@ -705,15 +722,14 @@ impl Capture {
                     for (id, mask) in ports {
                         midi_masks.entry(id).or_default().push((index, mask));
                     }
-                    let gamepad_mask = if settings.gamepad {
-                        capture_midi_channels(&input, None, 1)
-                    } else {
-                        0
-                    };
-                    if gamepad_mask != 0 {
-                        pad_masks.push((index, gamepad_mask));
+                    let channels = input.channels_for(None);
+                    if channels != 0 {
+                        virtual_masks.push((index, channels));
+                        if settings.gamepad && channels & 1 != 0 {
+                            pad_masks.push((index, 1));
+                        }
                     }
-                    if physical || gamepad_mask != 0 {
+                    if physical || channels != 0 {
                         midi_routes.push(MidiRoute {
                             track: index,
                             mode: if settings.midi_replace {
@@ -890,6 +906,7 @@ impl Capture {
                 ports: midi_masks.into_iter().collect(),
                 mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
+                virtual_tracks: virtual_masks,
             })
         };
         let config = RecordingConfig {
@@ -1721,6 +1738,53 @@ impl Capture {
         None
     }
 
+    pub(super) fn disarm_midi(&mut self, _track: usize) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if (self.arrangement_beat.is_some() || self.rolling())
+            && let Some(midi) = &self.midi
+            && midi.tracks().any(|id| id == _track)
+        {
+            if self.bus.is_none()
+                && self.input.is_none()
+                && self
+                    .rolling
+                    .as_ref()
+                    .is_none_or(|r| r.bus_routes.is_empty())
+                && !midi.tracks().any(|id| id != _track)
+            {
+                return true;
+            }
+            let status = self.input.as_ref().map(Input::status);
+            let generation = self.origin.stamp.generation;
+            let frame = self.current_frame();
+            let ready = !self.rolling() || self.recorder.rolling_ready();
+            let midi = self.midi.as_mut().unwrap();
+            if ready
+                && let Err(problem) = midi.poll(
+                    status,
+                    self.rate,
+                    generation,
+                    None,
+                    self.span.punch_in,
+                    self.span.punch_out,
+                )
+            {
+                self.report.problem.get_or_insert(problem);
+            }
+            midi.close_track(_track, generation, frame);
+        }
+        false
+    }
+
+    pub(super) fn virtual_midi(&mut self, _host_time: u64, _event: ndms_midi::MidiEvent) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi
+            && let Err(error) = midi.virtual_midi(_host_time, _event)
+        {
+            self.report.problem.get_or_insert(error);
+        }
+    }
+
     pub(super) fn gamepad_notes(
         &mut self,
         _sampled_at: u64,
@@ -2109,6 +2173,12 @@ impl Capture {
 
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(midi) = &mut self.midi {
+            if self.rolling.is_some()
+                && !self.recorder.rolling_ready()
+                && !self.recorder.writer_failed()
+            {
+                return false;
+            }
             if status.is_none() && self.bus.is_none() {
                 match midi.now(self.rate) {
                     Ok(frame) => self.now = frame,
@@ -2122,6 +2192,7 @@ impl Capture {
                 self.rate,
                 self.origin.stamp.generation,
                 self.stop.map(|(frame, _)| frame),
+                self.span.punch_in,
                 self.span.punch_out,
             ) {
                 self.report.problem.get_or_insert(error);
@@ -2246,6 +2317,10 @@ pub(super) struct Finalize {
 }
 
 impl Finalize {
+    pub(super) fn arrangement_origin_mut(&mut self) -> Option<&mut Origin> {
+        self.arrangement.then_some(&mut self.origin)
+    }
+
     pub(super) fn finish(mut self) -> Finished {
         if !self.origin.parameters.is_empty() {
             let result = self
@@ -5790,3 +5865,9 @@ mod midi_routing_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod gamepad_tests;
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod keyboard_tests;

@@ -2957,6 +2957,11 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
+        if let Action::PanelCommands(stamp, commands) = &action
+            && self.stage_recording_arms(*stamp, commands, ctx)
+        {
+            return;
+        }
         if !recording_stop
             && self.recording.capturing()
             && !self.arrangement_parameter_action(&action)
