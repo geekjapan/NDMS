@@ -567,6 +567,12 @@ mod tests {
     #[test]
     fn a_busy_page_falls_back_to_the_entire_source_span_once() {
         let doc = fixture();
+        let mut manifest = doc.manifest().clone();
+        let clips = manifest["tracks"][0]["audioClips"].as_array_mut().unwrap();
+        let mut early = clips[0].clone();
+        early["sourceOffsetFrames"] = 16.into();
+        clips.push(early);
+        let doc = doc.with_manifest(manifest).unwrap();
         let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
         let observer = renderer
             .enable_device_hybrid(&doc, 0, Default::default())
@@ -588,6 +594,7 @@ mod tests {
             pcm.fill([0.75; 2]);
         }));
         renderer.finish_device_hybrid_callback(64, began);
+        assert_ne!(expected[11], [0.0; 2]);
         assert_ne!(expected[27], [0.0; 2]);
         assert_eq!(actual, expected);
         assert_eq!(renderer.position(), serial.position());
