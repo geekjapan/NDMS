@@ -163,6 +163,34 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn sampler_waveform_middle_drag_zooms_and_pans_without_edits() {
+    let mut h = Harness::new();
+    let stamp = h.session.stamp();
+    let (wave, _) = h.waveform();
+    let start = wave.center();
+    let end = start + egui::vec2(wave.width() * 0.20, -std::f32::consts::LN_2 / 0.012);
+    let middle = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Middle,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for events in [
+        vec![Event::PointerMoved(start), middle(start, true)],
+        vec![Event::PointerMoved(end)],
+        vec![middle(end, false)],
+    ] {
+        assert!(h.frame(events).1.is_empty());
+    }
+    let (_, shapes) = h.waveform();
+    card_test::text_position(&shapes, "0.015–0.065 s");
+    assert!(h.double_click(start).is_empty());
+    let (_, shapes) = h.waveform();
+    card_test::text_position(&shapes, "0.000–0.100 s");
+    assert_eq!(h.session.stamp(), stamp);
+}
+
+#[test]
 fn sampler_waveform_auditions_only_the_clicked_slice_on_the_current_graph() {
     let mut h = Harness::with_audio(
         (0..4800)
@@ -171,6 +199,8 @@ fn sampler_waveform_auditions_only_the_clicked_slice_on_the_current_graph() {
     );
     let mut program = h.program();
     program.sliced = true;
+    program.policy = SamplerSlicePolicy::Gate;
+    program.loop_mode = SamplerLoopMode::Forward;
     program.set_cuts(vec![2400]);
     h.set_program(program);
     let before = h.session.stamp();
