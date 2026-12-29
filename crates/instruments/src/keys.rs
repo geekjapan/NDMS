@@ -467,7 +467,8 @@ pub(crate) struct Keys {
     voice_limit: usize,
     sample_rate: f64,
     fx: Effects,
-    pedal_channels: u16,
+    cc64: bool,
+    pedal_down: bool,
     automation_tail: u64,
     last_note: i32,
     global: [f32; 3],
@@ -497,7 +498,8 @@ impl Keys {
             sample_rate: sr,
             fx: Effects::new(&params, sr),
             params,
-            pedal_channels: 0,
+            cc64: false,
+            pedal_down: false,
             automation_tail: 0,
             last_note: -1,
             global: [0.0; 3],
@@ -572,7 +574,7 @@ impl Keys {
             .iter_mut()
             .filter(|v| v.stage == Stage::Held && v.pitch == pitch)
         {
-            if self.params.pedal >= 0.5 || self.pedal_channels != 0 {
+            if self.pedal_down {
                 voice.stage = Stage::Pedal;
             } else {
                 voice.damp();
@@ -592,11 +594,6 @@ impl VoiceEngine for Keys {
         match param.id {
             "model" => self.model = steps(value, 3.),
             "voices" => self.voice_limit = [8, 16, 32, 64][steps(value, 3.)],
-            "pedal" if value < 0.5 && self.pedal_channels == 0 => {
-                for voice in self.voices.iter_mut().filter(|v| v.stage == Stage::Pedal) {
-                    voice.damp();
-                }
-            }
             id => self.fx.set_control(id, &self.params),
         }
     }
@@ -622,7 +619,7 @@ impl VoiceEngine for Keys {
             self.voice_limit as f32,
             held as f32,
             sustained as f32,
-            f32::from(self.params.pedal >= 0.5 || self.pedal_channels != 0),
+            f32::from(self.pedal_down),
             self.fx.trem_phase as f32,
             self.fx.peaks[0],
             self.fx.peaks[1],
@@ -659,24 +656,13 @@ impl VoiceEngine for Keys {
             MidiEventKind::ControlChange {
                 controller: 64,
                 value,
-            } => {
-                let mask = 1 << event.channel.min(15);
-                if value >= 64 {
-                    self.pedal_channels |= mask;
-                } else {
-                    self.pedal_channels &= !mask;
-                    if self.pedal_channels == 0 && self.params.pedal < 0.5 {
-                        for voice in self.voices.iter_mut().filter(|v| v.stage == Stage::Pedal) {
-                            voice.damp();
-                        }
-                    }
-                }
-            }
+            } => self.cc64 = value >= 64,
             MidiEventKind::AllNotesOff => {
                 for voice in &mut self.voices {
                     voice.stage = Stage::Silent;
                 }
-                self.pedal_channels = 0;
+                self.cc64 = false;
+                self.pedal_down = false;
                 self.global = [0.0; 3];
                 self.fx.clear_dc();
             }
@@ -719,6 +705,13 @@ impl VoiceEngine for Keys {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        let pedal = self.params.pedal >= 0.5 || self.cc64;
+        if self.pedal_down && !pedal {
+            for voice in self.voices.iter_mut().filter(|v| v.stage == Stage::Pedal) {
+                voice.damp();
+            }
+        }
+        self.pedal_down = pedal;
         let sr = self.sample_rate;
         let symmetry = (self.params.sym - 0.5) * 2.0;
         let pickup = Pickup::new(self.params.dist, self.model);
@@ -757,7 +750,8 @@ impl VoiceEngine for Keys {
         for voice in &mut self.voices {
             voice.stage = Stage::Silent;
         }
-        self.pedal_channels = 0;
+        self.cc64 = false;
+        self.pedal_down = false;
         self.global = [0.0; 3];
         self.beat = 0.0;
         self.playing = false;

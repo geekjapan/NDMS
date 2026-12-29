@@ -632,7 +632,8 @@ impl VoiceEngine for Physical {
                 controller: 64,
                 value,
             } => {
-                self.sustain.pedal(channel, value);
+                // Instrument has already combined the pedal sources across channels.
+                self.sustain.pedal(0, value);
                 while let Some(released) = self.sustain.release_next() {
                     self.release(released);
                 }

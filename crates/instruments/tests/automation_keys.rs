@@ -531,3 +531,51 @@ fn sliced_sampler_tail_includes_pitch_modulation_for_its_own_chain() {
     controls(&mut sampler, &[(2, 0.25), (34, 0.75)]);
     assert_eq!(sampler.tail_frames(), bound);
 }
+
+#[test]
+fn merged_cc64_releases_when_a_different_channel_lifts_the_last_pedal() {
+    for kind in [2, 16] {
+        let mut routed = prepare(kind, &defaults(kind));
+        let mut direct = prepare(kind, &defaults(kind));
+        let down = support::pedal(10, 127);
+        let mut overlap = support::pedal(12, 127);
+        overlap.channel = 2;
+        let up = support::pedal(256, 0);
+        let mut last = up;
+        last.channel = 2;
+        let mut a = [[0.; 2]; 2048];
+        let mut b = a;
+        no_allocations(|| {
+            let on = note(0, 69, 127);
+            let off = note(120, 69, 0);
+            routed.process(
+                &mut a,
+                &[on, down, overlap, off, support::pedal(150, 0), last],
+            );
+            direct.process(&mut b, &[on, down, off, up]);
+        });
+        assert!(a == b, "kind {kind} held after the last pedal went up");
+    }
+}
+
+#[test]
+fn keys_pedal_and_cc64_handoff_on_one_boundary_keeps_the_damper_open() {
+    let mut k = prepare(16, &defaults(16));
+    let mut reference = prepare(16, &defaults(16));
+    let mut a = [[0.; 2]; 1024];
+    let mut b = a;
+    no_allocations(|| {
+        for instrument in [&mut k, &mut reference] {
+            instrument.set_automated_parameter(13, 1.);
+            instrument.process(&mut a, &[note(0, 69, 127), note(512, 69, 0)]);
+        }
+        k.set_automated_parameter(13, 0.);
+        k.process(&mut a, &[support::pedal(0, 127)]);
+        reference.process(&mut b, &[]);
+        assert!(a == b);
+        k.process(&mut a, &[support::pedal(0, 0)]);
+        reference.set_automated_parameter(13, 0.);
+        reference.process(&mut b, &[]);
+        assert!(a == b);
+    });
+}
