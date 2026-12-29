@@ -3512,6 +3512,7 @@ dependencies = [
  "ndms-engine",
  "ndms-plugins",
  "ndms-project",
+ "ndms-racks",
  "rtrb",
  "serde_json",
  "thiserror 2.0.24",

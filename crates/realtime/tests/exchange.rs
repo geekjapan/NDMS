@@ -23,6 +23,8 @@ mod count_in;
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
 
+#[path = "exchange/edit_continuity.rs"]
+mod edit_continuity;
 #[path = "exchange/effect_preview.rs"]
 mod effect_preview;
 
