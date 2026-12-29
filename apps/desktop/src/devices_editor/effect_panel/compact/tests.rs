@@ -782,3 +782,60 @@ fn reverb_and_chamber_controls_fit_small_and_large_modular_cards() {
         }
     }
 }
+
+#[test]
+fn reverb_and_chamber_knobs_accept_typed_units_and_reverse_scaling() {
+    for (kind, label, text, param, expected) in [
+        (2, "Decay s", "1000 ms", 0, 5_f64.ln() / 60_f64.ln()),
+        (2, "Dry dB", "-6.02 dB", 14, 0.5),
+        (2, "Out dB", "-6.02 dB", 13, 0.25),
+        (20, "Predelay ms", "0.125 s", 11, 0.5),
+        (20, "Size %", "200 %", 10, 1.0),
+        (20, "Attack ms", "25 Hz", 9, -1.0),
+    ] {
+        let ctx = editor::test_context();
+        ctx.enable_accesskit();
+        let song = panel::session(kind);
+        let draw = |events| panel::frame_with_live(&ctx, &song, events, 716., None);
+        let (output, _) = draw(vec![]);
+        let id = node(&output, label, Action::SetValue);
+        let rect = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(control, _)| *control == id)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let point = egui::pos2(
+            ((rect.x0 + rect.x1) / 2.) as f32,
+            ((rect.y0 + rect.y1) / 2.) as f32,
+        );
+        draw(panel::click(
+            point,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        ));
+        draw(vec![]);
+        assert!(draw(vec![Event::Text(text.into())]).1.is_empty());
+        let edits = draw(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }])
+        .1;
+        if expected < 0. {
+            assert!(edits.is_empty(), "{label} {edits:?}");
+        } else {
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter {index, value,..}] if *index == param && (value-expected).abs()<0.0001),
+                "{label} {edits:?}"
+            );
+        }
+    }
+}

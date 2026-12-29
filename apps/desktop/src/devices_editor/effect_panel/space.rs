@@ -95,7 +95,7 @@ impl Controls {
                     }
                     painter
                         .line_segment([rect.center(), point(raw as f32)], Stroke::new(1.8, SOLO));
-                    let field = self.field(ui, panel, index, label, scale, decimals);
+                    let field = self.field(ui, panel, (index, raw), label, scale, decimals);
                     self.automation(ui, panel, index, &response, Some(field.id));
                 });
             },

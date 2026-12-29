@@ -153,7 +153,14 @@ impl Controls {
         decimals: usize,
     ) -> egui::Response {
         cell(ui, |ui| {
-            self.field(ui, panel, index, (label, unit), scale, decimals)
+            self.field(
+                ui,
+                panel,
+                (index, panel.value(index)),
+                (label, unit),
+                scale,
+                decimals,
+            )
         })
     }
 
@@ -161,7 +168,7 @@ impl Controls {
         &self,
         ui: &mut Ui,
         panel: &mut Panel<'_>,
-        index: usize,
+        (index, raw): (usize, f64),
         (label, unit): (&str, &str),
         scale: Scale,
         decimals: usize,
@@ -169,19 +176,16 @@ impl Controls {
         let info = &panel.info[index];
         let min = scale.display(info.minimum.into());
         let max = scale.display(info.maximum.into());
-        let original = scale.display(panel.value(index));
+        let original = scale.display(raw);
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
         ui.push_id((index, panel.stamp.revision), |ui| {
             if matches!(scale, Scale::LowOff(..) | Scale::HighOff(..)) {
                 ui.style_mut().number_formatter = egui::style::NumberFormatter::new(move |v, _| {
-                    if match scale {
+                    let off = match scale {
                         Scale::LowOff(..) => scale.raw(v) <= 0.001,
                         _ => scale.raw(v) >= 0.999,
-                    } {
-                        "off".into()
-                    } else {
-                        format!("{v:.0}")
-                    }
+                    };
+                    if off { "off".into() } else { format!("{v:.0}") }
                 });
             } else if matches!(scale, Scale::ChamberDry | Scale::ReverbOut) {
                 ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
