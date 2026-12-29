@@ -36,6 +36,7 @@ mod remote;
 pub(crate) use remote::PHONE_NOTES;
 #[cfg(test)]
 pub(crate) use remote::preview_mix;
+mod mod_wheels;
 mod routing_edit;
 #[cfg(all(test, target_os = "linux"))]
 mod sample_rate_tests;
@@ -1054,6 +1055,7 @@ pub struct Playback {
     pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
     scene_clock: Option<scene_clock::Pending>,
+    mod_wheels: mod_wheels::Moved,
     count_in: Option<recording::SlotCountIn>,
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
@@ -3665,6 +3667,7 @@ impl Playback {
         if let Some(clock) = output.control().take_scene_clock() {
             scene_clock::Pending::add(&mut self.scene_clock, clock, session);
         }
+        self.mod_wheels.collect(output.control(), session);
         if self
             .routing_release
             .as_ref()

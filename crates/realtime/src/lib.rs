@@ -1417,6 +1417,12 @@ impl Control {
         self.controller_receipts()?.get(track, controller)
     }
 
+    /// Where a hand left the mod wheel of a track since the last call on this graph.
+    pub fn take_mod_wheel(&self, stamp: GraphStamp, track: usize) -> Option<f32> {
+        self.snapshot_for(stamp)?;
+        self.controller_receipts()?.take_mod_wheel(track)
+    }
+
     /// Live keys held on the current graph, excluding scheduled notes and release tails.
     pub fn pressed_pitches(&self, stamp: GraphStamp, track: usize) -> u128 {
         if !self

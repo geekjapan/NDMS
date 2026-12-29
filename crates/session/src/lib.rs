@@ -37,6 +37,7 @@ mod identity;
 mod launch_mapping;
 pub mod live_freeze;
 mod live_mix;
+mod mod_wheel;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
 use live_mix::LiveMix;
 pub use live_mix::{ListenerEdit, ListenerTarget, MixerStep};

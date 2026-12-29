@@ -68,16 +68,19 @@ impl Playback {
 }
 
 impl Desktop {
+    /// Whether a value that playback set may become the project's own now.
+    pub(super) fn keeps_played_values(&self, ctx: &Context) -> bool {
+        self.controller_launch_available()
+            && !self.recording.busy()
+            && !self.parameter_recording_pending()
+            && self.freeze.is_none()
+            && !ctx.input(|input| input.pointer.any_down())
+    }
+
     /// Keep the clock of a launched scene once the project can be edited. A take, a dialog
     /// or a drag that began before the launch boundary finishes on its own revision.
     pub(crate) fn keep_scene_clock(&mut self, ctx: &Context) {
-        if self.playback.scene_clock.is_none()
-            || !self.controller_launch_available()
-            || self.recording.busy()
-            || self.parameter_recording_pending()
-            || self.freeze.is_some()
-            || ctx.input(|input| input.pointer.any_down())
-        {
+        if self.playback.scene_clock.is_none() || !self.keeps_played_values(ctx) {
             return;
         }
         let Some(workspace) = &mut self.workspace else {

@@ -5591,6 +5591,7 @@ impl Desktop {
             }
         }
         self.keep_scene_clock(ctx);
+        self.keep_mod_wheels(ctx);
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }

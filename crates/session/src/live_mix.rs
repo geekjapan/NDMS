@@ -11,7 +11,7 @@ use crate::curves::overrides::ManualTarget;
 use crate::identity::items;
 use crate::{
     AutomationTarget, Command, EditPreview, History, ProjectSession, SessionError, Snapshot, Stamp,
-    TrackId, routing,
+    TrackId, mod_wheel, routing,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +28,7 @@ pub(super) enum LiveMix {
     Tempo,
     Meter,
     Loop,
+    ModWheel(TrackId),
 }
 
 /// A control a listener can keep or temporarily override. Mute and solo share state.
@@ -98,7 +99,7 @@ impl LiveMix {
             Self::Tempo => &["bpm"],
             Self::Meter => &["timeSigNumerator", "timeSigDenominator"],
             Self::Loop => &["loopOn", "loopStart", "loopEnd"],
-            Self::Send(..) => &[],
+            Self::Send(..) | Self::ModWheel(_) => &[],
         }
     }
 
@@ -111,7 +112,8 @@ impl LiveMix {
             | Self::Volume(track)
             | Self::Pan(track)
             | Self::Name(track)
-            | Self::Color(track) => track,
+            | Self::Color(track)
+            | Self::ModWheel(track) => track,
             Self::Tempo | Self::Meter | Self::Loop | Self::CueVolume => return Ok(None),
         };
         snapshot
@@ -138,6 +140,9 @@ impl LiveMix {
     }
 
     fn unchanged(self, before: &Snapshot, other: &Snapshot) -> bool {
+        if let Self::ModWheel(track) = self {
+            return mod_wheel::unchanged(before, other, track);
+        }
         let (Ok(a), Ok(b)) = (self.row(before), self.row(other)) else {
             return false;
         };
@@ -287,7 +292,7 @@ impl ProjectSession {
         self.commit_live_mix(preview, &controls)
     }
 
-    fn commit_live_mix(
+    pub(super) fn commit_live_mix(
         &mut self,
         mut preview: EditPreview,
         controls: &[LiveMix],
@@ -398,6 +403,9 @@ impl Snapshot {
         let mut manifest = document.manifest().clone();
         let mut connections = Vec::new();
         for &control in mix {
+            if matches!(control, LiveMix::ModWheel(_)) {
+                continue;
+            }
             let row = control.row(live)?;
             let index = control.owner(self)?;
             if control == LiveMix::Tempo {
@@ -448,9 +456,10 @@ impl Snapshot {
                 }
             }
         }
-        Ok(Self {
+        let kept = Self {
             document: Arc::new(document.with_same_audio_order(manifest)?),
             ids: self.ids.clone(),
-        })
+        };
+        mod_wheel::keep(kept, live, mix)
     }
 }
