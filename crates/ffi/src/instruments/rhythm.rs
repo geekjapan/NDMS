@@ -430,7 +430,7 @@ pub(crate) fn read_param(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Receiver {
+pub(crate) enum Receiver {
     Parameter(usize),
     Insert { id: u64, parameter: i32 },
 }
@@ -440,7 +440,7 @@ enum Receiver {
 #[derive(Clone, PartialEq)]
 pub(crate) struct MacroSnapshot {
     position: f32,
-    receivers: BTreeMap<Receiver, f32>,
+    pub(crate) receivers: BTreeMap<Receiver, f32>,
 }
 
 impl MacroSnapshot {

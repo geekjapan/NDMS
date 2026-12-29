@@ -2083,6 +2083,7 @@ impl Engine {
     }
 
     fn merge_history(first: &mut Snapshot, mut next: Snapshot) {
+        crate::gestures::retain_new_rhythm_receivers(&first.mix, &mut next.mix);
         if first.structural && next.rack_checkpoint.is_some() {
             first.rack_checkpoint = next.rack_checkpoint.take();
         }
