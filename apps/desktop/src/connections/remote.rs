@@ -16,9 +16,14 @@ use ndms_remote::{
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
 
+use super::port_in_use;
 use crate::{
-    Workspace, playback::Playback, record::RemoteSlotTake, settings::SessionGridOrientation,
-    studio::SessionSelection, theme,
+    Workspace,
+    playback::Playback,
+    record::RemoteSlotTake,
+    settings::{RemoteListenerPreferences, SessionGridOrientation},
+    studio::SessionSelection,
+    theme,
 };
 
 #[cfg(all(
@@ -28,6 +33,8 @@ use crate::{
 mod browser;
 mod presentation;
 mod qr;
+#[cfg(test)]
+mod restart_tests;
 
 pub(crate) struct RemoteSessionPresentation<'a> {
     pub(crate) selection: Option<SessionSelection>,
@@ -378,7 +385,8 @@ impl ListenSettings {
             return Some(Intent::StartLoopback(port));
         }
         ui.label(theme::secondary(
-            "Use a fixed port for a local USB forward.",
+            "It stays on for each project you open and starts with NDMS until you stop it. \
+             Clients pair again each time. Use a fixed port for a local USB forward.",
         ));
         let private = ui.collapsing("Private network · unencrypted HTTP", |ui| {
             ui.colored_label(theme::DANGER, "Plaintext HTTP and WebSocket");
@@ -555,14 +563,36 @@ impl RemotePanel {
 
     pub(crate) fn reset(&mut self) {
         let choice = self.listen.address_choice;
+        let port = std::mem::take(&mut self.listen.port);
         *self = Self::default();
         self.listen.address_choice = choice;
+        self.listen.port = port;
+    }
+
+    /// Fill in the saved port. Zero leaves it automatic.
+    pub(crate) fn set_port(&mut self, port: u16) {
+        self.listen.port = if port == 0 {
+            String::new()
+        } else {
+            port.to_string()
+        };
+    }
+
+    /// Start again on loopback if the user left Remote on.
+    pub(crate) fn restore(&mut self, saved: RemoteListenerPreferences) -> Result<(), String> {
+        let Some(port) = saved.keep_on.filter(|_| !self.running()) else {
+            return Ok(());
+        };
+        let started = self.handle(Intent::StartLoopback(port));
+        self.error = started.as_ref().err().cloned();
+        started
     }
 
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         session: Option<&ProjectSession>,
+        saved: RemoteListenerPreferences,
     ) -> Option<RemoteAction> {
         let mut action = None;
         theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
@@ -628,7 +658,17 @@ impl RemotePanel {
                     ui.ctx().request_repaint_after(Duration::from_millis(33));
                     return;
                 }
-                action = self.listen.controls(ui, session.is_some(), local_interfaces);
+                if saved.keep_on.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Remote is set to start with NDMS, but it is not running.");
+                        if ui.add(theme::quiet_button("Turn off Remote")).clicked() {
+                            action = Some(Intent::Stop);
+                        }
+                    });
+                }
+                action = action
+                    .take()
+                    .or(self.listen.controls(ui, session.is_some(), local_interfaces));
                 self.listen.refresh_suggestions(ui.ctx());
                 if session.is_none() {
                     ui.label(theme::secondary("Open a project first."));
@@ -674,7 +714,13 @@ impl RemotePanel {
         })
     }
 
-    pub(crate) fn dispatch(&mut self, action: RemoteAction, session: Option<&ProjectSession>) {
+    /// Run the action. `saved` keeps the user's choice for the next project and launch.
+    pub(crate) fn dispatch(
+        &mut self,
+        action: RemoteAction,
+        session: Option<&ProjectSession>,
+        saved: &mut RemoteListenerPreferences,
+    ) {
         self.error = None;
         let generation = session.map(|project| project.stamp().generation);
         if !matches!(&action.intent, Intent::Stop)
@@ -688,8 +734,17 @@ impl RemotePanel {
             self.error = Some("Open the project and try the Remote action again.".into());
             return;
         }
+        let stopping = matches!(action.intent, Intent::Stop);
+        let starting = match action.intent {
+            Intent::StartLoopback(port) | Intent::StartPrivate(_, port, _) => Some(port),
+            _ => None,
+        };
         if let Err(error) = self.handle(action.intent) {
             self.error = Some(error);
+        } else if stopping {
+            saved.keep_on = None;
+        } else if let (Some(port), Some(address)) = (starting, self.hub.address()) {
+            *saved = RemoteListenerPreferences::started(port, address);
         }
     }
 
@@ -701,7 +756,9 @@ impl RemotePanel {
         match intent {
             Intent::StartLoopback(port) => {
                 self.hub.start(port).map_err(|error| {
-                    format!("Could not start Remote on loopback · {}.", error.kind())
+                    port_in_use(port, &error).unwrap_or_else(|| {
+                        format!("Could not start Remote on loopback · {}.", error.kind())
+                    })
                 })?;
                 self.network_interrupted = false;
             }
@@ -709,10 +766,12 @@ impl RemotePanel {
                 self.hub
                     .start_private_with_binding(network, port, approved)
                     .map_err(|error| {
-                        format!(
-                            "Could not start Remote on the private network · {}.",
-                            error.kind()
-                        )
+                        port_in_use(port, &error).unwrap_or_else(|| {
+                            format!(
+                                "Could not start Remote on the private network · {}.",
+                                error.kind()
+                            )
+                        })
                     })?;
                 self.network_interrupted = false;
             }
@@ -1207,6 +1266,7 @@ mod tests {
                     intent,
                 },
                 Some(session),
+                &mut Default::default(),
             );
         };
         let mut session = ProjectSession::new(ProjectDocument::new());
@@ -1264,7 +1324,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        assert!(panel.show(ui, Some(&session)).is_none());
+                        assert!(panel.show(ui, Some(&session), Default::default()).is_none());
                     });
                 },
             )
@@ -1304,6 +1364,7 @@ mod tests {
                 intent: Intent::StartLoopback(0),
             },
             Some(&replacement),
+            &mut Default::default(),
         );
         assert!(!panel.running());
         assert!(panel.error.is_some());

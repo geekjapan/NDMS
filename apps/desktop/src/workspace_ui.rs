@@ -2946,13 +2946,14 @@ impl Desktop {
 
     fn remote_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        let saved = self.settings.current.remote_listener;
         if self.remote_visible {
             egui::Window::new("Remote Control")
                 .open(&mut self.remote_visible)
                 .default_size([530.0, 360.0])
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    if let Some(action) = self.remote.show(ui, session) {
+                    if let Some(action) = self.remote.show(ui, session, saved) {
                         actions.push(Action::Remote(action));
                     }
                 });
@@ -2977,6 +2978,8 @@ impl Desktop {
             .filter(|_| self.settings.showing_shortcuts())
             .map_or_else(Vec::new, |session| self.scripts.keyboard_tools(session));
         let was_recording_versions = self.settings.current.record_version_history;
+        let remote_listener = self.settings.current.remote_listener;
+        let [mcp_kept, _] = self.settings.current.kept_listeners();
         self.settings.show(
             ctx,
             can_switch,
@@ -2990,14 +2993,17 @@ impl Desktop {
                 }
                 ConnectionPage::Gamepads => self.playback.show_gamepads(ui, draft.ui_language()),
                 ConnectionPage::Remote => {
-                    if let Some(action) = self.remote.show(ui, session) {
+                    if let Some(action) = self.remote.show(ui, session, remote_listener) {
                         actions.push(Action::Remote(action));
                     }
                 }
-                ConnectionPage::Mcp => {
-                    self.mcp
-                        .show(ui, session.is_some(), draft.ui_language(), actions)
-                }
+                ConnectionPage::Mcp => self.mcp.show(
+                    ui,
+                    session.is_some(),
+                    mcp_kept.is_some(),
+                    draft.ui_language(),
+                    actions,
+                ),
             },
         );
         if let Some(settings) = self.settings.take_settings_restart() {
@@ -3013,14 +3019,16 @@ impl Desktop {
             return;
         }
         let language = self.settings.preview().ui_language();
+        let [kept, _] = self.settings.current.kept_listeners();
         egui::Window::new("Local MCP")
             .open(&mut visible)
             .default_width(445.0)
             .vscroll(true)
             .resizable(false)
             .show(ctx, |ui| {
+                let can_start = self.workspace.is_some();
                 self.mcp
-                    .show(ui, self.workspace.is_some(), language, actions);
+                    .show(ui, can_start, kept.is_some(), language, actions);
                 if let Some(server) = self.mcp.server.as_mut() {
                     ui.separator();
                     ui.strong("Optional access for this connection");
@@ -4008,6 +4016,7 @@ impl crate::McpSettings {
         &mut self,
         ui: &mut Ui,
         can_start: bool,
+        kept: bool,
         language: Language,
         actions: &mut Vec<Action>,
     ) {
@@ -4043,6 +4052,14 @@ impl crate::McpSettings {
             }
             Some(endpoint)
         } else {
+            if kept {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("MCP is set to start with NDMS, but it is not running."));
+                    if ui.add(quiet_button(tr("Turn off MCP"))).clicked() {
+                        actions.push(Action::StopMcp);
+                    }
+                });
+            }
             egui::Grid::new("mcp-settings-rows")
                 .num_columns(2)
                 .spacing([15.0, 8.0])
@@ -4071,6 +4088,10 @@ impl crate::McpSettings {
                 });
             ui.checkbox(&mut self.allow_transport, "Allow playback commands")
                 .on_hover_text("Allow local clients to play, stop, and seek.");
+            ui.label(secondary(tr(
+                "It stays on for each project you open and starts with NDMS until you stop it. \
+                 Optional access is granted again each time.",
+            )));
             if ui
                 .add_enabled(can_start, primary_button("Start local server"))
                 .on_disabled_hover_text("Open or create a project first.")
