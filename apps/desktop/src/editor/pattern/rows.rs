@@ -168,6 +168,7 @@ impl Rows {
         menu: &mut RowMenu,
         row: &PatternRow,
         hits: &[Hit],
+        (length, current_step): (f64, Resolution),
         out: &mut Vec<Command>,
     ) {
         let pitch = row.pitch;
@@ -205,6 +206,16 @@ impl Rows {
             }
             ui.close();
             return;
+        }
+        if ui.button("Detect from notes").clicked() {
+            self.set_step(pitch, choose(hits, length, None, Some(current_step)), out);
+            ui.close();
+        }
+        if ui.button("Apply step size to all rows").clicked() {
+            for row in &self.all {
+                self.set_step(row.pitch, current_step, out);
+            }
+            ui.close();
         }
         if !self.pads {
             ui.separator();

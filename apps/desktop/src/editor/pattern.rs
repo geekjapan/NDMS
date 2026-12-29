@@ -353,6 +353,19 @@ impl Pattern {
             .unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
             layout.header(ui, &hits, out);
+            let can_clear = rows.iter().any(|row| hits.contains_key(&row.pitch));
+            if ui
+                .add_enabled(can_clear, Button::new("Clear pattern"))
+                .on_hover_text("Clear notes on all visible rows, including off-grid notes")
+                .clicked()
+            {
+                out.extend(
+                    rows.iter()
+                        .filter_map(|row| hits.get(&row.pitch))
+                        .flatten()
+                        .map(|hit| Command::DeleteNote { note: hit.id }),
+                );
+            }
             if ui.checkbox(&mut compact, "Compact").changed() {
                 ui.data_mut(|d| d.insert_persisted(height_id, compact));
             }
@@ -557,6 +570,7 @@ impl Pattern {
                                                 menu,
                                                 row,
                                                 hits.get(&pitch).map_or(&[][..], Vec::as_slice),
+                                                (length, *resolution),
                                                 out,
                                             );
                                         });
@@ -915,11 +929,7 @@ impl Cell {
             }
         );
         let mut on_grid = self.on_grid;
-        let mut fill = if self.notes.is_empty() {
-            None
-        } else {
-            Some(self.loudest)
-        };
+        let mut fill = on_grid.then_some(self.loudest);
         let mut color = if self.audible { MUTED } else { SUBTLE };
         match preview {
             Some((Gesture::Paint(true), velocity)) if !on_grid => {
@@ -934,7 +944,7 @@ impl Cell {
             Some((Gesture::Brush, velocity)) if on_grid => fill = Some(velocity),
             Some((Gesture::Velocity, velocity)) => {
                 on_grid |= self.notes.is_empty();
-                fill = Some(velocity);
+                fill = on_grid.then_some(velocity);
             }
             _ => {}
         }
@@ -961,12 +971,12 @@ impl Cell {
         });
         let rect = response.rect.shrink2(vec2((size.x * 0.25).min(3.0), 3.0));
         if let Some(velocity) = fill {
-            let top = rect.bottom() - rect.height() * velocity as f32;
+            let top = rect.bottom() - rect.height() * velocity.max(0.08) as f32;
             let fill = Rect::from_min_max(pos2(rect.left(), top), rect.right_bottom());
             ui.painter()
                 .rect_filled(fill, 1.0, color.gamma_multiply(0.28));
         }
-        if fill.is_some() && has_off_grid {
+        if has_off_grid && !matches!(preview, Some((Gesture::Paint(false), _))) {
             for &beat in self.off_grid.iter().filter(|beat| visible.contains(beat)) {
                 let fraction = (beat - visible.start) / (visible.end - visible.start);
                 let x = egui::lerp(rect.x_range(), fraction as f32);
