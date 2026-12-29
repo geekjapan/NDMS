@@ -623,6 +623,7 @@ impl BrowserState {
 
     fn prune_folders(&mut self) {
         let roots = self.roots().cloned().collect::<Vec<_>>();
+        self.index.retain_shared_roots(&roots);
         self.scans.retain(|(path, _)| roots.contains(path));
         self.scanned_directories
             .retain(|path, _| roots.contains(path));

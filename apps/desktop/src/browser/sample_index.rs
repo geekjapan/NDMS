@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota SampleIndex and SampleFilter, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+mod sharing;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,6 +22,12 @@ use super::{Entry, theme};
 pub(super) struct Signature {
     length: u64,
     modified: SystemTime,
+    #[cfg(any(unix, windows))]
+    #[serde(default)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    #[serde(default)]
+    changed: (i64, i64),
 }
 
 pub(super) fn signature(path: &Path) -> Option<Signature> {
@@ -27,9 +35,20 @@ pub(super) fn signature(path: &Path) -> Option<Signature> {
         return None;
     }
     let info = fs::symlink_metadata(path).ok()?;
-    info.is_file().then_some(Signature {
+    if !info.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(Signature {
         length: info.len(),
         modified: info.modified().ok()?,
+        #[cfg(unix)]
+        identity: (info.dev(), info.ino()),
+        #[cfg(windows)]
+        identity: ndms_project::windows_files::file_identity(&File::open(path).ok()?).ok()?,
+        #[cfg(unix)]
+        changed: (info.ctime(), info.ctime_nsec()),
     })
 }
 
@@ -45,6 +64,8 @@ struct Record {
 
 #[derive(Clone, Copy)]
 struct Indexed {
+    duration: f64,
+    signature: Signature,
     facts: SampleFacts,
     timbre: Timbre,
 }
@@ -75,6 +96,8 @@ impl Record {
             tail_ratio: self.tail_ratio,
         };
         Some(Indexed {
+            duration: self.duration,
+            signature: self.signature,
             facts: stats.classify(path),
             timbre: Timbre::from_values(self.timbre).ok()?,
         })
@@ -110,6 +133,8 @@ enum Update {
 
 fn index(
     paths: Vec<PathBuf>,
+    priority: Vec<PathBuf>,
+    requests: mpsc::Receiver<PathBuf>,
     cache: Option<&Path>,
     cancel: &Cancellation,
     send: mpsc::SyncSender<Update>,
@@ -117,31 +142,57 @@ fn index(
     let mut old = cache.and_then(load).unwrap_or_default();
     let mut records = Records::new();
     let mut changed = old.len() != paths.len();
-    // Only a fresh folder scan can supply paths to open. Cached names grant no access.
+    let order = |path: PathBuf| {
+        let rank = priority
+            .iter()
+            .position(|root| path.starts_with(root))
+            .unwrap_or(priority.len());
+        (rank, path.to_string_lossy().to_lowercase(), path)
+    };
+    let mut pending = BTreeSet::new();
+    // Publish cached facts before decoding new files. A cache entry alone grants no access.
     for path in paths {
         if cancel.is_cancelled() {
             return;
         }
+        let cached = old.remove(&path).filter(|r| {
+            r.duration > 0.
+                && r.bpm >= 0.
+                && (0.0..=4.0).contains(&r.tail_ratio)
+                && Some(r.signature) == signature(&path)
+        });
+        if let Some(record) = cached
+            && let Some(item) = record.indexed(&path)
+        {
+            records.insert(path.clone(), record);
+            if send.send(Update::File(path, Some(item))).is_err() {
+                return;
+            }
+        } else {
+            changed = true;
+            pending.insert(order(path));
+        }
+    }
+    drop(old);
+    while !pending.is_empty() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        // Requests can only reorder this scan, never add files to it.
+        let next = requests
+            .try_iter()
+            .find_map(|path| pending.take(&order(path)));
+        let (_, _, path) = next
+            .or_else(|| pending.pop_first())
+            .expect("pending sample");
         let result = signature(&path).and_then(|current| {
-            let record = old
-                .remove(&path)
-                .filter(|r| {
-                    r.signature == current
-                        && r.duration > 0.
-                        && r.bpm >= 0.
-                        && (0.0..=4.0).contains(&r.tail_ratio)
-                })
-                .or_else(|| {
-                    changed = true;
-                    Record::read(&path, current, cancel)
-                })?;
+            let record = Record::read(&path, current, cancel)?;
             let result = record.indexed(&path)?;
             if path.to_str().is_some() {
                 records.insert(path.clone(), record);
             }
             Some(result)
         });
-        changed |= result.is_none();
         if send.send(Update::File(path, result)).is_err() {
             return;
         }
@@ -151,6 +202,7 @@ fn index(
 }
 
 struct Worker {
+    prioritize: mpsc::SyncSender<PathBuf>,
     cancel: Arc<Cancellation>,
     receive: mpsc::Receiver<Update>,
 }
@@ -167,7 +219,8 @@ pub(super) struct Index {
     worker: Option<Worker>,
     refresh: bool,
     priority: Vec<PathBuf>,
-    skipped: usize,
+    skipped: BTreeSet<PathBuf>,
+    sharing: sharing::Sharing,
     total: usize,
     error: Option<&'static str>,
     filter: Filter,
@@ -180,14 +233,17 @@ impl Index {
             entries: self.entries.clone(),
             filter: self.filter,
             similar: self.similar.clone(),
-            skipped: self.skipped,
+            skipped: self.skipped.clone(),
             error: self.error,
             ..Self::default()
         }
     }
 
     pub(super) fn prioritize(&mut self, added: Vec<PathBuf>) {
-        self.priority = added;
+        for path in added {
+            self.priority.retain(|old| old != &path);
+            self.priority.insert(0, path);
+        }
     }
 
     pub(super) fn reset(&mut self) {
@@ -196,40 +252,49 @@ impl Index {
         self.entries.clear();
         self.similar = None;
         self.error = None;
-        self.skipped = 0;
+        self.skipped.clear();
+        self.sharing.invalidate();
     }
 
     pub(super) fn pump(&mut self, ctx: &Context, library: &[Entry], state: Option<&Path>) {
         if std::mem::take(&mut self.refresh) {
-            let mut paths: Vec<_> = library
+            let paths: Vec<_> = library
                 .iter()
                 .filter(|e| super::supported(&e.path))
                 .map(|e| e.path.clone())
                 .collect();
             self.total = paths.len();
-            if !self.priority.is_empty() {
-                paths.sort_by_key(|file| !self.priority.iter().any(|root| file.starts_with(root)));
-                self.priority.clear();
-            }
+            let priority = std::mem::take(&mut self.priority);
+            let (prioritize, requests) = mpsc::sync_channel(16);
             let cache = state.map(|root| root.join("sample-index-v1.json"));
             let (send, receive) = mpsc::sync_channel(128);
             let cancel = Arc::new(Cancellation::default());
             let token = cancel.clone();
             match std::thread::Builder::new()
                 .name("sample-index".into())
-                .spawn(move || index(paths, cache.as_deref(), &token, send))
+                .spawn(move || index(paths, priority, requests, cache.as_deref(), &token, send))
             {
-                Ok(_) => self.worker = Some(Worker { cancel, receive }),
+                Ok(_) => {
+                    self.worker = Some(Worker {
+                        cancel,
+                        receive,
+                        prioritize,
+                    })
+                }
                 Err(_) => self.error = Some("Could not start sample analysis."),
             }
         }
         let Some(worker) = &self.worker else { return };
         for _ in 0..256 {
             match worker.receive.try_recv() {
-                Ok(Update::File(path, Some(item))) => {
-                    self.entries.insert(path, item);
+                Ok(Update::File(path, result)) => {
+                    self.sharing.completed(&path, result);
+                    if let Some(item) = result {
+                        self.entries.insert(path, item);
+                    } else {
+                        self.skipped.insert(path);
+                    }
                 }
-                Ok(Update::File(_, None)) => self.skipped += 1,
                 Ok(Update::Finished(saved)) => {
                     if let Some((path, _)) = self.similar.take() {
                         self.find_similar(path);
@@ -237,10 +302,12 @@ impl Index {
                     if !saved {
                         self.error = Some("Sample index could not be saved.");
                     }
+                    self.sharing.finish();
                     self.worker = None;
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sharing.finish();
                     self.worker = None;
                     self.error = Some("Sample analysis stopped.");
                     return;
@@ -258,13 +325,13 @@ impl Index {
         if self.worker.is_some() {
             ui.label(theme::secondary(format!(
                 "Analysing samples… {}/{}",
-                self.entries.len() + self.skipped,
+                self.entries.len() + self.skipped.len(),
                 self.total
             )));
-        } else if self.skipped > 0 {
+        } else if !self.skipped.is_empty() {
             ui.label(theme::secondary(format!(
                 "{} samples could not be analysed",
-                self.skipped
+                self.skipped.len()
             )));
         }
     }
@@ -522,7 +589,7 @@ mod tests {
     use ndms_session::ProjectSession;
     use std::time::Instant;
 
-    fn write(path: &Path, samples: usize, phase: f32) {
+    pub(super) fn write(path: &Path, samples: usize, phase: f32) {
         Audio {
             sample_rate: 48_000,
             frames: (0..samples)
@@ -533,7 +600,7 @@ mod tests {
         .unwrap();
     }
 
-    fn finish(browser: &mut BrowserState, ctx: &Context) {
+    pub(super) fn finish(browser: &mut BrowserState, ctx: &Context) {
         let mut session = ProjectSession::new(ProjectDocument::new());
         let limit = Instant::now() + Duration::from_secs(15);
         loop {
@@ -745,6 +812,36 @@ mod tests {
     }
 
     #[test]
+    fn f2267_replacing_a_sample_with_matching_length_and_time_expires_its_cached_timbre() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("Hit.wav");
+        let replacement = root.join("new.wav");
+        write(&file, 4_800, 0.03);
+        let before = fs::metadata(&file).unwrap();
+        let ctx = Context::default();
+        let mut browser = BrowserState::default();
+        browser.configure(Some(root.join("state")));
+        browser.approve_folder(&ctx, &root).unwrap();
+        finish(&mut browser, &ctx);
+        let old = browser.index.entries[&file].timbre;
+        write(&replacement, 4_800, 0.25);
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        fs::rename(replacement, &file).unwrap();
+        let after = fs::metadata(&file).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        browser.requests.push(super::super::Request::Refresh);
+        finish(&mut browser, &ctx);
+        assert_ne!(browser.index.entries[&file].timbre, old);
+    }
+
+    #[test]
     fn index_ignores_corrupt_cache_and_revoked_results_and_never_reads_symlinks() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -777,7 +874,7 @@ mod tests {
             assert!(Instant::now() < limit);
             std::thread::yield_now();
         }
-        assert_eq!(idx.skipped, entries.len() - 1);
+        assert_eq!(idx.skipped.len(), entries.len() - 1);
         assert_eq!(idx.entries.keys().collect::<Vec<_>>(), vec![&file]);
         assert_eq!(load(&cache).unwrap().len(), 1);
         idx.reset();
@@ -806,3 +903,6 @@ mod tests {
         assert!(filter.matches(facts));
     }
 }
+
+#[cfg(test)]
+mod mcp_tests;

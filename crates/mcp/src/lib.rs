@@ -62,8 +62,8 @@ pub use host_request::{
     SessionActionKind, TakeRetryResult,
 };
 pub use local_catalog::{
-    ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
-    SamplePublication, TempoSource, Timbre,
+    ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleFolderIndex,
+    SampleKind, SamplePublication, TempoSource, Timbre,
 };
 pub use mosaic_import::{
     MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,

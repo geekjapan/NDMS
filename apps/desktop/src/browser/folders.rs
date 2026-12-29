@@ -135,6 +135,7 @@ impl BrowserState {
     }
 
     pub(crate) fn refresh_sample_packs(&mut self, ctx: &Context, packs: BTreeSet<PathBuf>) {
+        self.index.prioritize(packs.iter().cloned().collect());
         if self.requests.iter().any(|r| matches!(r, Request::Refresh)) {
             return;
         }

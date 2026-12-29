@@ -1748,7 +1748,32 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
             id,
             name,
             arguments,
-        } => protocol::tool_response(id, catalogs.query(name, &arguments), None),
+        } => {
+            let _ = timeout(
+                STANDARD_FINISH_DEADLINE,
+                catalogs.wait_for_sample(name, &arguments),
+            )
+            .await;
+            let result = catalogs.query(name, &arguments);
+            let current = name == "list_ai_models"
+                || state
+                    .catalogs
+                    .lock()
+                    .expect("MCP catalog lock")
+                    .samples
+                    .as_ref()
+                    .zip(catalogs.samples.as_ref())
+                    .is_some_and(|(now, then)| Arc::ptr_eq(now, then));
+            protocol::tool_response(
+                id,
+                if current {
+                    result
+                } else {
+                    Err("Sample sharing changed".into())
+                },
+                None,
+            )
+        }
         protocol::Dispatch::Project(call) => queue_call(state, call, observed).await,
     };
     let payload = outcome.to_string();

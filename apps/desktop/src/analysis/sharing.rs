@@ -120,7 +120,12 @@ pub(crate) fn detect_root(file_name: &str) -> Option<u8> {
 }
 
 impl AnalysisPanel {
-    pub(crate) fn mcp_sharing(&mut self, ui: &mut Ui, server: &mut McpServer) {
+    pub(crate) fn mcp_sharing(
+        &mut self,
+        ui: &mut Ui,
+        server: &mut McpServer,
+        browser: &mut crate::browser::BrowserState,
+    ) {
         let models = server.has_toolset("ai") && ONNX_ENABLED && runtime_pin().is_some();
         let samples = server.has_toolset("library");
         let instruments = server.has_toolset("instruments");
@@ -159,7 +164,10 @@ impl AnalysisPanel {
                 }
             });
         }
-        if samples {
+        let sharing_folders = samples
+            && self.sharing.samples == Grant::Off
+            && browser.show_mcp_sample_folders(ui, server);
+        if samples && !sharing_folders {
             ui.label("Candidates share generated IDs, labels, and durations. Similarity uses their timbre profiles.");
             if let Some(profiles) = &self.latest_samples {
                 ui.collapsing(
@@ -183,7 +191,7 @@ impl AnalysisPanel {
             }
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.samples == Grant::Published {
-                    ui.label("Candidates shared");
+                    ui.label("Candidates shared. Revoke them to share folders.");
                     if ui.button("Revoke candidates").clicked() {
                         self.revoke_sample_sharing();
                     }
