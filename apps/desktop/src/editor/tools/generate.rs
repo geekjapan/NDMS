@@ -228,6 +228,25 @@ impl Generate {
         self.whole_selection = false;
     }
 
+    fn max_seed(&self) -> i32 {
+        if self
+            .tool
+            .is_some_and(|i| catalog::TOOLS[i].name == "Randomize")
+        {
+            999
+        } else {
+            9998
+        }
+    }
+
+    fn select_tool(&mut self, index: usize) {
+        self.tool = Some(index);
+        self.scope = None;
+        if self.seed > self.max_seed() {
+            self.seed = 1;
+        }
+    }
+
     pub(in crate::editor) fn open(&mut self) {
         self.open = true;
     }
@@ -381,10 +400,11 @@ impl Generate {
                     for (index, tool) in catalog::TOOLS.iter().enumerate() {
                         if tool.generator == this.generator
                             && ui
-                                .selectable_value(&mut this.tool, Some(index), tool.name)
+                                .selectable_label(this.tool == Some(index), tool.name)
                                 .on_hover_text(tool.tooltip)
                                 .clicked()
                         {
+                            this.select_tool(index);
                             changed = true;
                             ui.close();
                         }
@@ -410,17 +430,7 @@ impl Generate {
                 changed |= this.scope_controls(ui, targets, selected);
             }
             ui.horizontal_wrapped(|ui| {
-                let max_seed = if this
-                    .tool
-                    .is_some_and(|index| catalog::TOOLS[index].name == "Randomize")
-                {
-                    999
-                } else {
-                    9998
-                };
-                if this.seed > max_seed {
-                    this.seed = 1;
-                }
+                let max_seed = this.max_seed();
                 let response = ui.add(
                     DragValue::new(&mut this.seed)
                         .range(0..=max_seed)
@@ -430,7 +440,7 @@ impl Generate {
                     .on_hover_text("Repeat a tool result with the same seed")
                     .changed();
                 if ui.button("New seed").clicked() {
-                    this.seed = this.seed % max_seed + 1;
+                    this.seed = random::reroll_seed(this.seed, max_seed);
                     changed = true;
                 }
                 if ui.button("Reset").clicked()
@@ -970,8 +980,7 @@ impl Editor {
             let generate = &mut self.tools.generate;
             generate.open = true;
             generate.generator = false;
-            generate.tool = Some(index);
-            generate.scope = None;
+            generate.select_tool(index);
         }
     }
 

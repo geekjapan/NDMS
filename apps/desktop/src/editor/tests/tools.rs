@@ -901,8 +901,16 @@ fn every_generate_tool_edits_the_roll_through_apply_and_undo() {
             ),
             _ => unreachable!(),
         }
+        let applied = roll.session.document().manifest().clone();
         roll.undo();
         assert_eq!(roll.notes(0), original, "{tool}");
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &applied, "{tool}");
+        let dir = tempfile::tempdir().unwrap();
+        let saved =
+            ndms_storage::save_as(roll.session.document(), &dir.path().join("tool.nota")).unwrap();
+        let reopened = ProjectDocument::open(saved.root()).unwrap();
+        assert_eq!(reopened.manifest()["tracks"], applied["tracks"], "{tool}");
     }
 }
 

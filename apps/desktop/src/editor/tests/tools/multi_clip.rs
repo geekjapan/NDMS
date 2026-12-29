@@ -365,10 +365,10 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         }
         assert!(roll.control("More…").1.is_empty());
         let replace = tool_preview(&roll).unwrap_or_else(|| panic!("{tool}: no Replace preview"));
-        assert!(roll.control("New seed").1.is_empty());
+        set_numeric(&mut roll, "Seed 1", 2.0);
         let rerolled = tool_preview(&roll);
         if matches!(tool, "Rhythm" | "Seed" | "Melodic Steps" | "Randomize") {
-            assert_ne!(rerolled.as_ref(), Some(&replace), "{tool}: New seed");
+            assert_ne!(rerolled.as_ref(), Some(&replace), "{tool}: seed 2");
         } else {
             assert_eq!(
                 rerolled.as_ref(),

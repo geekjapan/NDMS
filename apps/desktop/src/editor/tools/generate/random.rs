@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Locked Randomize draws adapted from Nota ea4778c2 RandomRoll.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
+pub(super) fn reroll_seed(previous: i32, max: i32) -> i32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut rng = Random::new(tick.subsec_nanos() as i32, "reroll");
+    let choices = max - i32::from(previous != 0);
+    let next = 1 + rng.index(choices as usize) as i32;
+    next + i32::from(previous != 0 && next >= previous)
+}
+
 pub(super) struct Random {
     table: [i32; 56],
     index: usize,

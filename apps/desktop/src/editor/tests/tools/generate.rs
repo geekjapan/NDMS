@@ -277,3 +277,39 @@ fn hiding_generate_stops_audition_and_reopens_the_tool_on_current_notes() {
     assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
     roll.undo();
 }
+
+#[test]
+fn palette_randomize_resets_an_out_of_range_seed_before_the_first_preview() {
+    let mut roll = Roll::with_chord(true);
+    roll.generate("Rhythm", false);
+    assert!(roll.control("More…").1.is_empty());
+    multi_clip::set_numeric(&mut roll, "Seed 1", 5000.);
+    assert!(roll.control("More…").1.is_empty());
+    let clip = roll
+        .session
+        .clip_id(roll.selection.track, ClipKind::Midi, 0)
+        .unwrap();
+    roll.editor
+        .queue_palette_transform(roll.session.stamp(), clip, "Randomize");
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    let first = preview(&roll);
+    let pitches: Vec<_> = array(&first)
+        .iter()
+        .map(|n| n["pitch"].as_u64().unwrap())
+        .collect();
+    assert_eq!(pitches, [60, 55, 62, 69]);
+    assert!(roll.control("More…").1.is_empty());
+    assert!(roll.control("New seed").1.is_empty());
+    let (output, edits) = roll.frame(Vec::new());
+    assert!(edits.is_empty());
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let seed = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| node.value()?.strip_prefix("Seed "))
+        .unwrap();
+    assert!((2..=999).contains(&seed.parse::<i32>().unwrap()));
+    multi_clip::set_numeric(&mut roll, &format!("Seed {seed}"), 1.0);
+    assert_eq!(preview(&roll), first);
+    assert!(!roll.session.can_undo());
+}
