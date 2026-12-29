@@ -6,20 +6,21 @@ use std::f64::consts::{PI, TAU};
 
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Rect, Shape, Stroke, StrokeKind, Ui};
 
-use super::{Panel, fraction, frequency, kind};
+use super::{Panel, compact::Controls, fraction, frequency, kind};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
+mod controls;
+
 const VOICE_INK: [Color32; 3] = [SOLO, AMBER, MUTED];
-const FLANGER_DIV: [f64; 9] = [8., 4., 2., 1.5, 1., 2. / 3., 0.5, 1. / 3., 0.25];
-const PHASER_DIV: [f64; 9] = [16., 8., 4., 2., 1.5, 1., 2. / 3., 0.5, 0.25];
-const CHORUS_DIV: [f64; 9] = [16., 8., 4., 2., 1., 2. / 3., 0.5, 1. / 3., 0.25];
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    controls::sweep(ui, panel, kind(panel.card) == Some(24), Some(controls));
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let on = panel.card.value["bypassed"] != true;
     match kind(panel.card) {
-        Some(23) => sweep(ui, panel, false, on),
-        Some(24) => sweep(ui, panel, true, on),
-        Some(25) => chorus(ui, panel, on),
+        Some(kind @ (23 | 24)) => controls::sweep(ui, panel, kind == 24, None),
+        Some(25) => chorus(ui, panel, panel.card.value["bypassed"] != true),
         _ => (),
     }
 }
@@ -57,17 +58,6 @@ fn scope(panel: &Panel<'_>, slot: usize) -> Option<f64> {
 
 fn phase(panel: &Panel<'_>, slot: usize) -> Option<f64> {
     scope(panel, slot).filter(|v| (0.0..2.0).contains(v))
-}
-
-fn rate(panel: &Panel<'_>, sync: usize, division: usize, bpm: usize, beats: &[f64; 9]) -> f64 {
-    if normalized(panel, sync) >= 0.5 {
-        scope(panel, bpm)
-            .filter(|v| *v > 0.0)
-            .unwrap_or_else(|| panel.preview_bpm())
-            / (60.0 * beats[selector(normalized(panel, division), 8)])
-    } else {
-        0.02 * 400.0_f64.powf(normalized(panel, 0))
-    }
 }
 
 fn wave(shape: usize, position: f64) -> f64 {
@@ -202,7 +192,8 @@ fn response_layer(
     }
 }
 
-fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
+fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) {
+    let on = panel.card.value["bypassed"] != true;
     let label = if phaser {
         "All-pass response"
     } else {
@@ -331,13 +322,6 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
             timeline_labels(ui, rect, "0 ms", &format!("{max:.2} ms"));
         }
     }
-    let hz = rate(
-        panel,
-        6,
-        7,
-        7,
-        if phaser { &PHASER_DIV } else { &FLANGER_DIV },
-    );
     ui.horizontal_wrapped(|ui| {
         ui.colored_label(VOICE_INK[0], "L");
         ui.colored_label(VOICE_INK[1], "R");
@@ -444,7 +428,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
         let dy = drag_delta(ui, g).y;
         amount = panel.edit(g, 6, amount - f64::from(dy / plot.rect.height()));
     }
-    let hz = rate(panel, 2, 3, 11, &CHORUS_DIV);
+    let hz = controls::CHORUS.hz(panel);
     let depth = amount * [5.0, 6.0, 2.5][mode];
     let max_cents = detune(depth, hz, -1.0);
     let cents_range = (max_cents * 1.3).max(4.0);
@@ -555,3 +539,6 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod workflow;
