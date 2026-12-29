@@ -252,6 +252,7 @@ impl Grants {
         playback: &Playback,
         recording: &crate::record::RecordingState,
         session: &ProjectSession,
+        history_enabled: bool,
     ) -> io::Result<()> {
         server.set_session_runtime(if self.session {
             playback.session_view(session).map(|mut view| {
@@ -281,7 +282,7 @@ impl Grants {
         server.set_recorder_requests_enabled(self.allow_recorder);
         server.set_factory_kit_requests_enabled(self.factory_kits.enabled());
         server.set_loop_record_mode_view(recording.loop_record_replace());
-        self.history.sync(server, session)
+        self.history.sync(server, session, history_enabled)
     }
 
     pub(super) fn finish_export(
@@ -494,9 +495,13 @@ impl Desktop {
         self.analysis.sync_sample_loads(server, session.stamp())?;
         self.mosaic_import.sync(server, session.stamp())?;
         self.downloads.sync_mcp(server, session.stamp())?;
-        self.mcp
-            .host
-            .sync(server, &self.playback, &self.recording, session)?;
+        self.mcp.host.sync(
+            server,
+            &self.playback,
+            &self.recording,
+            session,
+            self.settings.current.record_version_history,
+        )?;
         self.mcp.host.appearance.sync(server, &mut self.settings);
         self.mcp.host.preview.sync(
             server,

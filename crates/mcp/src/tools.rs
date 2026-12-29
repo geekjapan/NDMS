@@ -475,8 +475,8 @@ static TOOLS: &[Tool] = &[
         ProjectHistory,
         "List the owner's published project history and current version."
     ),
-    tool!("save_version", ["project"], HostChange, "Ask the owner to pick a fresh copy and save a version of the open project.", "note":"string?"),
-    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to open the selected version in a fresh bundle. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
+    tool!("save_version", ["project"], HostChange, "Ask the owner to save a version in the current working copy when available, or in a fresh project bundle.", "note":"string?"),
+    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to switch a working copy or open a version in a fresh bundle. Undo starts fresh. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
     tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
     tool!(

@@ -136,6 +136,7 @@ impl ProjectVersion {
 pub struct ProjectHistoryView {
     pub stamp: Stamp,
     pub saved: bool,
+    pub history_enabled: bool,
     pub allow_requests: bool,
     pub allow_annotation: bool,
     pub versions: Arc<[ProjectVersion]>,
@@ -145,7 +146,7 @@ impl ProjectHistoryView {
     pub(crate) fn enabled(&self, name: &str) -> bool {
         match name {
             "list_versions" => true,
-            "save_version" => self.allow_requests && self.saved,
+            "save_version" => self.allow_requests && self.saved && self.history_enabled,
             "switch_version" => self.allow_requests && self.versions.iter().any(|v| v.can_open),
             "annotate_version" => {
                 self.allow_requests && self.allow_annotation && !self.versions.is_empty()
@@ -159,7 +160,7 @@ impl ProjectHistoryView {
             return Err("Project history publication is stale".into());
         }
         Ok(json!({
-            "projectPath": null, "historyEnabled": true, "unsavedChanges": dirty,
+            "projectPath": null, "historyEnabled": self.history_enabled, "unsavedChanges": dirty,
             "versions": self.versions.as_ref(),
         }))
     }
@@ -174,7 +175,11 @@ impl ProjectHistoryView {
         };
         if tool == "save_version" {
             return Ok(ProjectHistoryAction::Save {
-                note: text("note")?,
+                note: text("note")?
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_owned),
             });
         }
         let id = args["versionId"].as_str().ok_or("Specify a version ID")?;
@@ -289,6 +294,7 @@ mod tests {
                 revision: 0,
             },
             saved: true,
+            history_enabled: true,
             allow_requests: true,
             allow_annotation: false,
             versions: vec![version].into(),

@@ -34,6 +34,13 @@ struct Source {
     versions: Arc<[ProjectVersion]>,
 }
 
+enum Destination {
+    Annotation,
+    Copy(PathBuf),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    WorkingCopy,
+}
+
 impl Reviews {
     pub(super) fn show_settings(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.share, "Share project version history");
@@ -56,6 +63,7 @@ impl Reviews {
         &mut self,
         server: &mut McpServer,
         session: &ProjectSession,
+        history_enabled: bool,
     ) -> io::Result<()> {
         if !self.share || !server.has_toolset("project") {
             self.source = None;
@@ -103,6 +111,7 @@ impl Reviews {
             .map(|source| ProjectHistoryView {
                 stamp,
                 saved: !root.as_os_str().is_empty(),
+                history_enabled,
                 allow_requests: self.allow_requests,
                 allow_annotation: cfg!(any(target_os = "macos", target_os = "linux")),
                 versions: source.versions.clone(),
@@ -227,7 +236,12 @@ impl Desktop {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return false;
         }
-        if self.modal.is_some() || self.recording.busy() || self.export.is_some() {
+        if self.modal.is_some()
+            || self.recording.busy()
+            || self.export.is_some()
+            || self.after_export.is_some()
+            || self.freeze.is_some()
+        {
             self.mcp.host.history.pending = Some(request);
             return false;
         }
@@ -264,19 +278,35 @@ impl Desktop {
                 "Choose destination…"
             }
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let in_place = workspace.working_copy.as_ref().and_then(|_| match action {
+            ProjectHistoryAction::Save { note: None } => Some("Save in this project"),
+            ProjectHistoryAction::Switch { .. } if workspace.session.is_dirty() => {
+                Some("Discard edits and switch here")
+            }
+            ProjectHistoryAction::Switch { .. } => Some("Switch in this project"),
+            _ => None,
+        });
+        enum Choice {
+            Decline,
+            Confirm,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            InPlace,
+        }
         let modal = egui::Modal::new("mcp-history-review".into()).show(ctx, |ui| {
+            ui.set_width(430.);
             ui.heading("Review local MCP version request");
             ui.label(workspace.title());
             match action {
                 ProjectHistoryAction::Save { note } => {
-                    ui.label("Save a version in a new project bundle and continue editing there.");
+                    ui.label("Save a version of the open project.");
                     if let Some(note) = note {
                         ui.label(note);
                     }
                 }
                 ProjectHistoryAction::Switch { version_id, .. } => {
                     ui.label(format!(
-                        "Open version {version_id} in a new project bundle."
+                        "Open version {version_id}. Undo history will start fresh."
                     ));
                     if workspace.session.is_dirty() {
                         ui.label(
@@ -314,51 +344,63 @@ impl Desktop {
                     }
                 }
             }
-            ui.horizontal(|ui| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if in_place.is_some() {
+                ui.label(workspace.session.document().root().display().to_string());
+                ui.small("Updating this project keeps its previous files in a backup beside it.");
+            }
+            if !matches!(action, ProjectHistoryAction::Annotate { .. }) {
+                ui.small("Choose destination… opens a new copy and continues editing there.");
+            }
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Decline").clicked() {
-                    return Some(false);
+                    return Some(Choice::Decline);
                 }
-                ui.button(confirmation).clicked().then_some(true)
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(label) = in_place
+                    && ui.button(label).clicked()
+                {
+                    return Some(Choice::InPlace);
+                }
+                ui.button(confirmation).clicked().then_some(Choice::Confirm)
             })
             .inner
         });
-        if modal.inner == Some(false) || modal.should_close() {
-            request.finish(Err(HostRequestError::Denied), stamp);
-        } else if modal.inner == Some(true) {
-            let destination = match action {
-                ProjectHistoryAction::Annotate { .. } => None,
-                _ => {
-                    let title = if matches!(action, ProjectHistoryAction::Save { .. }) {
-                        "Save version as a new project"
-                    } else {
-                        "Open version as a new project"
-                    };
-                    let destination = files::choose_destination(
-                        title,
-                        &format!("{} version", workspace.title()),
-                        "nota",
-                        self.parent(),
-                    );
-                    if destination.is_none() {
-                        request.finish(Err(HostRequestError::Denied), stamp);
-                        return true;
+        match modal.inner {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Some(Choice::InPlace) => self.apply_mcp_history(ctx, request, Destination::WorkingCopy),
+            Some(Choice::Confirm) => {
+                let destination = match action {
+                    ProjectHistoryAction::Annotate { .. } => Destination::Annotation,
+                    _ => {
+                        let title = if matches!(action, ProjectHistoryAction::Save { .. }) {
+                            "Save version as a new project"
+                        } else {
+                            "Open version as a new project"
+                        };
+                        let destination = files::choose_destination(
+                            title,
+                            &format!("{} version", workspace.title()),
+                            "nota",
+                            self.parent(),
+                        );
+                        let Some(destination) = destination else {
+                            request.finish(Err(HostRequestError::Denied), stamp);
+                            return true;
+                        };
+                        Destination::Copy(destination)
                     }
-                    destination
-                }
-            };
-            self.apply_mcp_history(ctx, request, destination.as_deref());
-        } else {
-            self.mcp.host.history.pending = Some(request);
+                };
+                self.apply_mcp_history(ctx, request, destination);
+            }
+            Some(Choice::Decline) => request.finish(Err(HostRequestError::Denied), stamp),
+            None if modal.should_close() => request.finish(Err(HostRequestError::Denied), stamp),
+            None => self.mcp.host.history.pending = Some(request),
         }
         true
     }
 
-    fn apply_mcp_history(
-        &mut self,
-        ctx: &Context,
-        request: HostRequest,
-        destination: Option<&Path>,
-    ) {
+    fn apply_mcp_history(&mut self, ctx: &Context, request: HostRequest, destination: Destination) {
         let Some(workspace) = &self.workspace else {
             return;
         };
@@ -371,6 +413,9 @@ impl Desktop {
             if self.pending_project_save.is_some()
                 || self.recording.busy()
                 || self.export.is_some()
+                || self.after_export.is_some()
+                || self.freeze.is_some()
+                || self.modal.is_some()
                 || (self.check_version_copy().is_err()
                     && !matches!(action, ProjectHistoryAction::Annotate { .. }))
                 || !self.mcp.host.history.share
@@ -438,40 +483,63 @@ impl Desktop {
                 return Ok((receipt, stamp));
             }
 
-            let destination = destination.ok_or(HostRequestError::Denied)?;
+            let save = matches!(action, ProjectHistoryAction::Save { .. });
+            if save && !self.settings.current.record_version_history {
+                return Err(HostRequestError::Unavailable);
+            }
+            if workspace.session.is_dirty()
+                && matches!(
+                    action,
+                    ProjectHistoryAction::Switch {
+                        discard_unsaved: false,
+                        ..
+                    }
+                )
+            {
+                return Err(HostRequestError::UnsavedChanges);
+            }
             let pinned = ndms_history::ReviewedHistory {
                 index: expected,
                 #[cfg(unix)]
                 identity: reviewed.identity.ok_or(HostRequestError::StaleHistory)?,
             };
-            let save = matches!(action, ProjectHistoryAction::Save { .. });
-            let document = match action {
-                ProjectHistoryAction::Save { .. }
-                    if !self.settings.current.record_version_history =>
-                {
-                    return Err(HostRequestError::Unavailable);
-                }
-                ProjectHistoryAction::Save { note } => ndms_history::save_version_pinned(
-                    workspace.session.document(),
-                    destination,
-                    note.as_deref(),
-                    Some(pinned),
-                ),
-                ProjectHistoryAction::Switch {
-                    version_id,
-                    discard_unsaved,
-                } => {
-                    if workspace.session.is_dirty() && !discard_unsaved {
-                        return Err(HostRequestError::UnsavedChanges);
-                    }
-                    ndms_history::checkout_version_pinned(
-                        path,
-                        &version_id,
-                        destination,
+            let (document, backup) = match destination {
+                Destination::Annotation => return Err(HostRequestError::Denied),
+                Destination::Copy(destination) => match action {
+                    ProjectHistoryAction::Save { note } => ndms_history::save_version_pinned(
+                        workspace.session.document(),
+                        &destination,
+                        note.as_deref(),
                         Some(pinned),
-                    )
+                    ),
+                    ProjectHistoryAction::Switch { version_id, .. } => {
+                        ndms_history::checkout_version_pinned(
+                            path,
+                            &version_id,
+                            &destination,
+                            Some(pinned),
+                        )
+                    }
+                    ProjectHistoryAction::Annotate { .. } => unreachable!(),
                 }
-                ProjectHistoryAction::Annotate { .. } => unreachable!(),
+                .map(|document| (document, None::<PathBuf>)),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                Destination::WorkingCopy => {
+                    let copy = workspace
+                        .working_copy
+                        .as_ref()
+                        .ok_or(HostRequestError::Unavailable)?;
+                    match action {
+                        ProjectHistoryAction::Save { note: None } => {
+                            copy.save(workspace.session.document())
+                        }
+                        ProjectHistoryAction::Switch { version_id, .. } => {
+                            copy.switch_version(expected, &version_id)
+                        }
+                        _ => return Err(HostRequestError::Unavailable),
+                    }
+                    .map(|(doc, backup)| (doc, Some(backup)))
+                }
             }
             .map_err(|_| HostRequestError::Failed)?;
             let index = ndms_history::read_history(document.root())
@@ -480,12 +548,16 @@ impl Desktop {
             let receipt = version_summary(document.root(), &index, id)?;
             retired = self.mcp.server.take();
             if save {
-                if !self.adopt_saved_copy(ctx, document, None) {
+                if !self.adopt_saved_copy(ctx, document, backup.as_deref()) {
                     self.mcp.server = retired.take();
                     return Err(HostRequestError::Failed);
                 }
             } else {
-                self.open_checked_out_version(ctx, document);
+                match backup {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    Some(backup) => self.adopt_switched_version(document, &backup, ctx),
+                    _ => self.open_checked_out_version(ctx, document),
+                }
             }
             Ok((
                 receipt,
