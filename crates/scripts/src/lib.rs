@@ -844,6 +844,7 @@ impl ScriptHost {
         let links = links::Links::capture(session, &ids);
         let arrangement = Arrangement::capture(
             session.document(),
+            session.tempo_overridden(),
             views
                 .iter()
                 .zip(tracks.into_iter().flatten())

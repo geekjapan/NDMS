@@ -1240,6 +1240,61 @@ fn clip_trim_is_one_revision_and_invalid_trim_changes_nothing() {
 }
 
 #[test]
+fn f2213_move_clip_replaces_what_it_covers_and_brings_its_automation() {
+    // Nota's move_clip runs ClipOps::moveClip (ClipArrangementOps.cpp:85-126).
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{
+        "type":1,
+        "midiClips":[
+            {"name":"A","startBeat":0,"lengthBeats":4,"active":true},
+            {"name":"B","startBeat":8,"lengthBeats":8,"active":true}
+        ],
+        "automation":[{"target":0,"points":[
+            {"beat":1,"value":0.25},{"beat":9,"value":0.5},{"beat":11,"value":0.75}
+        ]}]
+    }]);
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let to = |beat| json!({"trackId":track,"clipIndex":0,"newStartBeat":beat});
+        let clips = || {
+            let overview = result(&client.tool("get_overview", json!({}), None));
+            overview["tracks"][0]["clips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|clip| json!([clip["name"], clip["startBeat"], clip["lengthBeats"]]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            result(&client.tool("move_clip", to(10.), None)),
+            Value::Null
+        );
+        // The two sides of B stay, and the moved clip is the last one.
+        assert_eq!(
+            clips(),
+            [
+                json!(["B", 8.0, 2.0]),
+                json!(["B", 14.0, 2.0]),
+                json!(["A", 10.0, 4.0])
+            ]
+        );
+        // Out of range starts land on beat zero, as Math.Max(0, newStartBeat) does.
+        result(&client.tool("move_clip", to(-2.), None));
+        assert_eq!(clips()[2], json!(["B", 0.0, 2.0]));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+    });
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"][0]["points"],
+        json!([{"beat":9,"value":0.5},{"beat":11.0,"value":0.25}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn audio_clip_trim_keeps_source_alignment_and_one_undo() {
     use ndms_project::PreparedAudio;
     use std::sync::Arc;

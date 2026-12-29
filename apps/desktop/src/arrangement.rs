@@ -114,7 +114,7 @@ impl ClipTarget<'_> {
             track: self.track.id,
             index: self.track.clips.iter().filter(is_midi).count() + self.index,
             start_beat,
-            length_beats: Some(length_beats),
+            length_beats,
         }
     }
 }

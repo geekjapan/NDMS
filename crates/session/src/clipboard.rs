@@ -13,7 +13,7 @@ use crate::{ClipId, ClipKind, ProjectSession, SessionError, TrackId};
 
 mod range;
 
-pub(crate) use range::{BlockAction, carve_range, paste_range, place_block};
+pub(crate) use range::{BlockAction, carve_range, move_on_track, paste_range, place_block};
 
 /// An arrangement clip captured from this project generation, independent of its source clip.
 #[derive(Clone, Debug, PartialEq)]

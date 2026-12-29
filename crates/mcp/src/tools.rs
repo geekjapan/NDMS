@@ -1286,32 +1286,27 @@ pub(crate) fn edit(
             apply(session, &[command])?;
             Ok(json!(index))
         }
-        "move_clip" | "trim_clip" => {
-            if name == "trim_clip" {
-                apply(
-                    session,
-                    &[Command::SetArrangementClipPlacement {
-                        track: track_id(args)?,
-                        index: index(args, "clipIndex")?,
-                        start_beat: number(&args["newStartBeat"], f64::NAN),
-                        length_beats: Some(number(&args["newLengthBeats"], f64::NAN)),
-                    }],
-                )?;
-            } else {
-                let (track, value) = track_at(session, args)?;
-                let (kind, index, _) = clip_at(value, args)?;
-                let clip = session
-                    .clip_id(track, kind, index)
-                    .ok_or("Unknown clip index")?;
-                apply(
-                    session,
-                    &[Command::MoveClip {
-                        clip,
-                        track,
-                        start_beat: number(&args["newStartBeat"], f64::NAN),
-                    }],
-                )?;
-            }
+        "move_clip" => {
+            apply(
+                session,
+                &[Command::MoveArrangementClip {
+                    track: track_id(args)?,
+                    index: index(args, "clipIndex")?,
+                    start_beat: number(&args["newStartBeat"], f64::NAN),
+                }],
+            )?;
+            Ok(Value::Null)
+        }
+        "trim_clip" => {
+            apply(
+                session,
+                &[Command::SetArrangementClipPlacement {
+                    track: track_id(args)?,
+                    index: index(args, "clipIndex")?,
+                    start_beat: number(&args["newStartBeat"], f64::NAN),
+                    length_beats: number(&args["newLengthBeats"], f64::NAN),
+                }],
+            )?;
             Ok(Value::Null)
         }
         "remove_track" => {
