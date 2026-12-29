@@ -11,7 +11,7 @@ use super::compact::{
 use super::{Panel, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::devices_editor::parameters::units::FILTER_DRIVE;
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, color as themed, numeric};
+use crate::theme::{numeric, role};
 
 const HEADER: usize = 16;
 const HISTORY: usize = 2048;
@@ -415,22 +415,25 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         let x = |t: f64| egui::lerp(rect.x_range(), t.clamp(0.0, 1.0) as f32);
         let y = |db: f64| egui::lerp(rect.y_range(), ((18.0 - db) / 54.0).clamp(0.0, 1.0) as f32);
         let point = |t: f64, db| egui::pos2(x(t), y(db));
+        // AutoFilterCurve.cs:26-29, FilterGraphBase.cs:30,129-136,146,204,215-217
+        let grid = role("VizGrid");
         for tick in [100.0, 300.0, 1000.0, 3000.0, 10_000.0] {
-            p.vline(x(norm(tick)), rect.y_range(), Stroke::new(1.0, GRID));
+            p.vline(x(norm(tick)), rect.y_range(), Stroke::new(1.0, grid));
         }
-        p.hline(rect.x_range(), y(0.0), Stroke::new(1.0, GRID));
+        p.hline(rect.x_range(), y(0.0), Stroke::new(1.0, grid));
 
         if let Some((low, high)) = cutoff_range(panel, base.cutoff) {
             let lo = x(norm(low));
             let hi = x(norm(high));
             if hi - lo > 1.0 {
                 let range = Rect::from_x_y_ranges(lo..=hi, rect.y_range());
-                p.rect_filled(range, 0, AMBER.gamma_multiply(0.10));
-                for edge in [lo, hi] {
+                let ink = role("TextTertiary");
+                p.rect_filled(range, 0, ink.gamma_multiply_u8(0x10));
+                for (edge, alpha) in [(lo, 0x8C), (hi, 0x4C)] {
                     p.vline(
                         edge,
                         rect.y_range(),
-                        Stroke::new(1.0, AMBER.gamma_multiply(0.4)),
+                        Stroke::new(1.0, ink.gamma_multiply_u8(alpha)),
                     );
                 }
             }
@@ -446,7 +449,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
                     .enumerate()
                     .map(|(i, &db)| point((i as f64 + 0.5) / spectrum.len() as f64, f64::from(db)))
                     .collect(),
-                Stroke::new(1.0, MUTED.gamma_multiply(0.7)),
+                Stroke::new(1.0, role("TextAxis").gamma_multiply_u8(0x8C)),
             ));
         }
         let trace = |filter: Response| -> Vec<Pos2> {
@@ -459,7 +462,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         };
         if let Some(scope) = panel.scope.get(..HEADER).filter(|_| panel.lfo.is_some()) {
             let resonance = f64::from(scope[2]);
-            for (channel, color) in [(1, AMBER), (0, MUTED)] {
+            for (channel, color) in [(1, role("TextTertiary")), (0, role("TextSecondary"))] {
                 if channel == 1 && (scope[0] - scope[1]).abs() <= 0.004 {
                     continue;
                 }
@@ -485,14 +488,21 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
                 resonance * 100.0
             ));
         }
-        p.add(Shape::line(trace(base), Stroke::new(1.7, SOLO)));
+        p.add(Shape::line(
+            trace(base),
+            Stroke::new(1.7, role("AccentBright")),
+        ));
         let dx = 1.5 / f64::from(rect.width());
         let handle_db = base
             .db(hz(base.cutoff - dx))
             .max(base.db(hz(base.cutoff + dx)));
         let handle = point(base.cutoff, handle_db);
-        p.vline(handle.x, rect.y_range(), Stroke::new(1.0, LINE));
-        p.circle_filled(handle, 4.0, AMBER);
+        p.vline(
+            handle.x,
+            rect.y_range(),
+            Stroke::new(1.0, role("Accent").gamma_multiply_u8(0x55)),
+        );
+        p.circle_filled(handle, 4.0, role("AccentBright"));
 
         if let Some(hover) = ui
             .input(|i| i.pointer.hover_pos())
@@ -502,7 +512,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
             p.vline(
                 hover.x,
                 rect.y_range(),
-                Stroke::new(1.0, MUTED.gamma_multiply(0.5)),
+                Stroke::new(1.0, role("TextPrimary").gamma_multiply_u8(0x70)),
             );
             if rect.width() >= 120.0 {
                 p.text(
@@ -510,7 +520,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
                     Align2::RIGHT_TOP,
                     format!("{freq:.0} Hz"),
                     numeric(9.0),
-                    MUTED,
+                    role("TextPrimary"),
                 );
             }
         }
@@ -524,9 +534,10 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
 }
 
 fn graph_grid(painter: &egui::Painter, rect: Rect, columns: usize) {
+    let grid = role("VizGrid");
     for i in 1..columns {
         let x = egui::lerp(rect.x_range(), i as f32 / columns as f32);
-        painter.vline(x, rect.y_range(), Stroke::new(1.0, GRID));
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, grid));
     }
 }
 
@@ -550,7 +561,7 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     p.hline(
         rect.x_range(),
         y(panel.value(0) as f32),
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, role("BorderStrong")),
     );
     let hold = panel.value(22);
     let timing = 0.1 * 5000.0_f64.powf(panel.value(6))
@@ -593,12 +604,13 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         };
         let env = &env[HISTORY - visible..];
         let cutoff = &cutoff[HISTORY - visible..];
+        // AutoFilterViews.cs:171-172
         trace(
             env,
             |v| (20.0 * v.max(1e-6).log10() + 48.0) / 48.0,
-            themed(MUTED),
+            role("TextTertiary"),
         );
-        trace(cutoff, |v| v, themed(SOLO));
+        trace(cutoff, |v| v, role("VizInk"));
         // Count onsets in the visible window separately from the engine's total.
         let mut events = 0;
         let mut armed = true;
@@ -696,18 +708,21 @@ impl LfoPreview {
             }
         }
         let [raw, right, left] = points;
+        // AutoFilterViews.cs:226-235
+        let grey = role("TextTertiary");
         if smooth > 0.0 {
-            p.extend(Shape::dashed_line(&raw, Stroke::new(1.0, MUTED), 4.0, 4.0));
+            p.extend(Shape::dashed_line(&raw, Stroke::new(1.0, grey), 4.0, 4.0));
         }
         if self.stereo > 1e-4 {
-            p.add(Shape::line(right, Stroke::new(1.3, AMBER)));
+            p.add(Shape::line(right, Stroke::new(1.3, grey)));
         }
-        p.add(Shape::line(left, Stroke::new(1.5, SOLO)));
+        p.add(Shape::line(left, Stroke::new(1.5, role("VizInk"))));
         if let Some(live) = self.readback {
             let at = (f64::from(live.phase) - self.offset).rem_euclid(1.0) / self.cycles;
             let x = egui::lerp(rect.x_range(), at as f32);
-            p.vline(x, rect.y_range(), Stroke::new(1.0, MUTED));
-            p.circle_filled(egui::pos2(x, y(f64::from(live.value))), 3.0, SOLO);
+            let accent = role("Accent");
+            p.vline(x, rect.y_range(), Stroke::new(1.0, accent));
+            p.circle_filled(egui::pos2(x, y(f64::from(live.value))), 3.0, accent);
         }
     }
 }
@@ -765,7 +780,11 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         8
     };
     graph_grid(&p, rect, columns);
-    p.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, LINE));
+    p.hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, role("BorderStrong")),
+    );
     if panel.value(16) >= 0.5 {
         LfoPreview {
             wave: (panel.value(11) * 4.0).round() as usize,
