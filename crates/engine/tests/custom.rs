@@ -1021,3 +1021,159 @@ fn f2372_suppressed_audio_knob_does_not_drive_another_custom_parameter() {
     manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(false);
     check_automated_notes(&manifest, &programs, [66.; 2], [0.0625, 1.0]);
 }
+
+fn check_rack_grant(kind: ndms_racks::RackKind, nested: bool, master: bool) {
+    use ndms_engine::{EffectId, NodeId};
+    use ndms_racks::{Chain, Child, HostedEffectAddress, Payload, RackKind, RackState};
+    let (doc, mut programs) = custom_rack_project(kind, false);
+    let mut manifest = doc.manifest().clone();
+    let audio = kind == RackKind::Audio;
+    let track = &mut manifest["tracks"][0];
+    let row = if audio {
+        &mut track["devices"][0]
+    } else {
+        &mut track["instrument"]
+    };
+    let mut state = ndms_racks::read_state(&doc, kind, row["state"].as_str()).unwrap();
+    let bytes=ndms_custom::compiler::compile_with_slots(
+        "export default device({params:{level:percent(50)},process(l,r){return [l*level,r*level];}});",&[1234]
+    ).unwrap();
+    let approval = Approval::for_reviewed_digest(ProgramDigest::of(&bytes));
+    let program = Program::load(&bytes, Some(approval.clone())).unwrap();
+    let id = ndms_custom::inspect_bytes(&bytes).unwrap().parameters[0].id;
+    let saved =
+        SavedState::from_parts(*program.source_fingerprint(), vec![(id, 0.75)], None).unwrap();
+    let effect = Child {
+        kind: 28,
+        payload: Payload::Bytes(saved.to_bytes()),
+        ..Default::default()
+    };
+    state.chains[0].effects = vec![effect.clone(), effect];
+    if nested {
+        let mut parent = RackState::empty(RackKind::Instrument);
+        parent.chains.push(Chain {
+            instrument: Child {
+                kind: 4,
+                payload: Payload::Rack(Box::new(state)),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        row["kind"] = json!(3);
+        state = parent;
+    }
+    let (doc, path) = doc.with_plugin_state(&state.encode().unwrap()).unwrap();
+    row["state"] = json!(path);
+    let lane = &mut track["automation"][0];
+    lane["slot"] = json!(1);
+    lane["paramIndex"] = json!(1);
+    if nested {
+        lane["deviceIndex"] = json!(ndms_racks::grouping::DRUM_BASE);
+    }
+    if master {
+        let devices = track["devices"].take();
+        let automation = track["automation"].take();
+        track["devices"] = json!([]);
+        track["automation"] = json!([]);
+        manifest["master"] = json!({"devices":devices,"automation":automation});
+    }
+    let owner = EffectId {
+        node: if master {
+            NodeId::Master
+        } else {
+            NodeId::Track(0)
+        },
+        slot: audio.then_some(0),
+    };
+    let address = HostedEffectAddress {
+        drum: nested.then_some(0),
+        chain: 0,
+        slot: 1,
+    };
+    let telemetry = Arc::new(CustomTelemetry::default());
+    let render = |manifest: &Value, programs: &CustomPrograms, offline: bool| {
+        let doc = doc.with_manifest(manifest.clone()).unwrap();
+        let mut renderer = Renderer::prepare_with_custom(&doc, RATE, programs).unwrap();
+        let mut pcm = vec![[0.; 2]; 512];
+        if offline {
+            renderer.process_offline(&mut pcm).unwrap();
+        } else {
+            for block in pcm.chunks_mut(73) {
+                renderer.process(block);
+            }
+        }
+        pcm
+    };
+    let dry = render(&manifest, &programs, false);
+    assert!(dry.iter().any(|x| x[0].abs() > 0.00001));
+    programs
+        .register_rack_effect(3, owner, address, program, telemetry.clone())
+        .unwrap();
+    assert!(
+        programs
+            .prepare(
+                &doc,
+                &reference("builtinKind", 28, 3, &bytes),
+                ndms_custom::Kind::Audio,
+                48000.,
+                128
+            )
+            .unwrap()
+            .is_none()
+    );
+    let check = |manifest: &Value, gain: f32, offline: bool| {
+        let bank = if offline {
+            programs.for_offline()
+        } else {
+            programs.clone()
+        };
+        for (wet, dry) in render(manifest, &bank, offline)
+            .iter()
+            .flatten()
+            .zip(dry.iter().flatten())
+        {
+            assert!(
+                (wet - dry * gain).abs() < 0.000001,
+                "{kind:?} {nested} {master} actual {wet}, dry {dry}, expected factor {gain}"
+            );
+        }
+    };
+    check(&manifest, 0.25, false);
+    telemetry.preview_parameters([(1, 0.125)].into_iter());
+    check(&manifest, 0.125, false);
+    check(&manifest, 0.25, true);
+    telemetry.preview_parameters(std::iter::empty());
+    let lane = if master {
+        &mut manifest["master"]
+    } else {
+        &mut manifest["tracks"][0]
+    };
+    lane["automation"][0]["suppressRead"] = json!(true);
+    check(&manifest, 0.75, true);
+    let mut graph =
+        Renderer::prepare_with_custom(&doc.with_manifest(manifest).unwrap(), RATE, &programs)
+            .unwrap();
+    approval.revoke();
+    let mut output = vec![[0.; 2]; dry.len()];
+    for block in output.chunks_mut(73) {
+        graph.process(block);
+    }
+    assert_eq!(output, dry);
+}
+
+#[test]
+fn f2356_audio_rack_executes_only_the_reviewed_insert() {
+    check_rack_grant(ndms_racks::RackKind::Audio, false, false);
+    check_rack_grant(ndms_racks::RackKind::Audio, false, true);
+}
+
+#[test]
+fn f2356_instrument_rack_reads_its_custom_fx_lane() {
+    check_rack_grant(ndms_racks::RackKind::Instrument, false, false);
+}
+
+#[test]
+fn f2356_drum_rack_reads_its_custom_fx_lane() {
+    check_rack_grant(ndms_racks::RackKind::Drum, false, false);
+    check_rack_grant(ndms_racks::RackKind::Drum, true, false);
+}

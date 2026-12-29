@@ -95,6 +95,17 @@ impl TrackInstrument {
             return prepare_leaf(doc, track, rate, location);
         }
         let state = load(doc, instrument, kind, location)?;
+        let mut hosted = hosted;
+        custom.prepare_rack(
+            crate::EffectId {
+                node: crate::NodeId::Track(track_index),
+                slot: None,
+            },
+            &state,
+            &mut hosted,
+            rate,
+            location,
+        )?;
         let rack = InstrumentRack::prepare_with_hosted(
             doc,
             &state,
@@ -285,6 +296,7 @@ impl TrackInstrument {
 
     pub(crate) fn custom_faulted(&self) -> bool {
         matches!(self, Self::Custom(custom) if custom.faulted())
+            || matches!(self, Self::Rack(rack, _) if rack.custom_faulted())
     }
 
     pub(crate) fn enable_part_tap(&mut self, part: usize) -> Result<(), RenderError> {
@@ -1134,25 +1146,7 @@ pub(crate) fn load(
             )));
         }
     };
-    let mut rack =
-        ndms_racks::read_state(doc, kind, state).map_err(|source| error(location, source))?;
-    bypass_unapproved_children(&mut rack);
-    Ok(rack)
-}
-
-// Grants are scoped to individual top-level devices. A saved child cannot
-// inherit its parent's or a matching sibling's grant, even on imported racks.
-fn bypass_unapproved_children(rack: &mut RackState) {
-    for chain in &mut rack.chains {
-        for child in &mut chain.effects {
-            if child.kind == 28 {
-                child.bypassed = true;
-            }
-        }
-        if let ndms_racks::Payload::Rack(nested) = &mut chain.instrument.payload {
-            bypass_unapproved_children(nested);
-        }
-    }
+    ndms_racks::read_state(doc, kind, state).map_err(|source| error(location, source))
 }
 
 pub(crate) fn error(location: &str, source: ndms_racks::RackError) -> RenderError {

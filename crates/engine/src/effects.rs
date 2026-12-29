@@ -1324,6 +1324,7 @@ impl Effects {
             offset = end;
         }
         matches!(effect, Insert::Custom(custom) if custom.faulted())
+            || matches!(effect, Insert::Rack(rack) if rack.custom_faulted())
     }
 }
 
@@ -1582,22 +1583,14 @@ fn prepare_insert(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
-        let hosts = {
-            let rack = _hosted.take_rack(id);
-            if !rack.instruments.is_empty() {
-                return Err(invalid(
-                    location,
-                    "hosted instrument in an audio effect rack",
-                ));
-            }
-            rack.effects
-        };
+        let mut hosts = _hosted.take_rack(id);
         #[cfg(not(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         )))]
-        let hosts = ndms_racks::HostedEffects::new();
-        let rack = AudioRack::prepare_with_hosted(&state, spec, hosts)
+        let mut hosts = ndms_racks::RackHosts::default();
+        custom.prepare_rack(id, &state, &mut hosts, sample_rate, location)?;
+        let rack = AudioRack::prepare_with_bindings(&state, spec, hosts)
             .map_err(|source| rack::error(location, source))?;
         return Ok(Some(Insert::Rack(Box::new(rack))));
     }

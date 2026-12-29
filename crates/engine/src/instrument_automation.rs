@@ -20,6 +20,7 @@ enum Address {
     Macro(usize),
     ChainInstrument(usize, usize),
     ChainMidi(usize, usize, usize),
+    ChainEffect(ndms_racks::HostedEffectAddress, u32),
 }
 
 struct Lane {
@@ -72,7 +73,10 @@ impl InstrumentAutomation {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|lane| instrument_lane(lane));
+            .filter(|lane| {
+                instrument_lane(lane)
+                    || (matches!(kind, 3 | 4) && instrument_effect(lane).is_some())
+            });
         let mut rack = None;
         let error = |reason| RenderError::InvalidSetting(format!("{location}: {reason}"));
         for lane in lanes {
@@ -91,8 +95,9 @@ impl InstrumentAutomation {
                 continue;
             }
             let midi = lane["target"].as_i64() == Some(4);
+            let effect = instrument_effect(lane);
             let id = match &lane["pluginParamId"] {
-                _ if midi => "",
+                _ if midi || effect.is_some() => "",
                 Value::String(id) if !id.is_empty() => id,
                 Value::String(_) | Value::Null if lane["paramIndex"].as_i64() == Some(-1) => {
                     continue;
@@ -112,7 +117,28 @@ impl InstrumentAutomation {
                     location,
                 )?);
             }
-            let address = if let Some(chain) = lane["chain"].as_u64() {
+            let address = if let Some(path) = effect {
+                let root = rack.as_ref();
+                let rack = match path.drum {
+                    Some(outer) => {
+                        root.and_then(|r| r.chains.get(outer)?.instrument.payload.rack())
+                    }
+                    None => root,
+                };
+                let Some(child) =
+                    rack.and_then(|r| r.chains.get(path.chain)?.effects.get(path.slot))
+                else {
+                    continue;
+                };
+                let index = lane["paramIndex"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| error("invalid rack audio automation parameter"))?;
+                if child.kind != 28 || !child.plugin_id.is_empty() {
+                    return Err(error("unsupported rack audio automation target"));
+                }
+                Some(Address::ChainEffect(path, index))
+            } else if let Some(chain) = lane["chain"].as_u64() {
                 let chain = chain as usize;
                 let Some(branch) = rack.as_ref().and_then(|rack| rack.chains.get(chain)) else {
                     continue;
@@ -396,6 +422,15 @@ impl InstrumentAutomation {
                 (Address::ChainInstrument(chain, index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_chain_instrument_parameter(chain, index, value);
                 }
+                (Address::ChainEffect(path, index), TrackInstrument::Rack(rack, _)) => {
+                    let rack = match path.drum {
+                        Some(outer) => rack.nested_drum_mut(outer),
+                        None => Some(rack.as_mut()),
+                    };
+                    if let Some(rack) = rack {
+                        rack.set_chain_parameter(path.chain, path.slot, index, value);
+                    }
+                }
                 (Address::ChainMidi(chain, slot, index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_chain_midi_parameter(chain, slot, index, value);
                 }
@@ -637,43 +672,33 @@ fn instrument_lane(lane: &Value) -> bool {
         }
 }
 
-// Keep authored curves intact. The mixer does not own the instrument rack,
-// where Custom children have no independent playback approval.
-fn inactive_custom_effect(
-    document: &ProjectDocument,
-    owner: &Value,
-    lane: &Value,
-    rack: &mut Option<RackState>,
-) -> Result<bool, RenderError> {
+fn instrument_effect(lane: &Value) -> Option<ndms_racks::HostedEffectAddress> {
     if lane["target"] != 2 {
-        return Ok(false);
+        return None;
     }
-    if let Some(slot) = lane["deviceIndex"].as_u64() {
-        return Ok(
-            lane["suppressRead"] == true && owner["devices"][slot as usize]["builtinKind"] == 28
-        );
-    }
-    let kind = match owner["instrument"]["kind"].as_i64() {
-        Some(3) => RackKind::Instrument,
-        Some(4) => RackKind::Drum,
-        _ => return Ok(false),
+    let host = i32::try_from(lane["deviceIndex"].as_i64().unwrap_or(-1)).ok()?;
+    let drum = match host {
+        -1 => None,
+        ..=ndms_racks::grouping::DRUM_BASE => {
+            Some((ndms_racks::grouping::DRUM_BASE - host) as usize)
+        }
+        _ => return None,
     };
-    let Some((chain, slot)) = ndms_mixer::rack_path(lane)? else {
-        return Ok(false);
-    };
-    if rack.is_none() {
-        *rack = Some(crate::rack::load(
-            document,
-            &owner["instrument"],
-            kind,
-            "Instrument automation",
-        )?);
+    Some(ndms_racks::HostedEffectAddress {
+        drum,
+        chain: usize::try_from(lane["chain"].as_u64()?).ok()?,
+        slot: usize::try_from(lane["slot"].as_u64()?).ok()?,
+    })
+}
+
+fn suppressed_effect(owner: &Value, lane: &Value) -> bool {
+    if lane["target"] != 2 || lane["suppressRead"] != true {
+        return false;
     }
-    Ok(rack
-        .as_ref()
-        .and_then(|rack| rack.chains.get(chain))
-        .and_then(|chain| chain.effects.get(slot))
-        .is_some_and(|child| child.kind == 28))
+    lane["deviceIndex"].as_u64().is_some_and(|index| {
+        let kind = &owner["devices"][index as usize]["builtinKind"];
+        kind == 28 || (kind == 5 && lane["chain"].is_u64() && lane["slot"].is_u64())
+    })
 }
 
 pub(crate) fn mixer_document(
@@ -694,10 +719,9 @@ pub(crate) fn mixer_document(
         };
         let owns =
             matches!(track, Some(TrackSource::Instrument(source)) if source.automation.owns_lanes);
-        let mut rack = None;
         for (i, lane) in lanes.iter().enumerate() {
-            let skip = (owns && instrument_lane(lane))
-                || inactive_custom_effect(document, owner, lane, &mut rack)?;
+            let skip = (owns && (instrument_lane(lane) || instrument_effect(lane).is_some()))
+                || suppressed_effect(owner, lane);
             if !skip {
                 continue;
             }
