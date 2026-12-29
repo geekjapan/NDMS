@@ -117,4 +117,71 @@ mod tests {
             assert!(frame(&ctx, &song, vec![button(end, false)]).1.is_empty());
         }
     }
+
+    #[test]
+    fn compressor_and_delay_graph_drags_change_rolling_audio_until_escape() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("preview.nota");
+        std::fs::create_dir_all(root.join("samples")).unwrap();
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.4, -0.3]; 144_000],
+        }
+        .write_wav(&root.join("samples/input.wav"))
+        .unwrap();
+        for (kind, params) in [
+            (1, vec![-18., 3., 1., 40.]),
+            (
+                3,
+                vec![0., 0.01, 0.01, 0., 0., 1., 0., 0., 0., 0., 0., 0., 1.],
+            ),
+        ] {
+            std::fs::write(root.join("project.json"),serde_json::json!({
+                "formatVersion":39,"tracks":[{"type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":0}],
+                "devices":[{"builtinKind":kind,"params":params,"future":9}]}]
+            }).to_string()).unwrap();
+            let song = ProjectSession::new(ndms_project::ProjectDocument::open(&root).unwrap());
+            let manifest = song.document().manifest().clone();
+            let stamp = ndms_realtime::GraphStamp {
+                generation: song.stamp().generation,
+                revision: song.stamp().revision,
+            };
+            let (mut control, mut audio) = ndms_realtime::connect(
+                ndms_engine::Renderer::prepare(song.document(), 48_000).unwrap(),
+                stamp,
+            );
+            control.play();
+            let mut play = || {
+                let mut block = [[0.; 2]; 128];
+                for _ in 0..256 {
+                    audio.process(&mut block);
+                }
+                block[127][0]
+            };
+            let ctx = test_context();
+            let rect = plot(&frame(&ctx, &song, vec![]).0);
+            let start = rect.center() - egui::vec2(0., 10.);
+            let end = start - egui::vec2(rect.width() * 0.35, 64.);
+            let baseline = play();
+            for events in [
+                vec![Event::PointerMoved(start), button(start, true)],
+                vec![Event::PointerMoved(end)],
+            ] {
+                assert!(frame(&ctx, &song, events).1.is_empty());
+                assert!(
+                    control.preview_effect_parameters(stamp, &take_effect_previews(&ctx, &song))
+                );
+            }
+            let active = play();
+            frame(&ctx, &song, key(egui::Key::Escape, egui::Modifiers::NONE));
+            assert!(control.preview_effect_parameters(stamp, &take_effect_previews(&ctx, &song)));
+            let restored = play();
+            eprintln!("graph kind {kind} input {baseline}, drag {active}, escape {restored}");
+            assert!(baseline > 0.05 && (active - baseline).abs() > 0.05);
+            assert!((restored - baseline).abs() < 1e-4);
+            assert!(frame(&ctx, &song, vec![button(end, false)]).1.is_empty());
+            assert!(!song.can_undo());
+            assert_eq!(&manifest, song.document().manifest());
+        }
+    }
 }
