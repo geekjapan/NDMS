@@ -175,3 +175,161 @@ fn detached_mosaic_import_rejects_invalid_programs_and_overrides() {
         ).is_err());
     }
 }
+
+#[test]
+fn replace_one_mosaic_pad_in_a_drum_or_nested_drum_rack_and_preserve_siblings() {
+    use ndms_racks::Payload;
+    use ndms_session::{Command, DeviceKind, RackEdit};
+
+    let sample = |period: usize| {
+        let audio = Audio {
+            sample_rate: 48_000,
+            frames: (0..4_800)
+                .map(|i| {
+                    let t = (i % period) as f64 / period as f64;
+                    [(std::f64::consts::TAU * t).sin() as f32 * 0.2; 2]
+                })
+                .collect(),
+        };
+        PreparedAudio::stage(Arc::new(audio), 1).unwrap()
+    };
+    let program = "mosaic 1\nfile bundleSample:0\ngroup\nzone f=0 root=60\n";
+    for nested in [false, true] {
+        let mut drum = RackState::empty(RackKind::Drum);
+        for trigger in [36, 37] {
+            drum.chains.push(Chain {
+                trigger,
+                instrument: Child {
+                    kind: 17,
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+        }
+        let (kind, root) = if nested {
+            let mut root = RackState::empty(RackKind::Instrument);
+            root.chains.push(Chain::default());
+            root.chains.push(Chain {
+                instrument: Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                },
+                ..Chain::default()
+            });
+            (3, root)
+        } else {
+            (4, drum)
+        };
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&root.encode().unwrap())
+            .unwrap();
+        let doc = doc.with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1, "instrument":{"kind":kind,"state":state},"midiClips":[{
+                "startBeat":0,"lengthBeats":1,"notes":[{"pitch":36,"start":0,"length":1,"velocity":0.8}]
+            }]}]
+        })).unwrap();
+        let mut session = ProjectSession::new(doc);
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let load = |chain, sample| {
+            let preset =
+                PreparedFactoryMosaicPreset::from_import(program.into(), vec![sample], vec![])
+                    .unwrap();
+            let edit = RackEdit::LoadMosaicPreset { chain, preset };
+            if nested {
+                Command::EditNestedDrumRack {
+                    rack,
+                    outer_chain: 1,
+                    edit,
+                }
+            } else {
+                Command::EditRack { rack, edit }
+            }
+        };
+        let first = sample(96);
+        let other = sample(75);
+        let replacement = sample(108);
+        let before = session.stamp();
+        let original = session.document().manifest().clone();
+        assert!(
+            session
+                .apply(before, &[load(0, first.clone()), load(2, other.clone())])
+                .is_err()
+        );
+        assert_eq!(session.stamp(), before);
+        assert_eq!(session.document().manifest(), &original);
+        session
+            .apply(before, &[load(0, first.clone()), load(1, other.clone())])
+            .unwrap();
+        let render = |doc: &ProjectDocument| {
+            Renderer::prepare(doc, 48_000)
+                .unwrap()
+                .render(2400, 120)
+                .unwrap()
+                .frames
+        };
+        let old = render(session.document());
+        assert!(old.iter().flatten().any(|v| v.abs() > 0.001));
+        assert!(session.document().prepared_audio(first.path()).is_some());
+        assert!(
+            session
+                .apply(before, &[load(0, replacement.clone())])
+                .is_err()
+        );
+        session
+            .apply(session.stamp(), &[load(0, replacement.clone())])
+            .unwrap();
+        let updated = render(session.document());
+        assert_ne!(updated, old);
+        assert!(session.document().prepared_audio(first.path()).is_none());
+        assert!(session.document().prepared_audio(other.path()).is_some());
+        let check = |session: &ProjectSession| {
+            let instrument = &session.document().manifest()["tracks"][0]["instrument"];
+            let table = instrument["mosaicSamples"].as_array().unwrap();
+            assert_eq!(table.len(), 2);
+            for (row, asset) in table.iter().zip([&other, &replacement]) {
+                let path = session
+                    .document()
+                    .resolve_sample(row["sample"].as_str().unwrap())
+                    .unwrap();
+                assert!(std::fs::read(path).unwrap() == std::fs::read(asset.path()).unwrap());
+            }
+            let root = ndms_racks::read_state(
+                session.document(),
+                if nested {
+                    RackKind::Instrument
+                } else {
+                    RackKind::Drum
+                },
+                instrument["state"].as_str(),
+            )
+            .unwrap();
+            let drum = if nested {
+                root.chains[1].instrument.payload.rack().unwrap()
+            } else {
+                &root
+            };
+            for (index, slot) in [(0, 1), (1, 0)] {
+                let state = drum.chains[index].instrument.payload.bytes().unwrap();
+                let program = ndms_instruments::mosaic_program_text(Some(state)).unwrap();
+                let expected = format!("file bundleSample:{slot}");
+                assert!(program.lines().any(|line| line == expected));
+            }
+        };
+        check(&session);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Pads.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        check(&reopened);
+        assert_eq!(render(reopened.document()), updated);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(render(session.document()), old);
+        assert!(session.document().prepared_audio(first.path()).is_some());
+        session.redo(session.stamp()).unwrap();
+        check(&session);
+        assert_eq!(render(session.document()), updated);
+    }
+}

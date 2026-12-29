@@ -193,6 +193,11 @@ pub enum RackEdit {
         program: Option<ndms_instruments::SamplerProgram>,
         values: Vec<(usize, f32)>,
     },
+    #[serde(skip)]
+    LoadMosaicPreset {
+        chain: usize,
+        preset: crate::PreparedFactoryMosaicPreset,
+    },
     EditMosaic {
         chain: usize,
         edit: crate::MosaicEdit,
@@ -527,6 +532,10 @@ pub(crate) fn apply(
             }
             sampler::apply(rack, *chain, *root, program.as_ref(), values)?
         }
+        RackEdit::LoadMosaicPreset { chain, preset } => {
+            reset_slots = preset.install_in_rack(batch, position, rack, *chain)?;
+            true
+        }
         RackEdit::EditMosaic { chain, edit } => {
             let node = device::get(batch, position);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {
@@ -546,7 +555,15 @@ pub(crate) fn apply(
     };
     if changed {
         if let Some(slots) = reset_slots {
+            // A replacement can drop a prepared sample. The batch checks all
+            // remaining references after the shared slot table is remapped.
+            let samples = &device::get(batch, position)["mosaicSamples"];
+            let old_samples: Vec<_> = slots
+                .iter()
+                .filter_map(|&slot| samples[slot]["sample"].as_str().map(str::to_owned))
+                .collect();
             crate::mosaic_authoring::prune_reset_slots(batch, position, &mut root, slots)?;
+            batch.sample_prune_candidates.extend(old_samples);
             batch.state_prune_candidates.extend(
                 device::get(batch, position)["state"]
                     .as_str()

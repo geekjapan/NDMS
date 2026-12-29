@@ -177,16 +177,59 @@ impl PreparedFactoryMosaicPreset {
         &self.overrides
     }
 
+    pub(crate) fn install_in_rack(
+        &self,
+        candidate: &mut Candidate<'_>,
+        position: crate::identity::DevicePosition,
+        rack: &mut RackState,
+        chain: usize,
+    ) -> Result<Option<BTreeSet<usize>>, SessionError> {
+        let node = crate::device::get(candidate, position);
+        if position.kind != DeviceKind::Instrument
+            || (!node["pluginId"].is_null() && node["pluginId"] != "")
+        {
+            return Err(SessionError::InvalidEdit(
+                "expected a native instrument rack",
+            ));
+        }
+        let replaced = self
+            .program
+            .as_ref()
+            .map(|_| rack_reset_slots(rack, chain))
+            .transpose()?;
+        install_chain(
+            candidate,
+            position.track,
+            rack,
+            chain,
+            self.program.as_deref(),
+            &self.samples,
+            &self.overrides,
+        )?;
+        register_samples(candidate, &self.samples);
+        Ok(replaced)
+    }
+
     pub(crate) fn install(
         &self,
         candidate: &mut Candidate<'_>,
         track: TrackId,
         chain: Option<usize>,
     ) -> Result<(), SessionError> {
+        if let Some(chain) = chain {
+            return crate::rack_edit::apply_track_rack(
+                candidate,
+                track,
+                &crate::RackEdit::LoadMosaicPreset {
+                    chain,
+                    preset: self.clone(),
+                },
+            );
+        }
         install_preset(
             candidate,
             track,
-            chain,
+            None,
             self.program.as_deref(),
             &self.samples,
             &self.overrides,
@@ -204,37 +247,14 @@ fn install_preset(
 ) -> Result<(), SessionError> {
     if let Some(chain) = chain {
         let index = candidate.track_index(track)?;
-        let mut document = candidate.document.as_ref().clone();
-        let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
-        let mut rack =
-            rack(&document, instrument).ok_or(SessionError::InvalidEdit("Unknown Mosaic rack"))?;
-        let child = &mut rack
-            .chains
-            .get_mut(chain)
-            .filter(|chain| {
-                chain.instrument.kind == MOSAIC && chain.instrument.plugin_id.is_empty()
-            })
-            .ok_or(SessionError::InvalidEdit(
-                "Chain needs a native Mosaic instrument",
-            ))?
-            .instrument;
-        let shifted = program
-            .map(|source| {
-                let offset = attach(instrument, &mut document, samples)?;
-                shift_slots(source, offset)
-            })
-            .transpose()?;
-        let state = preset_state(child.payload.bytes(), shifted.as_deref(), overrides)?;
-        if shifted.is_some() {
-            Instrument::prepare_with_state(
-                &document,
-                &json!({"kind": MOSAIC, "mosaicSamples": instrument["mosaicSamples"]}),
-                Some(&state),
-                48_000,
-            )?;
-        }
-        child.payload = Payload::Bytes(state);
-        candidate.document = Cow::Owned(document);
+        let mut rack = rack(
+            &candidate.document,
+            &candidate.manifest["tracks"][index]["instrument"],
+        )
+        .ok_or(SessionError::InvalidEdit("Unknown Mosaic rack"))?;
+        install_chain(
+            candidate, index, &mut rack, chain, program, samples, overrides,
+        )?;
         let reference = candidate.stage_tracked_state(&rack.encode()?)?;
         candidate.manifest["tracks"][index]["instrument"]["state"] = json!(reference);
     } else if let Some(program) = program {
@@ -247,23 +267,75 @@ fn install_preset(
         let state = preset_state(old.as_deref(), None, overrides)?;
         store_program(candidate, index, document, &state)?;
     }
+    register_samples(candidate, samples);
+    Ok(())
+}
+
+fn install_chain(
+    candidate: &mut Candidate<'_>,
+    index: usize,
+    rack: &mut RackState,
+    chain: usize,
+    program: Option<&str>,
+    samples: &[PreparedAudio],
+    overrides: &[(&str, f32)],
+) -> Result<(), SessionError> {
+    // All Mosaic children, including nested pads, use the owning track's table.
+    let mut document = candidate.document.as_ref().clone();
+    let instrument = &mut candidate.manifest["tracks"][index]["instrument"];
+    let child = &mut rack
+        .chains
+        .get_mut(chain)
+        .filter(|chain| {
+            matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                && chain.instrument.kind == MOSAIC
+                && chain.instrument.plugin_id.is_empty()
+        })
+        .ok_or(SessionError::InvalidEdit(
+            "Chain needs a native Mosaic instrument",
+        ))?
+        .instrument;
+    let shifted = program
+        .map(|source| {
+            let offset = attach(instrument, &mut document, samples)?;
+            shift_slots(source, offset)
+        })
+        .transpose()?;
+    let state = preset_state(child.payload.bytes(), shifted.as_deref(), overrides)?;
+    if shifted.is_some() {
+        Instrument::prepare_with_state(
+            &document,
+            &json!({"kind": MOSAIC, "mosaicSamples": instrument["mosaicSamples"]}),
+            Some(&state),
+            48_000,
+        )?;
+    }
+    child.payload = Payload::Bytes(state);
+    candidate.document = Cow::Owned(document);
+    Ok(())
+}
+
+fn register_samples(candidate: &mut Candidate<'_>, samples: &[PreparedAudio]) {
     for asset in samples {
         let path = asset.path().to_str().expect("installed sample path");
         candidate.sample_prune_candidates.insert(path.into());
         candidate.prepared_samples.push(asset.clone());
     }
-    Ok(())
 }
 
 fn rack(document: &ndms_project::ProjectDocument, instrument: &Value) -> Option<RackState> {
-    if instrument["kind"].as_i64() != Some(3)
-        || instrument["pluginId"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
+    if instrument["pluginId"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
     {
         return None;
     }
-    ndms_racks::read_state(document, RackKind::Instrument, instrument["state"].as_str()).ok()
+    let kind = match instrument["kind"].as_i64()? {
+        3 => RackKind::Instrument,
+        4 => RackKind::Drum,
+        _ => return None,
+    };
+    ndms_racks::read_state(document, kind, instrument["state"].as_str()).ok()
 }
 
 fn attach(
