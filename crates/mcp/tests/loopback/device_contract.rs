@@ -507,3 +507,78 @@ fn eq8_band_profile_preserves_unset_fields_and_undo_covers_text_and_raw() {
         assert_eq!(state["spectrumValid"], false);
     });
 }
+
+#[test]
+fn auto_shift_follow_displays_the_effective_scale_without_rewriting_imported_values() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "tracks":[
+            {"type":0,"devices":[
+                {"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.36,0,0.5,1],"extra":"keep"},
+                {"builtinKind":10,"sidechainSource":2,"params":[0,0.25,1,0.15,0.5,1,0.36,0,0.5,1]},
+                {"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.36,0,0.5,0]}
+            ]},
+            {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[5,1]}]},
+            {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[2,3]}]}
+        ]}))
+        .unwrap();
+    let original = document.manifest().clone();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let mut server = McpServer::start(0).unwrap();
+    let device = |index: usize| json!({"track":track,"chain":"audio","index":index});
+    owner(&mut server, &mut session, |client| {
+        for (index, summary) in ["F Minor", "D Custom", "C Major"].into_iter().enumerate() {
+            let read = result(&client.tool(
+                "get_device_state",
+                json!({"device":device(index),"text":[0,1,2],"raw":true}),
+                None,
+            ));
+            assert!(
+                read["summary"].as_str().unwrap().starts_with(summary),
+                "expected {summary}, got {}",
+                read["summary"]
+            );
+            assert_eq!(read["summary"], read["texts"]["0"]);
+            assert_eq!(read["reading"], "");
+            assert_eq!(read["texts"]["1"], "");
+            assert!(
+                read["texts"]["2"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Follow Scale")
+            );
+            assert_eq!(read["parameters"][0]["value"], 0.0);
+            assert_eq!(read["parameters"][1]["value"], 0.25);
+            assert_eq!(read["parameters"][17]["value"], 0.0);
+        }
+    });
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &original);
+    owner(&mut server, &mut session, |client| {
+        let edit = result(&client.tool(
+            "set_device_params",
+            json!({"device":device(0),"raw":[{"index":2,"value":0.75}]}),
+            None,
+        ));
+        assert!(edit["summary"].as_str().unwrap().starts_with("F Minor"));
+        assert_eq!(edit["parameters"][0]["value"], 0.0);
+        assert_eq!(edit["parameters"][2]["value"], 0.75);
+        let read = || {
+            result(&client.tool(
+                "get_device_state",
+                json!({"device":device(0),"raw":true}),
+                None,
+            ))
+        };
+        assert_eq!(read(), edit);
+        result(&client.tool("undo", json!({}), None));
+        let undone = read();
+        assert!(undone["summary"].as_str().unwrap().starts_with("F Minor"));
+        assert_eq!(undone["parameters"][2]["value"], 1.0);
+        result(&client.tool("redo", json!({}), None));
+        assert_eq!(read(), edit);
+        result(&client.tool("undo", json!({}), None));
+    });
+    assert_eq!(session.document().manifest(), &original);
+}
