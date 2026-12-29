@@ -238,7 +238,12 @@ impl Editor {
         });
     }
 
-    fn quantize_notes(&self, clips: &ClipSet<'_>, selected_only: bool, out: &mut Vec<Command>) {
+    pub(in crate::editor) fn quantize_notes(
+        &self,
+        clips: &ClipSet<'_>,
+        selected_only: bool,
+        out: &mut Vec<Command>,
+    ) {
         let prefs = self.clip_panel;
         let step = STEPS[prefs.quantize_step.min(STEPS.len() - 1)].0
             * if prefs.quantize_triplet { 2. / 3. } else { 1. };

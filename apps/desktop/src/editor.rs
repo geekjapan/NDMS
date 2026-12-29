@@ -26,6 +26,7 @@ mod velocity;
 mod velocity_wheel;
 pub(crate) mod warp;
 
+use crate::settings::editor_keys::{self, Scope};
 use std::collections::BTreeSet;
 
 use clip_set::{ClipSet, MultiClip};
@@ -44,8 +45,7 @@ use ndms_session::{ClipAdsr, ClipId, ClipLoop, Command, NoteId, ProjectSession, 
 use serde_json::Value;
 
 use crate::arrangement::{
-    Arrangement, Selection, audio_split_supported, clip_document, clip_id, delete_pressed,
-    midi_loop,
+    Arrangement, Selection, audio_split_supported, clip_document, clip_id, midi_loop,
 };
 use crate::edit_grid::{EditGrid, GridSettings, GridTarget, PhraseBars};
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
@@ -158,6 +158,7 @@ pub(crate) struct Editor {
     clip_mode_target: Option<ClipId>,
     generation: Option<u64>,
     palette_transform: Option<(Stamp, ClipId, &'static str)>,
+    fit_notes: Option<(Stamp, ClipId)>,
 }
 
 struct RollView {
@@ -337,6 +338,13 @@ impl Editor {
         if self.note_copy.take().is_some() {
             self.duplicate_feedback = Some(DUPLICATE_UNCONFIRMED);
         }
+    }
+
+    pub(crate) fn toggle_floating(&mut self, ctx: &Context) {
+        self.floating = !self.floating;
+        self.cancel_gestures();
+        audio_view::publish_editor_preview(ctx, None);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     pub(crate) fn set_lilt_models(&mut self, models: Option<crate::analysis::LiltModels>) {
@@ -1242,9 +1250,10 @@ impl Editor {
         if keyboard && !self.dragging_notes() && self.note_press.is_none() && !self.tools.active() {
             self.tools.shortcuts(ui);
         }
-        let mut fit_notes = keyboard
-            && ui.memory(|m| m.has_focus(grid_id))
-            && shortcut_pressed(ui, Modifiers::SHIFT, Key::F);
+        let mut fit_notes = self.fit_notes.take() == Some((target.session.stamp(), target.id))
+            || keyboard
+                && ui.memory(|m| m.has_focus(grid_id))
+                && shortcut_pressed(ui, Modifiers::SHIFT, Key::F);
         let mut requested_fold = folded;
         let mut add_note = false;
         let mut duplicate = false;
@@ -1363,7 +1372,8 @@ impl Editor {
         let fold_shortcut = !self.dragging_notes()
             && !self.tools.active()
             && ui.memory(|memory| memory.has_focus(ui.id().with("piano-roll-grid")))
-            && ui.input_mut(|input| input.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F));
+            && keyboard
+            && shortcut_pressed(ui, Modifiers::ALT | Modifiers::SHIFT, Key::F);
         if fold_shortcut {
             requested_fold = !folded;
         }
@@ -1570,20 +1580,18 @@ impl Editor {
         grid.scroll = grid.clamp_scroll(grid.scroll);
         if fit_notes && !self.dragging_notes() && !self.tools.active() {
             let rows = clips
-                .clips
-                .iter()
-                .filter(|c| !c.hidden)
-                .flat_map(|c| c.notes)
-                .map(|n| pitches.near(n.pitch as u8));
-            if let Some((first, last)) = rows
-                .map(|r| (r, r))
-                .reduce(|(a, b), (r, _)| (a.min(r), b.max(r)))
-            {
-                let count = (last - first + 1) as f32;
-                grid.row_height =
-                    (canvas.height() / (count + 2.)).clamp(MIN_PITCH_ROW, MAX_PITCH_ROW);
-                grid.scroll = grid
-                    .clamp_scroll(first as f32 + (count - canvas.height() / grid.row_height) * 0.5);
+                .pitch_notes()
+                .map(|note| pitches.near(note.pitch as u8));
+            let extremes = rows.fold(None, |range: Option<(usize, usize)>, row| {
+                Some(range.map_or((row, row), |(lo, hi)| (lo.min(row), hi.max(row))))
+            });
+            if let Some((lo, hi)) = extremes {
+                let height = if pad_rows.is_some() {
+                    PITCH_ROW
+                } else {
+                    canvas.height() / (hi - lo + 3) as f32
+                };
+                grid.zoom_rows(height, (lo + hi + 1) as f32 * 0.5, canvas.center().y);
                 self.pitch_row = Some(grid.row_height);
                 self.set_pitch_scroll(grid, grid.scroll);
             }
@@ -2475,7 +2483,7 @@ impl Editor {
             }
             if let Some(note) = self.note {
                 let original = &notes[self.note_index];
-                if delete_pressed(ui) {
+                if shortcut_pressed(ui, Modifiers::NONE, Key::Backspace) {
                     out.extend(
                         self.selected_notes
                             .iter()
@@ -4130,7 +4138,34 @@ fn roll_arrow(ui: &Ui, modifiers: Modifiers, key: Key) -> bool {
 }
 
 fn take_key(ui: &Ui, pattern: Modifiers, key: Key, repeats: bool) -> bool {
-    ui.input_mut(|input| take_key_input(input, pattern, key, repeats))
+    take_editor_key(ui.ctx(), Scope::Roll, pattern, key, repeats)
+}
+
+fn take_editor_key(
+    ctx: &Context,
+    scope: Scope,
+    pattern: Modifiers,
+    key: Key,
+    repeats: bool,
+) -> bool {
+    let bindings = editor_keys::bindings(ctx, scope, pattern, key);
+    if matches!(
+        key,
+        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+    ) && ctx.input(|input| input.key_pressed(key))
+    {
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    ctx.input_mut(|input| {
+        if !editor_keys::accept_input(input) {
+            return false;
+        }
+        let mut found = false;
+        for binding in bindings.into_iter().flatten() {
+            found |= take_key_input(input, binding.modifiers, binding.logical_key, repeats);
+        }
+        found
+    })
 }
 
 fn take_key_input(

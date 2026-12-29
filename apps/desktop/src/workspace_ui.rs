@@ -128,7 +128,7 @@ impl Desktop {
                     + detail::Tab::MIN_HEIGHT
     }
 
-    fn can_maximize_clip(&self) -> bool {
+    pub(crate) fn can_maximize_clip(&self) -> bool {
         self.view == View::Arrangement
             && self.editor_visible
             && !self.devices_detail_visible
@@ -196,6 +196,8 @@ impl Desktop {
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
+        detached_keys::set_palette_keys(ctx, &self.settings.current);
+        crate::settings::editor_keys::install(ctx, &self.settings.current);
         documentation::set_language(ctx, &self.settings.preview().translation());
         let anchor = self.assistant.manual_anchor();
         if !self.assistant_visible()
@@ -533,7 +535,7 @@ impl Desktop {
         menu(
             ui,
             tr("Import audio…"),
-            "",
+            &self.settings.current.label(ctx, Shortcut::ImportAudio),
             self.workspace.is_some() && !self.show_welcome,
             Action::ImportAudio,
             actions,
@@ -578,7 +580,7 @@ impl Desktop {
         menu(
             ui,
             tr("Save version as…"),
-            "",
+            &self.settings.current.label(ctx, Shortcut::SaveVersion),
             self.workspace.is_some()
                 && !self.show_welcome
                 && self.settings.current.record_version_history,
@@ -588,7 +590,7 @@ impl Desktop {
         menu(
             ui,
             tr("Version history…"),
-            "",
+            &self.settings.current.label(ctx, Shortcut::History),
             self.path().is_some(),
             Action::History,
             actions,
@@ -1260,6 +1262,9 @@ impl Desktop {
                 workspace
                     .arrangement
                     .set_sections_visible(self.settings.current.arrangement_show_sections);
+                workspace.arrangement.show_overview =
+                    self.settings.current.arrangement_show_overview;
+                workspace.arrangement.clip_names = self.settings.current.arrangement_clip_names;
                 workspace.arrangement.grid_settings = self.settings.current.arrangement_grid;
                 workspace.arrangement.phrase_bars = self.settings.preview().phrase_bars;
                 workspace.arrangement.track_headers =
@@ -2015,8 +2020,9 @@ impl Desktop {
             && editing
             && detached_keys::edits(ctx, window_shortcuts, &mut window_actions)
             && workspace.editor.grid_available
+            && let Some(prefs) = window_shortcuts
         {
-            ctx.input_mut(|input| workspace.editor.grid_settings.shortcut(input));
+            ctx.input_mut(|input| workspace.editor.grid_settings.shortcut(input, prefs));
         }
         if can_toggle_devices {
             self.settings.current.detached_clip_show_devices = show_devices;
@@ -2366,7 +2372,11 @@ impl Desktop {
     }
 
     fn detached_palette_shortcut(&self, ctx: &Context, ime: bool) -> bool {
-        !ime && self.detached_palette_available() && crate::palette::shortcut(ctx)
+        !ime && self.detached_palette_available()
+            && crate::palette::shortcut(
+                ctx,
+                self.settings.current.bindings(Shortcut::CommandPalette),
+            )
     }
 
     fn detached_palette_available(&self) -> bool {
@@ -2425,7 +2435,13 @@ impl Desktop {
             |ctx, before_contents| {
                 if before_contents {
                     ime = detached_keys::ime_for_frame(ctx);
-                    if !ime && palette_available && crate::palette::shortcut(ctx) {
+                    if !ime
+                        && palette_available
+                        && crate::palette::shortcut(
+                            ctx,
+                            self.settings.current.bindings(Shortcut::CommandPalette),
+                        )
+                    {
                         toggle = Some(ctx.memory(|memory| memory.focused()));
                     }
                     detached_keys::transport(

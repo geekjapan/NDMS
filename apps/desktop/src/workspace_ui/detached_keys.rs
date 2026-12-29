@@ -83,8 +83,20 @@ fn ime_id(viewport: egui::ViewportId) -> Id {
     Id::new(("ndms.detached-ime", viewport))
 }
 
+pub(super) fn set_palette_keys(ctx: &Context, prefs: &Preferences) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            Id::new("modular-palette-keys"),
+            prefs.bindings(Shortcut::CommandPalette),
+        )
+    });
+}
+
 pub(crate) fn palette_shortcut(ctx: &Context) -> bool {
-    !ime_for_frame(ctx) && crate::palette::shortcut(ctx)
+    let keys = ctx
+        .data(|data| data.get_temp(Id::new("modular-palette-keys")))
+        .unwrap_or_else(|| Preferences::default().bindings(Shortcut::CommandPalette));
+    !ime_for_frame(ctx) && crate::palette::shortcut(ctx, keys)
 }
 
 pub(super) fn ime_for_frame(ctx: &Context) -> bool {

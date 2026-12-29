@@ -2701,3 +2701,49 @@ fn shapes_command_targets_a_shift_drag_even_when_it_contains_no_points() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &inserted);
 }
+
+#[test]
+fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
+    let initial = json!([
+        {"beat": 0.0, "value": 0.2, "curve": 0.35},
+        {"beat": 1.0, "value": 0.35, "curve": -0.6},
+        {"beat": 4.0, "value": 0.8, "curve": 0.0}
+    ]);
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000, "volumeEnvelope": initial
+    }));
+    let authored = |session: &ProjectSession| {
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"].clone()
+    };
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let pointer = line[0].lerp(*line.last().unwrap(), 0.4) + vec2(0.0, 30.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![
+            Event::PointerMoved(pointer),
+            button(pointer, true),
+            button(pointer, false),
+        ],
+    );
+
+    let chord = egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7);
+    let prefs = serde_json::from_value(json!({
+        "shortcuts": {"envelope.moveUpFine": chord}
+    }))
+    .unwrap();
+    crate::settings::editor_keys::install(&view.ctx, &prefs);
+    let mut keys = |key, mods| view.draw(&session, 0, 0.0, vec![envelope_key(key, mods)]).1;
+    assert!(keys(Key::A, Modifiers::COMMAND).is_empty());
+    assert!(keys(Key::ArrowUp, Modifiers::SHIFT).is_empty());
+    let fine = keys(Key::F7, Modifiers::NONE);
+    assert_eq!(fine.len(), 1);
+    session.apply(session.stamp(), &fine).unwrap();
+    assert!((authored(&session)[0]["value"].as_f64().unwrap() - 0.205).abs() < 1e-6);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(authored(&session), initial);
+}

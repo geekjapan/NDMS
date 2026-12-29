@@ -2,9 +2,22 @@
 // Grid settings and resolution follow Nota SnapGrid.cs and PhraseLines.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{self, Key, Modifiers, Ui};
+use crate::settings::{
+    Preferences, Shortcut,
+    Shortcut::{GridAdaptive, GridNarrower, GridSnap, GridTriplets, GridWider},
+};
+use eframe::egui::{self, Ui};
+
 use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
 use serde::{Deserialize, Serialize};
+
+pub(crate) const GRID_KEYS: [Shortcut; 5] = [
+    GridNarrower,
+    GridWider,
+    GridTriplets,
+    GridSnap,
+    GridAdaptive,
+];
 
 use crate::theme::MUTED;
 
@@ -168,6 +181,29 @@ impl GridSettings {
     }
 
     pub(crate) fn menu(&mut self, ui: &mut Ui, dotted: bool) {
+        self.menu_steps(ui, dotted);
+        if ui
+            .selectable_label(self.feel == Feel::Triplet, "Triplets")
+            .clicked()
+        {
+            self.apply(GridTriplets);
+            ui.close();
+        }
+        if ui.checkbox(&mut self.snap, "Snap to grid").changed() {
+            ui.close();
+        }
+    }
+
+    pub(crate) fn checked(self, id: Shortcut) -> Option<bool> {
+        match id {
+            GridSnap => Some(self.snap),
+            GridTriplets => Some(self.feel == Feel::Triplet),
+            GridAdaptive => Some(self.auto),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn menu_steps(&mut self, ui: &mut Ui, dotted: bool) {
         for (density, label) in Density::ALL.into_iter().zip(["Narrow", "Medium", "Wide"]) {
             if ui
                 .selectable_label(
@@ -198,16 +234,12 @@ impl GridSettings {
             }
         }
         ui.separator();
-        for (feel, label) in [(Feel::Triplet, "Triplets"), (Feel::Dotted, "Dotted")]
-            .into_iter()
-            .take(if dotted { 2 } else { 1 })
+        if dotted
+            && ui
+                .selectable_label(self.feel == Feel::Dotted, "Dotted")
+                .clicked()
         {
-            if ui.selectable_label(self.feel == feel, label).clicked() {
-                self.toggle_feel(feel);
-                ui.close();
-            }
-        }
-        if ui.checkbox(&mut self.snap, "Snap to grid").changed() {
+            self.toggle_feel(Feel::Dotted);
             ui.close();
         }
     }
@@ -220,21 +252,22 @@ impl GridSettings {
         };
     }
 
-    pub(crate) fn shortcut(&mut self, input: &mut egui::InputState) {
-        if input.consume_key(Modifiers::COMMAND, Key::Num1) {
-            self.adjust(-1);
+    pub(crate) fn shortcut(&mut self, input: &mut egui::InputState, prefs: &Preferences) {
+        for id in GRID_KEYS {
+            if prefs.consume(input, id) {
+                self.apply(id);
+            }
         }
-        if input.consume_key(Modifiers::COMMAND, Key::Num2) {
-            self.adjust(1);
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::Num3) {
-            self.toggle_feel(Feel::Triplet);
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::Num4) {
-            self.snap = !self.snap;
-        }
-        if input.consume_key(Modifiers::COMMAND, Key::Num5) {
-            self.auto = !self.auto;
+    }
+
+    pub(crate) fn apply(&mut self, id: Shortcut) {
+        match id {
+            GridNarrower => self.adjust(-1),
+            GridWider => self.adjust(1),
+            GridTriplets => self.toggle_feel(Feel::Triplet),
+            GridSnap => self.snap = !self.snap,
+            GridAdaptive => self.auto = !self.auto,
+            _ => unreachable!(),
         }
     }
 

@@ -421,6 +421,7 @@ enum Action {
     OpenClipEditor,
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
+    ClipEdit(ndms_session::Stamp, arrangement::ClipEdit),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
@@ -468,13 +469,16 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
-    OpenPaletteSettings(palette::SettingsPage, egui::ViewportId),
-    ShowWorkspaceView(View),
-    RunPaletteCommand(
-        palette::StandardCommand,
+    Grid(edit_grid::GridTarget, settings::Shortcut),
+    WindowCommand(settings::Shortcut),
+    RollCommand(
         ndms_session::Stamp,
-        egui::ViewportId,
+        ndms_session::ClipId,
+        settings::Shortcut,
     ),
+    OpenPaletteSettings(settings::Page, egui::ViewportId),
+    ShowWorkspaceView(View),
+    RunPaletteCommand(settings::Shortcut, ndms_session::Stamp, egui::ViewportId),
     ImportCustomDevice,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
@@ -689,6 +693,7 @@ struct Desktop {
     palette_host: egui::ViewportId,
     palette_return_focus: Option<egui::Id>,
     palette_undo: Option<palette::UndoNotice>,
+    palette_kit: Option<palette::PendingKit>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -920,6 +925,7 @@ impl Desktop {
             palette_host: egui::ViewportId::ROOT,
             palette_return_focus: None,
             palette_undo: None,
+            palette_kit: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -3144,6 +3150,7 @@ impl Desktop {
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
                     | Action::PasteBounced(..)
+                    | Action::ClipEdit(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
@@ -3462,6 +3469,27 @@ impl Desktop {
                 }
             }
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
+            Action::ClipEdit(stamp, edit) => {
+                if !self.arrangement_visible() || self.recording.busy() {
+                    return;
+                }
+                let Some(workspace) = &mut self.workspace else {
+                    return;
+                };
+                if workspace.session.stamp() != stamp {
+                    return;
+                }
+                match workspace.arrangement.edit_selection(
+                    &workspace.session,
+                    &workspace.song,
+                    self.playback.beat,
+                    edit,
+                ) {
+                    Ok(commands) if commands.is_empty() => ctx.request_repaint(),
+                    Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
+                    Err(reason) => self.status(reason),
+                }
+            }
             Action::ClipClipboard(action) => {
                 let Some(workspace) = &mut self.workspace else {
                     return;
@@ -3647,6 +3675,32 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
+            Action::Grid(target, id) => self.settings.current.grid_mut(target).apply(id),
+            Action::WindowCommand(id) => self.window_command(id, ctx),
+            Action::RollCommand(stamp, clip, id) => {
+                if self.recording.busy() || self.view != View::Arrangement {
+                    return;
+                }
+                let Some(ws) = &mut self.workspace else {
+                    return;
+                };
+                let Some(selection) = ws.arrangement.selection else {
+                    return;
+                };
+                if ws.session.stamp() != stamp
+                    || editor::Editor::palette_target(&ws.session, &ws.song, Some(selection))
+                        != Some(clip)
+                {
+                    return;
+                }
+                match ws.editor.roll_command(&ws.session, &ws.song, selection, id) {
+                    Ok(commands) if commands.is_empty() => {
+                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx)
+                    }
+                    Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
+                    Err(reason) => self.status(reason),
+                }
+            }
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
             Action::MoveSession(step) => self.move_session_selection(step, ctx),
@@ -4742,8 +4796,10 @@ impl Desktop {
         {
             workspace.arrangement.select_added_track(track);
             self.show_devices_detail();
+            self.finish_palette_kit(ctx, previous, track);
         }
         if let Err(error) = import {
+            self.palette_kit = None;
             self.error("Could not import audio or apply a library action", error);
         }
     }
@@ -5460,7 +5516,12 @@ impl Desktop {
         }
         if self.palette_host_available(ctx.viewport_id())
             && !egui::Popup::is_any_open(ctx)
-            && palette::shortcut(ctx)
+            && palette::shortcut(
+                ctx,
+                self.settings
+                    .current
+                    .bindings(settings::Shortcut::CommandPalette),
+            )
         {
             actions.push(Action::TogglePalette);
             return;
@@ -5477,6 +5538,13 @@ impl Desktop {
             return;
         }
         if self.palette.is_some() {
+            return;
+        }
+        if !ctx.input(|input| {
+            input.focused
+                && input.viewport().minimized != Some(true)
+                && !input.events.contains(&Event::WindowFocused(false))
+        }) {
             return;
         }
         self.app_menu_shortcut(ctx);
@@ -5517,6 +5585,36 @@ impl Desktop {
                 .is_some_and(|workspace| workspace.arrangement.headers_focused(ctx));
         if !self.show_welcome && !popup_open && text_active.is_none() {
             self.device_editor.capture_patch_shortcuts(ctx);
+        }
+        let clip_focused = arrangement_visible
+            && !popup_open
+            && text_active.is_none()
+            && !self.exit_approved
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.arrangement.clip_edit_focused(ctx));
+        let clip_key = if clip_focused {
+            shortcuts.focused_clip_key(
+                ctx,
+                self.workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.arrangement.has_clip_or_range_selection()),
+            )
+        } else if self.view == View::Session
+            && !self.show_welcome
+            && !popup_open
+            && text_active.is_none()
+            && ctx.input_mut(|input| shortcuts.consume(input, EditCopyAcross))
+        {
+            Some(EditCopyAcross)
+        } else {
+            None
+        };
+        if let Some(id) = clip_key
+            && let Ok(action) = self.command_action(id, ctx, ctx.viewport_id())
+        {
+            actions.push(action);
         }
         if self.scripts_visible && !self.show_welcome && !popup_open {
             if text_active.is_none() {
@@ -5731,6 +5829,31 @@ impl Desktop {
         if let Some(popup) = rename_popup {
             egui::Popup::close_id(ctx, popup);
         }
+        if !popup_open && !self.show_welcome && text_active.is_none() && !self.exit_approved {
+            let triggered = ctx.input_mut(|input| {
+                if !input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }) {
+                    return None;
+                }
+                palette::commands::CATALOG.iter().find_map(|&(id, ..)| {
+                    (id.uses_command_key() && self.settings.current.consume(input, id))
+                        .then_some(id)
+                })
+            });
+            if let Some(id) = triggered
+                && let Ok(action) = self.command_action(id, ctx, ctx.viewport_id())
+            {
+                actions.push(action);
+            }
+        }
         if !popup_open
             && !self.show_welcome
             && text_active.is_none()
@@ -5738,9 +5861,16 @@ impl Desktop {
         {
             ctx.input_mut(|input| {
                 if input.focused {
-                    self.settings.current.grid_mut(target).shortcut(input);
+                    for id in edit_grid::GRID_KEYS {
+                        if self.settings.current.consume(input, id) {
+                            self.settings.current.grid_mut(target).apply(id);
+                        }
+                    }
                 }
             });
+        }
+        if clip_focused {
+            ctx.input_mut(|input| self.settings.current.discard_replaced_clip_keys(input));
         }
         if actions.len() > prior_actions
             && let Some(id) = text_active

@@ -257,6 +257,13 @@ impl<'a> ClipSet<'a> {
             .find_map(|clip| clip.note(clip.ids.binary_search(&id).ok()?))
     }
 
+    fn unlocked_notes(&self) -> impl Iterator<Item = RollNote<'a>> {
+        self.clips
+            .iter()
+            .filter(|clip| !clip.locked)
+            .flat_map(|clip| (0..clip.notes.len()).filter_map(move |index| clip.note(index)))
+    }
+
     pub(super) fn unique_notes(
         notes: impl IntoIterator<Item = RollNote<'a>>,
     ) -> impl Iterator<Item = RollNote<'a>> {
@@ -1480,7 +1487,7 @@ impl Editor {
             }
             return;
         };
-        if delete_pressed(ui) {
+        if shortcut_pressed(ui, Modifiers::NONE, Key::Backspace) {
             out.extend(
                 members
                     .iter()
@@ -1869,5 +1876,85 @@ impl Editor {
         for clip in &clips.clips {
             generate.paint_clip(painter, grid, clips, *clip);
         }
+    }
+}
+
+impl Editor {
+    pub(crate) fn has_note_selection(&self) -> bool {
+        !self.selected_notes.is_empty()
+    }
+
+    pub(crate) fn has_out_of_scale_notes(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        selection: Option<Selection>,
+    ) -> bool {
+        self.scale.enabled
+            && selection
+                .and_then(|selection| SelectedClip::resolve(session, song, selection))
+                .and_then(|target| ClipSet::new(target, self))
+                .is_some_and(|clips| {
+                    clips
+                        .unlocked_notes()
+                        .any(|member| !self.scale.contains(member.note.pitch as i32))
+                })
+    }
+
+    pub(crate) fn roll_command(
+        &mut self,
+        session: &ProjectSession,
+        song: &Song,
+        selection: Selection,
+        id: crate::settings::Shortcut,
+    ) -> Result<Vec<Command>, &'static str> {
+        use crate::settings::Shortcut::*;
+        if self.dragging_notes() || self.tools.active() || self.tools.generate.active() {
+            return Err("Finish the current note edit first.");
+        }
+        let target = SelectedClip::resolve(session, song, selection).ok_or("Select a MIDI clip")?;
+        let clips = ClipSet::new(target, self).ok_or("Select a MIDI clip")?;
+        let mut edits = Vec::new();
+        match id {
+            RollFitNotes => self.fit_notes = Some((session.stamp(), target.id)),
+            RollFold => edits.push(Command::SetPianoFold {
+                track: target.track.id,
+                on: target.track_data["pianoFold"] != true,
+            }),
+            RollQuantize => {
+                self.quantize_notes(&clips, true, &mut edits);
+                if edits.is_empty() {
+                    return Err("No selected notes need quantizing.");
+                }
+            }
+            RollRemoveOutOfScale => {
+                edits.extend(
+                    ClipSet::unique_notes(clips.unlocked_notes())
+                        .filter(|member| !self.scale.contains(member.note.pitch as i32))
+                        .map(|member| Command::DeleteNote { note: member.id }),
+                );
+                if edits.is_empty() {
+                    return Err("No editable notes outside the active scale.");
+                }
+                self.clear_notes();
+            }
+            RollOctaveUp | RollOctaveDown => {
+                let delta = if id == RollOctaveUp { 12 } else { -12 };
+                for member in ClipSet::unique_notes(clips.unlocked_notes()) {
+                    let pitch = (member.note.pitch as i16 + delta).clamp(0, 127) as u8;
+                    if member.note.pitch as u8 != pitch {
+                        edits.push(Command::SetNotePitch {
+                            note: member.id,
+                            pitch,
+                        });
+                    }
+                }
+                if edits.is_empty() {
+                    return Err("No unlocked notes can be transposed.");
+                }
+            }
+            _ => return Err("Select a piano roll command."),
+        }
+        Ok(edits)
     }
 }

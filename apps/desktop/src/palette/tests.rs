@@ -4,8 +4,24 @@ use super::*;
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
+mod commands;
 mod replacement;
 mod session;
+
+#[derive(Default)]
+struct Storage(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for Storage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn flush(&mut self) {}
+}
 
 fn desktop(ctx: &Context) -> Desktop {
     theme::install_offscreen(ctx, false);
@@ -147,7 +163,7 @@ fn search_opens_existing_randomize_controls_only_for_the_selected_midi_clip() {
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(matches!(
         actions.as_slice(),
-        [Action::OpenPaletteTransform(_, _, "Randomize")]
+        [Action::RunPaletteCommand(Shortcut::RollRandomize, ..)]
     ));
     for action in actions {
         app.dispatch(action, &ctx);
@@ -614,9 +630,7 @@ fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
     );
     assert!(!node(&nodes, "Fade at splits   ·   Arrangement").is_disabled());
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
-    assert!(
-        matches!(actions.as_slice(), [Action::PanelCommands(_, commands)] if commands.len() == 2)
-    );
+    assert_eq!(actions.len(), 1);
     for action in actions {
         app.dispatch(action, &ctx);
     }
@@ -891,21 +905,6 @@ fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
 fn f1880_palette_user_preset_usage_ranks_browser_hits_and_restores_recent() {
     use crate::browser::device_drop::{Request, Source, Target};
     use ndms_session::{Command, DeviceKind, preset};
-
-    #[derive(Default)]
-    struct Storage(std::collections::HashMap<String, String>);
-
-    impl eframe::Storage for Storage {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-
-        fn flush(&mut self) {}
-    }
 
     let ctx = Context::default();
     let mut app = desktop(&ctx);

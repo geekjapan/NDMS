@@ -8,8 +8,10 @@ use std::{
 };
 
 mod appearance;
+mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 mod connections;
+pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
@@ -36,6 +38,8 @@ pub enum Shortcut {
     SaveVersionWithNote,
     Export,
     Quit,
+    #[serde(rename = "view.palette")]
+    CommandPalette,
     #[serde(rename = "view.openMenu")]
     OpenMenu,
     #[serde(rename = "view.fullscreen")]
@@ -125,6 +129,276 @@ pub enum Shortcut {
     SessionSelectLeft,
     #[serde(rename = "session.selectRight")]
     SessionSelectRight,
+    #[serde(rename = "file.saveVersionAs")]
+    SaveVersion,
+    #[serde(rename = "file.import")]
+    ImportAudio,
+    #[serde(rename = "view.arrangement")]
+    ShowArrangement,
+    #[serde(rename = "view.session")]
+    ShowSession,
+    #[serde(rename = "view.modular")]
+    ShowModular,
+    #[serde(rename = "view.mixer")]
+    ShowMixer,
+    #[serde(rename = "view.mixerFloat")]
+    FloatMixer,
+    #[serde(rename = "view.midiRoutes")]
+    MidiRoutes,
+    #[serde(rename = "view.connectPhone")]
+    ConnectPhone,
+    #[serde(rename = "view.articulationMaps")]
+    ArticulationMaps,
+    #[serde(rename = "view.toggleBrowser")]
+    ToggleBrowser,
+    #[serde(rename = "view.toggleDetail")]
+    ToggleDetail,
+    #[serde(rename = "view.showDevices")]
+    ShowDevices,
+    #[serde(rename = "view.toggleMeterTrack")]
+    ToggleMeterTrack,
+    #[serde(rename = "view.follow")]
+    Follow,
+    #[serde(rename = "view.headersRight")]
+    HeadersRight,
+    #[serde(rename = "view.history")]
+    History,
+    #[serde(rename = "view.menuBar")]
+    MenuBar,
+    #[serde(rename = "transport.armOnSelect")]
+    ArmOnSelect,
+    #[serde(rename = "transport.tempoDown")]
+    TempoDown,
+    #[serde(rename = "transport.tempoUp")]
+    TempoUp,
+    #[serde(rename = "track.newInstrument")]
+    NewInstrument,
+    #[serde(rename = "track.newAudio")]
+    NewAudio,
+    #[serde(rename = "track.newReturn")]
+    NewReturn,
+    #[serde(rename = "session.launchScene")]
+    LaunchScene,
+    #[serde(rename = "session.stopAll")]
+    StopAll,
+    #[serde(rename = "session.insertScene")]
+    InsertScene,
+    #[serde(rename = "session.toggleSlot")]
+    ToggleSlot,
+    #[serde(rename = "session.stopTrack")]
+    StopTrack,
+    #[serde(rename = "prefs.open")]
+    SettingsOpen,
+    #[serde(rename = "prefs.audio")]
+    AudioSettings,
+    #[serde(rename = "prefs.inputs")]
+    InputSettings,
+    #[serde(rename = "prefs.midi")]
+    MidiSettings,
+    #[serde(rename = "prefs.gamepads")]
+    GamepadSettings,
+    #[serde(rename = "prefs.remote")]
+    RemoteSettings,
+    #[serde(rename = "prefs.mcp")]
+    McpSettings,
+    #[serde(rename = "prefs.assistant")]
+    AssistantSettings,
+    #[serde(rename = "prefs.plugins")]
+    PluginSettings,
+    #[serde(rename = "prefs.downloads")]
+    Downloads,
+    #[serde(rename = "prefs.library")]
+    LibrarySettings,
+    #[serde(rename = "prefs.appearance")]
+    AppearanceSettings,
+    #[serde(rename = "prefs.layout")]
+    LayoutSettings,
+    #[serde(rename = "prefs.graphics")]
+    GraphicsSettings,
+    #[serde(rename = "prefs.language")]
+    LanguageSettings,
+    #[serde(rename = "prefs.editing")]
+    EditingSettings,
+    #[serde(rename = "prefs.shortcuts")]
+    KeySettings,
+    #[serde(rename = "prefs.updates")]
+    UpdateSettings,
+    #[serde(rename = "help.docs")]
+    Documentation,
+    #[serde(rename = "help.whatsNew")]
+    WhatsNew,
+    #[serde(rename = "help.checkUpdates")]
+    CheckUpdates,
+    #[serde(rename = "help.about")]
+    About,
+    #[serde(rename = "view.toggleOverview")]
+    ToggleOverview,
+    #[serde(rename = "view.clipNames")]
+    ClipNames,
+    #[serde(rename = "grid.narrower")]
+    GridNarrower,
+    #[serde(rename = "grid.wider")]
+    GridWider,
+    #[serde(rename = "grid.triplets")]
+    GridTriplets,
+    #[serde(rename = "grid.snap")]
+    GridSnap,
+    #[serde(rename = "grid.adaptive")]
+    GridAdaptive,
+    #[serde(rename = "view.toggleSections")]
+    ToggleSections,
+    #[serde(rename = "edit.lockEnvelopes")]
+    LockEnvelopes,
+    #[serde(rename = "edit.resetSectionName")]
+    ResetSection,
+    #[serde(rename = "edit.moveSectionEarlier")]
+    EarlierSection,
+    #[serde(rename = "edit.moveSectionLater")]
+    LaterSection,
+    #[serde(rename = "edit.duplicateSectionWithContent")]
+    DuplicateSection,
+    #[serde(rename = "edit.deleteSectionWithContent")]
+    DeleteSection,
+    #[serde(rename = "transport.tapTempo")]
+    TapTempo,
+    #[serde(rename = "roll.trackMode")]
+    ClipTrackMode,
+    #[serde(rename = "roll.editSelected")]
+    EditSelected,
+    #[serde(rename = "edit.fadeSplits")]
+    FadeSplits,
+    #[serde(rename = "device.importSaved")]
+    ImportCustom,
+    #[serde(rename = "view.scripts")]
+    ShowScripts,
+    #[serde(rename = "device.focusNext")]
+    FocusNext,
+    #[serde(rename = "device.focusPrevious")]
+    FocusPrevious,
+    #[serde(rename = "roll.moveLeft")]
+    RollMoveLeft,
+    #[serde(rename = "roll.moveRight")]
+    RollMoveRight,
+    #[serde(rename = "roll.transposeUp")]
+    RollTransposeUp,
+    #[serde(rename = "roll.transposeDown")]
+    RollTransposeDown,
+    #[serde(rename = "roll.octaveUp")]
+    RollOctaveUp,
+    #[serde(rename = "roll.octaveDown")]
+    RollOctaveDown,
+    #[serde(rename = "roll.shorten")]
+    RollShorten,
+    #[serde(rename = "roll.lengthen")]
+    RollLengthen,
+    #[serde(rename = "roll.velocityUp")]
+    RollVelocityUp,
+    #[serde(rename = "roll.velocityDown")]
+    RollVelocityDown,
+    #[serde(rename = "roll.velocityUpFine")]
+    RollVelocityUpFine,
+    #[serde(rename = "roll.velocityDownFine")]
+    RollVelocityDownFine,
+    #[serde(rename = "roll.fold")]
+    RollFold,
+    #[serde(rename = "roll.quantize")]
+    RollQuantize,
+    #[serde(rename = "clip.tool.select")]
+    ClipToolSelect,
+    #[serde(rename = "clip.tool.secondary.select")]
+    ClipToolSecondarySelect,
+    #[serde(rename = "clip.tool.draw")]
+    ClipToolDraw,
+    #[serde(rename = "clip.tool.secondary.draw")]
+    ClipToolSecondaryDraw,
+    #[serde(rename = "clip.tool.paint")]
+    ClipToolPaint,
+    #[serde(rename = "clip.tool.secondary.paint")]
+    ClipToolSecondaryPaint,
+    #[serde(rename = "clip.tool.line")]
+    ClipToolLine,
+    #[serde(rename = "clip.tool.secondary.line")]
+    ClipToolSecondaryLine,
+    #[serde(rename = "clip.tool.erase")]
+    ClipToolErase,
+    #[serde(rename = "clip.tool.secondary.erase")]
+    ClipToolSecondaryErase,
+    #[serde(rename = "clip.tool.split")]
+    ClipToolSplit,
+    #[serde(rename = "clip.tool.secondary.split")]
+    ClipToolSecondarySplit,
+    #[serde(rename = "clip.tool.mute")]
+    ClipToolMute,
+    #[serde(rename = "clip.tool.secondary.mute")]
+    ClipToolSecondaryMute,
+    #[serde(rename = "clip.tool.holdSecondary")]
+    ClipToolHoldSecondary,
+    #[serde(rename = "envelope.moveLeft")]
+    EnvelopeMoveLeft,
+    #[serde(rename = "envelope.moveLeftFine")]
+    EnvelopeMoveLeftFine,
+    #[serde(rename = "envelope.moveRight")]
+    EnvelopeMoveRight,
+    #[serde(rename = "envelope.moveRightFine")]
+    EnvelopeMoveRightFine,
+    #[serde(rename = "envelope.moveUp")]
+    EnvelopeMoveUp,
+    #[serde(rename = "envelope.moveUpFine")]
+    EnvelopeMoveUpFine,
+    #[serde(rename = "envelope.moveDown")]
+    EnvelopeMoveDown,
+    #[serde(rename = "envelope.moveDownFine")]
+    EnvelopeMoveDownFine,
+    #[serde(rename = "edit.duplicate")]
+    EditDuplicate,
+    #[serde(rename = "edit.split")]
+    EditSplit,
+    #[serde(rename = "edit.duplicateTime")]
+    EditDuplicateTime,
+    #[serde(rename = "edit.insertSilence")]
+    EditInsertSilence,
+    #[serde(rename = "edit.cut")]
+    EditCut,
+    #[serde(rename = "edit.copy")]
+    EditCopy,
+    #[serde(rename = "edit.paste")]
+    EditPaste,
+    #[serde(rename = "edit.pasteLinked")]
+    EditPasteLinked,
+    #[serde(rename = "edit.copyToOtherView")]
+    EditCopyAcross,
+    #[serde(rename = "edit.delete")]
+    EditDelete,
+    #[serde(rename = "edit.selectAll")]
+    EditSelectAll,
+    #[serde(rename = "edit.toggleClipActive")]
+    EditToggleActive,
+    #[serde(rename = "arr.nudgeLeft")]
+    NudgeLeft,
+    #[serde(rename = "arr.nudgeRight")]
+    NudgeRight,
+    #[serde(rename = "arr.nudgeFineLeft")]
+    NudgeFineLeft,
+    #[serde(rename = "arr.nudgeFineRight")]
+    NudgeFineRight,
+    #[serde(rename = "arr.moveToTrackUp")]
+    MoveToTrackUp,
+    #[serde(rename = "arr.moveToTrackDown")]
+    MoveToTrackDown,
+    #[serde(rename = "roll.fitNotes")]
+    RollFitNotes,
+    #[serde(rename = "roll.randomize")]
+    RollRandomize,
+    #[serde(rename = "view.popOutDetail")]
+    PopOutDetail,
+    #[serde(rename = "view.midiLearn")]
+    MidiLearn,
+    #[serde(rename = "track.freeze")]
+    FreezeTrack,
+    #[serde(rename = "roll.removeOutOfScale")]
+    RollRemoveOutOfScale,
+    #[serde(rename = "prefs.outputs")]
+    OutputSettings,
     UserTool([u8; 16]),
 }
 
@@ -188,6 +462,17 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
 fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
     commands()
         .map(|(id, name, _)| (id, name))
+        .chain(
+            crate::palette::commands::CATALOG
+                .iter()
+                .filter_map(|&(id, name, ..)| {
+                    (!COMMANDS.iter().any(|row| row.0 == id)
+                        && editor_keys::row(id).is_none()
+                        && (id != MenuBar || crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY))
+                        .then_some((id, name))
+                }),
+        )
+        .chain(editor_keys::ROWS.iter().map(|&(id, label, ..)| (id, label)))
         .chain(EnvelopeCommand::ALL.map(|(command, name, _)| (Shortcut::envelope(command), name)))
         .chain(crate::palette::SessionStep::ALL.map(|(_, id, name, _)| (id, name)))
         .map(|(id, name)| (id, name as &'a str))
@@ -239,6 +524,66 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         OpenMenu,
         "Open menu",
         KeyboardShortcut::new(Modifiers::NONE, Key::F10),
+    ),
+    (
+        CommandPalette,
+        "Command palette…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P),
+    ),
+    (
+        ShowMixer,
+        "Show mixer",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::M),
+    ),
+    (
+        LaunchScene,
+        "Launch scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter),
+    ),
+    (
+        StopAll,
+        "Stop all clips",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Enter),
+    ),
+    (
+        InsertScene,
+        "Insert scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::I),
+    ),
+    (
+        StopTrack,
+        "Stop selected track",
+        KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter),
+    ),
+    (
+        SettingsOpen,
+        "Settings…",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma),
+    ),
+    (
+        GridNarrower,
+        "Narrow grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1),
+    ),
+    (
+        GridWider,
+        "Widen grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num2),
+    ),
+    (
+        GridTriplets,
+        "Triplets",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num3),
+    ),
+    (
+        GridSnap,
+        "Snap to grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num4),
+    ),
+    (
+        GridAdaptive,
+        "Adaptive grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num5),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
@@ -501,6 +846,88 @@ impl Language {
             "Graphics" => "グラフィックス",
             "Settings: Audio" => "設定：オーディオ",
             "Settings: Graphics" => "設定：グラフィックス",
+            "Show mixer" => "ミキサーを表示",
+            "Mixer in its own window" => "ミキサーを別ウィンドウで表示",
+            "MIDI routes" => "MIDI経路",
+            "Connect phone…" => "スマートフォンを接続",
+            "Articulation maps…" => "アーティキュレーションマップ",
+            "Toggle browser" => "ブラウザー表示切替",
+            "Play / Stop" => "再生 停止",
+            "Decrease tempo" => "テンポを下げる",
+            "Increase tempo" => "テンポを上げる",
+            "New instrument track" => "楽器トラックを追加",
+            "New audio track" => "オーディオトラックを追加",
+            "New return track" => "リターントラックを追加",
+            "Ungroup tracks" => "トラックのグループ解除",
+            "Launch scene" => "シーンを起動",
+            "Stop all clips" => "すべてのクリップを停止",
+            "Insert scene" => "シーンを挿入",
+            "Toggle selected slot" => "選択スロットの再生を切替",
+            "Stop selected track" => "選択したトラックを停止",
+            "Settings: Inputs" => "設定：入力",
+            "Settings: MIDI" => "設定：MIDI",
+            "Settings: Gamepads" => "設定：ゲームパッド",
+            "Settings: Remote" => "設定：リモート",
+            "Settings: AI control (MCP)" => "設定：AI制御",
+            "Settings: Assistant" => "設定：アシスタント",
+            "Settings: Plug-ins" => "設定：プラグイン",
+            "Settings: Library" => "設定：ライブラリ",
+            "Settings: Appearance" => "設定：外観",
+            "Settings: Layout" => "設定：レイアウト",
+            "Settings: Language" => "設定：言語",
+            "Settings: Editing" => "設定：編集",
+            "Arrangement overview" => "アレンジ概観",
+            "Cycle clip names" => "クリップ名の表示切替",
+            "Clip names: Every clip" => "クリップ名：すべて",
+            "Clip names: First in each run" => "クリップ名：連続部分の先頭",
+            "Clip names: Named clips only" => "クリップ名：名前付きのみ",
+            "Narrow grid" => "グリッドを細かく",
+            "Widen grid" => "グリッドを粗く",
+            "Triplets" => "三連符",
+            "Snap to grid" => "グリッドにスナップ",
+            "Adaptive grid" => "自動グリッド",
+            "Toggle sections" => "セクション表示切替",
+            "Lock envelopes" => "エンベロープを固定",
+            "Reset section name" => "セクション名をリセット",
+            "Move section earlier" => "セクションを前へ",
+            "Move section later" => "セクションを後ろへ",
+            "Duplicate section with content" => "セクションを内容ごと複製",
+            "Delete section with content" => "セクションを内容ごと削除",
+            "Toggle clip editor track mode" => "トラックモード切替",
+            "Edit selected clips together" => "選択したクリップをまとめて編集",
+            "Fade at splits" => "分割点をフェード",
+            "Import custom device…" => "カスタムデバイスを読み込み",
+            "Focus next device" => "次のデバイスを選択",
+            "Focus previous device" => "前のデバイスを選択",
+            "Duplicate clips" => "クリップを複製",
+            "Split at playhead" => "再生位置で分割",
+            "Duplicate time" => "時間を複製",
+            "Insert silence" => "無音を挿入",
+            "Copy clips to Session or Arrangement" => "セッションまたはアレンジへコピー",
+            "Delete clips" => "クリップを削除",
+            "Select all clips" => "すべてのクリップを選択",
+            "Activate or deactivate clips" => "クリップの有効切替",
+            "Nudge clips left" => "クリップを左へ",
+            "Nudge clips right" => "クリップを右へ",
+            "Nudge clips left finely" => "クリップを少し左へ",
+            "Nudge clips right finely" => "クリップを少し右へ",
+            "Move clips to track above" => "クリップを上のトラックへ",
+            "Move clips to track below" => "クリップを下のトラックへ",
+            "Quantize selected notes" => "選択したノートをクオンタイズ 量子化",
+            "Transpose notes up an octave" => "ノートを1オクターブ上げる",
+            "Transpose notes down an octave" => "ノートを1オクターブ下げる",
+            "Fold the piano roll" => "ピアノロールを折り畳む",
+            "Fit to notes" => "ノートに合わせる",
+            "Randomize" => "ランダム化",
+            "Open detail in its own window" => "詳細を別ウィンドウで表示",
+            "MIDI Learn" => "MIDI学習",
+            "Freeze or unfreeze track" => "トラックをフリーズまたは解除",
+            "No editable notes outside the active scale." => {
+                "有効なスケールの外に編集可能なノートがありません。"
+            }
+            "Remove out-of-scale notes" => "スケール外のノートを削除",
+            "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
+            "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
@@ -1735,6 +2162,8 @@ pub struct Preferences {
     #[serde(skip)]
     graphics_options: graphics::Options,
     pub arrangement_show_sections: bool,
+    pub arrangement_show_overview: bool,
+    pub arrangement_clip_names: crate::arrangement::ClipNames,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1801,6 +2230,8 @@ impl Default for Preferences {
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
+            arrangement_show_overview: true,
+            arrangement_clip_names: crate::arrangement::ClipNames::default(),
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
@@ -1991,6 +2422,45 @@ impl Preferences {
                     .is_none_or(|binding| shortcuts::valid_capture(id, Slot::Alternative, binding))
         });
         prefs.cleared_shortcuts.retain(|&id| !id.is_fixed());
+        // A new default must not take an existing user assignment on upgrade.
+        for id in [
+            CommandPalette,
+            ShowMixer,
+            LaunchScene,
+            StopAll,
+            InsertScene,
+            StopTrack,
+            SettingsOpen,
+            GridNarrower,
+            GridWider,
+            GridTriplets,
+            GridSnap,
+            GridAdaptive,
+        ]
+        .into_iter()
+        .chain(editor_keys::ROWS.iter().map(|row| row.0))
+        .chain(clip_keys::KEYS.iter().map(|row| row.0))
+        {
+            if let Some(binding) = prefs.slot_binding(id, Slot::Primary)
+                && !prefs.shortcuts.contains_key(&id)
+                && prefs
+                    .shortcuts
+                    .iter()
+                    .chain(
+                        prefs
+                            .alternate_shortcuts
+                            .iter()
+                            .filter_map(|(id, key)| Some((id, key.as_ref()?))),
+                    )
+                    .any(|(&other, &assigned)| {
+                        assigned == binding
+                            && !editor_keys::distinct_scopes(other, id)
+                            && !clip_keys::separate(other, id)
+                    })
+            {
+                prefs.cleared_shortcuts.insert(id);
+            }
+        }
         prefs
     }
 
@@ -2008,6 +2478,10 @@ impl Preferences {
             self.slot_binding(PIANO[index % PIANO.len()].0, Slot::ALL[index / PIANO.len()])
                 .map(|binding| binding.logical_key)
         })
+    }
+
+    pub(crate) fn bindings(&self, id: Shortcut) -> [Option<KeyboardShortcut>; 2] {
+        Slot::ALL.map(|slot| self.slot_binding(id, slot))
     }
 
     pub fn label(&self, ctx: &Context, command: Shortcut) -> String {
@@ -2064,7 +2538,7 @@ impl Preferences {
         command: Shortcut,
         text_focused: bool,
     ) -> bool {
-        let bindings = Slot::ALL.map(|slot| self.slot_binding(command, slot));
+        let bindings = self.bindings(command);
         let mut found = false;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
@@ -2124,8 +2598,10 @@ impl Preferences {
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
     // Browser path editing handles its default first while the file list has focus.
-    matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
-        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
+    matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
+        || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
+            && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
 }
 
 fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -2145,6 +2621,28 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
         )
     {
         return false;
+    }
+    if (editor_keys::row(command).is_some() || command.clip_default().is_some())
+        && !m.command
+        && matches!(
+            key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Num0
+                | Key::Num1
+                | Key::Num2
+                | Key::Num3
+                | Key::Num4
+                | Key::Num5
+                | Key::Num6
+                | Key::Num7
+                | Key::Num8
+                | Key::Num9
+        )
+    {
+        return true;
     }
     if m.command {
         if cfg!(target_os = "macos")
@@ -2215,7 +2713,7 @@ pub(crate) enum ConnectionPage {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Page {
+pub(crate) enum Page {
     #[default]
     Appearance,
     Layout,
@@ -2937,7 +3435,7 @@ impl Settings {
         self.shortcut_editor.editing()
     }
 
-    fn open_page(&mut self, page: Page) {
+    pub(crate) fn open_page(&mut self, page: Page) {
         if !self.is_open() {
             self.open();
         }
@@ -2945,10 +3443,12 @@ impl Settings {
         self.reveal_settings_page = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn open_graphics(&mut self) {
         self.open_page(Page::Graphics);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_audio(&mut self) {
         self.open_page(Page::Connection(ConnectionPage::Audio));
     }
@@ -2957,6 +3457,7 @@ impl Settings {
         self.open_page(Page::Plugins);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_shortcuts(&mut self) {
         self.open_page(Page::Shortcuts);
     }
@@ -4225,7 +4726,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                ctx.input_mut(|input| prefs.clip_grid.shortcut(input));
+                ctx.input_mut(|input| prefs.clip_grid.shortcut(input, &Preferences::default()));
             },
         );
         prefs.phrase_bars = PhraseBars::Sixteen;

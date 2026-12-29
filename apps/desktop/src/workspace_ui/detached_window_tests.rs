@@ -1615,16 +1615,18 @@ fn f1880_detached_palette_draws_and_dispatches_once_in_its_source_window() {
         ));
         assert!(palette_drawn(&ui, source));
         ui.frame(raw(source, true, vec![Event::Text("envelopes".into())]));
+        let before = control(&ui.root, "Automation").1.toggled();
         let mut toggles = 0;
         ui.frame_with(
             raw(source, true, vec![key(Key::Enter, Modifiers::NONE)]),
             |app, action, ctx| {
-                toggles += usize::from(matches!(action, Action::ToggleAutomationMode));
+                toggles += usize::from(matches!(action, Action::RunPaletteCommand(crate::settings::Shortcut::AutomationMode, _, host) if host == source));
                 app.dispatch(action, ctx);
             },
         );
         ui.idle(source);
         assert_eq!(toggles, 1);
+        assert_ne!(control(&ui.root, "Automation").1.toggled(), before);
         assert!(!palette_drawn(&ui, source));
         ui.inspect(source, |output| {
             assert_eq!(
@@ -2358,5 +2360,9 @@ fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrollin
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(pages.len(), 4, "{pages:?}");
+    assert_eq!(pages.len(), 15, "{pages:?}");
+    for title in ["Audio", "Language", "Shortcuts", "Plug-ins", "Updates"] {
+        let label = format!("Settings: {title}   ·   Settings");
+        assert!(pages.contains(&label.as_str()), "{pages:?}");
+    }
 }

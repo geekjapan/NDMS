@@ -847,3 +847,42 @@ fn f0495_wheel_speed_persists_off_fractional_and_double_steps() {
         }
     }
 }
+
+#[test]
+fn f2043_roll_remap_moves_only_selected_notes_and_reloads_both_bindings() {
+    let mut roll = Roll::new();
+    let chord = |key| egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, key);
+    let prefs: crate::settings::Preferences = serde_json::from_value(json!({
+        "shortcuts": {"roll.transposeUp": chord(Key::K)},
+        "alternate_shortcuts": {"roll.transposeUp": chord(Key::J)}
+    }))
+    .unwrap();
+    let reloaded = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+    editor_keys::install(&roll.ctx, &reloaded);
+    let [first, second, _] = roll.notes();
+    let initial = roll.session.document().manifest().clone();
+    let mods = Modifiers::COMMAND | Modifiers::ALT;
+    assert!(roll.key(Key::K, mods).is_empty());
+    roll.click(first.center(), Modifiers::NONE);
+    roll.click(second.center(), Modifiers::SHIFT);
+    assert!(roll.key(Key::ArrowUp, Modifiers::NONE).is_empty());
+    let edits = roll.key(Key::K, mods);
+    assert_eq!(edits.len(), 2);
+    assert_eq!(roll.key(Key::J, mods), edits);
+    roll.apply(&edits);
+    let after = roll.session.document().manifest().clone();
+    for clip in 0..2 {
+        let notes = &after["tracks"][0]["midiClips"][clip]["notes"];
+        assert_eq!(notes[0]["pitch"], 61);
+        assert_eq!(notes[1]["pitch"], 59);
+        assert_eq!(notes[2]["pitch"], 61);
+        assert_eq!(
+            notes[0]["mpe"],
+            initial["tracks"][0]["midiClips"][clip]["notes"][0]["mpe"]
+        );
+    }
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &initial);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+}

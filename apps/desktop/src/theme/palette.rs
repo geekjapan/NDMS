@@ -34,7 +34,7 @@ pub(crate) fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> egui::Response {
 }
 
 // The thumb shares egui's widget colors. Limit the change to the results list.
-pub(crate) fn results(ui: &mut Ui) -> egui::ScrollArea {
+pub(crate) fn results(ui: &mut Ui, settings_only: bool) -> egui::ScrollArea {
     let (_, line) = ui.allocate_space(egui::vec2(ui.available_width(), 1.0));
     ui.painter().hline(
         line.x_range(),
@@ -65,7 +65,8 @@ pub(crate) fn results(ui: &mut Ui) -> egui::ScrollArea {
     let bottom = ui.ctx().content_rect().bottom() - 12.0;
     // An anchored Area remembers the previous result height, even after an
     // empty query. Allow the list to grow again, then shrink to its content.
-    let height = (bottom - ui.next_widget_position().y).clamp(32.0, 404.0);
+    let height = (bottom - ui.next_widget_position().y)
+        .clamp(32.0, if settings_only { 560.0 } else { 404.0 });
     egui::ScrollArea::vertical()
         .min_scrolled_height(height)
         .max_height(height)
