@@ -88,7 +88,7 @@ fn main() -> eframe::Result {
     let restart = Rc::new(RefCell::new(None));
     graphics.launch(|graphics, app_started| {
         #[cfg(target_os = "linux")]
-        settings::graphics::mesa::restore_for_automatic(&graphics)?;
+        settings::graphics::mesa::prepare_attempt(&graphics)?;
         let mut options = eframe::NativeOptions {
             persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
             viewport: window_chrome::MAIN_CHROME.viewport(
@@ -5143,7 +5143,7 @@ fn focused_text(ctx: &Context) -> Option<egui::Id> {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        // The pinned Glow integration reports frame timing after a successful buffer swap.
+        // eframe reports frame timing after the renderer has processed the previous frame.
         self.settings
             .observe_graphics_startup_frame(ctx, frame.info().cpu_usage);
         self.settings.sync_os_appearance(ctx);

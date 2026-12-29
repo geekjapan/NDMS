@@ -493,6 +493,9 @@ impl Language {
             "Safe graphics could not initialize with the software request. This run uses automatic OpenGL." => {
                 "セーフ起動でソフトウェア描画を初期化できなかったため、今回は自動設定を使います。"
             }
+            "Default graphics failed to initialize. This run requests software rendering." => {
+                "既定の描画方式を初期化できなかったため、今回はソフトウェア描画を要求しています。"
+            }
             "Saved graphics settings failed to initialize. This run uses default graphics settings." => {
                 "保存済みのグラフィックス設定で初期化できなかったため、今回は既定の設定を使います。"
             }

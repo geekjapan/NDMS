@@ -54,8 +54,9 @@ pub(crate) mod mesa {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn in_software_process() -> bool {
-        std::env::var_os(PHASE).as_deref() == Some(OsStr::new("software"))
+    fn in_software_process() -> bool {
+        std::env::var_os(PHASE)
+            .is_some_and(|phase| phase == "software" || phase == "software-fallback")
     }
 
     pub(super) fn request(command: &mut Command, original: Option<&OsStr>) {
@@ -79,6 +80,7 @@ pub(crate) mod mesa {
     pub(super) fn fallback_phase(mode: Mode) -> &'static str {
         match mode {
             Mode::Safe | Mode::SafeFallback => "safe-fallback",
+            Mode::SoftwareFallback => "software-fallback",
             Mode::Recovered => "recovered",
             Mode::Interrupted => "interrupted",
             Mode::Deferred | Mode::Saved => "deferred",
@@ -88,6 +90,7 @@ pub(crate) mod mesa {
     pub(super) fn fallback_mode(phase: &OsStr) -> Option<Mode> {
         match phase.to_str()? {
             "safe-fallback" => Some(Mode::SafeFallback),
+            "software-fallback" => Some(Mode::SoftwareFallback),
             "recovered" => Some(Mode::Recovered),
             "interrupted" => Some(Mode::Interrupted),
             "deferred" => Some(Mode::Deferred),
@@ -122,8 +125,16 @@ pub(crate) mod mesa {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn restore_for_automatic(startup: &super::Startup) -> eframe::Result {
-        if startup.effective().rendering != super::Rendering::Software && in_software_process() {
+    pub(crate) fn prepare_attempt(startup: &super::Startup) -> eframe::Result {
+        if startup.mode == Mode::SoftwareFallback && !in_software_process() {
+            reexec(|command| {
+                request(command, std::env::var_os(SOFTWARE).as_deref());
+                command.env(PHASE, fallback_phase(startup.mode));
+            })
+            .map_err(|error| eframe::Error::AppCreation(error.into()))?;
+        } else if startup.effective().rendering != super::Rendering::Software
+            && in_software_process()
+        {
             // An unwound winit loop may still be marked running. An exec resets it
             // and lets the driver read the original environment before GL init.
             reexec(|command| {
@@ -138,7 +149,7 @@ pub(crate) mod mesa {
     #[cfg(target_os = "linux")]
     pub(crate) fn clear_restart_override(command: &mut Command) {
         if let Some(phase) = std::env::var_os(PHASE) {
-            if phase == "software" {
+            if in_software_process() {
                 restore(command, std::env::var_os(ORIGINAL).as_deref());
             } else if fallback_mode(&phase).is_some() {
                 command.env_remove(PHASE);
@@ -305,6 +316,7 @@ enum Mode {
     Saved,
     Safe,
     SafeFallback,
+    SoftwareFallback,
     Recovered,
     Interrupted,
     Deferred,
@@ -324,6 +336,8 @@ const SOFTWARE_UNAVAILABLE_NOTICE: &str =
     "Software OpenGL is unavailable on this backend. This run uses automatic OpenGL.";
 const SAFE_FALLBACK_NOTICE: &str =
     "Safe graphics could not initialize with the software request. This run uses automatic OpenGL.";
+const SOFTWARE_FALLBACK_NOTICE: &str =
+    "Default graphics failed to initialize. This run requests software rendering.";
 const SOFTWARE_REQUEST_NOTICE: &str =
     "Software OpenGL was requested. The selected driver may still use hardware acceleration.";
 const RECOVERY_NOTICE: &str =
@@ -367,7 +381,7 @@ impl Startup {
     fn effective(&self) -> Options {
         let mut options = match self.mode {
             Mode::Saved => self.saved,
-            Mode::Safe => Options {
+            Mode::Safe | Mode::SoftwareFallback => Options {
                 rendering: Rendering::Software,
                 ..Options::default()
             },
@@ -471,7 +485,7 @@ impl Startup {
                     .to_owned()
                     .into(),
             ))
-        } else if self.effective().rendering == Rendering::Software && mesa::in_software_process() {
+        } else if self.effective().backend().is_none() {
             mesa::catch_empty_config(&mut app_started, |started| attempt(self.clone(), started))
         } else {
             attempt(self.clone(), &mut app_started)
@@ -489,6 +503,18 @@ impl Startup {
             return attempt(self, &mut app_started);
         }
         let Some(pending) = self.pending.take() else {
+            if !app_started
+                && self.software_available
+                && self.mode != Mode::SafeFallback
+                && self.saved.rendering != Rendering::Software
+                && self.effective() == Options::default()
+                && let Err(error) = &result
+                && is_graphics_error(error)
+            {
+                eprintln!("Could not initialize default graphics: {error}");
+                self.mode = Mode::SoftwareFallback;
+                return attempt(self, &mut app_started);
+            }
             return result;
         };
         if !pending.is_active() {
@@ -515,7 +541,7 @@ impl Startup {
             return Err(error);
         }
         self.mode = Mode::Recovered;
-        attempt(self, &mut app_started)
+        self.launch(attempt)
     }
 
     fn prepare_pending(&mut self) {
@@ -740,6 +766,7 @@ impl Graphics {
             Mode::Interrupted => Some(INTERRUPTION_NOTICE),
             Mode::Deferred => Some(DEFERRED_NOTICE),
             Mode::SafeFallback => Some(SAFE_FALLBACK_NOTICE),
+            Mode::SoftwareFallback => Some(SOFTWARE_FALLBACK_NOTICE),
             Mode::Saved | Mode::Safe => None,
         }
     }
@@ -769,8 +796,10 @@ impl Graphics {
         self.startup.file.is_some()
             && self.startup.mode != Mode::Deferred
             && options != self.startup.effective()
-            && !(matches!(self.startup.mode, Mode::Recovered | Mode::Interrupted)
-                && options == self.startup.saved)
+            && !(matches!(
+                self.startup.mode,
+                Mode::Recovered | Mode::Interrupted | Mode::SoftwareFallback
+            ) && options == self.startup.saved)
     }
 
     pub(super) fn save(&mut self, options: Options) -> io::Result<()> {
@@ -812,7 +841,7 @@ impl Graphics {
             ui.label(tr(notice));
             if matches!(
                 self.startup.mode,
-                Mode::Recovered | Mode::Interrupted | Mode::Deferred
+                Mode::Recovered | Mode::Interrupted | Mode::Deferred | Mode::SoftwareFallback
             ) {
                 ui.small(tr(
                     "Choose new graphics settings and apply them before restarting.",
@@ -980,6 +1009,118 @@ mod tests {
 
     fn rejected_open_gl() -> eframe::Error {
         eframe::Error::OpenGL("synthetic renderer failure".to_owned().into())
+    }
+
+    fn wgpu_setup(options: &eframe::NativeOptions) -> &egui_wgpu::WgpuSetupCreateNew {
+        assert_eq!(options.renderer, eframe::Renderer::Wgpu);
+        let egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_options.wgpu_setup else {
+            panic!("the selected backend needs its own device");
+        };
+        setup
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f0038_selects_only_the_requested_api_and_preserves_existing_values() {
+        let root = tempfile::tempdir().unwrap();
+        let load = |rendering: &str| {
+            fs::write(root.path().join("graphics.json"), format!(
+                r#"{{"rendering":"{rendering}","card":"power-saving","presentation":"immediate"}}"#
+            )).unwrap();
+            let startup = Startup::load(Some(root.path()), false);
+            assert!(!native(&startup).vsync);
+            startup
+        };
+        for (id, backend) in [
+            (" EGL ", wgpu::Backends::GL),
+            ("vulkan", wgpu::Backends::VULKAN),
+        ] {
+            let options = native(&load(id));
+            let setup = wgpu_setup(&options);
+            assert_eq!(setup.instance_descriptor.backends, backend);
+            assert_eq!(setup.power_preference, wgpu::PowerPreference::None);
+            assert_eq!(
+                options.wgpu_options.present_mode,
+                wgpu::PresentMode::AutoNoVsync
+            );
+        }
+        let glx = native(&load("glx"));
+        assert_eq!(glx.renderer, eframe::Renderer::Glow);
+        assert!(glx.event_loop_builder.is_some());
+        for id in ["metal", "wgl", "angle", "", "automatic"] {
+            let options = native(&load(id));
+            assert_eq!(options.renderer, eframe::Renderer::Glow);
+            assert!(options.event_loop_builder.is_none());
+        }
+        assert_eq!(load("cpu").effective(), load("software").effective());
+    }
+
+    #[test]
+    fn f2119_native_card_and_presentation_requests_reach_the_renderer() {
+        for (card, expected) in [
+            (Card::PowerSaving, wgpu::PowerPreference::LowPower),
+            (
+                Card::HighPerformance,
+                wgpu::PowerPreference::HighPerformance,
+            ),
+        ] {
+            let mut startup = Startup {
+                saved: Options {
+                    rendering: Rendering::Direct3D,
+                    card,
+                    presentation: Presentation::LowLatency,
+                },
+                ..Startup::default()
+            };
+            let options = native(&startup);
+            let setup = wgpu_setup(&options);
+            assert_eq!(setup.instance_descriptor.backends, wgpu::Backends::DX12);
+            assert_eq!(setup.power_preference, expected);
+            assert_eq!(options.wgpu_options.desired_maximum_frame_latency, Some(1));
+            startup.saved.presentation = Presentation::Compatibility;
+            let options = native(&startup);
+            assert_eq!(options.wgpu_options.present_mode, wgpu::PresentMode::Fifo);
+            assert_eq!(options.wgpu_options.desired_maximum_frame_latency, Some(2));
+            startup.saved.rendering = Rendering::Metal;
+            let options = native(&startup);
+            assert_eq!(
+                wgpu_setup(&options).instance_descriptor.backends,
+                wgpu::Backends::METAL
+            );
+            assert_eq!(
+                wgpu_setup(&options).power_preference,
+                wgpu::PowerPreference::None
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn f2119_failed_wgpu_and_default_start_try_software_once_before_giving_up() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("graphics.json");
+        let saved = br#"{"rendering":"vulkan","presentation":"immediate"}"#;
+        fs::write(&file, saved).unwrap();
+        let mut attempts = Vec::new();
+        let result = Startup::load(Some(root.path()), false).launch(|attempt, _| {
+            let method = attempt.effective().rendering;
+            attempts.push(method);
+            if method == Rendering::Vulkan {
+                return Err(egui_wgpu::WgpuError::NoSurfaceFormatsAvailable.into());
+            }
+            Err(rejected_open_gl())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            attempts,
+            [Rendering::Vulkan, Rendering::Automatic, Rendering::Software]
+        );
+        assert_eq!(fs::read(file).unwrap(), saved);
+        assert!(!root.path().join(Pending::FILE_NAME).exists());
+        assert_eq!(
+            Startup::load(Some(root.path()), false).effective(),
+            Options::default()
+        );
     }
 
     #[test]
