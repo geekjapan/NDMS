@@ -873,6 +873,33 @@ impl DeviceEditor {
                                 if let Some(open) = open {
                                     self.open_child(ui.ctx(), card, chain, open);
                                 }
+                            } else if let Some(place) = page.custom {
+                                self.racks.show_detached_custom(
+                                    ui,
+                                    chain,
+                                    card,
+                                    place,
+                                    page.bypass.is_some_and(|(bypassed, _)| bypassed),
+                                    edits,
+                                    super::racks::RackSurface {
+                                        dock: Some(DockControls::window(language)),
+                                        meters: self.device_meters.as_ref(),
+                                        drum_audition: false,
+                                        plugins: &[],
+                                        plugin_visibility: &self.rack_plugin_visibility,
+                                        #[cfg(any(
+                                            target_os = "macos",
+                                            all(
+                                                any(windows, target_os = "linux"),
+                                                any(
+                                                    target_arch = "x86_64",
+                                                    target_arch = "aarch64"
+                                                )
+                                            )
+                                        ))]
+                                        hosted: None,
+                                    },
+                                );
                             } else {
                                 page.show(
                                     ui,

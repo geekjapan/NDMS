@@ -192,3 +192,63 @@ fn a_chosen_preset_is_named_again_when_the_window_reopens() {
     test.until_visible(DOCK);
     test.until_visible(name);
 }
+
+/// `DeviceCardFactory.cs` 48: a Custom Audio Effect opens like every other effect of a rack.
+#[test]
+fn f2013_a_custom_effect_in_a_rack_opens_in_its_own_window() {
+    use crate::custom_devices::{Action as Custom, Target};
+    let mut test = english(project());
+    let rack = test.rack;
+    let change = |edit| Command::EditRack { rack, edit };
+    edit(
+        &mut test,
+        vec![
+            change(RackEdit::AddChain {
+                instrument_kind: None,
+            }),
+            change(RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                builtin_kind: 28,
+            }),
+        ],
+    );
+    test.open_control("Audio Effect Rack");
+    test.open_control("Chain 1");
+    let key = "Custom Audio Effect: Dedicated device editor";
+    test.open_control(key);
+    let tree = test.until_windows(1);
+    assert!(control(&tree, key).is_some());
+    assert_eq!(count(&tree, "Inactive until approved"), 1);
+
+    // The window reviews the source before anything runs, as the card in the rack does.
+    test.open_control("Review saved source");
+    test.until_visible("Approve this version");
+    assert!(test.app.device_editor.poll_custom_action().is_none());
+    test.open_control("Approve this version");
+    let Some(Custom::Approve { stamp, review }) = test.app.device_editor.poll_custom_action()
+    else {
+        panic!("no approval");
+    };
+    assert_eq!(stamp, test.session().stamp());
+    let Target::Rack {
+        outer_chain: None,
+        chain: 0,
+        slot: 0,
+        ..
+    } = review.target
+    else {
+        panic!("another device");
+    };
+
+    let bypassed = |test: &DesktopTest| {
+        let state = test.session().rack_state(rack).unwrap();
+        state.chains[0].effects[0].bypassed
+    };
+    for expected in [true, false] {
+        let edits = test.click_text("Bypass");
+        test.dispatch(edits);
+        assert_eq!(bypassed(&test), expected);
+        test.until_windows(1);
+    }
+}

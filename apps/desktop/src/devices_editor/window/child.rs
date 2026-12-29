@@ -52,6 +52,8 @@ pub(in crate::devices_editor) struct ChildOpen {
 
 type PresetId = Option<&'static str>;
 
+const CUSTOM_EFFECT: i32 = 28;
+
 /// The preset last chosen for each device inside a rack, whether or not it has a window open.
 #[derive(Default)]
 pub(super) struct Presets(HashMap<(DeviceId, RackChildId), Chosen>);
@@ -271,6 +273,8 @@ pub(super) struct Page {
     pub(super) view: Option<(usize, bool)>,
     pub(super) bypass: Option<(bool, bool)>,
     pub(super) drum_rack: Option<usize>,
+    /// The chain and the slot of a Custom Audio Effect, below the chain of a Drum Rack.
+    pub(super) custom: Option<(Option<usize>, usize, usize)>,
     panel: Option<NativePanel>,
     params: Result<Vec<Parameter>, String>,
     generic: Option<Vec<Parameter>>,
@@ -857,7 +861,10 @@ impl ChildAddress {
         let Self::Rack { stage, .. } = self else {
             return &[];
         };
-        if stage == DeviceKind::Instrument && builtin == 4 {
+        if matches!(
+            (stage, builtin),
+            (DeviceKind::Instrument, 4) | (DeviceKind::Audio, CUSTOM_EFFECT)
+        ) {
             &[PageMode::Gui]
         } else if has_dedicated_panel(stage, builtin)
             || matches!(
@@ -968,7 +975,8 @@ impl ChildAddress {
                 let bypass = (stage != DeviceKind::Instrument).then(|| {
                     (
                         child.bypassed,
-                        params.as_ref().is_ok_and(|values| !values.is_empty()),
+                        (stage, child.kind) == (DeviceKind::Audio, CUSTOM_EFFECT)
+                            || params.as_ref().is_ok_and(|values| !values.is_empty()),
                     )
                 });
                 let panel = if stage == DeviceKind::Audio && child.kind == 20 {
@@ -1048,8 +1056,19 @@ impl ChildAddress {
             } if builtin == 4 => Some(chain),
             _ => None,
         };
+        let custom = match self {
+            Self::Rack {
+                outer_chain,
+                chain,
+                stage: DeviceKind::Audio,
+                slot,
+            } if builtin == CUSTOM_EFFECT => Some((outer_chain, chain, slot)),
+            _ => None,
+        };
         let name = if drum_rack.is_some() {
             "Drum Rack".into()
+        } else if custom.is_some() {
+            "Custom Audio Effect".into()
         } else {
             registered_slug(stage, builtin).map(device_name)?
         };
@@ -1087,6 +1106,7 @@ impl ChildAddress {
             view,
             bypass,
             drum_rack,
+            custom,
             panel,
             params,
             generic,
