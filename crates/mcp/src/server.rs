@@ -1063,6 +1063,13 @@ impl McpServer {
             });
     }
 
+    /// Share verified registry references independently of installation and removal grants.
+    pub fn set_skill_source(&mut self, source: Option<crate::SkillSource>) {
+        self.catalogs.lock().expect("MCP catalog lock").skills = source
+            .filter(|_| self.toolsets.includes("skills"))
+            .map(Arc::new);
+    }
+
     /// Publish catalog metadata the owner already loaded. Wire clients cannot refresh sources.
     pub fn set_download_catalog(&mut self, catalog: Option<DownloadCatalog>) {
         self.catalogs
@@ -1739,11 +1746,29 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
     let outcome = match dispatch {
         protocol::Dispatch::Notify => return empty(StatusCode::ACCEPTED),
         protocol::Dispatch::Reply(value) => value,
-        protocol::Dispatch::Reference {
-            id,
-            name,
-            arguments,
-        } => protocol::tool_response(id, tools::reference(name, &arguments), None),
+        protocol::Dispatch::Reference { id, request } => {
+            if let Some(source) = catalogs.skills.filter(|_| request.uses_skills()) {
+                let reader = source.clone();
+                let request_id = id.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    reader.read(|library| request.reply(request_id, library))
+                })
+                .await;
+                let current = state
+                    .catalogs
+                    .lock()
+                    .expect("MCP catalog lock")
+                    .skills
+                    .as_ref()
+                    .is_some_and(|now| Arc::ptr_eq(now, &source));
+                match result {
+                    Ok(value) if current => value,
+                    _ => protocol::error(id, -32000, "Skill publication unavailable"),
+                }
+            } else {
+                request.reply(id, &tools::skills::BUNDLED)
+            }
+        }
         protocol::Dispatch::LocalCatalog {
             id,
             name,
