@@ -553,7 +553,11 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
 fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     let (_directory, _, original) = fixture(
         br#"tool({can:"change", params:{armed:yesNo(false),step:yesNo(false),profile:yesNo(false),reload:yesNo(false)}, run({armed,step,profile,reload}) {
-            if(profile) return nota.set_controller({portUid:nota.list_controllers()[0].portUid,profileId:"midi-mixer",pickup:false});
+            if(profile) {
+                const port = nota.list_controllers()[0];
+                const surface = nota.list_controller_profiles().profiles.find(p=>p.id==="generic.mackie-control");
+                return nota.set_controller({portUid:port.portUid,profileId:surface.id,pickup:false});
+            }
             if(reload) return nota.reload_controller_profiles();
             if (step) return nota.step_controller_device({direction:1});
             return nota.set_midi_learn({armed});
@@ -732,11 +736,29 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     );
     app.mcp.host.controllers.allow_script_reload_for_test();
     app.tick_mcp(&ctx);
+    let controller = |app: &mut crate::Desktop| {
+        app.midi_monitor
+            .mcp(
+                &ControllerAction::Controllers,
+                &app.workspace.as_ref().unwrap().session,
+                Some(&uid),
+            )
+            .unwrap()[0]
+            .clone()
+    };
+    let before = controller(&mut app);
+    assert_eq!(before["profileId"], "midi-mixer");
+    let id = stage(&mut app, json!({"profile":true}));
+    assert_eq!(controller(&mut app), before);
+    dispatch(&mut app, Intent::ResolveEdits { id, confirm: false });
+    assert_eq!(controller(&mut app), before);
     let id = stage(&mut app, json!({"profile":true}));
     confirm(&mut app, id);
     let selected = receipt(&app);
+    assert_eq!(selected, controller(&mut app));
     assert_eq!(selected["portUid"], uid);
-    assert_eq!(selected["profileId"], "midi-mixer");
+    assert_eq!(selected["profileId"], "generic.mackie-control");
+    assert_eq!(selected["protocol"], "mcu");
     assert_eq!(selected["pickup"], false);
     let id = stage(&mut app, json!({"step":true}));
     confirm(&mut app, id);
@@ -754,5 +776,6 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     );
     assert!(rows.iter().all(|row| row["source"] == ""));
     assert!(!profiles.to_string().contains("private-profile"));
+    assert_eq!(controller(&mut app)["profileId"], "generic.mackie-control");
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }

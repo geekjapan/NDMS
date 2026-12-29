@@ -17,11 +17,9 @@ use super::{
 };
 
 fn physical_uid(controller: &Controller, session: &ProjectSession) -> Option<String> {
-    let source = controller
-        .preferences
-        .source
-        .as_ref()
-        .filter(|_| controller.input_connected())?;
+    let source = controller.preferences.source.as_ref().filter(|port| {
+        controller.input_connected() && controller.verified_profile_port.as_ref() == Some(*port)
+    })?;
     let mut hash = DefaultHasher::new();
     (session.stamp().generation, source.id, &source.name).hash(&mut hash);
     Some(format!("controller-{:016x}", hash.finish()))
@@ -37,13 +35,13 @@ fn kind_name(kind: Kind, uppercase_cc: bool) -> &'static str {
     }
 }
 
-// The MCP input grant alone does not authorize a hardware protocol. Only
-// an explicit local choice for this exact port may be selected or changed.
+// Input sharing alone only covers the locally assigned surface on this port.
 fn can_set_profile(
     controller: &Controller,
     profiles: &super::profiles::Catalog,
     choice: Option<&str>,
     changes_pickup: bool,
+    allow_profile_changes: bool,
 ) -> bool {
     let current = controller.profile.active.as_ref();
     let next = match choice {
@@ -55,7 +53,10 @@ fn can_set_profile(
                 .source
                 .as_ref()
                 .and_then(|source| profiles.matched(&source.name));
-            if matched.is_some_and(|p| p.protocol.is_some()) {
+            if !allow_profile_changes
+                && controller.test.is_none()
+                && matched.is_some_and(|p| p.protocol.is_some())
+            {
                 return false;
             }
             matched
@@ -75,7 +76,8 @@ fn can_set_profile(
     }
     let switching = current.map(|p| &p.id) != next.map(|p| &p.id);
     [current, next].into_iter().flatten().all(|profile| {
-        profile.protocol.is_none() || controller.approved_surface(&profile.id, switching)
+        profile.protocol.is_none()
+            || controller.approved_surface(&profile.id, switching, allow_profile_changes)
     })
 }
 
@@ -101,22 +103,22 @@ fn controller_info(
             (true, true) => "Matched",
             (false, _) => "Unmatched",
         },
-        "enabled": !controller.listening_paused, "pickup": runtime.pickup_enabled(),
+        "enabled": !controller.listening_paused, "pickup": runtime.pickup_choice.unwrap_or_else(|| runtime.pickup_enabled()),
         "bankOrigin": runtime.bank_origin(session), "knobMode": runtime.mode_label(auto),
         "page": if controller.needs_device_knobs() { runtime.surface_page } else { 0 },
     })
 }
 
 #[derive(Clone, Eq, PartialEq)]
-pub(crate) struct ScriptInputScope {
+pub(crate) struct ControllerInputScope {
     pub(crate) uid: String,
-    connection: u64,
+    pub(crate) connection: u64,
     pub(crate) profile_scope: Option<u64>,
 }
 
 #[derive(PartialEq)]
 pub(crate) struct ScriptControllerSnapshot {
-    pub(crate) scope: ScriptInputScope,
+    pub(crate) scope: ControllerInputScope,
     activity: BTreeMap<Control, (u8, i32, u64)>,
     bindings: Vec<(Value, String)>,
     listening_paused: bool,
@@ -138,8 +140,11 @@ impl ScriptControllerSnapshot {
 }
 
 impl Monitor {
-    pub(crate) fn script_input_scope(&self, session: &ProjectSession) -> Option<ScriptInputScope> {
-        Some(ScriptInputScope {
+    pub(crate) fn controller_input_scope(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<ControllerInputScope> {
+        Some(ControllerInputScope {
             uid: self.mcp_input(session)?,
             connection: self.controller.connection_revision,
             profile_scope: self.profile_scope(),
@@ -181,7 +186,7 @@ impl Monitor {
         &self,
         session: &ProjectSession,
     ) -> Option<ScriptControllerSnapshot> {
-        let scope = self.script_input_scope(session)?;
+        let scope = self.controller_input_scope(session)?;
         let controller = &self.controller;
         if controller.profile_learning() {
             return None;
@@ -301,17 +306,7 @@ impl Monitor {
                 if port_uid != &expected.scope.uid {
                     return Err(HostRequestError::Unavailable);
                 }
-                // Script approval covers generic profile changes only.
-                if controller.profile.protocol().is_some()
-                    && (profile_id.is_some() || pickup.is_some())
-                    || profile_id
-                        .as_deref()
-                        .and_then(|id| self.profiles.explicit(id))
-                        .is_some_and(|p| p.protocol.is_some())
-                {
-                    return Err(HostRequestError::Unavailable);
-                }
-                self.mcp(
+                self.mcp_controller(
                     &ControllerAction::SetController {
                         uid: port_uid.clone(),
                         profile: profile_id.clone(),
@@ -320,6 +315,7 @@ impl Monitor {
                     },
                     session,
                     Some(&expected.scope.uid),
+                    true,
                 )?;
             }
             MidiControllerAction::StepDevice {
@@ -347,11 +343,14 @@ impl Monitor {
 
     #[cfg(test)]
     pub(crate) fn select_script_controller_fixture(&mut self, session: &ProjectSession, id: i32) {
-        self.controller.preferences.source = Some(Port {
+        let port = ndms_io::MidiPortInfo {
             id,
             name: format!("Synthetic input {id}"),
-        });
+        };
+        self.controller.preferences.source = Some(Port::from(&port));
+        self.controller.disconnect();
         self.controller.queue_timed_for_test(session, [], true);
+        self.refresh_controller_profile(&[port]);
     }
 
     #[cfg(test)]
@@ -452,6 +451,16 @@ impl Monitor {
         session: &ProjectSession,
         approved_input: Option<&str>,
     ) -> Result<Value, HostRequestError> {
+        self.mcp_controller(action, session, approved_input, false)
+    }
+
+    pub(crate) fn mcp_controller(
+        &mut self,
+        action: &ControllerAction,
+        session: &ProjectSession,
+        approved_input: Option<&str>,
+        allow_profile_changes: bool,
+    ) -> Result<Value, HostRequestError> {
         use ControllerAction::*;
         use HostRequestError::Unavailable;
 
@@ -541,15 +550,16 @@ impl Monitor {
             }
             SetController { uid, profile, enabled, pickup } => {
                 let (uid, name, controller) = ports.iter_mut().find(|port| port.0 == *uid).ok_or(Unavailable)?;
-                if !can_set_profile(controller, profiles, profile.as_deref(), pickup.is_some()) {
+                if controller.profile_learning() || !can_set_profile(controller, profiles, profile.as_deref(), pickup.is_some(), allow_profile_changes) {
                     return Err(Unavailable);
                 }
-                if let Some(pickup) = pickup {
-                    if controller.profile.pickup_choice != Some(*pickup) {
-                        controller.profile_configuration_changed();
-                    }
+                if let Some(pickup) = pickup
+                    && controller.profile.pickup_choice != Some(*pickup)
+                {
+                    controller.profile_configuration_changed();
                     controller.profile.pickup_choice = Some(*pickup);
                     controller.profile.reset_pickup();
+                    controller.surface.reset_pickup();
                 }
                 if let Some(profile) = profile {
                     let before = controller.profile.auto_mixer(controller.preferences.auto_mixer);
@@ -558,11 +568,6 @@ impl Monitor {
                         controller.profile_configuration_changed();
                     }
                     controller.profile.choice = choice;
-                    match profile.as_str() {
-                        "auto" | MIXER_ID => controller.preferences.auto_mixer = true,
-                        "none" => controller.preferences.auto_mixer = false,
-                        _ => {}
-                    }
                     controller.rematch_profile(profiles);
                     let after = controller.profile.auto_mixer(controller.preferences.auto_mixer);
                     if before != after {
@@ -570,8 +575,12 @@ impl Monitor {
                         controller.clear_profile_activity();
                     }
                 }
-                if let Some(enabled) = enabled {
+                if let Some(enabled) = enabled
+                    && controller.listening_paused == *enabled
+                {
                     set_listening(controller, *enabled);
+                } else if allow_profile_changes && (pickup.is_some() || profile.is_some()) {
+                    controller.remember_profile();
                 }
                 controller_info(uid, name, controller, session)
             }
@@ -655,6 +664,7 @@ fn set_listening(controller: &mut Controller, enabled: bool) {
 
 fn set_listening_state(controller: &mut Controller, enabled: bool) {
     controller.listening_paused = !enabled;
+    controller.remember_profile();
     if !enabled {
         controller.script_learn = None;
         controller.profile.reset_pickup();

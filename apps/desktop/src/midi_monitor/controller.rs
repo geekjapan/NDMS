@@ -38,12 +38,13 @@ pub(super) struct PeerPacket {
 const STORAGE_KEY: &str = "midi-controller-mappings";
 const PROFILE_KEY: &str = "midi-controller-local-profile";
 
-#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 struct OwnerProfile {
     source: Option<Port>,
     choice: Option<String>,
     pickup: Option<bool>,
+    paused: bool,
 }
 
 pub(super) struct ScriptLearn {
@@ -68,7 +69,8 @@ pub(super) struct Controller {
     pub(super) preferences: Preferences,
     pub(super) profile: Runtime,
     pub(super) surface: surface::Surface,
-    owner_profile: OwnerProfile,
+    owner_profiles: Vec<OwnerProfile>,
+    pub(super) profile_save_pending: bool,
     profile_editor: Option<ProfileEditor>,
     profile_editor_frame: u64,
     pub(super) verified_profile_port: Option<Port>,
@@ -284,7 +286,7 @@ impl Controller {
             && self.profile.rematch_input(
                 catalog,
                 &source.name,
-                self.test.is_none(),
+                true,
                 self.verified_profile_port
                     .as_ref()
                     .filter(|verified| *verified == source),
@@ -559,12 +561,18 @@ impl Controller {
             .and_then(|storage| eframe::get_value(storage, mappings))
             .unwrap_or_default();
         preferences.validate();
-        let owner_profile: OwnerProfile = storage
-            .and_then(|storage| eframe::get_value(storage, profile))
+        let owner_profiles = storage
+            .and_then(|storage| {
+                eframe::get_value(storage, profile).or_else(|| {
+                    eframe::get_value::<OwnerProfile>(storage, profile)
+                        .filter(|entry| entry.source.is_some())
+                        .map(|entry| vec![entry])
+                })
+            })
             .unwrap_or_default();
         let mut controller = Self {
             preferences,
-            owner_profile,
+            owner_profiles,
             ..Self::default()
         };
         controller.restore_owner_profile();
@@ -581,41 +589,65 @@ impl Controller {
         preferences.validate();
         preferences.discard_session_only_bindings();
         eframe::set_value(storage, mappings, &preferences);
-        eframe::set_value(storage, profile, &self.owner_profile);
+        eframe::set_value(storage, profile, &self.owner_profiles);
     }
 
-    pub(super) fn approved_surface(&self, id: &str, switching: bool) -> bool {
-        self.test.is_none()
+    pub(super) fn approved_surface(&self, id: &str, switching: bool, changes: bool) -> bool {
+        if self.test.is_some() {
+            return true;
+        }
+        self.preferences.source.is_some()
             && self.input.is_some()
             && self.verified_profile_port.is_some()
             && self.verified_profile_port == self.preferences.source
-            && self.owner_profile.source == self.preferences.source
-            && self.owner_profile.choice.as_deref() == Some(id)
+            && (changes
+                || self.owner_profiles.iter().any(|saved| {
+                    saved.source == self.preferences.source && saved.choice.as_deref() == Some(id)
+                }))
             && (!switching || self.feedback.is_none())
     }
 
     fn restore_owner_profile(&mut self) {
-        if self.owner_profile.source == self.preferences.source {
-            self.profile.choice.clone_from(&self.owner_profile.choice);
-            self.profile.pickup_choice = self.owner_profile.pickup;
+        let saved = self
+            .owner_profiles
+            .iter()
+            .find(|entry| entry.source == self.preferences.source);
+        self.profile.choice = saved.and_then(|entry| entry.choice.clone());
+        self.profile.pickup_choice = saved.and_then(|entry| entry.pickup);
+        self.listening_paused = saved.is_some_and(|entry| entry.paused);
+    }
+
+    pub(super) fn remember_profile(&mut self) {
+        if self.test.is_some() || self.preferences.source.is_none() {
+            return;
         }
+        let updated = OwnerProfile {
+            source: self.preferences.source.clone(),
+            choice: self.profile.choice.clone(),
+            pickup: self.profile.pickup_choice,
+            paused: self.listening_paused,
+        };
+        if let Some(saved) = self
+            .owner_profiles
+            .iter_mut()
+            .find(|entry| entry.source == updated.source)
+        {
+            if *saved == updated {
+                return;
+            }
+            *saved = updated;
+        } else {
+            self.owner_profiles.push(updated);
+        }
+        self.profile_save_pending = true;
     }
 
     pub(super) fn show_profile(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let previous = (self.profile.choice.clone(), self.profile.pickup_choice);
-        catalog.show_assignment(
-            ui,
-            &mut self.profile,
-            true,
-            self.verified_profile_port.as_ref(),
-        );
+        catalog.show_assignment(ui, &mut self.profile, self.verified_profile_port.as_ref());
         if previous != (self.profile.choice.clone(), self.profile.pickup_choice) {
             self.profile_configuration_changed();
-            self.owner_profile = OwnerProfile {
-                source: self.preferences.source.clone(),
-                choice: self.profile.choice.clone(),
-                pickup: self.profile.pickup_choice,
-            };
+            self.remember_profile();
             self.surface.reset_pickup();
         }
         self.rematch_profile(catalog);
@@ -752,8 +784,7 @@ impl Controller {
     }
 
     pub(super) fn surface_feedback_enabled(&self) -> bool {
-        self.input.is_some()
-            && self.feedback.is_some()
+        (self.test.is_some() || (self.input.is_some() && self.feedback.is_some()))
             && !self.listening_paused
             && self.profile.protocol().is_some()
     }
@@ -763,11 +794,27 @@ impl Controller {
     }
 
     fn surface_feedback_at(&mut self, readback: Option<surface::Readback<'_>>, now: Instant) {
-        if !self.surface_feedback_enabled() || readback.is_none() {
+        let Some(readback) = readback.filter(|_| self.surface_feedback_enabled()) else {
             self.release_surface();
             return;
+        };
+        if let Some(test) = &mut self.test {
+            test.surface.tick_at(
+                &self.surface,
+                &self.profile,
+                &self.surface_track_order,
+                readback,
+                now,
+                |bytes| {
+                    if surface::virtual_port_reply(bytes) {
+                        append_reply(&mut test.reply, bytes);
+                    }
+                    true
+                },
+            );
+            return;
         }
-        let (Some(feedback), Some(readback)) = (&mut self.feedback, readback) else {
+        let Some(feedback) = &mut self.feedback else {
             return;
         };
         let mut result = None;
@@ -808,6 +855,13 @@ impl Controller {
     }
 
     fn release_surface(&mut self) {
+        if let Some(test) = &mut self.test {
+            test.surface.release(|bytes| {
+                if surface::virtual_port_reply(bytes) {
+                    append_reply(&mut test.reply, bytes);
+                }
+            });
+        }
         if let Some(feedback) = &mut self.feedback {
             feedback.release_surface();
         }
@@ -832,6 +886,7 @@ impl Controller {
             if self.input.is_some() {
                 if self.listening_paused && ui.button("Resume monitoring").clicked() {
                     self.listening_paused = false;
+                    self.remember_profile();
                     self.sync_surface_claim();
                 }
                 if ui.add(quiet_button("Disconnect input")).clicked() {
@@ -1345,7 +1400,6 @@ impl Controller {
         self.minilab_pair = false;
         self.minilab_movement = None;
         self.arm(None);
-        self.listening_paused = false;
         self.activity.clear();
         self.held.clear();
         self.received = 0;
@@ -1371,7 +1425,7 @@ impl Controller {
         };
         if let Some(test) = &mut self.test {
             let result = test.launchkey.sync(source.is_some_and(active), |bytes| {
-                append_reply(&mut test.reply, bytes);
+                append_reply(&mut test.reply, &bytes);
                 Ok::<(), std::convert::Infallible>(())
             });
             match result {
@@ -1625,7 +1679,7 @@ impl Controller {
         self.sync_surface_claim();
         self.sync_launchkey_mode();
         let capturing_profile = self.profile_learning();
-        let protocol = self.profile.protocol().filter(|_| self.test.is_none());
+        let protocol = self.profile.protocol();
         let song_input = !self.companion_input && self.test.is_none();
         let learn_in_song =
             song_input && self.song.learn && self.learn_armed != Some(LearnOrigin::Remote);
@@ -1757,11 +1811,12 @@ impl Controller {
                     let signal = if let Some(protocol) = protocol {
                         let (decoded, mapped) = self.surface.decode(protocol, packet);
                         if decoded == Some(surface::Input::Alive) {
-                            if self.input.is_some()
-                                && !self.listening_paused
-                                && let Some(feedback) = &mut self.feedback
-                            {
-                                feedback.surface.receive_liveness();
+                            if !self.listening_paused {
+                                if let Some(test) = &mut self.test {
+                                    test.surface.receive_liveness();
+                                } else if let Some(feedback) = &mut self.feedback {
+                                    feedback.surface.receive_liveness();
+                                }
                             }
                             continue;
                         }
@@ -1840,7 +1895,7 @@ impl Controller {
                             if !learning
                                 && let (Some(session), Some(port), Some(decoded)) =
                                     (session, &source, decoded)
-                                && self.input.is_some()
+                                && input_available
                                 && packet.host_time >= self.cutoff
                                 && !(decoded.master_motion() && self.song.master_unbound())
                                 && let Some(action) = self.surface.apply(
@@ -2192,7 +2247,12 @@ impl Controller {
         let hosted: Vec<_> = std::mem::take(&mut edits.hosted).into_values().collect();
         let launches = std::mem::take(&mut edits.launches);
         let tools = std::mem::take(&mut edits.tools);
-        let commands = edits.control_edits(session, self.companion_input);
+        let mut commands = edits.control_edits(session, self.companion_input);
+        if self.test.is_some() {
+            for edit in &mut commands {
+                edit.gesture = None;
+            }
+        }
         let idle = !disconnected
             && self.profile_action.is_none()
             && commands.is_empty()
@@ -2269,7 +2329,7 @@ impl Controller {
                 test.sent
                     .send(values, |packet| {
                         let [_, status, control, value] = packet.words()[0].to_be_bytes();
-                        append_reply(&mut test.reply, [status, control, value]);
+                        append_reply(&mut test.reply, &[status, control, value]);
                         Ok(())
                     })
                     .err()
@@ -2312,15 +2372,15 @@ pub(super) struct TestPort {
     #[cfg(test)]
     pub timestamp: Option<u64>,
     pub reply: Vec<u8>,
+    surface: surface::Feedback,
     sent: SentFeedback,
     launchkey: LaunchkeyMode,
 }
 
-fn append_reply(reply: &mut Vec<u8>, bytes: [u8; 3]) {
-    if reply.len() >= 3 * 256 {
-        reply.drain(..3);
+fn append_reply(reply: &mut Vec<u8>, bytes: &[u8]) {
+    if reply.len() + bytes.len() <= 3 * 256 {
+        reply.extend_from_slice(bytes);
     }
-    reply.extend(bytes);
 }
 
 struct Feedback {
@@ -2573,6 +2633,7 @@ mod tests {
     mod feedback;
     mod gamepad_learn;
     mod hosted_learn;
+    mod port_profiles;
     mod rack_learn;
     mod song;
     mod tool_learn;
@@ -2769,13 +2830,18 @@ mod tests {
     fn f1055_owner_protocol_persists_without_opening_ports() {
         let mut controller = Controller::default();
         controller.preferences.source = Some(source());
-        controller.owner_profile = OwnerProfile {
-            source: controller.preferences.source.clone(),
-            choice: Some("hui".into()),
-            pickup: Some(true),
-        };
         let mut storage = Storage::default();
         controller.save(&mut storage);
+        eframe::set_value(
+            &mut storage,
+            PROFILE_KEY,
+            &OwnerProfile {
+                source: controller.preferences.source.clone(),
+                choice: Some("hui".into()),
+                pickup: Some(true),
+                ..Default::default()
+            },
+        );
         let mut restored = Controller::load(Some(&storage));
         let catalog = Catalog::default();
         restored.rematch_profile(&catalog);

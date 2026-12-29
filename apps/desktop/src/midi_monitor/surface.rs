@@ -1013,6 +1013,10 @@ impl Feedback {
     }
 }
 
+pub(super) fn virtual_port_reply(bytes: &[u8]) -> bool {
+    bytes == codec::MCU_QUERY || matches!(bytes, [0x90 | 0xe0..=0xe8, _, _] | [0xb0, 0..=0x37, _])
+}
+
 pub(super) fn send(output: &mut MidiOutput, bytes: &[u8]) -> Result<(), ndms_io::IoError> {
     match bytes {
         [0xf0, .., 0xf7] => output.send_sysex(bytes),

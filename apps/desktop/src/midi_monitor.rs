@@ -24,7 +24,7 @@ mod controller;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use mcp::{ScriptControllerSnapshot, ScriptInputScope};
+pub(crate) use mcp::{ControllerInputScope, ScriptControllerSnapshot};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -65,7 +65,6 @@ pub(crate) struct GamepadActivity {
 
 #[derive(Default)]
 pub struct Monitor {
-    profile_save_pending: bool,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Controller,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -139,12 +138,15 @@ impl Monitor {
         Self::default()
     }
 
-    pub(crate) fn save_pending_profile(&mut self, storage: &mut dyn eframe::Storage) -> bool {
-        if !std::mem::take(&mut self.profile_save_pending) {
-            return false;
+    pub(crate) fn save_pending_profile(&mut self, _storage: &mut dyn eframe::Storage) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if std::mem::take(&mut self.controller.profile_save_pending)
+            | std::mem::take(&mut self.companion.profile_save_pending)
+        {
+            self.save(_storage);
+            return true;
         }
-        self.save(storage);
-        true
+        false
     }
 
     pub fn save(&self, _storage: &mut dyn eframe::Storage) {
@@ -262,7 +264,7 @@ impl Monitor {
         for (name, controller) in &mut self.simulated {
             ui.collapsing(format!("Test controller · {name}"), |ui| {
                 self.profiles
-                    .show_assignment(ui, &mut controller.profile, false, None);
+                    .show_assignment(ui, &mut controller.profile, None);
                 controller.rematch_profile(&self.profiles);
                 controller.mapping_ui(ui, session, selected);
             });
@@ -271,7 +273,13 @@ impl Monitor {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn refresh_controller_profile(&mut self, inputs: &[ndms_io::MidiPortInfo]) {
+        let verified = self.controller.verified_profile_port.is_some();
         self.controller.verify_profile_port(inputs);
+        if verified && self.controller.verified_profile_port.is_none() {
+            self.controller.connection_revision += 1;
+            self.sync_script_learn(None);
+            self.revoke_remote_learn();
+        }
         self.controller.rematch_profile(&self.profiles);
     }
 
@@ -290,7 +298,7 @@ impl Monitor {
             capture_active,
             verify_port,
         ) {
-            self.profile_save_pending = true;
+            self.controller.profile_save_pending = true;
             self.reload_profiles(|| true);
         }
     }
@@ -371,6 +379,9 @@ impl Monitor {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn profile_scope(&self) -> Option<u64> {
+        if self.controller.input_connected() && self.controller.verified_profile_port.is_none() {
+            return None;
+        }
         self.profile_files.scope()
     }
 
@@ -812,9 +823,14 @@ impl crate::Desktop {
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.midi_monitor.simulated.values_mut())
+        {
             controller.transport = transport;
-            if controller.profile.protocol().is_some() && controller.input_connected() {
+            if controller.profile.protocol().is_some()
+                && (controller.input_connected() || controller.test.is_some())
+            {
                 controller.surface_track_order =
                     self.workspace.as_ref().map_or_else(Vec::new, |workspace| {
                         crate::arrangement::Arrangement::hardware_surface_track_order(
@@ -838,7 +854,14 @@ impl crate::Desktop {
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            self.midi_monitor
+                .simulated
+                .values_mut()
+                .filter(|controller| controller.profile.protocol().is_some()),
+        ) {
             let knobs = self
                 .workspace
                 .as_ref()
@@ -2115,7 +2138,7 @@ fn f1055_single_poll_undo_keeps_mute_in_either_packet_order() {
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 #[test]
-fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
+fn f1055_switching_virtual_protocol_drops_stale_packets_and_cannot_start_transport() {
     use ndms_mcp::ControllerAction;
     let (mut app, ctx) = keylab_for_test(serde_json::json!({
         "formatVersion":39,"tracks":[{"type":0,"volume":0.75}],
@@ -2125,7 +2148,7 @@ fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
     let port = "Synthetic HUI".to_owned();
     let injected = ControllerAction::Inject {
         port: port.clone(),
-        packets: vec![[0xb0, 0, 100], [0xb0, 0x20, 10]],
+        packets: vec![[0xe8, 127, 127]],
     };
     assert!(monitor.mcp(&injected, session, None).is_ok());
     let selected = ControllerAction::SetController {
@@ -2134,18 +2157,31 @@ fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
         enabled: None,
         pickup: None,
     };
-    assert!(monitor.mcp(&selected, session, None).is_err());
-    assert!(
-        monitor
-            .poll(
-                &ctx,
-                Some(session),
-                session.track_id(0),
-                true,
-                |_, _, _, _| {}
-            )
-            .is_empty()
+    assert_eq!(
+        monitor.mcp(&selected, session, None).unwrap()["protocol"],
+        "mcu"
     );
+    monitor
+        .mcp(
+            &ControllerAction::Inject {
+                port: port.clone(),
+                packets: vec![[0x90, 94, 127], [0x90, 95, 127]],
+            },
+            session,
+            None,
+        )
+        .unwrap();
+    let commands = monitor.poll(
+        &ctx,
+        Some(session),
+        session.track_id(0),
+        true,
+        |_, _, _, _| panic!("virtual input reached a local listener"),
+    );
+    assert!(commands.is_empty());
+    assert!(monitor.simulated[&port].profile_action.is_none());
+    assert!(!app.playback.playing);
+    assert!(!app.recording.busy());
 }
 
 #[cfg(all(

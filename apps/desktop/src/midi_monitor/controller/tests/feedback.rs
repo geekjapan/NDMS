@@ -510,6 +510,10 @@ fn f1055_ring_uses_the_page_and_mode_shown_by_remote_and_the_controller_list() {
         monitor.mcp(&Controllers, &project, None).unwrap(),
         json!([])
     );
+    monitor.controller.verify_profile_port(&[MidiPortInfo {
+        id: 1,
+        name: "Ring input".into(),
+    }]);
     let approved = monitor.mcp_input(&project);
     let info = monitor
         .mcp(&Controllers, &project, approved.as_deref())
@@ -580,7 +584,10 @@ fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
         ..Default::default()
     };
     monitor.controller.sync_project(Some(&project));
-    monitor.controller.rematch_profile(&monitor.profiles);
+    monitor.refresh_controller_profile(&[MidiPortInfo {
+        id: 1,
+        name: "Ring input".into(),
+    }]);
     let ctx = Context::default();
     let poll = |monitor: &mut Monitor, session: &ProjectSession, packets: &[[u8; 3]]| {
         let c = &mut monitor.controller;

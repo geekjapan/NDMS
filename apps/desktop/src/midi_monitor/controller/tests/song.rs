@@ -467,16 +467,18 @@ fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_in
         .verify_profile_port(std::slice::from_ref(&inventory));
     assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
     let mut storage = Storage::default();
-    monitor.controller.owner_profile = OwnerProfile {
+    monitor.controller.owner_profiles = vec![OwnerProfile {
         source: monitor.controller.preferences.source.clone(),
         choice: Some("generic.mackie-control".into()),
         pickup: Some(false),
-    };
+        paused: false,
+    }];
     monitor.controller.save(&mut storage);
     monitor.controller = Controller::load(Some(&storage));
     monitor.select_script_controller_fixture(&session, 7);
     monitor.controller.profile.choice = Some("none".into());
     monitor.controller.rematch_profile(&monitor.profiles);
+    monitor.controller.verify_profile_port(&[]);
     assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
     monitor
         .controller
