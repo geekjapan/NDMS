@@ -34,7 +34,7 @@ mod scope;
 pub mod soundfont;
 mod volt;
 
-pub use scope::{InstrumentScope, TWIN_SCOPE_VALUES};
+pub use scope::{InstrumentScope, MOSAIC_SCOPE_VALUES, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};

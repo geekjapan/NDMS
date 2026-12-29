@@ -7,6 +7,9 @@ use std::sync::{
 
 use crate::MidiEffectKind;
 
+/// A publication takes under a microsecond, so later tries only wait out a preempted writer.
+const READ_TRIES: usize = 64;
+
 struct Readback {
     kind: MidiEffectKind,
     restart: AtomicBool,
@@ -64,7 +67,10 @@ impl MidiEffectObserver {
     }
 
     pub fn scope(&self, output: &mut [f32]) -> usize {
-        for _ in 0..3 {
+        for attempt in 0..READ_TRIES {
+            if attempt > 2 {
+                std::thread::yield_now();
+            }
             let before = self.0.revision.load(Ordering::SeqCst);
             if before & 1 != 0 {
                 continue;
