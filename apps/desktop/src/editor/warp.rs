@@ -19,7 +19,7 @@ use super::{
 use crate::edit_grid::{EditGrid, GridScale, GridSettings, PhraseBars, project_bar};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
-    AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
+    AMBER, MUTED, WELL, WaveformStyle, color as themed, role, secondary, track_color,
 };
 use serde_json::Value;
 
@@ -318,7 +318,7 @@ pub(super) fn controls(
         let value = match (detecting, found) {
             (Some(Goal::Tempo | Goal::Transients), _) => secondary("Detecting…"),
             (_, Some((_, bpm))) => RichText::new(format!("{bpm:.2} BPM")),
-            _ => RichText::new("—").color(themed(SUBTLE)),
+            _ => RichText::new("—").color(role("TextDisabled")), // AudioClipEditorView.cs:688
         };
         ui.label(value).labelled_by(label.id);
     });
@@ -799,12 +799,15 @@ pub(super) fn waveform(
             mirror(left).max(mirror(right)),
             PhraseBars::Off,
         );
-        for beat in lines
+        // AudioClipEditorView.cs:793-794
+        let [beat_ink, bar_ink] = ["GridSubBeat", "BorderDefault"].map(role);
+        for (beat, ink) in lines
             .subdivisions
             .into_iter()
-            .chain(lines.bars.into_iter().map(|(_, beat)| beat))
+            .map(|beat| (beat, beat_ink))
+            .chain(lines.bars.into_iter().map(|(_, beat)| (beat, bar_ink)))
         {
-            painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, themed(GRID)));
+            painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, ink));
         }
     }
     let wave_area =
