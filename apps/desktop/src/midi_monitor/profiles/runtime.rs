@@ -424,6 +424,51 @@ impl Runtime {
         })
     }
 
+    fn role_target(&self, session: &ProjectSession, bank: usize, role: Role) -> Option<Target> {
+        Some(match role {
+            Role::MasterFader => Target::Master,
+            Role::Fader(index) => {
+                let track = session.track_id(bank + index)?;
+                Target::Track(track, Parameter::Gain)
+            }
+            Role::Knob(index) => {
+                let track = session.track_id(bank + index)?;
+                match self.mode {
+                    Mode::Volume => Target::Track(track, Parameter::Gain),
+                    Mode::Pan => Target::Track(track, Parameter::Pan),
+                    Mode::Send(bus) => Target::Send(track, bus),
+                    Mode::Device => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    pub fn controller_assignments<'a>(
+        &'a self,
+        session: &'a ProjectSession,
+        claimed: impl Fn(Control) -> bool + 'a,
+    ) -> impl Iterator<Item = (Address, Option<Target>, Option<usize>)> + 'a {
+        let bank = self.bank_origin(session);
+        self.active
+            .iter()
+            .flat_map(|p| p.assignments())
+            .filter(move |(address, _)| !match address {
+                Address::Plain(control) => claimed(*control),
+                address => address.has_claimed_component(&claimed),
+            })
+            .map(move |(address, declaration)| {
+                (
+                    address,
+                    self.role_target(session, bank, declaration.role),
+                    match declaration.role {
+                        Role::Knob(index) => Some(index),
+                        _ => None,
+                    },
+                )
+            })
+    }
+
     pub fn apply(
         &mut self,
         input: ProfileInput,
@@ -480,21 +525,7 @@ impl Runtime {
                 self.set_mode(mode);
                 return None;
             }
-            Role::MasterFader => Target::Master,
-            Role::Fader(index) => {
-                let track = session.track_id(bank + index)?;
-                Target::Track(track, Parameter::Gain)
-            }
-            Role::Knob(index) => {
-                let track = session.track_id(bank + index)?;
-                match self.mode {
-                    Mode::Volume => Target::Track(track, Parameter::Gain),
-                    Mode::Pan => Target::Track(track, Parameter::Pan),
-                    Mode::Send(bus) => Target::Send(track, bus),
-                    Mode::Device => return None,
-                }
-            }
-            _ => return None,
+            role => self.role_target(session, bank, role)?,
         };
         if blocked(target) {
             return None;

@@ -1346,8 +1346,8 @@ impl Desktop {
         {
             if !workspace.session.is_saved_revision() {
                 workspace.session.mark_saved();
-                self.midi_monitor.project_saved(&workspace.session);
             }
+            self.midi_monitor.project_saved(&workspace.session);
             self.status("No unsaved changes");
             return true;
         }

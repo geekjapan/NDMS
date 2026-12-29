@@ -547,11 +547,13 @@ impl Lanes {
         } else {
             Interaction::Inactive
         };
-        painter.hline(
-            rect.x_range(),
-            rect.center().y,
-            Stroke::new(1.0, themed(GRID)),
-        );
+        if !controller.is_some_and(controller::gesture::pedal) {
+            painter.hline(
+                rect.x_range(),
+                rect.center().y,
+                Stroke::new(1.0, themed(GRID)),
+            );
+        }
         let preview = match (controller, controller_edit) {
             (Some(cc), Some((controls, out))) => self.controller_edit(
                 ui, &response, target, cc, &plot, rect, points, controls, out,
@@ -599,13 +601,24 @@ impl Lanes {
                 painter.circle_filled(screen(*point), 4.0, themed(INK));
             }
         }
-        painter.text(
+        let caption = painter.text(
             area.right_top() - vec2(6.0, -2.0),
             Align2::RIGHT_TOP,
             label,
             readable(10.0),
             themed(MUTED),
         );
+        if controller.is_some_and(|cc| controller::controller_automated(target, cc)) {
+            let note = "Track automation overrides this lane";
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_description(note));
+            let text = painter.layout_no_wrap(note.into(), readable(10.), color(INK));
+            let mut at = area.left_top() + vec2(4., 3.);
+            if at.x + text.size().x >= caption.left() {
+                at.y = caption.bottom();
+            }
+            painter.galley(at, text, color(INK));
+        }
         if controller.is_some() || !matches!(interaction, Interaction::Inactive) {
             return None;
         }
