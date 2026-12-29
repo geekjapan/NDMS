@@ -1290,6 +1290,34 @@ fn fx_without_selection_skips_rack_chain_edits_and_inserts_plugins_dormant() {
 }
 
 #[test]
+fn f1814_double_click_adds_a_plugin_effect_to_the_selected_master() {
+    // MainWindow.Browser.cs 44 and 78 use the selected track, which can be Master.
+    let ctx = context();
+    let mut app = editable_target(&ctx, Tab::AudioEffects);
+    let descriptor = hosted_descriptor(false);
+    let id = descriptor.id;
+    app.device_editor.palette_catalog_fixture = vec![descriptor];
+    let generation = app.workspace.as_ref().unwrap().session.stamp().generation;
+    app.dispatch(Action::SelectMixerMaster(generation), &ctx);
+    let ws = app.workspace.as_ref().unwrap();
+    let before = ws.session.document().manifest().clone();
+    let stamp = ws.session.stamp();
+    activate_device(&ctx, &mut app, Tab::AudioEffects, "Fixture");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp().revision, stamp.revision + 1);
+    let after = session.document().manifest().clone();
+    assert_eq!(after["tracks"], before["tracks"]);
+    let device = session
+        .device_id(TrackId::MASTER, DeviceKind::Audio, 0)
+        .unwrap();
+    let (_, node) = session.hosted_device(TrackId::MASTER, device, id).unwrap();
+    assert_eq!(node["bypassed"], true);
+    assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn f1706_browser_requires_a_visible_approved_plugin_with_the_saved_role_at_commit() {
     use ndms_session::DeviceKind;
     for reason in ["unavailable", "wrong role", "hidden"] {

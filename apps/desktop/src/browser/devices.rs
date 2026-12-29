@@ -934,7 +934,6 @@ impl State {
                                 } else if !target.blocked
                                     && target.master_selected
                                     && stage == DeviceKind::Audio
-                                    && !row.plugin()
                                 {
                                     row.drag_source(stage).queue(
                                         ui.ctx(),
