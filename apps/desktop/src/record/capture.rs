@@ -1048,7 +1048,7 @@ impl Capture {
             .map(|(channels, sink)| InputRoute { channels, sink })
             .collect();
         let audio_clock = match (&count_in, clock) {
-            (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.frames)),
+            (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.frames as u64)),
             (_, clock) => clock,
         };
         let mut output_monitor = None;
