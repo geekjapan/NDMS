@@ -245,3 +245,23 @@ fn utility_accumulates_quiet_seconds_at_callback_boundaries() {
         assert!(!fx.is_idle());
     }
 }
+
+#[test]
+fn modulated_shifter_rings_out_and_wakes_with_a_stopped_transport() {
+    for sync in [0., 1.] {
+        let mut fx = effect(30);
+        fx.set_parameter(0, 0.5);
+        fx.set_parameter(14, sync);
+        fx.set_parameter(18, 0.4);
+        for _ in 0..2 {
+            let mut frames = [[0.; 2]; BLOCK];
+            frames[0] = [0.5, -0.3];
+            fx.process(&mut frames, STOPPED);
+            assert!(frames.iter().flatten().all(|s| s.is_finite()));
+            assert!(frames.iter().flatten().any(|s| s.abs() > 1e-5));
+            assert!(!fx.is_idle());
+            silence(&mut fx, RATE as usize * 2);
+            assert!(fx.is_idle());
+        }
+    }
+}
