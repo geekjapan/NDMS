@@ -1051,7 +1051,7 @@ impl crate::Desktop {
         }
 
         if !self.controller_launch_available()
-            || self.recording.busy() && !matches!(action, Stop | Record | ToggleSlot)
+            || self.recording.busy() && !action.available_while_recording()
         {
             return;
         }
@@ -1710,6 +1710,49 @@ fn f1055_ordered_keylab_record_blocks_the_following_fader_during_session_capture
     );
     app.recording_tick(&ctx);
     assert!(!app.recording.session_capture());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f0140_controller_taps_follow_the_windows_own_tap_rule_until_a_take_lands() {
+    use crate::record::{RecordingAction, RecordingState};
+
+    let (mut app, ctx) = keylab_for_test(serde_json::json!({
+        "formatVersion": 39, "transport": {"bpm": 120}, "sceneCount": 2,
+        "tracks": [{"type": 0, "volume": 0.0}]
+    }));
+    let recovery = tempfile::tempdir().unwrap();
+    app.recording = RecordingState::with_recovery_root(Some(recovery.path()));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.stamp();
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    app.recording_action(RecordingAction::ShowSession, &ctx);
+    poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 127]]);
+    assert!(app.recording.capturing());
+    let tap = |app: &mut crate::Desktop| {
+        app.tap_tempo_until = 0.0;
+        poll_keylab_for_test(app, &ctx, &[[0xb0, 23, 127], [0xb0, 23, 0]]);
+        app.tap_tempo_until > 0.0
+    };
+    assert_eq!(tap(&mut app), app.can_tap_tempo());
+    assert!(app.recording.capturing());
+
+    poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 20, 127]]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(app.recording.busy());
+    assert!(app.can_tap_tempo());
+    assert!(tap(&mut app));
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), before);
 }
 
 #[cfg(all(

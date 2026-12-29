@@ -2112,7 +2112,7 @@ impl Controller {
                                         session,
                                         &mut edits,
                                         mapping,
-                                    ) && enabled
+                                    ) && (enabled || action.available_while_recording())
                                         && profile_actions
                                     {
                                         self.profile_action = Some((action, packet.host_time));
@@ -2123,13 +2123,7 @@ impl Controller {
                                 if profile_actions
                                     && let Some(action) = profile_input.action()
                                     && !self.song.blocks_action(action)
-                                    && (enabled
-                                        || matches!(
-                                            action,
-                                            ProfileAction::Stop
-                                                | ProfileAction::Record
-                                                | ProfileAction::ToggleSlot
-                                        ))
+                                    && (enabled || action.available_while_recording())
                                 {
                                     self.profile_action = Some((action, packet.host_time));
                                     break;

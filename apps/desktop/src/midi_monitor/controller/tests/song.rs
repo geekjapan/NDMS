@@ -225,6 +225,41 @@ fn song_pins_never_grant_transport_or_output_and_buttons_latch() {
 }
 
 #[test]
+fn pinned_transport_ends_a_take_that_refuses_every_other_command() {
+    let mut session = song();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[pin(Target::Stop, 105), pin(Target::Play, 106)],
+        )
+        .unwrap();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Song controller assignments"));
+    frame(
+        &mut c,
+        &session,
+        &ctx,
+        Some("Allow pinned transport buttons this session"),
+    );
+    // An open take closes editing. Only commands that act on the take remain.
+    let mut during_take = |packet: [u8; 3]| {
+        c.queue_timed_for_test(&session, [(midi_host_time(), packet)], true);
+        let edits = c.poll(
+            &ctx,
+            Some(&session),
+            session.track_id(0),
+            false,
+            &mut |_, _, _, _| {},
+        );
+        assert!(edits.is_empty());
+        c.profile_action.take().map(|(action, _)| action)
+    };
+    assert_eq!(during_take([0xb0, 106, 127]), None);
+    assert_eq!(during_take([0xb0, 105, 127]), Some(ProfileAction::Stop));
+}
+
+#[test]
 fn learn_into_song_with_range_removal_and_history_without_local_preferences() {
     let mut session = song();
     let mut c = controller();

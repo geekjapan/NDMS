@@ -99,6 +99,16 @@ pub(crate) enum ProfileAction {
     Steps(functions::Pair, i8),
 }
 
+impl ProfileAction {
+    /// Commands that stay available while a take is open. The rest would edit or replace it.
+    pub(crate) fn available_while_recording(self) -> bool {
+        matches!(
+            self,
+            Self::Stop | Self::Record | Self::ToggleSlot | Self::TapTempo
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoder {
     Absolute,
