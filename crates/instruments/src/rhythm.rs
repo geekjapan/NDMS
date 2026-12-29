@@ -3,6 +3,7 @@
 // Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, RhythmMachine and RhythmVoiceDsp.
 
 mod macros;
+mod tail;
 
 use std::f64::consts::TAU;
 
@@ -490,40 +491,20 @@ impl Pad {
         let [tune, decay, punch, tone, drive, level, pan]: [f32; 7] =
             values[index * 7..][..7].try_into().unwrap();
         let inverse_rate = 1.0 / sample_rate;
-        let (hz, seconds, secondary) = if let Some(sample) = &mut self.sample {
+        let seconds = decay_seconds(index, self.sample.is_some(), decay, punch);
+        let (hz, secondary) = if let Some(sample) = &mut self.sample {
             sample.rate = (f64::from(sample.audio.sample_rate) / sample_rate)
                 * ((f64::from(tune) - 0.5) * 2.0).exp2();
-            (0.0, exp_map(decay, 0.05, 2.0), 0.0)
+            (0.0, 0.0)
         } else {
             match index {
-                0 => (
-                    exp_map(tune, 30.0, 120.0),
-                    exp_map(decay, 0.06, 1.2),
-                    0.03 + 0.05 * tune,
-                ),
-                1 => (
-                    exp_map(tune, 140.0, 330.0),
-                    exp_map(decay, 0.05, 0.5) * (0.4 + 0.6 * (1.0 - punch)),
-                    0.02,
-                ),
-                2 => (
-                    exp_map(tune, 700.0, 1800.0),
-                    exp_map(decay, 0.05, 0.4),
-                    0.01,
-                ),
-                3 => (
-                    exp_map(tune, 900.0, 2600.0),
-                    exp_map(decay, 0.02, 0.12),
-                    0.0,
-                ),
-                4 => (exp_map(tune, 320.0, 900.0), exp_map(decay, 0.02, 0.16), 0.0),
-                5 => (exp_map(tune, 320.0, 900.0), exp_map(decay, 0.08, 0.7), 0.0),
-                6 => (
-                    exp_map(tune, 80.0, 300.0),
-                    exp_map(decay, 0.06, 1.2),
-                    0.03 + 0.05 * tune,
-                ),
-                _ => (exp_map(tune, 200.0, 1200.0), exp_map(decay, 0.05, 0.6), 0.0),
+                0 => (exp_map(tune, 30.0, 120.0), 0.03 + 0.05 * tune),
+                1 => (exp_map(tune, 140.0, 330.0), 0.02),
+                2 => (exp_map(tune, 700.0, 1800.0), 0.01),
+                3 => (exp_map(tune, 900.0, 2600.0), 0.0),
+                4 | 5 => (exp_map(tune, 320.0, 900.0), 0.0),
+                6 => (exp_map(tune, 80.0, 300.0), 0.03 + 0.05 * tune),
+                _ => (exp_map(tune, 200.0, 1200.0), 0.0),
             }
         };
         let pan = pan * 2.0 - 1.0;
@@ -708,6 +689,21 @@ impl Pad {
             voice.active = false;
         }
         [signal * self.level; 2]
+    }
+}
+
+fn decay_seconds(index: usize, sampled: bool, decay: f32, punch: f32) -> f32 {
+    if sampled {
+        return exp_map(decay, 0.05, 2.);
+    }
+    match index {
+        0 | 6 => exp_map(decay, 0.06, 1.2),
+        1 => exp_map(decay, 0.05, 0.5) * (0.4 + 0.6 * (1.0 - punch)),
+        2 => exp_map(decay, 0.05, 0.4),
+        3 => exp_map(decay, 0.02, 0.12),
+        4 => exp_map(decay, 0.02, 0.16),
+        5 => exp_map(decay, 0.08, 0.7),
+        _ => exp_map(decay, 0.05, 0.6),
     }
 }
 
@@ -1272,29 +1268,11 @@ impl VoiceEngine for Rhythm {
     }
 
     fn tail_frames(&self) -> u64 {
-        // The pinned synth pads keep advancing their noise stream even after the volume decays.
-        // -120 dB bounds the audible decay without changing that shared stream.
-        self.pads
-            .iter()
-            .zip(&self.effects)
-            .map(|(pad, effects)| {
-                ((1e-6_f64.ln() / f64::from(pad.env_decay).ln()).ceil() as u64)
-                    .saturating_add((0.024 * self.rate).ceil() as u64)
-                    .saturating_add(
-                        effects
-                            .iter()
-                            .filter(|insert| !insert.bypassed)
-                            .map(|insert| {
-                                insert
-                                    .effect
-                                    .tail_frames()
-                                    .saturating_add(insert.effect.latency_frames() as u64)
-                            })
-                            .fold(0, u64::saturating_add),
-                    )
-            })
-            .max()
-            .unwrap_or(0)
+        self.tail_frames_with_automation(&crate::AutomationBounds::new())
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        self.longest_tail(bounds)
     }
 
     fn enable_rhythm_observation(&mut self, emit: &mut dyn FnMut(usize, usize, EffectObserver)) {
