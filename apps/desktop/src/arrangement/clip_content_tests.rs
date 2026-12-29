@@ -323,3 +323,178 @@ fn a_running_audio_take_covers_the_clip_below_and_splits_its_channels() {
     });
     assert_eq!(boxes.count(), 1);
 }
+
+/// ArrangementView.LaneControl.cs 1523 hides the source and 1600-1613 draws the clip where it lands.
+#[test]
+fn a_clip_dragged_to_another_track_shows_its_notes_there() {
+    let clip = |start: f64, pitch: u8| {
+        json!({"startBeat":start,"lengthBeats":2,"name":format!("Note {pitch}"),
+            "notes":[{"pitch":pitch,"start":0,"length":2}]})
+    };
+    let mut ui = open(json!([
+        {"type":1,"name":"Keys","color":1,"midiClips":[clip(1., 60)]},
+        {"type":1,"name":"Bass","color":2,"midiClips":[clip(6., 48)]}
+    ]));
+    let initial = ui.frame(vec![]);
+    let keys = lane(&initial, "Keys");
+    let bass = lane(&initial, "Bass");
+    let own = [[keys.bottom() - 9., 4.]];
+    assert_eq!(notes(&initial, keys, [1., 3.]), own);
+    let press = pos2(keys.left() + 2. * BEAT, keys.center().y);
+    let below = pos2(press.x + BEAT, bass.center().y);
+    let before = ui.workspace().session.stamp();
+    ui.frame(vec![Event::PointerMoved(press), pointer(press, true)]);
+    ui.frame(vec![Event::PointerMoved(below)]);
+    let dragged = ui.frame(vec![]);
+    // The range is now 48 to 60. One pitch is 30 / 13 px, and the clip is on the top one.
+    let step = 30. / 13.;
+    let shown = notes(&dragged, bass, [2., 4.]);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!((shown[0][0] - (bass.top() + 19.)).abs() < 0.01, "{shown:?}");
+    assert!((shown[0][1] - step).abs() < 0.01, "{shown:?}");
+    assert!(notes(&dragged, keys, [1., 3.]).is_empty());
+    let colour = |index: usize| track_color(ui.workspace().song.tracks[index].color);
+    assert_ne!(colour(0), colour(1));
+    let body = mix(themed(CANVAS), colour(1), 0.18).gamma_multiply(0.5);
+    assert!(dragged.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Rect(shape) if shape.fill == body && bass.contains_rect(shape.rect))
+    }));
+
+    // Back on its own track, the clip is drawn in its lane again.
+    ui.frame(vec![Event::PointerMoved(press)]);
+    let back = ui.frame(vec![]);
+    assert_eq!(notes(&back, keys, [1., 3.]), own);
+    assert!(notes(&back, bass, [2., 4.]).is_empty());
+    ui.frame(vec![Event::PointerMoved(below)]);
+    ui.frame(vec![pointer(below, false)]);
+    ui.frame(vec![]);
+    let session = &ui.workspace().session;
+    assert_eq!(session.stamp().revision, before.revision + 1);
+    let tracks = &session.document().manifest()["tracks"];
+    assert!(tracks[0]["midiClips"].as_array().unwrap().is_empty());
+    let landed = tracks[1]["midiClips"].as_array().unwrap();
+    assert!(landed.iter().any(|clip| clip["startBeat"] == 2.));
+}
+
+/// ArrangementView.LaneControl.cs 121-129 and 2244-2275.
+#[test]
+fn a_solid_clip_draws_its_title_over_notes_that_start_at_its_top() {
+    let clip = |start: f64, name: &str| {
+        json!({"startBeat":start,"lengthBeats":2,"name":name,
+            "notes":[{"pitch":60,"start":0,"length":2}]})
+    };
+    let mut ui = open(json!([
+        {"type":1,"name":"Keys","midiClips":[clip(0., "Plain"), clip(3., "Picked")]}
+    ]));
+    let ws = ui.app.workspace.as_mut().unwrap();
+    let track = ws.session.track_id(0).unwrap();
+    ws.arrangement.selection = Some(Selection {
+        track,
+        clip: Some(1),
+    });
+    ui.app.settings.current.appearance.clip_style = crate::theme::ClipStyle::Solid;
+    ui.app.settings.apply_stored_appearance(&ui.ctx);
+    ui.frame(vec![]);
+    let frame = ui.frame(vec![]);
+    let row = lane(&frame, "Keys");
+    let tone = track_color(ui.workspace().song.tracks[0].color);
+    let boxes = |from: f32, to: f32| {
+        let mut found = Vec::new();
+        for (order, shape) in frame.shapes.iter().enumerate() {
+            let Shape::Rect(shape) = &shape.shape else {
+                continue;
+            };
+            let sides = (shape.rect.left() - row.left() - from * BEAT).abs() < 0.01
+                && (shape.rect.right() - row.left() - to * BEAT).abs() < 0.01;
+            if sides && row.contains_rect(shape.rect) {
+                found.push((order, shape.clone()));
+            }
+        }
+        found
+    };
+    let note = |from: f32, to: f32| {
+        let at = |shape: &Shape| {
+            matches!(shape, Shape::LineSegment { points, .. }
+            if (points[0].x - row.left() - from * BEAT).abs() < 1.5
+                && (points[1].x - row.left() - to * BEAT).abs() < 1.5
+                && row.contains(points[0]) && points[0].y == points[1].y)
+        };
+        frame
+            .shapes
+            .iter()
+            .position(|shape| at(&shape.shape))
+            .unwrap()
+    };
+    // The one pitch of the track is 4 px high at the bottom of the clip.
+    assert_eq!(notes(&frame, row, [0., 2.]), [[row.bottom() - 6., 4.]]);
+    for (span, band, outlined) in [
+        ([0., 2.], mix(tone, Color32::BLACK, 0.30), false),
+        ([3., 5.], themed(AMBER), true),
+    ] {
+        let found = boxes(span[0], span[1]);
+        let body = &found
+            .iter()
+            .find(|(_, shape)| shape.fill == tone)
+            .unwrap()
+            .1;
+        assert_eq!(
+            body.rect.y_range(),
+            egui::Rangef::new(row.top() + 2., row.bottom() - 2.)
+        );
+        let (order, title) = found.iter().find(|(_, shape)| shape.fill == band).unwrap();
+        assert_eq!(
+            title.rect.y_range(),
+            egui::Rangef::new(row.top() + 2., row.top() + 14.)
+        );
+        assert!(
+            *order > note(span[0], span[1]),
+            "the title covers the notes"
+        );
+        let strokes = found.iter().filter(|(_, shape)| shape.stroke.width > 0.);
+        assert_eq!(strokes.count(), usize::from(outlined));
+    }
+    let clip = Rect::from_min_max(pos2(100., 40.), pos2(300., 90.));
+    let fades = clip_adsr_frame(clip, 1.).rect;
+    assert_eq!([fades.top(), fades.bottom()], [46., 87.]);
+    ui.app.settings.current.appearance.clip_style = crate::theme::ClipStyle::Tinted;
+    ui.app.settings.apply_stored_appearance(&ui.ctx);
+    let fades = clip_adsr_frame(clip, 1.).rect;
+    assert_eq!([fades.top(), fades.bottom()], [58.5, 87.]);
+}
+
+/// ArrangementView.LaneControl.cs 568 and 1846: a move along the track carries the clip itself,
+/// and the linked clips on their own tracks with it.
+#[test]
+fn a_clip_moved_along_its_track_and_its_linked_clip_move_as_they_are() {
+    let clip = |name: &str| {
+        json!({"startBeat":1,"lengthBeats":2,"name":name,
+            "notes":[{"pitch":60,"start":0,"length":2}]})
+    };
+    let mut ui = open(json!([
+        {"type":3,"name":"Band","editLink":true},
+        {"type":1,"name":"Keys","color":1,"groupId":0,"midiClips":[clip("A")]},
+        {"type":1,"name":"Bass","color":2,"groupId":0,"midiClips":[clip("B")]}
+    ]));
+    let initial = ui.frame(vec![]);
+    let rows = ["Keys", "Bass"].map(|name| lane(&initial, name));
+    let press = pos2(rows[0].left() + 2. * BEAT, rows[0].center().y);
+    ui.frame(vec![Event::PointerMoved(press), pointer(press, true)]);
+    ui.frame(vec![Event::PointerMoved(press + vec2(3. * BEAT, 0.))]);
+    let dragged = ui.frame(vec![]);
+    for (index, row) in rows.into_iter().enumerate() {
+        let own = [[row.bottom() - 9., 4.]];
+        assert_eq!(notes(&dragged, row, [4., 6.]), own);
+        assert!(notes(&dragged, row, [1., 3.]).is_empty());
+        let tone = track_color(ui.workspace().song.tracks[index + 1].color);
+        let body = mix(themed(CANVAS), tone, 0.18);
+        let bodies = dragged.shapes.iter().filter(|shape| {
+            matches!(&shape.shape, Shape::Rect(shape)
+                if shape.fill == body && row.contains_rect(shape.rect)
+                    && (shape.rect.left() - row.left() - 4. * BEAT).abs() < 0.01)
+        });
+        assert_eq!(bodies.count(), 1);
+    }
+    assert!(!dragged.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Rect(shape) if shape.fill == themed(AMBER).linear_multiply(0.22))
+    }));
+}

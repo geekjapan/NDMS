@@ -126,12 +126,14 @@ fn rect(output: &FullOutput, label: &str) -> Rect {
         .nodes
         .iter()
         .filter(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
-        .filter_map(|(_, node)| Some((node.role(), node.bounds()?)))
-        .max_by_key(|(role, _)| {
-            matches!(
-                role,
+        .filter_map(|(_, node)| Some((node, node.bounds()?)))
+        .max_by_key(|(node, _)| {
+            let control = matches!(
+                node.role(),
                 egui::accesskit::Role::Button | egui::accesskit::Role::ComboBox
-            )
+            );
+            // A menu item comes before a lane whose target has the same name.
+            (control, node.label() == Some(label))
         })
         .map(|(_, bounds)| bounds)
         .unwrap_or_else(|| panic!("missing {label}"));

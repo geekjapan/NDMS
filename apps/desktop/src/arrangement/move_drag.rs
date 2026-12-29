@@ -19,13 +19,13 @@ pub(super) struct Lanes<'a> {
 }
 
 impl Arrangement {
-    pub(super) fn move_drag(
+    pub(super) fn move_drag<'a>(
         &mut self,
         ui: &Ui,
-        scene: ClipScene<'_>,
+        scene: ClipScene<'a>,
         lanes: Lanes<'_>,
         drag: ClipDrag,
-        preview: &mut Vec<DragPreview<'_>>,
+        preview: &mut Vec<DragPreview<'a>>,
         commands: &mut Vec<Command>,
     ) {
         let ClipScene {
@@ -41,6 +41,9 @@ impl Arrangement {
             canvas,
             last,
         } = lanes;
+        if let Some(drag) = &mut self.drag {
+            drag.leaving = false;
+        }
         let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) else {
             return;
         };
@@ -113,9 +116,10 @@ impl Arrangement {
                         ClipScene { scale, ..scene },
                         ClipBody {
                             item: *item,
+                            on: item.track,
                             rect,
                             start_beat: start,
-                            selected: false,
+                            selected: true,
                             response: None,
                             // A new track holds this clip alone.
                             pitches: PitchScale::of_track(std::slice::from_ref(item.clip), None),
@@ -144,6 +148,7 @@ impl Arrangement {
             return;
         }
         let offset = row as isize - outline.position(grabbed.track) as isize;
+        let mut leaving = false;
         let edits = move_targets(
             song,
             outline,
@@ -151,7 +156,9 @@ impl Arrangement {
             delta,
             offset,
             session,
-            |row, start, end| {
+            |item, row, start, end| {
+                let on = &song.tracks[outline.rows[row]];
+                leaving = true;
                 let left = scale.x(start);
                 preview.push(DragPreview {
                     rect: clip_rect(
@@ -161,9 +168,18 @@ impl Arrangement {
                         rows.clip_height(row),
                     ),
                     audio: None,
+                    landing: Some(Landing {
+                        item,
+                        on,
+                        start_beat: start,
+                        opacity: if on.id == item.track.id { 1.0 } else { 0.5 },
+                    }),
                 });
             },
         );
+        if let Some(drag) = &mut self.drag {
+            drag.leaving = leaving;
+        }
         if released {
             self.clipboard_error =
                 (scope.len() > 1 && edits.is_empty() && (offset != 0 || delta.abs() > 1e-9))

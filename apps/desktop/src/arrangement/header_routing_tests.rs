@@ -227,3 +227,35 @@ fn f0442_small_arrangement_header_fits_cue_and_keeps_midi_sources_in_the_menu() 
         json!([])
     );
 }
+
+/// ArrangementView.AutoEditor.cs 87-96 shows the target of every open lane.
+#[test]
+fn f1006_the_smallest_header_with_a_cue_key_still_picks_the_lanes_target() {
+    let mut ui = Harness::new(48.);
+    replace_project(
+        &mut ui,
+        json!([
+            {"type": 1, "name": "Lead", "cue": true},
+            {"type": 1, "name": "Keys"},
+        ]),
+    );
+    let mut drag = |label: &str, by: egui::Vec2| {
+        let frame = ui.frame(vec![]);
+        let from = bounds(control(&frame, label).1).center();
+        ui.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+        ui.frame(vec![Event::PointerMoved(from + by)]);
+        ui.frame(vec![pointer(from + by, false)]);
+    };
+    drag("Arrangement header width", vec2(-100., 0.));
+    drag("Arrangement row height for Lead", vec2(0., -80.));
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    let frame = ui.frame(vec![]);
+    let row = bounds(control(&frame, "Lead automation · Volume").1);
+    assert_eq!((row.left(), row.height()), (160., 30.));
+    let picker = bounds(control(&frame, "Lead automation destination").1);
+    let key = bounds(control(&frame, "Lead automation lane").1);
+    let cue = bounds(control(&frame, "Cue Lead").1);
+    assert!(picker.width() >= 14., "{picker:?}");
+    assert!(key.right() <= picker.left() && picker.right() <= cue.left());
+    assert!(picker.top() >= row.top() && picker.bottom() <= row.bottom());
+}

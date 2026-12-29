@@ -27,8 +27,11 @@ impl PitchScale {
     }
 
     /// One scale for every MIDI clip of a track, so a clip an octave up reads higher.
-    pub(super) fn of_track(clips: &[Clip], take: Option<&MidiTake>) -> Option<Self> {
-        let written = clips.iter().flat_map(|clip| match &clip.content {
+    pub(super) fn of_track<'a>(
+        clips: impl IntoIterator<Item = &'a Clip>,
+        take: Option<&MidiTake>,
+    ) -> Option<Self> {
+        let written = clips.into_iter().flat_map(|clip| match &clip.content {
             ClipContent::Midi(notes) => notes.as_slice(),
             ClipContent::Audio { .. } => &[],
         });

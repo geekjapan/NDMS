@@ -58,23 +58,16 @@ impl LoopOutline {
         })
     }
 
-    pub(super) fn paint(
-        &self,
-        painter: &Painter,
-        body: Color32,
-        title: Color32,
-        stroke: Stroke,
-    ) -> Painter {
+    /// The top and the bottom edge of every pass.
+    fn passes(&self) -> impl Iterator<Item = [Vec<Pos2>; 2]> + '_ {
         let rect = self.rect;
-        let mut band = rect;
-        band.max.y = rect.top() + if named(rect) { 15. } else { 3. };
-        let title_painter = painter.with_clip_rect(band);
         let outer = |x| Joint {
             x,
             radius: self.corner,
         };
         let mut left = outer(rect.left());
-        for right in self.joints.iter().copied().chain([outer(rect.right())]) {
+        let rights = self.joints.iter().copied().chain([outer(rect.right())]);
+        rights.map(move |right| {
             let mut top = Vec::with_capacity(10);
             for (joint, side) in [(left, -1.), (right, 1.)] {
                 for step in 0..=4 {
@@ -92,12 +85,29 @@ impl LoopOutline {
                 .rev()
                 .map(|p| pos2(p.x, rect.bottom() - (p.y - rect.top())))
                 .collect();
-            let polygon: Vec<_> = top.iter().chain(&bottom).copied().collect();
-            painter.add(Shape::convex_polygon(polygon.clone(), body, Stroke::NONE));
-            title_painter.add(Shape::convex_polygon(polygon, title, Stroke::NONE));
+            left = right;
+            [top, bottom]
+        })
+    }
+
+    fn fill(&self, painter: &Painter, color: Color32) {
+        for edges in self.passes() {
+            painter.add(Shape::convex_polygon(edges.concat(), color, Stroke::NONE));
+        }
+    }
+
+    pub(super) fn title(&self, painter: &Painter, height: f32, color: Color32) {
+        let mut band = self.rect;
+        band.max.y = band.top() + height;
+        self.fill(&painter.with_clip_rect(band), color);
+    }
+
+    pub(super) fn paint(&self, painter: &Painter, body: Color32, stroke: Stroke, seam: Stroke) {
+        let rect = self.rect;
+        self.fill(painter, body);
+        for [top, bottom] in self.passes() {
             painter.add(Shape::line(top, stroke));
             painter.add(Shape::line(bottom, stroke));
-            left = right;
         }
         for x in [rect.left(), rect.right()] {
             painter.vline(
@@ -106,7 +116,7 @@ impl LoopOutline {
                 stroke,
             );
         }
-        let seam = Stroke::new(stroke.width, stroke.color.linear_multiply(0.3));
+        let seam = Stroke::new(seam.width, seam.color.linear_multiply(0.3));
         for joint in &self.joints {
             painter.vline(
                 joint.x,
@@ -114,6 +124,10 @@ impl LoopOutline {
                 seam,
             );
         }
-        painter.with_clip_rect(rect.shrink2(vec2(0., self.corner)))
+    }
+
+    /// The part of the clip that no notch cuts.
+    pub(super) fn inside(&self, painter: &Painter) -> Painter {
+        painter.with_clip_rect(self.rect.shrink2(vec2(0., self.corner)))
     }
 }
