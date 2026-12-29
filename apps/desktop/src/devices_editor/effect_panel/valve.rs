@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::compact::{Controls, PERCENT, Scale};
 use super::{Gesture, Panel, oversampling, physical::Dial, tabs};
-use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO};
+use crate::theme::role;
 
 const MODELS: [&str; 7] = ["Clean", "Boost", "Blues", "Rock", "Lead", "Heavy", "Bass"];
 const CABINETS: [&str; 5] = [
@@ -348,24 +348,25 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
         )
     };
     for (hz, text) in view.ticks {
-        painter.vline(x(hz), area.y_range(), Stroke::new(1.0, GRID));
+        painter.vline(x(hz), area.y_range(), Stroke::new(1.0, role("VizGrid")));
         if rect.width() >= 150.0 {
             painter.text(
                 egui::pos2(x(hz), area.bottom() + 2.0),
                 Align2::CENTER_TOP,
                 text,
                 FontId::monospace(10.0),
-                MUTED,
+                role("TextAxis"),
             );
         }
     }
     for db in [-24.0, -18.0, -12.0, -6.0, 0.0, 6.0, 12.0] {
         if db > view.db[0] && db < view.db[1] {
-            painter.hline(
-                area.x_range(),
-                y(db),
-                Stroke::new(1.0, if db == 0.0 { LINE } else { GRID }),
-            );
+            let ink = role(if db == 0.0 {
+                "BorderDefault"
+            } else {
+                "VizGrid"
+            });
+            painter.hline(area.x_range(), y(db), Stroke::new(1.0, ink));
         }
     }
 
@@ -378,9 +379,11 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
     if let Some((grid, now, reference)) = response_samples(scope, view.offset) {
         let point =
             |hz, values| egui::pos2(x(hz), y(interpolate(values, octave_fraction(hz, grid))));
+        // ValveViews.cs:81-83
+        let faint = role("TextTertiary").gamma_multiply_u8(0x90);
         for (values, dashed, stroke) in [
-            (reference, true, Stroke::new(1.0, MUTED)),
-            (now, false, Stroke::new(1.8, SOLO)),
+            (reference, true, Stroke::new(1.0, faint)),
+            (now, false, Stroke::new(1.8, role("VizInk"))),
         ] {
             let [lo, hi] = view.band;
             let points: Vec<_> = (0..=96)
@@ -398,7 +401,12 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
             4000.0
         };
         if !cab_off {
-            painter.circle_filled(point(marker, now), 4.0, AMBER);
+            let ink = role(if plot.gesture.is_some() {
+                "Accent"
+            } else {
+                "TextSecondary"
+            });
+            painter.circle_filled(point(marker, now), 4.0, ink);
         }
     } else {
         ui.label("Response unavailable");
@@ -488,13 +496,13 @@ pub(super) fn harmonics(ui: &Ui, rect: Rect, levels: Option<&[f32]>, hiss_floor:
         .with_max_y(rect.bottom() - 17.0);
     let y = |db: f32| egui::lerp(area.y_range(), (-db / 96.0).clamp(0.0, 1.0));
     for db in [-72.0, -48.0, -24.0] {
-        painter.hline(area.x_range(), y(db), Stroke::new(1.0, GRID));
+        painter.hline(area.x_range(), y(db), Stroke::new(1.0, role("VizGrid")));
     }
     if let Some(db) = hiss_floor.filter(|&db| db > -96.0) {
         let y = y(db);
         painter.extend(Shape::dashed_line(
             &[egui::pos2(area.left(), y), egui::pos2(area.right(), y)],
-            Stroke::new(1.0, MUTED),
+            Stroke::new(1.0, role("TextTertiary")),
             4.0,
             3.0,
         ));
@@ -510,19 +518,18 @@ pub(super) fn harmonics(ui: &Ui, rect: Rect, levels: Option<&[f32]>, hiss_floor:
                 Align2::CENTER_TOP,
                 name,
                 FontId::monospace(10.0),
-                MUTED,
+                role("TextAxis"),
             );
         }
         if let Some(&db) = levels
             .and_then(|levels| levels.get(i))
             .filter(|&&db| db > -96.0 && db.is_finite())
         {
-            let color = if i == 0 {
-                INK
-            } else if hiss_floor.is_some_and(|floor| db < floor) {
-                MUTED
+            // VintageViews.cs:271-278
+            let color = if i > 0 && hiss_floor.is_some_and(|floor| db < floor) {
+                role("TextDisabled")
             } else {
-                SOLO
+                role("VizInk")
             };
             painter.line_segment(
                 [egui::pos2(x, area.bottom()), egui::pos2(x, y(db))],
@@ -537,14 +544,14 @@ pub(super) fn grid(painter: &Painter, rect: Rect, columns: usize) {
         painter.vline(
             egui::lerp(rect.x_range(), i as f32 / columns as f32),
             rect.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
     for i in 1..4 {
         painter.hline(
             rect.x_range(),
             egui::lerp(rect.y_range(), i as f32 * 0.25),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
 }
