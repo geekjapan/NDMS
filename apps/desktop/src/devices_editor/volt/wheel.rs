@@ -65,9 +65,6 @@ struct Request {
 
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) enum Pitch {
-    Volt {
-        inline: bool,
-    },
     /// Rests where the patch stores its bend.
     Stored(f64),
     /// Rests there too, on an instrument that adds MIDI bend to the stored one.
@@ -81,19 +78,26 @@ pub(in crate::devices_editor) fn show(
     range: f64,
     pitch: Pitch,
 ) -> egui::Response {
-    let (inline, resting) = match pitch {
-        Pitch::Volt { inline } => (inline, CENTER),
-        Pitch::Stored(bend) | Pitch::Added(bend) => {
-            (true, (bend * 16_384.0).round().clamp(0.0, 16_383.0) as u16)
-        }
-    };
+    turn(ui, session, route, range, pitch).0
+}
+
+/// The wheel with the bend it is held at, and the bend it springs back to when it is let go.
+pub(in crate::devices_editor) fn turn(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    route: Option<Route<'_>>,
+    range: f64,
+    pitch: Pitch,
+) -> (egui::Response, Option<(f64, bool)>) {
+    let (Pitch::Stored(bend) | Pitch::Added(bend)) = pitch;
+    let resting = (bend * 16_384.0).round().clamp(0.0, 16_383.0) as u16;
     let key = ui.id().with("volt-pitch-wheel");
     let stamp = session.stamp();
     let active = ui
         .data(|data| data.get_temp::<(Stamp, u16)>(key))
         .filter(|(started, _)| *started == stamp);
     let mut value = active.map_or(resting, |(_, value)| value);
-    ui.spacing_mut().slider_width = if inline { 54.0 } else { 98.0 };
+    ui.spacing_mut().slider_width = 54.0;
     let response = ui
         .add_enabled(
             route.is_some(),
@@ -136,7 +140,7 @@ pub(in crate::devices_editor) fn show(
             pointer || keyboard,
         )
     });
-    if let Some(route) = route
+    let touch = if let Some(route) = route
         && response.enabled()
         && focused
         && held
@@ -157,15 +161,17 @@ pub(in crate::devices_editor) fn show(
             data.insert_temp(key, (stamp, value));
             data.insert_temp(Id::new(REQUEST), request);
         });
+        Some((f64::from(value) / 16_384.0, false))
     } else {
         ui.data_mut(|data| data.remove::<(Stamp, u16)>(key));
         value = resting;
-    }
+        active.map(|_| (bend, true))
+    };
     let semitones = (f64::from(value) / f64::from(CENTER) - 1.0) * range;
-    let readout = if !matches!(pitch, Pitch::Volt { .. }) && semitones.abs() < 0.05 {
+    let readout = if semitones.abs() < 0.05 {
         format!("±{range:.0} st")
     } else {
-        format!("{semitones:+.1} st")
+        format!("{semitones:+.1} st").replace('-', "−")
     };
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::slider(true, f64::from(value), "Pitch bend");
@@ -174,7 +180,7 @@ pub(in crate::devices_editor) fn show(
     });
     ui.label(crate::theme::secondary("Pitch"));
     ui.label(readout);
-    response
+    (response, touch)
 }
 
 #[derive(Default)]
@@ -326,7 +332,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        bounds = show(ui, &session, route, 2.0, Pitch::Volt { inline: false }).rect;
+                        bounds = show(ui, &session, route, 2.0, Pitch::Added(0.5)).rect;
                     });
                     preview.update(ctx, Some(&mut control), Some(&session), true);
                 },

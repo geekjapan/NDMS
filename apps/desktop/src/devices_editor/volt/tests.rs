@@ -214,7 +214,7 @@ fn large_editor_matrix_drag_and_clear_use_the_signed_routes() {
         click(text(&large, "Mod")),
     );
     let (matrix, _) = wide_frame(&ctx, &mut panel, &session, track, vec![]);
-    for name in SOURCES.into_iter().chain(DESTS) {
+    for &name in ROUTES.sources.iter().chain(ROUTES.destinations) {
         assert!(has(&matrix, name), "missing route label {name}");
     }
 

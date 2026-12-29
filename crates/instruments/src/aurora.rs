@@ -1168,6 +1168,8 @@ impl VoiceEngine for Aurora {
             0.0,
             4.0,
             0.0,
+            self.params[Bend],
+            self.mod_wheel,
         ];
         let newest = self
             .voices
@@ -1180,7 +1182,7 @@ impl VoiceEngine for Aurora {
             let bus = self.patch.modulation_bus(voice, lfo, self.mod_wheel);
             values[..2].copy_from_slice(&self.patch.positions(bus[2], voice.expression.slide()));
         }
-        values[6..].copy_from_slice(&self.envelope_trace);
+        values[6..10].copy_from_slice(&self.envelope_trace);
         Some(SynthScope::Aurora(values))
     }
 

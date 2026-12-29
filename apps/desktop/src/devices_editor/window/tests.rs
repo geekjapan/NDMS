@@ -3645,3 +3645,105 @@ fn f1659_master_rack_plugin_is_approved_from_its_card_and_again_after_reopening(
     approve(&mut test);
     assert!(active(&test));
 }
+
+#[test]
+fn a_grain_inside_a_rack_opens_its_own_card() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    // The pinned rack builds the instrument's whole card in its window: RackCardView.cs:229-262.
+    let grain = |name: &str| Chain {
+        name: name.into(),
+        instrument: Child {
+            kind: 10,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains = vec![grain("Built in"), grain("Cloud")];
+    let sample = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.3; 2]; 12_000],
+        }),
+        1,
+    )
+    .unwrap();
+    let row = json!({"deviceIndex": -1, "chain": 1, "rootNote": 51, "sample": sample.path()});
+    let (doc, state) = project()
+        .with_prepared_audio_asset(sample)
+        .unwrap()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 1, "name": "Keys",
+        "instrument": {"kind": 3, "state": state, "rackGrainSamples": [row]}
+    }));
+    let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Cloud");
+    test.open_control("Grain: Dedicated device editor");
+    // This chain's own sample and root, not the built-in pad of the other one.
+    test.until_visible("0.25 s · 48.0 kHz");
+    test.open_control("Pitch");
+    test.until_visible(&crate::editor::note_name(51));
+    let (_, coarse) = test.until_visible("Coarse");
+    let coarse = {
+        let (tree, _) = test.frame(vec![]);
+        tree.nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("Coarse") && node.supports_action(AccessAction::SetValue)
+            })
+            .map_or(coarse, |(id, _)| *id)
+    };
+    let before = test.session().rack_state(rack).unwrap();
+    let actions = test
+        .frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::SetValue,
+            target: coarse,
+            data: Some(egui::accesskit::ActionData::NumericValue(0.75)),
+        })])
+        .1;
+    assert_eq!(actions.len(), 1);
+    test.dispatch(actions);
+    let index = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 10)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|parameter| parameter.id == "coarse")
+        .unwrap();
+    let read = |state: &RackState, chain: usize| {
+        ndms_instruments::parameter_values(10, state.chains[chain].instrument.payload.bytes())
+            .unwrap()[index]
+    };
+    let after = test.session().rack_state(rack).unwrap();
+    assert_eq!((read(&after, 0), read(&after, 1)), (read(&before, 0), 0.75));
+    assert_eq!(after.chains[0], before.chains[0]);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Rack Grain.nota");
+    ndms_storage::save_as(test.session().document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let track = reopened.track_id(2).unwrap();
+    let saved = reopened
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(read(&reopened.rack_state(saved).unwrap(), 1), 0.75);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack).unwrap(), before);
+}

@@ -18,7 +18,7 @@ use crate::{LfoPlayback, PENDULUM_SCOPE_VALUES, VoiceEngine};
 const SCALAR_SCOPE_VALUES: usize = 9;
 pub const TWIN_SCOPE_VALUES: usize = 38;
 pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
-pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
+pub(crate) const AURORA_SCOPE_VALUES: usize = 12;
 pub(crate) const MOSAIC_SCOPE_VALUES: usize = 138;
 const MOSAIC_PEAK: usize = 6;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
@@ -29,11 +29,18 @@ pub(crate) enum SynthScope {
     Pendulum,
     Sampler([f32; 10]),
     EnvelopePair([f32; 4]),
-    Bass([f32; 6]),
+    /// Two envelopes, then the pitch and mod wheels.
+    Wheels([f32; 6]),
     Operator(f64),
     Twin([f32; TWIN_SCOPE_VALUES]),
-    Consort { values: [f32; 29], rate: f64 },
-    Pentad { values: [f32; 28], rate: f64 },
+    Consort {
+        values: [f32; 29],
+        rate: f64,
+    },
+    Pentad {
+        values: [f32; 28],
+        rate: f64,
+    },
     Rhythm([f32; RHYTHM_SCOPE_VALUES]),
     Aurora([f32; AURORA_SCOPE_VALUES]),
     Keys([f32; SCALAR_SCOPE_VALUES]),
@@ -116,7 +123,7 @@ impl SynthScope {
             Self::Rhythm(values) => values,
             Self::Aurora(values) => values,
             Self::EnvelopePair(values) => values,
-            Self::Bass(values) => values,
+            Self::Wheels(values) => values,
         };
         if let Some(snapshot) = &state.snapshot {
             snapshot.publish(samples, 0.);
@@ -280,7 +287,7 @@ impl ScopeTiming {
             SynthScope::Pendulum => (PENDULUM_SCOPE_VALUES, None),
             SynthScope::Sampler(values) => (values.len(), None),
             SynthScope::EnvelopePair(values) => (values.len(), None),
-            SynthScope::Bass(values) => (values.len(), None),
+            SynthScope::Wheels(values) => (values.len(), None),
             SynthScope::Operator(_) => (0, None),
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };

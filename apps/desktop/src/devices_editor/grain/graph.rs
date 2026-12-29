@@ -12,7 +12,7 @@ use super::{Card, Chain, ControlValue, instrument_control, record_touch};
 use crate::{
     browser::{BrowserAudio, ClipSample},
     song::Waveform,
-    theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL},
+    theme,
 };
 
 const HEIGHT: f32 = 104.0;
@@ -23,6 +23,8 @@ pub(super) struct Display<'a> {
     pub(super) heads: &'a [f32],
     pub(super) band: Option<f32>,
     pub(super) rate: f64,
+    /// Whether a dropped sound loads here.
+    pub(super) loads: bool,
 }
 
 pub(super) fn show(
@@ -43,15 +45,17 @@ pub(super) fn show(
         return (None, None);
     }
     let response = response.on_hover_cursor(CursorIcon::ResizeHorizontal);
-    ClipSample::drop_on(
-        ui,
-        frame,
-        ndms_session::PreparedSampleTarget::Instrument {
-            track: chain.track,
-            kind: ndms_session::SampleInstrumentKind::Grain,
-        },
-    );
-    let hover_drop = response.dnd_hover_payload::<BrowserAudio>().is_some();
+    if display.loads {
+        ClipSample::drop_on(
+            ui,
+            frame,
+            ndms_session::PreparedSampleTarget::Instrument {
+                track: chain.track,
+                kind: ndms_session::SampleInstrumentKind::Grain,
+            },
+        );
+    }
+    let hover_drop = display.loads && response.dnd_hover_payload::<BrowserAudio>().is_some();
     let drop = hover_drop
         .then(|| response.dnd_release_payload::<BrowserAudio>())
         .flatten()
@@ -118,7 +122,13 @@ pub(super) fn show(
 
 fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, hover_drop: bool) {
     let painter = ui.painter();
-    painter.rect(frame, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    painter.rect(
+        frame,
+        3,
+        theme::color(theme::WELL),
+        Stroke::new(1.0, theme::color(theme::LINE)),
+        StrokeKind::Inside,
+    );
     let painter = painter.with_clip_rect(frame);
     let x_at = |fraction| plot.left() + plot.width() * fraction;
     let x = x_at(position);
@@ -131,10 +141,14 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
                 plot.y_range(),
             ),
             0,
-            SOLO.gamma_multiply(0.12),
+            theme::color(theme::SOLO).gamma_multiply(0.12),
         );
     }
-    painter.hline(plot.x_range(), middle, Stroke::new(1.0, GRID));
+    painter.hline(
+        plot.x_range(),
+        middle,
+        Stroke::new(1.0, theme::color(theme::GRID)),
+    );
     if let Some(wave) = display
         .waveform
         .filter(|wave| wave.frames > 0 && wave.sample_rate > 0)
@@ -144,13 +158,17 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         for tick in 1..divisions {
             let fraction = tick as f32 / divisions as f32;
             let grid_x = x_at(fraction);
-            painter.vline(grid_x, plot.y_range(), Stroke::new(1.0, GRID));
+            painter.vline(
+                grid_x,
+                plot.y_range(),
+                Stroke::new(1.0, theme::color(theme::GRID)),
+            );
             painter.text(
                 egui::pos2(grid_x - 3.0, plot.bottom()),
                 Align2::RIGHT_BOTTOM,
                 format!("{:.2} s", length * f64::from(fraction)),
                 FontId::monospace(9.0),
-                MUTED,
+                theme::color(theme::MUTED),
             );
         }
         let [low, high] = wave.peaks(0, wave.frames);
@@ -167,14 +185,14 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
             painter.vline(
                 x,
                 middle - high / maximum * amplitude..=middle - low / maximum * amplitude,
-                Stroke::new(1.2, MUTED),
+                Stroke::new(1.2, theme::color(theme::MUTED)),
             );
         }
     }
     if display.band.is_some() {
         painter.extend(Shape::dashed_line(
             &[egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-            Stroke::new(1.3, AMBER),
+            Stroke::new(1.3, theme::color(theme::AMBER)),
             3.0,
             3.0,
         ));
@@ -185,7 +203,11 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         .filter(|&&head| (0.0..=1.0).contains(&head))
     {
         let x = x_at(head);
-        painter.vline(x, plot.y_range(), Stroke::new(1.2, AMBER));
+        painter.vline(
+            x,
+            plot.y_range(),
+            Stroke::new(1.2, theme::color(theme::AMBER)),
+        );
     }
     for grain in display.grains.chunks_exact(3) {
         let [position, pan, level] = [grain[0], grain[1], grain[2]];
@@ -200,7 +222,7 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         painter.circle_filled(
             point,
             1.2 + level * 2.2,
-            SOLO.gamma_multiply(0.35 + level * 0.55),
+            theme::color(theme::SOLO).gamma_multiply(0.35 + level * 0.55),
         );
     }
     painter.text(
@@ -208,9 +230,14 @@ fn paint(ui: &Ui, frame: Rect, plot: Rect, position: f32, display: Display<'_>, 
         Align2::LEFT_TOP,
         format!("{:.0} gr/s", display.rate),
         FontId::monospace(10.0),
-        MUTED,
+        theme::color(theme::MUTED),
     );
     if hover_drop {
-        painter.rect_stroke(frame, 3, Stroke::new(2.0, AMBER), StrokeKind::Inside);
+        painter.rect_stroke(
+            frame,
+            3,
+            Stroke::new(2.0, theme::color(theme::AMBER)),
+            StrokeKind::Inside,
+        );
     }
 }

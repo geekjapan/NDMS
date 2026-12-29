@@ -453,7 +453,13 @@ const GRAIN: [&str; 23] = [
 
 #[test]
 fn every_named_instrument_names_each_of_its_controls() {
-    for (kind, names) in [(2, &PHYSICAL[..]), (5, &AURORA), (6, &VOLT), (7, &BASS), (10, &GRAIN)] {
+    for (kind, names) in [
+        (2, &PHYSICAL[..]),
+        (5, &AURORA),
+        (6, &VOLT),
+        (7, &BASS),
+        (10, &GRAIN),
+    ] {
         let registration = crate::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == kind)

@@ -347,13 +347,20 @@ impl Plot {
     }
 
     fn hit(self, envelope: Envelope, point: Pos2) -> Option<Handle> {
+        let grab = self.grab(envelope, point)?;
+        (grab.1.distance(point) <= 8.0).then_some(grab.0)
+    }
+
+    /// What a press moves: the nearest breakpoint wherever it lands. A curve's diamond is a
+    /// small target and wins only when the press is right on it (VoltEnv.cs:260-275).
+    fn grab(self, envelope: Envelope, point: Pos2) -> Option<(Handle, Pos2)> {
+        let distance = |pos: Pos2| (pos.x - point.x).abs() + (pos.y - point.y).abs();
         self.handles(envelope)
             .into_iter()
             .filter(|(_, _, enabled)| *enabled)
-            .map(|(handle, pos, _)| (handle, pos.distance(point)))
-            .filter(|(_, distance)| *distance <= 8.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(handle, _)| handle)
+            .map(|(handle, pos, _)| (handle, pos))
+            .filter(|(handle, pos)| !handle.bends() || distance(*pos) <= 12.0)
+            .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
     }
 
     fn field_at(self, point: Pos2) -> Option<usize> {
@@ -382,6 +389,10 @@ enum Handle {
 }
 
 impl Handle {
+    fn bends(self) -> bool {
+        matches!(self, Self::DecayCurve | Self::ReleaseCurve)
+    }
+
     fn slots(self) -> &'static [usize] {
         match self {
             Self::Attack => &[0],
@@ -505,6 +516,10 @@ pub(super) fn show(
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(envelope.spec.title);
+                    if let Some(target) = target(kind, envelope.spec.prefix, reg.parameters, params)
+                    {
+                        ui.label(theme::secondary(target));
+                    }
                     if !envelope.spec.ids[6].is_empty() {
                         let exponential = envelope.values[6] >= 0.5;
                         for (mode, label) in [(false, "Lin"), (true, "Exp")] {
@@ -525,7 +540,8 @@ pub(super) fn show(
                 draw(ui, envelope, span, (card.id, stamp), scope, edit);
             });
         };
-        if kind == 6 && envelopes.len() == 2 && ui.available_width() >= 340.0 {
+        // These three cards draw their pair side by side on one time scale.
+        if matches!(kind, 5..=7) && ui.available_width() >= 340.0 {
             ui.columns(2, |columns| {
                 for (column, envelope) in columns.iter_mut().zip(envelopes) {
                     panel(column, envelope);
@@ -537,6 +553,27 @@ pub(super) fn show(
             }
         }
     });
+}
+
+/// Where an envelope lands, as its card names it.
+fn target(
+    kind: i32,
+    prefix: &str,
+    definitions: &[ndms_instruments::Parameter],
+    params: &[Parameter],
+) -> Option<String> {
+    match (kind, prefix) {
+        (5, "") => Some("→ Amp".into()),
+        (5, _) => Some(super::aurora::envelope_target(|id| {
+            let index = definitions.iter().position(|p| p.id == id);
+            index
+                .and_then(|index| params.get(index))
+                .map_or(0.5, Parameter::value)
+        })),
+        (6 | 7, "") => Some("→ Level".into()),
+        (6 | 7, _) => Some("→ Cutoff".into()),
+        _ => None,
+    }
 }
 
 fn stage_slots(slot: usize) -> &'static [usize] {
@@ -593,12 +630,13 @@ fn draw(
     } else {
         if response.drag_started_by(egui::PointerButton::Primary)
             && let Some(origin) = ui.input(|input| input.pointer.press_origin())
-            && let Some(handle) = plot.hit(envelope, origin)
+            && let Some((handle, at)) = plot.grab(envelope, origin)
         {
             drag = Some(Drag {
                 stamp,
                 handle,
-                origin,
+                // A breakpoint goes to the pointer; a bend follows how far the pointer moves.
+                origin: if handle.bends() { origin } else { at },
                 pps,
                 height: bounds.height(),
             });

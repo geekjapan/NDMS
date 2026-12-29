@@ -14,7 +14,7 @@ use crate::theme;
 
 use super::{
     Card, Chain, envelope,
-    fields::{BIPOLAR, Fields, PERCENT, Unit, dimmed, row, tabs},
+    fields::{BIPOLAR, Fields, PERCENT, Unit, dimmed, row, tabs_with},
     parameters::{Parameter, graph_entry},
 };
 
@@ -55,7 +55,12 @@ pub(super) fn show(
     ui.push_id(("physical", generation, card.id), |ui| {
         let width = ui.available_width().min(700.0);
         let sound = |ui: &mut Ui, fields: &mut Fields<'_>| {
-            if tabs(ui, &["Exciter", "Resonator"]) == 0 {
+            let bank = ui.id().with("bank");
+            let bank = ui.data(|data| data.get_temp(bank).unwrap_or_default());
+            let tab = tabs_with(ui, &["Exciter", "Resonator"], |ui, tab| {
+                ui.label(theme::secondary(summary(fields, tab, bank)));
+            });
+            if tab == 0 {
                 exciter(ui, fields, scope);
             } else {
                 resonator(ui, fields, scope, rate);
@@ -79,6 +84,39 @@ pub(super) fn show(
             output(ui, &mut fields, scope);
         }
     });
+}
+
+/// What the open tab holds, in a few words.
+fn summary(fields: &Fields<'_>, tab: usize, bank: usize) -> String {
+    let named = |bank: usize| {
+        let kind = selection(
+            fields.value(["r1type", "r2type"][bank]) as f32,
+            BANK_TYPES.len(),
+        );
+        BANK_TYPES[kind].to_lowercase()
+    };
+    if tab == 0 {
+        let mut parts = Vec::new();
+        for (id, name) in [("malletvol", "mallet"), ("noisevol", "noise")] {
+            let level = fields.value(id);
+            if level > 0.001 {
+                parts.push(format!("{name} {}", PERCENT.format(level)));
+            }
+        }
+        if parts.is_empty() {
+            parts.push("no exciter".into());
+        }
+        parts.push(named(0));
+        return parts.join(" → ");
+    }
+    let structure = match (fields.on("r2on"), fields.on("structure")) {
+        (false, _) => "res 1 only",
+        (true, false) => "1→2",
+        (true, true) => "1+2",
+    };
+    let decay = fields.value(["r1decay", "r2decay"][bank]);
+    let decay = Unit::Seconds(DECAY.0, DECAY.1).format(decay);
+    format!("{structure} · {} · decay {decay}", named(bank))
 }
 
 fn exciter(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
@@ -154,8 +192,10 @@ fn resonator(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32], rate: f64) {
     let mut bank = ui.data(|data| data.get_temp::<usize>(key).unwrap_or_default());
     let second_on = fields.on("r2on");
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut bank, 0, "Resonator 1");
-        ui.selectable_value(&mut bank, 1, "Resonator 2");
+        for (index, name) in ["Resonator 1", "Resonator 2"].into_iter().enumerate() {
+            ui.selectable_value(&mut bank, index, name)
+                .on_hover_text("Which resonator the controls below set");
+        }
         if bank == 1 {
             fields.toggle(ui, "r2on", "Resonator 2 on");
         }
@@ -164,7 +204,9 @@ fn resonator(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32], rate: f64) {
     let ids = |bank: usize| BANK_FIELDS.map(|suffix| format!("r{}{suffix}", bank + 1));
     let own = ids(bank);
     row(ui, |ui| {
-        fields.menu(ui, &own[0], "Material type", &BANK_TYPES);
+        dimmed(ui, bank == 1 && !second_on, |ui| {
+            fields.menu(ui, &own[0], "Material type", &BANK_TYPES);
+        });
         dimmed(ui, !second_on, |ui| {
             ui.label(theme::secondary("Structure"));
             fields.chips(ui, "structure", "", &["1→2", "1+2"]);

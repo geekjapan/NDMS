@@ -17,6 +17,7 @@ use crate::{
     theme,
 };
 
+pub(super) mod parts;
 #[cfg(test)]
 mod tests;
 
@@ -36,10 +37,14 @@ pub(super) enum Unit {
     /// Percent, or off at the bottom of the range.
     Amount,
     Pan,
+    /// Where a wave starts, or free at the bottom of the range.
+    Phase,
     /// The equal-gain balance of two resonators.
     Mix,
     /// A position among this many wavetable frames.
     Frame(usize),
+    /// Linear from nothing up to this much either way.
+    Either(f64, &'static str),
 }
 
 pub(super) const PERCENT: Unit = Unit::Range(0., 100., "%", 0);
@@ -54,7 +59,11 @@ impl Unit {
             Self::Range(lo, hi, unit, decimals) => {
                 let scale = 10_f64.powi(decimals as i32);
                 let value = ((lo + raw * (hi - lo)) * scale).round() / scale;
-                let space = if matches!(unit, "" | "%") { "" } else { " " };
+                let space = if matches!(unit, "" | "%" | "×") {
+                    ""
+                } else {
+                    " "
+                };
                 if value == 0. && lo < 0. {
                     format!("0{space}{unit}")
                 } else if lo < 0. {
@@ -84,10 +93,14 @@ impl Unit {
                 pan if pan < 0. => format!("L{:.0}", -pan),
                 pan => format!("R{pan:.0}"),
             },
+            Self::Phase if raw <= OFF => "free".into(),
+            Self::Phase => format!("{:.0}°", raw * 360.),
             Self::Mix => {
                 let gain = |share: f64| (200. * share).min(100.);
                 format!("{:.0} / {:.0}", gain(1. - raw), gain(raw))
             }
+            Self::Either(_, unit) if raw < 0.0005 => format!("0 {unit}"),
+            Self::Either(most, unit) => format!("±{:.1} {unit}", raw * most),
             Self::Frame(0 | 1) => "1/1".into(),
             Self::Frame(frames) => {
                 format!("{:.0}/{frames}", 1. + (raw * (frames - 1) as f64).round())
@@ -114,12 +127,15 @@ impl Unit {
                 ratio(number(text, "ms")? / 1000., lo, hi)
             }
             Self::Amount => number(text, "%")? / 100.,
+            Self::Phase if text.eq_ignore_ascii_case("free") => 0.,
+            Self::Phase => number(text, "°")? / 360.,
             Self::Pan => 0.5 + number(text, "balance")? / 200.,
             Self::Mix => {
                 let (first, second) = text.split_once('/')?;
                 let (first, second) = (number(first, "%")? / 200., number(second, "%")? / 200.);
                 if first < 0.5 { 1. - first } else { second }
             }
+            Self::Either(most, unit) => number(text.trim_start_matches('±'), unit)? / most,
             Self::Frame(0 | 1) => return None,
             Self::Frame(frames) => {
                 let frame = text.split_once('/').map_or(text, |(frame, _)| frame);
@@ -210,6 +226,10 @@ impl<'a> Fields<'a> {
         self.parameter(id).map_or(0., |(_, value)| value)
     }
 
+    pub(super) fn default_value(&self, index: usize) -> f64 {
+        f64::from(self.definitions[index].default)
+    }
+
     pub(super) fn on(&self, id: &str) -> bool {
         self.value(id) >= 0.5
     }
@@ -286,9 +306,18 @@ impl<'a> Fields<'a> {
         });
     }
 
-    fn field(&mut self, ui: &mut Ui, id: &str, unit: Unit, shown: f64) {
+    /// A bare number of the given width.
+    pub(super) fn number_in(&mut self, ui: &mut Ui, id: &str, unit: Unit, width: f32) {
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.x = width;
+            self.field(ui, id, unit, self.value(id));
+        });
+    }
+
+    /// Whether the pointer or the keyboard holds the number.
+    fn field(&mut self, ui: &mut Ui, id: &str, unit: Unit, shown: f64) -> bool {
         let Some((index, _)) = self.parameter(id) else {
-            return;
+            return false;
         };
         let (commit, response, touch) = Scope::new(ui, self.card.id, self.chain.session.stamp())
             .field(
@@ -297,13 +326,14 @@ impl<'a> Fields<'a> {
                 self.name(index),
                 Quantity::Card(unit),
                 shown,
-                f64::from(self.definitions[index].default),
+                self.default_value(index),
             );
         record_touch(ui, self.card, self.chain, index, touch);
         instrument_control(ui, &response, self.card, self.chain, index);
         if let Some(value) = commit {
             self.set(id, value);
         }
+        response.has_focus() || response.dragged()
     }
 
     /// Side-by-side choices spread evenly over the parameter.
@@ -388,6 +418,22 @@ impl<'a> Fields<'a> {
     }
 
     pub(super) fn menu(&mut self, ui: &mut Ui, id: &str, caption: &str, options: &[&str]) {
+        self.pick(ui, id, caption, options);
+    }
+
+    /// A menu that the scroll wheel also steps through.
+    pub(super) fn scrolled_menu(&mut self, ui: &mut Ui, id: &str, caption: &str, options: &[&str]) {
+        let response = self.pick(ui, id, caption, options);
+        let steps = scrolled(ui, &response);
+        if steps != 0 {
+            let last = options.len() - 1;
+            let current = (self.value(id) * last as f64).round() as usize;
+            let next = current.saturating_add_signed(-steps).min(last);
+            self.set(id, next as f64 / last as f64);
+        }
+    }
+
+    fn pick(&mut self, ui: &mut Ui, id: &str, caption: &str, options: &[&str]) -> Response {
         let last = (options.len() - 1) as f64;
         let current = (self.value(id) * last).round() as usize;
         let mut selected = current;
@@ -403,6 +449,7 @@ impl<'a> Fields<'a> {
         if selected != current {
             self.set(id, selected as f64 / last);
         }
+        response
     }
 
     pub(super) fn toggle(&mut self, ui: &mut Ui, id: &str, label: &str) {
@@ -427,8 +474,12 @@ impl<'a> Fields<'a> {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(60.);
-                let response = wheel::show(ui, self.chain.session, route, range, pitch);
+                let (response, held) = wheel::turn(ui, self.chain.session, route, range, pitch);
                 self.control(ui, &response, "bend");
+                self.touch(ui, "bend", held);
+                if response.double_clicked() {
+                    self.set("bend", 0.5);
+                }
             });
             ui.vertical(|ui| {
                 ui.set_width(66.);
@@ -472,6 +523,36 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// Whole notches the wheel turned over a control, up being positive (WheelInput.cs). A
+/// trackpad steps once for each notch of travel. The page does not scroll meanwhile.
+pub(super) fn scrolled(ui: &Ui, response: &Response) -> isize {
+    let key = response.id.with("notches");
+    if !response.enabled() || !response.hovered() {
+        ui.data_mut(|data| data.remove::<f32>(key));
+        return 0;
+    }
+    let turned: f32 = ui.input_mut(|input| {
+        input.smooth_scroll_delta.y = 0.;
+        let turns = input.events.iter().filter_map(|event| match event {
+            egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                egui::MouseWheelUnit::Point => delta.y / 50.,
+                _ => delta.y,
+            }),
+            _ => None,
+        });
+        turns.sum()
+    });
+    let left = ui.data(|data| data.get_temp::<f32>(key).unwrap_or_default());
+    let total = if left * turned < 0. {
+        turned
+    } else {
+        left + turned
+    };
+    let steps = (total + total.signum() * 1e-3).trunc();
+    ui.data_mut(|data| data.insert_temp(key, total - steps));
+    steps as isize
+}
+
 /// A wrapping row that lines its cells up at the top.
 pub(super) fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(
@@ -493,12 +574,22 @@ pub(super) fn dimmed(ui: &mut Ui, dim: bool, add: impl FnOnce(&mut Ui)) {
 
 /// The card's tabs, remembered while the song stays open.
 pub(super) fn tabs(ui: &mut Ui, titles: &[&str]) -> usize {
+    tabs_with(ui, titles, |_, _| {})
+}
+
+/// Tabs followed by what the selected one holds, in a few words.
+pub(super) fn tabs_with(
+    ui: &mut Ui,
+    titles: &[&str],
+    summary: impl FnOnce(&mut Ui, usize),
+) -> usize {
     let key = ui.id().with("tab");
     let mut selected = ui.data(|data| data.get_temp::<usize>(key).unwrap_or_default());
     ui.horizontal_wrapped(|ui| {
         for (index, title) in titles.iter().enumerate() {
             ui.selectable_value(&mut selected, index, *title);
         }
+        summary(ui, selected);
     });
     ui.data_mut(|data| data.insert_temp(key, selected));
     selected

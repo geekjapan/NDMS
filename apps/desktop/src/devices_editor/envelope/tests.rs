@@ -409,7 +409,8 @@ fn volt_bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
         let draw = || {
             let mut scope = [0.0; 8];
             let n = reader.scope(0, &mut scope);
-            assert_eq!(n, if kind == 7 { 6 } else { 4 });
+            // Volt and Bass follow their envelopes with the two wheels.
+            assert_eq!(n, if kind == 13 { 4 } else { 6 });
             let (output, commands) = frame(&ctx, &session, Vec::new(), &scope[..n]);
             assert!(commands.is_empty());
             output

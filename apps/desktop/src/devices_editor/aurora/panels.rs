@@ -1,32 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{self, Grid, ScrollArea, Sense, Stroke, Ui, Vec2, pos2};
+use eframe::egui::{self, Sense, Stroke, Ui, Vec2, pos2};
 
 use super::{Chain, PERCENT, Unit, row, theme, wheel};
-use crate::devices_editor::fields::{BIPOLAR, Fields};
+use crate::devices_editor::fields::{
+    BIPOLAR, Fields,
+    parts::{Routes, lfo_target, step},
+};
 
 const SHAPES: &[&str] = &["Sine", "Triangle", "Square", "Sample & hold"];
 const SYNC: &[&str] = &["Free", "1 bar", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
-const SOURCES: &[&str] = &[
-    "Env 1",
-    "Env 2",
-    "LFO 1",
-    "LFO 2",
-    "Velocity",
-    "Key",
-    "Mod wheel",
-    "Random",
-];
 const MOTION: &[&str] = &[
-    "Pitch",
-    "Osc 2 pitch",
-    "Position",
-    "Cutoff",
-    "Resonance",
-    "Level",
-    "Pan",
+    "Pitch", "Osc 2", "Position", "Cutoff", "Reso", "Level", "Pan",
 ];
+pub(super) const ROUTES: Routes = Routes {
+    sources: &[
+        "Env 1", "Env 2", "LFO 1", "LFO 2", "Velocity", "Key", "Mod Whl", "Random",
+    ],
+    modulators: 4,
+    destinations: MOTION,
+};
 const MACRO_TARGETS: [(&str, &str); 12] = [
     ("Pitch", "pitch"),
     ("Warp", "shape"),
@@ -122,7 +116,10 @@ pub(super) fn lfos(ui: &mut Ui, chain: Chain<'_>, controls: &mut Fields<'_>) {
 }
 
 fn lfo_controls(ui: &mut Ui, chain: Chain<'_>, lfo: usize, controls: &mut Fields<'_>) {
-    ui.label(theme::strong(["LFO 1", "LFO 2"][lfo], 12.0));
+    ui.horizontal(|ui| {
+        ui.label(theme::strong(["LFO 1", "LFO 2"][lfo], 12.0));
+        ui.label(theme::secondary(lfo_target(controls, lfo, MOTION)));
+    });
     let mut samples = [0.0; 128];
     let document = chain.session.document();
     let params: Vec<_> = controls
@@ -171,62 +168,129 @@ fn lfo_controls(ui: &mut Ui, chain: Chain<'_>, lfo: usize, controls: &mut Fields
         controls.number(ui, &format!("{prefix}rate"), "Rate", rate);
         controls.number(ui, &format!("{prefix}depth"), "Depth", PERCENT);
     });
-    let destinations = MOTION
+}
+
+/// What steers both table positions: the strongest route into Position.
+pub(super) fn position_source(controls: &Fields<'_>) -> Option<String> {
+    let mut strongest = (0.02, None);
+    for (source, name) in ROUTES.sources.iter().enumerate() {
+        let amount = 2.0 * (controls.value(&format!("mtx{source}_2")) - 0.5).abs();
+        if amount > strongest.0 {
+            strongest = (amount, Some(*name));
+        }
+    }
+    let name = strongest.1?.to_lowercase();
+    Some(format!("{name} → pos"))
+}
+
+/// Where the second envelope lands (AuroraModulation.cs). The first one always shapes the amp.
+pub(in crate::devices_editor) fn envelope_target(value: impl Fn(&str) -> f64) -> String {
+    let used = |id: &str| 2.0 * (value(id) - 0.5).abs() > 0.02;
+    let mut hits: Vec<_> = MOTION
         .iter()
         .enumerate()
-        .filter(|(index, _)| {
-            (controls.value(&format!("mtx{}_{index}", lfo + 2)) - 0.5).abs() > 1e-7
-        })
+        .filter(|(index, _)| used(&format!("mtx1_{index}")))
         .map(|(_, name)| *name)
-        .collect::<Vec<_>>();
-    if !destinations.is_empty() {
-        ui.label(theme::secondary(destinations.join(" · ")));
+        .collect();
+    if !hits.contains(&"Cutoff") && (used("fil1env") || used("fil2env")) {
+        hits.push("Cutoff");
+    }
+    if hits.is_empty() {
+        "unrouted".into()
+    } else {
+        format!("→ {}", hits.join(" · "))
     }
 }
 
 pub(super) fn matrix(ui: &mut Ui, controls: &mut Fields<'_>) {
-    if ui.button("Clear all routes").clicked() {
-        for source in 0..SOURCES.len() {
-            for destination in 0..MOTION.len() {
-                controls.set(&format!("mtx{source}_{destination}"), 0.5);
-            }
+    ROUTES.show(ui, controls);
+    ui.label(theme::secondary(
+        "Drag a cell: up adds, down takes away · Double-click clears it",
+    ));
+}
+
+/// What the open tab holds, in a few words. `tables` names what each oscillator plays.
+pub(super) fn summary(controls: &Fields<'_>, tab: usize, tables: [&str; 2]) -> String {
+    let named = |id: &str, names: &[&'static str]| names[step(controls.value(id), names.len())];
+    let sync = |id| match named(id, SYNC) {
+        "Free" => "free",
+        division => division,
+    };
+    match tab {
+        0 => {
+            let sub = named("subwave", &["sin", "sqr", "tri"]);
+            format!("{} · {} · sub {sub}", tables[0], tables[1])
         }
+        1 => ["fil1", "fil2"]
+            .map(|prefix| {
+                let kind = named(
+                    &format!("{prefix}type"),
+                    &["LP", "HP", "BP", "Notch", "Morph"],
+                );
+                let slope = named(&format!("{prefix}slope"), &["12", "24"]);
+                format!("{kind} {slope} dB/oct")
+            })
+            .join(" · "),
+        2 => "amp · free".into(),
+        3 => format!("{} · {}", sync("lfo1sync"), sync("lfo2sync")),
+        4 => match ROUTES.count(controls) {
+            1 => "1 route".into(),
+            count => format!("{count} routes"),
+        },
+        _ => [
+            ("fxdriveon", "fxdrive", "drive"),
+            ("fxchoruson", "fxchorus", "chorus"),
+            ("fxreverbon", "fxreverb", "reverb"),
+        ]
+        .map(|(on, amount, name)| {
+            if controls.on(on) && controls.value(amount) > 1e-3 {
+                name
+            } else {
+                "—"
+            }
+        })
+        .join(" → "),
     }
-    ScrollArea::horizontal()
-        .id_salt("aurora-matrix")
+}
+
+/// One effect. Switched off, its box sinks into the card.
+fn effect(
+    ui: &mut Ui,
+    controls: &mut Fields<'_>,
+    on: &str,
+    title: &str,
+    add: impl FnOnce(&mut Ui, &mut Fields<'_>),
+) {
+    let fill = if controls.on(on) {
+        theme::CONTROL
+    } else {
+        theme::WELL
+    };
+    egui::Frame::new()
+        .fill(theme::color(fill))
+        .stroke(Stroke::new(1.0, theme::color(theme::GRID)))
+        .corner_radius(3.0)
+        .inner_margin(4.0)
         .show(ui, |ui| {
-            Grid::new("routes").striped(true).show(ui, |ui| {
-                ui.label("Source");
-                for name in MOTION {
-                    ui.label(*name);
-                }
-                ui.end_row();
-                for (source, name) in SOURCES.iter().enumerate() {
-                    ui.label(*name);
-                    for destination in 0..MOTION.len() {
-                        controls.number(ui, &format!("mtx{source}_{destination}"), "", BIPOLAR);
-                    }
-                    ui.end_row();
-                }
+            row(ui, |ui| {
+                controls.toggle(ui, on, title);
+                add(ui, controls);
             });
         });
 }
 
 pub(super) fn effects(ui: &mut Ui, controls: &mut Fields<'_>) {
-    row(ui, |ui| {
-        controls.toggle(ui, "fxdriveon", "Drive");
+    effect(ui, controls, "fxdriveon", "Drive", |ui, controls| {
         controls.menu(ui, "fxdrivemode", "Mode", &["Tube", "Tape", "Fold"]);
         controls.number(ui, "fxdrive", "Drive", PERCENT);
         controls.number(ui, "fxtone", "Tone", BIPOLAR);
     });
-    row(ui, |ui| {
-        controls.toggle(ui, "fxchoruson", "Chorus");
+    effect(ui, controls, "fxchoruson", "Chorus", |ui, controls| {
         controls.menu(ui, "fxchorusvoices", "Voices", &["1×", "2×", "4×"]);
         controls.number(ui, "fxchorus", "Chorus", PERCENT);
         controls.number(ui, "fxchorusrate", "Rate", Unit::Hertz(0.1, 6.0));
     });
-    row(ui, |ui| {
-        controls.toggle(ui, "fxreverbon", "Reverb");
+    effect(ui, controls, "fxreverbon", "Reverb", |ui, controls| {
         controls.menu(ui, "fxreverbmode", "Mode", &["Room", "Hall", "Plate"]);
         controls.number(ui, "fxreverb", "Reverb", PERCENT);
         controls.number(ui, "fxreverbsize", "Size", PERCENT);
@@ -237,14 +301,25 @@ pub(super) fn global(
     ui: &mut Ui,
     show_macros: bool,
     pitch_wheel: Option<wheel::Route<'_>>,
+    scope: &[f32],
     controls: &mut Fields<'_>,
 ) {
     ui.separator();
-    let pitch = wheel::Pitch::Added(controls.value("bend"));
-    let amount = controls.value("modwheel");
+    // The controller moves the Mod Wheel control itself (WavetableParams.cpp:131).
+    let [bend, amount] = match scope.get(10..12) {
+        Some(&[bend, amount]) => {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(32));
+            [bend, amount].map(f64::from)
+        }
+        _ => [controls.value("bend"), controls.value("modwheel")],
+    };
+    let pitch = wheel::Pitch::Added(bend);
     let modulates = "Mod wheel · a source in the matrix";
     controls.wheels(ui, pitch_wheel, pitch, amount, modulates);
-    ui.collapsing("Global", |ui| {
+    // The card opens on its Global page (AuroraInstrumentCard.cs:139).
+    let page = egui::CollapsingHeader::new("Global").default_open(true);
+    page.show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             controls.chips(ui, "mono", "", &["Poly", "Mono"]);
         });

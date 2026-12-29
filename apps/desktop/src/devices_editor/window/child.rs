@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
-        aurora, device_name, mosaic,
+        aurora, device_name, grain, mosaic,
         parameters::{Parameter, parameters, rack_child::RackChild, rack_parameter_groups},
         registered_slug, sampler,
     },
@@ -72,7 +72,14 @@ pub(in crate::devices_editor) struct ChildWindow {
     states: VecDeque<(Weak<ProjectDocument>, PresetId)>,
     page: Option<(Weak<ProjectDocument>, Page)>,
     pending: Option<(Stamp, Vec<Command>, PresetId)>,
+    own: OwnEditors,
+}
+
+/// The editors that prepare a picture of the one child that this window shows.
+#[derive(Default)]
+pub(super) struct OwnEditors {
     aurora: aurora::Editor,
+    grain: grain::Editor,
 }
 
 impl ChildWindow {
@@ -84,7 +91,7 @@ impl ChildWindow {
             states: VecDeque::from([(session.document_identity(), None)]),
             page: None,
             pending: None,
-            aurora: aurora::Editor::default(),
+            own: OwnEditors::default(),
         }
     }
 
@@ -92,7 +99,7 @@ impl ChildWindow {
         &mut self,
         parent: Card<'_>,
         chain: Chain<'_>,
-    ) -> Option<(&Page, PresetId, &mut aurora::Editor)> {
+    ) -> Option<(&Page, PresetId, &mut OwnEditors)> {
         let (current, preset) = self
             .states
             .iter()
@@ -104,7 +111,7 @@ impl ChildWindow {
         {
             self.page = Some((current.clone(), self.target.child?.resolve(parent, chain)?));
         }
-        Some((&self.page.as_ref()?.1, *preset, &mut self.aurora))
+        Some((&self.page.as_ref()?.1, *preset, &mut self.own))
     }
 
     pub(super) fn expect_edit(&mut self, stamp: Stamp, commands: &[Command], preset: PresetId) {
@@ -260,7 +267,7 @@ pub(super) struct Context<'a> {
 }
 
 pub(super) struct Editors<'a> {
-    pub(super) aurora: &'a mut aurora::Editor,
+    pub(super) own: &'a mut OwnEditors,
     pub(super) sampler: &'a mut sampler::Editor,
     pub(super) mosaic: &'a mut mosaic::Editor,
 }
@@ -493,7 +500,7 @@ impl Page {
                     }
                     aurora::KIND => {
                         if let Some(NativePanel::Aurora(bytes)) = &self.panel {
-                            editors.aurora.show(
+                            editors.own.aurora.show(
                                 ui,
                                 card,
                                 chain,
@@ -567,6 +574,17 @@ impl Page {
                     }
                     consort::KIND => {
                         consort::show(ui, card, chain, params, &mut edits, scope, None);
+                    }
+                    grain::KIND => {
+                        let sample = address.grain_sample(parent);
+                        editors.own.grain.show_in_rack(
+                            ui,
+                            card,
+                            chain,
+                            params,
+                            (sample, scope),
+                            &mut edits,
+                        );
                     }
                     keys::KIND => {
                         keys::show(ui, card, chain, params, &mut edits, scope);
@@ -665,6 +683,23 @@ impl ChildAddress {
             slot,
             value: page.value.clone(),
         })
+    }
+
+    /// The rack's row for the sample that its Grain plays, or null for the built-in pad.
+    fn grain_sample(self, parent: Card<'_>) -> &Value {
+        let Self::Rack {
+            outer_chain, chain, ..
+        } = self
+        else {
+            return &Value::Null;
+        };
+        let host = outer_chain.map_or(-1, |outer| ndms_racks::grouping::DRUM_BASE - outer as i32);
+        parent.value["rackGrainSamples"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["deviceIndex"] == host && row["chain"] == chain)
+            .unwrap_or(&Value::Null)
     }
 
     fn instrument_chain(self, parent: RackKind) -> Option<(Option<usize>, usize)> {
@@ -1072,7 +1107,7 @@ fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {
     match stage {
         DeviceKind::Audio => crate::devices_editor::effect_panel::has_panel(builtin),
         DeviceKind::Midi => crate::devices_editor::midi_kind(builtin).is_some(),
-        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 18),
+        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6..=10 | 13 | 14 | 15 | 16 | 18),
     }
 }
 

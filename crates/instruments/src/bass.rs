@@ -306,7 +306,7 @@ impl VoiceEngine for Bass {
 
     fn synth_scope(&self) -> Option<SynthScope> {
         let [amp, amp_progress, filter, filter_progress] = self.envelope_trace;
-        Some(SynthScope::Bass([
+        Some(SynthScope::Wheels([
             amp,
             amp_progress,
             filter,
