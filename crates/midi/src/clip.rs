@@ -58,9 +58,19 @@ impl<'a> Clock<'a> {
     }
 
     pub fn frame(&self, beat: f64, offset_ms: f64) -> u64 {
+        self.rounded_frame(beat, offset_ms) as u64
+    }
+
+    /// Frames from `beat` to `position`. A slot that outlives a loop wrap or a seek back can
+    /// have started before the first frame of the song.
+    pub fn frames_since(&self, beat: f64, position: u64) -> u64 {
+        (position as f64 - self.rounded_frame(beat, 0.0)) as u64
+    }
+
+    fn rounded_frame(&self, beat: f64, offset_ms: f64) -> f64 {
         (self.anchor_sample + (self.time_at(beat) + offset_ms / 1000.0) * self.rate
             - self.sample_phase)
-            .round() as u64
+            .round()
     }
 
     fn sample(&self, beat: f64, offset_ms: f64) -> f64 {

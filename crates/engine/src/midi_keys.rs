@@ -585,6 +585,8 @@ mod tests {
 
     #[test]
     fn note_spans_preserve_octaves_priority_bend_and_retrigger_offsets() {
+        // Nota divides the centred wheel by 8191 (MpeInput.cpp:39).
+        const BEND: f32 = -4096.0 / 8191.0;
         let mut routes = routes(MidiKeyMode::Note);
         routes.capture(
             &[Some(vec![
@@ -610,18 +612,18 @@ mod tests {
                 key(None, 0.0, None),
                 key(Some(72), 0.0, Some(72)),
                 key(Some(60), 0.0, None),
-                key(Some(60), -0.5, None),
-                key(Some(72), -0.5, None),
-                key(Some(60), -0.5, Some(60)),
-                key(Some(60), -0.5, None),
-                key(Some(60), -0.5, None),
+                key(Some(60), BEND, None),
+                key(Some(72), BEND, None),
+                key(Some(60), BEND, Some(60)),
+                key(Some(60), BEND, None),
+                key(Some(60), BEND, None),
             ]
         );
         let mut span = 5;
         assert_eq!(routes.notes[0].span(2, &mut span), key(Some(60), 0.0, None));
         assert_eq!(span, 1);
         routes.capture(&[None], 3);
-        assert_eq!(routes.notes[0].values[..3], [key(Some(60), -0.5, None); 3]);
+        assert_eq!(routes.notes[0].values[..3], [key(Some(60), BEND, None); 3]);
         routes.reset();
         routes.capture(&[None], 3);
         assert_eq!(routes.notes[0].values[..3], [key(None, 0.0, None); 3]);

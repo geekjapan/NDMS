@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::fmt::Arguments;
+use std::fs::File;
+use std::path::Path;
 
+use ndms_media::{MediaError, WavReader};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -288,18 +291,24 @@ pub(crate) fn inspect(document: &ProjectDocument) -> Result<Vec<String>, Project
         format_args!("master."),
         &["modulators", "cvLinks", "nestedSidechains"],
     );
-    report.devices(format_args!("master.devices"), &manifest.master.devices, 30);
+    report.devices(
+        format_args!("master.devices"),
+        format_args!("Master"),
+        &manifest.master.devices,
+        &value["master"]["devices"],
+        30,
+    );
     for (index, track) in manifest.tracks.iter().enumerate() {
-        report.track(
-            track,
-            &value["tracks"][index],
-            format_args!("tracks[{index}]"),
-        );
+        report.track(track, &value["tracks"][index], index);
     }
     if let Some(scripting) = manifest.scripting {
         report.scripting(scripting);
     }
     Ok(report.warnings)
+}
+
+fn text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
 }
 
 struct Report<'a> {
@@ -308,7 +317,12 @@ struct Report<'a> {
 }
 
 impl Report<'_> {
-    fn track(&mut self, track: &Track<'_>, value: &Value, location: Arguments<'_>) {
+    fn track(&mut self, track: &Track<'_>, value: &Value, index: usize) {
+        let location = format!("tracks[{index}]");
+        let label = match text(&value["name"]) {
+            Some(name) => format!("Track {} {name:?}", index + 1),
+            None => format!("Track {}", index + 1),
+        };
         if !(0..=3).contains(&track.kind) {
             self.unsupported(
                 format_args!("{location}.type"),
@@ -328,10 +342,18 @@ impl Report<'_> {
                 "nestedSidechains",
             ],
         );
-        self.devices(format_args!("{location}.devices"), &track.devices, 30);
+        self.devices(
+            format_args!("{location}.devices"),
+            format_args!("{label}"),
+            &track.devices,
+            &value["devices"],
+            30,
+        );
         self.devices(
             format_args!("{location}.midiEffects"),
+            format_args!("{label}"),
             &track.midi_effects,
+            &value["midiEffects"],
             7,
         );
         self.bundle_asset(format_args!("{location}.frozenState"), track.frozen_state);
@@ -357,12 +379,14 @@ impl Report<'_> {
             true,
         );
         if let Some(instrument) = &track.instrument {
+            let name = text(&value["instrument"]["pluginName"]);
             let location = format_args!("{location}.instrument");
             if let Some(id) = instrument.plugin_id.filter(|id| !id.is_empty()) {
                 self.plugin(location, id);
             } else if instrument.kind == Some(-1) {
+                let name = name.map_or_else(String::new, |name| format!(" {name:?}"));
                 self.warnings.push(format!(
-                    "{location}: missing plug-in ID. Using the default synth for playback."
+                    "{label}: plug-in instrument{name}: missing plug-in ID. Using the default synth for playback."
                 ));
             } else if let Some(kind) = instrument.kind
                 && !(0..=20).contains(&kind)
@@ -381,6 +405,12 @@ impl Report<'_> {
                 instrument.voice_samples.as_deref(),
                 instrument.kind != Some(12),
             );
+            if instrument.kind == Some(12) {
+                self.rhythm_samples(
+                    format_args!("{location}.voiceSamples"),
+                    instrument.voice_samples.as_deref().unwrap_or_default(),
+                );
+            }
             self.samples(
                 format_args!("{location}.mosaicSamples"),
                 instrument.mosaic_samples.as_deref(),
@@ -421,6 +451,36 @@ impl Report<'_> {
         }
     }
 
+    // A Rhythm pad with a damaged file falls back to its synth, so nothing else reports it.
+    fn rhythm_samples(&mut self, location: Arguments<'_>, samples: &[SampleRef<'_>]) {
+        for (index, sample) in samples.iter().enumerate() {
+            let Some(reference) = sample.sample.filter(|reference| !reference.is_empty()) else {
+                continue;
+            };
+            if self
+                .document
+                .resident_sample(Path::new(reference))
+                .is_some()
+            {
+                continue;
+            }
+            let Ok(path) = self.document.resolve_sample(reference) else {
+                continue;
+            };
+            let opened = File::open(path)
+                .map_err(MediaError::from)
+                .and_then(WavReader::open);
+            if let Err(error) = opened.and_then(|wav| match wav.len() {
+                0 => Err(MediaError::InvalidWav("empty audio")),
+                _ => Ok(()),
+            }) {
+                self.warnings.push(format!(
+                    "{location}[{index}].sample {reference:?}: couldn't reload this Rhythm voice sample: {error}"
+                ));
+            }
+        }
+    }
+
     fn plugin(&mut self, location: Arguments<'_>, id: &str) {
         self.warnings.push(format!(
             "{location}: plug-in {id:?} requires explicit authorization."
@@ -429,14 +489,23 @@ impl Report<'_> {
 
     // These bounds describe the v39 file format. Device configuration and
     // runtime support are validated by the renderer, before audio starts.
-    fn devices(&mut self, location: Arguments<'_>, devices: &[Device<'_>], max_kind: i32) {
+    fn devices(
+        &mut self,
+        location: Arguments<'_>,
+        owner: Arguments<'_>,
+        devices: &[Device<'_>],
+        values: &Value,
+        max_kind: i32,
+    ) {
         for (index, device) in devices.iter().enumerate() {
             let location = format_args!("{location}[{index}]");
             if let Some(id) = device.plugin_id.filter(|id| !id.is_empty()) {
                 self.plugin(location, id);
             } else if device.builtin_kind == Some(-1) {
+                let name = text(&values[index]["pluginName"])
+                    .map_or_else(|| (index + 1).to_string(), |name| format!("{name:?}"));
                 self.warnings.push(format!(
-                    "{location}: missing plug-in ID. Skipping this effect during playback."
+                    "{owner}: plug-in effect {name}: missing plug-in ID. Skipping this effect during playback."
                 ));
             } else if let Some(kind) = device.builtin_kind.or(device.kind)
                 && !(0..=max_kind).contains(&kind)

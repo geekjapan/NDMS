@@ -48,6 +48,7 @@ class MacOSImageTest(unittest.TestCase):
         })
         self.start_patch("package.collect", return_value=[])
         self.start_patch("package.collect_notices", return_value={})
+        self.start_patch("package.check_register")
         self.start_patch("package.inspect", side_effect=self.inspect)
         self.start_patch("package.command", side_effect=self.command)
 

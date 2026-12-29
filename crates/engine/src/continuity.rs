@@ -15,7 +15,7 @@ use ndms_racks::{
     grouping::{Family, same_devices},
     match_rows,
 };
-use ndms_transport::TempoMap;
+use ndms_transport::{MeterMarker, TempoMap};
 use serde_json::Value;
 
 use crate::{RackAddress, Renderer, TrackMap, TrackSource, rack::load as load_rack};
@@ -73,6 +73,9 @@ pub struct GraphMap {
     scenes: Box<[Option<usize>]>,
     /// The schedules of two tempo maps do not line up at a frame.
     same_tempo: bool,
+    /// A scene and a hand edit set the same signature, and the last one counts
+    /// (session/EngineSessionScenes.cpp 379 and core/EngineTransport.cpp 184).
+    same_signature: bool,
 }
 
 /// Where the voices of a track come from.
@@ -340,6 +343,7 @@ impl GraphMap {
             regrouped: regrouped.into(),
             scenes: scene_rows(previous, next, &tracks),
             same_tempo: same_tempo(previous.document, next.document),
+            same_signature: base_signature(previous.document) == base_signature(next.document),
             tracks,
         }
     }
@@ -463,6 +467,10 @@ impl GraphMap {
     pub(crate) fn notes_after(&self, previous: usize) -> Option<usize> {
         (self.tracks.next(previous)).filter(|&track| self.midi[track].is_some())
     }
+}
+
+fn base_signature(document: &ProjectDocument) -> MeterMarker {
+    MeterMarker::base(document.manifest())
 }
 
 fn same_tempo(old: &ProjectDocument, next: &ProjectDocument) -> bool {
@@ -817,9 +825,11 @@ impl Renderer {
         let (frame, phase) = (previous.position, previous.tempo.sample_phase());
         if let Some(next) = &mut self.midi {
             if let Some(old) = &mut previous.midi {
+                let scene = old.player.scene_meter().filter(|_| map.same_signature);
                 if !next.continue_edit(old, map, frame, phase) {
                     return false;
                 }
+                next.player.set_scene_meter(scene);
             } else {
                 next.seek(frame, phase, false, false);
             }

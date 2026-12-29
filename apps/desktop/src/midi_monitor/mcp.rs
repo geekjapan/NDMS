@@ -16,13 +16,17 @@ use super::{
     profiles::{MIXER_ID, MIXER_NAME},
 };
 
-fn physical_uid(controller: &Controller, session: &ProjectSession) -> Option<String> {
+pub(super) fn physical_uid(controller: &Controller, session: &ProjectSession) -> Option<String> {
     let source = controller.preferences.source.as_ref().filter(|port| {
         controller.input_connected() && controller.verified_profile_port.as_ref() == Some(*port)
     })?;
+    Some(port_uid("controller", source, session))
+}
+
+fn port_uid(role: &str, port: &Port, session: &ProjectSession) -> String {
     let mut hash = DefaultHasher::new();
-    (session.stamp().generation, source.id, &source.name).hash(&mut hash);
-    Some(format!("controller-{:016x}", hash.finish()))
+    (session.stamp().generation, port.id, &port.name).hash(&mut hash);
+    format!("{role}-{:016x}", hash.finish())
 }
 
 fn kind_name(kind: Kind, uppercase_cc: bool) -> &'static str {
@@ -109,14 +113,12 @@ fn can_set_profile(
         None => current,
         Some("none" | MIXER_ID) => None,
         Some("auto") => {
-            let matched = controller
-                .preferences
-                .source
-                .as_ref()
-                .and_then(|source| profiles.matched(&source.name));
+            let matched = controller.preferences.source.as_ref().and_then(|source| {
+                profiles.identified(&source.name, controller.profile.identity.as_ref())
+            });
             if !allow_profile_changes
                 && controller.test.is_none()
-                && matched.is_some_and(|p| p.protocol.is_some())
+                && matched.is_some_and(|p| p.takes_over_device())
             {
                 return false;
             }
@@ -137,7 +139,7 @@ fn can_set_profile(
     }
     let switching = current.map(|p| &p.id) != next.map(|p| &p.id);
     [current, next].into_iter().flatten().all(|profile| {
-        profile.protocol.is_none()
+        !profile.takes_over_device()
             || controller.approved_surface(&profile.id, switching, allow_profile_changes)
     })
 }
@@ -513,6 +515,59 @@ impl Monitor {
         approved_input: Option<&str>,
     ) -> Result<Value, HostRequestError> {
         self.mcp_controller(action, session, approved_input, false)
+    }
+
+    /// Add what Nota lists for every connected port (McpAppServices.cs:240-249): its name, its
+    /// output and the profile it would use. NDMS listens to one controller, so the other ports are
+    /// listed as disabled. Call this only while the owner shares port names.
+    pub(crate) fn name_ports(
+        &self,
+        action: &ControllerAction,
+        session: &ProjectSession,
+        approved_input: Option<&str>,
+        devices: Option<&ndms_io::MidiInventory>,
+        response: &mut Value,
+    ) {
+        let selected = &self.controller;
+        let source = selected.preferences.source.as_ref();
+        let output = selected
+            .preferences
+            .destination
+            .as_ref()
+            .filter(|_| selected.feedback_connected())
+            .map(|port| port_uid("controller-output", port, session));
+        let name = |row: &mut Value, uid: &str, name: &str| {
+            if let Some(source) = source
+                && approved_input.is_some_and(|approved| row[uid] == approved)
+            {
+                row[name] = json!(source.name);
+                if name == "portName" {
+                    row["outputUid"] = json!(output.as_deref().unwrap_or_default());
+                }
+            }
+        };
+        match (action, response) {
+            (ControllerAction::SetController { .. }, row) => name(row, "portUid", "portName"),
+            (ControllerAction::Devices, Value::Array(rows)) => {
+                rows.iter_mut().for_each(|row| name(row, "uid", "name"));
+            }
+            (ControllerAction::Controllers, Value::Array(rows)) => {
+                rows.iter_mut()
+                    .for_each(|row| name(row, "portUid", "portName"));
+                let others = devices
+                    .into_iter()
+                    .flat_map(|devices| &devices.inputs)
+                    .map(Port::from)
+                    .filter(|port| approved_input.is_none() || source != Some(port))
+                    .map(|port| {
+                        let uid = port_uid("controller", &port, session);
+                        let idle = selected.unselected(port.clone(), &self.profiles);
+                        controller_info(&uid, &port.name, &idle, session)
+                    });
+                rows.extend(others);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn mcp_controller(

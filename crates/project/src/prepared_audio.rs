@@ -20,10 +20,17 @@ pub struct PreparedAudio {
     path: PathBuf,
     audio: Arc<Audio>,
     channels: u16,
-    chamber_right_input: Option<Box<Self>>,
+    chamber: Option<ChamberSource>,
     info: Arc<OnceLock<PreparedAudioInfo>>,
     backing: Arc<Metadata>,
     _directory: Arc<tempfile::TempDir>,
+}
+
+/// What a prepared pair leaves out of a source with more than two channels.
+#[derive(Clone, Debug)]
+struct ChamberSource {
+    channels: u16,
+    right_input: Option<Box<PreparedAudio>>,
 }
 
 /// Private staged WAV with no retained decoded PCM.
@@ -126,11 +133,47 @@ impl StreamedAudio {
             path: self.path.clone(),
             audio,
             channels: self.source.channels,
-            chamber_right_input: None,
+            chamber: None,
             info: Arc::new(OnceLock::new()),
             backing: Arc::new(backing),
             _directory: Arc::clone(&self._directory),
         })
+    }
+}
+
+/// A private staged WAV with neither PCM nor an open file, for instruments of many samples.
+#[derive(Clone, Debug)]
+pub struct StagedWav {
+    root: SearchRoot,
+    path: PathBuf,
+    frames: usize,
+    backing: Arc<StagedAudioBacking>,
+    _directory: Arc<tempfile::TempDir>,
+}
+
+impl From<StreamedAudio> for StagedWav {
+    fn from(audio: StreamedAudio) -> Self {
+        Self {
+            root: audio.root,
+            path: audio.path,
+            frames: audio.source.frames,
+            backing: audio.backing,
+            _directory: audio._directory,
+        }
+    }
+}
+
+impl StagedWav {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    pub fn check_backing(&self) -> Result<(), ProjectError> {
+        self.backing.check_backing()
     }
 }
 
@@ -188,47 +231,68 @@ impl PreparedAudio {
             path,
             audio,
             channels,
-            chamber_right_input: None,
+            chamber: None,
             info: Arc::new(OnceLock::new()),
             backing: Arc::new(backing),
             _directory: Arc::new(directory),
         })
     }
 
-    /// Stage both stereo pairs of a true-stereo Chamber source under the same edit capability.
+    /// Stage a decoded Chamber source, with both stereo pairs under the same edit capability.
+    ///
+    /// `channels` is the channel count of the file. A source with three channels keeps its first
+    /// two, and one with more than four keeps its first four. Only a Chamber accepts more than two.
     pub fn stage_chamber_ir(
         audio: Arc<Audio>,
         channels: u16,
         right_input: Option<Arc<Audio>>,
     ) -> Result<Self, ProjectError> {
-        match right_input {
+        if channels <= 2 && right_input.is_none() {
+            return Self::stage(audio, channels);
+        }
+        let right_input = match right_input {
+            None if channels == 3 => None,
             Some(right)
-                if channels == 4
+                if channels >= 4
                     && audio.sample_rate == right.sample_rate
                     && audio.frames.len() == right.frames.len()
                     && audio.frames.len() <= Self::MAX_VERIFIED_FRAMES / 2 =>
             {
-                let mut asset = Self::stage(audio, 2)?;
-                asset.chamber_right_input = Some(Box::new(Self::stage(right, 2)?));
-                Ok(asset)
+                Some(Box::new(Self::stage(right, 2)?))
             }
-            None => Self::stage(audio, channels),
-            Some(_) => Err(ProjectError::InvalidManifest(
-                "invalid true-stereo Chamber audio".into(),
-            )),
-        }
+            _ => {
+                return Err(ProjectError::InvalidManifest(
+                    "invalid multichannel Chamber audio".into(),
+                ));
+            }
+        };
+        let mut asset = Self::stage(audio, 2)?;
+        asset.chamber = Some(ChamberSource {
+            channels,
+            right_input,
+        });
+        Ok(asset)
+    }
+
+    fn right_input(&self) -> Option<&Self> {
+        self.chamber.as_ref()?.right_input.as_deref()
     }
 
     pub fn chamber_right_input(&self) -> Option<&Audio> {
-        self.chamber_right_input
+        self.right_input().map(|input| input.audio.as_ref())
+    }
+
+    /// Channel count of the source. Above two, only a Chamber accepts the audio.
+    pub fn source_channels(&self) -> u16 {
+        self.chamber
             .as_ref()
-            .map(|input| input.audio.as_ref())
+            .map_or(self.channels, |source| source.channels)
     }
 
     fn require_mono_or_stereo(&self) -> Result<(), ProjectError> {
-        if self.chamber_right_input.is_some() {
+        if self.chamber.is_some() {
             return Err(ProjectError::InvalidManifest(
-                "four-channel audio requires a Chamber device".into(),
+                "audio with more than two channels requires a Chamber device".into(),
             ));
         }
         Ok(())
@@ -291,7 +355,7 @@ impl PreparedAudio {
         {
             return Err(ProjectError::UnsafeReference(self.path.clone()));
         }
-        if let Some(right) = &self.chamber_right_input {
+        if let Some(right) = self.right_input() {
             right.check_backing()?;
         }
         Ok(())
@@ -307,7 +371,7 @@ impl PreparedAudio {
         if path != self.path || read_info(&path)? != self.info() {
             return Err(ProjectError::UnsafeReference(self.path.clone()));
         }
-        if let Some(right) = &self.chamber_right_input {
+        if let Some(right) = self.right_input() {
             right.verify()?;
         }
         self.check_backing()
@@ -369,6 +433,29 @@ impl ProjectDocument {
                 import: Some(asset.backing),
                 private_directory: Some(asset._directory),
             });
+        }
+        document
+    }
+
+    /// Grant private staged WAVs, which are opened again for each use.
+    pub fn with_staged_wavs<'a>(&self, assets: impl IntoIterator<Item = &'a StagedWav>) -> Self {
+        let mut document = self.clone();
+        let mut known: std::collections::BTreeSet<PathBuf> = document
+            .sample_files
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        for asset in assets {
+            if known.insert(asset.path.clone()) {
+                document.sample_files.push(super::SampleFile {
+                    root: asset.root.clone(),
+                    path: asset.path.clone(),
+                    decoded: None,
+                    disk: None,
+                    import: Some(Arc::clone(&asset.backing)),
+                    private_directory: Some(Arc::clone(&asset._directory)),
+                });
+            }
         }
         document
     }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use ndms_instruments::{Instrument, REGISTRATIONS, Registration};
 use ndms_project::ProjectDocument;
+use ndms_racks::links::{CvTarget, LinkOwner};
 use ndms_racks::{Child, Payload, RackKind, RackState};
 use serde_json::{Value, json};
 
@@ -798,26 +799,91 @@ fn with_parameter<T: Copy>(
     hosted: impl FnOnce(&mut ndms_plugins::PluginHost, ndms_plugins::ParameterInfo) -> Option<T>,
 ) -> T {
     access(engine, fallback, fallback, |engine| {
-        let result = || {
-            let index = usize::try_from(param).ok()?;
+        read_parameter(
+            engine,
+            track,
+            slot,
+            param,
+            builtin,
             #[cfg(any(
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            if let Some(host) = runtime::attached(engine, track, slot) {
-                let info = host.info().parameters.get(index)?.clone();
-                return hosted(host, info);
-            }
-            let target = Target::new(engine, track, slot)?;
-            builtin(
-                engine.document(),
-                target,
-                target.read(engine.document().manifest())?,
-                index,
-            )
-        };
-        result().unwrap_or(fallback)
+            hosted,
+        )
+        .unwrap_or(fallback)
     })
+}
+
+fn read_parameter<T>(
+    engine: &mut Engine,
+    track: i32,
+    slot: i32,
+    param: i32,
+    builtin: impl FnOnce(&ProjectDocument, Target, &Value, usize) -> Option<T>,
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    hosted: impl FnOnce(&mut ndms_plugins::PluginHost, ndms_plugins::ParameterInfo) -> Option<T>,
+) -> Option<T> {
+    let index = usize::try_from(param).ok()?;
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    if let Some(host) = runtime::attached(engine, track, slot) {
+        let info = host.info().parameters.get(index)?.clone();
+        return hosted(host, info);
+    }
+    let target = Target::new(engine, track, slot)?;
+    builtin(
+        engine.document(),
+        target,
+        target.read(engine.document().manifest())?,
+        index,
+    )
+}
+
+/// A control's own value, without the lane or cable that moves it.
+pub(crate) fn authored_value(
+    engine: &mut Engine,
+    track: i32,
+    device: i32,
+    param: i32,
+) -> Option<f32> {
+    read_parameter(
+        engine,
+        track,
+        device,
+        param,
+        |doc, target, row, index| parameter_value(doc, target, row, track, index),
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        |host, info| Some(normalized(host.parameter(info.id).ok()?, &info)),
+    )
+}
+
+/// The song with a built-in instrument's control set to `value`. Hosted controls are not in it.
+pub(crate) fn with_instrument_value(
+    engine: &Engine,
+    track: i32,
+    param: i32,
+    value: f32,
+) -> Result<ProjectDocument, NotaResult> {
+    let document = engine.document();
+    let target = Target::new(engine, track, -1).ok_or(NotaResult::InvalidArg)?;
+    let index = usize::try_from(param).map_err(|_| NotaResult::InvalidArg)?;
+    let builtin = target
+        .read(document.manifest())
+        .and_then(|device| target.registration(device))
+        .is_some_and(|registration| index < registration.parameters.len());
+    if !builtin {
+        return Ok(document.clone());
+    }
+    put_parameter(document, target, track, index, value.clamp(0.0, 1.0))
 }
 
 #[unsafe(no_mangle)]
@@ -1062,19 +1128,9 @@ pub extern "C" fn nota_plugin_param_get(
     {
         return value;
     }
-    with_parameter(
-        engine,
-        track,
-        device,
-        param,
-        0.0,
-        |doc, target, row, index| parameter_value(doc, target, row, track, index),
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        |host, info| Some(normalized(host.parameter(info.id).ok()?, &info)),
-    )
+    access(engine, 0.0, 0.0, |engine| {
+        authored_value(engine, track, device, param).unwrap_or(0.0)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1115,13 +1171,48 @@ pub(crate) fn set_parameter(
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     if let Some(result) = runtime::set_parameter(engine, track, device, index, value) {
-        return result;
+        result?;
+        if with_cv_base(engine.document(), target, index, value)?.is_some() {
+            engine.edit_live_manifest(|manifest| {
+                set_cv_base(manifest, target, index, value);
+                Ok(())
+            })?;
+        }
+        return Ok(());
     }
-    let document = put_parameter(engine.document(), target, track, index, value)?;
+    let mut document = put_parameter(engine.document(), target, track, index, value)?;
+    if let Some(based) = with_cv_base(&document, target, index, value)? {
+        document = based;
+    }
     if std::ptr::eq(document.manifest(), engine.document().manifest()) {
         return Ok(());
     }
     engine.edit_document(false, |_| Ok((document, ())))
+}
+
+/// The knob of a modulated instrument control sets the base of its cables
+/// (AutomationOps::pluginParamSet). Audio effects have their own setter for this.
+fn set_cv_base(manifest: &mut Value, target: Target, index: usize, value: f32) {
+    if let Target::Instrument(track) = target {
+        CvTarget::Instrument.set_base(manifest, LinkOwner::Track(track), index, value);
+    }
+}
+
+fn with_cv_base(
+    document: &ProjectDocument,
+    target: Target,
+    index: usize,
+    value: f32,
+) -> Result<Option<ProjectDocument>, NotaResult> {
+    let mut manifest = document.manifest().clone();
+    set_cv_base(&mut manifest, target, index, value);
+    if manifest == *document.manifest() {
+        return Ok(None);
+    }
+    document
+        .with_manifest(manifest)
+        .map(Some)
+        .map_err(|_| NotaResult::InvalidArg)
 }
 
 pub(crate) fn instrument_parameter(

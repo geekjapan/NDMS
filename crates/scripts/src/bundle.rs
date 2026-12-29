@@ -343,7 +343,12 @@ fn read_bundle_script(
         location: Location::Project(index),
         root: root.to_owned(),
         generation,
-        entry: serde_json::Value::Object(entry.clone()),
+        entry: {
+            // A waiting proposal is not part of the reviewed script.
+            let mut entry = entry.clone();
+            entry.remove("draft");
+            serde_json::Value::Object(entry)
+        },
         fingerprint: Fingerprint::of(&source)?,
         reference: reference.into(),
         name: entry

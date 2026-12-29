@@ -69,6 +69,14 @@ fn builtin(node: &Value, kind: DeviceKind) -> Option<i64> {
     .as_i64()
 }
 
+/// The saved ID of a built-in instrument's control, as `GetPluginParameterId` in Nota DAW.
+fn instrument_parameters(code: i64) -> Option<&'static [ndms_instruments::Parameter]> {
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|registration| i64::from(registration.kind) == code)
+        .map(|registration| registration.parameters)
+}
+
 fn allowed(target: ControllerTarget) -> bool {
     matches!(
         target,
@@ -79,6 +87,9 @@ fn allowed(target: ControllerTarget) -> bool {
             | ControllerTarget::Cue(_)
             | ControllerTarget::CueLevel
             | ControllerTarget::Master
+            | ControllerTarget::Play
+            | ControllerTarget::Stop
+            | ControllerTarget::Record
     )
 }
 
@@ -95,7 +106,7 @@ fn read_control(row: &Value, ids: &Identities) -> Option<LaunchMapping> {
     if !global(row) {
         return None;
     }
-    LaunchMapping::read(row).filter(|m| !matches!(m.source, LaunchSource::Gamepad(_)))
+    LaunchMapping::read(row)
 }
 
 impl ProjectSession {
@@ -115,10 +126,6 @@ impl ProjectSession {
                 let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
                 let node = device::node(self.document().manifest(), pos);
                 let code = builtin(node, pos.kind)?;
-                // The instrument mapping path currently supports Custom controls only.
-                if pos.kind == DeviceKind::Instrument && code != 20 {
-                    return None;
-                }
                 if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
                     return None;
                 }
@@ -126,9 +133,17 @@ impl ProjectSession {
                     Some(c) => Some(serde_json::from_value(c.clone()).ok()?),
                     None => None,
                 };
+                let mut parameter = row_index(row, "ParamIndex")?;
+                if pos.kind == DeviceKind::Instrument && code != 20 {
+                    let known = instrument_parameters(code)?;
+                    if let Some(id) = row["ParamId"].as_str().filter(|id| !id.is_empty()) {
+                        parameter = known.iter().position(|p| p.id == id)?;
+                    }
+                    known.get(parameter)?;
+                }
                 SongMidiTarget::Device {
                     device,
-                    parameter: row_index(row, "ParamIndex")?,
+                    parameter,
                     custom,
                 }
             } else {
@@ -161,13 +176,14 @@ pub(crate) fn edit(
     mapping: Option<LaunchMapping>,
     name: &str,
 ) -> Result<(), SessionError> {
-    if mapping.is_some_and(|m| !m.valid_control() || matches!(m.source, LaunchSource::Gamepad(_))) {
+    if mapping.is_some_and(|m| !m.valid_control()) {
         return Err(SessionError::InvalidEdit("invalid MIDI control"));
     }
+    let mut parameter_id = None;
     let (kind, track, slot, param, custom, builtin) = match target {
         SongMidiTarget::Mixer(t) => {
             if !allowed(t) {
-                return Err(SessionError::InvalidEdit("not a mixer target"));
+                return Err(SessionError::InvalidEdit("not a song MIDI target"));
             }
             let (kind, track) = t.address();
             let track = track
@@ -185,8 +201,16 @@ pub(crate) fn edit(
             let code = builtin(device::get(candidate, pos), pos.kind)
                 .ok_or(SessionError::InvalidEdit("missing built-in device"))?;
             let (kind, slot) = device_fields(pos.kind, pos.index);
-            if parameter > i32::MAX as usize || (pos.kind == DeviceKind::Instrument && code != 20) {
+            if parameter > i32::MAX as usize {
                 return Err(SessionError::InvalidEdit("invalid device mapping"));
+            }
+            if pos.kind == DeviceKind::Instrument && code != 20 {
+                let known = instrument_parameters(code).and_then(|known| known.get(parameter));
+                parameter_id = Some(
+                    known
+                        .ok_or(SessionError::InvalidEdit("invalid instrument mapping"))?
+                        .id,
+                );
             }
             (
                 kind,
@@ -232,6 +256,9 @@ pub(crate) fn edit(
     }
     if let Some(code) = builtin {
         update["NdmsBuiltin"] = json!(code);
+    }
+    if let Some(id) = parameter_id {
+        update["ParamId"] = json!(id);
     }
     let same_source =
         |row: &Value| read_control(row, ids).is_some_and(|m| m.source == mapping.source);

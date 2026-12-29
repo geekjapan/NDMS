@@ -8,7 +8,10 @@ use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKi
 use ndms_effects::{Effect, ProcessContext};
 
 use super::Panel;
-use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
+use super::compact::{
+    Controls, LFO_DIVISIONS, PERCENT, Scale, WIDE, card_columns, cell, number_row, selector_row,
+};
+use crate::devices_editor::parameters::units::FORGE_FEEDBACK;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
 const AMOUNT: usize = 0;
@@ -19,7 +22,16 @@ const STAGE_ON: usize = 15;
 const STAGE_STRIDE: usize = 5;
 const MODELS: [&str; 6] = ["Tube", "Diode", "Tape", "Fuzz", "Digital", "Fold"];
 const RATES: [&str; 4] = ["Off", "2×", "4×", "8×"];
-const ROUTES: [&str; 4] = ["Serial", "Parallel", "M/S", "Multiband"];
+const ROUTES: [&str; 4] = ["Serial", "Parallel", "M/S", "Multi"];
+/// The type chips run from soft to hard, not in DSP order (ForgeViews.cs:33-34).
+const CHIPS: [(usize, &str); 6] = [
+    (0, "Tube"),
+    (2, "Tape"),
+    (1, "Diode"),
+    (3, "Fuzz"),
+    (5, "Fold"),
+    (4, "Dig"),
+];
 const TRIM: Scale = Scale::Linear(24., -12.);
 const BIPOLAR: Scale = Scale::Linear(200., -100.);
 const WIDTH: Scale = Scale::Linear(200., 0.);
@@ -33,22 +45,31 @@ const SCOPE: usize = CURVES + 8 * POINTS;
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let view = usize::from(choice(panel.value(ROUTING), 3) >= 2);
-    graph(ui, panel, view);
+    graph(ui, panel, view, 108.0);
     output(ui, panel, controls);
+}
+
+struct Output(usize, &'static str, &'static str, Scale, usize);
+
+const OUTPUT: [Output; 3] = [
+    Output(AMOUNT, "Amount dB", "db", Scale::Linear(30., 0.), 1),
+    Output(2, "Dry/wet %", "%", PERCENT, 0),
+    Output(3, "Out dB", "db", Scale::Linear(48., -24.), 1),
+];
+
+impl Output {
+    fn show(&self, ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+        let &Self(index, label, unit, scale, decimals) = self;
+        let value = (index, panel.value(index));
+        controls.field(ui, panel, value, (label, unit), scale, decimals);
+    }
 }
 
 fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     number_row(ui, |ui| {
-        controls.number(
-            ui,
-            panel,
-            AMOUNT,
-            ("Amount dB", "db"),
-            Scale::Linear(30., 0.),
-            1,
-        );
-        controls.number(ui, panel, 2, ("Dry/wet %", "%"), PERCENT, 0);
-        controls.number(ui, panel, 3, ("Out dB", "db"), Scale::Linear(48., -24.), 1);
+        for field in OUTPUT {
+            cell(ui, |ui| field.show(ui, panel, controls));
+        }
     });
 }
 
@@ -82,7 +103,7 @@ fn stage_levels(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: 
             panel,
             base + 3,
             (&format!("{prefix} feedback %"), "%"),
-            PERCENT,
+            Scale::Percent(FORGE_FEEDBACK),
             0,
         );
         controls.number(
@@ -98,70 +119,47 @@ fn stage_levels(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: 
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let controls = Controls::new(panel);
-    ui.label("OVERSAMPLE")
-        .on_hover_text("Oversampling reduces aliasing during saturation");
-    controls.segments(ui, panel, OVERSAMPLE, "Oversample", &RATES);
-    let active = active_stages(panel);
-    if choice(panel.value(OVERSAMPLE), 3) == 0
-        && active.iter().enumerate().any(|(stage, &on)| {
-            on && choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5) >= 4
-        })
-    {
-        ui.label(RichText::new("Aliasing risk · Digital / Fold").color(AMBER));
-    }
-    controls.segments(ui, panel, ROUTING, "Routing", &ROUTES);
-    let route = choice(panel.value(ROUTING), 3);
     let id = ui.id().with("forge-stage");
-    let (mut stage, mut chain) = ui
-        .data(|d| d.get_temp::<(usize, bool)>(id))
-        .unwrap_or((0, true));
-    let split = route >= 2;
-    let wide = ui.available_width() >= 600.;
-    if !split && ui.selectable_label(chain, "Chain").clicked() {
-        chain = true;
-    }
-    if wide {
-        ui.columns(3, |columns| {
-            for (i, ui) in columns.iter_mut().enumerate() {
-                let tile = ui.group(|ui| {
-                    let model = MODELS[choice(panel.value(STAGE_TYPE + i * STAGE_STRIDE), 5)];
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(stage == i, format!("Stage {}", i + 1))
-                            .clicked()
-                        {
-                            stage = i;
-                            chain = false;
-                        }
-                        controls.toggle(
-                            ui,
-                            panel,
-                            STAGE_ON + i * STAGE_STRIDE,
-                            &format!("S{} on", i + 1),
-                        );
-                    });
-                    ui.label(format!("{model} · {}", role(route, i)));
-                    stage_levels(ui, panel, &controls, i);
+    let mut view = ui.data(|d| d.get_temp::<View>(id)).unwrap_or(View {
+        stage: 0,
+        chain: true,
+    });
+    if ui.available_width() >= WIDE {
+        let side = (ui.available_width() * 0.29).clamp(190.0, 250.0);
+        card_columns(
+            ui,
+            [Some(side), None, Some(side)],
+            |[left, centre, right]| {
+                selector_row(left, |ui| {
+                    controls.segments(ui, panel, ROUTING, "Routing", &ROUTES);
                 });
-                if tile.response.contains_pointer()
-                    && ui.input(|input| input.pointer.primary_pressed())
-                {
-                    stage = i;
-                    chain = false;
+                for stage in 0..3 {
+                    tile(left, panel, &controls, stage, &mut view);
                 }
-            }
-        });
+                centre.columns(3, |cells| {
+                    for (cell, field) in cells.iter_mut().zip(OUTPUT) {
+                        field.show(cell, panel, &controls);
+                    }
+                });
+                view.chain_button(centre, panel);
+                curves(centre, panel, &controls, &view, 200.0);
+                stage_controls(right, panel, &controls, view.stage);
+                right.separator();
+                oversample(right, panel, &controls);
+            },
+        );
     } else {
+        oversample(ui, panel, &controls);
+        controls.segments(ui, panel, ROUTING, "Routing", &ROUTES);
+        view.chain_button(ui, panel);
         ui.horizontal_wrapped(|ui| {
             for (i, name) in ["Stage 1", "Stage 2", "Stage 3"].into_iter().enumerate() {
-                let model = MODELS[choice(panel.value(STAGE_TYPE + i * STAGE_STRIDE), 5)];
                 if ui
-                    .selectable_label((split || !chain) && i == stage, name)
-                    .on_hover_text(model)
+                    .selectable_label(view.curve(panel) == i + 1, name)
+                    .on_hover_text(model(panel, i))
                     .clicked()
                 {
-                    stage = i;
-                    chain = false;
+                    view.pick(i);
                 }
             }
         });
@@ -170,33 +168,95 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 controls.toggle(ui, panel, STAGE_ON + i * STAGE_STRIDE, label);
             }
         });
+        curves(ui, panel, &controls, &view, 108.0);
+        output(ui, panel, &controls);
+        stage_levels(ui, panel, &controls, view.stage);
+        stage_controls(ui, panel, &controls, view.stage);
     }
-    ui.data_mut(|d| d.insert_temp(id, (stage, chain)));
-    let view = if split || !chain { stage + 1 } else { 0 };
-    if wide {
-        ui.columns(2, |columns| {
-            graph_and_output(&mut columns[0], panel, &controls, view, route);
-            stage_controls(&mut columns[1], panel, &controls, stage);
-        });
-    } else {
-        graph_and_output(ui, panel, &controls, view, route);
-        stage_levels(ui, panel, &controls, stage);
-        stage_controls(ui, panel, &controls, stage);
+    ui.data_mut(|d| d.insert_temp(id, view));
+}
+
+/// The stage whose shape is open, and whether the graph shows the whole chain instead.
+#[derive(Clone, Copy)]
+struct View {
+    stage: usize,
+    chain: bool,
+}
+
+impl View {
+    fn pick(&mut self, stage: usize) {
+        *self = Self {
+            stage,
+            chain: false,
+        };
+    }
+
+    /// Mid/Side and Multi have no single chain curve.
+    fn curve(&self, panel: &Panel<'_>) -> usize {
+        if self.chain && choice(panel.value(ROUTING), 3) < 2 {
+            0
+        } else {
+            self.stage + 1
+        }
+    }
+
+    fn chain_button(&mut self, ui: &mut Ui, panel: &Panel<'_>) {
+        if choice(panel.value(ROUTING), 3) < 2
+            && ui
+                .horizontal(|ui| ui.selectable_label(self.chain, "Chain").clicked())
+                .inner
+        {
+            self.chain = true;
+        }
     }
 }
 
-fn graph_and_output(
-    ui: &mut Ui,
-    panel: &mut Panel<'_>,
-    controls: &Controls,
-    view: usize,
-    route: usize,
-) {
-    if let Some(stage) = view.checked_sub(1) {
-        let role = role(route, stage);
-        let model = MODELS[choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5)];
+fn model(panel: &Panel<'_>, stage: usize) -> &'static str {
+    MODELS[choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5)]
+}
+
+fn oversample(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    ui.label("OVERSAMPLE")
+        .on_hover_text("Oversampling reduces aliasing during saturation");
+    controls.segments(ui, panel, OVERSAMPLE, "Oversample", &RATES);
+    if choice(panel.value(OVERSAMPLE), 3) == 0
+        && active_stages(panel)
+            .into_iter()
+            .enumerate()
+            .any(|(stage, on)| on && choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5) >= 4)
+    {
+        ui.label(RichText::new("Aliasing risk · Digital / Fold").color(AMBER));
+    }
+}
+
+fn tile(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: usize, view: &mut View) {
+    let tile = ui.group(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(view.stage == stage, format!("Stage {}", stage + 1))
+                .clicked()
+            {
+                view.pick(stage);
+            }
+            let index = STAGE_ON + stage * STAGE_STRIDE;
+            controls.toggle(ui, panel, index, &format!("S{} on", stage + 1));
+        });
+        let role = role(choice(panel.value(ROUTING), 3), stage);
+        ui.label(format!("{} · {role}", model(panel, stage)));
+        stage_levels(ui, panel, controls, stage);
+    });
+    if tile.response.contains_pointer() && ui.input(|input| input.pointer.primary_pressed()) {
+        view.pick(stage);
+    }
+}
+
+fn curves(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, view: &View, height: f32) {
+    let curve = view.curve(panel);
+    if let Some(stage) = curve.checked_sub(1) {
+        let role = role(choice(panel.value(ROUTING), 3), stage);
         ui.label(format!(
-            "{role} · {model}{}",
+            "{role} · {}{}",
+            model(panel, stage),
             if active_stages(panel)[stage] {
                 ""
             } else {
@@ -204,12 +264,12 @@ fn graph_and_output(
             }
         ));
     }
-    graph(ui, panel, view);
-    output(ui, panel, controls);
-    ui.collapsing("Global shape", |ui| {
+    graph(ui, panel, curve, height);
+    // Older projects carry these three (Forge.h:15-17). Nota's card has no control for them.
+    ui.collapsing("Master offsets", |ui| {
         number_row(ui, |ui| {
-            controls.number(ui, panel, 4, ("Master bias %", "%"), BIPOLAR, 0);
             controls.number(ui, panel, 1, ("Master tone %", "%"), BIPOLAR, 0);
+            controls.number(ui, panel, 4, ("Master bias %", "%"), BIPOLAR, 0);
             controls.number(ui, panel, 5, ("Master width %", "%"), WIDTH, 0);
         });
     });
@@ -222,9 +282,10 @@ fn stage_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage
     ui.push_id(base, |ui| {
         ui.horizontal_wrapped(|ui| {
             let current = choice(panel.value(base), 5);
-            // ForgeMath.ChipAlgo orders the buttons by character, not by DSP index.
-            for model in [0, 2, 1, 3, 5, 4] {
-                let response = ui.selectable_label(current == model, MODELS[model]);
+            for (model, name) in CHIPS {
+                let response = ui
+                    .selectable_label(current == model, name)
+                    .on_hover_text(MODELS[model]);
                 controls.automation(ui, panel, base, &response, None);
                 if response.clicked() {
                     panel.set(base, model as f64 / 5.);
@@ -240,20 +301,20 @@ fn stage_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage
     ui.separator();
     controls.segments(ui, panel, 10, "LFO rate", &["Free", "Sync"]);
     let synced = panel.value(10) >= 0.5;
-    if synced {
-        controls.segments(ui, panel, 9, "Rate", &LFO_DIVISIONS);
-    }
     number_row(ui, |ui| {
+        controls.number(ui, panel, LFO_DRIVE, ("LFO → Drive %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 8, ("Env → Tone %", "%"), PERCENT, 0);
         if !synced {
             controls.number(ui, panel, 9, ("Rate Hz", "hz"), Scale::Log(0.05, 20.), 2);
         }
-        controls.number(ui, panel, LFO_DRIVE, ("LFO → Drive %", "%"), PERCENT, 0);
-        controls.number(ui, panel, 8, ("Env → Tone %", "%"), PERCENT, 0);
     });
+    if synced {
+        controls.segments(ui, panel, 9, "Rate", &LFO_DIVISIONS);
+    }
 }
 
-fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
-    let Some(plot) = panel.plot(ui, 108.0, "Drag ↕ amount · double-click to reset") else {
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize, height: f32) {
+    let Some(plot) = panel.plot(ui, height, "Drag ↕ amount · double-click to reset") else {
         return;
     };
     let original = panel.value(AMOUNT).clamp(0.0, 1.0);
@@ -639,6 +700,7 @@ mod tests {
                                 show(
                                     ui,
                                     &mut Panel {
+                                        audition: crate::devices_editor::effect_panel::preview::Audition::insert(&song, device),
                                         ctx: ui.ctx().clone(),
                                         card: super::super::super::Card {
                                             id: device,

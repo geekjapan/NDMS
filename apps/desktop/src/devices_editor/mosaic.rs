@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
 use ndms_instruments::{
-    MosaicActivity, MosaicAddress, MosaicLayout, MosaicProgress, MosaicZoneLayout,
+    MosaicActivity, MosaicAddress, MosaicLayout, MosaicProgress, MosaicReadback, MosaicZoneLayout,
 };
 use ndms_session::{
     Command, DeviceId, DeviceKind, MosaicEdit, MosaicZoneEdit, ProjectSession, RackEdit, Stamp,
@@ -26,6 +26,13 @@ mod tests;
 mod waveform;
 
 pub(super) const KIND: i32 = 17;
+
+/// What the player reports for one Mosaic.
+#[derive(Default)]
+pub(super) struct Live<'a> {
+    pub scope: &'a [f32],
+    pub loaded: Option<&'a MosaicReadback>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Target {
@@ -62,6 +69,20 @@ impl Target {
                 chain,
             } => rack_command(rack, outer_chain, RackEdit::EditMosaic { chain, edit }),
         }
+    }
+
+    /// Report a control while the pointer holds it.
+    fn touch(self, ui: &Ui, stamp: Stamp, index: usize, (value, released): (f64, bool)) {
+        let device = match self {
+            Self::Track { device, .. } => device,
+            Self::Rack { .. } => super::window::rack_child_device(),
+        };
+        let command = Command::SetDeviceParameter {
+            device,
+            index,
+            value,
+        };
+        crate::record::parameters::touch(ui.ctx(), stamp, command, released);
     }
 
     fn parameter(self, index: usize, value: f64) -> Command {
@@ -170,7 +191,7 @@ impl Editor {
         target: Target,
         params: &[Parameter],
         commands: &mut Vec<Command>,
-        scope: &[f32],
+        Live { scope, loaded }: Live<'_>,
     ) {
         let stamp = session.stamp();
         let key = (stamp, target);
@@ -206,6 +227,16 @@ impl Editor {
             import::show(ui, &mut self.import, key, layout, commands);
             if let Some((_, progress)) = self.loading.filter(|(target, _)| *target == key) {
                 show_loading(ui, progress);
+            } else if let Some(loaded) = loaded.filter(|loaded| loaded.missing > 0) {
+                ui.colored_label(
+                    theme::color(theme::WARNING),
+                    format!(
+                        "Missing · {} / {} files",
+                        loaded.missing,
+                        loaded.file_count()
+                    ),
+                )
+                .on_hover_text("These samples could not be read, so their zones are silent.");
             }
             // A trigger edit or history step can move the selected zone to the other view.
             if let Some(zone) = selection.zone.and_then(|index| zones.get(index)) {
@@ -359,6 +390,7 @@ impl Editor {
                     rail::voices(
                         ui,
                         target,
+                        stamp,
                         params,
                         activity.map_or(&[][..], |_| scope),
                         commands,

@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll, Wake, Waker};
 
-use ndms_mcp::{MAX_SCRIPT_MULTISAMPLE_SOURCES, MultisampleSource, ScriptMultisampleCatalog};
+use ndms_mcp::{MAX_MULTISAMPLE_SOURCES, MultisampleSource, ScriptMultisampleCatalog};
 use ndms_session::PreparedFactoryMosaicPreset;
 use serde_json::json;
 
@@ -54,7 +54,7 @@ impl Wake for Repaint {
 
 async fn choose() -> Option<Vec<PathBuf>> {
     let files = crate::chooser::AsyncFileDialog::new()
-        .set_title("Choose samples, SF2, or SFZ with its WAV files")
+        .set_title("Choose samples, SF2, or SFZ with its samples")
         .add_filter(
             "Mosaic",
             &["wav", "aif", "aiff", "flac", "mp3", "sf2", "sfz", "inc"],
@@ -227,7 +227,10 @@ pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Impor
             .dropped_files
             .extract_if(.., |f| {
                 f.path.as_deref().is_some_and(|p| {
-                    mosaic::supported(p) || extension(p, "wav") || extension(p, "inc")
+                    mosaic::supported(p)
+                        || ["wav", "flac", "mp3", "inc"]
+                            .iter()
+                            .any(|kind| extension(p, kind))
                 })
             })
             .filter_map(|f| f.path)
@@ -302,6 +305,13 @@ pub(super) fn show(
                 });
             }
         }
+        if layout.missing_on_import > 0 {
+            ui.colored_label(
+                theme::color(theme::WARNING),
+                format!("Missing on import · {}", layout.missing_on_import),
+            )
+            .on_hover_text("Zones left out because their sample could not be read");
+        }
         if let Some(name) = layout.soundfont_name() {
             let source = if layout.soundfont_copied() {
                 "WAV copy"
@@ -326,7 +336,7 @@ pub(super) fn show(
         }
         if ui
             .button("Load files…")
-            .on_hover_text("Choose samples, an SF2, or an SFZ together with its WAV files.")
+            .on_hover_text("Choose samples, an SF2, or an SFZ together with its samples.")
             .clicked()
         {
             *active = Some(Import::choosing(key, choose()));
@@ -576,10 +586,8 @@ fn prepare(
     if !matches!(choice, Choice::Default) {
         return Err("Choose the original SFZ or SoundFont.".into());
     }
-    if paths.is_empty() || paths.len() > MAX_SCRIPT_MULTISAMPLE_SOURCES {
-        return Err(format!(
-            "Choose up to {MAX_SCRIPT_MULTISAMPLE_SOURCES} samples."
-        ));
+    if paths.is_empty() || paths.len() > MAX_MULTISAMPLE_SOURCES {
+        return Err(format!("Choose up to {MAX_MULTISAMPLE_SOURCES} samples."));
     }
     let mut sources = Vec::with_capacity(paths.len());
     let mut bytes = 0;
@@ -698,6 +706,30 @@ mod tests {
         assert!(import(&[sfz.clone(), wav.clone(), other.clone()]).is_err());
         fs::write(&sfz, "<region> sample=layers/tone.wav key=60").unwrap();
         import(&[sfz, wav, other]).unwrap();
+    }
+
+    /// Nota maps every file the user chose (MosaicCreateWindow.cs:140-151).
+    #[test]
+    fn a_full_keyboard_of_samples_maps_to_one_instrument() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ];
+        let paths: Vec<_> = (21..109)
+            .map(|note: usize| {
+                let name = format!("Piano {}{}.wav", names[note % 12], note / 12 - 1);
+                let path = dir.path().join(name);
+                ndms_media::Audio {
+                    sample_rate: 48_000,
+                    frames: vec![[0.25; 2]; 128],
+                }
+                .write_wav(&path)
+                .unwrap();
+                path
+            })
+            .collect();
+        let (_, summary) = prepare(&paths, Choice::Default, || false, |_| {}).unwrap();
+        assert_eq!(summary, "Ready · piano · 88 roots");
     }
 
     #[test]

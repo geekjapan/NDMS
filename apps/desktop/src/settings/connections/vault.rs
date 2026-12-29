@@ -14,12 +14,18 @@ mod windows;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct Native {
     account: String,
+    /// What the user reads in the system's password manager.
+    #[cfg(target_os = "linux")]
+    label: &'static str,
     #[cfg(target_os = "linux")]
     tool: std::path::PathBuf,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(super) fn system(id: &str) -> Option<Arc<dyn Vault>> {
+pub(crate) fn system(
+    account: String,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] label: &'static str,
+) -> Option<Arc<dyn Vault>> {
     #[cfg(target_os = "linux")]
     let tool = [
         "/usr/bin/secret-tool",
@@ -30,13 +36,15 @@ pub(super) fn system(id: &str) -> Option<Arc<dyn Vault>> {
     .map(std::path::PathBuf::from)
     .find(|path| path.is_file())?;
     Some(Arc::new(Native {
-        account: format!("github-themes-{id}"),
+        account,
+        #[cfg(target_os = "linux")]
+        label,
         #[cfg(target_os = "linux")]
         tool,
     }))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(super) fn system(_: &str) -> Option<Arc<dyn Vault>> {
+pub(crate) fn system(_: String, _: &'static str) -> Option<Arc<dyn Vault>> {
     None
 }

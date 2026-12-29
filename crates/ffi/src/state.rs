@@ -292,6 +292,8 @@ pub(crate) struct Engine {
     simulated_device: bool,
     rate: f64,
     position: ClockPosition,
+    /// The clock of a landed scene that the managed transport has not read yet.
+    scene_clock: Option<ndms_engine::SceneClockChange>,
     stop_anchor: ClockPosition,
     pending_seek: bool,
     rewind_at_render: bool,
@@ -363,6 +365,7 @@ impl Engine {
             simulated_device: false,
             rate: DEFAULT_RATE,
             position: ClockPosition::default(),
+            scene_clock: None,
             stop_anchor: ClockPosition::default(),
             pending_seek: false,
             rewind_at_render: false,
@@ -1107,8 +1110,10 @@ impl Engine {
         self.cv_identities.get(track, index)
     }
 
+    /// Edit a cable of `document`, a version of the current one with other values.
     pub(crate) fn edit_cv_route_preserving_id<T>(
         &mut self,
+        document: ProjectDocument,
         owner: i32,
         index: usize,
         edit: impl FnOnce(&mut Value) -> Result<T, NotaResult>,
@@ -1120,7 +1125,7 @@ impl Engine {
         } else {
             Some(self.track_index(owner).ok_or(NotaResult::InvalidArg)?)
         };
-        let mut manifest = self.document.manifest().clone();
+        let mut manifest = document.manifest().clone();
         let result = edit(&mut manifest)?;
         if manifest == *self.document.manifest() {
             return Ok(result);
@@ -1133,8 +1138,7 @@ impl Engine {
         let ids = self.tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         let mut rebound = Arc::clone(&self.cv_identities);
         Arc::make_mut(&mut rebound).rebind(owner, index, route, &ids)?;
-        let document = self
-            .document
+        let document = document
             .with_manifest(manifest)
             .map_err(|_| NotaResult::InvalidArg)?;
         self.commit_authoring_edit(true, document, &ids, rebound, None, None)?;
@@ -2733,6 +2737,39 @@ impl Engine {
         result
     }
 
+    /// Make the clock of a landed scene the project's own, without an undo step. The running
+    /// renderer already counts by the scene, so it stays (EngineSessionScenes.cpp 371-380).
+    pub(crate) fn keep_scene_clock(&mut self) -> Result<(), NotaResult> {
+        let Some(change) = self
+            .renderer
+            .as_mut()
+            .and_then(Renderer::take_scene_clock_change)
+        else {
+            return Ok(());
+        };
+        self.scene_clock = Some(change);
+        let running = self.renderer.take();
+        // A Tempo lane leads the scene's tempo.
+        let tempo = match change.bpm.filter(|_| !self.tempo_automated()) {
+            Some(bpm) => self.set_bpm(bpm),
+            None => Ok(()),
+        };
+        let meter = match change.meter {
+            Some(meter) => self.edit_live_manifest(|manifest| {
+                manifest["transport"]["timeSigNumerator"] = json!(meter.numerator);
+                manifest["transport"]["timeSigDenominator"] = json!(meter.denominator);
+                Ok(())
+            }),
+            None => Ok(()),
+        };
+        self.renderer = running;
+        tempo.and(meter)
+    }
+
+    pub(crate) fn take_scene_clock(&mut self) -> Option<ndms_engine::SceneClockChange> {
+        self.scene_clock.take()
+    }
+
     // The C getters expose the last callback. The render graph and recording
     // controls already need the queued target before that next callback.
     fn retain_published_transport(&mut self) {
@@ -3938,7 +3975,7 @@ mod tests {
                 .is_none()
         );
         engine
-            .edit_cv_route_preserving_id(track, 0, |manifest| {
+            .edit_cv_route_preserving_id(engine.document().clone(), track, 0, |manifest| {
                 manifest["tracks"][0]["cvLinks"][0]["targetTrack"] = json!(-2);
                 Ok(())
             })

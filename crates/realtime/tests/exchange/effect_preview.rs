@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::EffectId;
+use ndms_engine::{EffectId, EffectTarget};
 use ndms_realtime::{AudioEndpoint, Control};
 
 use super::*;
@@ -47,10 +47,10 @@ fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_
     for (automated, normal_gain) in [(false, -6.0_f32), (true, -3.0)] {
         let (mut control, mut audio) = connect(graph(automated), FIRST);
         let (mut reference_control, mut reference_audio) = connect(graph(automated), FIRST);
-        let effect = EffectId {
+        let effect = EffectTarget::Insert(EffectId {
             node: NodeId::Track(0),
             slot: Some(0),
-        };
+        });
         let touch = |control: &mut Control, stamp| {
             control.preview_effect_parameters(stamp, &[(effect, 0, -24.0)])
         };
@@ -98,10 +98,10 @@ fn hosted_attach_preserves_active_and_pending_previews_in_the_first_block() {
     use ndms_realtime::HostedAttachOutcome;
 
     let master = MixTarget::Volume(NodeId::Master);
-    let effect = EffectId {
+    let effect = EffectTarget::Insert(EffectId {
         node: NodeId::Track(0),
         slot: Some(0),
-    };
+    });
     let set_previews = |control: &mut Control, reference: &mut Control| {
         assert!(control.preview_mix(FIRST, &[(master, 0.5)]));
         assert!(control.preview_effect_parameters(FIRST, &[(effect, 0, -24.0)]));
@@ -145,5 +145,55 @@ fn hosted_attach_preserves_active_and_pending_previews_in_the_first_block() {
         assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
         control.clear_effect_parameter_previews();
         assert!((settled_audio(&mut audio, &mut reference_audio) * ratio - 1.0).abs() < 1e-4);
+    }
+}
+
+/// A track full of inserts offers more controls than one word of the change set can carry.
+#[test]
+fn touches_beyond_the_first_controls_change_and_restore_independently() {
+    let devices: Vec<_> = std::iter::once(4)
+        .chain([1; 6])
+        .chain([4])
+        .map(|kind| json!({"builtinKind": kind}))
+        .collect();
+    let document = ProjectDocument::new()
+        .with_manifest(
+            json!({"formatVersion": 39, "transport": {"bpm": 120}, "tracks": [{
+                "type": 1, "instrument": {"kind": 0}, "devices": devices,
+                "midiClips": [{"startBeat": 0, "lengthBeats": 24, "notes": [
+                    {"pitch": 60, "start": 0, "length": 24, "velocity": 0.75}
+                ]}]
+            }]}),
+        )
+        .unwrap();
+    let graph = || Renderer::prepare(&document, RATE).unwrap();
+    let gain = |slot, value| {
+        let id = EffectId {
+            node: NodeId::Track(0),
+            slot: Some(slot),
+        };
+        (EffectTarget::Insert(id), 0, value)
+    };
+    let index = graph()
+        .effect_parameter_previews()
+        .position(|(id, parameter, _)| (id, parameter) == (gain(7, 0.).0, 0))
+        .unwrap();
+    assert!(index > 64, "{index}");
+    let (mut control, mut audio) = connect(graph(), FIRST);
+    let (mut reference_control, mut reference_audio) = connect(graph(), FIRST);
+    control.play();
+    reference_control.play();
+    for (touches, decibels) in [
+        (vec![], 0.),
+        (vec![gain(7, -6.)], -6.),
+        (vec![gain(0, -3.), gain(7, -6.)], -9.),
+        (vec![gain(0, -3.), gain(7, -12.)], -15.),
+        (vec![gain(0, -3.)], -3.),
+        (vec![], 0.),
+    ] {
+        assert!(control.preview_effect_parameters(FIRST, &touches));
+        let actual = settled_audio(&mut audio, &mut reference_audio);
+        let expected = 10_f32.powf(decibels / 20.);
+        assert!((actual - expected).abs() < 1e-3, "{touches:?}: {actual}");
     }
 }

@@ -239,11 +239,7 @@ impl ExternalMidiSink {
     ) {
         let mut previous = std::mem::take(&mut self.tracks);
         let mut ready = Vec::new();
-        for (track, channel) in routes
-            .into_iter()
-            .filter(|(_, channel)| *channel <= 16)
-            .take(32)
-        {
+        for (track, channel) in routes.into_iter().filter(|(_, channel)| *channel <= 16) {
             let status = previous
                 .remove(&track)
                 .filter(|s| s.channel == channel)

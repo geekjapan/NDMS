@@ -5,7 +5,10 @@
 use eframe::egui::{self, Button, Color32, Pos2, Response, RichText, Sense, Stroke, Ui};
 use ndms_session::{Command, DeviceId, Stamp};
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    parameters::{Parameter, child_touch},
+};
 use crate::theme;
 
 mod controls;
@@ -670,6 +673,14 @@ pub(super) fn show(
         }
         if let Some(edit) = edit {
             state.full = !patch.apply(card.id, edit, commands);
+        } else if let Some(drag) = state.interaction.depth_drag {
+            let mut held = Vec::new();
+            patch.apply(card.id, drag.target.edit(drag.value), &mut held);
+            for command in held {
+                if let Command::SetDeviceParameter { index, value, .. } = command {
+                    child_touch(ui, card, chain, index, value);
+                }
+            }
         }
         if state.full && state.view != View::Overlay {
             ui.colored_label(theme::WARNING, "All 12 cable slots are in use");

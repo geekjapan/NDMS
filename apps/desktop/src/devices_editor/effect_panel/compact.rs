@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Ui};
-use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
+use ndms_session::{AutomationLaneKey, Command, TrackId};
 
 use super::{
     Panel, auto_filter, auto_shift, beat_repeat, chamber, color, compressor, crush, delay, eq3,
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
-    parameters::{cv_control, focus::Scope},
+    parameters::{cv_control, focus::Scope, lane_owner, units::Quantity},
 };
 use crate::{control_automation, mixer};
 
@@ -101,6 +101,8 @@ pub(super) enum Scale {
     HighOff(f64, f64),
     Square(f64),
     FusionLevel,
+    /// A percentage shown the way its shared unit writes it, without the sign.
+    Percent(Quantity),
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -114,6 +116,7 @@ impl Scale {
             Self::ReverbOut => 20. * (raw * 2.).log10(),
             Self::FusionLevel => raw * 72. - 60.,
             Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
+            Self::Percent(_) => raw * 100.,
             Self::Linear(factor, offset) => raw * factor + offset,
             Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
                 min * (max / min).powf(raw)
@@ -129,6 +132,7 @@ impl Scale {
             Self::ChamberDry | Self::ReverbOut if value <= -100.0 => 0.0,
             Self::ReverbOut => 0.5 * 10_f64.powf(value / 20.0),
             Self::ChamberDry => (0.5 * 10_f64.powf(value / 20.0)).sqrt(),
+            Self::Percent(_) => value / 100.,
             Self::Linear(factor, offset) => (value - offset) / factor,
             Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
                 (value / min).ln() / (max / min).ln()
@@ -139,18 +143,9 @@ impl Scale {
 
 impl Controls {
     pub(super) fn new(panel: &Panel<'_>) -> Self {
-        let count = panel.session.document().manifest()["tracks"]
-            .as_array()
-            .map_or(0, Vec::len);
-        let track = (0..count).find_map(|index| {
-            let track = panel.session.track_id(index)?;
-            (panel
-                .session
-                .device_id(track, panel.card.stage, panel.card.slot)
-                == Some(panel.card.id))
-            .then_some(track)
-        });
-        Self { track }
+        Self {
+            track: panel.owner(),
+        }
     }
 
     pub(super) fn automation(
@@ -163,14 +158,12 @@ impl Controls {
     ) {
         cv_control(ui, response, index);
         if let Some(track) = self.track {
+            let (track, target) = lane_owner(track, panel.card, index);
             let control = control_automation::Control {
                 session: panel.session,
-                track: Some(track),
+                track,
                 key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-                target: AutomationTarget::Device {
-                    device: panel.card.id,
-                    param: index,
-                },
+                target,
                 reset: Command::SetDeviceParameter {
                     device: panel.card.id,
                     index,
@@ -232,6 +225,10 @@ impl Controls {
                     };
                     if off { "off".into() } else { format!("{v:.0}") }
                 });
+            } else if let Scale::Percent(unit) = scale {
+                ui.style_mut().number_formatter = egui::style::NumberFormatter::new(move |v, _| {
+                    unit.format(scale.raw(v)).trim_end_matches('%').to_owned()
+                });
             } else if matches!(
                 scale,
                 Scale::ChamberDry | Scale::ReverbOut | Scale::FusionLevel
@@ -267,21 +264,11 @@ impl Controls {
             let response = response.labelled_by(text.id);
             cv_control(ui, &text, index);
             self.automation(ui, panel, index, &response, Some(response.id));
+            if !super::preview::valid_number_drag(&response, panel.stamp) {
+                return response;
+            }
             if let Some((value, released)) = touch {
-                let value = scale.raw(display(value));
-                if !released {
-                    panel.preview(index, value);
-                }
-                crate::record::parameters::touch(
-                    ui.ctx(),
-                    panel.stamp,
-                    Command::SetDeviceParameter {
-                        device: panel.card.id,
-                        index,
-                        value,
-                    },
-                    released,
-                );
+                panel.number_touch(index, scale.raw(display(value)), released);
             }
             let before = panel.commands.len();
             if let Some(value) = commit {
@@ -362,6 +349,56 @@ impl Controls {
         }
         response
     }
+}
+
+/// The width from which a large card lays out in columns like Nota's.
+pub(super) const WIDE: f32 = 600.0;
+
+/// Side panels keep their width and the centre takes the rest (CardLayout.cs:8-14).
+pub(super) fn card_columns<const N: usize>(
+    ui: &mut Ui,
+    widths: [Option<f32>; N],
+    show: impl FnOnce(&mut [Ui; N]),
+) {
+    let gap = ui.spacing().item_spacing.x;
+    let fixed: f32 = widths.iter().flatten().sum();
+    let open = widths.iter().filter(|width| width.is_none()).count();
+    let rest = (ui.available_width() - gap * (N - 1) as f32 - fixed).max(0.0) / open.max(1) as f32;
+    let top = ui.next_widget_position();
+    let mut left = top.x;
+    let mut columns = widths.map(|width| {
+        let width = width.unwrap_or(rest);
+        let area = egui::Rect::from_min_max(
+            egui::pos2(left, top.y),
+            egui::pos2(left + width, ui.max_rect().bottom()),
+        );
+        left += width + gap;
+        let mut column = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(egui::Layout::top_down_justified(egui::Align::LEFT)),
+        );
+        column.set_width(width);
+        column
+    });
+    show(&mut columns);
+    let bottom = columns
+        .iter()
+        .map(|column| column.min_rect().bottom())
+        .fold(top.y, f32::max);
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        top,
+        egui::pos2(left - gap, bottom),
+    ));
+}
+
+/// Selectors side by side, close enough to share one row of a column.
+pub(super) fn selector_row(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding.x = 6.0;
+        show(ui);
+    });
 }
 
 /// Keep the inputs aligned even when their labels wrap to different heights.

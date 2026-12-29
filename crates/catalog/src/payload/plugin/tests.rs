@@ -23,6 +23,7 @@ fn f1687_folders_copy_only_the_wanted_paths_and_refuse_links() {
             path: path.into(),
             module: Path::new(path).join(&module),
             name: "Test.vst3".into(),
+            bytes: 0,
             complete: false,
         }])
     };
@@ -31,7 +32,9 @@ fn f1687_folders_copy_only_the_wanted_paths_and_refuse_links() {
         let dir = root.path().join(name);
         fs::create_dir(&dir).unwrap();
         let mut tree = Tree::new(&dir, wanted);
-        tree.read_folder(&volume, &cancel).map(|()| tree.wanted)
+        tree.read_folder(&volume, &cancel)?;
+        tree.create_links()?;
+        Ok::<_, Error>(tree.wanted)
     };
     let Wanted::Bundles(bundles) = read("copied", declared("Plug-ins/Test.vst3")).unwrap() else {
         panic!("expected bundles");
@@ -51,7 +54,15 @@ fn f1687_folders_copy_only_the_wanted_paths_and_refuse_links() {
         let link = volume.join("Linked");
         std::os::unix::fs::symlink(bundle.parent().unwrap(), link).unwrap();
         assert!(read("through a link", declared("Linked/Test.vst3")).is_err());
-        std::os::unix::fs::symlink(&file, bundle.join("Contents/link")).unwrap();
+        // Frameworks in macOS bundles use relative links.
+        let relative = module.strip_prefix("Contents").unwrap();
+        let link = bundle.join("Contents/link");
+        std::os::unix::fs::symlink(relative, &link).unwrap();
+        read("relative link", declared("Plug-ins/Test.vst3")).unwrap();
+        let copy = root.path().join("relative link/Test.vst3/Contents/link");
+        assert_eq!(fs::read_link(copy).unwrap(), relative);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&file, link).unwrap();
         assert!(read("link inside", declared("Plug-ins/Test.vst3")).is_err());
     }
 }
@@ -74,4 +85,69 @@ fn f1687_archive_types_follow_the_registry_names() {
     ] {
         assert_eq!(Format::of(name), format, "{name}");
     }
+}
+
+/// JUCE's `getDLLFileFromBundle` opens the path itself only on Windows.
+#[test]
+fn f1687_a_single_file_vst3_is_accepted_only_where_it_can_load() {
+    let Some(module) = plugin_module("Test.vst3") else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let archive = |entries: &[(&str, &[u8])]| {
+        let mut out = tar::Builder::new(tempfile::tempfile().unwrap());
+        for (path, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            out.append_data(&mut header, path, *bytes).unwrap();
+        }
+        let mut file = out.into_inner().unwrap();
+        file.rewind().unwrap();
+        file
+    };
+    let read = |name: &str, single_file, entries: &[(&str, &[u8])]| {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let wanted = Wanted::Bundles(vec![Bundle {
+            path: "release/Test.vst3".into(),
+            module: Path::new("release/Test.vst3").join(&module),
+            name: "Test.vst3".into(),
+            bytes: 0,
+            complete: false,
+        }]);
+        let mut tree = Tree::new(&dir, wanted);
+        tree.single_file = single_file;
+        tree.read(Format::Tar, archive(entries), &Cancellation::default())?;
+        let Wanted::Bundles(bundles) = tree.wanted else {
+            unreachable!()
+        };
+        Ok::<_, Error>((bundles[0].complete, dir.join("Test.vst3")))
+    };
+    let file = ("release/Test.vst3", &b"module"[..]);
+    let (complete, path) = read("windows", true, &[file]).unwrap();
+    assert!(complete);
+    assert_eq!(fs::read(&path).unwrap(), b"module");
+    let digest = |path: &Path| super::super::bundle_sha256(path, &Cancellation::default()).unwrap();
+    let before = digest(&path);
+    fs::write(&path, b"MODULE").unwrap();
+    assert_ne!(digest(&path), before);
+
+    let (complete, _) = read("empty", true, &[("release/Test.vst3", b"")]).unwrap();
+    assert!(!complete);
+    assert!(read("elsewhere", false, &[file]).is_err());
+    let inside = Path::new("release/Test.vst3").join(&module);
+    let inside = (inside.to_str().unwrap(), &b"module"[..]);
+    assert!(read("both", true, &[file, inside]).is_err());
+    assert!(read("both reversed", true, &[inside, file]).is_err());
+}
+
+#[test]
+fn f1687_a_zip_directory_is_read_within_a_fixed_budget() {
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(super::super::MAX_ZIP_DIRECTORY_BYTES * 3)
+        .unwrap();
+    let Err(error) = open_zip(file) else {
+        panic!("a file without a directory is not a ZIP archive");
+    };
+    assert!(error.to_string().contains("size limit"), "{error}");
 }

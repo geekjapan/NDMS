@@ -3,9 +3,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 #[cfg(target_os = "macos")]
-pub(crate) mod accelerate;
+mod accelerate;
+pub(crate) mod fft;
 mod fusion;
 mod lens;
+pub(crate) mod linear_fft;
 mod prism;
 mod shifter;
 pub use shifter::{ShifterReadback, shifter_lfo_preview};

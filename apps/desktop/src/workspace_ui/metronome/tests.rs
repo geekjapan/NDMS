@@ -147,6 +147,7 @@ fn transport_fit_leaves_a_live_click_preview_request_alone() {
                 now: 0.0,
                 mixer_fits: true,
                 reveal_mixer: false,
+                readout: None,
             }
             .fit(ctx, width);
             assert_eq!(app.metronome.panel.preview, request);
