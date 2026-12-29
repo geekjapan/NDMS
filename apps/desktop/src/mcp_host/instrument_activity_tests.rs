@@ -146,7 +146,7 @@ fn keys_activity_comes_from_its_own_running_track_while_diagnostics_are_shared()
 }
 
 #[test]
-fn keys_activity_is_withheld_across_edits_stop_and_project_changes() {
+fn keys_activity_stays_across_edits_and_stop_and_is_withheld_across_projects() {
     let temp = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let repeated = (0..128)
