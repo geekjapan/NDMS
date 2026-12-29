@@ -981,6 +981,200 @@ impl Language {
             "Duplicate the selected clips" => "選択したクリップを複製",
             "Slip the source without moving the clip" => "クリップを動かさずに開始位置を変更",
             "Stretch an independent, non-looped clip" => "独立した非ループクリップを伸縮",
+            "Grid" => "グリッド",
+            "Piano roll" => "ピアノロール",
+            "Clip tools" => "クリップツール",
+            "Audio clip editor" => "オーディオクリップエディター",
+            "Racks" => "ラック",
+            "Command palette" => "コマンドパレット",
+            "Navigation" => "移動",
+            "Gamepad" => "ゲームパッド",
+            "Open the track's devices" => "トラックのデバイスを開く",
+            "Open the clip editor" => "クリップエディターを開く",
+            "Resize track headers" => "トラックヘッダーの幅を変更",
+            "Toggle loop playback" => "ループ再生を切り替え",
+            "Move the loop or change its length" => "ループを移動、または長さを変更",
+            "Open loop and selection commands" => "ループと選択範囲のコマンドを開く",
+            "Set the count-in" => "カウントインを設定",
+            "Loop the clip" => "クリップをループ",
+            "Move clips to new tracks" => "クリップを新しいトラックへ移動",
+            "Select a time range" => "時間範囲を選択",
+            "Raise or lower the whole range, Shift for fine control" => {
+                "範囲全体を上下に移動、Shift で微調整"
+            }
+            "Align the grid to audio" => "グリッドをオーディオに合わせる",
+            "Zoom time around the pointer" => "ポインターを中心に時間軸を拡大・縮小",
+            "Resize one track over its header, all tracks elsewhere" => {
+                "ヘッダー上ではそのトラック、ほかの場所では全トラックの高さを変更"
+            }
+            "Select a range or toggle a track" => "範囲を選択、またはトラックの選択を切り替え",
+            "Open commands for all selected tracks" => "選択した全トラックのコマンドを開く",
+            "Select several returns to resize together" => "高さをまとめて変えるリターンを複数選択",
+            "Resize selected tracks or returns" => "選択したトラックまたはリターンの高さを変更",
+            "Resize all tracks" => "全トラックの高さを変更",
+            "Resize that row" => "その行の高さを変更",
+            "Set every track to that height" => "全トラックをその高さに設定",
+            "Reset track height" => "トラックの高さを初期化",
+            "Mark a section" => "セクションを作成",
+            "Jump to the section or rename it" => "セクションへ移動、または名前を変更",
+            "Move the section or open section commands" => "セクションを移動、またはコマンドを開く",
+            "Move only the section marker" => "セクションの印だけを移動",
+            "Resize the section by bars" => "セクションの長さを小節単位で変更",
+            "Keep or discard the name, empty for an automatic name" => {
+                "名前を確定または破棄、空欄なら自動の名前"
+            }
+            "Scroll or zoom the timeline" => "タイムラインをスクロールまたは拡大・縮小",
+            "Fit the project" => "プロジェクト全体を表示",
+            "Link its tracks for arming and clip edits" => {
+                "録音待機とクリップ編集をグループ内のトラックで連動"
+            }
+            "Act on that clip or track alone" => "そのクリップまたはトラックだけを操作",
+            "Take the clip as a sample" => "クリップをサンプルとして使う",
+            "Ignore grid snap" => "グリッドに吸着しない",
+            "Move a meter change" => "拍子の変更位置を移動",
+            "Add a meter change or open its menu" => "拍子の変更を追加、またはメニューを開く",
+            "Change the Arrangement grid" => "アレンジメントのグリッドを変更",
+            "Move a slot or reorder scenes" => "スロットを移動、またはシーンを並べ替え",
+            "Move between slots and scenes" => "スロットとシーンの間を移動",
+            "Copy it to another slot" => "別のスロットへ複製",
+            "Cancel the launch" => "起動を取り消し",
+            "Edit the clip or create one in an empty slot" => {
+                "クリップを編集、空のスロットなら作成"
+            }
+            "Rename the track" => "トラックの名前を変更",
+            "Open track and scene commands" => "トラックとシーンのコマンドを開く",
+            "Change note velocity" => "ノートのベロシティを変更",
+            "Duplicate selected notes" => "選択したノートを複製",
+            "Pan time and pitch" => "時間と音高の表示位置を移動",
+            "Adjust velocity across selected notes" => "選択したノートのベロシティをまとめて調整",
+            "Change start or length" => "開始位置または長さを変更",
+            "Stretch the selected notes, Shift to leave the grid" => {
+                "選択したノートを伸縮、Shift でグリッドに吸着しない"
+            }
+            "Add or delete a note" => "ノートを追加または削除",
+            "Add a note when single click is set in Preferences" => {
+                "環境設定でシングルクリックを選んでいればノートを追加"
+            }
+            "Move the new note, Shift for length, Ctrl for velocity" => {
+                "新しいノートを移動、Shift で長さ、Ctrl でベロシティ"
+            }
+            "Resize the clip or change slot length" => "クリップの長さまたはスロットの長さを変更",
+            "Seek or scrub in Arrangement" => "アレンジメントの再生位置を移動またはスクラブ",
+            "Adjust velocity, Shift+click to extend selection" => {
+                "ベロシティを調整、Shift+クリックで選択を追加"
+            }
+            "Reset velocity or open its menu" => "ベロシティを初期化、またはメニューを開く",
+            "Draw expression or insert a point" => "エクスプレッションを描く、または点を挿入",
+            "Set pitch bend range" => "ピッチベンドの範囲を設定",
+            "Show or choose a controller lane" => "コントローラーレーンを表示または選択",
+            "Add or remove a controller lane" => "コントローラーレーンを追加または削除",
+            "Draw a curve or pedal block" => "カーブまたはペダルの区間を描く",
+            "Resize a lane" => "レーンの高さを変更",
+            "Choose the active clip" => "編集するクリップを選択",
+            "Zoom pitch rows" => "音高の行を拡大・縮小",
+            "Audition the pitch, Ctrl to select its notes" => {
+                "その音高を試聴、Ctrl で同じ音高のノートを選択"
+            }
+            "Zoom rows, Shift to glide" => "行を拡大・縮小、Shift で音をなぞる",
+            "Choose the secondary tool" => "副ツールを選択",
+            "Bend or straighten a curve" => "カーブを曲げる、または直線に戻す",
+            "Select envelope points" => "エンベロープの点を選択",
+            "Add a point to the selection or toggle it" => "点を選択に追加、または選択を切り替え",
+            "Move points, stretch time or scale values" => {
+                "点を移動、時間を伸縮、または値を拡大・縮小"
+            }
+            "Hold one axis, move finely or ignore the grid" => {
+                "軸を固定、微調整、またはグリッドに吸着しない"
+            }
+            "Open point and range commands" => "点と範囲のコマンドを開く",
+            "Toggle a step or paint a row" => "ステップを切り替え、または行に塗る",
+            "Toggle its accent" => "アクセントを切り替え",
+            "Set step velocity" => "ステップのベロシティを設定",
+            "Nudge step velocity" => "ステップのベロシティを少しずつ変更",
+            "Audition or edit a row" => "行を試聴または編集",
+            "Choose the step size" => "ステップの長さを選択",
+            "Adjust attack, decay, sustain or release" => {
+                "アタック、ディケイ、サステイン、リリースを調整"
+            }
+            "Bend an envelope stage" => "エンベロープの区間を曲げる",
+            "Add a warp marker" => "ワープマーカーを追加",
+            "Align audio or adjust segment tempo" => {
+                "オーディオの位置を合わせる、または区間のテンポを調整"
+            }
+            "Select a range or toggle a device" => "範囲を選択、またはデバイスの選択を切り替え",
+            "Select it for copy, cut, duplicate and delete" => {
+                "コピー、カット、複製、削除の対象として選択"
+            }
+            "Remove the selected devices" => "選択したデバイスを削除",
+            "Reorder devices or move them to another chain" => {
+                "デバイスを並べ替え、または別のチェーンへ移動"
+            }
+            "Move it there, Alt to copy" => "そこへ移動、Alt で複製",
+            "Open device commands" => "デバイスのコマンドを開く",
+            "Scroll through devices" => "デバイスの列をスクロール",
+            "Adjust the value, Shift for fine control" => "値を調整、Shift で微調整",
+            "Type a value" => "値を入力",
+            "Reset to default" => "初期値に戻す",
+            "Type or reset its value" => "値を入力、または初期値に戻す",
+            "Set it, cancel it or move to the next value" => "確定、取り消し、または次の値へ移動",
+            "Clear the route" => "接続を消去",
+            "Audition or add a slice" => "スライスを試聴または追加",
+            "Move or remove the marker" => "マーカーを移動または削除",
+            "Zoom the sample" => "サンプルを拡大・縮小",
+            "Add a band" => "バンドを追加",
+            "Adjust Q" => "Q を調整",
+            "Add a narrow band at the peak" => "ピークの位置に狭いバンドを追加",
+            "Fine adjustment" => "微調整",
+            "Adjust dynamic range" => "ダイナミクスの範囲を調整",
+            "Select multiple bands" => "複数のバンドを選択",
+            "Remove the selected bands" => "選択したバンドを削除",
+            "Load the clip as a sample" => "クリップをサンプルとして読み込む",
+            "Toggle the step, its accent or a quiet hit" => {
+                "ステップ、アクセント、弱い打音を切り替え"
+            }
+            "Select and audition it" => "選択して試聴",
+            "Remove its cables" => "つながっているケーブルを外す",
+            "Set a chain's key or velocity range" => "チェーンのキーまたはベロシティの範囲を設定",
+            "Preview the matching chains" => "該当するチェーンを確認",
+            "Rename it" => "名前を変更",
+            "Map a parameter" => "パラメーターを割り当て",
+            "Move the device between chains" => "デバイスを別のチェーンへ移動",
+            "Pan the canvas" => "表示位置を移動",
+            "Connect compatible ports" => "対応する端子をつなぐ",
+            "Set the track's output" => "トラックの出力先を設定",
+            "Turn the send on" => "センドを有効にする",
+            "Key the device from the track" => "そのトラックをデバイスのサイドチェーン入力にする",
+            "Play the instrument from that track" => "そのトラックの MIDI で音源を鳴らす",
+            "Modulate a parameter" => "パラメーターをモジュレーション",
+            "Choose the parameter to modulate" => "モジュレーションするパラメーターを選択",
+            "Show its route, then Delete to disconnect it" => {
+                "接続の内容を表示、続けて Delete で切断"
+            }
+            "Disconnect one of its cables" => "つながっているケーブルを1本切断",
+            "Open the selected folder or item" => "選択したフォルダーまたは項目を開く",
+            "Replace the selected track's instrument" => "選択したトラックの音源を置き換え",
+            "Create a track" => "トラックを作成",
+            "Select and audition the next item with Auto on" => {
+                "次の項目を選択、自動試聴がオンなら試聴"
+            }
+            "Play from the pointer" => "ポインターの位置から再生",
+            "Play or stop the selected sample" => "選択したサンプルを再生または停止",
+            "Step through the demo tracks" => "デモトラックを順に切り替え",
+            "Switch the preview display" => "試聴の表示を切り替え",
+            "Type the preview level" => "試聴の音量を入力",
+            "Navigate results" => "検索結果を移動",
+            "Apply or return to the previous view" => "適用、または前の表示に戻る",
+            "Create a track for an instrument" => "音源用のトラックを作成",
+            "Replace the selected device" => "選択したデバイスを置き換え",
+            "Apply and keep the palette open" => "適用してパレットを開いたままにする",
+            "Change the result filter" => "検索結果の絞り込みを変更",
+            "Filter by category at the start of a query" => "検索語の先頭に付けて種類で絞り込む",
+            "Operate the control assigned with MIDI Learn" => {
+                "MIDI Learn で割り当てたコントロールを操作"
+            }
+            "Move the control assigned with MIDI Learn" => {
+                "MIDI Learn で割り当てたコントロールを動かす"
+            }
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
             "Freeze or unfreeze track" => "トラックをフリーズまたは解除",

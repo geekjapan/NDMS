@@ -815,14 +815,109 @@ fn f2154_mouse_reference_filters_by_gesture_category_and_action_and_hides_for_ed
         ("device onto a track", "Move it there, Alt to copy"),
         ("demo input wheel", "Step through the demo tracks"),
         ("unwarped grid", "Change the Arrangement grid"),
+        (
+            "automation range drag",
+            "Raise or lower the whole range, Shift for fine control",
+        ),
+        (
+            "right-click selected headers",
+            "Open commands for all selected tracks",
+        ),
+        (
+            "return headers",
+            "Select several returns to resize together",
+        ),
+        ("return or master edge", "Resize that row"),
+        ("alt+click height", "Set every track to that height"),
+        ("section edge", "Resize the section by bars"),
+        (
+            "renaming a section",
+            "Keep or discard the name, empty for an automatic name",
+        ),
+        ("audio clip out", "Take the clip as a sample"),
+        ("session ←", "Move between slots and scenes"),
+        (
+            "stretch note edge",
+            "Stretch the selected notes, Shift to leave the grid",
+        ),
+        (
+            "click empty grid preferences",
+            "Add a note when single click is set in Preferences",
+        ),
+        ("lane × piano", "Add or remove a controller lane"),
+        (
+            "envelope point toggle",
+            "Add a point to the selection or toggle it",
+        ),
+        (
+            "dragging envelope points",
+            "Hold one axis, move finely or ignore the grid",
+        ),
+        ("audio clip editor playhead", "Seek or scrub in Arrangement"),
+        (
+            "click a device copy",
+            "Select it for copy, cut, duplicate and delete",
+        ),
+        ("delete device", "Remove the selected devices"),
+        ("delete eq band", "Remove the selected bands"),
+        (
+            "tab typing value",
+            "Set it, cancel it or move to the next value",
+        ),
+        ("main out", "Set the track's output"),
+        ("sidechain out", "Key the device from the track"),
+        ("midi out instrument", "Play the instrument from that track"),
+        ("send out return", "Turn the send on"),
+        ("cv out header", "Modulate a parameter"),
+        ("click a cv out", "Choose the parameter to modulate"),
+        (
+            "click a cable delete",
+            "Show its route, then Delete to disconnect it",
+        ),
+        ("right-click output", "Disconnect one of its cables"),
+        ("preview play button", "Play or stop the selected sample"),
     ] {
         assert!(visible(filter, false, action), "{filter}");
         assert!(!visible(filter, true, action), "{filter}");
+    }
+    assert!(!visible("signal cable", false, "Change the connection"));
+    for (filter, action) in [
+        ("gamepad face", "C4  D4  E4  F4"),
+        ("gamepad triggers", "G4  A4  B4  C5"),
+        ("gamepad octave", "Octave ±1"),
+        ("gamepad velocity", "Velocity ±10"),
+        (
+            "gamepad button learn",
+            "Operate the control assigned with MIDI Learn",
+        ),
+        (
+            "gamepad sticks",
+            "Move the control assigned with MIDI Learn",
+        ),
+    ] {
+        assert_eq!(
+            visible(filter, false, action),
+            cfg!(target_os = "macos"),
+            "{filter}"
+        );
     }
     assert_eq!(
         visible("press and release", false, "Open the menu"),
         cfg!(not(target_os = "macos"))
     );
+}
+
+#[test]
+fn f2154_mouse_reference_is_translated_to_japanese() {
+    use super::reference::GROUPS;
+    let missing: Vec<_> = GROUPS
+        .iter()
+        .flat_map(|(group, rows)| rows.iter().map(|(_, action)| action).chain([group]))
+        // Pitch names read the same in both languages.
+        .filter(|label| !label.starts_with("C4") && !label.starts_with("G4"))
+        .filter(|label| Language::Japanese.text(label) == **label)
+        .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
 }
 
 #[test]
