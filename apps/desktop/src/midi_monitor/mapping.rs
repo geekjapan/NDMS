@@ -873,18 +873,15 @@ impl Preferences {
                     (Source::Gamepad(_), Source::Gamepad(_)) => true,
                     _ => false,
                 })
-                && (binding.source() == Some(source)
-                    || binding.parameter == parameter
-                        && match (&binding.scope, &scope) {
-                            (Scope::Selected, Scope::Selected)
-                            | (Scope::CueLevel { .. }, Scope::CueLevel { .. }) => true,
-                            (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a == b,
-                            (Scope::Tool { id: a, .. }, Scope::Tool { id: b, .. }) => a == b,
-                            (Scope::Device { target: a, .. }, Scope::Device { target: b, .. }) => {
-                                a == b
-                            }
-                            _ => false,
-                        })
+                && binding.parameter == parameter
+                && match (&binding.scope, &scope) {
+                    (Scope::Selected, Scope::Selected)
+                    | (Scope::CueLevel { .. }, Scope::CueLevel { .. }) => true,
+                    (Scope::Fixed { id: a, .. }, Scope::Fixed { id: b, .. }) => a == b,
+                    (Scope::Tool { id: a, .. }, Scope::Tool { id: b, .. }) => a == b,
+                    (Scope::Device { target: a, .. }, Scope::Device { target: b, .. }) => a == b,
+                    _ => false,
+                }
         };
         if let Scope::Device { persistence, .. } = scope
             && persistence != DevicePersistence::Saved
@@ -925,22 +922,25 @@ impl Preferences {
         control: Control,
         session: &ProjectSession,
     ) -> Option<&Binding> {
-        self.find_binding(Source::Midi(port, control), session)
+        self.matching(Source::Midi(port, control), session).next()
     }
 
-    pub fn gamepad_binding(
+    pub fn gamepad_bindings(
         &self,
         control: PadControl,
         session: &ProjectSession,
-    ) -> Option<&Binding> {
-        self.find_binding(Source::Gamepad(control), session)
+    ) -> impl Iterator<Item = &Binding> {
+        self.matching(Source::Gamepad(control), session)
     }
 
-    fn find_binding(&self, source: Source<'_>, session: &ProjectSession) -> Option<&Binding> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|binding| binding.source() == Some(source) && binding.in_project(Some(session)))
+    fn matching(
+        &self,
+        source: Source<'_>,
+        session: &ProjectSession,
+    ) -> impl Iterator<Item = &Binding> {
+        self.bindings.iter().filter(move |binding| {
+            binding.source() == Some(source) && binding.in_project(Some(session))
+        })
     }
 
     pub fn has_target(
@@ -958,7 +958,7 @@ impl Preferences {
         })
     }
 
-    fn route<'a>(
+    fn routes<'a>(
         &'a self,
         port: &Port,
         control: Control,
@@ -966,20 +966,31 @@ impl Preferences {
         selected: Option<TrackId>,
         auto_mixer: bool,
         hosted: Option<&hosted::Surface<'a>>,
-    ) -> Option<(Destination<'a>, MappingRange)> {
-        if let Some(binding) = self.binding(port, control, session) {
-            return Some((
-                binding.destination(session, selected, hosted)?,
-                binding.range,
-            ));
-        }
-        let parameter = control.auto_parameter().filter(|_| auto_mixer)?;
-        let track = selected?;
-        let replaced = self.has_target(port, session, selected, track, parameter);
-        (!replaced).then_some((
-            Destination::Track(track, parameter),
-            MappingRange::default(),
-        ))
+    ) -> impl Iterator<Item = (Destination<'a>, MappingRange)> {
+        let mut bindings = self
+            .matching(Source::Midi(port, control), session)
+            .peekable();
+        let automatic = selected
+            .zip(control.auto_parameter())
+            .filter(|&(track, parameter)| {
+                auto_mixer
+                    && bindings.peek().is_none()
+                    && !self.has_target(port, session, selected, track, parameter)
+            })
+            .map(|(track, parameter)| {
+                (
+                    Destination::Track(track, parameter),
+                    MappingRange::default(),
+                )
+            });
+        bindings
+            .filter_map(move |binding| {
+                Some((
+                    binding.destination(session, selected, hosted)?,
+                    binding.range,
+                ))
+            })
+            .chain(automatic)
     }
 
     pub fn feedback(
@@ -1004,8 +1015,9 @@ impl Preferences {
         mapped
             .chain(auto)
             .filter_map(|control| {
-                let (target, range) =
-                    self.route(port, control, session, selected, auto_mixer, hosted)?;
+                let (target, range) = self
+                    .routes(port, control, session, selected, auto_mixer, hosted)
+                    .next()?;
                 let normalized = match target {
                     Destination::Track(track, parameter) => current(session, track, parameter)?,
                     Destination::CueLevel => cue_level(session),
@@ -1034,40 +1046,42 @@ impl Preferences {
         hosted: Option<&hosted::Surface<'_>>,
         edits: &mut Edits,
     ) -> Option<minilab::Movement> {
-        let (target, range) =
-            self.route(port, signal.control, session, selected, auto_mixer, hosted)?;
-        let applied = apply(
-            target,
-            range,
-            session,
-            ValueChange {
-                normalized: signal.value,
-                source: signal.control.launch_source(),
-                edges: Some((was_pressed, signal.pressed())),
-                write_continuous: signal.learnable(),
-            },
-            edits,
-        );
-        if !applied || !signal.learnable() {
-            return None;
-        }
-        match target {
-            Destination::Track(track, parameter) => Some(minilab::Movement::Mixer(
-                profiles::Target::Track(track, parameter),
-            )),
-            Destination::CueLevel => Some(minilab::Movement::CueLevel),
-            Destination::Device(target) => Some(minilab::Movement::Device(target)),
-            Destination::Hosted(address, parameter) => Some(minilab::Movement::Hosted {
-                address,
-                name: parameter.name.clone(),
-                before: hosted.and_then(|surface| surface.normalized(parameter)),
-                requested: edits
-                    .hosted
-                    .get(&(address.device.id, address.parameter))
-                    .map(|edit| edit.normalized),
-            }),
-            Destination::Tool(_) => None,
-        }
+        self.routes(port, signal.control, session, selected, auto_mixer, hosted)
+            .filter_map(|(target, range)| {
+                let applied = apply(
+                    target,
+                    range,
+                    session,
+                    ValueChange {
+                        normalized: signal.value,
+                        source: signal.control.launch_source(),
+                        edges: Some((was_pressed, signal.pressed())),
+                        write_continuous: signal.learnable(),
+                    },
+                    edits,
+                );
+                if !applied || !signal.learnable() {
+                    return None;
+                }
+                match target {
+                    Destination::Track(track, parameter) => Some(minilab::Movement::Mixer(
+                        profiles::Target::Track(track, parameter),
+                    )),
+                    Destination::CueLevel => Some(minilab::Movement::CueLevel),
+                    Destination::Device(target) => Some(minilab::Movement::Device(target)),
+                    Destination::Hosted(address, parameter) => Some(minilab::Movement::Hosted {
+                        address,
+                        name: parameter.name.clone(),
+                        before: hosted.and_then(|surface| surface.normalized(parameter)),
+                        requested: edits
+                            .hosted
+                            .get(&(address.device.id, address.parameter))
+                            .map(|edit| edit.normalized),
+                    }),
+                    Destination::Tool(_) => None,
+                }
+            })
+            .last()
     }
 }
 

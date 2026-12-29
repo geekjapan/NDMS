@@ -915,14 +915,29 @@ fn dirty_learning_cannot_displace_saved_device_or_global_mixer_binding() {
     session
         .apply(session.stamp(), &[Command::SetTempo { bpm: 130.0 }])
         .unwrap();
-    for source in [33, 35] {
+    learn(&mut controller, &session, "1 Utility · Gain", [0xB0, 34, 1]);
+    assert!(controller.learn_error.unwrap().contains("saved mapping"));
+    for number in [33, 35] {
         learn(
             &mut controller,
             &session,
             "2 Utility · Gain",
-            [0xB0, source, 1],
+            [0xB0, number, 1],
         );
-        assert!(controller.learn_error.unwrap().contains("saved mapping"));
+        assert!(controller.learn_error.is_none());
+        let commands = poll(
+            &mut controller,
+            &session,
+            Some(track),
+            &[[0xB0, number, 127]],
+            true,
+        );
+        assert_eq!(commands.len(), 2);
+        assert!(commands.contains(&Command::SetDeviceParameter {
+            device: session.device_id(track, DeviceKind::Audio, 1).unwrap(),
+            index: 0,
+            value: 24.0,
+        }));
     }
 
     let reopened = reopen(&path);
@@ -957,11 +972,18 @@ fn dirty_learning_cannot_displace_saved_device_or_global_mixer_binding() {
             &[[0xB0, 33, 127]],
             true
         ),
-        [Command::SetDeviceParameter {
-            device: reopened.device_id(track, DeviceKind::Audio, 1).unwrap(),
-            index: 0,
-            value: 24.0,
-        }],
+        [
+            Command::SetDeviceParameter {
+                device: reopened.device_id(track, DeviceKind::Audio, 0).unwrap(),
+                index: 0,
+                value: 24.0,
+            },
+            Command::SetDeviceParameter {
+                device: reopened.device_id(track, DeviceKind::Audio, 1).unwrap(),
+                index: 0,
+                value: 24.0,
+            }
+        ],
     );
 }
 

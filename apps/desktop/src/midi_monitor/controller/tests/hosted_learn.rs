@@ -491,9 +491,18 @@ fn hosted_learn_distinguishes_duplicate_tracks_from_waiting_for_save() {
         &[],
     );
     simulate(&mut conflicting, &session, Some(&surface), None, &[MOVE]);
-    let error = conflicting.card_controls(Some(&session)).error.unwrap();
-    assert!(error.contains("target cannot be uniquely restored"));
-    assert!(!error.contains("Save the project"));
+    assert!(conflicting.card_controls(Some(&session)).error.is_none());
+    let mut storage = Storage::default();
+    conflicting.save(&mut storage);
+    let mut loaded = Controller::load(Some(&storage));
+    loaded.sync_project(Some(&session));
+    loaded.test = Some(TestPort::default());
+    loaded.test.as_mut().unwrap().queued.push_back(MOVE);
+    let track = session.track_id(1).unwrap();
+    assert!(matches!(
+        loaded.poll(&Context::default(), Some(&session), Some(track), true, &mut |_, _, _, _| {}).as_slice(),
+        [Command::SetPan { track: t, .. }] if *t == track
+    ));
 
     session
         .apply(
