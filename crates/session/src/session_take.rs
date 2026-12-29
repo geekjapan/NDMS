@@ -369,3 +369,45 @@ fn empty_armed_slot(
     }
     Ok((index, kind))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    #[test]
+    fn a_waiting_take_starts_at_the_loop_seam_when_the_song_wraps_first() {
+        // SessionPlayer.cpp:47 starts every waiting slot at the seam.
+        let start = |quant: f64, from: f64, song_loop: Option<(f64, f64)>| {
+            let (first, last) = song_loop.unwrap_or_default();
+            let document = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"sceneCount":1,"session":{"launchQuant":quant},
+                    "transport":{"bpm":120,"loopOn":song_loop.is_some(),"loopStart":first,"loopEnd":last},
+                    "tracks":[{"type":0,"armed":true,"inputFirst":1,"inputWidth":1}]
+                }))
+                .unwrap();
+            let session = ProjectSession::new(document);
+            let track = session.track_id(0).unwrap();
+            let plan =
+                SessionTakePlan::new(&session, track, 0, 48_000, (from * 24_000.0) as u64).unwrap();
+            assert_eq!(plan.looped_frames, 0);
+            assert_eq!(plan.after_loops(72_000).looped_frames, 72_000);
+            assert_eq!(plan.after_loops(72_000).start_frame, plan.start_frame);
+            plan.start_frame as f64 / 24_000.0
+        };
+        for (quant, from, song_loop, expected) in [
+            (4.0, 1.0, None, 4.0),
+            (4.0, 1.0, Some((0.0, 3.0)), 3.0),
+            (4.0, 1.0, Some((0.0, 4.0)), 4.0),
+            (4.0, 1.0, Some((0.0, 8.0)), 4.0),
+            // The playhead is past the loop, so the song does not wrap.
+            (4.0, 5.0, Some((0.0, 3.0)), 8.0),
+            (4.0, 1.0, Some((3.0, 3.0)), 4.0),
+            (0.0, 1.0, Some((0.0, 3.0)), 1.0),
+        ] {
+            assert_eq!(start(quant, from, song_loop), expected, "{quant} {from}");
+        }
+    }
+}

@@ -334,3 +334,35 @@ fn hosted_attach_cannot_interrupt_a_session_pass() {
         SessionEventKind::GraphReplaced { next, .. } if next == stamp
     ));
 }
+
+#[test]
+fn the_snapshot_counts_the_frames_that_song_loops_take_off_the_transport() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm":120,"loopOn":true,"loopStart":0.01,"loopEnd":0.05},
+            "tracks": [{"type":1,"instrument":{"kind":0}}]
+        }))
+        .unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    // One pass is 960 frames, from frame 240 to frame 1200.
+    let (mut control, mut audio) = connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+    control.play();
+    let mut played = 0;
+    for frames in [1_000, 200, 1, 959, 3_000, 64] {
+        audio.process(&mut vec![[0.0; 2]; frames]);
+        played += frames as u64;
+        let now = control.snapshot();
+        assert_eq!(now.position + now.looped_frames, played);
+        assert!(now.position <= 1_200, "{}", now.position);
+        assert_eq!(now.looped_frames % 960, 0);
+    }
+    assert_eq!(control.snapshot().looped_frames, 5 * 960);
+    // A stop moves the playhead only.
+    control.stop();
+    audio.process(&mut [[0.0; 2]; 64]);
+    assert_eq!(control.snapshot().looped_frames, 5 * 960);
+}
