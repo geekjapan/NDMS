@@ -9,6 +9,7 @@ const PLUGIN: PluginId = PluginId::Vst2(0x4e444d53);
 struct Panel {
     ui: Harness,
     effects: Vec<ApprovedHostedAutomation>,
+    instrument: Option<crate::playback::HostedAutomation>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     card: Option<card::Fixture>,
 }
@@ -59,6 +60,7 @@ impl Panel {
         Self {
             ui,
             effects,
+            instrument: None,
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             card: None,
         }
@@ -76,7 +78,13 @@ impl Panel {
             },
             |ctx| {
                 let ws = self.ui.app.workspace.as_mut().unwrap();
-                ws.arrangement.lanes.approved.clone_from(&self.effects);
+                ws.arrangement.lanes.approved = self
+                    .effects
+                    .iter()
+                    .cloned()
+                    .map(crate::playback::HostedAutomation::Effect)
+                    .chain(self.instrument.clone())
+                    .collect();
                 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 if let Some(card) = &self.card {
                     ws.arrangement
@@ -464,3 +472,6 @@ fn f1016_followed_effect_uses_the_same_editable_lane_as_the_picker() {
         assert_eq!(panel.ui.session().document().manifest(), &empty);
     }
 }
+
+#[cfg(target_os = "linux")]
+mod vst;

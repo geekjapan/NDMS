@@ -51,7 +51,7 @@ impl Arrangement {
         playback: &crate::playback::Playback,
         _editor: &crate::devices_editor::DeviceEditor,
     ) {
-        self.lanes.approved = playback.mcp_hosted_automation(session);
+        self.lanes.approved = playback.hosted_automation(session);
         #[cfg(any(
             target_os = "macos",
             all(

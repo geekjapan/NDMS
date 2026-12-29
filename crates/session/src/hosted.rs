@@ -290,11 +290,11 @@ pub(crate) fn set_preview(
     Ok(())
 }
 
-/// Check a prepared hosted effect edit against the approved worker and engine limits.
+/// Check a prepared hosted automation edit against the approved worker and engine limits.
 pub fn validate_hosted_automation(
     document: &ndms_project::ProjectDocument,
     track: Option<usize>,
-    slot: usize,
+    slot: impl Into<Option<usize>>,
     plugin: PluginId,
     sample_rate: u32,
     sample_offsets: bool,
@@ -305,7 +305,7 @@ pub fn validate_hosted_automation(
     let tempo = ndms_transport::TempoMap::from_manifest(manifest)?;
     ndms_plugins::automation::compile(
         owner,
-        Some(slot),
+        slot.into(),
         plugin,
         sample_offsets,
         known_parameter,

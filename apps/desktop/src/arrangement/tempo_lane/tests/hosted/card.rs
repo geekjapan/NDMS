@@ -132,3 +132,84 @@ fn an_active_effect_can_start_a_range_at_its_own_approved_card_reading() {
     assert!(points[1]["value"].as_f64().unwrap() > 0.7);
     assert_eq!(points[3]["value"], 0.7);
 }
+
+#[test]
+fn f0988_instrument_focus_edits_curves_and_losing_the_worker_cancels_a_drag() {
+    let mut panel = Panel::with_manifest(|manifest| {
+        manifest["tracks"][0]["instrument"]["bypassed"] = json!(false);
+    });
+    let card = Fixture::new(panel.ui.session(), DeviceKind::Instrument);
+    let device = card.device.id;
+    let track = card.device.track;
+    panel.card = Some(card);
+    panel.instrument = Some(crate::playback::HostedAutomation::Instrument {
+        device,
+        plugin: PLUGIN,
+        name: "Synth".into(),
+        sample_rate: 48000,
+        sample_offsets: true,
+        parameters: vec![(0, "Tone".into()), (7, "Shape".into())].into(),
+    });
+    let focus = crate::devices_editor::HostedFocus {
+        stamp: panel.ui.session().stamp(),
+        track,
+        device,
+        plugin: PLUGIN,
+        parameter: 0,
+        name: "Tone".into(),
+        normalized: 0.7,
+    };
+    let ws = panel.ui.app.workspace.as_mut().unwrap();
+    assert!(ws.arrangement.reveal_hosted_control(&ws.session, focus));
+    let canvas = rect(&panel.frame(vec![]), "Channel automation · Tone");
+    let at = |beat: f32| {
+        pos2(
+            canvas.left() + 48. * beat,
+            canvas.center().y + (2. - beat) * 12.,
+        )
+    };
+    panel.double_click(at(1.));
+    panel.double_click(at(3.));
+    let straight = panel.ui.session().document().manifest().clone();
+    let lane = &straight["tracks"][0]["automation"][0];
+    assert_eq!(lane["pluginParamId"], "vst2-p0");
+    assert_eq!(lane["deviceIndex"], -1);
+    assert_eq!(lane["points"].as_array().unwrap().len(), 2);
+    panel.drag(at(2.), at(2.) - vec2(0., 10.), Modifiers::ALT);
+    let bent = panel.ui.session().document().manifest().clone();
+    assert!(
+        bent["tracks"][0]["automation"][0]["points"][0]["curve"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
+    panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
+    assert_eq!(panel.ui.session().document().manifest(), &straight);
+    panel.ui.app.dispatch(Action::Redo, &panel.ui.ctx);
+    assert_eq!(panel.ui.session().document().manifest(), &bent);
+
+    panel.ui.time += 1.;
+    panel.frame(vec![
+        Event::PointerMoved(at(1.)),
+        pointer(at(1.), PointerButton::Primary, true, Modifiers::NONE),
+    ]);
+    panel.frame(vec![Event::PointerMoved(at(2.))]);
+    let worker = panel.instrument.take();
+    panel.frame(vec![pointer(
+        at(2.),
+        PointerButton::Primary,
+        false,
+        Modifiers::NONE,
+    )]);
+    panel.double_click(at(1.));
+    assert_eq!(panel.ui.session().document().manifest(), &bent);
+    panel.instrument = worker;
+    panel.card = None;
+    panel.select("Channel automation destination");
+    panel.select("Instrument · Tone · 0, automated");
+    panel.double_click(at(1.));
+    let after = &panel.ui.session().document().manifest()["tracks"][0]["automation"];
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["points"].as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["points"][0]["beat"], 3.);
+}

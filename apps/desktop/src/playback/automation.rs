@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_mcp::ApprovedHostedAutomation;
-use ndms_session::ProjectSession;
+use ndms_session::{DeviceId, PluginId, ProjectSession, TrackId};
 
 use super::Playback;
 
@@ -10,6 +10,82 @@ use super::Playback;
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 use super::{HostedBinding, HostedEffect, HostedOwner, PluginInfo, resolve_consent, same_binary};
+
+#[derive(Clone)]
+pub(crate) enum HostedAutomation {
+    Effect(ApprovedHostedAutomation),
+    Instrument {
+        device: DeviceId,
+        plugin: PluginId,
+        name: String,
+        sample_rate: u32,
+        sample_offsets: bool,
+        parameters: std::sync::Arc<[(u32, String)]>,
+    },
+}
+
+impl HostedAutomation {
+    pub(crate) fn matches(
+        &self,
+        session: &ProjectSession,
+        owner: Option<TrackId>,
+        slot: i64,
+    ) -> bool {
+        match self {
+            Self::Effect(effect) => {
+                usize::try_from(slot).is_ok_and(|slot| effect.matches(session, owner, slot))
+            }
+            Self::Instrument { device, plugin, .. } => {
+                slot == -1
+                    && owner
+                        .and_then(|track| session.hosted_device(track, *device, *plugin))
+                        .is_some_and(|(index, node)| index.is_none() && node["bypassed"] != true)
+            }
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Effect(effect) => effect.name(),
+            Self::Instrument { name, .. } => name,
+        }
+    }
+
+    pub(crate) fn parameters(&self) -> &[(u32, String)] {
+        match self {
+            Self::Effect(effect) => effect.parameters(),
+            Self::Instrument { parameters, .. } => parameters,
+        }
+    }
+
+    pub(crate) fn accepts(
+        &self,
+        preview: &ndms_session::EditPreview,
+        track: Option<usize>,
+        slot: i64,
+    ) -> bool {
+        match self {
+            Self::Effect(effect) => usize::try_from(slot)
+                .is_ok_and(|slot| effect.validate(preview, track, slot).is_ok()),
+            Self::Instrument {
+                plugin,
+                sample_rate,
+                sample_offsets,
+                parameters,
+                ..
+            } => ndms_session::validate_hosted_automation(
+                preview.document(),
+                track,
+                None,
+                *plugin,
+                *sample_rate,
+                *sample_offsets,
+                |id| parameters.iter().any(|p| p.0 == id),
+            )
+            .is_ok(),
+        }
+    }
+}
 
 impl Playback {
     pub(crate) fn apply_effect_parameter_previews(
@@ -32,6 +108,16 @@ impl Playback {
         &self,
         session: &ProjectSession,
     ) -> Vec<ApprovedHostedAutomation> {
+        self.hosted_automation(session)
+            .into_iter()
+            .filter_map(|item| match item {
+                HostedAutomation::Effect(effect) => Some(effect),
+                HostedAutomation::Instrument { .. } => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn hosted_automation(&self, session: &ProjectSession) -> Vec<HostedAutomation> {
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -85,32 +171,53 @@ impl Playback {
 pub(super) fn approved_parameters(
     binding: &HostedBinding,
     info: &PluginInfo,
-) -> Option<ApprovedHostedAutomation> {
-    let slot = binding.slot?;
-    if info.instrument || info.descriptor.id != binding.id || info.sample_rate.fract() != 0.0 {
+) -> Option<HostedAutomation> {
+    if info.instrument != binding.slot.is_none()
+        || info.descriptor.id != binding.id
+        || info.sample_rate.fract() != 0.0
+    {
         return None;
     }
+    let name = info.descriptor.name.clone();
+    let sample_rate = info.sample_rate as u32;
+    let sample_offsets = info.parameter_timing == ndms_plugins::ParameterTiming::SampleOffset;
+    let parameters: Vec<_> = info
+        .parameters
+        .iter()
+        .filter(|p| p.min.is_finite() && p.min < p.max && p.max.is_finite())
+        .map(|p| (p.id, p.name.clone()))
+        .collect();
     let effect = match binding.owner {
+        HostedOwner::Track { device, .. } if info.instrument => {
+            let mut seen = std::collections::HashSet::new();
+            if sample_rate == 0
+                || parameters.is_empty()
+                || !info.parameters.iter().all(|p| seen.insert(p.id))
+            {
+                return None;
+            }
+            return Some(HostedAutomation::Instrument {
+                device,
+                plugin: binding.id,
+                name,
+                sample_rate,
+                sample_offsets,
+                parameters: parameters.into(),
+            });
+        }
         HostedOwner::Track { device, .. } => HostedEffect::Track(device),
-        HostedOwner::Master(_) => HostedEffect::Master(slot),
+        HostedOwner::Master(_) => HostedEffect::Master(binding.slot?),
         HostedOwner::Rack { .. } => return None,
     };
     ApprovedHostedAutomation::new(
         effect,
         binding.id,
-        info.descriptor.name.clone(),
-        info.sample_rate as u32,
-        info.parameter_timing == ndms_plugins::ParameterTiming::SampleOffset,
-        info.parameters
-            .iter()
-            .filter(|parameter| {
-                parameter.min.is_finite()
-                    && parameter.min < parameter.max
-                    && parameter.max.is_finite()
-            })
-            .map(|parameter| (parameter.id, parameter.name.clone()))
-            .collect(),
+        name,
+        sample_rate,
+        sample_offsets,
+        parameters,
     )
+    .map(HostedAutomation::Effect)
 }
 
 impl Playback {

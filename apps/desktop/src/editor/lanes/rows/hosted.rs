@@ -100,7 +100,7 @@ impl Owner<'_> {
             .filter(|card| Some(card.track) == self.id() && card.slot == slot)
     }
 
-    pub(super) fn grant(&self, slot: usize) -> Option<&ndms_mcp::ApprovedHostedAutomation> {
+    pub(super) fn grant(&self, slot: i64) -> Option<&crate::playback::HostedAutomation> {
         let mut matches = self
             .approved
             .iter()
@@ -109,14 +109,14 @@ impl Owner<'_> {
         matches.next().is_none().then_some(effect)
     }
 
-    pub(super) fn accepts(&self, slot: usize, commands: &[Command]) -> bool {
+    pub(super) fn accepts(&self, slot: i64, commands: &[Command]) -> bool {
         let Some(effect) = self.grant(slot) else {
             return false;
         };
         let track = self.track.map(|track| track.number - 1);
         self.session
             .preview(self.session.stamp(), commands)
-            .is_ok_and(|preview| effect.validate(&preview, track, slot).is_ok())
+            .is_ok_and(|preview| effect.accepts(&preview, track, slot))
     }
 }
 
