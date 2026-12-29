@@ -90,6 +90,7 @@ impl PresetGrants {
         session: &ProjectSession,
         browser: &mut BrowserState,
         available: bool,
+        plugins: impl FnOnce() -> Vec<ndms_plugins::PluginDescriptor>,
     ) -> bool {
         let Some(request) = self.pending.take() else {
             return false;
@@ -137,7 +138,7 @@ impl PresetGrants {
             .inner
             .or_else(|| response.should_close().then_some(false))
         {
-            Some(true) => approve(request, session, browser),
+            Some(true) => approve(request, session, browser, &plugins()),
             Some(false) => request.finish(Err(HostRequestError::Denied), stamp),
             None => self.pending = Some(request),
         }
@@ -145,9 +146,14 @@ impl PresetGrants {
     }
 }
 
-fn approve(request: HostRequest, session: &ProjectSession, browser: &mut BrowserState) {
+fn approve(
+    request: HostRequest,
+    session: &ProjectSession,
+    browser: &mut BrowserState,
+    plugins: &[ndms_plugins::PluginDescriptor],
+) {
     request.commit_preset_save(session.stamp(), |save| {
-        browser.mcp_save_preset(session, save)
+        browser.mcp_save_preset(session, save, plugins)
     });
 }
 
@@ -180,7 +186,7 @@ fn browser_trash_revokes_staged_script_preset_before_polling_the_worker() {
         index: 0,
         display_name: "Temporary patch".into(),
     };
-    assert_eq!(app.browser.mcp_save_preset(session, &save), Ok(true));
+    assert_eq!(app.browser.mcp_save_preset(session, &save, &[]), Ok(true));
     app.mcp.host.script_catalogs = true;
     app.mcp.host.presets.share = true;
     app.mcp.host.presets.scripts = true;

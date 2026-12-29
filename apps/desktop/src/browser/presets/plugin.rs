@@ -32,6 +32,51 @@ struct PluginFile {
 }
 
 const STATE_LIMIT: usize = 32 * 1024;
+/// The name of a plug-in that the song does not name.
+pub(super) const UNNAMED: &str = "Plug-in";
+
+/// A plug-in as NDMS keeps it. Nota names a class by a hash and keeps VST3 state in another form,
+/// so NDMS adds its own identifier, and its own state where the two differ. Nota ignores both.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub(super) struct OwnPlugin {
+    /// The place in a rack.
+    pub(super) index: usize,
+    pub(super) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) state_base64: Option<String>,
+}
+
+impl OwnPlugin {
+    /// The state for Nota, and what NDMS needs to restore its own.
+    pub(super) fn export(id: PluginId, state: &[u8]) -> Option<(Vec<u8>, Self)> {
+        let nota = ndms_plugins::nota_state(id, state)?;
+        let own = Self {
+            index: 0,
+            id: id.to_string(),
+            state_base64: (*nota != *state).then(|| STANDARD.encode(state)),
+        };
+        Some((nota.into_owned(), own))
+    }
+
+    /// Restore the NDMS identifier and state. Each must still say the same as Nota's member, which
+    /// another program may have changed.
+    pub(super) fn restore(&self, id: &mut String, state: &mut Vec<u8>) {
+        let Ok(own) = self.id.parse::<PluginId>() else {
+            return;
+        };
+        if !NotaPlugin::parse(id).is_some_and(|plugin| plugin.numbers(own)) {
+            return;
+        }
+        *id = own.to_string();
+        if let Some(text) = &self.state_base64
+            && let Ok(kept) = STANDARD.decode(text)
+            && ndms_plugins::nota_state(own, &kept).is_some_and(|nota| *nota == **state)
+        {
+            *state = kept;
+        }
+    }
+}
 
 impl TryFrom<PluginFile> for PortablePlugin {
     type Error = String;
@@ -99,6 +144,27 @@ impl PortablePlugin {
         Self::read(name, id, (!state.is_empty()).then_some(state))
     }
 
+    /// The name of the plug-in, if the song or the preset file told it.
+    fn title(&self) -> Option<&str> {
+        Some(self.name.as_str()).filter(|name| *name != UNNAMED)
+    }
+
+    /// The identifier and the state for a Nota file, and the plug-in as NDMS keeps it.
+    pub(super) fn for_nota(&self, named: Option<&String>) -> Option<(String, Vec<u8>, OwnPlugin)> {
+        let bytes = self.bytes.as_deref().unwrap_or_default();
+        match &self.link {
+            Link::Nota(name) => Some((name.clone(), bytes.to_vec(), OwnPlugin::default())),
+            Link::Plugin(id, _) => {
+                let name = match named {
+                    Some(name) => name.clone(),
+                    None => NotaPlugin::identifier(*id, self.title()?)?,
+                };
+                let (state, own) = OwnPlugin::export(*id, bytes)?;
+                Some((name, state, own))
+            }
+        }
+    }
+
     pub(super) fn bytes(&self) -> Option<&Arc<[u8]>> {
         self.bytes.as_ref()
     }
@@ -134,7 +200,7 @@ impl PortablePlugin {
         let state =
             ndms_session::read_hosted_plugin_state(session.document(), id, node["state"].as_str()?)
                 .ok()?;
-        let name = node["pluginName"].as_str().unwrap_or("Plug-in");
+        let name = node["pluginName"].as_str().unwrap_or(UNNAMED);
         Some(Self::new(name.into(), state))
     }
 
@@ -207,7 +273,68 @@ impl Preset {
 }
 
 impl Preset {
+    /// Remember what Nota calls the plug-ins of a new preset. Without the name of a plug-in, its
+    /// place in a Nota file keeps the NDMS identifier, which Nota does not know.
+    pub(super) fn name_plugins(&mut self, plugins: &[PluginDescriptor]) {
+        let mut names = std::mem::take(&mut self.nota_plugins);
+        let mut add = |index, id: &str, kind| {
+            let Ok(id) = id.parse::<PluginId>() else {
+                return;
+            };
+            let instrument = kind == DeviceKind::Instrument;
+            let known = plugins
+                .iter()
+                .find(|plugin| plugin.id == id && plugin.instrument == instrument);
+            if let Some(name) = known.and_then(|known| NotaPlugin::identifier(id, &known.name)) {
+                names.entry(index).or_insert(name);
+            }
+        };
+        let kind = self.family.kind();
+        if let Some(plugin) = &self.plugin
+            && let Link::Plugin(id, _) = plugin.link
+        {
+            add(0, &id.to_string(), kind);
+        }
+        self.each_rack_plugin(add);
+        self.nota_plugins = names;
+    }
+
+    /// Keep the names from a Nota file. Another plug-in list can show another name later.
+    pub(super) fn keep_nota_names(&mut self) {
+        let mut names = std::mem::take(&mut self.nota_plugins);
+        self.each_rack_plugin(|index, id, _| {
+            if NotaPlugin::parse(id).is_some() {
+                names.insert(index, id.to_owned());
+            }
+        });
+        self.nota_plugins = names;
+    }
+
+    fn each_rack_plugin(&self, mut visit: impl FnMut(usize, &str, DeviceKind)) {
+        let Some(PortableRack(rack)) = &self.rack else {
+            return;
+        };
+        let Ok(builtin) = i32::try_from(self.kind) else {
+            return;
+        };
+        if rack.macro_values().is_some() {
+            return;
+        }
+        let mut index = 0;
+        // Only the names matter here. A rack that cannot be read has none.
+        let _ = RackPreset::map_plugins(
+            self.family.kind(),
+            builtin,
+            &rack.state,
+            &mut |id, _, kind| {
+                visit(index, id, kind);
+                index += 1;
+            },
+        );
+    }
+
     pub(super) fn link_plugins(&mut self, approved: &[PluginDescriptor]) {
+        self.keep_nota_names();
         let kind = self.family.kind();
         let mut linked = false;
         if let Some(plugin) = &mut self.plugin {
@@ -233,20 +360,30 @@ pub(super) struct KnownPlugins {
     version: u32,
 }
 
+impl KnownPlugins {
+    pub(super) fn approved(&self) -> &[PluginDescriptor] {
+        &self.approved
+    }
+
+    fn update(&mut self, approved: Vec<PluginDescriptor>) {
+        if self.version == 0 || self.approved != approved {
+            self.approved = approved;
+            self.version += 1;
+        }
+    }
+}
+
 impl BrowserState {
     /// Match the plug-ins that Nota files name with the approved ones. `approved` runs only while
     /// a preset is incomplete, and each preset is read once for each list of plug-ins.
     pub(crate) fn link_plugin_presets(&mut self, approved: impl FnOnce() -> Vec<PluginDescriptor>) {
         let presets = &mut self.preferences.presets;
-        if !presets.iter().any(|preset| preset.partial) {
+        // A preset that is about to be saved takes the names of its plug-ins from the list.
+        if self.presets.capture.is_none() && !presets.iter().any(|preset| preset.partial) {
             return;
         }
-        let approved = approved();
         let known = &mut self.presets.known_plugins;
-        if known.version == 0 || known.approved != approved {
-            known.approved = approved;
-            known.version += 1;
-        }
+        known.update(approved());
         for preset in presets {
             if preset.partial && preset.compared != known.version {
                 preset.compared = known.version;

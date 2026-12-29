@@ -530,6 +530,7 @@ impl BrowserState {
         &mut self,
         session: &ProjectSession,
         save: &ndms_mcp::PresetSave,
+        plugins: &[ndms_plugins::PluginDescriptor],
     ) -> Result<bool, ndms_mcp::HostRequestError> {
         use ndms_mcp::HostRequestError;
         let path = self
@@ -545,7 +546,7 @@ impl BrowserState {
         {
             return Err(HostRequestError::Denied);
         }
-        let Some(preset) = presets::Preset::mcp_capture(session, save) else {
+        let Some(preset) = presets::Preset::mcp_capture(session, save, plugins) else {
             return Ok(false);
         };
         let used = self
@@ -4088,7 +4089,7 @@ mod tests {
             index: 0,
             display_name: "Synthetic preset".into(),
         };
-        assert_eq!(browser.mcp_save_preset(&session, &request), Ok(false));
+        assert_eq!(browser.mcp_save_preset(&session, &request, &[]), Ok(false));
         assert!(!browser.settings_path().unwrap().exists());
         session
             .apply(
@@ -4101,7 +4102,7 @@ mod tests {
                 }],
             )
             .unwrap();
-        assert_eq!(browser.mcp_save_preset(&session, &request), Ok(true));
+        assert_eq!(browser.mcp_save_preset(&session, &request, &[]), Ok(true));
         let before = std::fs::read(browser.settings_path().unwrap()).unwrap();
         let mut reread = BrowserState::default();
         reread.configure(Some(temp.path().to_owned()));
@@ -4112,7 +4113,7 @@ mod tests {
             ..request
         };
         assert_eq!(
-            reread.mcp_save_preset(&session, &duplicate),
+            reread.mcp_save_preset(&session, &duplicate, &[]),
             Err(ndms_mcp::HostRequestError::Denied)
         );
         assert_eq!(
@@ -4150,15 +4151,15 @@ mod tests {
             browser
                 .preferences
                 .presets
-                .push(presets::Preset::mcp_capture(&session, &request).unwrap());
+                .push(presets::Preset::mcp_capture(&session, &request, &[]).unwrap());
         }
         request.display_name = "Last publishable preset".into();
-        assert_eq!(browser.mcp_save_preset(&session, &request), Ok(true));
+        assert_eq!(browser.mcp_save_preset(&session, &request, &[]), Ok(true));
         let published = browser.mcp_user_presets();
         assert_eq!(published.len(), ndms_mcp::USER_PRESET_LIMIT);
         assert_eq!(
             published.last(),
-            presets::Preset::mcp_capture(&session, &request)
+            presets::Preset::mcp_capture(&session, &request, &[])
                 .unwrap()
                 .mcp_publication()
                 .as_ref()
@@ -4167,7 +4168,7 @@ mod tests {
         let saved = std::fs::read(&path).unwrap();
         request.display_name = "Over capacity".into();
         assert_eq!(
-            browser.mcp_save_preset(&session, &request),
+            browser.mcp_save_preset(&session, &request, &[]),
             Err(ndms_mcp::HostRequestError::PresetLibraryFull)
         );
         assert_eq!(
@@ -4185,7 +4186,7 @@ mod tests {
         );
         let saved = std::fs::read(&path).unwrap();
         assert_eq!(
-            browser.mcp_save_preset(&session, &request),
+            browser.mcp_save_preset(&session, &request, &[]),
             Err(ndms_mcp::HostRequestError::PresetLibraryFull)
         );
         assert_eq!(std::fs::read(path).unwrap(), saved);

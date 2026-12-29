@@ -849,6 +849,7 @@ impl Desktop {
             &workspace.session,
             &mut self.browser,
             !self.recording.busy() && self.modal.is_none() && self.after_export.is_none(),
+            || self.device_editor.browser_plugin_catalog(stamp.generation),
         ) {
             return;
         }

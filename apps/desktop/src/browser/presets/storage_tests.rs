@@ -118,7 +118,7 @@ fn f1839_restoring_multiple_presets_keeps_original_mcp_eligibility_and_order() {
         browser
             .preferences
             .presets
-            .push(Preset::mcp_capture(&session, &request).unwrap());
+            .push(Preset::mcp_capture(&session, &request, &[]).unwrap());
     }
     browser.preferences.save(&path).unwrap();
     let expected = browser.mcp_user_presets();

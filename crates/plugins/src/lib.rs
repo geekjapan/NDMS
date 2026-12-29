@@ -8,6 +8,8 @@ use std::{fmt, io, str::FromStr};
 use serde::{Deserialize, Serialize};
 
 pub mod automation;
+mod nota_state;
+pub use nota_state::nota_state;
 
 #[cfg(unix)]
 mod approval;

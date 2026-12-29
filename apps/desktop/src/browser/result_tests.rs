@@ -732,7 +732,8 @@ fn presets_count_and_filter_saved_rows_in_short_dock() {
                     kind: DeviceKind::Audio,
                     index: 0,
                     display_name: name.into(),
-                }
+                },
+                &[]
             ),
             Ok(true)
         );

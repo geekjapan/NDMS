@@ -103,6 +103,9 @@ pub(super) struct Preset {
     rack: Option<PortableRack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plugin: Option<PortablePlugin>,
+    /// The names that Nota gives the plug-ins of this preset, by their order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    nota_plugins: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effect_state: Option<PortableState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -481,6 +484,7 @@ impl Preset {
             sampler: None,
             rack: None,
             plugin: None,
+            nota_plugins: BTreeMap::new(),
             effect_state: None,
             mosaic: None,
             custom: None,
@@ -587,8 +591,9 @@ impl Preset {
     pub(super) fn mcp_capture(
         session: &ProjectSession,
         save: &ndms_mcp::PresetSave,
+        plugins: &[ndms_plugins::PluginDescriptor],
     ) -> Option<Self> {
-        let preset = if let Some(plugin) = PortablePlugin::in_project(session, save) {
+        let mut preset = if let Some(plugin) = PortablePlugin::in_project(session, save) {
             plugin.preset(save.display_name.clone(), save.kind)?
         } else {
             mcp_device(session, save)?
@@ -596,6 +601,7 @@ impl Preset {
                 .ok()?
         };
         preset.mcp_complete()?;
+        preset.name_plugins(plugins);
         Some(preset)
     }
 
@@ -1618,7 +1624,8 @@ impl PresetState {
                 .iter()
                 .find(|current| current.id == device)
                 .ok_or("The selected device is no longer available.")?;
-            let preset = device.capture(session, name)?;
+            let mut preset = device.capture(session, name)?;
+            preset.name_plugins(self.known_plugins.approved());
             // Nota has one file for each name and overwrites it (PresetService.cs:261-270).
             if let Some(same) = presets
                 .iter()
@@ -2308,6 +2315,7 @@ mod tests {
                 index: 0,
                 display_name: "Synthetic Operator".into(),
             },
+            &[],
         )
         .unwrap();
         change(&mut session, 0.75);
@@ -2374,6 +2382,7 @@ mod tests {
                 index: 0,
                 display_name: "Synthetic effect".into(),
             },
+            &[],
         )
         .unwrap();
         let sound = 0;

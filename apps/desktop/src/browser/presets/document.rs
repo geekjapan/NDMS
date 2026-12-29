@@ -9,6 +9,7 @@ use ndms_effects::EqAnnotations;
 use ndms_instruments::map_mosaic_files;
 use ndms_session::preset::{CustomPreset, MosaicPreset};
 
+use super::plugin::OwnPlugin;
 use super::*;
 
 mod read;
@@ -66,6 +67,12 @@ pub(super) struct Document {
         skip_serializing_if = "std::ops::Not::not"
     )]
     bypassed: bool,
+    #[serde(
+        rename = "NdmsPlugins",
+        deserialize_with = "own_plugins",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    own_plugins: Vec<OwnPlugin>,
 }
 
 impl Default for Document {
@@ -92,6 +99,7 @@ impl Default for Document {
             plugin_id: String::new(),
             state_base64: String::new(),
             bypassed: false,
+            own_plugins: Vec::new(),
         }
     }
 }
@@ -191,11 +199,17 @@ fn name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D:
     })
 }
 
+fn own_plugins<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<OwnPlugin>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 fn sample_name(wav: &[u8]) -> String {
     format!("{}.wav", ProgramDigest::of(wav))
 }
 
-/// Compare files without the folder of their samples. The names are content digests.
+/// Compare files without the folder of their samples, and without the copies that NDMS adds for
+/// itself: they say the same as Nota's members. The names of samples are content digests.
 pub(super) fn comparable(text: &str) -> serde_json::Result<Value> {
     fn without_folder(value: &mut Value) {
         if let Some(path) = value.as_str() {
@@ -208,6 +222,9 @@ pub(super) fn comparable(text: &str) -> serde_json::Result<Value> {
         })
     }
     let mut value: Value = serde_json::from_str(text)?;
+    if let Some(members) = value.as_object_mut() {
+        members.remove("NdmsPlugins");
+    }
     if let Some(text) = value["MosaicProgram"].as_str()
         && let Ok(names) = program(text)
     {

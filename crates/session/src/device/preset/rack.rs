@@ -154,6 +154,24 @@ impl RackPreset {
         Ok(state.encode()?)
     }
 
+    /// Rewrite the identifiers and states of the plug-ins in a rack state. The order of the calls
+    /// stays the same for one rack.
+    pub fn map_plugins(
+        kind: DeviceKind,
+        builtin: i32,
+        state: &[u8],
+        rewrite: &mut impl FnMut(&mut String, &mut Vec<u8>, DeviceKind),
+    ) -> Result<Vec<u8>, SessionError> {
+        let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+        let mut state = RackState::decode(rack_kind, state)?;
+        visit_hosted(&mut state, &mut |child, kind| {
+            if let Payload::Bytes(state) = &mut child.payload {
+                rewrite(&mut child.plugin_id, state, kind);
+            }
+        });
+        Ok(state.encode()?)
+    }
+
     /// The names and values of the eight macros, as Nota's preset files list them.
     pub fn named_macros(
         &self,

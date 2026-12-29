@@ -45,7 +45,7 @@ fn desktop_preset_save_http_requires_review_and_persists_the_preset() {
         call(app, &ctx, "save_preset", args, |app| {
             if let Some(request) = app.mcp.host.presets.pending.take() {
                 let session = &app.workspace.as_ref().unwrap().session;
-                approve(request, session, &mut app.browser);
+                approve(request, session, &mut app.browser, &[]);
             }
         })
     };

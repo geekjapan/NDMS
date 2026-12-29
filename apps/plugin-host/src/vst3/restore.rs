@@ -115,6 +115,27 @@ mod tests {
     }
 
     #[test]
+    fn the_form_for_nota_restores_the_saved_component_and_controller() {
+        let info = fixture();
+        let id = ndms_plugins::PluginId::Vst3([1; 16]);
+        for length in 0..9 {
+            let bytes: Vec<u8> = (0..length)
+                .map(|byte: u8| byte.wrapping_mul(37) ^ 5)
+                .collect();
+            for controller in [None, Some(vec![]), Some(bytes.clone())] {
+                let state = PluginState::new(&info, bytes.clone(), controller);
+                let native = state.to_bytes();
+                let nota = ndms_plugins::nota_state(id, &native).unwrap();
+                assert!(nota.starts_with(b"VC2!"));
+                assert_eq!(decode(&info, &nota).unwrap(), state);
+                for end in 4..native.len() {
+                    assert_eq!(ndms_plugins::nota_state(id, &native[..end]), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_or_oversized_juce_states_stay_rejected() {
         let info = fixture();
         let bad = |bytes: &[u8]| {
