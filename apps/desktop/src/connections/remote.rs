@@ -382,7 +382,7 @@ impl ListenSettings {
         }
         let port = self.port();
         if let Err(message) = port {
-            ui.colored_label(theme::DANGER, message);
+            ui.colored_label(theme::color(theme::DANGER), message);
         }
         if let Ok(port) = port
             && ui
@@ -397,7 +397,7 @@ impl ListenSettings {
              Use a fixed port for a local USB forward.",
         ));
         let private = ui.collapsing("Private network · unencrypted HTTP", |ui| {
-            ui.colored_label(theme::DANGER, "Plaintext HTTP and WebSocket");
+            ui.colored_label(theme::color(theme::DANGER), "Plaintext HTTP and WebSocket");
             ui.label(
                 "Someone who can observe or interfere with this network can read pairing codes, \
                  session tokens, project data and control messages. Start only on a network you \
@@ -419,7 +419,7 @@ impl ListenSettings {
             if let Err(message) = &network
                 && !(self.private_ip.is_empty() && self.client_ips.is_empty())
             {
-                ui.colored_label(theme::DANGER, message);
+                ui.colored_label(theme::color(theme::DANGER), message);
             }
             ui.add_enabled_ui(has_project && network.is_ok() && port.is_ok(), |ui| {
                 ui.checkbox(
@@ -449,7 +449,7 @@ impl ListenSettings {
             }
             if self.address_changed {
                 ui.colored_label(
-                    theme::DANGER,
+                    theme::color(theme::DANGER),
                     "The selected address changed or is unavailable. Check it and confirm again.",
                 );
             }
@@ -655,14 +655,14 @@ impl RemotePanel {
             if let Some(address) = self.hub.address() {
                 if self.hub.is_private() {
                     ui.colored_label(
-                        theme::DANGER,
+                        theme::color(theme::DANGER),
                         "Private network active · pairing and control traffic are unencrypted",
                     );
                 } else {
                     ui.label(theme::secondary("Loopback only"));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(theme::GREEN, format!("Listening · {}", self.hub.host_name()));
+                    ui.colored_label(theme::color(theme::GREEN), format!("Listening · {}", self.hub.host_name()));
                     ui.hyperlink_to(
                         format!("Open client at {address}"),
                         format!("http://{address}/"),
@@ -703,7 +703,7 @@ impl RemotePanel {
             } else {
                 if self.network_interrupted {
                     ui.colored_label(
-                        theme::DANGER,
+                        theme::color(theme::DANGER),
                         "Remote stopped because the private network changed or could not be verified. \
                          Review the address and allowed clients, then confirm before restarting.",
                     );
@@ -744,7 +744,7 @@ impl RemotePanel {
             )));
         }
         if let Some(note) = self.trust.note() {
-            ui.colored_label(theme::DANGER, note);
+            ui.colored_label(theme::color(theme::DANGER), note);
         }
         let devices = self.hub.trusted();
         let clients = if self.running() {
@@ -773,7 +773,7 @@ impl RemotePanel {
                 });
         }
         if let Some(error) = &self.error {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::color(theme::DANGER), error);
         }
         action.map(|intent| RemoteAction {
             generation: session.map(|session| session.stamp().generation),
@@ -930,7 +930,7 @@ fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> 
                     let active = client.is_some();
                     ui.add(egui::Label::new(theme::strong(&device.name, 13.0)).truncate());
                     ui.colored_label(
-                        if active { theme::GREEN } else { theme::MUTED },
+                        theme::color(if active { theme::GREEN } else { theme::MUTED }),
                         if active { "Connected" } else { "Disconnected" },
                     );
                     if !active {
