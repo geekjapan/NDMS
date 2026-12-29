@@ -13,12 +13,14 @@ use super::{Bounds, Sample, SamplerPlayback, SamplerProgram, choose, generate_cu
 #[derive(Default)]
 pub(super) struct Window {
     previous: Option<(egui::Id, Stamp, Bounds, SamplerProgram)>,
-    documents: Vec<Weak<ProjectDocument>>,
+    documents: Vec<(Weak<ProjectDocument>, bool)>,
+    reslice_on_enable: bool,
+    analyzed: Option<Bounds>,
     pub(super) draft: Option<Bounds>,
 }
 
 impl Window {
-    fn range_edited(
+    fn needs_reslice(
         &mut self,
         owner: egui::Id,
         session: &ProjectSession,
@@ -26,6 +28,7 @@ impl Window {
         program: &SamplerProgram,
     ) -> bool {
         let stamp = session.stamp();
+        let analyzed = self.analyzed.take();
         if let Some((id, at, ..)) = &self.previous
             && *id == owner
             && *at == stamp
@@ -36,16 +39,24 @@ impl Window {
         let previous = self
             .previous
             .replace((owner, stamp, bounds, program.clone()));
+        if previous.as_ref().is_some_and(|(id, ..)| *id != owner) {
+            self.documents.clear();
+        }
         let current = session.document_identity();
-        self.documents.retain(|doc| doc.strong_count() > 0);
-        if self.documents.iter().any(|doc| doc.ptr_eq(&current)) {
+        self.documents.retain(|(doc, _)| doc.strong_count() > 0);
+        if let Some((_, reslice)) = self.documents.iter().find(|(doc, _)| doc.ptr_eq(&current)) {
+            self.reslice_on_enable = *reslice;
             return false;
         }
-        self.documents.push(current);
-        !session.can_redo()
-            && previous.is_some_and(|(id, _, old, saved)| {
-                id == owner && old.0[..2] != bounds.0[..2] && saved == *program
-            })
+        let unchanged = previous
+            .filter(|(id, _, _, saved)| *id == owner && saved == program && !session.can_redo());
+        let trimmed = unchanged
+            .as_ref()
+            .is_some_and(|(_, _, old, _)| old.0[..2] != bounds.0[..2]);
+        self.reslice_on_enable =
+            !program.sliced && unchanged.is_some() && (trimmed || self.reslice_on_enable);
+        self.documents.push((current, self.reslice_on_enable));
+        program.sliced && trimmed && analyzed != Some(bounds)
     }
 
     pub(super) fn range_fields(
@@ -152,7 +163,6 @@ struct Settings {
     division: usize,
     sensitivity: u8,
     bpm_drag: Option<(Stamp, f64)>,
-    reslice_on_enable: bool,
     message: &'static str,
 }
 
@@ -210,7 +220,6 @@ impl Settings {
             division: 16,
             sensitivity: 55,
             bpm_drag: None,
-            reslice_on_enable: false,
             message: "",
         }
     }
@@ -345,13 +354,11 @@ pub(super) fn update(
     let stamp = session.stamp();
     if sample
         .window
-        .range_edited(ui.id(), session, bounds, program)
+        .needs_reslice(ui.id(), session, bounds, program)
     {
         sample.pending = None;
         let mut settings = Settings::load(ui, program);
-        if !program.sliced {
-            settings.reslice_on_enable = true;
-        } else if let Some(request) = settings.generate(program, sample, bounds) {
+        if let Some(request) = settings.generate(program, sample, bounds) {
             settings.start(ui, stamp, sample, bounds, request);
             ui.disable();
         }
@@ -370,6 +377,7 @@ pub(super) fn update(
     match job.result.try_recv() {
         Ok(Analysis::Cuts(window, cuts)) => {
             program.sliced = true;
+            sample.window.analyzed = Some(window);
             bounds = window;
             generate_cuts(program, bounds, cuts);
         }
@@ -471,14 +479,11 @@ pub(super) fn show(
     let was_sliced = program.sliced;
     let toggled = ui.checkbox(&mut program.sliced, "Slice").changed();
     if program.sliced {
-        let enabled = toggled && (program.cuts().is_empty() || settings.reslice_on_enable);
-        settings.reslice_on_enable = false;
+        let enabled = toggled && (program.cuts().is_empty() || sample.window.reslice_on_enable);
         let selected = settings.method_controls(ui, program);
         if selected || enabled || range_changed || bpm_changed && settings.method == Method::Beats {
             request = settings.generate(program, sample, bounds);
         }
-    } else if range_changed {
-        settings.reslice_on_enable = true;
     }
     if let Some(request) = request {
         settings.start(ui, stamp, sample, bounds, request);
