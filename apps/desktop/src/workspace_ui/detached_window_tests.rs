@@ -2360,8 +2360,15 @@ fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrollin
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(pages.len(), 15, "{pages:?}");
-    for title in ["Audio", "Language", "Shortcuts", "Plug-ins", "Updates"] {
+    assert_eq!(pages.len(), 16, "{pages:?}");
+    for title in [
+        "Audio",
+        "Language",
+        "Shortcuts",
+        "Plug-ins",
+        "Connections",
+        "Updates",
+    ] {
         let label = format!("Settings: {title}   ·   Settings");
         assert!(pages.contains(&label.as_str()), "{pages:?}");
     }

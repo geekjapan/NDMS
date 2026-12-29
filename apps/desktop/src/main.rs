@@ -5276,6 +5276,7 @@ impl Desktop {
             if self.assistant.manual_anchor().is_none()
                 && (detail_focus || self.arrangement_visible() || self.view == View::Session)
             {
+                self.retain_clip_focus_on_escape(ctx);
                 shortcuts.route_cancel(ctx);
             }
             if self.view == View::Session

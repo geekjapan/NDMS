@@ -116,3 +116,33 @@ fn f1880_selected_time_range_supports_palette_duplicate_and_insert_silence() {
         assert_eq!(data(&ui), &changed);
     }
 }
+
+#[test]
+fn f2154_cancel_only_clears_the_focused_clip_and_preserves_the_selected_track() {
+    let mut ui = Harness::new(48.);
+    let shortcut = |key| KeyboardShortcut::new(Modifiers::NONE, key);
+    ui.app.settings.current = serde_json::from_value(json!({
+        "shortcuts":{"edit.cancel":shortcut(Key::F6)},
+        "alternate_shortcuts":{"edit.cancel":shortcut(Key::F7)}
+    }))
+    .unwrap();
+    let before = data(&ui).clone();
+    for key in [Key::F6, Key::F7] {
+        focus_clip(&mut ui);
+        let selection = ui.workspace().arrangement.selection.unwrap();
+        assert_eq!(selection.clip, Some(0));
+        press(&mut ui, Key::Escape, Modifiers::NONE);
+        assert_eq!(ui.workspace().arrangement.selection.unwrap().clip, Some(0));
+        assert!(ui.workspace().arrangement.clip_edit_focused(&ui.ctx));
+        press(&mut ui, key, Modifiers::NONE);
+        let after = ui.workspace().arrangement.selection.unwrap();
+        assert_eq!(after.track, selection.track);
+        assert_eq!(after.clip, None);
+    }
+    ui.app.settings.current = Default::default();
+    focus_clip(&mut ui);
+    press(&mut ui, Key::Escape, Modifiers::NONE);
+    assert_eq!(ui.workspace().arrangement.selection.unwrap().clip, None);
+    assert_eq!(data(&ui), &before);
+    assert!(!ui.workspace().session.can_undo());
+}

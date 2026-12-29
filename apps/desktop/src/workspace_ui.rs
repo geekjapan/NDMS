@@ -79,6 +79,7 @@ enum QuitChoice {
     Cancel,
 }
 
+const CLIP_KEY_FOCUS: &str = "arrangement-clip-key-focus";
 const CLIP_DOCK_ID: &str = "clip-editor-dock";
 const CLIP_WINDOW_ID: &str = "detached-clip-editor";
 const MIXER_WINDOW_ID: &str = "detached-mixer";
@@ -86,6 +87,25 @@ const MIXER_WINDOW_ID: &str = "detached-mixer";
 impl Desktop {
     pub(super) fn arrangement_visible(&self) -> bool {
         self.view == View::Arrangement && !self.clip_maximized && !self.show_welcome
+    }
+
+    // egui clears focus on Escape before the app can translate a custom Cancel.
+    // Only restore it if that exact clip widget owned focus on the last frame.
+    pub(super) fn retain_clip_focus_on_escape(&self, ctx: &Context) {
+        if self.arrangement_visible()
+            && ctx.input(|i| i.key_pressed(Key::Escape) && !i.pointer.any_down())
+            && let Some(ws) = &self.workspace
+            && let Some((stamp, id)) = ctx.data(|d| {
+                d.get_temp::<(ndms_session::Stamp, egui::Id)>(egui::Id::new(CLIP_KEY_FOCUS))
+            })
+            && stamp == ws.session.stamp()
+        {
+            ctx.memory_mut(|m| {
+                if m.focused().is_none() && m.had_focus_last_frame(id) {
+                    m.request_focus(id);
+                }
+            });
+        }
     }
 
     pub(super) fn show_workspace_view(&mut self, view: View, ctx: &Context) {
@@ -372,6 +392,22 @@ impl Desktop {
             self.right_dock(ctx, actions);
             self.welcome(ctx, actions);
         }
+        let focus = self
+            .workspace
+            .as_ref()
+            .filter(|ws| self.arrangement_visible() && ws.arrangement.clip_edit_focused(ctx))
+            .and_then(|ws| {
+                ctx.memory(|m| m.focused())
+                    .map(|id| (ws.session.stamp(), id))
+            });
+        ctx.data_mut(|d| {
+            let key = egui::Id::new(CLIP_KEY_FOCUS);
+            if let Some(focus) = focus {
+                d.insert_temp(key, focus);
+            } else {
+                d.remove::<(ndms_session::Stamp, egui::Id)>(key);
+            }
+        });
         if let Some(drop) = crate::browser::device_drop::Request::take(ctx)
             && !self.device_editing_blocked()
             && self.pending_project_save.is_none()
