@@ -28,6 +28,7 @@ pub(crate) enum SynthScope {
     Pendulum,
     Sampler([f32; 10]),
     EnvelopePair([f32; 4]),
+    Bass([f32; 6]),
     Twin([f32; TWIN_SCOPE_VALUES]),
     Consort {
         values: [f32; 20],
@@ -123,6 +124,7 @@ impl SynthScope {
             Self::Rhythm(values) => values,
             Self::Aurora(values) => values,
             Self::EnvelopePair(values) => values,
+            Self::Bass(values) => values,
         };
         for (slot, value) in state.values.iter().zip(samples) {
             slot.store(value.to_bits(), Relaxed);
@@ -237,6 +239,7 @@ impl ScopeTiming {
             SynthScope::Pendulum => (PENDULUM_SCOPE_VALUES, None),
             SynthScope::Sampler(values) => (values.len(), None),
             SynthScope::EnvelopePair(values) => (values.len(), None),
+            SynthScope::Bass(values) => (values.len(), None),
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };
         let readback = InstrumentScope(Arc::new(ScopeState {

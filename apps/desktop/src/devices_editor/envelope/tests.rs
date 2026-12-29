@@ -268,7 +268,7 @@ fn volt_bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
         let draw = || {
             let mut scope = [0.0; 8];
             let n = reader.scope(0, &mut scope);
-            assert_eq!(n, 4);
+            assert_eq!(n, if kind == 7 { 6 } else { 4 });
             let (output, commands) = frame(&ctx, &session, Vec::new(), &scope[..n]);
             assert!(commands.is_empty());
             output
