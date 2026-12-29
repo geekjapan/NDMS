@@ -178,12 +178,37 @@ fn queue_overrun_and_callback_gap_preserve_frame_clock() {
 }
 
 #[test]
+fn explicit_stop_trims_the_overrun_tail_on_every_reopen() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.audio_queue_frames = 2;
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let (accepted, operations) =
+        count_heap_operations(|| stream.audio[0].push(7, 0, &[[0.25; 2]; 8]));
+    assert_eq!((accepted, operations), (2, 0));
+    let finished = recorder.finish(4).unwrap();
+    let recovered = recover(finished.directory()).unwrap();
+    for recording in [finished, recovered] {
+        assert!(!recording.interrupted());
+        assert_eq!(recording.stats().dropped_audio_frames, 6);
+        let take = &recording.takes()[0];
+        assert_eq!((take.frame_count, take.audio[0].missing_frames), (4, 2));
+        assert_eq!(
+            Audio::read(&take.audio[0].path).unwrap().frames,
+            [[0.25; 2], [0.25; 2], [0.; 2], [0.; 2]]
+        );
+    }
+}
+
+#[test]
 fn interrupted_stalled_writer_keeps_the_overrun_tail_midi_and_parameters() {
     use ndms_recording::{RecordingSpan, open_rolling};
     use ndms_session::AutomationBreakpoint;
 
     let scratch = tempfile::tempdir().unwrap();
-    let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let original = scratch.path().join("original.nota");
+    let draft = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let source = ProjectSession::new(ndms_storage::save_as(draft.document(), &original).unwrap());
     let before = source.document().manifest().clone();
     let mut plan = config();
     plan.sample_rate = 100;
@@ -259,12 +284,19 @@ fn interrupted_stalled_writer_keeps_the_overrun_tail_midi_and_parameters() {
     let tracks = &document.manifest()["tracks"];
     assert_eq!(tracks[0]["audioClips"][0]["lengthFrames"], 8);
     assert_eq!(tracks[1]["midiClips"][0]["notes"][0]["pitch"], 51);
-    assert_eq!(tracks[1]["automation"][0]["points"][0]["value"], 0.25);
+    assert_eq!(
+        tracks[1]["automation"][0]["points"],
+        json!([{"beat": 0.3, "value": 1.0}, {"beat": 0.3, "value": 0.25}])
+    );
     let applied = reopened.adopt_recorded_pass(stamp, saved, &pass).unwrap();
     let undone = reopened.undo(applied).unwrap();
     assert_eq!(reopened.document().manifest(), &before);
     reopened.redo(undone).unwrap();
     assert_eq!(reopened.document().manifest(), document.manifest());
+    assert_eq!(
+        ProjectDocument::open(&original).unwrap().manifest(),
+        &before
+    );
 }
 
 #[test]
