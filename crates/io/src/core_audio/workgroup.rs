@@ -63,3 +63,45 @@ impl Drop for Group {
         unsafe { ndms_workgroup_release(self.raw.as_ptr()) };
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires macOS 12+ and a stereo default output supporting audio workgroups"]
+fn native_worker_joins_the_silent_output_and_host_detaches_on_close() {
+    use crate::{Output, audio};
+    use ndms_project::ProjectDocument;
+    use ndms_realtime::GraphStamp;
+
+    let mut output = Output::open_default(
+        &ProjectDocument::new(),
+        GraphStamp {
+            generation: 1,
+            revision: 0,
+        },
+    )
+    .unwrap();
+    let Some(audio::Stream::Native(stream)) = output.stream.as_ref() else {
+        panic!("expected a HAL output");
+    };
+    let config = output.config();
+    let uid = config
+        .device_id
+        .strip_prefix("coreaudio:")
+        .unwrap()
+        .to_owned();
+    let group =
+        Arc::new(Group::acquire(stream.device, config.buffer_frames, config.sample_rate).unwrap());
+    let (notify, events) = std::sync::mpsc::channel();
+    output.set_audio_workgroup_observer(Some(Box::new(move |uid| {
+        let _ = notify.send(uid.map(str::to_owned));
+    })));
+    assert_eq!(events.try_recv(), Ok(Some(uid)));
+    std::thread::spawn(move || {
+        let leave = group.join().expect("Core Audio rejected the worker");
+        leave();
+    })
+    .join()
+    .unwrap();
+    drop(output);
+    assert_eq!(events.try_recv(), Ok(None));
+}
