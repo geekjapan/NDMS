@@ -423,3 +423,30 @@ fn failed_audio_start_and_reconfiguration_leave_no_old_input() {
         assert_eq!(session.controls(), [[0, 0, 7, 127]]);
     }
 }
+
+#[test]
+fn removing_a_test_input_drops_its_unread_learn_events_before_reuse() {
+    let session = Session::new();
+    let handle = session.0;
+    let first = unsafe { nota_midi_test_port_add(handle, c"first".as_ptr()) };
+    let second = unsafe { nota_midi_test_port_add(handle, c"second".as_ptr()) };
+    let inject = |port, value| {
+        let packet = [0xb0, 7, value];
+        assert_eq!(
+            unsafe { nota_midi_test_inject(handle, port, packet.as_ptr(), 3) },
+            NotaResult::Ok
+        );
+    };
+    inject(first, 1);
+    inject(second, 2);
+    assert_eq!(
+        unsafe { nota_midi_test_port_remove(handle, c"first".as_ptr()) },
+        NotaResult::Ok
+    );
+    assert_eq!(
+        unsafe { nota_midi_test_port_add(handle, c"first".as_ptr()) },
+        first
+    );
+    inject(first, 3);
+    assert_eq!(session.controls(), [[0, 0, 7, 2], [0, 0, 7, 3]]);
+}
