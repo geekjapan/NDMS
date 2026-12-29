@@ -195,6 +195,7 @@ impl Desktop {
         if self.assistant.manual_anchor() != Some(anchor) || !self.assistant_visible() {
             return;
         }
+        let mut fallback = None;
         let guidance = if self.workspace.is_none() || self.show_welcome {
             Some("First, open a project to see this control.")
         } else {
@@ -240,7 +241,11 @@ impl Desktop {
                 | "ui:status.version"
                 | "ui:assistant.clear" => None,
                 a if a.starts_with("ui:transport.") => None,
-                "ui:detail" | "ui:detail.devices"
+                "ui:detail" if self.detail_docked() => None,
+                "ui:detail"
+                | "ui:detail.devices"
+                | "ui:detail.freeze"
+                | "ui:detail.live-freeze"
                     if self
                         .workspace
                         .as_ref()
@@ -248,7 +253,23 @@ impl Desktop {
                         .is_some() =>
                 {
                     self.show_devices_detail();
-                    None
+                    let ws = self.workspace.as_ref().unwrap();
+                    if ws.editor.is_floating() {
+                        self.settings.current.detached_clip_show_devices = true;
+                    }
+                    let track = ws.selected_track().unwrap();
+                    if matches!(anchor, "ui:detail.freeze" | "ui:detail.live-freeze")
+                        && (!crate::freeze::Edit::entries(&ws.session, track)
+                            .contains(&crate::freeze::Edit::Freeze)
+                            || ws.editor.is_floating())
+                    {
+                        fallback = Some("ui:detail");
+                        Some(
+                            "Select an unfrozen audio or instrument track and dock the Devices panel.",
+                        )
+                    } else {
+                        None
+                    }
                 }
                 "ui:detail"
                 | "ui:detail.devices"
@@ -256,11 +277,39 @@ impl Desktop {
                 | "ui:detail.live-freeze" => {
                     Some("First, select the track in the project and open the Devices tab.")
                 }
-                "ui:clip-editor" | "ui:pattern-editor" => {
-                    Some("First, select a MIDI clip and open it in the Clip editor.")
-                }
-                "ui:audio-editor" => {
-                    Some("First, select an audio clip and open it in the Clip editor.")
+                "ui:clip-editor" | "ui:pattern-editor" | "ui:audio-editor" => {
+                    let ws = self.workspace.as_mut().unwrap();
+                    let midi = match self.view {
+                        View::Session => {
+                            self.studio
+                                .selected_clip_slot(&ws.session)
+                                .map(|(track, scene)| {
+                                    crate::studio::slot_audio(&ws.session, track, scene).is_none()
+                                })
+                        }
+                        View::Arrangement => ws.arrangement.selection.and_then(|s| {
+                            let clip = ws.song.track(s.track)?.clips.get(s.clip?)?;
+                            Some(matches!(clip.content, ClipContent::Midi(_)))
+                        }),
+                        View::Modular => None,
+                    };
+                    if midi == Some(anchor != "ui:audio-editor") {
+                        self.devices_detail_visible = false;
+                        self.editor_visible = true;
+                        ws.editor.select_detail_tab(anchor == "ui:pattern-editor");
+                        None
+                    } else {
+                        fallback = Some(if self.view == View::Session {
+                            "ui:session"
+                        } else {
+                            "ui:arrangement"
+                        });
+                        Some(if anchor == "ui:audio-editor" {
+                            "First, select an audio clip and open it in the Clip editor."
+                        } else {
+                            "First, select a MIDI clip and open it in the Clip editor."
+                        })
+                    }
                 }
                 "cmd:file.new" => Some("Choose File › New project."),
                 "cmd:file.open" => Some("Choose File › Open project."),
@@ -287,15 +336,43 @@ impl Desktop {
                         Some("Open Settings and choose the page named in this step.")
                     }
                 }
-                anchor if anchor.starts_with("ui:device.") => Some(
-                    "Open the selected track’s Devices tab and locate the device named in this step.",
-                ),
+                anchor if let Some((stage, id)) = documentation::manual_device(anchor) => {
+                    if let Some(track) = self.workspace.as_ref().and_then(Workspace::selected_track)
+                    {
+                        self.show_devices_detail();
+                        let ws = self.workspace.as_ref().unwrap();
+                        if ws.editor.is_floating() {
+                            self.settings.current.detached_clip_show_devices = true;
+                        }
+                        if self
+                            .device_editor
+                            .reveal_manual_device(&ws.session, track, stage, id)
+                        {
+                            None
+                        } else {
+                            let tab = match stage {
+                                ndms_session::DeviceKind::Instrument => {
+                                    "ui:browser.tab.instruments"
+                                }
+                                ndms_session::DeviceKind::Audio => "ui:browser.tab.audio-effects",
+                                ndms_session::DeviceKind::Midi => "ui:browser.tab.midi-effects",
+                            };
+                            self.browser_visible = true;
+                            self.browser.reveal_manual_tab(tab);
+                            fallback = Some(tab);
+                            Some("Add the device named in this step to the selected track first.")
+                        }
+                    } else {
+                        fallback = Some("ui:arrangement");
+                        Some("First, select a track.")
+                    }
+                }
                 _ => {
                     Some("Follow the instructions above. This control cannot be highlighted here.")
                 }
             }
         };
-        self.assistant.set_manual_guidance(guidance);
+        self.assistant.set_manual_guidance(guidance, fallback);
         ctx.request_repaint();
     }
 

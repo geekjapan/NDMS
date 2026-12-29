@@ -13,6 +13,7 @@ pub(super) struct Reader {
     topic: Option<ManualTopic>,
     back: Vec<ManualTopic>,
     walk: Option<(ManualTopic, usize)>,
+    fallback: Option<&'static str>,
 }
 
 impl Reader {
@@ -23,6 +24,7 @@ impl Reader {
 
     pub(super) fn end_walk(&mut self) {
         self.walk = None;
+        self.fallback = None;
     }
 
     fn begin(&mut self, topic: ManualTopic) -> AssistantAction {
@@ -153,7 +155,17 @@ impl AssistantPanel {
         self.manual_guidance = None;
     }
 
-    pub(crate) fn set_manual_guidance(&mut self, guidance: Option<&'static str>) {
+    pub(crate) fn manual_highlight(&self) -> Option<&'static str> {
+        self.manual_anchor()
+            .map(|a| self.manual_reader.fallback.unwrap_or(a))
+    }
+
+    pub(crate) fn set_manual_guidance(
+        &mut self,
+        guidance: Option<&'static str>,
+        fallback: Option<&'static str>,
+    ) {
+        self.manual_reader.fallback = fallback;
         self.manual_guidance = guidance;
     }
 
@@ -248,9 +260,7 @@ pub(crate) fn outline_rect(ui: &Ui, rect: egui::Rect, anchor: &str) {
         Some("ui:view.modular" | "cmd:view.modular") => Some("ui:modular"),
         Some("ui:transport.mixer" | "cmd:view.mixer") => Some("ui:mixer"),
         Some("ui:browser.collapse" | "cmd:view.toggleBrowser") => Some("ui:browser"),
-        Some("ui:detail.devices" | "ui:detail.freeze" | "ui:detail.live-freeze") => {
-            Some("ui:detail")
-        }
+        Some("ui:detail.devices") => Some("ui:detail"),
         Some("cmd:transport.loop") => Some("ui:transport.loop"),
         current => current,
     };

@@ -242,7 +242,7 @@ impl Desktop {
         }
         ctx.data_mut(|data| {
             let id = egui::Id::new("manual-anchor");
-            if let Some(anchor) = self.assistant.manual_anchor() {
+            if let Some(anchor) = self.assistant.manual_highlight() {
                 data.insert_temp(id, anchor);
             } else {
                 data.remove::<&'static str>(id);
@@ -1705,6 +1705,36 @@ impl Desktop {
                             )
                         })
                         .inner;
+                    if tab == Tab::Devices
+                        && width >= 690.
+                        && let Some(track) = devices_track
+                    {
+                        use crate::freeze::Edit;
+                        let session = &self.workspace.as_ref().unwrap().session;
+                        let availability = self.freeze_availability();
+                        for (edit, anchor) in [
+                            (Edit::Freeze, "ui:detail.freeze"),
+                            (Edit::LiveFreeze, "ui:detail.live-freeze"),
+                        ] {
+                            if !Edit::entries(session, track).contains(&edit) {
+                                continue;
+                            }
+                            let reason = availability.blocked_for(edit, session, track);
+                            let button = ui
+                                .add_enabled_ui(!blocked, |ui| {
+                                    edit.control(ui, 1, language, reason)
+                                })
+                                .inner;
+                            crate::connections::assistant_manual::outline(ui, &button, anchor);
+                            if button.clicked() {
+                                actions.push(Action::TrackFreeze(
+                                    session.stamp(),
+                                    edit,
+                                    vec![track],
+                                ));
+                            }
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let close_label = tr("Close dock");
                         let button = ui
@@ -1763,7 +1793,25 @@ impl Desktop {
                         }
                     });
                 });
-                crate::connections::assistant_manual::outline(panel, &ui.response(), "ui:detail");
+                crate::connections::assistant_manual::outline_rect(
+                    panel,
+                    panel.max_rect(),
+                    "ui:detail",
+                );
+                if clip_available && tab != Tab::Devices {
+                    let anchor = if tab == Tab::Pattern {
+                        "ui:pattern-editor"
+                    } else if midi {
+                        "ui:clip-editor"
+                    } else {
+                        "ui:audio-editor"
+                    };
+                    crate::connections::assistant_manual::outline_rect(
+                        panel,
+                        panel.max_rect(),
+                        anchor,
+                    );
+                }
                 if close {
                     self.close_detail_dock(ctx);
                     return;

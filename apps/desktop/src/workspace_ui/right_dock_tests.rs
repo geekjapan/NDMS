@@ -848,8 +848,31 @@ impl Offscreen {
         } else {
             label
         };
-        let target = bounds(&nodes, label);
-        assert!(frame.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Rect(rect) if rect.stroke.color==crate::theme::AMBER && rect.stroke.width==2. && rect.rect.contains(target.center()))),"missing outline for {label}");
+        let targets = nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some(label))
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+            .collect::<Vec<_>>();
+        let outlines = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.stroke.color == crate::theme::AMBER && rect.stroke.width == 2. =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            targets
+                .iter()
+                .any(|p| outlines.iter().any(|rect| rect.contains(*p))),
+            "missing outline for {label} at {targets:?}, got {outlines:?}, anchor {:?}",
+            self.app.assistant.manual_highlight()
+        );
     }
 }
 
@@ -908,4 +931,57 @@ fn f2024_open_the_named_preferences_page_but_only_hint_at_file_commands() {
         }
         assert_eq!(v.app.workspace.as_ref().unwrap().session.stamp(), before);
     }
+}
+
+#[test]
+fn f2024_device_clip_and_freeze_guides_share_the_selection_and_never_edit() {
+    let mut v = Offscreen::new(vec2(1850., 1000.));
+    let doc=ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+        "formatVersion":39,"tracks":[{"type":1,"name":"Test","instrument":{"kind":5},
+        "devices":[{"builtinKind":1}],"midiClips":[{"name":"Clip A","lengthBeats":2,"startBeat":0,
+        "notes":[{"pitch":60,"start":0,"length":1}]}]}]
+    })).unwrap();
+    v.app.workspace = Some(Workspace::new(doc, &v.ctx, false));
+    let ws = v.app.workspace.as_mut().unwrap();
+    let track = ws.session.track_id(0).unwrap();
+    ws.arrangement.selection = Some(crate::arrangement::Selection {
+        track,
+        clip: Some(0),
+    });
+    let before = ws.session.stamp();
+    v.guide("nota-manual:en/editing/piano-roll#notes");
+    assert!(v.app.editor_visible);
+    v.highlighted("Open clips");
+    v.activate("Done");
+    v.guide("nota-manual:en/devices/audio-effects/compressor#curve");
+    assert!(v.app.devices_detail_visible);
+    // Allow the chain to finish its animated scroll to the card.
+    for _ in 0..8 {
+        v.frame(vec![]);
+    }
+    v.highlighted("Compressor");
+    v.activate("Done");
+    v.guide("nota-manual:en/basics/tracks#freezing-a-track");
+    v.highlighted("Freeze track");
+    v.activate("Next");
+    v.highlighted("Live freeze");
+    assert!(v.app.freeze.is_none());
+    v.activate("Done");
+    v.app.browser_visible = false;
+    v.guide("nota-manual:en/devices/audio-effects/eq-8");
+    assert!(v.app.browser_visible);
+    assert_eq!(
+        v.app.assistant.manual_highlight(),
+        Some("ui:browser.tab.audio-effects")
+    );
+    let ws = v.app.workspace.as_ref().unwrap();
+    assert_eq!(ws.arrangement.selection.unwrap().clip, Some(0));
+    assert_eq!(ws.session.stamp(), before);
+    assert!(
+        v.app
+            .device_editor
+            .palette_anchor(&ws.session, track)
+            .is_none()
+    );
+    assert!(!ws.session.can_undo());
 }
