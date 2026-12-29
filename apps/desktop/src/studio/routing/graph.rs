@@ -1087,6 +1087,27 @@ impl Editor {
                 origin
             });
         self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
+        if device_edits
+            && let Some(track) = scope
+            && let Some(insert) =
+                egui::DragAndDrop::payload::<crate::browser::ModularInsert>(ui.ctx())
+            && insert.stamp == stamp
+            && insert.track == track
+            && ui.rect_contains_pointer(viewport.inner_rect)
+        {
+            ui.painter().rect_stroke(
+                viewport.inner_rect,
+                3.,
+                Stroke::new(2., theme::SOLO),
+                egui::StrokeKind::Inside,
+            );
+            if ui.input(|i| i.focused && i.pointer.primary_released()) {
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                input
+                    .window_actions
+                    .push(crate::Action::AddBrowserModulator(*insert));
+            }
+        }
         if let Some((id, position)) = palette_node
             && let Some((_, current)) = nodes.iter().find(|(node, _)| node.id == id)
         {
