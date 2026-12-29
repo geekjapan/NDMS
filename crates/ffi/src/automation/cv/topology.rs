@@ -494,7 +494,7 @@ pub unsafe extern "C" fn nota_routing_edit_cv(
     })
 }
 
-fn audio_ports(kind: i32) -> Vec<u8> {
+fn audio_ports(kind: i32, authored: impl Fn(usize) -> Option<f32>) -> Vec<u8> {
     use ndms_effects::{ParameterInfo, builtin_parameters};
     let Ok(kind) = u32::try_from(kind) else {
         return Vec::new();
@@ -504,8 +504,10 @@ fn audio_ports(kind: i32) -> Vec<u8> {
             .iter()
             .enumerate()
             .map(|(index, param)| {
-                if param.flags & ParameterInfo::EDITOR_VIEW == 0
-                    && !super::builtin_param_is_configuration(kind, index, param)
+                if super::CvOutput::from_parameter(kind, index).is_some() {
+                    2
+                } else if param.flags & ParameterInfo::EDITOR_VIEW == 0
+                    && super::audio_param(kind as i32, index, &authored)
                 {
                     3
                 } else {
@@ -567,7 +569,9 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
             1 => row["devices"]
                 .get(address.slot as usize)
                 .map_or_else(Vec::new, |device| {
-                    audio_ports(signed(&device["builtinKind"], 0))
+                    audio_ports(signed(&device["builtinKind"], 0), |i| {
+                        device["params"][i].as_f64().map(|v| v as f32)
+                    })
                 }),
             2 => row["midiEffects"]
                 .get(address.slot as usize)
@@ -601,7 +605,9 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
         1 => chain
             .effects
             .get(address.slot as usize)
-            .map_or_else(Vec::new, |effect| audio_ports(effect.kind)),
+            .map_or_else(Vec::new, |effect| {
+                audio_ports(effect.kind, |i| effect.params.get(i).copied())
+            }),
         2 => chain
             .midi
             .get(address.slot as usize)
@@ -665,4 +671,13 @@ pub(super) fn first_target_ports(handle: *const NotaEngine, track: i32) -> Vec<u
         nota_routing_cv_parameter_ports(handle, &target, 0, ports.as_mut_ptr(), ports.len() as i32)
     };
     ports[..count as usize].to_vec()
+}
+
+#[test]
+fn shutter_output_mask_cannot_be_used_as_an_input() {
+    let ports = audio_ports(19, |_| None);
+    assert_eq!(ports[27], 2);
+    assert_eq!(ports[24], 0);
+    assert_eq!(ports[28..60], [3; 32]);
+    assert_eq!(audio_ports(19, |i| (i == 24).then_some(1.0))[16], 0);
 }

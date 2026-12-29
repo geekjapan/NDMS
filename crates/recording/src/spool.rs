@@ -86,7 +86,12 @@ enum WireEvent {
     CountInComplete {
         frame: u64,
     },
-    EventLoss(CaptureStats),
+    EventLoss {
+        #[serde(flatten)]
+        stats: CaptureStats,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_end: Option<u64>,
+    },
     SessionWrap {
         frame: u64,
         landing: u64,
@@ -238,7 +243,7 @@ impl TryFrom<WireEvent> for Event {
 
     fn try_from(value: WireEvent) -> Result<Self, Self::Error> {
         match value {
-            WireEvent::EventLoss(stats) => Err(RecordingError::EventLoss(stats)),
+            WireEvent::EventLoss { stats, .. } => Err(RecordingError::EventLoss(stats)),
             WireEvent::CountInComplete { frame } => Ok(Self::CountInComplete { frame }),
             WireEvent::SessionWrap { frame, landing } if landing < frame => {
                 Ok(Self::SessionWrap(crate::SessionWrap { frame, landing }))
@@ -556,11 +561,21 @@ impl Spool {
         at(path, self.events.write_all(b"\n"))
     }
 
-    pub fn mark_incomplete(&mut self, stats: CaptureStats) -> Result<(), RecordingError> {
+    pub fn checkpoint_loss(
+        &mut self,
+        stats: CaptureStats,
+        audio_end: Option<u64>,
+        new_event_loss: bool,
+    ) -> Result<(), RecordingError> {
         let path = self.directory().join("events.jsonl");
-        self.write_event(&path, WireEvent::EventLoss(stats))?;
+        self.write_event(&path, WireEvent::EventLoss { stats, audio_end })?;
         at(&path, self.events.flush())?;
-        at(&path, self.events.get_ref().sync_all())
+        // A missing MIDI or Session event invalidates edits. Audio gaps can occur on
+        // every drain, so flush those like PCM and sync them together at finish.
+        if new_event_loss {
+            at(&path, self.events.get_ref().sync_all())?;
+        }
+        Ok(())
     }
 
     pub fn drain(
@@ -711,7 +726,8 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     };
     let mut stats = stop.map_or(CaptureStats::default(), |stop| stop.stats);
     let partial = stop.is_none();
-    let mut events = read_events(&directory.join("events.jsonl"), partial, &mut stats)?;
+    let (mut events, overrun_end) =
+        read_events(&directory.join("events.jsonl"), partial, &mut stats)?;
     // Incomplete transitions cannot define replacement ranges for the Arrangement.
     let session_lost = stats.dropped_session_events > 0;
     if stats.dropped_midi_events > 0
@@ -792,7 +808,9 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         .map_or(begin, |event| event.frame().saturating_add(1));
     if partial {
         if streaming {
-            observed = observed.max(stream::observed_end(&audio_dir, &config)?);
+            observed = observed
+                .max(overrun_end)
+                .max(stream::observed_end(&audio_dir, &config)?);
         }
         for reader in &mut legacy {
             observed = observed.max(reader.end()?);
@@ -907,8 +925,9 @@ fn read_events(
     path: &Path,
     partial: bool,
     stats: &mut CaptureStats,
-) -> Result<Vec<Event>, RecordingError> {
+) -> Result<(Vec<Event>, u64), RecordingError> {
     let mut events: Vec<Event> = Vec::new();
+    let mut overrun_end = 0;
     let mut reader = BufReader::new(existing_file(path)?);
     let mut line = Vec::new();
     while at(
@@ -931,7 +950,15 @@ fn read_events(
                 source,
             })?;
         match wire {
-            WireEvent::EventLoss(loss) => {
+            WireEvent::EventLoss {
+                stats: loss,
+                audio_end,
+            } => {
+                if loss.dropped_audio_frames > 0 {
+                    overrun_end = overrun_end.max(audio_end.unwrap_or_default());
+                    stats.dropped_audio_frames =
+                        stats.dropped_audio_frames.max(loss.dropped_audio_frames);
+                }
                 stats.dropped_session_events = stats
                     .dropped_session_events
                     .max(loss.dropped_session_events);
@@ -942,7 +969,7 @@ fn read_events(
         line.clear();
     }
     events.sort_by_key(|event| event.frame());
-    Ok(events)
+    Ok((events, overrun_end))
 }
 
 struct AudioReader {

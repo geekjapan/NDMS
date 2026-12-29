@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use serde_json::Value;
+
+/// Only controls that change the prepared renderer. Volume and pan stay on the
+/// fader path so a gesture can take precedence without rebuilding the graph.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ListenerGraph {
+    tracks: Vec<(usize, &'static str, Value)>,
+    pub(super) transport: Vec<(&'static str, Value)>,
+}
+
+impl ListenerGraph {
+    pub(crate) fn changes(
+        session: &ProjectSession,
+        preview: &ProjectDocument,
+        tempo: Option<f64>,
+    ) -> Self {
+        let before = session.document().manifest();
+        let after = preview.manifest();
+        let mut graph = Self::default();
+        for (i, track) in array(&after["tracks"]).iter().enumerate() {
+            for key in ["mute", "solo", "sends"] {
+                if track[key] != before["tracks"][i][key] {
+                    graph.tracks.push((i, key, track[key].clone()));
+                }
+            }
+        }
+        if let Some(bpm) = tempo {
+            graph.transport.push(("bpm", Value::from(bpm)));
+        }
+        for key in ["loopOn", "loopStart", "loopEnd"] {
+            if after["transport"][key] != before["transport"][key] {
+                graph.transport.push((key, after["transport"][key].clone()));
+            }
+        }
+        graph
+    }
+
+    pub(super) fn apply(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
+        if self.tracks.is_empty() && self.transport.is_empty() {
+            return Ok(document);
+        }
+        let mut data = document.manifest().clone();
+        for (i, key, value) in &self.tracks {
+            data["tracks"][*i][*key] = value.clone();
+        }
+        for (key, value) in &self.transport {
+            data["transport"][*key] = value.clone();
+            if *key == "bpm"
+                && let Some(lanes) = data
+                    .pointer_mut("/master/automation")
+                    .and_then(Value::as_array_mut)
+            {
+                for lane in lanes.iter_mut().filter(|lane| lane["target"] == 6) {
+                    lane["points"] = Value::Array(Vec::new());
+                }
+            }
+        }
+        document
+            .with_manifest(data)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl Playback {
+    pub(crate) fn listener_restore_pending(&mut self) -> bool {
+        self.listener_graph != ListenerGraph::default()
+            || self
+                .output
+                .as_mut()
+                .is_some_and(|output| output.control().listener_preview_pending())
+    }
+
+    pub(crate) fn sync_listener_graph(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        tempo: &TempoMap,
+        preview: Option<&ListenerGraph>,
+    ) {
+        let empty = ListenerGraph::default();
+        let desired = preview.unwrap_or(&empty);
+        if let Some(job) = &self.pending {
+            let GraphDestination::Listener { preview, .. } = &job.destination else {
+                return;
+            };
+            if job.target == stamp(session) && preview == desired {
+                self.poll_graph(ctx, session, tempo, false);
+                return;
+            }
+            self.pending = None;
+            self.preparing = false;
+        }
+        if self.listener_graph == *desired
+            || self.hosted_install.is_some()
+            || self.graph_target != Some(stamp(session))
+            || !self.studio_ready(session)
+        {
+            return;
+        }
+        if self
+            .output
+            .as_mut()
+            .is_some_and(|output| output.control().listener_preview_pending())
+        {
+            ctx.request_repaint_after(Duration::from_millis(10));
+            return;
+        }
+        let change = if self.listener_graph.transport == desired.transport {
+            GraphChange::Routing
+        } else {
+            GraphChange::Tempo
+        };
+        let destination = GraphDestination::Listener {
+            beat: self.beat,
+            change,
+            preview: desired.clone(),
+        };
+        match self.prepare_live_change(ctx, session, destination) {
+            Ok(job) => {
+                self.pending = Some(job);
+                self.preparing = true;
+                ctx.request_repaint();
+            }
+            Err(error) => self.setup_failed(error),
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+impl Playback {
+    /// Resume on the connected software output without negotiating a hardware route.
+    pub(crate) fn start_listener_test_clock(&mut self, tempo: &TempoMap) {
+        self.start_playing(tempo, self.beat);
+    }
+}

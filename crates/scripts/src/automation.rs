@@ -507,10 +507,7 @@ fn hidden_address(lane: &Value, key: Option<AutomationLaneKey>) -> Option<[i64; 
 
 mod editing {
     use crate::project_view::ProjectView;
-    use ndms_session::{
-        BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS, SessionError,
-        builtin_instrument_parameter_index,
-    };
+    use ndms_session::{BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS, SessionError};
     use serde_json::json;
 
     use super::*;
@@ -624,9 +621,8 @@ mod editing {
                     let code = project
                         .native_instrument_kind(id)
                         .ok_or("editable built-in instrument required")?;
-                    let parameter = builtin_instrument_parameter_index(code, parameter)
-                        .ok_or("unknown editable instrument parameter id")?;
-                    AutomationLaneKey(2, -1, parameter as i64)
+                    AutomationLaneKey::instrument_key(code, parameter)
+                        .ok_or("unknown editable instrument parameter id")?
                 }
                 BuiltinAutomationEdit::Remove { index }
                 | BuiltinAutomationEdit::Replace { index, .. } => owner
@@ -649,6 +645,13 @@ mod editing {
             match edit {
                 BuiltinAutomationEdit::Add { .. }
                 | BuiltinAutomationEdit::AddInstrumentParameter { .. } => {
+                    let instrument_parameter = project
+                        .native_instrument_kind(id)
+                        .and_then(|kind| key.instrument_parameter_id(kind));
+                    if matches!(key, AutomationLaneKey(2, -1, _)) && instrument_parameter.is_none()
+                    {
+                        return Err("instrument parameter cannot be automated");
+                    }
                     if let Some((index, _)) = existing {
                         return Ok((None, json!(index)));
                     }
@@ -660,10 +663,7 @@ mod editing {
                     owner.lanes.push(Lane {
                         key: Some(key),
                         hidden: None,
-                        removed_with_instrument: project
-                            .native_instrument_kind(id)
-                            .and_then(|kind| key.instrument_parameter_id(kind))
-                            .is_some(),
+                        removed_with_instrument: instrument_parameter.is_some(),
                         hosted_parameter: None,
                         concealed: false,
                         count: 0,

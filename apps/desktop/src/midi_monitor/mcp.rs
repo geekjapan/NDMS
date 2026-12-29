@@ -35,6 +35,67 @@ fn kind_name(kind: Kind, uppercase_cc: bool) -> &'static str {
     }
 }
 
+pub(crate) struct InputActivity {
+    reader: crate::midi_inputs::Subscription,
+    controls: BTreeMap<Control, (u8, i32)>,
+}
+
+impl InputActivity {
+    pub(crate) fn open(id: i32) -> Option<Self> {
+        #[cfg(not(test))]
+        let reader = crate::midi_inputs::Subscription::open(id).ok()?;
+        #[cfg(test)]
+        let reader = {
+            let _ = id;
+            crate::midi_inputs::Subscription::synthetic_for_test()
+        };
+        Some(Self {
+            reader,
+            controls: BTreeMap::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject(&self, event: ndms_io::MidiInputPoll) {
+        self.reader.queue_poll_for_test(event);
+    }
+
+    pub(crate) fn poll(&mut self) -> bool {
+        use ndms_io::MidiInputPoll;
+        for _ in 0..256 {
+            match self.reader.poll() {
+                MidiInputPoll::Empty => break,
+                MidiInputPoll::Disconnected => return false,
+                MidiInputPoll::Overrun => self.clear(),
+                MidiInputPoll::Event(packet) => {
+                    let Some(signal) = super::mapping::Signal::decode(packet) else {
+                        continue;
+                    };
+                    let seen = self.controls.entry(signal.control).or_default();
+                    *seen = (signal.feedback_value(), seen.1.saturating_add(1));
+                    if self.controls.len() > 256 {
+                        self.clear();
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.controls.clear();
+    }
+
+    pub(crate) fn append(&self, uid: &str, rows: &mut Vec<Value>) {
+        rows.extend(self.controls.iter().map(|(control, &(value, count))| {
+            json!({
+                "uid":uid, "kind":kind_name(control.kind, true), "channel":control.channel,
+                "number":control.number, "lastValue":value, "count":count,
+            })
+        }));
+    }
+}
+
 // Input sharing alone only covers the locally assigned surface on this port.
 fn can_set_profile(
     controller: &Controller,

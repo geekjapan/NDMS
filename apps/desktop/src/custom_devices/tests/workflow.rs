@@ -6,6 +6,7 @@ use crate::{Desktop, Transition};
 
 mod export;
 mod library;
+mod patch;
 mod samples;
 
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
@@ -70,6 +71,14 @@ impl Editor {
         events: Vec<Event>,
         dropped_files: Vec<egui::DroppedFile>,
     ) -> Vec<egui::epaint::ClippedShape> {
+        self.run_frame(events, dropped_files).shapes
+    }
+
+    fn run_frame(
+        &mut self,
+        events: Vec<Event>,
+        dropped_files: Vec<egui::DroppedFile>,
+    ) -> egui::FullOutput {
         let action = match self.picked_file.take() {
             Some(path) => self.app.device_editor.poll_custom_action_with_file(path),
             None => self.app.device_editor.poll_custom_action(),
@@ -91,6 +100,7 @@ impl Editor {
                 ..Default::default()
             },
             |ctx| {
+                editor.capture_patch_shortcuts(ctx);
                 egui::SidePanel::right("custom-roundtrip")
                     .exact_width(480.0)
                     .show(ctx, |ui| {
@@ -102,7 +112,7 @@ impl Editor {
             self.app
                 .dispatch(crate::Action::Commands(commands), &self.ctx);
         }
-        output.shapes
+        output
     }
 
     fn click(&mut self, label: &str) {
@@ -1034,7 +1044,7 @@ fn f2392_saved_clip_delivers_pressure_and_mpe_at_the_first_sample_of_a_note() {
 }
 
 #[test]
-fn f2392_stopped_apply_checks_the_render_block_before_replacing_approved_state() {
+fn f2392_stopped_apply_accepts_64_voices_but_keeps_state_on_excessive_voice_cost() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Polyphonic.nota");
     project(&path);
@@ -1045,23 +1055,52 @@ fn f2392_stopped_apply_checks_the_render_block_before_replacing_approved_state()
     editor.frame(vec![]);
     let before = editor.session().stamp();
     let previous = editor.render();
+    let target = device(editor.session(), DeviceKind::Instrument);
+    let excessive = super::Action::ReviewReplacement {
+        stamp: before,
+        device: target,
+        source: "export default device({kind:'instrument',voice:{process(){
+            let x = note.hz;
+            for(let i=0;i<256;i++){for(let j=0;j<256;j++){x += 1;}}
+            return x;
+        }}});"
+            .into(),
+        samples: None,
+    };
+    assert!(
+        editor
+            .app
+            .apply_custom_device_action(excessive, &editor.ctx)
+            .is_err()
+    );
+    assert_eq!(editor.session().stamp(), before);
+    assert!(editor.approved(DeviceKind::Instrument, 0));
+    assert_eq!(editor.render(), previous);
+
     editor.click("Edit source");
     editor.click(super::INSTRUMENT);
-    editor.replace_text("const s=sample(); export default device({kind:'instrument',voices:64,voice:{process(){return [s.read(0)*note.velocity*note.pressure*note.gate, s.read(1)*note.velocity*note.slide*note.gate];}}});");
+    let source = "const s=sample(); export default device({kind:'instrument',voices:64,voice:{process(){return [s.read(0)*note.velocity*note.gate, s.read(1)*note.velocity*note.slide*note.gate];}}});";
+    editor.replace_text(source);
     editor.click("Validate draft");
     editor.click("Review and apply…");
     editor.click("Approve and apply");
-    let action = editor.app.device_editor.poll_custom_action().unwrap();
-    let result = editor.app.apply_custom_device_action(action, &editor.ctx);
-    assert_eq!(editor.session().stamp(), before);
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .contains("aggregate processing cost per block")
-    );
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp().revision, before.revision + 1);
     assert!(editor.approved(DeviceKind::Instrument, 0));
-    assert_eq!(editor.render(), previous);
+    assert_eq!(
+        editor.render(),
+        [[std::f32::consts::FRAC_1_SQRT_2, 0.0]; 128]
+    );
+    let read = |editor: &Editor| super::Review::read(editor.session(), target).unwrap();
+    let changed = read(&editor);
+    assert_eq!(changed.source, source);
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(read(&editor).source, super::INSTRUMENT);
+    assert!(!editor.approved(DeviceKind::Instrument, 0));
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert_eq!(read(&editor).source, source);
+    assert_eq!(read(&editor).samples, changed.samples);
+    assert!(!editor.approved(DeviceKind::Instrument, 0));
 }
 
 #[test]

@@ -9,6 +9,7 @@ use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::json;
 
 use super::*;
+mod picker;
 use crate::devices_editor::{
     DeviceEditor,
     tests::{frame_with_events_at_height, test_context, text_position},

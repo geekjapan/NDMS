@@ -57,12 +57,22 @@ use ndms_session::{Command, ProjectSession, TrackId};
 
 use arrangement::Arrangement;
 use playback::{Devices, GraphChange, Playback, RoutingEdit};
+use settings::graphics::{self, native::WindowApp};
 use song::{Assets, Song};
 
 const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    match settings::updates::apply_pending(|command| command.spawn().map(|_| ())) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Could not apply NDMS update: {error}");
+            std::process::exit(1);
+        }
+    }
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(settings::graphics::PROBE))
     {
@@ -82,14 +92,14 @@ fn main() -> eframe::Result {
     let state_root = std::env::var_os("NDMS_DESKTOP_STATE_DIR").map(PathBuf::from);
     let graphics_root = state_root.clone().or_else(|| eframe::storage_dir(APP_ID));
     let safe_graphics = cli_safe_graphics
-        || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1");
-    let graphics = settings::graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
-    #[cfg(target_os = "linux")]
-    let graphics = settings::graphics::mesa::prepare(graphics);
+        || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1")
+        || std::env::var("NOTA_SAFE_GRAPHICS")
+            .is_ok_and(|value| !value.is_empty() && value.trim() != "0");
+    let mut graphics = graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
+    graphics.resume_fallback();
     let restart = Rc::new(RefCell::new(None));
     graphics.launch(|graphics, app_started| {
-        #[cfg(target_os = "linux")]
-        settings::graphics::mesa::prepare_attempt(&graphics)?;
+        graphics.prepare_attempt()?;
         let mut options = eframe::NativeOptions {
             persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
             viewport: window_chrome::MAIN_CHROME.viewport(
@@ -101,17 +111,45 @@ fn main() -> eframe::Result {
             ..Default::default()
         };
         graphics.configure(&mut options);
-        eframe::run_native(
-            "NDMS",
-            options,
-            Box::new(|creation| {
-                *app_started = true;
-                let mut desktop =
-                    Desktop::new(creation, path.take(), state_root.clone(), graphics)?;
-                desktop.restart = restart.clone();
-                Ok(Box::new(desktop))
-            }),
-        )
+        let native_method = graphics.native_method();
+        let create = |ctx: &Context, storage: Option<&dyn eframe::Storage>, driver| {
+            *app_started = true;
+            let mut desktop = Desktop::new(
+                ctx,
+                storage,
+                path.take(),
+                state_root.clone(),
+                graphics,
+                driver,
+            )?;
+            desktop.restart = restart.clone();
+            Ok::<_, std::io::Error>(desktop)
+        };
+        if let Some(method) = native_method {
+            #[cfg(target_os = "linux")]
+            chooser::use_cpu();
+            let file = options
+                .persistence_path
+                .or_else(|| graphics_root.as_ref().map(|root| root.join("app.ron")));
+            graphics::native::run(
+                method,
+                options.viewport.with_title("NDMS"),
+                file,
+                |ctx, storage, driver| create(ctx, storage, Some(driver)),
+            )
+        } else {
+            eframe::run_native(
+                "NDMS",
+                options,
+                Box::new(|creation| {
+                    Ok(Box::new(create(
+                        &creation.egui_ctx,
+                        creation.storage,
+                        graphics::Driver::from_eframe(creation),
+                    )?))
+                }),
+            )
+        }
     })?;
     if let Some(exit) = restart.take()
         && let Err(error) = exit.finish(cli_safe_graphics)
@@ -231,6 +269,31 @@ struct AfterExit {
     update: Option<settings::updates::Ready>,
 }
 
+#[cfg(windows)]
+impl AfterExit {
+    fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
+        let restart = if let Some((settings, project)) = self.restart {
+            let project = project.map(std::path::absolute).transpose()?;
+            Some(startup::restart_command(
+                std::env::current_exe()?,
+                project,
+                cli_safe_graphics,
+                settings,
+            ))
+        } else {
+            None
+        };
+        if let Some(update) = self.update {
+            return update.schedule(restart);
+        }
+        if let Some(mut command) = restart {
+            command.spawn()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
 impl AfterExit {
     fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
         self.finish_with(cli_safe_graphics, |command| command.spawn().map(|_| ()))
@@ -247,8 +310,7 @@ impl AfterExit {
         };
         if let Some((settings, project)) = self.restart {
             let mut command = startup::restart_command(exe, project, cli_safe_graphics, settings);
-            #[cfg(target_os = "linux")]
-            settings::graphics::mesa::clear_restart_override(&mut command);
+            graphics::clear_restart_override(&mut command);
             if let Err(error) = launch(&mut command) {
                 if let Some(mut update) = self.update {
                     update.restore()?;
@@ -274,6 +336,7 @@ struct PendingProjectSave {
     source: PathBuf,
     cancelled: bool,
     destination: SaveDestination,
+    note: Option<String>,
     transition: Option<Transition>,
 }
 
@@ -299,6 +362,11 @@ enum Modal {
         value: String,
         initial_focus: bool,
     },
+    VersionNote {
+        stamp: ndms_session::Stamp,
+        value: String,
+        initial_focus: bool,
+    },
     Versions(Box<workspace_ui::history::HistoryBrowser>),
 }
 
@@ -318,12 +386,14 @@ enum Action {
     TrashBrowserProject(browser::ProjectTarget),
     LocateClip(ndms_session::Stamp, file_reveal::ClipLocation),
     Save,
+    SaveVersionWithNote,
     SaveAs {
         version: bool,
     },
     Export,
     CancelExport,
     TrackFreeze(ndms_session::Stamp, freeze::Edit, Vec<TrackId>),
+    PasteBounced(ndms_session::Stamp, Option<(TrackId, f64)>),
     ConfirmFlatten(ndms_session::Stamp, TrackId),
     ConfirmLegacyFreeze(freeze::LegacyConfirmation),
     CancelFreeze,
@@ -351,12 +421,13 @@ enum Action {
     OpenClipEditor,
     ShowSelectionDetail(arrangement::SelectionDetail),
     ClipClipboard(arrangement::ClipClipboardAction),
+    ClipEdit(ndms_session::Stamp, arrangement::ClipEdit),
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
     HostedApproval {
         approval: devices_editor::HostedApproval,
-        enable: bool,
+        processing: devices_editor::HostedProcessing,
     },
     #[cfg(any(
         target_os = "macos",
@@ -398,13 +469,16 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
-    OpenPaletteSettings(palette::SettingsPage, egui::ViewportId),
-    ShowWorkspaceView(View),
-    RunPaletteCommand(
-        palette::StandardCommand,
+    Grid(edit_grid::GridTarget, settings::Shortcut),
+    WindowCommand(settings::Shortcut),
+    RollCommand(
         ndms_session::Stamp,
-        egui::ViewportId,
+        ndms_session::ClipId,
+        settings::Shortcut,
     ),
+    OpenPaletteSettings(settings::Page, egui::ViewportId),
+    ShowWorkspaceView(View),
+    RunPaletteCommand(settings::Shortcut, ndms_session::Stamp, egui::ViewportId),
     ImportCustomDevice,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
@@ -576,6 +650,7 @@ struct Desktop {
     notice: Option<Notice>,
     export: Option<files::ExportJob>,
     freeze: Option<freeze::Job>,
+    bounce_key_down: bool,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
@@ -612,12 +687,14 @@ struct Desktop {
     scripts: scripting::ScriptPanel,
     script_scene_capture: Option<scripting::SceneCapture>,
     scripts_visible: bool,
+    listener_controls_visible: bool,
     palette: Option<palette::Palette>,
     session_bus_scene: Option<(u64, usize)>,
     palette_usage: palette::Usage,
     palette_host: egui::ViewportId,
     palette_return_focus: Option<egui::Id>,
     palette_undo: Option<palette::UndoNotice>,
+    palette_kit: Option<palette::PendingKit>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -647,38 +724,36 @@ fn hosted_insertion(command: &Command) -> Option<(TrackId, ndms_plugins::PluginI
 
 impl Desktop {
     fn new(
-        creation: &eframe::CreationContext<'_>,
+        ctx: &Context,
+        storage: Option<&dyn eframe::Storage>,
         path: Option<PathBuf>,
         state_root: Option<PathBuf>,
-        graphics: settings::graphics::Startup,
+        graphics: graphics::Startup,
+        driver: Option<graphics::Driver>,
     ) -> std::io::Result<Self> {
-        let recent = creation
-            .storage
+        let recent = storage
             .and_then(|storage| eframe::get_value(storage, "recent"))
             .unwrap_or_default();
         #[cfg(target_os = "macos")]
-        let quit = mac_quit::QuitMenu::install(&creation.egui_ctx)?;
+        let quit = mac_quit::QuitMenu::install(ctx)?;
         let state_root = state_root.or_else(|| eframe::storage_dir(APP_ID));
         let mut app = Self::initialize_preferences(
-            &creation.egui_ctx,
+            ctx,
             state_root.as_deref(),
-            settings::Preferences::load(creation.storage),
-            creation.storage,
+            settings::Preferences::load(storage),
+            storage,
         );
         app.settings
             .apply_startup_language_override(std::env::var_os("NOTA_UI_LANGUAGE").as_deref());
-        app.settings.initialize_graphics(graphics, creation);
-        app.midi_monitor = midi_monitor::Monitor::load(creation.storage, state_root.as_deref());
-        browser::kit_samples::start(&creation.egui_ctx, state_root.as_deref());
-        app.startup = Some(startup::Launch::start(
-            &creation.egui_ctx,
-            recent,
-            path,
-            state_root,
-        )?);
+        app.settings.initialize_graphics(graphics, driver);
+        app.midi_monitor = midi_monitor::Monitor::load(storage, state_root.as_deref());
+        browser::kit_samples::start(ctx, state_root.as_deref());
+        app.startup = Some(startup::Launch::start(ctx, recent, path, state_root)?);
         app.startup_notes_pending = true;
-        app.recording.restore_loop_record_mode(creation.storage);
-        app.settings.apply_stored_appearance(&creation.egui_ctx);
+        app.recording.restore_loop_record_mode(storage);
+        app.recording
+            .restore_input_inventory(|| ndms_io::enumerate_audio().ok());
+        app.settings.apply_stored_appearance(ctx);
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
@@ -709,7 +784,6 @@ impl Desktop {
         theme::install(ctx);
         let mut app = Self::empty(state_root, Vec::new());
         app.playback.load_custom_approvals(storage);
-        app.playback.load_output_pairs(storage);
         app.articulation.load(storage);
         app.palette_usage = palette::Usage::load(storage);
         if let Some(listener) = &preferences.mcp_listener {
@@ -721,11 +795,14 @@ impl Desktop {
         app.detached = preferences.dock_sizes.mixer_floating;
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
+        app.settings.load_language_index(storage);
         app.playback.set_streaming(app.settings.current.stream_wav);
         app.playback.set_render_workers(
             app.settings.current.render_workers,
             app.settings.current.lookahead,
         );
+        app.playback.load_audio_settings(storage, &mut app.devices);
+        app.recording.load_input_device(storage);
         app
     }
 
@@ -808,6 +885,7 @@ impl Desktop {
             notice: None,
             export: None,
             freeze: None,
+            bounce_key_down: false,
             export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
@@ -844,12 +922,14 @@ impl Desktop {
             scripts: scripting::ScriptPanel::with_state_root(state_root),
             script_scene_capture: None,
             scripts_visible: false,
+            listener_controls_visible: false,
             palette: None,
             session_bus_scene: None,
             palette_usage: Default::default(),
             palette_host: egui::ViewportId::ROOT,
             palette_return_focus: None,
             palette_undo: None,
+            palette_kit: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -914,6 +994,7 @@ impl Desktop {
             self.modal,
             Some(
                 Modal::Changes(_)
+                    | Modal::VersionNote { .. }
                     | Modal::TrashBrowserProject(_)
                     | Modal::FlattenTrack(..)
                     | Modal::LegacyFreeze(_)
@@ -1221,29 +1302,39 @@ impl Desktop {
     }
 
     fn save_current(&mut self, ctx: &Context) -> bool {
-        self.save_project(ctx, None)
+        self.save_project(ctx, None, None)
     }
 
-    fn save_project(&mut self, ctx: &Context, transition: Option<Transition>) -> bool {
+    fn save_project(
+        &mut self,
+        ctx: &Context,
+        transition: Option<Transition>,
+        note: Option<String>,
+    ) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self
             .workspace
             .as_ref()
             .is_some_and(|workspace| workspace.working_copy.is_some())
         {
-            return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition);
+            return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition, note);
         }
-        self.save_as(ctx, false, transition)
+        self.save_as(ctx, false, transition, note)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[cfg(test)]
     fn save_working_copy(&mut self, ctx: &Context) -> bool {
-        self.write_working_copy(ctx, None)
+        self.write_working_copy(ctx, None, None)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn write_working_copy(&mut self, ctx: &Context, next: Option<&Transition>) -> bool {
+    fn write_working_copy(
+        &mut self,
+        ctx: &Context,
+        next: Option<&Transition>,
+        note: Option<&str>,
+    ) -> bool {
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1251,21 +1342,26 @@ impl Desktop {
             self.error("Could not save working copy", "The destination changed.");
             return false;
         };
-        if !workspace.session.is_dirty()
+        if note.is_none()
+            && !workspace.session.is_dirty()
             && !self.studio.routing_layout_changed()
             && !workspace.arrangement.layout_changed()
         {
             if !workspace.session.is_saved_revision() {
                 workspace.session.mark_saved();
-                self.midi_monitor.project_saved(&workspace.session);
             }
+            self.midi_monitor.project_saved(&workspace.session);
             self.status("No unsaved changes");
             return true;
         }
-        let (saved, backup) = match target.save_with_recording(
-            workspace.session.document(),
-            self.settings.current.record_version_history,
-        ) {
+        let document = workspace.session.document();
+        let result = match note {
+            Some(note) => target.save_with_note(document, note),
+            None => {
+                target.save_with_recording(document, self.settings.current.record_version_history)
+            }
+        };
+        let (saved, backup) = match result {
             Ok(saved) => saved,
             Err(error) => {
                 self.error("Could not save working copy", error);
@@ -1275,11 +1371,30 @@ impl Desktop {
         self.finish_saved_copy(ctx, saved, Some(&backup), next)
     }
 
+    fn finish_note_placement(&mut self, ctx: &Context) -> bool {
+        let Some(workspace) = &mut self.workspace else {
+            return true;
+        };
+        let stamp = workspace.session.stamp();
+        let notes = workspace.editor.settle_note_placement(stamp);
+        if notes.is_empty() {
+            return true;
+        }
+        let mut applied = false;
+        self.edit(ctx, |session| {
+            let next = session.apply_manual(stamp, &notes)?;
+            applied = true;
+            Ok(next)
+        });
+        applied
+    }
+
     fn begin_project_save(
         &mut self,
         ctx: &Context,
         destination: SaveDestination,
         transition: Option<Transition>,
+        note: Option<String>,
     ) -> bool {
         if self.pending_project_save.is_some() || self.after_export.is_some() {
             return false;
@@ -1291,7 +1406,7 @@ impl Desktop {
             }
             return false;
         }
-        if !self.finish_parameter_recording(ctx) {
+        if !self.finish_note_placement(ctx) || !self.finish_parameter_recording(ctx) {
             if let Some(transition) = transition {
                 self.finish_save_transition(transition, false, ctx);
             }
@@ -1305,6 +1420,7 @@ impl Desktop {
             source: workspace.session.document().root().to_owned(),
             cancelled: false,
             destination,
+            note,
             transition,
         };
         match self
@@ -1378,15 +1494,29 @@ impl Desktop {
                 if save.cancelled {
                     self.status("Project save cancelled");
                     false
+                } else if save.note.is_some() && !self.settings.current.record_version_history {
+                    self.status(
+                        self.settings
+                            .current
+                            .ui_language()
+                            .text("Version recording is off."),
+                    );
+                    false
                 } else {
                     match save.destination {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        SaveDestination::WorkingCopy => {
-                            self.write_working_copy(ctx, save.transition.as_ref())
-                        }
-                        SaveDestination::Copy { path, version } => {
-                            self.write_copy(ctx, &path, version, save.transition.as_ref())
-                        }
+                        SaveDestination::WorkingCopy => self.write_working_copy(
+                            ctx,
+                            save.transition.as_ref(),
+                            save.note.as_deref(),
+                        ),
+                        SaveDestination::Copy { path, version } => self.write_copy(
+                            ctx,
+                            &path,
+                            version,
+                            save.transition.as_ref(),
+                            save.note.as_deref(),
+                        ),
                     }
                 }
             }
@@ -1435,7 +1565,13 @@ impl Desktop {
         }
     }
 
-    fn save_as(&mut self, ctx: &Context, version: bool, transition: Option<Transition>) -> bool {
+    fn save_as(
+        &mut self,
+        ctx: &Context,
+        version: bool,
+        transition: Option<Transition>,
+        note: Option<String>,
+    ) -> bool {
         if version && !self.settings.current.record_version_history {
             self.status(
                 self.settings
@@ -1468,9 +1604,10 @@ impl Desktop {
             .or_else(|| self.parent());
         let destination =
             files::choose_destination(language.text(dialog), &suggestion, "nota", parent);
-        self.save_as_destination(ctx, destination, version, transition)
+        self.save_selected_copy(ctx, destination, version, transition, note)
     }
 
+    #[cfg(test)]
     fn save_as_destination(
         &mut self,
         ctx: &Context,
@@ -1478,18 +1615,34 @@ impl Desktop {
         version: bool,
         transition: Option<Transition>,
     ) -> bool {
+        self.save_selected_copy(ctx, destination, version, transition, None)
+    }
+
+    fn save_selected_copy(
+        &mut self,
+        ctx: &Context,
+        destination: Option<PathBuf>,
+        version: bool,
+        transition: Option<Transition>,
+        note: Option<String>,
+    ) -> bool {
         let Some(path) = destination else {
             if let Some(transition) = transition {
                 self.finish_save_transition(transition, false, ctx);
             }
             return false;
         };
-        self.begin_project_save(ctx, SaveDestination::Copy { path, version }, transition)
+        self.begin_project_save(
+            ctx,
+            SaveDestination::Copy { path, version },
+            transition,
+            note,
+        )
     }
 
     #[cfg(test)]
     fn save_to(&mut self, ctx: &Context, destination: &Path, version: bool) -> bool {
-        self.write_copy(ctx, destination, version, None)
+        self.write_copy(ctx, destination, version, None, None)
     }
 
     fn write_copy(
@@ -1498,6 +1651,7 @@ impl Desktop {
         destination: &Path,
         version: bool,
         next: Option<&Transition>,
+        note: Option<&str>,
     ) -> bool {
         let Some(workspace) = &self.workspace else {
             return false;
@@ -1512,11 +1666,15 @@ impl Desktop {
             );
             return false;
         }
-        let saved = files::save_copy(
-            document,
-            destination,
-            self.settings.current.record_version_history,
-        );
+        let saved = match note {
+            Some(note) => ndms_history::save_version(document, destination, Some(note))
+                .map_err(|error| error.to_string()),
+            None => files::save_copy(
+                document,
+                destination,
+                self.settings.current.record_version_history,
+            ),
+        };
         let document = match saved {
             Ok(document) => document,
             Err(error) => {
@@ -1687,7 +1845,7 @@ impl Desktop {
                     .device_editor
                     .browser_plugin_catalog(workspace.session.stamp().generation)
                     .iter()
-                    .any(|descriptor| descriptor.id == id)
+                    .any(|descriptor| request.matches_plugin(descriptor))
         }) {
             self.status(
                 "The dropped plug-in is no longer available in the approved browser catalog.",
@@ -1724,7 +1882,7 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
-            Target::NewTrack { .. } => plan.created_track.map(|track| {
+            Target::NewAudioTrack | Target::NewTrack { .. } => plan.created_track.map(|track| {
                 workspace.arrangement.select_added_track(track);
                 (track, 0)
             }),
@@ -1734,6 +1892,8 @@ impl Desktop {
             }
         };
         if let Some((track, scene)) = selected {
+            self.browser
+                .remember_instrument(&workspace.session, track, &plan.commands);
             self.studio
                 .select_slot(workspace.session.stamp(), track, scene);
         }
@@ -1747,21 +1907,27 @@ impl Desktop {
         commands: &[Command],
         manual: bool,
     ) -> bool {
-        let open = self.settings.current.open_plugin_editor_on_insert
-            && commands
-                .iter()
-                .any(|command| hosted_insertion(command).is_some());
-        let mut previous = None;
+        let insertion = commands.iter().find_map(hosted_insertion);
+        let destination = match commands {
+            [
+                Command::PasteDeviceClipboard {
+                    destination: ndms_session::DeviceClipboardDestination::Track { track, .. },
+                    ..
+                }
+                | Command::TransferDeviceCard {
+                    track, copy: true, ..
+                }
+                | Command::MoveDeviceToTrack {
+                    track, copy: true, ..
+                },
+            ] => Some(*track),
+            _ => insertion.map(|(track, _)| track),
+        };
+        let mut inserted = None;
         let mut accepted = false;
         let mut drops_arp_link = false;
         self.edit(ctx, |session| {
-            if open {
-                previous = Some(
-                    session
-                        .device_order()
-                        .collect::<std::collections::BTreeSet<_>>(),
-                );
-            }
+            let previous = destination.map(|_| session.device_order().collect::<std::collections::BTreeSet<_>>());
             drops_arp_link = commands
                 .iter()
                 .all(|command| matches!(command, Command::MoveDeviceToTrack { .. } | Command::TransferDeviceCard { .. }))
@@ -1776,25 +1942,41 @@ impl Desktop {
                 session.apply(stamp, commands)
             };
             accepted = result.is_ok();
+            if accepted && let Some((track, previous)) = destination.zip(previous) {
+                inserted = session.device_order().find_map(|device| {
+                    if previous.contains(&device) {
+                        return None;
+                    }
+                    let plugin = session.plugin_id(device).ok()??;
+                    session.hosted_device(track, device, plugin)?;
+                    Some((track, device, plugin))
+                });
+            }
             result
         });
         if accepted
-            && let Some(previous) = previous
-            && let Some(workspace) = self.workspace.as_ref()
+            && manual
+            && let Some(workspace) = &self.workspace
         {
-            let session = &workspace.session;
-            for (track, plugin) in commands.iter().filter_map(hosted_insertion) {
-                if let Some(device) = session.device_order().find(|&device| {
-                    !previous.contains(&device)
-                        && session.hosted_device(track, device, plugin).is_some()
-                }) && self
-                    .device_editor
-                    .open_inserted_plugin(session, track, device, plugin)
-                {
-                    ctx.request_repaint();
-                    break;
-                }
+            self.scripts.manual_controls(&workspace.session, commands);
+        }
+        if let Some((track, device, plugin)) = inserted
+            && let Some(workspace) = self.workspace.as_mut()
+        {
+            if workspace.selected_track() != Some(track) {
+                workspace.arrangement.select(track);
             }
+            let session = &workspace.session;
+            self.device_editor
+                .select_palette_device(session.stamp(), track, device);
+            if self.settings.current.open_plugin_editor_on_insert
+                && insertion == Some((track, plugin))
+            {
+                self.device_editor
+                    .open_inserted_plugin(session, track, device, plugin);
+            }
+            self.show_devices_detail();
+            ctx.request_repaint();
         }
         if accepted && drops_arp_link && self.notice.is_none() {
             self.status("Arp CC assignments to effects on the original track were cleared.");
@@ -1935,8 +2117,7 @@ impl Desktop {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        self.device_editor
-            .set_plugin_picture_preference(self.settings.current.save_plugin_card_pictures);
+        self.device_editor.set_plugin_preferences(&self.settings);
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         match self.device_editor.poll_plugin(ctx, session) {
             Some(edit @ devices_editor::DeviceEditorEdit::HostedState { .. }) => {
@@ -1945,8 +2126,35 @@ impl Desktop {
             Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
             None => {}
         }
-        if let Some((approval, enable)) = self.device_editor.poll_runtime_approval() {
-            deferred.push(Action::HostedApproval { approval, enable });
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.poll_plugin_preset(ctx);
+        if let Some(workspace) = &self.workspace
+            && let Some(released) = self
+                .playback
+                .revoke_changed_hosted(&workspace.session, &self.device_editor)
+        {
+            self.cancel_freeze();
+            if released {
+                self.finish_revoked_output(
+                    ctx,
+                    "A plug-in changed. Audio output stopped. Review processing approval.",
+                );
+            } else {
+                self.status("A plug-in changed. Review processing approval.");
+            }
+            ctx.request_repaint();
+        }
+        if let Some((approval, processing)) = self.device_editor.poll_runtime_approval() {
+            deferred.push(Action::HostedApproval {
+                approval,
+                processing,
+            });
         }
     }
 
@@ -2104,15 +2312,21 @@ impl Desktop {
         }
         let options = draft.options_at(&workspace.song.tempo);
         let language = self.settings.preview().ui_language();
+        let parent = request
+            .and_then(|r| self.mcp.host.export_parent(r))
+            .or_else(|| self.parent());
         let destination = match draft.mode {
             files::ExportMode::Mix => files::choose_destination(
                 language.text("Export mix"),
-                &workspace.title(),
+                &match request.map(ndms_mcp::HostRequest::action) {
+                    Some(ndms_mcp::HostAction::Export(spec)) => spec.mix_title().to_owned(),
+                    _ => workspace.title(),
+                },
                 options.format.extension(),
-                self.parent(),
+                parent,
             ),
             files::ExportMode::Stems => {
-                files::choose_stems_destination(&draft.stems_folder, self.parent(), language)
+                files::choose_stems_destination(&draft.stems_folder, parent, language)
             }
         };
         let Some(destination) = destination else {
@@ -2942,6 +3156,11 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
+        if let Action::PanelCommands(stamp, commands) = &action
+            && self.stage_recording_arms(*stamp, commands, ctx)
+        {
+            return;
+        }
         if !recording_stop
             && self.recording.capturing()
             && !self.arrangement_parameter_action(&action)
@@ -2956,10 +3175,13 @@ impl Desktop {
                     | Action::ControlAutomation(..)
                     | Action::DeviceEditorEdit(_)
                     | Action::ClipClipboard(_)
+                    | Action::PasteBounced(..)
+                    | Action::ClipEdit(..)
                     | Action::TrackEdit(..)
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
                     | Action::Save
+                    | Action::SaveVersionWithNote
                     | Action::SaveAs { .. }
                     | Action::PlayStop
                     | Action::PlayPause
@@ -3105,16 +3327,36 @@ impl Desktop {
             Action::Save => {
                 self.save_current(ctx);
             }
+            Action::SaveVersionWithNote => {
+                if !self.settings.current.record_version_history {
+                    self.status(
+                        self.settings
+                            .current
+                            .ui_language()
+                            .text("Version recording is off."),
+                    );
+                } else if let Some(workspace) = &self.workspace {
+                    self.modal = Some(Modal::VersionNote {
+                        stamp: workspace.session.stamp(),
+                        value: String::new(),
+                        initial_focus: true,
+                    });
+                }
+            }
             Action::SaveAs { version } => {
-                self.save_as(ctx, version, None);
+                self.save_as(ctx, version, None, None);
             }
             Action::Export => {
                 if self.export_ready()
                     && let Some(workspace) = &self.workspace
                 {
-                    self.modal = Some(Modal::Export(workspace_ui::ExportForm::new(workspace)));
+                    self.modal = Some(Modal::Export(workspace_ui::ExportForm::open(
+                        workspace,
+                        &self.playback,
+                    )));
                 }
             }
+            Action::PasteBounced(stamp, location) => self.paste_bounced(ctx, stamp, location),
             Action::TrackFreeze(stamp, edit, tracks) => {
                 self.edit_track_freeze(ctx, stamp, edit, tracks, None);
             }
@@ -3260,6 +3502,27 @@ impl Desktop {
                 }
             }
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
+            Action::ClipEdit(stamp, edit) => {
+                if !self.arrangement_visible() || self.recording.busy() {
+                    return;
+                }
+                let Some(workspace) = &mut self.workspace else {
+                    return;
+                };
+                if workspace.session.stamp() != stamp {
+                    return;
+                }
+                match workspace.arrangement.edit_selection(
+                    &workspace.session,
+                    &workspace.song,
+                    self.playback.beat,
+                    edit,
+                ) {
+                    Ok(commands) if commands.is_empty() => ctx.request_repaint(),
+                    Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
+                    Err(reason) => self.status(reason),
+                }
+            }
             Action::ClipClipboard(action) => {
                 let Some(workspace) = &mut self.workspace else {
                     return;
@@ -3292,19 +3555,44 @@ impl Desktop {
                 )
             ))]
             Action::RackHosted(request, binary) => self.set_rack_hosted(ctx, request, binary),
-            Action::HostedApproval { approval, enable } => {
-                if enable
+            Action::HostedApproval {
+                approval,
+                processing,
+            } => {
+                use devices_editor::HostedProcessing;
+                if processing != HostedProcessing::Allow
                     && (self.device_editing_blocked()
                         || self.strata_busy()
                         || self.recording.busy()
                         || self.recording.holds_transport())
                 {
                     self.status(
-                        "Finish recording or the current edit before enabling this plug-in.",
+                        "Finish recording or the current edit before changing plug-in processing.",
                     );
                     return;
                 }
                 if let Some(workspace) = &self.workspace {
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            any(windows, target_os = "linux"),
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    ))]
+                    if processing == HostedProcessing::Revoke {
+                        self.cancel_freeze();
+                        if self
+                            .playback
+                            .revoke_track_hosted(&workspace.session, &approval)
+                        {
+                            self.finish_revoked_output(
+                                ctx,
+                                "Plug-in approval revoked. Audio output stopped.",
+                            );
+                        }
+                        ctx.request_repaint();
+                        return;
+                    }
                     let plugin = approval.plugin_id;
                     match self
                         .playback
@@ -3315,7 +3603,7 @@ impl Desktop {
                                 job.cancel();
                             }
                             self.device_editor.confirm_hosted_processing(&approval);
-                            if enable {
+                            if processing == HostedProcessing::AllowAndEnable {
                                 self.edit(ctx, |session| {
                                     session.apply_manual(
                                         approval.stamp,
@@ -3420,6 +3708,47 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
+            Action::Grid(target, id) => self.settings.current.grid_mut(target).apply(id),
+            Action::WindowCommand(id) => self.window_command(id, ctx),
+            Action::RollCommand(stamp, clip, id) => {
+                if self.recording.busy() || self.view != View::Arrangement {
+                    return;
+                }
+                let Some(ws) = &mut self.workspace else {
+                    return;
+                };
+                let Some(selection) = ws.arrangement.selection else {
+                    return;
+                };
+                if ws.session.stamp() != stamp
+                    || editor::Editor::palette_target(&ws.session, &ws.song, Some(selection))
+                        != Some(clip)
+                {
+                    return;
+                }
+                let result = ws.editor.roll_command(&ws.session, &ws.song, selection, id);
+                let stamp = if id == settings::Shortcut::RollQuantize && result.is_ok() {
+                    if !self.finish_note_placement(ctx) {
+                        return;
+                    }
+                    let Some(ws) = &self.workspace else { return };
+                    ws.session.stamp()
+                } else {
+                    stamp
+                };
+                match result {
+                    Ok(commands)
+                        if commands.is_empty() && id == settings::Shortcut::RollQuantize =>
+                    {
+                        self.status("No selected notes need quantizing.")
+                    }
+                    Ok(commands) if commands.is_empty() => {
+                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx)
+                    }
+                    Ok(commands) => self.dispatch(Action::PanelCommands(stamp, commands), ctx),
+                    Err(reason) => self.status(reason),
+                }
+            }
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
             Action::MoveSession(step) => self.move_session_selection(step, ctx),
@@ -3931,6 +4260,16 @@ impl Desktop {
             Action::CommitArticulation(pending) => self.commit_articulation(ctx, pending),
             Action::PanelCommands(stamp, mut commands) => {
                 if !commands.is_empty() {
+                    if let Some(workspace) = &self.workspace
+                        && workspace.session.stamp() == stamp
+                    {
+                        workspace.arrangement.extend_editor_split(
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            &mut commands,
+                        );
+                    }
                     for command in &mut commands {
                         if let Command::SplitAudioClip { clip, split_frame } = *command {
                             *command = Command::SplitAudioClipInEditor {
@@ -4241,7 +4580,10 @@ impl Desktop {
                         &workspace.song.tempo,
                         frames,
                     ) {
-                        Ok(()) => self.notice = None,
+                        Ok(()) => {
+                            self.devices.sync_buffer(&self.playback);
+                            self.notice = None;
+                        }
                         Err(error) => self.error("Could not change the audio buffer", error),
                     }
                 }
@@ -4269,7 +4611,7 @@ impl Desktop {
             }
             #[cfg(all(windows, target_pointer_width = "64"))]
             Action::ConnectAsio(selection) => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
                     self.browser.stop_sample_player();
@@ -4277,6 +4619,7 @@ impl Desktop {
                         .playback
                         .connect_asio(ctx, &workspace.session, selection);
                     self.recording.sync_asio_input(self.playback.asio_input());
+                    self.devices.sync_asio_rate(&self.playback);
                     match result {
                         Ok(()) => self.notice = None,
                         Err(error) => self.error("Could not connect audio output", error),
@@ -4285,7 +4628,7 @@ impl Desktop {
             }
             #[cfg(all(windows, target_pointer_width = "64"))]
             Action::AsioControlPanel => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before opening the ASIO control panel.");
                 } else if let Err(error) = self.playback.open_asio_panel() {
                     self.error("Could not open the ASIO control panel", error);
@@ -4313,7 +4656,7 @@ impl Desktop {
                 }
             }
             Action::Connect(route) => {
-                if self.recording.capturing() {
+                if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
                 } else if let Some(workspace) = &self.workspace {
                     self.browser.stop_sample_player();
@@ -4410,6 +4753,22 @@ impl Desktop {
     }
 
     fn poll_panels(&mut self, ctx: &Context) {
+        self.poll_panel_events(ctx);
+        if let Some(workspace) = &mut self.workspace {
+            self.listener_controls_visible = self
+                .scripts
+                .show_listener_controls(workspace, self.listener_controls_visible);
+            let session = &workspace.session;
+            self.playback.sync_listener_graph(
+                ctx,
+                session,
+                &workspace.song.tempo,
+                self.scripts.listener_graph(session),
+            );
+        }
+    }
+
+    fn poll_panel_events(&mut self, ctx: &Context) {
         let browser = self.poll_browser(ctx);
         // Browser actions can withdraw a preset without changing the project stamp.
         self.sync_script_views();
@@ -4428,7 +4787,8 @@ impl Desktop {
                 .playback
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
-        self.scripts.poll_with_transport(
+        let before_script = workspace.session.stamp();
+        let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
             ScriptTransport {
@@ -4442,19 +4802,41 @@ impl Desktop {
             &mut self.device_editor,
         );
         if workspace.session.stamp() != previous {
-            self.revision_changed(ctx);
+            self.revision_changed_for_graph(
+                ctx,
+                if previous == before_script {
+                    change
+                } else {
+                    GraphChange::Replace
+                },
+            );
         }
-        if let Some((track, index, clip)) = self.browser.take_imported_clip()
+        if let Some(landed) = self.browser.take_imported_clip()
             && let Some(workspace) = &mut self.workspace
-            && workspace
-                .session
-                .clip_id(track, ndms_session::ClipKind::Audio, index)
-                == Some(clip)
         {
-            workspace
-                .arrangement
-                .select_placed(std::iter::once((track, index, clip)), false);
-            workspace.arrangement.reveal_track(track);
+            match landed {
+                browser::ImportedClip::Arrangement(track, index, clip)
+                    if workspace
+                        .session
+                        .clip_id(track, ndms_session::ClipKind::Audio, index)
+                        == Some(clip) =>
+                {
+                    workspace
+                        .arrangement
+                        .select_placed(std::iter::once((track, index, clip)), false);
+                    workspace.arrangement.reveal_track(track);
+                }
+                browser::ImportedClip::Session(track, scene, clip)
+                    if workspace.session.session_clip_id(track, scene) == Some(clip) =>
+                {
+                    workspace.arrangement.select_added_track(track);
+                    self.studio.set_session_selection(
+                        &workspace.session,
+                        studio::SessionSelection::Slot { track, scene },
+                    );
+                }
+                _ => {}
+            }
         }
         if let Some(track) = self.browser.take_factory_kit_track()
             && let Some(workspace) = &mut self.workspace
@@ -4462,8 +4844,10 @@ impl Desktop {
         {
             workspace.arrangement.select_added_track(track);
             self.show_devices_detail();
+            self.finish_palette_kit(ctx, previous, track);
         }
         if let Err(error) = import {
+            self.palette_kit = None;
             self.error("Could not import audio or apply a library action", error);
         }
     }
@@ -5156,6 +5540,21 @@ impl Desktop {
     }
 
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if self.bounce_key_down {
+            ctx.input_mut(|input| {
+                self.bounce_key_down = input.focused && !input.key_released(egui::Key::V);
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        Event::Key {
+                            key: egui::Key::V,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                });
+            });
+        }
         if self.modal.is_some()
             || midi_monitor::ports::editing(ctx)
             || self.operation_modal_active()
@@ -5167,7 +5566,12 @@ impl Desktop {
         }
         if self.palette_host_available(ctx.viewport_id())
             && !egui::Popup::is_any_open(ctx)
-            && palette::shortcut(ctx)
+            && palette::shortcut(
+                ctx,
+                self.settings
+                    .current
+                    .bindings(settings::Shortcut::CommandPalette),
+            )
         {
             actions.push(Action::TogglePalette);
             return;
@@ -5184,6 +5588,13 @@ impl Desktop {
             return;
         }
         if self.palette.is_some() {
+            return;
+        }
+        if !ctx.input(|input| {
+            input.focused
+                && input.viewport().minimized != Some(true)
+                && !input.events.contains(&Event::WindowFocused(false))
+        }) {
             return;
         }
         self.app_menu_shortcut(ctx);
@@ -5222,6 +5633,39 @@ impl Desktop {
                 .workspace
                 .as_ref()
                 .is_some_and(|workspace| workspace.arrangement.headers_focused(ctx));
+        if !self.show_welcome && !popup_open && text_active.is_none() {
+            self.device_editor.capture_patch_shortcuts(ctx);
+        }
+        let clip_focused = arrangement_visible
+            && !popup_open
+            && text_active.is_none()
+            && !self.exit_approved
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.arrangement.clip_edit_focused(ctx));
+        let clip_key = if clip_focused {
+            shortcuts.focused_clip_key(
+                ctx,
+                self.workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.arrangement.has_clip_or_range_selection()),
+            )
+        } else if self.view == View::Session
+            && !self.show_welcome
+            && !popup_open
+            && text_active.is_none()
+            && ctx.input_mut(|input| shortcuts.consume(input, EditCopyAcross))
+        {
+            Some(EditCopyAcross)
+        } else {
+            None
+        };
+        if let Some(id) = clip_key
+            && let Ok(action) = self.command_action(id, ctx, ctx.viewport_id())
+        {
+            actions.push(action);
+        }
         if self.scripts_visible && !self.show_welcome && !popup_open {
             if text_active.is_none() {
                 self.scripts.patch_graph_history_shortcuts(ctx);
@@ -5233,15 +5677,29 @@ impl Desktop {
         }
         // Only global commands surrender editor focus.
         let prior_actions = actions.len();
+        let split_focused = arrangement_visible
+            && !popup_open
+            && text_active.is_none()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                workspace.arrangement.clip_edit_focused(ctx)
+                    && workspace.arrangement.has_clip_or_range_selection()
+            });
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
                 (Open, Action::OpenPicker),
                 (Save, Action::Save),
+                (SaveVersionWithNote, Action::SaveVersionWithNote),
                 (SaveAs, Action::SaveAs { version: false }),
                 (Export, Action::Export),
                 (Quit, Action::Transition(Transition::Quit)),
             ] {
+                if id == Export && split_focused && input.events.iter().any(|event| {
+                    matches!(event, Event::Key { key: egui::Key::E, pressed: true, modifiers, .. }
+                        if modifiers.matches_exact(egui::Modifiers::COMMAND))
+                }) {
+                    continue;
+                }
                 if (!self.show_welcome || matches!(id, New | Open | Quit))
                     && shortcuts.consume_file_command(input, id, text_active.is_some())
                 {
@@ -5335,6 +5793,13 @@ impl Desktop {
                         replace: !self.recording.loop_record_replace(),
                     }));
                 }
+                if arrangement_visible
+                    && !popup_open
+                    && input.focused
+                    && shortcuts.consume_bounce(input, &mut self.bounce_key_down)
+                {
+                    actions.push(Action::PasteBounced(workspace.session.stamp(), None));
+                }
                 if self.view == View::Arrangement
                     && !self.clip_maximized
                     && shortcuts.consume(input, Consolidate)
@@ -5414,6 +5879,31 @@ impl Desktop {
         if let Some(popup) = rename_popup {
             egui::Popup::close_id(ctx, popup);
         }
+        if !popup_open && !self.show_welcome && text_active.is_none() && !self.exit_approved {
+            let triggered = ctx.input_mut(|input| {
+                if !input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }) {
+                    return None;
+                }
+                palette::commands::CATALOG.iter().find_map(|&(id, ..)| {
+                    (id.uses_command_key() && self.settings.current.consume(input, id))
+                        .then_some(id)
+                })
+            });
+            if let Some(id) = triggered
+                && let Ok(action) = self.command_action(id, ctx, ctx.viewport_id())
+            {
+                actions.push(action);
+            }
+        }
         if !popup_open
             && !self.show_welcome
             && text_active.is_none()
@@ -5421,9 +5911,16 @@ impl Desktop {
         {
             ctx.input_mut(|input| {
                 if input.focused {
-                    self.settings.current.grid_mut(target).shortcut(input);
+                    for id in edit_grid::GRID_KEYS {
+                        if self.settings.current.consume(input, id) {
+                            self.settings.current.grid_mut(target).apply(id);
+                        }
+                    }
                 }
             });
+        }
+        if clip_focused {
+            ctx.input_mut(|input| self.settings.current.discard_replaced_clip_keys(input));
         }
         if actions.len() > prior_actions
             && let Some(id) = text_active
@@ -5486,15 +5983,18 @@ fn focused_text(ctx: &Context) -> Option<egui::Id> {
         .filter(|&id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
-impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+impl WindowApp for Desktop {
+    fn update_window(
+        &mut self,
+        ctx: &Context,
+        previous: Option<f32>,
+        storage: Option<&mut (dyn eframe::Storage + 'static)>,
+    ) {
         if self.exit_approved {
             self.poll_shutdown(ctx);
             return;
         }
-        // eframe reports frame timing after the renderer has processed the previous frame.
-        self.settings
-            .observe_graphics_startup_frame(ctx, frame.info().cpu_usage);
+        self.settings.observe_graphics_startup_frame(ctx, previous);
         self.settings.sync_os_appearance(ctx);
         let interface_scale = self.settings.current.appearance.scale;
         let seen_version = self.settings.current.last_seen_version.clone();
@@ -5515,6 +6015,9 @@ impl eframe::App for Desktop {
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
         if self.startup.is_none() && !self.exit_approved {
             self.settings.updates.poll(ctx, &mut self.settings.current);
+            if !self.settings.is_open() {
+                self.settings.poll_languages(ctx);
+            }
         }
         if let Some(launch) = &self.startup {
             if deferred.is_empty()
@@ -5665,8 +6168,9 @@ impl eframe::App for Desktop {
         {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
-        if let Some(storage) = frame.storage_mut() {
-            let changed_preferences = self.settings.current.appearance.scale != interface_scale
+        if let Some(storage) = storage {
+            let changed_preferences = self.settings.take_language_change()
+                || self.settings.current.appearance.scale != interface_scale
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
                 || self.settings.current.automatic_update_checks != automatic_checks
@@ -5677,7 +6181,11 @@ impl eframe::App for Desktop {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
             let saved_profile = self.midi_monitor.save_pending_profile(storage);
-            if self.playback.save_custom_approvals(storage) || saved_profile || changed_preferences
+            let saved_language_index = self.settings.save_language_index(storage);
+            if self.playback.save_custom_approvals(storage)
+                || saved_profile
+                || changed_preferences
+                || saved_language_index
             {
                 storage.flush();
             }
@@ -5721,10 +6229,13 @@ impl eframe::App for Desktop {
                 &previews,
                 recorded_master_pan.or(master_pan),
             );
-            self.playback.apply_effect_parameter_previews(
-                &workspace.session,
-                &self.parameter_recording.effect_previews(&workspace.session),
-            );
+            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
+            if self.device_editing_blocked() {
+                effects.clear();
+            }
+            effects.extend(self.parameter_recording.effect_previews(&workspace.session));
+            self.playback
+                .apply_effect_parameter_previews(&workspace.session, &effects);
         }
         #[cfg(any(
             target_os = "macos",
@@ -5734,6 +6245,12 @@ impl eframe::App for Desktop {
             )
         ))]
         self.tick_binary_selection(ctx);
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.update_window(ctx, frame.info().cpu_usage, frame.storage_mut());
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
@@ -5757,6 +6274,7 @@ impl eframe::App for Desktop {
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
         eframe::set_value(storage, "preferences", &self.settings.current);
+        self.settings.save_language_index(storage);
         eframe::set_value(
             storage,
             "loop_record_replace",
@@ -5766,7 +6284,8 @@ impl eframe::App for Desktop {
         self.midi_monitor.save(storage);
         self.articulation.save(storage);
         self.playback.save_custom_approvals(storage);
-        self.playback.save_output_pairs(storage);
+        self.playback.save_audio_settings(storage);
+        self.recording.save_input_device(storage);
     }
 
     fn on_exit(&mut self, _graphics: Option<&eframe::glow::Context>) {

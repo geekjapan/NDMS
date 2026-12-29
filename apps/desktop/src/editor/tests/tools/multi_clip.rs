@@ -520,3 +520,48 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         assert!(!roll.session.can_undo());
     }
 }
+
+#[test]
+fn f1880_remove_out_of_scale_honours_scale_and_locks_and_undoes_linked_notes_together() {
+    use crate::settings::Shortcut::RollRemoveOutOfScale;
+    let mut roll = selected_roll_with(|manifest| {
+        manifest["tracks"][1]["midiClips"][0]["notes"][0]["pitch"] = json!(66);
+    });
+    let song = Song::read(&roll.session, &roll.assets);
+    let before = roll.session.document().manifest().clone();
+    let available = |r: &Roll| {
+        r.editor
+            .has_out_of_scale_notes(&r.session, &song, Some(r.selection))
+    };
+    let remove = |r: &mut Roll| {
+        r.editor
+            .roll_command(&r.session, &song, r.selection, RollRemoveOutOfScale)
+    };
+    assert!(!available(&roll));
+    assert!(remove(&mut roll).is_err());
+    roll.editor.scale.enabled = true;
+    let clip = roll
+        .session
+        .clip_id(roll.session.track_id(1).unwrap(), ClipKind::Midi, 0)
+        .unwrap();
+    assert_eq!(remove(&mut roll).unwrap().len(), 2);
+    roll.editor.multi_clip.locked.insert(clip);
+    assert!(available(&roll));
+    let edits = remove(&mut roll).unwrap();
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    for i in 0..2 {
+        assert_eq!(roll.notes(i).len(), 2);
+        assert_eq!(
+            roll.notes(i)[0],
+            before["tracks"][0]["midiClips"][i]["notes"][0]
+        );
+        assert_eq!(roll.notes(i)[1]["pitch"], 62);
+    }
+    let after = roll.session.document().manifest().clone();
+    assert_eq!(after["tracks"][1], before["tracks"][1]);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+}

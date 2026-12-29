@@ -321,32 +321,6 @@ impl Generate {
         }
     }
 
-    pub(super) fn quantized_start(&self, beat: f64) -> f64 {
-        let (index, tool) = catalog::TOOLS
-            .iter()
-            .enumerate()
-            .find(|(_, tool)| tool.name == "Quantize")
-            .expect("Quantize tool");
-        let initial;
-        let values = if let Some(values) = self.values.get(&index) {
-            values
-        } else {
-            initial = tool
-                .parameters
-                .iter()
-                .map(|parameter| parameter.initial)
-                .collect::<Vec<_>>();
-            &initial
-        };
-        let settings = Settings {
-            parameters: tool.parameters,
-            values,
-        };
-        let target =
-            transforms::quantize_target(beat, settings.rate("rate"), settings.value("swing"));
-        beat + (target - beat) * settings.value("amount")
-    }
-
     fn show(
         &mut self,
         ui: &mut Ui,

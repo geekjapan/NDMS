@@ -759,3 +759,6 @@ fn watching_during_playback_dispatches_one_start_on_the_first_poll() {
             .is_empty()
     );
 }
+
+#[path = "listener_playback.rs"]
+mod listener_playback;

@@ -7,7 +7,7 @@ use ndms_effects::{ShifterReadback, shifter_lfo_preview};
 
 use super::{Panel, auto_shift::note_name, physical::Dial, tabs};
 use crate::devices_editor::parameters::{graph_entry::option_clicked, units::BEATS};
-use crate::theme::{AMBER, GRID, INK, MUTED, SOLO};
+use crate::theme::{AMBER, GRID, INK, MUTED, SOLO, color as themed};
 
 const MODE: usize = 0;
 const WIDE: usize = 5;
@@ -274,15 +274,19 @@ fn wave(
     let phase = shifter_lfo_preview(params, readback, &mut samples);
     let painter = ui.painter().with_clip_rect(rect);
     let graph = rect.shrink2(egui::vec2(0.0, 11.0));
-    painter.hline(graph.x_range(), graph.center().y, Stroke::new(1.0, GRID));
+    painter.hline(
+        graph.x_range(),
+        graph.center().y,
+        Stroke::new(1.0, themed(GRID)),
+    );
     for i in 1..4 {
         painter.vline(
             egui::lerp(graph.x_range(), i as f32 / 4.0),
             graph.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, themed(GRID)),
         );
     }
-    for (channel, color) in [(1, SOLO), (0, AMBER)] {
+    for (channel, color) in [(1, themed(SOLO)), (0, themed(AMBER))] {
         painter.add(Shape::line(
             samples
                 .iter()
@@ -301,7 +305,7 @@ fn wave(
         painter.vline(
             egui::lerp(graph.x_range(), phase / 2.0),
             graph.y_range(),
-            Stroke::new(1.0, INK),
+            Stroke::new(1.0, themed(INK)),
         );
     }
     if rect.width() < 60.0 {
@@ -313,13 +317,13 @@ fn wave(
         format!("{:.2} Hz", 0.01 * 4000.0_f32.powf(params[RATE]))
     };
     for (pos, align, label, color) in [
-        (rect.left_top(), Align2::LEFT_TOP, "L", AMBER),
-        (rect.right_top(), Align2::RIGHT_TOP, "R", SOLO),
+        (rect.left_top(), Align2::LEFT_TOP, "L", themed(AMBER)),
+        (rect.right_top(), Align2::RIGHT_TOP, "R", themed(SOLO)),
         (
             rect.right_bottom(),
             Align2::RIGHT_BOTTOM,
             rate.as_str(),
-            MUTED,
+            themed(MUTED),
         ),
     ] {
         painter.text(pos, align, label, FontId::monospace(9.0), color);
@@ -335,7 +339,7 @@ fn wave(
             Align2::LEFT_BOTTOM,
             stereo_text,
             FontId::monospace(9.0),
-            MUTED,
+            themed(MUTED),
         );
     }
     let center = rect.center();

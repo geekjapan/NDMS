@@ -93,9 +93,10 @@ pub use command::SampleInstrumentKind;
 pub use command::{
     AutomationPoint, AutomationTarget, BuiltinDeviceEdit, ClipAdsr, ClipEnvelopeLane,
     ClipEnvelopePoint, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, DeviceKind,
-    ExpressionDimension, HostedEffect, NoteLiltEdit, RecordInput, SessionNote, TrackKind,
-    TrackOutput, WarpMarker,
+    ExpressionDimension, HostedEffect, NoteLiltEdit, NoteSnapshot, RecordInput, SessionNote,
+    TrackKind, TrackOutput, WarpMarker,
 };
+pub use curves::RackCustomParameter;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,
@@ -822,11 +823,7 @@ impl ProjectSession {
 
     /// Read the eight labels of a native EQ-8 or Dynamic EQ-8.
     pub fn eq_band_labels(&self, device: DeviceId) -> Result<[String; 8], SessionError> {
-        let position = self
-            .current
-            .ids
-            .device_position(device)
-            .ok_or(SessionError::UnknownDevice(device))?;
+        let position = device::Location::resolve(&self.current.ids, device)?;
         device::eq::labels(self.document(), position)
     }
 
@@ -918,6 +915,7 @@ impl ProjectSession {
                     &snapshot.document,
                     previous,
                     Some(&mut sidecars),
+                    self.current.ids.same_audio_order(&snapshot.ids),
                 )?),
                 ids: snapshot.ids.clone(),
             }))
@@ -960,47 +958,18 @@ impl ProjectSession {
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
-        let mut before = self.current.clone();
-        let mut parameter_base = pass
-            .parameters
-            .as_ref()
-            .map(|parameters| parameters.project(expected).map(std::borrow::Cow::Borrowed))
-            .transpose()?;
-        if let Some(bpm) = pass.opening_bpm {
-            let manifest = before.document.manifest();
-            let map = ndms_transport::TempoMap::from_manifest(manifest)
-                .map_err(|_| SessionError::SavedDocumentMismatch)?;
-            if map.has_tempo_lane() || !(1.0..=999.0).contains(&bpm) {
-                return Err(SessionError::SavedDocumentMismatch);
-            }
-            if map.bpm_at(0.0) != bpm {
-                if !manifest["transport"].is_null() && !manifest["transport"].is_object() {
-                    return Err(SessionError::SavedDocumentMismatch);
-                }
-                let apply_opening = |document: &ProjectDocument| {
-                    let mut manifest = document.manifest().clone();
-                    manifest["transport"]["bpm"] = serde_json::json!(bpm);
-                    document.with_manifest(manifest)
-                };
-                before.document = Arc::new(apply_opening(&before.document)?);
-                if let Some(document) = &mut parameter_base {
-                    *document = std::borrow::Cow::Owned(apply_opening(document)?);
-                }
-            }
-        }
-        let mut ids = (*before.ids).clone();
-        let parameter_base = parameter_base.as_deref().unwrap_or(&before.document);
-        let projection = pass.project(parameter_base, &document, &mut ids)?;
-        let (baseline, ids) = recording::inspect(
-            &projection,
-            &document,
+        let recording::Projection {
+            before,
+            projection,
+            baseline,
             ids,
-            projection.manifest() != before.document.manifest(),
-        )?;
+        } = self
+            .current
+            .inspect_recording(expected, &document, pass, recording::Assets::Bundle)?;
         let rebase = assets::Rebase::from_baseline(&projection, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::snapshot(Snapshot {
-                document: Arc::new(rebase.apply(&snapshot.document, None, None)?),
+                document: Arc::new(rebase.apply(&snapshot.document, None, None, false)?),
                 ids: snapshot.ids.clone(),
             }))
         };
@@ -1407,7 +1376,7 @@ impl ProjectSession {
             }
         }
         if let Some(manifest) = manifest {
-            snapshot.document = Arc::new(snapshot.document.with_session_manifest(manifest)?);
+            snapshot.document = Arc::new(snapshot.document.with_same_audio_order(manifest)?);
         }
         Ok(snapshot)
     }
@@ -1635,7 +1604,11 @@ impl Snapshot {
                 self.clone()
             } else {
                 Snapshot {
-                    document: Arc::new(base.with_session_manifest(manifest)?),
+                    document: Arc::new(if self.ids.same_audio_order(&ids) {
+                        base.with_same_audio_order(manifest)?
+                    } else {
+                        base.with_session_manifest(manifest)?
+                    }),
                     ids,
                 }
             }

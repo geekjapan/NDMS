@@ -24,7 +24,7 @@ pub(super) fn read(ui: &Ui, panel: &Panel<'_>) -> Labels {
     labels
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, labels: &Labels) {
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, labels: &Labels, rename: bool) {
     let Ok(labels) = labels else {
         if let Err(error) = labels {
             ui.label("Band label unavailable").on_hover_text(error);
@@ -40,12 +40,24 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, labels: &Lab
     ui.push_id((band, panel.stamp.revision), |ui| {
         ui.horizontal_wrapped(|ui| {
             let width = (ui.available_width() - 74.0).clamp(28.0, 144.0);
-            let label = ui.add(
-                TextEdit::singleline(&mut draft)
-                    .char_limit(EqAnnotations::LABEL_LIMIT)
-                    .desired_width(width)
-                    .hint_text("Band label"),
-            );
+            let mut field = TextEdit::singleline(&mut draft)
+                .char_limit(EqAnnotations::LABEL_LIMIT)
+                .desired_width(width)
+                .hint_text("Band label")
+                .show(ui);
+            let label = field.response;
+            if rename {
+                label.request_focus();
+                label.scroll_to_me(None);
+                field
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::default(),
+                        egui::text::CCursor::new(draft.chars().count()),
+                    )));
+                field.state.store(ui.ctx(), label.id);
+            }
             let enter = label.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let changed = draft != *original;
             if (ui.add_enabled(changed, Button::new("Save label")).clicked() || enter) && changed {

@@ -2,7 +2,19 @@
 // Patch board conventions adapted from Nota DAW Team and contributors (2026).
 // Navigation follows Nota DevicePatchView.cs, PatchBoard.cs, and PatchMap.cs at ea4778c2.
 
-use std::collections::{HashMap, VecDeque};
+mod edit;
+mod feedback;
+mod history;
+mod inspector;
+mod palette;
+mod parameters;
+
+use edit::Edit;
+use history::Shortcut;
+use ndms_custom::Kind;
+use ndms_session::device_patch::definitions;
+
+use std::collections::HashMap;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -17,21 +29,25 @@ const MIN_ZOOM: f32 = 0.3;
 const MAX_ZOOM: f32 = 2.0;
 const ZOOM_STEP: f32 = 1.25;
 
-const HISTORY_LIMIT: usize = 32;
 const BOX_WIDTH: f32 = 144.0;
 const PORT_HEIGHT: f32 = 20.0;
 const HEADER_HEIGHT: f32 = 35.0;
 
 #[derive(Default)]
 pub(super) struct Editor {
+    applied: Option<DevicePatch>,
+    feedback: Option<feedback::Feedback>,
+    palette: palette::Palette,
     pending: Option<PendingWire>,
-    undo: VecDeque<String>,
-    redo: VecDeque<String>,
+    history: history::History,
+    focus_area: Option<egui::Id>,
+    shortcut: Option<Shortcut>,
     error: Option<String>,
     view: Option<View>,
     query: String,
     search_index: usize,
     selected: Option<String>,
+    reveal: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,34 +78,8 @@ struct PendingWire {
     dragging: bool,
 }
 
-enum WireEdit {
-    Connect { pending: PendingWire, to: String },
-    Remove(usize),
-}
-
 impl Editor {
-    pub(super) fn edit(&mut self, ui: &mut Ui, source: &mut String) -> bool {
-        let history = ui
-            .horizontal(|ui| {
-                let undo =
-                    ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo wire edit"));
-                let redo =
-                    ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo wire edit"));
-                if project_focus(ui, undo).clicked() {
-                    self.undo.pop_back().map(|before| (before, &mut self.redo))
-                } else if project_focus(ui, redo).clicked() {
-                    self.redo.pop_back().map(|after| (after, &mut self.undo))
-                } else {
-                    None
-                }
-            })
-            .inner;
-        if let Some((revision, opposite)) = history {
-            opposite.push_back(std::mem::replace(source, revision));
-            self.pending = None;
-            self.error = None;
-            return true;
-        }
+    pub(super) fn edit(&mut self, ui: &mut Ui, source: &mut String, kind: Kind) -> bool {
         let patch = match DevicePatch::parse(source) {
             Ok(patch) => patch,
             Err(error) => {
@@ -97,78 +87,76 @@ impl Editor {
                 return false;
             }
         };
-        ui.strong(patch.name());
-        let mut wire_edit = None;
-        if !patch.blocks.is_empty() {
-            match patch.ports() {
-                Ok(ports) => wire_edit = self.board(ui, &patch, &ports),
-                Err(error) => {
-                    ui.colored_label(theme::WARNING, error);
-                }
+        let ports = match patch.ports() {
+            Ok(ports) => ports,
+            Err(error) => {
+                ui.colored_label(theme::WARNING, error);
+                return false;
             }
-        }
-
-        let mut values = Vec::new();
-        egui::CollapsingHeader::new("Patch values").show(ui, |ui| {
-            for (index, block) in patch.blocks.iter().enumerate() {
-                for (name, value) in &block.params {
-                    if let Some(mut value) = value.as_f64() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{}.{}", block.id, name));
-                            if ui
-                                .add(egui::DragValue::new(&mut value).speed(0.01))
-                                .changed()
-                                && value.is_finite()
-                            {
-                                values.push((index, name, value));
-                            }
-                        });
-                    }
-                }
-            }
+        };
+        self.feedback.get_or_insert_with(|| {
+            feedback::Feedback::check(source, kind, &patch, self.applied.as_ref())
         });
+        let mut document: Value = match serde_json::from_str(source) {
+            Ok(document) => document,
+            Err(error) => {
+                ui.colored_label(theme::WARNING, error.to_string());
+                return false;
+            }
+        };
+        let definitions = definitions(kind);
+        let script = patch.blocks.iter().any(|b| b.block_type == "script");
+        let add = if script {
+            ui.strong(patch.name());
+            ui.label("A Script box runs alone. Select it to edit its code.");
+            if document.get("card").is_some_and(Value::is_object) {
+                ui.colored_label(
+                    theme::WARNING,
+                    "Converting to code drops the separate card. Edit the Script box to keep it.",
+                );
+            }
+            None
+        } else {
+            self.palette.show(ui, &patch, &definitions)
+        };
+        let mut edit = self.board(ui, &patch, &ports, add, Some(&document));
+
+        self.feedback(ui);
+        if let Some(inspection) = self.inspect(ui, &patch, &ports, &definitions, &document) {
+            edit = Some(inspection);
+        }
+        if !script && let Some(parameter) = parameters::show(ui, &document) {
+            edit = Some(Edit::Parameter(parameter));
+        }
         if !patch.wires.is_empty() {
             egui::CollapsingHeader::new("Patch wires").show(ui, |ui| {
                 for (index, wire) in patch.wires.iter().enumerate() {
                     ui.push_id(index, |ui| {
                         let remove = ui.button(format!("Remove {} → {}", wire.from, wire.to));
                         if project_focus(ui, remove).clicked() {
-                            wire_edit = Some(WireEdit::Remove(index));
+                            edit = Some(Edit::Disconnect(index));
                         }
                     });
                 }
             });
         }
-        if let Some(error) = &self.error {
-            ui.colored_label(theme::WARNING, error);
-        }
-        if values.is_empty() && wire_edit.is_none() {
-            return false;
-        }
-        let Ok(mut document) = serde_json::from_str::<Value>(source) else {
+        ui.collapsing("Preview DSP code", |ui| match patch.to_code() {
+            Ok(code) => super::readonly_source(ui, "custom-dsp-preview", &code),
+            Err(error) => {
+                ui.colored_label(theme::WARNING, error.to_string());
+            }
+        });
+        let Some(edit) = edit else {
             return false;
         };
-        for (index, name, value) in &values {
-            document["blocks"][*index]["params"][*name] = (*value).into();
-        }
-        let wiring = wire_edit.is_some();
-        if let Some(edit) = wire_edit {
-            let mut wires = document["wires"].as_array().cloned().unwrap_or_default();
-            match edit {
-                WireEdit::Connect { pending, to } => match pending.moving {
-                    Some(index) => {
-                        if wires[index]["to"] == to {
-                            return false;
-                        }
-                        wires[index]["to"] = to.into();
-                    }
-                    None => wires.push(json!({"from": pending.from, "to": to})),
-                },
-                WireEdit::Remove(index) => {
-                    wires.remove(index);
-                }
-            }
-            document["wires"] = wires.into();
+        let field = match &edit {
+            Edit::Text { field, .. } => Some(*field),
+            _ => None,
+        };
+        let selection = self.selected.clone();
+        if let Err(error) = self.apply(&mut document, edit, &patch) {
+            self.error = Some(error);
+            return false;
         }
         let pretty = serde_json::to_string_pretty(&document).expect("serializable JSON value");
         let edited = if pretty.len() <= 256 * 1024 {
@@ -177,22 +165,24 @@ impl Editor {
             document.to_string()
         };
         if let Err(error) = DevicePatch::parse(&edited) {
+            self.selected = selection;
             self.error = Some(error.to_string());
             return false;
         }
-        self.error = None;
-        self.pending = None;
-        self.redo.clear();
-        if wiring && values.is_empty() {
-            if self.undo.len() == HISTORY_LIMIT {
-                self.undo.pop_front();
+        self.commit(source, edited, field)
+    }
+
+    fn script_box(&mut self, ui: &mut Ui, source: &str, kind: Kind) {
+        let wrapped = ndms_session::device_patch::faceplate::write(source, kind, json!({}));
+        match wrapped.and_then(|s| DevicePatch::parse(&s)) {
+            Ok(patch) => {
+                let ports = patch.ports().expect("known script kind");
+                self.board(ui, &patch, &ports, None, None);
             }
-            self.undo.push_back(std::mem::take(source));
-        } else {
-            self.undo.clear();
+            Err(error) => {
+                ui.colored_label(theme::WARNING, error.to_string());
+            }
         }
-        *source = edited;
-        true
     }
 
     fn find_node(
@@ -304,9 +294,16 @@ impl Editor {
         ui: &mut Ui,
         patch: &DevicePatch,
         ports: &[BlockPorts<'_>],
-    ) -> Option<WireEdit> {
-        let reveal = self.find_node(ui, patch, ports);
-        if self.pending.is_some() {
+        add: Option<palette::Placement<'_>>,
+        document: Option<&Value>,
+    ) -> Option<Edit> {
+        let reveal = self.find_node(ui, patch, ports).or_else(|| {
+            let id = self.reveal.take()?;
+            patch.blocks.iter().position(|b| b.id == id)
+        });
+        if document.is_none() {
+            ui.label("Edit this Script box in the code field below.");
+        } else if self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Choose a destination input.");
                 if ui.button("Cancel wiring").clicked()
@@ -355,7 +352,11 @@ impl Editor {
             })
             .collect();
 
-        let extents = rects.iter().copied().fold(Rect::NOTHING, Rect::union);
+        let extents = rects
+            .iter()
+            .copied()
+            .reduce(Rect::union)
+            .unwrap_or_else(|| Rect::from_center_size(Pos2::ZERO, Vec2::splat(1.0)));
         let width = ui.available_width();
         let map_below = width < 390.0;
         let side = if map_below { 0.0 } else { 126.0 };
@@ -513,208 +514,331 @@ impl Editor {
             ui.visuals().selection.stroke,
             StrokeKind::Inside,
         );
-        ui.push_id("device-patch-ports", |ui| {
-            let mut board_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
-            board_ui.set_clip_rect(ui.clip_rect().intersect(canvas));
-            let ui = &mut board_ui;
-            let zoom = view.zoom;
-            ui.spacing_mut().interact_size.y = PORT_HEIGHT * zoom;
-            ui.spacing_mut().button_padding *= zoom;
-            let pointer = ui.input(|i| i.pointer.interact_pos());
-            let release = ui.input(|i| {
-                i.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        ..
-                    } => Some(*pos),
-                    _ => None,
-                })
-            });
-            let painter = ui.painter().clone();
-            let wires_layer = painter.add(egui::Shape::Noop);
-            let mut wires = Vec::new();
-            let mut inputs = HashMap::new();
-            let mut outputs = HashMap::new();
-            let incoming: HashMap<_, _> = patch
-                .wires
-                .iter()
-                .enumerate()
-                .map(|(index, wire)| (wire.to.as_str(), index))
-                .collect();
-            let mut target = None;
-            let mut clicked_input = false;
-            for (index, block) in patch.blocks.iter().enumerate() {
-                let rect = Rect::from_min_size(
-                    view.position(canvas, rects[index].min),
-                    rects[index].size() * zoom,
+        if board.clicked() {
+            self.selected = None;
+        }
+        let mut edit = None;
+        if let Some(add) = add
+            && add.drop.is_none_or(|p| board.interact_rect.contains(p))
+        {
+            let def = add.definition;
+            let block = if def.key == "formula" {
+                json!({"type":"formula", "inputs":["x"], "outputs":["out"], "formula":"out = x"})
+            } else {
+                json!({"type":def.key})
+            };
+            let at = if let Some(drop) = add.drop {
+                self.view = Some(view);
+                view.world(canvas, drop)
+            } else {
+                let size = Vec2::new(
+                    BOX_WIDTH,
+                    HEADER_HEIGHT
+                        + PORT_HEIGHT * def.inputs.len().max(def.outputs.len()).max(1) as f32,
                 );
-                painter.rect(
-                    rect,
-                    4.0 * zoom,
-                    ui.visuals().faint_bg_color,
-                    if self.selected.as_deref() == Some(&block.id) {
-                        ui.visuals().selection.stroke
-                    } else {
-                        ui.visuals().widgets.noninteractive.bg_stroke
-                    },
-                    StrokeKind::Inside,
-                );
-                for (row, label) in [&block.block_type, &block.id].into_iter().enumerate() {
-                    painter.with_clip_rect(rect.shrink(4.0 * zoom)).text(
-                        rect.left_top() + Vec2::new(6.0, 4.0 + 14.0 * row as f32) * zoom,
-                        Align2::LEFT_TOP,
-                        label,
-                        FontId::monospace(11.0 * zoom),
-                        ui.visuals().text_color(),
-                    );
-                }
-                let block_ports = &ports[index];
-                for (output, ports) in [(false, &block_ports.inputs), (true, &block_ports.outputs)]
+                let mut rect = Rect::from_center_size(view.center, size);
+                while let Some(other) = rects
+                    .iter()
+                    .find(|other| other.expand(6.0).intersects(rect))
                 {
-                    for (row, &(name, signal)) in ports.iter().enumerate() {
-                        let endpoint = format!("{}.{name}", block.id);
-                        let top = rect.top() + (HEADER_HEIGHT + row as f32 * PORT_HEIGHT) * zoom;
-                        let left = if output { rect.center().x } else { rect.left() };
-                        let cell = Rect::from_min_size(
-                            Pos2::new(left, top),
-                            Vec2::new(BOX_WIDTH / 2.0, PORT_HEIGHT) * zoom,
-                        );
-                        let anchor = if output {
-                            cell.right_center()
-                        } else {
-                            cell.left_center()
-                        };
-                        if output {
-                            outputs.insert(endpoint.clone(), (anchor, signal));
-                        } else {
-                            inputs.insert(endpoint.clone(), anchor);
-                        }
-                        if !cell.intersects(ui.clip_rect()) {
-                            continue;
-                        }
-                        let connected = if output {
-                            None
-                        } else {
-                            incoming.get(endpoint.as_str()).copied()
-                        };
-                        let selected = self.pending.as_ref().is_some_and(|pending| {
-                            if output {
-                                pending.from == endpoint
-                            } else {
-                                pending.moving.is_some() && pending.moving == connected
-                            }
-                        });
-                        let button = egui::Button::new(
-                            egui::RichText::new(name)
-                                .size(12.0 * zoom)
-                                .color(ink(signal)),
+                    rect = Rect::from_min_size(Pos2::new(rect.left(), other.bottom() + 12.0), size);
+                }
+                if self.view.is_some() {
+                    self.view = Some(View {
+                        center: rect.center(),
+                        ..view
+                    });
+                }
+                rect.min
+            };
+            edit = Some(Edit::Place { block, at });
+            board.request_focus();
+        }
+        let wire = ui
+            .push_id("device-patch-ports", |ui| {
+                let mut board_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
+                board_ui.set_clip_rect(ui.clip_rect().intersect(canvas));
+                let ui = &mut board_ui;
+                let zoom = view.zoom;
+                ui.spacing_mut().interact_size.y = PORT_HEIGHT * zoom;
+                ui.spacing_mut().button_padding *= zoom;
+                let pointer = ui.input(|i| i.pointer.interact_pos());
+                let release = ui.input(|i| {
+                    i.events.iter().find_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            ..
+                        } => Some(*pos),
+                        _ => None,
+                    })
+                });
+                let painter = ui.painter().clone();
+                let wires_layer = painter.add(egui::Shape::Noop);
+                let mut wires = Vec::new();
+                let mut inputs = HashMap::new();
+                let mut outputs = HashMap::new();
+                let incoming: HashMap<_, _> = patch
+                    .wires
+                    .iter()
+                    .enumerate()
+                    .map(|(index, wire)| (wire.to.as_str(), index))
+                    .collect();
+                let mut target = None;
+                let mut clicked_input = false;
+                for (index, block) in patch.blocks.iter().enumerate() {
+                    let mut rect = Rect::from_min_size(
+                        view.position(canvas, rects[index].min),
+                        rects[index].size() * zoom,
+                    );
+                    let header = Rect::from_min_size(
+                        rect.min,
+                        Vec2::new(rect.width(), HEADER_HEIGHT * zoom),
+                    );
+                    let handle = ui.interact(
+                        header,
+                        ui.id().with(("patch-header", index)),
+                        Sense::click_and_drag(),
+                    );
+                    let handle = project_focus(ui, handle).on_hover_cursor(egui::CursorIcon::Grab);
+                    handle.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("Select {}", block.id),
                         )
-                        .truncate()
-                        .selected(selected)
-                        .sense(Sense::click_and_drag());
-                        let response = ui
-                            .push_id((index, output, row), |ui| ui.put(cell, button))
-                            .inner
-                            .on_hover_text(format!(
-                                "{endpoint} · {} {}",
-                                signal.name(),
-                                if output { "output" } else { "input" }
-                            ));
-                        let response = project_focus(ui, response);
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                true,
-                                format!("{endpoint} {}", if output { "output" } else { "input" }),
-                            )
-                        });
-                        painter.circle_filled(anchor, 3.0 * zoom, ink(signal));
-                        if output {
-                            if response.clicked() || response.drag_started() {
-                                self.pending = Some(PendingWire {
-                                    from: endpoint.clone(),
-                                    moving: None,
-                                    dragging: response.drag_started(),
-                                });
-                                self.error = None;
-                            }
+                    });
+                    if handle.clicked() || handle.drag_started() {
+                        self.selected = Some(block.id.clone());
+                        self.pending = None;
+                        handle.request_focus();
+                    }
+                    if document.is_some()
+                        && let Some(delta) = super::faceplate::drag_displacement(&handle)
+                    {
+                        self.view = Some(view);
+                        rect = rect.translate(delta);
+                        if handle.drag_stopped() && delta != Vec2::ZERO {
+                            edit = Some(Edit::Move {
+                                id: block.id.clone(),
+                                at: view.world(canvas, rect.min),
+                            });
+                        }
+                    }
+                    painter.rect(
+                        rect,
+                        4.0 * zoom,
+                        ui.visuals().faint_bg_color,
+                        if self.selected.as_deref() == Some(&block.id) {
+                            ui.visuals().selection.stroke
                         } else {
-                            let destination =
-                                (endpoint.clone(), signal, block.block_type == "formula");
-                            if response.drag_started()
-                                || (response.clicked() && self.pending.is_none())
-                            {
-                                if let Some(index) = connected {
+                            ui.visuals().widgets.noninteractive.bg_stroke
+                        },
+                        StrokeKind::Inside,
+                    );
+                    if let Some(stroke) = self.feedback.as_ref().and_then(|f| f.stroke(&block.id)) {
+                        painter.rect_stroke(
+                            rect.expand(2.0),
+                            4.0 * zoom,
+                            stroke,
+                            StrokeKind::Outside,
+                        );
+                    }
+                    for (row, label) in [&block.block_type, &block.id].into_iter().enumerate() {
+                        painter.with_clip_rect(rect.shrink(4.0 * zoom)).text(
+                            rect.left_top() + Vec2::new(6.0, 4.0 + 14.0 * row as f32) * zoom,
+                            Align2::LEFT_TOP,
+                            label,
+                            FontId::monospace(11.0 * zoom),
+                            ui.visuals().text_color(),
+                        );
+                    }
+                    let block_ports = &ports[index];
+                    for (output, ports) in
+                        [(false, &block_ports.inputs), (true, &block_ports.outputs)]
+                    {
+                        for (row, &(name, signal)) in ports.iter().enumerate() {
+                            let endpoint = format!("{}.{name}", block.id);
+                            let top =
+                                rect.top() + (HEADER_HEIGHT + row as f32 * PORT_HEIGHT) * zoom;
+                            let left = if output { rect.center().x } else { rect.left() };
+                            let cell = Rect::from_min_size(
+                                Pos2::new(left, top),
+                                Vec2::new(BOX_WIDTH / 2.0, PORT_HEIGHT) * zoom,
+                            );
+                            let anchor = if output {
+                                cell.right_center()
+                            } else {
+                                cell.left_center()
+                            };
+                            if output {
+                                outputs.insert(endpoint.clone(), (anchor, signal));
+                            } else {
+                                inputs.insert(endpoint.clone(), anchor);
+                            }
+                            if !cell.intersects(ui.clip_rect()) {
+                                continue;
+                            }
+                            let connected = if output {
+                                None
+                            } else {
+                                incoming.get(endpoint.as_str()).copied()
+                            };
+                            let selected = self.pending.as_ref().is_some_and(|pending| {
+                                if output {
+                                    pending.from == endpoint
+                                } else {
+                                    pending.moving.is_some() && pending.moving == connected
+                                }
+                            });
+                            let button = egui::Button::new(
+                                egui::RichText::new(name)
+                                    .size(12.0 * zoom)
+                                    .color(ink(signal)),
+                            )
+                            .truncate()
+                            .selected(selected)
+                            .sense(Sense::click_and_drag());
+                            let response = ui
+                                .push_id((index, output, row), |ui| ui.put(cell, button))
+                                .inner
+                                .on_hover_text(format!(
+                                    "{endpoint} · {} {}",
+                                    signal.name(),
+                                    if output { "output" } else { "input" }
+                                ));
+                            if response.gained_focus() {
+                                response.scroll_to_me(None);
+                            }
+                            let response = project_focus(ui, response);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!(
+                                        "{endpoint} {}",
+                                        if output { "output" } else { "input" }
+                                    ),
+                                )
+                            });
+                            painter.circle_filled(anchor, 3.0 * zoom, ink(signal));
+                            if output {
+                                if response.clicked() || response.drag_started() {
                                     self.pending = Some(PendingWire {
-                                        from: patch.wires[index].from.clone(),
-                                        moving: Some(index),
+                                        from: endpoint.clone(),
+                                        moving: None,
                                         dragging: response.drag_started(),
                                     });
                                     self.error = None;
                                 }
-                            } else if response.clicked() {
-                                target = Some(destination.clone());
-                                clicked_input = true;
-                            }
-                            if release
-                                .is_some_and(|point| cell.intersect(ui.clip_rect()).contains(point))
-                                && self
+                            } else {
+                                let destination =
+                                    (endpoint.clone(), signal, block.block_type == "formula");
+                                if response.drag_started()
+                                    || (response.clicked() && self.pending.is_none())
+                                {
+                                    if let Some(index) = connected {
+                                        self.pending = Some(PendingWire {
+                                            from: patch.wires[index].from.clone(),
+                                            moving: Some(index),
+                                            dragging: response.drag_started(),
+                                        });
+                                        self.error = None;
+                                    }
+                                } else if response.clicked() {
+                                    target = Some(destination.clone());
+                                    clicked_input = true;
+                                }
+                                if release.is_some_and(|point| {
+                                    cell.intersect(ui.clip_rect()).contains(point)
+                                }) && self
                                     .pending
                                     .as_ref()
                                     .is_some_and(|pending| pending.dragging)
-                            {
-                                target = Some(destination);
+                                {
+                                    target = Some(destination);
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let moving = self.pending.as_ref().and_then(|wire| wire.moving);
-            for (index, wire) in patch.wires.iter().enumerate() {
-                if moving != Some(index)
-                    && let (Some(&(from, signal)), Some(&to)) =
-                        (outputs.get(&wire.from), inputs.get(&wire.to))
+                let moving = self.pending.as_ref().and_then(|wire| wire.moving);
+                for (index, wire) in patch.wires.iter().enumerate() {
+                    if moving != Some(index)
+                        && let (Some(&(from, signal)), Some(&to)) =
+                            (outputs.get(&wire.from), inputs.get(&wire.to))
+                    {
+                        wires.push(curve(from, to, ink(signal), zoom));
+                    }
+                }
+                if let Some(pending) = &self.pending
+                    && let (Some(&(from, signal)), Some(to)) = (outputs.get(&pending.from), pointer)
                 {
                     wires.push(curve(from, to, ink(signal), zoom));
                 }
-            }
-            if let Some(pending) = &self.pending
-                && let (Some(&(from, signal)), Some(to)) = (outputs.get(&pending.from), pointer)
-            {
-                wires.push(curve(from, to, ink(signal), zoom));
-            }
-            painter.set(wires_layer, egui::Shape::Vec(wires));
+                painter.set(wires_layer, egui::Shape::Vec(wires));
 
-            if let Some(pending) = self.pending.as_ref()
-                && (clicked_input || pending.dragging && release.is_some())
-            {
-                let pending = self.pending.take().expect("pending wire");
-                if let Some((to, input_signal, formula)) = target {
-                    let compatible = outputs.get(&pending.from).is_some_and(|&(_, source)| {
-                        source == input_signal
-                            || source == Signal::Control && input_signal == Signal::Audio
-                            || formula && source == Signal::Audio
-                    });
-                    if !compatible {
-                        self.error = Some(format!("{} cannot connect to {to}.", pending.from));
-                    } else if patch
-                        .wires
-                        .iter()
-                        .enumerate()
-                        .any(|(index, wire)| Some(index) != pending.moving && wire.to == to)
-                    {
-                        self.error = Some(format!("{to} already has a wire."));
-                    } else {
-                        return Some(WireEdit::Connect { pending, to });
+                if let Some(pending) = self.pending.as_ref()
+                    && (clicked_input || pending.dragging && release.is_some())
+                {
+                    let pending = self.pending.take().expect("pending wire");
+                    if let Some((to, input_signal, formula)) = target {
+                        let compatible = outputs.get(&pending.from).is_some_and(|&(_, source)| {
+                            source == input_signal
+                                || source == Signal::Control && input_signal == Signal::Audio
+                                || formula && source == Signal::Audio
+                        });
+                        if !compatible {
+                            self.error = Some(format!("{} cannot connect to {to}.", pending.from));
+                        } else if patch
+                            .wires
+                            .iter()
+                            .enumerate()
+                            .any(|(index, wire)| Some(index) != pending.moving && wire.to == to)
+                        {
+                            self.error = Some(format!("{to} already has a wire."));
+                        } else if pending
+                            .moving
+                            .is_none_or(|index| patch.wires[index].to != to)
+                        {
+                            return Some(Edit::Connect { pending, to });
+                        }
                     }
                 }
-            }
-            None
-        })
-        .inner
+                None
+            })
+            .inner;
+        if let Some(document) = document
+            && let Some((index, block)) = patch
+                .blocks
+                .iter()
+                .enumerate()
+                .find(|(_, b)| self.selected.as_ref() == Some(&b.id))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("{} · {}", block.id, ports[index].title));
+                let can_copy = !matches!(
+                    block.block_type.as_str(),
+                    "audio.in" | "audio.out" | "midi.in" | "midi.out" | "voice.note" | "script"
+                );
+                let copy = ui.add_enabled(can_copy, egui::Button::new("Duplicate box"));
+                if project_focus(ui, copy).clicked()
+                    || (can_copy && self.shortcut == Some(Shortcut::Duplicate))
+                {
+                    edit = Some(Edit::Place {
+                        block: document["blocks"][index].clone(),
+                        at: rects[index].min + Vec2::splat(24.0),
+                    });
+                }
+                let remove = ui.button("Remove box");
+                if project_focus(ui, remove).clicked() || self.shortcut == Some(Shortcut::Delete) {
+                    edit = Some(Edit::Remove(index));
+                }
+            });
+        }
+        wire.or(edit)
     }
 }
 
@@ -744,6 +868,7 @@ fn curve(from: Pos2, to: Pos2, color: Color32, zoom: f32) -> egui::Shape {
 
 #[cfg(test)]
 mod tests {
+    mod authoring;
     use ndms_custom::Kind;
     use ndms_project::ProjectDocument;
     use ndms_session::ProjectSession;
@@ -772,6 +897,7 @@ mod tests {
         selection: Selection,
         app: crate::Desktop,
         width: f32,
+        kind: Kind,
     }
 
     impl Headless {
@@ -795,6 +921,7 @@ mod tests {
                 ctx,
                 app,
                 width: 900.0,
+                kind: Kind::Audio,
                 selection: Selection {
                     stamp,
                     device: Device {
@@ -808,13 +935,14 @@ mod tests {
                     remembered: false,
                     library: Default::default(),
                     save_name: None,
+                    export: None,
                     feedback: None,
                     replacement: None,
                     draft: Some(Draft {
                         stamp,
                         source: source.to_owned(),
                         samples: None,
-                        patch_editor: Default::default(),
+                        patch_editor: super::Editor::new(Some(source)),
                         validation: None,
                         submitted: false,
                     }),
@@ -836,10 +964,16 @@ mod tests {
                 },
                 |ctx| {
                     let mut actions = Vec::new();
+                    self.selection
+                        .draft
+                        .as_mut()
+                        .unwrap()
+                        .patch_editor
+                        .capture(ctx);
                     self.app.shortcuts(ctx, &mut actions);
                     assert!(actions.is_empty(), "wiring activated a desktop shortcut");
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        edit_source(ui, &mut self.selection, Kind::Audio, &mut commands);
+                        edit_source(ui, &mut self.selection, self.kind, &mut commands);
                     });
                 },
             );
@@ -992,11 +1126,11 @@ mod tests {
         );
         assert_eq!(ui.draft().source, SOURCE);
         assert!(matches!(ui.draft().validation, Some(Ok(()))));
-        assert!(ui.control("Undo wire edit").1.is_disabled());
+        assert!(ui.control("Undo patch edit").1.is_disabled());
         ui.drag("audio.source.out output", "gain.in input");
         assert_eq!(ui.graph()["wires"][1]["to"], "gain.in");
         assert!(ui.draft().validation.is_none());
-        ui.space("Undo wire edit");
+        ui.space("Undo patch edit");
 
         ui.space("Fit patch");
         assert!(
@@ -1062,9 +1196,9 @@ mod tests {
         ui.space("gain.in input");
         let connected = ui.graph();
         assert_eq!(connected["wires"][1]["to"], "gain.in");
-        ui.space("Undo wire edit");
+        ui.space("Undo patch edit");
         assert_eq!(ui.draft().source, SOURCE);
-        ui.space("Redo wire edit");
+        ui.space("Redo patch edit");
         assert_eq!(ui.graph(), connected);
         ui.click("Patch wires");
         ui.space("Remove gain.out → sink.in");
@@ -1101,10 +1235,10 @@ mod tests {
         assert_eq!(ui.graph(), connected);
         assert!(matches!(ui.draft().validation, Some(Ok(()))));
 
-        ui.click("Undo wire edit");
+        ui.click("Undo patch edit");
         assert_eq!(ui.draft().source, SOURCE);
         assert!(ui.draft().validation.is_none());
-        ui.click("Redo wire edit");
+        ui.click("Redo patch edit");
         assert_eq!(ui.graph(), connected);
         ui.click("Patch wires");
         ui.click("Remove gain.out → sink.in");
@@ -1112,7 +1246,7 @@ mod tests {
             ui.graph()["wires"],
             json!([{"from":"audio.source.out","to":"gain.in"}])
         );
-        ui.click("Undo wire edit");
+        ui.click("Undo patch edit");
         assert_eq!(ui.graph(), connected);
     }
 
@@ -1127,9 +1261,9 @@ mod tests {
                 {"from":"level.out", "to":"gain.amount", "future":"preserve"}
             ])
         );
-        ui.click("Undo wire edit");
+        ui.click("Undo patch edit");
         assert_eq!(ui.draft().source, source);
-        ui.click("Redo wire edit");
+        ui.click("Redo patch edit");
         assert_eq!(ui.graph()["wires"][0]["to"], "gain.amount");
     }
 

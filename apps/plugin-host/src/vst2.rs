@@ -5,7 +5,7 @@ use libloading::Library;
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
     PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
-    wire::MAX_MIDI_EVENTS,
+    SidechainInput, wire::MAX_MIDI_EVENTS,
 };
 use std::{
     cell::{Cell, UnsafeCell},
@@ -26,6 +26,7 @@ use vst::{
 
 mod editor;
 
+const MAX_INPUTS: i32 = 64;
 const MAX_PARAMETERS: i32 = 1024;
 const MAX_EVENTS: usize = 1024;
 const MAX_CHUNK: usize = 32 * 1024;
@@ -239,9 +240,18 @@ impl Effect {
         };
         let flags = unsafe { addr_of!((*raw).flags).read() };
         let category = self.category();
+        let instrument = PluginFlags::from_bits_truncate(flags).contains(PluginFlags::IS_SYNTH)
+            || category == Some("Synth");
+        let inputs = unsafe { addr_of!((*raw).numInputs).read() };
+        let outputs = unsafe { addr_of!((*raw).numOutputs).read() };
+        let sidechain = match (instrument, inputs, outputs) {
+            (false, 3, 1..=2) => Some(SidechainInput::Mono),
+            (false, 4..=MAX_INPUTS, 1..=2) => Some(SidechainInput::Stereo),
+            _ => None,
+        };
         Ok(PluginDescriptor {
-            instrument: PluginFlags::from_bits_truncate(flags).contains(PluginFlags::IS_SYNTH)
-                || category == Some("Synth"),
+            sidechain,
+            instrument,
             id: PluginId::Vst2(id),
             name: if name.is_empty() {
                 format!("VST2 {id:08x}")
@@ -309,6 +319,7 @@ pub struct Vst2Unit {
     set_parameter_fn: Option<SetParameterProc>,
     parameter_fn: Option<GetParameterProc>,
     inputs: usize,
+    planar: Vec<[f32; BLOCK_FRAMES]>,
     outputs: usize,
     chunks: bool,
     offline: bool,
@@ -349,7 +360,7 @@ impl Vst2Unit {
                 addr_of!((*raw).initialDelay).read(),
             )
         };
-        if !(0..=2).contains(&inputs)
+        if !(0..=MAX_INPUTS).contains(&inputs)
             || !(1..=2).contains(&outputs)
             || !(0..=MAX_PARAMETERS).contains(&count)
             || latency < 0
@@ -425,6 +436,7 @@ impl Vst2Unit {
             set_parameter_fn,
             parameter_fn,
             inputs: inputs as usize,
+            planar: vec![[0.0; BLOCK_FRAMES]; inputs.max(2) as usize],
             outputs: outputs as usize,
             chunks: flags.contains(PluginFlags::PROGRAM_CHUNKS),
             offline: false,
@@ -734,14 +746,7 @@ impl PluginBackend for Vst2Unit {
     fn process(
         &mut self,
         input: &AudioBlock,
-        events: &[ParameterEvent],
-    ) -> Result<AudioBlock, PluginError> {
-        self.process_with_midi(input, events, &[])
-    }
-
-    fn process_with_midi(
-        &mut self,
-        input: &AudioBlock,
+        sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {
@@ -782,7 +787,9 @@ impl PluginBackend for Vst2Unit {
                 "VST2 changed its channel layout".into(),
             ));
         }
-        let mut planar = [[0.0; BLOCK_FRAMES]; 2];
+        let planar = &mut self.planar;
+        planar[2..].fill([0.0; BLOCK_FRAMES]);
+        crate::backend::write_sidechain(&mut planar[2..], sidechain);
         for (index, &[left, right]) in input.iter().enumerate() {
             planar[0][index] = if self.inputs == 1 {
                 0.5 * left + 0.5 * right
@@ -792,7 +799,10 @@ impl PluginBackend for Vst2Unit {
             planar[1][index] = right;
         }
         let mut output = [[0.0; BLOCK_FRAMES]; 2];
-        let inputs = planar.each_ref().map(|channel| channel.as_ptr());
+        let mut inputs = [ptr::null(); MAX_INPUTS as usize];
+        for (pointer, channel) in inputs.iter_mut().zip(planar) {
+            *pointer = channel.as_ptr();
+        }
         let mut outputs = output.each_mut().map(|channel| channel.as_mut_ptr());
         let host = &self.plugin.host;
         unsafe { host.time.get().write(self.block_time()) };

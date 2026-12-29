@@ -11,7 +11,7 @@ use ndms_catalog::{Cancellation, Catalog, Error, Installed, Key, Kind, Package, 
 use ndms_mcp::{
     DownloadCatalog, DownloadEntry, DownloadOperation, DownloadRequest, DownloadResult,
     DownloadSource, DownloadStatus, HostAction, HostOutcome, HostRequest, HostRequestError,
-    McpServer,
+    McpServer, SkillSource,
 };
 use ndms_session::Stamp;
 
@@ -90,6 +90,9 @@ impl Downloads {
                 }
             }
         });
+        if self.mcp.sources.contains(&DownloadSource::Skills) {
+            ui.small("Shares the catalog listing and verified reference text from the Nota skill registry.");
+        }
         let local = self.catalog.as_ref().is_some_and(local_catalog);
         let any = !self.mcp.sources.is_empty() && self.store.is_some();
         if !any {
@@ -118,6 +121,7 @@ impl Downloads {
             // Withdraw the existing publication before the next sync can expose changed scopes.
             server.set_download_request_permissions(false, false);
             server.set_download_catalog(None);
+            server.set_skill_source(None);
         }
     }
 
@@ -140,6 +144,7 @@ impl Downloads {
             .copied()
             .filter(|source| server.has_toolset(scope(*source).0))
             .collect();
+        server.set_skill_source(None);
         let installed = &self.installed;
         let local = self.catalog.as_ref().is_some_and(local_catalog);
         let mut entries = Vec::new();
@@ -203,6 +208,13 @@ impl Downloads {
             self.mcp.install && has_installable && catalog.is_some() && self.store.is_some();
         let remove = self.mcp.remove && has_installed && catalog.is_some() && self.store.is_some();
         server.set_download_catalog(catalog);
+        if sources.contains(&DownloadSource::Skills)
+            && let Some(store) = self.store.clone()
+        {
+            server.set_skill_source(Some(SkillSource::new(move || {
+                super::official_skills(&store)
+            })));
+        }
         server.set_download_request_permissions(install, remove);
         self.mcp.published = true;
         Ok(())

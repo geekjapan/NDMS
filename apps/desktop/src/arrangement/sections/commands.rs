@@ -17,16 +17,6 @@ pub(crate) enum ArrangementCommand {
 }
 
 impl ArrangementCommand {
-    pub(crate) const ALL: [(Self, &'static str, &'static str); 7] = [
-        (Self::ToggleSections, "Toggle sections", "View"),
-        (Self::LockEnvelopes, "Lock envelopes", "Edit"),
-        (Self::ResetName, "Reset section name", "Edit"),
-        (Self::Earlier, "Move section earlier", "Edit"),
-        (Self::Later, "Move section later", "Edit"),
-        (Self::Duplicate, "Duplicate section with content", "Edit"),
-        (Self::Delete, "Delete section with content", "Edit"),
-    ];
-
     pub(crate) fn run(self, desktop: &mut Desktop, ctx: &egui::Context) {
         let Some(workspace) = &mut desktop.workspace else {
             return;

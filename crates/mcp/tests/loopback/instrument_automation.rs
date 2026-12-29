@@ -12,6 +12,30 @@ fn session(tracks: Value) -> ProjectSession {
 }
 
 #[test]
+fn display_settings_cannot_create_numeric_instrument_lanes() {
+    let mut project = session(json!([
+        {"type":1,"instrument":{"kind":18}},
+        {"type":1,"instrument":{"kind":0}}
+    ]));
+    let [twin, synth] = [0, 1].map(|index| project.track_id(index).unwrap());
+    let before = project.document().manifest().clone();
+    let stamp = project.stamp();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut project, |client| {
+        for track in [twin, synth] {
+            let reply = client.tool(
+                "add_instrument_param_automation",
+                json!({"trackId":track, "paramId":"view"}),
+                None,
+            );
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(recent(&reply), &json!(stamp));
+        }
+    });
+    assert_eq!(project.document().manifest(), &before);
+}
+
+#[test]
 fn named_lane_reuses_its_index_by_id_and_number_after_reopening() {
     let mut session = session(json!([{
         "type":1, "instrument":{"kind":7}, "automation":[{"target":1,"points":[]}]
@@ -277,7 +301,7 @@ fn only_the_direct_instrument_can_claim_a_named_parameter() {
 }
 
 #[test]
-fn protected_or_ambiguous_named_curves_are_not_replaced() {
+fn dense_named_curves_are_editable_but_protected_or_ambiguous_ones_are_not() {
     let dense: Vec<_> = (0..257)
         .map(|beat| json!({"beat":beat,"value":0.1}))
         .collect();
@@ -293,17 +317,119 @@ fn protected_or_ambiguous_named_curves_are_not_replaced() {
     let stamp = session.stamp();
     let before = session.document().manifest().clone();
     owner(&mut server, &mut session, |client| {
-        for index in 0..5 {
-            let edit = client.tool(
-                "set_automation_points",
-                json!({
-                    "trackId":track,"laneIndex":index,"points":[{"beat":0,"value":0.4,"curve":0}]
-                }),
-                None,
-            );
+        let write = |index| {
+            client.tool(
+            "set_automation_points",
+            json!({"trackId":track,"laneIndex":index,"points":[{"beat":0,"value":0.4,"curve":0}]}),
+            None,
+        )
+        };
+        for index in 1..5 {
+            let edit = write(index);
             assert_eq!(edit["result"]["isError"], true, "lane {index}");
             assert_eq!(recent(&edit), &json!(stamp));
         }
+        result(&write(0));
+        let read = client.tool(
+            "get_automation_points",
+            json!({"trackId":track,"laneIndex":0}),
+            None,
+        );
+        assert_eq!(result(&read), json!([{"beat":0,"value":0.4,"curve":0.0}]));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
     });
     assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn twin_named_endpoints_and_side_parameters_round_trip_without_duplicate_lanes() {
+    let mut s = session(json!([{"type":1,"instrument":{"kind":18}}]));
+    let track = s.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let ids = [
+        "mode",
+        "lo.a.o1wave",
+        "lo.m64.src",
+        "up.b.m64amt",
+        "arp.mode",
+    ];
+    owner(&mut server, &mut s, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let add = "add_instrument_param_automation";
+        for (i, id) in ids.iter().enumerate() {
+            let args = json!({"trackId":track, "paramId":id});
+            assert_eq!(call(add, args.clone()), i);
+            assert_eq!(call(add, args), i);
+        }
+        let lanes = call("list_automation", json!({"trackId":track}));
+        assert_eq!(lanes.as_array().unwrap().len(), ids.len());
+        for (i, index) in [0, 165, 163, 991, 16].into_iter().enumerate() {
+            assert_eq!(lanes[i]["paramIndex"], index);
+        }
+        let points = json!([{"beat":0.0,"value":0.75,"curve":0.0}]);
+        call(
+            "set_automation_points",
+            json!({"trackId":track, "laneIndex":3, "points":points}),
+        );
+        let read = || {
+            call(
+                "get_automation_points",
+                json!({"trackId":track,"laneIndex":3}),
+            )
+        };
+        assert_eq!(read(), points);
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(read(), json!([]));
+        assert_eq!(call("redo", json!({})), true);
+        assert_eq!(read(), points);
+    });
+    let lanes = &s.document().manifest()["tracks"][0]["automation"];
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(lanes[i]["pluginParamId"], *id);
+    }
+}
+
+#[test]
+fn rhythm_pad_region_and_macro_automation_use_the_same_ids_as_the_card() {
+    let mut session = session(json!([{
+        "type":1, "instrument":{"kind":12},
+        "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":36,"start":0,"length":0.25,"velocity":0.8}]}]
+    }]));
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let ids = [
+        ("v0_level", 5),
+        ("v7_reverse", 83),
+        ("glue", 84),
+        ("macro8", 92),
+    ];
+    owner(&mut server, &mut session, |client| {
+        for (i, (id, parameter)) in ids.into_iter().enumerate() {
+            let added = client.tool(
+                "add_instrument_param_automation",
+                json!({"trackId":track,"paramId":id}),
+                None,
+            );
+            assert_eq!(result(&added), i);
+            result(&client.tool(
+                "set_automation_points",
+                json!({"trackId":track,"laneIndex":i,
+                "points":[{"beat":0,"value":0.,"curve":0}]}),
+                None,
+            ));
+            let list = result(&client.tool("list_automation", json!({"trackId":track}), None));
+            assert_eq!(list[i]["paramIndex"], parameter);
+            assert_eq!(list[i]["pointCount"], 1);
+        }
+    });
+    let doc = session.document();
+    for (i, (id, _)) in ids.iter().enumerate() {
+        assert_eq!(
+            doc.manifest()["tracks"][0]["automation"][i]["pluginParamId"],
+            *id
+        );
+    }
+    let mut audio = [[1.; 2]; 512];
+    ndms_engine::Renderer::render_audition(doc, 48000, &mut audio, || false).unwrap();
+    assert!(audio.iter().flatten().all(|sample| *sample == 0.));
 }

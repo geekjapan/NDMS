@@ -2,11 +2,11 @@
 // Adapted from Nota's PitchTranscriber at ea4778c2d0b1048340542d955fdaec28642636e7.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{cmp::Ordering, collections::BinaryHeap, ops::Range};
 
-use ndms_media::Audio;
+use ndms_media::{Audio, WavReader};
 
-use crate::{AnalysisError, Input, Job, Stage, TensorRunner, dsp, zeros};
+use crate::{AnalysisError, Cancellation, Input, Job, Stage, TensorRunner, dsp, zeros};
 
 const RATE: u32 = 22_050;
 const WINDOW: usize = 43_844;
@@ -74,18 +74,50 @@ pub fn transcribe_with(
     {
         return Err(AnalysisError::Controls("pitch thresholds or key range"));
     }
+    let mono = dsp::convert(audio, RATE, |frame| [dsp::mono(frame)], job)?;
+    transcribe_blocks(
+        mono.len(),
+        |range, _| Ok(mono[range].to_vec()),
+        model,
+        controls,
+        job,
+    )
+}
+
+/// Read only the source frames needed by each batch of overlapping Basic Pitch windows.
+pub fn transcribe_wav(
+    reader: &mut WavReader,
+    region: Range<usize>,
+    model: &mut impl TensorRunner,
+    job: &mut Job<'_>,
+) -> Result<Vec<Note>, AnalysisError> {
+    let mut signal = dsp::ConvertedWav::new(reader, region, RATE)?;
+    transcribe_blocks(
+        signal.len,
+        |range, cancel| signal.read(range, |frame| [dsp::mono(frame)], cancel),
+        model,
+        PitchControls::default(),
+        job,
+    )
+}
+
+fn transcribe_blocks(
+    len: usize,
+    mut read: impl FnMut(Range<usize>, &Cancellation) -> Result<Vec<[f32; 1]>, AnalysisError>,
+    model: &mut impl TensorRunner,
+    controls: PitchControls,
+    job: &mut Job<'_>,
+) -> Result<Vec<Note>, AnalysisError> {
     let input_name = model
         .first_input_name()
         .ok_or(AnalysisError::Tensor("missing audio input"))?
         .to_owned();
-    let mono = dsp::convert(audio, RATE, |frame| [dsp::mono(frame)], job)?;
-    let total = mono.len().checked_mul(86).ok_or(AnalysisError::TooLarge)? / RATE as usize;
+    let total = len.checked_mul(86).ok_or(AnalysisError::TooLarge)? / RATE as usize;
     if total == 0 {
         job.report(Stage::Decode, 0, 0)?;
         return Ok(Vec::new());
     }
-    let windows = mono
-        .len()
+    let windows = len
         .checked_add(OVERLAP * HOP / 2)
         .ok_or(AnalysisError::TooLarge)?
         .div_ceil(STRIDE)
@@ -99,8 +131,13 @@ pub fn transcribe_with(
 
     for first in (0..windows).step_by(BATCH) {
         let batch = (windows - first).min(BATCH);
+        let margin = OVERLAP * HOP / 2;
+        let base = (first * STRIDE).saturating_sub(margin);
+        let end = ((first + batch - 1) * STRIDE + WINDOW - margin).min(len);
+        let mono = read(base..end, job.cancellation)?;
         for (offset, window) in input[..batch * WINDOW].chunks_exact_mut(WINDOW).enumerate() {
-            let start = (first + offset) as isize * STRIDE as isize - (OVERLAP * HOP / 2) as isize;
+            let start =
+                (first + offset) as isize * STRIDE as isize - margin as isize - base as isize;
             for (i, sample) in window.iter_mut().enumerate() {
                 *sample = mono
                     .get((start + i as isize) as usize)

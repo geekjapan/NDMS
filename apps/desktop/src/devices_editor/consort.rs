@@ -9,10 +9,12 @@ use super::{Card, Chain, parameters::Parameter};
 use crate::theme;
 
 mod controls;
+mod lfo_delay;
 use controls::Controls;
 mod sequence;
 #[cfg(test)]
 mod tests;
+pub(super) mod units;
 
 pub(super) const KIND: i32 = 15;
 const JACK_SCALE: f64 = 63.0;
@@ -191,6 +193,28 @@ struct Patch {
 }
 
 impl Patch {
+    fn indicator(&self, ui: &mut Ui, jacks: &[Jack]) -> bool {
+        let route = self
+            .cables
+            .iter()
+            .map(|c| c.route)
+            .find(|r| jacks.iter().any(|&jack| r.touches(jack)));
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(12., 14.), Sense::hover());
+        if let Some(route) = route {
+            ui.painter()
+                .circle_filled(rect.center(), 4., theme::color(route.color()));
+            response.on_hover_text(route.name());
+        } else {
+            ui.painter().circle_stroke(
+                rect.center(),
+                4.,
+                Stroke::new(1., theme::color(theme::MUTED)),
+            );
+            response.on_hover_text(jacks[0].description(false));
+        }
+        route.is_some()
+    }
+
     fn read(params: &[Parameter]) -> Option<Self> {
         let registration = ndms_instruments::REGISTRATIONS
             .iter()
@@ -377,7 +401,7 @@ impl Interaction {
 struct State {
     view: View,
     voicing: bool,
-    sequencer: bool,
+    panel: Panel,
     brush: sequence::Step,
     rows: [usize; 5],
     columns: [usize; 5],
@@ -390,7 +414,7 @@ impl Default for State {
         Self {
             view: View::Summary,
             voicing: false,
-            sequencer: false,
+            panel: Panel::Oscillators,
             brush: sequence::Step::Note,
             rows: [1, 2, 10, 6, 15],
             columns: [4, 9, 16, 10, 14],
@@ -398,6 +422,15 @@ impl Default for State {
             full: false,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Oscillators,
+    Filters,
+    Envelopes,
+    LfoDelay,
+    Sequencer,
 }
 
 fn voices(ui: &mut Ui, scope: &[f32]) {
@@ -467,6 +500,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     scope: &[f32],
+    spectrum: Option<(f64, &[f32])>,
 ) {
     let Some(patch) = Patch::read(params) else {
         return;
@@ -493,8 +527,12 @@ pub(super) fn show(
         }
         voices(ui, scope);
         ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut state.panel, Panel::Oscillators, "Osc · Mix");
+            ui.selectable_value(&mut state.panel, Panel::Filters, "Filters");
+            ui.selectable_value(&mut state.panel, Panel::Envelopes, "Env");
+            ui.selectable_value(&mut state.panel, Panel::LfoDelay, "LFO · Delay");
+            ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
             ui.toggle_value(&mut state.voicing, "Voice / Output");
-            ui.toggle_value(&mut state.sequencer, "Sequencer");
         });
         let mut controls = Controls {
             card,
@@ -502,13 +540,18 @@ pub(super) fn show(
             commands,
         };
         if state.voicing {
-            ui.push_id(stamp.revision, |ui| controls.voicing(ui, params, scope));
+            ui.push_id("voice-output", |ui| controls.voicing(ui, params, scope));
         }
-        if state.sequencer {
-            sequence::show(ui, &mut controls, params, &mut state, scope);
-        } else {
+        if state.panel != Panel::Sequencer {
             state.interaction.paint = None;
             state.interaction.pitch = None;
+        }
+        match state.panel {
+            Panel::Oscillators => controls.oscillators(ui, params, &patch),
+            Panel::Filters => controls.filters(ui, params, &patch, spectrum),
+            Panel::Envelopes => controls.envelopes(ui, params, scope),
+            Panel::LfoDelay => lfo_delay::show(ui, &mut controls, params, &patch),
+            Panel::Sequencer => sequence::show(ui, &mut controls, params, &mut state, scope),
         }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {

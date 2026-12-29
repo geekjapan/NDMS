@@ -331,3 +331,78 @@ fn partial_grain_load_preserves_untouched_legacy_values_and_rejects_invalid_data
         }
     }
 }
+
+#[test]
+#[ignore = "prepares and saves all 50 Grain factory sounds"]
+fn factory_grain_edits_and_undo_keep_playing_the_same_source() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut count = 0;
+    for preset in factory_catalog()
+        .iter()
+        .filter(|p| p.kind == DeviceKind::Instrument && p.builtin_kind == 10)
+    {
+        let mut session = session();
+        apply(&mut session, &preset.id);
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let original = session.document().clone();
+        let sampler = &original.manifest()["tracks"][0]["instrument"]["sampler"];
+        let mut playing = Renderer::prepare(&original, 48_000).unwrap();
+        let mut reference = Renderer::prepare(&original, 48_000).unwrap();
+        let mut full = vec![[0.; 2]; 24000];
+        let mut actual = full.clone();
+        reference.process(&mut full);
+        playing.process(&mut actual[..6000]);
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 19,
+                    value: 0.,
+                }],
+            )
+            .unwrap();
+        let muted = session.document().clone();
+        assert_eq!(
+            &muted.manifest()["tracks"][0]["instrument"]["sampler"],
+            sampler
+        );
+        let mut next = Renderer::prepare(&muted, 48_000).unwrap();
+        assert!(next.continue_routing_from(&mut playing));
+        next.continue_session_wires(&mut playing, true);
+        next.process(&mut actual[6000..9000]);
+        assert!(
+            actual[6000..9000].iter().all(|&x| x == [0.; 2]),
+            "{}",
+            preset.id
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), original.manifest());
+        let mut restored = Renderer::prepare(session.document(), 48_000).unwrap();
+        assert!(restored.continue_routing_from(&mut next));
+        restored.continue_session_wires(&mut next, true);
+        restored.process(&mut actual[9000..]);
+        assert!(actual[9000..] == full[9000..], "{}", preset.id);
+        assert!(
+            actual[9000..].iter().flatten().any(|v| v.abs() > 1e-6),
+            "{}",
+            preset.id
+        );
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), muted.manifest());
+        session.undo(session.stamp()).unwrap();
+        let path = folder.path().join(format!("grain-{count}.nota"));
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let opened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(
+            GrainSource::from_sampler(&opened.manifest()["tracks"][0]["instrument"]["sampler"]),
+            preset.grain_source
+        );
+        let mut reopened = Renderer::prepare(&opened, 48_000).unwrap();
+        reopened.process(&mut actual);
+        assert!(actual == full, "{}", preset.id);
+        count += 1;
+    }
+    assert_eq!(count, 50);
+}

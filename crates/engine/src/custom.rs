@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::EffectId;
 use ndms_custom::{Approval, Instance, Kind, Parameter, Program, ProgramDigest, SavedState};
 use ndms_effects::{ProcessContext as AudioContext, Processor};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
+use ndms_racks::{HostedEffectAddress, RackHosts, RackState};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Read;
@@ -50,6 +52,7 @@ pub struct CustomPrograms {
 
 #[derive(Clone)]
 struct Entry {
+    rack: Option<(EffectId, HostedEffectAddress)>,
     program: Program,
     samples: [Option<CustomSample>; 8],
     verified_samples: bool,
@@ -107,12 +110,102 @@ impl CustomPrograms {
         self.entries.insert(
             instance,
             Entry {
+                rack: None,
                 program,
                 samples,
                 verified_samples,
                 telemetry,
             },
         );
+        Ok(())
+    }
+
+    /// Child grants never participate in manifest-based top-level lookups.
+    pub fn register_rack_effect(
+        &mut self,
+        instance: u64,
+        owner: EffectId,
+        child: HostedEffectAddress,
+        program: Program,
+        telemetry: Arc<CustomTelemetry>,
+    ) -> Result<(), CustomError> {
+        if program.kind() != Kind::Audio
+            || self.entries.contains_key(&instance)
+            || self
+                .entries
+                .values()
+                .any(|entry| entry.rack == Some((owner, child)))
+        {
+            return Err(CustomError::Invalid(
+                "invalid or duplicate rack effect binding",
+            ));
+        }
+        self.register(instance, program, Default::default(), telemetry)?;
+        self.entries.get_mut(&instance).unwrap().rack = Some((owner, child));
+        Ok(())
+    }
+
+    pub(crate) fn prepare_rack(
+        &self,
+        owner: EffectId,
+        rack: &RackState,
+        hosts: &mut RackHosts,
+        rate: f64,
+        location: &str,
+    ) -> Result<(), crate::RenderError> {
+        for (&id, entry) in &self.entries {
+            let Some((target, address)) = entry.rack else {
+                continue;
+            };
+            if target != owner {
+                continue;
+            }
+            let rack = match address.drum {
+                Some(outer) => rack
+                    .chains
+                    .get(outer)
+                    .and_then(|c| c.instrument.payload.rack()),
+                None => Some(rack),
+            };
+            let Some(child) = rack
+                .and_then(|r| r.chains.get(address.chain))
+                .and_then(|c| c.effects.get(address.slot))
+                .filter(|child| child.kind == 28 && child.plugin_id.is_empty() && !child.bypassed)
+            else {
+                continue;
+            };
+            let Some(saved) = child
+                .payload
+                .bytes()
+                .and_then(|bytes| SavedState::from_bytes(bytes).ok())
+                .filter(|state| {
+                    state.source_fingerprint() == entry.program.source_fingerprint()
+                        && state.sample_fingerprints().is_none()
+                })
+            else {
+                continue;
+            };
+            let prepare = || -> Result<_, CustomError> {
+                let mut runtime = entry.program.prepare(rate, crate::MIX_FRAMES)?;
+                runtime.restore_state(&saved)?;
+                for (slot, value) in child
+                    .params
+                    .iter()
+                    .take(ndms_custom::MAX_PARAMETERS)
+                    .enumerate()
+                {
+                    if runtime.parameters().iter().any(|p| p.slot as usize == slot) {
+                        runtime.set_parameter(slot as u8, *value)?;
+                    }
+                }
+                Ok(self.device(id, entry, runtime, rate, crate::MIX_FRAMES))
+            };
+            let effect = prepare().map_err(|source| crate::RenderError::Custom {
+                location: location.into(),
+                source,
+            })?;
+            hosts.custom.insert(address, Box::new(effect));
+        }
         Ok(())
     }
 
@@ -156,6 +249,7 @@ impl CustomPrograms {
                     (
                         id,
                         Entry {
+                            rack: entry.rack,
                             program: entry.program.clone(),
                             samples: entry.samples.clone(),
                             verified_samples: entry.verified_samples,
@@ -178,7 +272,7 @@ impl CustomPrograms {
         let Some(id) = row[INSTANCE_FIELD].as_u64() else {
             return Ok(None);
         };
-        let Some(entry) = self.entries.get(&id) else {
+        let Some(entry) = self.entries.get(&id).filter(|entry| entry.rack.is_none()) else {
             return Ok(None);
         };
         let Some(digest) = row[DIGEST_FIELD].as_str().and_then(parse_digest) else {
@@ -217,36 +311,43 @@ impl CustomPrograms {
                 }
             }
         }
-        let wanted = runtime.saved_state();
+        // Missing slots keep their saved fingerprints. Their empty sample views
+        // yield silence while the other slots and voices continue playing.
         for (i, sample) in entry.samples.iter().enumerate() {
-            if let Some(sample) = sample {
-                if entry.verified_samples {
-                    runtime.set_verified_sample_arc(
-                        i,
-                        sample.rate,
-                        sample.channels,
-                        sample.data.clone(),
-                        sample.fingerprint,
-                    )?;
-                } else {
-                    runtime.set_verified_sample(
-                        i,
-                        sample.rate,
-                        sample.channels,
-                        &sample.data,
-                        sample.fingerprint,
-                    )?;
-                }
-            } else if wanted
-                .sample_fingerprints()
-                .is_some_and(|slots| slots[i] != [0; 32])
-            {
-                return Err(CustomError::Invalid("unresolved sample slot"));
+            let Some(sample) = sample else { continue };
+            if entry.verified_samples {
+                runtime.set_verified_sample_arc(
+                    i,
+                    sample.rate,
+                    sample.channels,
+                    sample.data.clone(),
+                    sample.fingerprint,
+                )?;
+            } else {
+                runtime.set_verified_sample(
+                    i,
+                    sample.rate,
+                    sample.channels,
+                    &sample.data,
+                    sample.fingerprint,
+                )?;
             }
         }
 
+        Ok(Some(self.device(id, entry, runtime, rate, max_block)))
+    }
+
+    fn device(
+        &self,
+        id: u64,
+        entry: &Entry,
+        runtime: Instance,
+        rate: f64,
+        max_block: usize,
+    ) -> CustomDevice {
+        let kind = entry.program.kind();
         let scratch_len = if kind == Kind::Midi { 0 } else { max_block };
-        Ok(Some(CustomDevice {
+        CustomDevice {
             id,
             realtime_deadlines: self.realtime_deadlines && kind != Kind::Midi,
             predecessor: self
@@ -263,7 +364,7 @@ impl CustomPrograms {
             seen_reset: 0,
             tap_cursors: [0; TAPS],
             last_error: false,
-        }))
+        }
     }
 }
 
@@ -289,6 +390,9 @@ pub struct CustomTelemetry {
     load: AtomicU32,
     voices: AtomicU32,
     reset: AtomicU64,
+    touched: AtomicU64,
+    touches: [AtomicU32; ndms_custom::MAX_PARAMETERS],
+    automated: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     taps: [Tap; TAPS],
 }
 
@@ -302,6 +406,9 @@ impl Default for CustomTelemetry {
             load: AtomicU32::new(0),
             voices: AtomicU32::new(0),
             reset: AtomicU64::new(0),
+            touched: AtomicU64::new(0),
+            touches: std::array::from_fn(|_| AtomicU32::new(0)),
+            automated: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             taps: std::array::from_fn(|_| Tap::default()),
         }
     }
@@ -341,6 +448,45 @@ impl Tap {
 }
 
 impl CustomTelemetry {
+    /// Replace the live touches on this grant. Offline graphs have private telemetry.
+    pub fn preview_parameters(&self, values: impl Iterator<Item = (u8, f32)>) {
+        let mut touched = 0;
+        for (slot, value) in values {
+            if let Some(target) = self.touches.get(usize::from(slot))
+                && (0.0..=1.0).contains(&value)
+            {
+                target.store(value.to_bits(), Ordering::Relaxed);
+                touched |= 1_u64 << slot;
+            }
+        }
+        self.touched.store(touched, Ordering::Release);
+    }
+
+    pub fn touched_parameter(&self, slot: u8) -> Option<f32> {
+        let value = self.touches.get(usize::from(slot))?;
+        (self.touched.load(Ordering::Acquire) & (1_u64 << slot) != 0)
+            .then(|| f32::from_bits(value.load(Ordering::Relaxed)))
+    }
+
+    pub fn automated_parameter(&self, slot: u8) -> Option<f32> {
+        let value = f32::from_bits(
+            self.automated
+                .get(usize::from(slot))?
+                .load(Ordering::Relaxed),
+        );
+        value.is_finite().then_some(value)
+    }
+
+    fn apply_touches(&self, runtime: &mut Instance, mut mask: u64, active: bool) {
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as u8;
+            let value = active
+                .then(|| f32::from_bits(self.touches[usize::from(slot)].load(Ordering::Relaxed)));
+            let _ = runtime.preview_parameter(slot, value);
+            mask &= mask - 1;
+        }
+    }
+
     pub fn read_tap(&self, tap: usize, output: &mut [f32]) -> usize {
         self.taps.get(tap).map_or(0, |tap| tap.read(output))
     }
@@ -509,7 +655,7 @@ impl CustomDevice {
         None
     }
 
-    fn parameters(&self) -> &[Parameter] {
+    pub(crate) fn parameters(&self) -> &[Parameter] {
         self.runtime.as_deref().map_or(&[], Instance::parameters)
     }
 
@@ -548,7 +694,7 @@ impl CustomDevice {
         self.telemetry.voices.store(0, Ordering::Relaxed);
     }
 
-    fn before(&mut self) -> Instant {
+    fn before(&mut self) -> (Instant, u64) {
         let requested = self.telemetry.reset.load(Ordering::Relaxed);
         if requested != self.seen_reset {
             self.seen_reset = requested;
@@ -556,7 +702,29 @@ impl CustomDevice {
                 runtime.reset();
             }
         }
-        Instant::now()
+        let touched = self.telemetry.touched.load(Ordering::Acquire);
+        if touched != 0
+            && let Some(runtime) = &mut self.runtime
+        {
+            self.telemetry.apply_touches(runtime, touched, true);
+        }
+        (Instant::now(), touched)
+    }
+
+    fn finish_block(
+        &mut self,
+        (started, touched): (Instant, u64),
+        result: &Result<(), ndms_custom::Error>,
+        frames: usize,
+        beat: f64,
+    ) {
+        let elapsed = started.elapsed();
+        if touched != 0
+            && let Some(runtime) = &mut self.runtime
+        {
+            self.telemetry.apply_touches(runtime, touched, false);
+        }
+        self.after(elapsed, result, frames, beat);
     }
 
     fn after(
@@ -627,7 +795,7 @@ impl CustomDevice {
             0
         };
         self.telemetry.voices.store(voices, Ordering::Relaxed);
-        self.after(started.elapsed(), &result, frames.len(), context.beat);
+        self.finish_block(started, &result, frames.len(), context.beat);
         result.map_err(Into::into)
     }
 
@@ -655,7 +823,7 @@ impl CustomDevice {
             .as_mut()
             .ok_or(ndms_custom::Error::Unapproved)?
             .process_midi_with_track_panic(frames, events, context, track_panic, emit);
-        self.after(started.elapsed(), &result, frames, context.beat);
+        self.finish_block(started, &result, frames, context.beat);
         result.map_err(Into::into)
     }
 
@@ -740,6 +908,18 @@ impl CustomDevice {
     }
 }
 
+impl ndms_racks::CustomEffect for CustomDevice {
+    fn same_grant(&self, previous: &dyn ndms_racks::CustomEffect) -> bool {
+        (previous as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|old| self.has_same_grant(old))
+    }
+
+    fn faulted(&self) -> bool {
+        self.faulted()
+    }
+}
+
 impl Processor for CustomDevice {
     fn process(&mut self, frames: &mut [[f32; 2]], context: AudioContext<'_>) {
         let started = self.before();
@@ -752,7 +932,7 @@ impl Processor for CustomDevice {
         let result = self.render_with_fade(frames, Kind::Audio, |runtime, output, _| {
             runtime.process_audio(output, None, context)
         });
-        self.after(started.elapsed(), &result, frames.len(), context.beat);
+        self.finish_block(started, &result, frames.len(), context.beat);
     }
 
     fn reset(&mut self) {
@@ -781,8 +961,10 @@ impl Processor for CustomDevice {
     fn set_parameter(&mut self, index: u32, value: f32) {
         if let Ok(index) = u8::try_from(index)
             && let Some(runtime) = &mut self.runtime
+            && runtime.set_parameter(index, value).is_ok()
         {
-            let _ = runtime.set_parameter(index, value);
+            self.telemetry.automated[usize::from(index)]
+                .store(value.clamp(0., 1.).to_bits(), Ordering::Relaxed);
         }
     }
 

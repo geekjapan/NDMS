@@ -20,6 +20,8 @@ use crate::{
     files,
 };
 
+pub(crate) mod rack_sample;
+pub(crate) mod rhythm;
 mod strata;
 pub(super) use strata::Capture;
 
@@ -27,6 +29,11 @@ pub(super) struct Job {
     storing_loop: bool,
     rack_sampler: Option<PreparedSampleTarget>,
     result: Receiver<Result<Completed, String>>,
+}
+
+enum SampleInput {
+    Clip(ndms_session::ClipId),
+    File(PathBuf),
 }
 
 enum Completed {
@@ -62,13 +69,16 @@ impl EffectTarget {
     }
 }
 
-fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
+fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
     let input = ndms_import::decode_preview(path, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
         .map_err(|error| error.to_string())?;
-    let asset = PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
-        .map_err(|error| error.to_string())?;
+    PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
+        .map_err(|error| error.to_string())
+}
+
+fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
     assignment
-        .prepare(asset)
+        .prepare(decode_sample(path)?)
         .map(|(edit, _)| edit)
         .map_err(|error| error.to_string())
 }
@@ -251,10 +261,12 @@ impl Desktop {
         Ok(())
     }
 
-    fn begin_clip_sample(
+    fn begin_sample_drop(
         &mut self,
         ctx: &Context,
-        drop: crate::browser::ClipSampleDrop,
+        stamp: Stamp,
+        target: PreparedSampleTarget,
+        input: SampleInput,
     ) -> Result<(), String> {
         self.check_card_file_edit()?;
         if self.card_job.is_some() || self.strata_capture.is_some() {
@@ -265,34 +277,47 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
-        let stamp = drop.source.stamp;
-        let rack_sampler = if matches!(drop.target, PreparedSampleTarget::RackSamplerPopup { .. }) {
+        let rack_sampler = if matches!(target, PreparedSampleTarget::RackSamplerPopup { .. }) {
             if !self
                 .device_editor
-                .matches_rack_sampler_popup(session, &drop.target)
+                .matches_rack_sampler_popup(session, &target)
             {
                 return Err("The rack Sampler changed. Select it again.".into());
             }
-            Some(drop.target.clone())
+            Some(target.clone())
         } else {
             None
         };
-        let prepare = session
-            .prepare_clip_sample(stamp, drop.source.clip, drop.target)
-            .map_err(|error| error.to_string())?;
+        let prepare: Box<dyn FnOnce() -> Result<EditPreview, String> + Send> = match input {
+            SampleInput::Clip(clip) => {
+                let prepare = session
+                    .prepare_clip_sample(stamp, clip, target)
+                    .map_err(|error| error.to_string())?;
+                Box::new(move || prepare().map_err(|error| error.to_string()))
+            }
+            SampleInput::File(path) => {
+                if self.browser.importing_audio() {
+                    return Err("Another audio file is still being processed.".into());
+                }
+                let assignment = session
+                    .prepare_sample_assignment(stamp, target, 60, "Sample 1")
+                    .map_err(|error| error.to_string())?;
+                Box::new(move || load_sample(assignment, &path))
+            }
+        };
         self.start_card_job(ctx, false, move || {
-            let edit = prepare().map_err(|error| error.to_string())?;
+            let edit = prepare()?;
             Ok(Completed::Edit {
                 expected: stamp,
                 applied_to: None,
-                label: "clip sample",
+                label: "sample",
                 edit: Box::new(edit),
             })
         })?;
         if let Some(job) = &mut self.card_job {
             job.rack_sampler = rack_sampler;
         }
-        self.status("Preparing the clip sample…");
+        self.status("Preparing the sample…");
         Ok(())
     }
 
@@ -351,11 +376,27 @@ impl Desktop {
             if kind == 15 {
                 return self.strata_action(ctx, &target, track, *action);
             }
-            return self
-                .playback
+            self.playback
                 .submit_card_action(session, track, target.slot, kind, *action)
-                .map(|_| ())
-                .map_err(str::to_owned);
+                .map_err(str::to_owned)?;
+            // Queue the meter reset against the current graph before editing Gain changes its stamp.
+            if (kind, action.id) == (4, 1) {
+                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
+                if row["params"][0].as_f64().unwrap_or_default() == 0.0 {
+                    return Ok(());
+                }
+                self.edit_device_commands(
+                    ctx,
+                    Some(target.stamp),
+                    &[ndms_session::Command::SetDeviceParameter {
+                        device: target.device,
+                        index: 0,
+                        value: 0.0,
+                    }],
+                    true,
+                );
+            }
+            return Ok(());
         }
         if self.card_job.is_some() || self.strata_capture.is_some() {
             return Err("Another device file is still being processed.".into());
@@ -442,10 +483,29 @@ impl Desktop {
     }
 
     pub(super) fn tick_card_job(&mut self, ctx: &Context) {
+        if let Err(error) = self.begin_rhythm_sample(ctx, rhythm::choose) {
+            self.error("Could not load the Rhythm sample", error);
+        }
+        if let Some(drop) = rack_sample::RackSample::take(ctx)
+            && let Err(error) = self.begin_rack_sample(ctx, drop)
+        {
+            self.error("Could not load the rack sample", error);
+        }
         if let Some(drop) = crate::browser::ClipSampleDrop::take(ctx)
-            && let Err(error) = self.begin_clip_sample(ctx, drop)
+            && let Err(error) = self.begin_sample_drop(
+                ctx,
+                drop.source.stamp,
+                drop.target,
+                SampleInput::Clip(drop.source.clip),
+            )
         {
             self.error("Could not use the clip as a sample", error);
+        }
+        if let Some(drop) = devices_editor::SamplerFileDrop::take(ctx)
+            && let Err(error) =
+                self.begin_sample_drop(ctx, drop.stamp, drop.target, SampleInput::File(drop.path))
+        {
+            self.error("Could not load the Sampler file", error);
         }
         if let Some(drop) = crate::browser::kit_samples::Drop::take(ctx)
             && let Err(error) = self.begin_factory_sample(ctx, drop)

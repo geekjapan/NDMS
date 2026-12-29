@@ -5,16 +5,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::{Arc, LazyLock};
 
-use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, vec2};
+use eframe::egui::{self, Ui};
 use ndms_scripts::{
     CallableTool, Fingerprint, MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ParameterKind,
-    ToolDeclaration, ToolPatchPorts, preview_tool_patch_with_tools, tool_patch_block_kinds,
-    tool_patch_ports, tool_patch_value_wire_error,
+    PatchValueKind, ToolDeclaration, ToolPatchPorts, preview_tool_patch_with_tools,
+    tool_patch_block_kinds, tool_patch_ports,
 };
 use ndms_session::ProjectSession;
 use serde_json::{Value, json};
 
 use crate::theme;
+
+mod board;
+mod input;
+use input::Input;
 
 const HISTORY_LIMIT: usize = 32;
 
@@ -30,6 +34,31 @@ static BLOCK_KINDS: LazyLock<Vec<String>> = LazyLock::new(|| {
     kinds
 });
 
+// Names that differ from the searchable type suffix in Nota's tool palette.
+fn palette_title(kind: &str) -> &str {
+    match kind {
+        "event.run" => "On run",
+        "event.transportStart" => "On transport start",
+        "event.transportStop" => "On transport stop",
+        "event.bar" => "On bar start",
+        "event.beat" => "On beat",
+        "event.section" => "On section start",
+        "event.tempo" => "On tempo change",
+        "event.macro" => "On macro change",
+        "event.param" => "On parameter change",
+        "event.midiNote" => "On note in",
+        "event.midiCc" => "On CC in",
+        "event.selection" => "On selection change",
+        "event.clipLaunch" => "On clip launch",
+        "event.sceneLaunch" => "On scene launch",
+        "value.yesNo" => "Yes or no",
+        "value.param" => "Tool parameter",
+        "value.get" => "Get field",
+        "list.get" => "Item",
+        _ => kind,
+    }
+}
+
 const USER_TOOL_PORTS: ToolPatchPorts = ToolPatchPorts {
     event_input: true,
     event_outputs: &["done"],
@@ -42,7 +71,12 @@ fn block_ports<'a>(
     kind: &str,
     tools: &'a [Arc<CallableTool>],
 ) -> Option<(ToolPatchPorts, Vec<&'a str>)> {
-    if let Some(schema) = tool_patch_ports(kind) {
+    if let Some(mut schema) = tool_patch_ports(kind) {
+        // Nota authors a literal path. The compiler still reads older wired paths.
+        if kind == "value.get" {
+            schema.value_inputs = &["from"];
+            schema.inline_fields = &["path"];
+        }
         return Some((schema, schema.value_inputs.to_vec()));
     }
     let params = user_tool_declaration(kind, tools)?
@@ -64,7 +98,7 @@ fn user_tool_declaration<'a>(
         .find(|declaration| declaration.mcp_name() == name)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WireKind {
     Event,
     Value,
@@ -87,11 +121,15 @@ pub(super) struct Editor {
     pub(super) raw: bool,
     pub(super) edited: bool,
     palette: String,
+    search: String,
+    board: board::Board,
     selected: Option<String>,
     output: Option<(String, &'static str)>,
     field: Option<(String, String)>,
+    pub(super) failed: Option<String>,
     error: Option<&'static str>,
     preview: Option<Result<String, String>>,
+    show_script: bool,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
     focus_area: Option<egui::Id>,
@@ -125,6 +163,12 @@ impl Graph {
             .ok_or("Expected a list of wires.")?;
         if blocks.len() > MAX_TOOL_PATCH_BLOCKS || wires.len() > MAX_TOOL_PATCH_WIRES {
             return Err("Patch exceeds its block or wire limit.");
+        }
+        if data
+            .get("layout")
+            .is_some_and(|layout| !layout.is_object() && !layout.is_null())
+        {
+            return Err("Expected a layout object.");
         }
         let mut ids = HashSet::new();
         if blocks.iter().any(|block| {
@@ -175,7 +219,7 @@ impl Graph {
             })
     }
 
-    fn add(&mut self, kind: &str) -> Result<String, &'static str> {
+    fn add(&mut self, kind: &str, tools: &[Arc<CallableTool>]) -> Result<String, &'static str> {
         if self.blocks().len() >= MAX_TOOL_PATCH_BLOCKS {
             return Err("Patch exceeds its block limit.");
         }
@@ -184,8 +228,10 @@ impl Graph {
         }
         let id = (1..=MAX_TOOL_PATCH_BLOCKS)
             .map(|number| format!("block{number}"))
-            .find(|id| self.block(id).is_none())
-            .expect("fewer blocks than available IDs");
+            .find(|id| self.block(id).is_none() && self.0["layout"].get(id).is_none())
+            .ok_or("No free block ID.")?;
+        let position = self.free_position(kind, tools);
+        self.place(&id, position);
         self.0["blocks"]
             .as_array_mut()
             .expect("checked blocks")
@@ -234,14 +280,9 @@ impl Graph {
             );
         }
         if kind == WireKind::Value
-            && let Some(tool) = user_tool_declaration(to_kind, tools)
-            && let Some(reason) = tool_patch_value_wire_error(
-                from_kind,
-                from.1,
-                source["params"].as_object(),
-                to.1,
-                tool,
-            )
+            && let Some(reason) = Input::new(self.block(to.0).expect("checked input"), to.1, tools)
+                .kind
+                .wire_error(from_kind, from.1, source["params"].as_object())
         {
             return Err(reason);
         }
@@ -307,21 +348,35 @@ fn endpoints(wire: &Value) -> Option<(Endpoint<'_>, Endpoint<'_>)> {
 
 impl Editor {
     pub(super) fn source_changed(&mut self) {
+        self.board = board::Board::default();
         self.undo.clear();
         self.redo.clear();
         self.reset_transient();
     }
 
+    pub(super) fn mark_failed(&mut self, id: String) {
+        self.selected = Some(id.clone());
+        self.failed = Some(id);
+        self.board.reveal = true;
+        self.field = None;
+        self.output = None;
+    }
+
     pub(super) fn tools_changed(&mut self) {
+        self.failed = None;
         self.preview = None;
+        self.show_script = false;
     }
 
     fn reset_transient(&mut self) {
+        self.board.moving = None;
         self.selected = None;
         self.output = None;
         self.field = None;
         self.error = None;
+        self.failed = None;
         self.preview = None;
+        self.show_script = false;
     }
 
     fn step(&mut self, source: &mut String, redo: bool) {
@@ -450,6 +505,9 @@ impl Editor {
                 }
             }
         });
+        if let Some(id) = &self.failed {
+            ui.colored_label(theme::DANGER, format!("Failed block {id}"));
+        }
         let mut graph = match Graph::parse(source, name) {
             Ok(graph) => graph,
             Err(error) => {
@@ -466,23 +524,53 @@ impl Editor {
                 .iter()
                 .map(|t| t.declaration().mcp_name().replacen("user_", "user.", 1))
                 .collect();
-            if self.palette.is_empty()
-                || (self.palette.starts_with("user.") && !users.contains(&self.palette))
-            {
-                self.palette.clone_from(&BLOCK_KINDS[0]);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Find a block")
+                    .desired_width(120.),
+            );
+            let query = self.search.trim().to_lowercase().replace([' ', '_'], "");
+            let matches: Vec<_> = BLOCK_KINDS
+                .iter()
+                .chain(&users)
+                .filter(|kind| {
+                    query.is_empty()
+                        || kind.to_lowercase().replace('_', "").contains(&query)
+                        || palette_title(kind)
+                            .to_lowercase()
+                            .replace(' ', "")
+                            .contains(&query)
+                })
+                .collect();
+            if !matches.contains(&&self.palette) {
+                self.palette = matches
+                    .first()
+                    .map_or_else(String::new, |kind| (*kind).clone());
             }
             egui::ComboBox::from_id_salt("tool-patch-block-kind")
-                .selected_text(&self.palette)
+                .selected_text(if matches.is_empty() {
+                    "No matches"
+                } else {
+                    palette_title(&self.palette)
+                })
                 .show_ui(ui, |ui| {
-                    for kind in BLOCK_KINDS.iter().chain(&users) {
-                        if ui.selectable_label(&self.palette == kind, kind).clicked() {
+                    for kind in &matches {
+                        if ui
+                            .selectable_label(&self.palette == *kind, palette_title(kind))
+                            .on_hover_text(kind.as_str())
+                            .clicked()
+                        {
                             self.palette.clone_from(kind);
                         }
                     }
                 });
-            if ui.button("Add block").clicked() {
-                match graph.add(&self.palette) {
+            if ui
+                .add_enabled(!matches.is_empty(), egui::Button::new("Add block"))
+                .clicked()
+            {
+                match graph.add(&self.palette, tools) {
                     Ok(id) => {
+                        self.board.reveal = true;
                         self.selected = Some(id);
                         self.field = None;
                         changed = true;
@@ -506,7 +594,7 @@ impl Editor {
         {
             self.output = None;
         }
-        self.board(ui, &graph);
+        changed |= self.board(ui, &mut graph, tools);
         if let Some(id) = self.selected.clone() {
             changed |= self.inspector(ui, &mut graph, &id, session, tools);
         }
@@ -536,7 +624,9 @@ impl Editor {
         }
         if changed {
             let next = serde_json::to_string_pretty(&graph.0).expect("patch JSON");
-            if Fingerprint::of(&next).is_ok() {
+            if next == *source {
+                self.error = None;
+            } else if Fingerprint::of(&next).is_ok() {
                 if self.undo.len() == HISTORY_LIMIT {
                     self.undo.pop_front();
                 }
@@ -546,7 +636,9 @@ impl Editor {
                 });
                 self.redo.clear();
                 self.error = None;
+                self.failed = None;
                 self.preview = None;
+                self.show_script = false;
             } else {
                 self.error = Some("Edited patch exceeds its source size limit.");
             }
@@ -555,82 +647,47 @@ impl Editor {
             ui.colored_label(theme::DANGER, error);
         }
         if ui.button("Show as script").clicked() {
+            self.show_script = true;
+        }
+        if self.preview.is_none() && (!source.is_empty() || self.show_script) {
             self.preview = Some(
                 preview_tool_patch_with_tools(source, tools).map_err(|error| error.to_string()),
             );
         }
         match &self.preview {
-            Some(Ok(script)) => {
-                egui::ScrollArea::vertical()
+            Some(Ok(script)) if self.show_script => {
+                egui::ScrollArea::both()
                     .id_salt("tool-patch-preview")
                     .max_height(160.0)
-                    .show(ui, |ui| ui.code(script));
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(script).monospace())
+                                .selectable(true)
+                                .extend(),
+                        )
+                    });
             }
             Some(Err(error)) => {
                 ui.colored_label(theme::DANGER, super::super::display_source(error));
             }
-            None => {}
+            _ => {}
         }
     }
 
-    fn board(&mut self, ui: &mut Ui, graph: &Graph) {
-        let columns = ((ui.available_width() / 190.0) as usize).clamp(1, 4);
-        egui::ScrollArea::vertical()
-            .id_salt("tool-patch-board")
-            .max_height(180.0)
-            .show(ui, |ui| {
-                let mut rects = HashMap::new();
-                let wires = ui.painter().add(Shape::Noop);
-                egui::Grid::new("tool-patch-blocks")
-                    .spacing(vec2(25.0, 16.0))
-                    .show(ui, |ui| {
-                        for (index, block) in graph.blocks().iter().enumerate() {
-                            let id = block["id"].as_str().expect("checked block ID");
-                            let kind = block["type"].as_str().expect("checked block type");
-                            let selected = self.selected.as_deref() == Some(id);
-                            let card = ui
-                                .push_id(id, |ui| {
-                                    ui.add_sized(
-                                        [155.0, 32.0],
-                                        egui::Button::selectable(selected, format!("{id}\n{kind}")),
-                                    )
-                                })
-                                .inner;
-                            let card = card.on_hover_text(format!("{id} · {kind}"));
-                            if card.clicked() && !selected {
-                                self.selected = Some(id.to_owned());
-                                self.field = None;
-                            }
-                            rects.insert(id, card.rect);
-                            if index % columns == columns - 1 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                let mut shapes = Vec::new();
-                for (from, to, kind) in graph.connections() {
-                    let (Some(from), Some(to_box)) = (rects.get(from.0), rects.get(to.0)) else {
-                        continue;
-                    };
-                    let event = kind == Some(WireKind::Event);
-                    let offset = vec2(0.0, if event { -3.0 } else { 3.0 });
-                    let points = wire_points(from.translate(offset), to_box.translate(offset));
-                    if event {
-                        shapes.extend(Shape::dashed_line(
-                            &points,
-                            Stroke::new(1.5, theme::GREEN),
-                            4.0,
-                            3.0,
-                        ));
-                    } else {
-                        shapes.push(Shape::line(
-                            points.to_vec(),
-                            Stroke::new(1.5, Color32::LIGHT_BLUE),
-                        ));
-                    }
+    fn field_text(block: &Value, field: &str, tools: &[Arc<CallableTool>]) -> (String, String) {
+        let value = block["params"]
+            .get(field)
+            .map(|value| {
+                if Input::new(block, field, tools).kind == PatchValueKind::Text
+                    && let Some(text) = value.as_str()
+                {
+                    text.to_owned()
+                } else {
+                    value.to_string()
                 }
-                ui.painter().set(wires, Shape::Vec(shapes));
-            });
+            })
+            .unwrap_or_default();
+        (field.to_owned(), value)
     }
 
     fn inspector(
@@ -731,26 +788,33 @@ impl Editor {
                     )
                     .clicked()
                 {
-                    let value = block["params"]
-                        .get(*field)
-                        .map(Value::to_string)
-                        .unwrap_or_default();
-                    self.field = Some(((*field).to_owned(), value));
+                    self.field = Some(Self::field_text(block, field, tools));
                 }
             }
         });
         let mut update = None;
         if let Some((field, text)) = &mut self.field {
-            if let Some(value) = select_value(ui, session, tools, block, field) {
+            let input = Input::new(block, field, tools);
+            if let Some(value) = input.select(ui, session, block, field) {
                 update = Some((field.clone(), Some(value)));
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{field} (JSON value)"));
-                ui.add(egui::TextEdit::singleline(text).char_limit(32 * 1024));
-                if ui.button("Apply value").clicked() {
-                    match serde_json::from_str(text) {
-                        Ok(value) => update = Some((field.clone(), Some(value))),
-                        Err(_) => self.error = Some("Enter a JSON value, using quotes for text."),
+                ui.label(field.as_str());
+                if input.choices.is_empty() && input.kind != PatchValueKind::Bool {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .id_salt((id, field.as_str()))
+                            .hint_text(input.hint())
+                            .desired_width(135.)
+                            .char_limit(32 * 1024),
+                    );
+                    if ui.button("Apply value").clicked()
+                        || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        match input.parse(text) {
+                            Ok(value) => update = Some((field.clone(), Some(value))),
+                            Err(reason) => self.error = Some(reason),
+                        }
                     }
                 }
                 if ui.button("Clear value").clicked() {
@@ -765,113 +829,6 @@ impl Editor {
         }
         false
     }
-}
-
-fn select_value(
-    ui: &mut Ui,
-    session: &ProjectSession,
-    tools: &[Arc<CallableTool>],
-    block: &Value,
-    field: &str,
-) -> Option<Value> {
-    let kind = block["type"].as_str()?;
-    let current = &block["params"][field];
-    let parameter = user_tool_declaration(kind, tools).and_then(|tool| tool.params.get(field));
-    let parameter_kind = parameter.map(|p| p.kind);
-    let track = parameter_kind == Some(ParameterKind::Track)
-        || (kind == "value.track" && field == "value")
-        || ((kind.starts_with("event.") || kind.starts_with("op."))
-            && matches!(field, "trackId" | "track"));
-    if track {
-        let tracks = session.document().manifest()["tracks"].as_array()?;
-        let mut selected = None;
-        egui::ScrollArea::vertical()
-            .max_height(110.0)
-            .id_salt("patch-track")
-            .show_rows(
-                ui,
-                ui.spacing().interact_size.y,
-                tracks.len(),
-                |ui, range| {
-                    for index in range {
-                        let Some(id) = session
-                            .track_id(index)
-                            .and_then(|id| u32::try_from(u64::from(id)).ok())
-                        else {
-                            continue;
-                        };
-                        let name = tracks[index]["name"].as_str().unwrap_or_default();
-                        if ui
-                            .selectable_label(current == id, format!("{id} · {name}"))
-                            .clicked()
-                        {
-                            selected = Some(json!(id));
-                        }
-                    }
-                },
-            );
-        return selected;
-    }
-
-    let definition = kind
-        .strip_prefix("op.")
-        .and_then(|name| ndms_mcp::Toolsets::default().definition(name));
-    let schema = definition
-        .as_ref()
-        .map(|tool| &tool["inputSchema"]["properties"][field]);
-    let boolean = schema.is_some_and(|property| {
-        let kind = &property["type"];
-        kind == "boolean"
-            || kind
-                .as_array()
-                .is_some_and(|types| types.iter().any(|t| t == "boolean"))
-    }) || parameter_kind == Some(ParameterKind::Bool)
-        || (kind == "value.yesNo" && field == "value")
-        || (kind == "value.param" && field == "default" && block["params"]["kind"] == "yesNo")
-        || (matches!(kind, "logic.and" | "logic.or" | "logic.not") && matches!(field, "a" | "b"));
-    let choices: &[&str] = match (kind, field) {
-        ("logic.math", "op") => &["+", "−", "×", "÷", "mod", "min", "max", "power"],
-        ("logic.compare", "op") => &["=", "≠", "<", "≤", ">", "≥"],
-        ("logic.if", "op") => &["is yes", "=", "≠", "<", "≤", ">", "≥"],
-        ("value.param", "kind") => &["number", "int", "yesNo", "text", "track"],
-        (event, "onStop") if event.starts_with("event.") => &["restore", "keep"],
-        _ => &[],
-    };
-    let options = parameter
-        .and_then(|p| p.options.as_deref())
-        .unwrap_or_default();
-    let variants = schema.and_then(|p| p["enum"].as_array());
-    if !boolean && choices.is_empty() && options.is_empty() && variants.is_none() {
-        return None;
-    }
-    ui.horizontal_wrapped(|ui| {
-        let mut selected = None;
-        if boolean {
-            for (label, value) in [("Yes", true), ("No", false)] {
-                if ui.selectable_label(current == value, label).clicked() {
-                    selected = Some(json!(value));
-                }
-            }
-        }
-        for choice in choices
-            .iter()
-            .copied()
-            .chain(options.iter().map(String::as_str))
-            .chain(variants.into_iter().flatten().filter_map(Value::as_str))
-        {
-            if ui.selectable_label(current == choice, choice).clicked() {
-                selected = Some(json!(choice));
-            }
-        }
-        selected
-    })
-    .inner
-}
-
-fn wire_points(from: Rect, to: Rect) -> [Pos2; 4] {
-    let start = from.right_center();
-    let end = to.left_center();
-    [start, start + vec2(10.0, 0.0), end - vec2(10.0, 0.0), end]
 }
 
 #[cfg(test)]
@@ -914,8 +871,8 @@ mod tests {
         let tools = [host.callable_tool(&session, &review, &declaration).unwrap()];
 
         let mut graph = Graph::parse("", "Synthetic").unwrap();
-        let text = graph.add("value.text").unwrap();
-        let callable = graph.add("user.measure").unwrap();
+        let text = graph.add("value.text", &[]).unwrap();
+        let callable = graph.add("user.measure", &tools).unwrap();
         assert!(
             graph
                 .connect(
@@ -927,7 +884,7 @@ mod tests {
                 .is_err()
         );
         assert!(graph.wires().is_empty());
-        let number = graph.add("value.number").unwrap();
+        let number = graph.add("value.number", &[]).unwrap();
         graph
             .connect(
                 (&number, "out"),
@@ -937,7 +894,7 @@ mod tests {
             )
             .unwrap();
 
-        let another_call = graph.add("user.measure").unwrap();
+        let another_call = graph.add("user.measure", &tools).unwrap();
         graph
             .connect(
                 (&callable, "result"),
@@ -969,12 +926,12 @@ mod tests {
     #[test]
     fn editing_graph_rejects_duplicate_and_cyclic_wires_and_removes_incident_connections() {
         let mut graph = Graph::parse("", "Synthetic").unwrap();
-        let run = graph.add("event.run").unwrap();
-        let first = graph.add("logic.print").unwrap();
-        let last = graph.add("logic.print").unwrap();
+        let run = graph.add("event.run", &[]).unwrap();
+        let first = graph.add("logic.print", &[]).unwrap();
+        let last = graph.add("logic.print", &[]).unwrap();
         graph.set_field(&first, "value", Some(json!("first")));
         graph.set_field(&last, "value", Some(json!("last")));
-        assert!(graph.add("event.run").is_err());
+        assert!(graph.add("event.run", &[]).is_err());
         graph
             .connect((&run, "fired"), (&first, "run"), WireKind::Event, &[])
             .unwrap();

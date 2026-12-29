@@ -72,6 +72,10 @@ impl Pending {
             } => Ok(DeviceActionReadback::State { live }),
             SessionOutcome::DeviceAction {
                 live,
+                result: BuiltinDeviceOutcome::UtilityGain(gain),
+            } => Ok(DeviceActionReadback::UtilityGain { live, gain }),
+            SessionOutcome::DeviceAction {
+                live,
                 result: BuiltinDeviceOutcome::LevelMeasurement(measurement),
             } => Ok(DeviceActionReadback::Level { live, measurement }),
             SessionOutcome::DeviceAction {

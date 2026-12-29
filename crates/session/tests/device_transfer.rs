@@ -733,8 +733,6 @@ fn arp_transfer_refuses_controls_that_need_processor_validation() {
     for (kind, parameter) in [
         (4, 15),
         (1, 7),
-        (10, 8),
-        (10, 9),
         (13, 135),
         (14, 5),
         (14, 7),
@@ -808,6 +806,8 @@ fn arp_transfer_validates_eq_and_shutter_modes_and_allows_chamber_ir_controls() 
         (19, 16, 24, Some(json!(0.5)), false),
         (19, 16, 24, Some(json!(2.0)), false),
         (19, 16, 24, Some(Value::Null), false),
+        (10, 8, 9, Some(json!(1.0)), true),
+        (10, 9, 8, Some(json!(1.0)), true),
         (20, 6, 0, None, true),
         (20, 7, 0, None, true),
         (20, 8, 0, None, true),

@@ -669,7 +669,7 @@ fn midi_script_read_snapshot_refuses_oversized_clips_without_truncating_notes() 
     let doc = ProjectDocument::new();
     let mut manifest = doc.manifest().clone();
     let note = json!({"pitch":52,"start":0.5,"length":0.25,"velocity":0.5});
-    let oversized = vec![note.clone(); 513];
+    let oversized = vec![note.clone(); 4097];
     manifest["tracks"] = json!([{"type":1, "midiClips":[
         {"startBeat":0,"lengthBeats":4,"notes":[note]},
         {"startBeat":8,"lengthBeats":4,"notes":oversized}
@@ -844,7 +844,7 @@ fn script_controller_validation_rolls_back_the_whole_batch() {
         "{ctl:'sustain',points:[{beat:NaN,value:1}]}",
         "{ctl:'sustain',points:(()=>{ const p=[]; p.push(p); return p; })()}",
         "{ctl:'sustain',points:[{beat:0,value:1,curve:0.5}]}",
-        "{ctl:'sustain',points:Array.from({length:60},(_,beat)=>({beat,value:1}))}",
+        "{ctl:'sustain',points:Array.from({length:4097},(_,beat)=>({beat,value:1}))}",
         "{ctl:'sustain',points:[],clipIndex:9}",
         "{ctl:'sustain',points:[],trackId:tracks[1].id}",
     ] {
@@ -906,7 +906,7 @@ fn script_controller_snapshot_rejects_an_oversized_clip_without_returning_a_part
     let doc = ProjectDocument::new();
     let mut manifest = doc.manifest().clone();
     manifest["tracks"] = json!([{"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4,
-        "controllers":[{"ctl":1,"beats":(0..600).collect::<Vec<_>>(),"values":vec![0.5;600]}]
+        "controllers":[{"ctl":1,"beats":(0..4097).collect::<Vec<_>>(),"values":vec![0.5;4097]}]
     }]}]);
     let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
     let read = r#"
@@ -1178,4 +1178,47 @@ fn script_transport_reads_dispatch_state_and_staged_changes() {
     );
     assert_eq!(result["transport"]["bpm"], 129.0);
     assert_eq!(result["transport"]["loopRecordReplace"], false);
+}
+
+#[test]
+fn f2310_editor_diagnostics_are_inert_and_keep_logs_but_never_staged_edits() {
+    let host = host();
+    let session = session();
+    let before = session.stamp();
+    let cancel = Cancellation::default();
+    let source = "log('before');\r\nnota.set_tempo({bpm:153});\r\nthrow Error('stopped');";
+    let checked = host
+        .check_javascript_with_source_diagnostics(source.into(), &cancel)
+        .unwrap();
+    assert_eq!(checked.into_source(), source);
+    let invalid = "// syntax\r\nconst = 1;";
+    let Err(ScriptError::Source(syntax)) =
+        host.check_javascript_with_source_diagnostics(invalid.into(), &cancel)
+    else {
+        panic!("expected location")
+    };
+    assert_eq!(syntax.line.get(), 2);
+    assert!(syntax.log.is_empty());
+    assert!(matches!(
+        host.check_javascript(invalid.into(), &cancel),
+        Err(ScriptError::Rejected(_))
+    ));
+    assert!(matches!(
+        host.prepare(&session, source, json!({})),
+        Err(ScriptError::Unapproved(_))
+    ));
+    host.approve(Fingerprint::of(source).unwrap());
+    let prepare = || host.prepare(&session, source, json!({})).unwrap();
+    let Err(ScriptError::Source(error)) = host.execute_with_source_diagnostics(prepare(), &cancel)
+    else {
+        panic!("expected runtime diagnostic")
+    };
+    assert_eq!(error.line.get(), 3);
+    assert_eq!(error.log, ["before"]);
+    assert_eq!(error.message, "stopped");
+    assert!(
+        matches!(host.execute(prepare(),&cancel),Err(ScriptError::Rejected(message)) if message=="stopped")
+    );
+    assert_eq!(session.stamp(), before);
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 120.);
 }

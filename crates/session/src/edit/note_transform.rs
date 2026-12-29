@@ -192,3 +192,117 @@ pub(super) fn stretch_expression(
     }
     Ok(changed)
 }
+
+impl crate::ProjectSession {
+    pub fn copy_note(&self, id: NoteId) -> Result<crate::NoteSnapshot, SessionError> {
+        let ids = &self.current.ids;
+        let (pos, index) = ids
+            .note_position(id)
+            .or_else(|| ids.note_position_in(id, true))
+            .ok_or(SessionError::UnknownNote(id))?;
+        let tracks = &self.document().manifest()["tracks"];
+        let clip = &tracks[pos.track][if pos.session {
+            "sessionSlots"
+        } else {
+            "midiClips"
+        }][pos.index];
+        let note = &clip["notes"][index];
+        let start = note
+            .get("start")
+            .map_or(Some(0.), Value::as_f64)
+            .ok_or(SessionError::MalformedField("note.start"))?;
+        let length = super::note_length(note)?;
+        let pitch = note["pitch"]
+            .as_f64()
+            .filter(|p| (0.0..=127.0).contains(p) && p.fract() == 0.)
+            .ok_or(SessionError::MalformedField("note.pitch"))? as u8;
+        super::validate_span(start, length)?;
+        let mut originals = vec![(ids.clip(pos).id, note.clone())];
+        if let Some(group) = source_id(clip)?.filter(|_| !pos.session) {
+            for (track, value) in items(tracks).iter().enumerate() {
+                for (peer_index, peer) in items(&value["midiClips"]).iter().enumerate() {
+                    if peer["clipSourceId"].as_u64() == Some(group) && !std::ptr::eq(peer, clip) {
+                        let other = &peer["notes"][index];
+                        if !same_note(note, other) {
+                            return Err(SessionError::InvalidEdit(
+                                "linked MIDI clips have different notes",
+                            ));
+                        }
+                        let peer_id = ids
+                            .clip(ClipPosition {
+                                track,
+                                index: peer_index,
+                                ..pos
+                            })
+                            .id;
+                        originals.push((peer_id, other.clone()));
+                    }
+                }
+            }
+        }
+        Ok(crate::NoteSnapshot {
+            start,
+            length,
+            pitch,
+            generation: self.stamp().generation,
+            originals: originals.into(),
+        })
+    }
+}
+
+pub(super) fn paste(
+    candidate: &mut Candidate<'_>,
+    clip: ClipId,
+    notes: &[crate::NoteSnapshot],
+    duplicate: bool,
+) -> Result<(), SessionError> {
+    let position = candidate.clip_position(clip)?;
+    if position.kind != ClipKind::Midi || notes.is_empty() {
+        return Err(SessionError::InvalidEdit(
+            "paste requires notes and a MIDI clip",
+        ));
+    }
+    let seconds = super::pitch_expression::seconds_per_beat(&candidate.manifest);
+    candidate.edit_notes(
+        position,
+        super::NoteEdit::Paste {
+            notes,
+            duplicate,
+            seconds,
+            generation: candidate.generation,
+        },
+    )
+}
+
+pub(super) fn pasted_note(
+    clip: ClipId,
+    snapshot: &crate::NoteSnapshot,
+    duplicate: bool,
+    seconds: f64,
+    generation: u64,
+) -> Result<Value, SessionError> {
+    if generation != snapshot.generation {
+        return Err(SessionError::InvalidEdit("notes belong to another project"));
+    }
+    let (_, note) = snapshot
+        .originals
+        .iter()
+        .find(|(id, _)| *id == clip)
+        .unwrap_or(&snapshot.originals[0]);
+    let velocity = note
+        .get("velocity")
+        .map_or(Some(1.), Value::as_f64)
+        .ok_or(SessionError::MalformedField("note.velocity"))?;
+    rewrite(
+        note.clone(),
+        SessionNote {
+            pitch: snapshot.pitch,
+            start: snapshot.start,
+            length: snapshot.length,
+            velocity,
+            articulation: 0,
+        },
+        seconds,
+        duplicate,
+    )
+}

@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(windows)]
+#[path = "managed/windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::Installation;
+#[cfg(windows)]
+pub(crate) use windows::apply_pending;
+
 use ndms_catalog::Cancellation;
 use serde_json::Value;
+#[cfg(any(not(windows), test))]
+use std::path::PathBuf;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     sync::{
         Arc,
@@ -15,11 +25,15 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(windows))]
 const NAMESPACE: &str = "io.github.geekjapan.ndms";
+#[cfg(not(windows))]
 const DESKTOP: &str = "NDMS.AppDir/usr/bin/ndms-desktop";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+#[cfg(not(windows))]
 const PYTHON: &str = "/usr/bin/python3";
 
+#[cfg(not(windows))]
 fn interpreter() -> &'static str {
     // On macOS the system shim can predate the standard-library modules
     // used by the distribution verifier. Never search the caller's PATH.
@@ -33,6 +47,7 @@ fn interpreter() -> &'static str {
     PYTHON
 }
 
+#[cfg(not(windows))]
 fn verifier() -> Command {
     let mut command = Command::new(interpreter());
     command
@@ -58,7 +73,9 @@ fn update_dir(parent: Option<&Path>) -> io::Result<tempfile::TempDir> {
 
 fn target() -> String {
     let arch = std::env::consts::ARCH;
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        format!("{arch}-pc-windows-msvc")
+    } else if cfg!(target_os = "macos") {
         format!("{arch}-apple-darwin")
     } else {
         format!("{arch}-unknown-linux-gnu")
@@ -81,7 +98,7 @@ pub(super) struct Asset {
 
 impl Asset {
     pub(super) fn select(tag: &str, assets: &[Value]) -> Option<Self> {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return None;
         }
         Self::for_target(tag, assets, &target())
@@ -90,8 +107,13 @@ impl Asset {
     fn for_target(tag: &str, assets: &[Value], target: &str) -> Option<Self> {
         let version = tag.strip_prefix('v').unwrap_or(tag);
         let apple = target.ends_with("-apple-darwin");
-        let suffix = if apple { "dmg" } else { "AppImage" };
-        let name = format!("NDMS-{version}-{target}.{suffix}");
+        let suffix = match target {
+            "x86_64-pc-windows-msvc" | "aarch64-pc-windows-msvc" => "-Setup.exe",
+            _ if apple => ".dmg",
+            _ if target.ends_with("-unknown-linux-gnu") => ".AppImage",
+            _ => return None,
+        };
+        let name = format!("NDMS-{version}-{target}{suffix}");
         let image = ReleaseFile::select(tag, assets, &name)?;
         let receipt = if apple {
             let receipt = ReleaseFile::select(tag, assets, "artifact.json")?;
@@ -191,6 +213,7 @@ fn valid_redirect(value: &str) -> bool {
         && !value.contains(['#', '\\'])
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, PartialEq)]
 enum Kind {
     Managed,
@@ -201,6 +224,7 @@ enum Kind {
     },
 }
 
+#[cfg(not(windows))]
 #[derive(Clone)]
 pub(super) struct Installation {
     kind: Kind,
@@ -208,7 +232,24 @@ pub(super) struct Installation {
     active: String,
 }
 
+#[cfg(not(windows))]
 impl Installation {
+    fn staging(&self) -> io::Result<tempfile::TempDir> {
+        let staging = update_dir(match self.kind {
+            Kind::Managed => None,
+            _ => Some(self.root.parent().ok_or(io::ErrorKind::InvalidInput)?),
+        })?;
+        // Check verifier prerequisites before requesting any release data.
+        let check = verifier()
+            .current_dir(staging.path())
+            .arg("import hashlib, sqlite3, tomllib; hashlib.file_digest")
+            .output()?;
+        if !check.status.success() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(staging)
+    }
+
     pub(super) fn running() -> Option<Self> {
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
             || !Path::new(interpreter()).is_file()
@@ -390,6 +431,17 @@ pub(crate) struct Ready {
     candidate_identity: Option<String>,
 }
 
+#[cfg(windows)]
+impl Ready {
+    pub(crate) fn schedule(self, restart: Option<Command>) -> io::Result<()> {
+        self.install
+            .schedule(self.staging.path(), &self.version, &self.manifest, restart)?;
+        let _ = self.staging.keep();
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
 impl Ready {
     fn candidate(&self) -> PathBuf {
         self.staging.path().join(match self.install.kind {
@@ -472,21 +524,13 @@ impl Download {
         let worker = std::thread::Builder::new()
             .name("NDMS update".into())
             .spawn(move || {
-                let staging = update_dir(match install.kind {
-                    Kind::Managed => None,
-                    _ => Some(install.root.parent().ok_or(io::ErrorKind::InvalidInput)?),
-                })?;
-                // Check verifier prerequisites before requesting any release data.
-                let check = verifier()
-                    .current_dir(staging.path())
-                    .arg("import hashlib, sqlite3, tomllib; hashlib.file_digest")
-                    .output()?;
-                if !check.status.success() {
-                    return Err(io::ErrorKind::Unsupported.into());
-                }
+                let staging = install.staging()?;
                 if stop.check().is_err() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
+                #[cfg(windows)]
+                let image = staging.path().join("NDMS-Update.exe");
+                #[cfg(not(windows))]
                 let image = if let Some(receipt) = &asset.receipt {
                     let mut bytes = Vec::new();
                     download(
@@ -515,11 +559,17 @@ impl Download {
                 #[cfg(not(test))]
                 let input = asset.image.open()?;
                 download(input, File::create_new(&image)?, size, &stop, &progress)?;
+                if stop.check().is_err() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                #[cfg(windows)]
+                let manifest = install.stage(&image, &asset.version, asset.pin())?;
+                #[cfg(not(windows))]
                 let manifest = install.run("unpack", &asset.version, asset.pin(), &image)?;
                 if !checksum(&manifest) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                let mut ready = Ready {
+                let ready = Ready {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     candidate_identity: None,
                     install,
@@ -527,12 +577,18 @@ impl Download {
                     manifest,
                     staging,
                 };
+                #[cfg(windows)]
+                fs::remove_file(image)?;
+                #[cfg(not(windows))]
                 if ready.candidate() != image {
                     fs::remove_file(image)?;
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if ready.install.kind != Kind::Managed {
-                    ready.candidate_identity = Some(identity(&ready.candidate())?);
+                    return Ok(Ready {
+                        candidate_identity: Some(identity(&ready.candidate())?),
+                        ..ready
+                    });
                 }
                 Ok(ready)
             })?;
@@ -605,16 +661,45 @@ mod tests {
         })
     }
 
+    fn file(name: &str, digit: &str) -> Value {
+        serde_json::json!({
+            "name": name,
+            "browser_download_url": format!("https://github.com/geekjapan/NDMS/releases/download/v2.1.0/{name}"),
+            "digest": format!("sha256:{}",digit.repeat(64)), "size": 256,
+        })
+    }
+
+    #[test]
+    fn f1964_windows_requires_one_setup_for_the_approved_target_and_version() {
+        for arch in ["x86_64", "aarch64"] {
+            let triple = format!("{arch}-pc-windows-msvc");
+            let select = |items: &[Value]| Asset::for_target("v2.1.0", items, &triple);
+            let name = format!("NDMS-2.1.0-{triple}-Setup.exe");
+            let valid = file(&name, "d");
+            let asset = select(std::slice::from_ref(&valid)).unwrap();
+            assert!(asset.approved(&"D".repeat(64)));
+            assert!(!asset.approved(&"a".repeat(64)));
+            assert!(select(&[valid.clone(), valid.clone()]).is_none());
+            for rejected in [
+                name.replace(arch, "i686"),
+                name.replace("2.1.0", "2.1.1"),
+                name.replace("-Setup.exe", ".exe"),
+                name.replace("msvc", "gnu"),
+                name.replace("NDMS", "Nota"),
+            ] {
+                assert!(select(&[file(&rejected, "d")]).is_none());
+            }
+            for field in ["digest", "size", "browser_download_url"] {
+                let mut missing = valid.clone();
+                missing[field] = Value::Null;
+                assert!(select(&[missing]).is_none());
+            }
+        }
+    }
+
     #[test]
     fn f1964_dmg_requires_a_separately_pinned_receipt_for_the_release() {
         let triple = "aarch64-apple-darwin";
-        let file = |name: &str, digit: &str| {
-            serde_json::json!({
-                "name": name,
-                "browser_download_url": format!("https://github.com/geekjapan/NDMS/releases/download/v2.1.0/{name}"),
-                "digest": format!("sha256:{}",digit.repeat(64)), "size": 256,
-            })
-        };
         let image = file("NDMS-2.1.0-aarch64-apple-darwin.dmg", "a");
         let select = |items: &[Value]| Asset::for_target("v2.1.0", items, triple);
         assert!(select(std::slice::from_ref(&image)).is_none());

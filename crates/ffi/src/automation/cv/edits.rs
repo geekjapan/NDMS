@@ -500,6 +500,9 @@ pub(super) fn set_route(
             return Ok(position as i32);
         }
     }
+    if route.output_feedback(engine, track, index) {
+        return Err(RouteEdit::Invalid);
+    }
     let base = |row: &Value| row["base"].as_f64().unwrap_or_default() as f32;
     let existing_base = |owner_track, owner_row: &Value| {
         list(&owner_row["cvLinks"]).iter().find_map(|row| {

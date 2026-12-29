@@ -304,3 +304,26 @@ fn keyboard_focus_scrolls_the_welcome_recent_list_to_the_last_project() {
     }
     panic!("Tab did not focus the last recent project");
 }
+
+#[test]
+fn f0100_file_menu_opens_the_note_prompt_without_opening_a_file_picker() {
+    let mut keyboard = Keyboard::new(Vec::new());
+    keyboard
+        .app
+        .replace(ndms_project::ProjectDocument::new(), &keyboard.ctx);
+    keyboard.frame(None);
+    keyboard.focus("File");
+    assert!(keyboard.press(Key::Enter).is_empty());
+    keyboard.focus("Save version with note…");
+    let actions = keyboard.press(Key::Enter);
+    assert!(matches!(actions.as_slice(), [Action::SaveVersionWithNote]));
+    keyboard.dispatch(actions);
+    keyboard.frame(None);
+    assert!(matches!(
+        keyboard.app.modal,
+        Some(Modal::VersionNote { .. })
+    ));
+    keyboard.press(Key::Escape);
+    assert!(keyboard.app.modal.is_none());
+    assert!(keyboard.app.path().is_none());
+}

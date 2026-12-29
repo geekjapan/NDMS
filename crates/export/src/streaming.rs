@@ -56,12 +56,8 @@ impl StreamingEncoder {
         options: &ExportOptions,
         flac_frames: Option<u64>,
     ) -> Result<Self, ExportError> {
-        let mut output = Output::new(|| File::create(path), options, 0, 1.0)?;
-        if flac_frames.is_some() {
-            output.use_nota_flac_quantization(options.dither);
-        }
         Ok(Self {
-            output,
+            output: Output::new(|| File::create(path), options, 0, 1.0)?,
             flac_frames,
             failed: false,
         })

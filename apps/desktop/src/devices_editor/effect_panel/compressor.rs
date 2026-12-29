@@ -5,32 +5,34 @@
 use eframe::egui::{self, Sense, Shape, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, Scale};
-use super::{Panel, fraction, frequency, tabs};
+use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::spectrum_bands;
 use crate::theme::{AMBER, GRID, INK, LINE, SOLO, WELL};
+
+mod meter;
 
 const HEADER: usize = 14;
 const HISTORY: usize = 2048;
 const KEY: usize = HEADER + 2 * HISTORY;
 
-pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    let history = panel.scope.get(HEADER + HISTORY..KEY).unwrap_or_default();
+const CHARACTERS: [&str; 5] = ["Clean", "Glue", "Punch", "Opto", "FET"];
+fn curve_view(ui: &mut Ui, panel: &mut Panel<'_>, readings: &mut meter::Readings) {
     if ui.available_width() >= 220.0 {
         ui.columns(2, |columns| {
             curve(&mut columns[0], panel);
-            gain_history(&mut columns[1], history, 116.0);
+            gain_history(&mut columns[1], readings, 116.0);
         });
     } else {
         curve(ui, panel);
-        gain_history(ui, history, 48.0);
+        gain_history(ui, readings, 48.0);
     }
-    controls.segments(
-        ui,
-        panel,
-        12,
-        "Character",
-        &["Clean", "Glue", "Punch", "Opto", "FET"],
-    );
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let mut readings = meter::Readings::update(ui, panel);
+    curve_view(ui, panel, &mut readings);
+    readings.save(ui, panel);
+    controls.segments(ui, panel, 12, "Character", &CHARACTERS);
     ui.horizontal_wrapped(|ui| {
         controls.number(ui, panel, 0, ("Thresh dB", "db"), Scale::Native, 1);
         controls.number(ui, panel, 1, ("Ratio ∶1", "ratio"), Scale::Native, 1);
@@ -40,14 +42,141 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    match tabs(ui, &["Curve", "Motion", "Sidechain"]) {
-        1 => motion(ui, panel),
-        2 => key(ui, panel),
-        _ => curve(ui, panel),
+    let mut readings = meter::Readings::update(ui, panel);
+    let tab = tabs(ui, &["Curve", "Motion", "Sidechain"]);
+    let controls = Controls::new(panel);
+    panel.columns(
+        ui,
+        |ui, panel| match tab {
+            1 => {
+                motion(ui, panel);
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(2, "Attack"),
+                        Dial::new(3, "Release"),
+                        Dial::new(17, "Hold"),
+                    ],
+                );
+            }
+            2 => {
+                key(ui, panel);
+                panel.dials(
+                    ui,
+                    &[Dial::new(13, "HP"), Dial::new(14, "LP"), Dial::new(18, "Q")],
+                );
+            }
+            _ => {
+                curve_view(ui, panel, &mut readings);
+                controls.segments(ui, panel, 12, "Character", &CHARACTERS);
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(0, "Threshold"),
+                        Dial::new(1, "Ratio"),
+                        Dial::new(5, "Knee"),
+                    ],
+                );
+            }
+        },
+        |ui, panel| {
+            match tab {
+                1 => {
+                    ui.label("Timing");
+                    controls.toggle(ui, panel, 9, "Auto-release");
+                    panel.dials(ui, &[Dial::new(7, "Lookahead")]);
+                }
+                2 => {
+                    ui.label("Key");
+                    ui.horizontal_wrapped(|ui| {
+                        controls.toggle(ui, panel, 19, "External key");
+                        controls.toggle(ui, panel, 15, "Listen");
+                    });
+                    panel.dials(ui, &[Dial::new(16, "SC gain")]);
+                }
+                _ => {
+                    ui.label("Dynamics");
+                    controls.segments(ui, panel, 8, "Detection", &["Peak", "RMS", "Auto"]);
+                    ui.horizontal_wrapped(|ui| {
+                        controls.toggle(ui, panel, 10, "Auto gain");
+                        controls.toggle(ui, panel, 20, "Stereo link");
+                    });
+                    panel.dials(ui, &[Dial::new(11, "Range")]);
+                }
+            }
+            if let Some(header) = panel.scope.get(..HEADER) {
+                if tab == 0 {
+                    ui.label(format!(
+                        "In {} dB · Out {} dB",
+                        meter::level(header[2]),
+                        meter::level(header[3])
+                    ));
+                }
+                ui.label(format!("Reduction {} dB", meter::reduction(header[4])));
+            }
+            panel.dials(ui, &[Dial::new(6, "Dry/wet"), Dial::new(4, "Makeup")]);
+        },
+    );
+    if panel.scope.len() >= HEADER {
+        match tab {
+            0 => {
+                ui.label(readings.summary(panel.scope));
+            }
+            1 => {
+                ui.label(format!("GR peak {} dB", meter::reduction(readings.peak())));
+            }
+            _ => {}
+        }
     }
-    if let Some(db) = panel.scope.get(4) {
-        ui.label(format!("Reduction {db:.1} dB"));
-    }
+    readings.save(ui, panel);
+}
+
+// The dial's position may be logarithmic or reversed (Range). Assistive
+// technology reads and sets the engineering units, including for step actions.
+pub(super) fn accessible_value(
+    ui: &Ui,
+    field: &egui::Response,
+    info: &ndms_effects::ParameterInfo,
+    original: f64,
+) -> Option<f64> {
+    use egui::accesskit::{Action, ActionData};
+    let lo = f64::from(info.minimum);
+    let hi = f64::from(info.maximum);
+    let step = (hi - lo) / 150.;
+    let requested = ui.input(|input| {
+        if !field.enabled() || !input.focused || input.key_pressed(egui::Key::Escape) {
+            return None;
+        }
+        let steps = input.num_accesskit_action_requests(field.id, Action::Increment) as f64
+            - input.num_accesskit_action_requests(field.id, Action::Decrement) as f64;
+        input
+            .accesskit_action_requests(field.id, Action::SetValue)
+            .filter_map(|request| match request.data {
+                Some(ActionData::NumericValue(v)) if v.is_finite() => Some(v),
+                _ => None,
+            })
+            .last()
+            .or_else(|| (steps != 0.).then_some(original + steps * step))
+            .map(|v| v.clamp(lo, hi))
+    });
+    let current = requested.unwrap_or(original);
+    ui.ctx().accesskit_node_builder(field.id, |node| {
+        node.set_min_numeric_value(lo);
+        node.set_max_numeric_value(hi);
+        node.set_numeric_value(current);
+        node.set_numeric_value_step(step);
+        for (action, enabled) in [
+            (Action::Increment, current < hi),
+            (Action::Decrement, current > lo),
+        ] {
+            if enabled {
+                node.add_action(action)
+            } else {
+                node.remove_action(action)
+            }
+        }
+    });
+    requested
 }
 
 fn reduction(input: f64, threshold: f64, ratio: f64, knee: f64, range: f64) -> f64 {
@@ -118,30 +247,48 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
     panel.pad_fields(ui, &plot, [0, 1]);
 }
 
-fn gain_history(ui: &mut Ui, history: &[f32], height: f32) {
+fn gain_history(ui: &mut Ui, readings: &mut meter::Readings, height: f32) {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
-    response.on_hover_text("Gain reduction history");
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+    if response.clicked()
+        || (response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()))
+    {
+        readings.history.fill(0.);
+    }
+    response.on_hover_text("Gain reduction history · Click to clear");
     if !ui.is_rect_visible(rect) {
         return;
     }
     let p = ui.painter().with_clip_rect(rect);
     p.rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
     let area = rect.shrink(4.0);
-    let scale = history.iter().copied().fold(6.0, f32::max);
+    let peak = readings.peak();
+    let scale = if peak > 18. {
+        36.
+    } else if peak > 9. {
+        18.
+    } else {
+        12.
+    };
+    if peak > 0.05 {
+        p.hline(
+            area.x_range(),
+            egui::lerp(area.y_range(), (peak / scale).min(1.)),
+            Stroke::new(1., LINE),
+        );
+    }
+    let history = &readings.history;
     let points = history
         .iter()
         .enumerate()
         .map(|(i, db)| {
             egui::pos2(
-                egui::lerp(area.x_range(), i as f32 / (HISTORY - 1) as f32),
+                egui::lerp(area.x_range(), i as f32 / (history.len() - 1) as f32),
                 egui::lerp(area.y_range(), (db / scale).clamp(0.0, 1.0)),
             )
         })
         .collect();
-    if !history.is_empty() {
-        p.add(Shape::line(points, Stroke::new(1.5, AMBER)));
-    }
+    p.add(Shape::line(points, Stroke::new(1.5, AMBER)));
     ui.label("Gain reduction");
 }
 
@@ -156,12 +303,24 @@ fn motion(ui: &mut Ui, panel: &Panel<'_>) {
     }
     let p = ui.painter().with_clip_rect(rect);
     let (input, reduction) = history.split_at(HISTORY);
-    let scale = reduction.iter().copied().fold(6.0, f32::max);
+    let window = meter::window(panel);
+    let input = &input[HISTORY - window..];
+    let reduction = &reduction[HISTORY - window..];
+    let peak = reduction.iter().copied().fold(0., f32::max);
+    let scale = if peak > 24. {
+        48.
+    } else if peak > 12. {
+        24.
+    } else if peak > 6. {
+        12.
+    } else {
+        6.
+    };
     let points = |data: &[f32], factor: f32| {
         data.iter()
             .enumerate()
             .map(|(i, &sample)| {
-                let x = i as f32 / (HISTORY - 1) as f32;
+                let x = i as f32 / (window - 1) as f32;
                 egui::pos2(
                     egui::lerp(rect.x_range(), x),
                     egui::lerp(rect.y_range(), (sample / factor).clamp(0.0, 1.0)),
@@ -180,11 +339,10 @@ fn motion(ui: &mut Ui, panel: &Panel<'_>) {
         Stroke::new(1.5, AMBER),
     ));
     ui.label(format!(
-        "{:.3} s · Attack {:.1} ms · Release {:.0} ms",
-        HISTORY as f64 * (panel.rate * 0.001).floor().max(1.0) / panel.rate,
-        panel.scope[6],
-        panel.scope[7]
+        "{window} ms · Attack {:.1} ms · Release {:.0} ms",
+        panel.scope[6], panel.scope[7]
     ));
+    ui.label(meter::timing(reduction));
 }
 
 fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -206,16 +364,21 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
         let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
         cutoffs[near] = panel.edit(g, 13 + near, hz);
         let dy = g.start.y - g.at.y;
-        if g.reset || dy.abs() > 3.0 {
+        if !g.reset && dy.abs() > 3.0 {
             q = panel.edit(g, 18, q * (f64::from(dy) / 50.0).exp2());
         }
     }
     let p = ui.painter().with_clip_rect(rect);
+    let mut peak = String::new();
     if let Some(bands) = panel
         .scope
         .get(KEY..)
         .and_then(|key| spectrum_bands(panel.rate, key, frequency))
     {
+        if let Some((i, _)) = bands.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) {
+            let hz = frequency((i as f64 + 0.5) / bands.len() as f64);
+            peak = format!(" · peak ≈{hz:.0} Hz");
+        }
         p.add(Shape::line(
             bands
                 .iter()
@@ -250,6 +413,26 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
         p.circle_filled(egui::pos2(x(cutoff), y(-9.0)), 4.0, AMBER);
     }
     ui.label(format!("HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}"));
+    if panel.value(15) >= 0.5 {
+        ui.colored_label(SOLO, "Key audible · program muted");
+    } else if panel.scope.len() >= KEY {
+        if panel.scope[5] <= 1.122e-5 {
+            ui.label("Key silent");
+        } else {
+            let bpm = if panel.scope[9] > 1. {
+                panel.scope[9]
+            } else {
+                120.
+            };
+            let rate = meter::hits(&panel.scope[HEADER + HISTORY..KEY]) as f32
+                * (4. * 60000. / bpm)
+                / HISTORY as f32;
+            ui.label(format!(
+                "Key {} dB{peak} · {rate:.1} triggers / bar",
+                meter::level(panel.scope[5])
+            ));
+        }
+    }
     let [low, high] = cutoffs.map(|freq| egui::pos2(x(freq), y(-9.)));
     let hit = ui.input(|i| i.pointer.interact_pos()).map(|p| {
         if (p.x - high.x).abs() < (p.x - low.x).abs() {
@@ -275,3 +458,6 @@ fn transfer_preserves_unity_soft_knee_and_limited_reduction() {
     assert_eq!(reduction(-6.0, -18.0, 4.0, 6.0, 5.0), 5.0);
     assert_eq!(reduction(-6.0, -18.0, 1.0, 6.0, 48.0), 0.0);
 }
+
+#[cfg(test)]
+mod tests;

@@ -572,3 +572,120 @@ fn a_replayed_chord_releases_old_voices_and_cancels_future_edges_in_the_same_blo
     );
     assert!(run(&mut fx, 256, 256, &[]).is_empty());
 }
+
+fn tempo_events(tempo: &TempoMap, fx: Value, block: u32, end: u32) -> Vec<(u32, bool)> {
+    let mut chain = MidiChain::prepare(&json!({"midiEffects":fx}), 48_000, tempo).unwrap();
+    let mut events = vec![];
+    let input = [note(0, true, 60, 90, 1), note(15_000, false, 60, 0, 1)];
+    for start in (0..end).step_by(block as usize) {
+        let mut piece = vec![];
+        for mut event in input {
+            if (start..start + block).contains(&event.frame_offset) {
+                event.frame_offset -= start;
+                piece.push(event);
+            }
+        }
+        for event in run(&mut chain, u64::from(start), block, &piece) {
+            events.push((
+                start + event.frame_offset,
+                matches!(event.kind, MidiEventKind::NoteOn { .. }),
+            ));
+        }
+    }
+    events
+}
+
+#[test]
+fn synced_arp_and_length_cross_a_tempo_jump_and_ramp_at_the_mapped_samples() {
+    let tempo = TempoMap::from_points(&[
+        ndms_transport::TempoPoint {
+            beat: 0.,
+            bpm: 120.,
+            curve: 0.,
+        },
+        ndms_transport::TempoPoint {
+            beat: 0.125,
+            bpm: 120.,
+            curve: 0.,
+        },
+        ndms_transport::TempoPoint {
+            beat: 0.125,
+            bpm: 60.,
+            curve: 0.,
+        },
+        ndms_transport::TempoPoint {
+            beat: 0.75,
+            bpm: 157.,
+            curve: 0.,
+        },
+    ])
+    .unwrap();
+    let frame = |beat| tempo.beat_to_frame(beat, 48_000) as u32;
+    for block in [17, 128, 379] {
+        assert_eq!(
+            tempo_events(&tempo, json!([{"kind":3}]), block, 30_000),
+            [(0, true), (frame(0.5), false)]
+        );
+        let arp = json!([{"kind":0,"params":[5,1,8,0.5]}]);
+        assert_eq!(
+            tempo_events(&tempo, arp, block, 30_000),
+            [
+                (0, true),
+                (3000, false),
+                (frame(0.25), true),
+                (frame(0.375), false)
+            ]
+        );
+        let free = json!([{"kind":0,"params":[5,0,10,0.5]}]);
+        assert_eq!(
+            tempo_events(&tempo, free, block, 30_000),
+            [
+                (0, true),
+                (2400, false),
+                (4800, true),
+                (7200, false),
+                (9600, true),
+                (12000, false),
+                (14400, true),
+                (16800, false)
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_live_gate_waiting_for_release_cannot_hang_after_mode_or_trigger_changes() {
+    for (parameter, value) in [(2, 1.), (5, 1.), (9, 1.)] {
+        let mut chain = prepare(json!([{"kind":3,"params":[1,1,2,20,150]}]));
+        let on = note(0, true, 60, 100, 1);
+        assert_eq!(run(&mut chain, 0, 128, &[on]), [on]);
+        assert!(chain.set_parameter(0, parameter, value));
+        let events = run(&mut chain, 128, 110_000, &[note(4, false, 60, 0, 1)]);
+        assert_eq!(
+            events.first(),
+            Some(&note(4, false, 60, 0, 1)),
+            "parameter {parameter}"
+        );
+        let expected = if parameter == 5 { 3 } else { 1 };
+        assert_eq!(events.len(), expected);
+        assert!(matches!(
+            events.last().unwrap().kind,
+            MidiEventKind::NoteOff { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_zero_gate_arp_never_sorts_its_release_before_its_onset() {
+    let mut chain = prepare(json!([{"kind":0,"params":[5,1,8,0]}]));
+    let events = run(
+        &mut chain,
+        0,
+        128,
+        &[note(0, true, 60, 100, 1), note(50, false, 60, 0, 1)],
+    );
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].kind, MidiEventKind::NoteOn { .. }));
+    assert!(matches!(events[1].kind, MidiEventKind::NoteOff { .. }));
+    assert!(events[1].frame_offset > events[0].frame_offset);
+}

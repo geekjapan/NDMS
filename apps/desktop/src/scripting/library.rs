@@ -14,6 +14,7 @@ use ndms_session::{ScriptAsset, ScriptAssetKind};
 use serde_json::{Value, json};
 
 use super::{Intent, display_source};
+use crate::custom_devices::export::{Confirmation, Destination};
 use crate::theme;
 
 #[derive(Default)]
@@ -24,6 +25,7 @@ pub(super) struct Library {
 
 struct Listing {
     entries: Vec<Entry>,
+    export: Option<Confirmation<Entry>>,
     reserved_ids: BTreeSet<String>,
     unreadable: usize,
 }
@@ -33,7 +35,9 @@ pub(super) struct Entry {
     id: String,
     name: String,
     kind: BundleScriptKind,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
+    enabled: bool,
+    fingerprint: ndms_scripts::Fingerprint,
     directory: LibraryDirectoryIdentity,
     format: Format,
     legacy_has_split: bool,
@@ -91,6 +95,7 @@ impl Library {
     pub(super) fn refresh(&mut self) -> Result<(), String> {
         let mut listing = Listing {
             entries: Vec::new(),
+            export: None,
             reserved_ids: BTreeSet::new(),
             unreadable: 0,
         };
@@ -143,7 +148,14 @@ impl Library {
         Ok(())
     }
 
-    pub(super) fn show(&self, ui: &mut Ui, busy: bool, intent: &mut Option<Intent>) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        busy: bool,
+        query: &str,
+        review: Option<&super::Review>,
+        intent: &mut Option<Intent>,
+    ) {
         if !self.available() {
             return;
         }
@@ -156,7 +168,7 @@ impl Library {
             }
             return;
         }
-        let listing = self.listing.as_ref().expect("open library");
+        let listing = self.listing.as_mut().expect("open library");
         ui.horizontal_wrapped(|ui| {
             ui.label("Script library");
             if ui
@@ -169,8 +181,15 @@ impl Library {
                 *intent = Some(Intent::CloseLibrary);
             }
         });
+        let filtered: Vec<_> = listing
+            .entries
+            .iter()
+            .filter(|entry| entry.name.to_lowercase().contains(query))
+            .collect();
         if listing.entries.is_empty() {
             ui.label("No scripts or patches in the library.");
+        } else if filtered.is_empty() {
+            ui.label("No matching library scripts.");
         }
         if listing.unreadable != 0 {
             ui.label(format!(
@@ -181,26 +200,42 @@ impl Library {
         ScrollArea::vertical()
             .id_salt("user-script-library")
             .max_height(150.0)
-            .show_rows(ui, 70.0, listing.entries.len(), |ui, rows| {
+            .show_rows(ui, 70.0, filtered.len(), |ui, rows| {
                 for index in rows {
-                    let entry = &listing.entries[index];
+                    let entry = filtered[index];
                     ui.push_id((&entry.id, entry.format == Format::Legacy), |ui| {
                         let kind = match entry.kind {
                             BundleScriptKind::JavaScript => "Script",
                             BundleScriptKind::ToolPatch => "Tool patch",
                         };
-                        ui.add(
-                            Label::new(format!(
-                                "{}{kind} · {}",
-                                if entry.format == Format::Legacy {
-                                    "Legacy file · "
-                                } else {
-                                    ""
-                                },
-                                display_source(&entry.name)
-                            ))
-                            .truncate(),
-                        );
+                        let status = if !entry.enabled {
+                            "Disabled"
+                        } else if entry.format == Format::Split
+                            && review.is_some_and(|r| {
+                                r.bundle.reference() == format!("library/{}.tool.json", entry.id)
+                                    && r.bundle.fingerprint() == entry.fingerprint
+                                    && r.approval.is_some()
+                            })
+                        {
+                            "Approved"
+                        } else {
+                            "Not approved"
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(theme::secondary(status));
+                            ui.add(
+                                Label::new(format!(
+                                    "{}{kind} · {}",
+                                    if entry.format == Format::Legacy {
+                                        "Legacy file · "
+                                    } else {
+                                        ""
+                                    },
+                                    display_source(&entry.name)
+                                ))
+                                .truncate(),
+                            );
+                        });
                         let action = if entry.format == Format::Legacy {
                             "Open legacy copy"
                         } else {
@@ -217,10 +252,22 @@ impl Library {
                             if ui.add_enabled(!busy, theme::quiet_button(action)).clicked() {
                                 *intent = Some(Intent::OpenLibrary(entry.clone()));
                             }
+                            if ui
+                                .add_enabled(!busy, theme::quiet_button("Export…"))
+                                .clicked()
+                                && let Some(path) = choose_export(&entry.id)
+                                && let Some((path, entry)) =
+                                    Confirmation::select(&mut listing.export, path, entry.clone())
+                            {
+                                *intent = Some(Intent::ExportLibrary(entry, path));
+                            }
                         });
                     });
                 }
             });
+        if let Some((path, entry)) = Confirmation::show(&mut listing.export, ui) {
+            *intent = Some(Intent::ExportLibrary(entry, path));
+        }
     }
 
     pub(super) fn find(&self, id: &str) -> Result<Option<(Entry, ImportedTool)>, String> {
@@ -451,12 +498,21 @@ fn load(
     id: &str,
     format: Format,
 ) -> Result<(Entry, ImportedTool), String> {
-    let (tool, digest) = match format {
-        Format::Split => ImportedTool::open_library_with_metadata_in(directory, id)
-            .map(|(tool, digest, _)| (tool, digest)),
-        Format::Legacy => ImportedTool::open_snapshot_in(directory, id),
-    }
-    .map_err(|error| error.to_string())?;
+    let (tool, digest, enabled) = match format {
+        Format::Split => {
+            let (tool, digest, metadata) =
+                ImportedTool::open_library_with_metadata_in(directory, id)
+                    .map_err(|error| error.to_string())?;
+            let meta: Value = serde_json::from_str(metadata.trim_start_matches('\u{feff}'))
+                .map_err(|e| e.to_string())?;
+            (tool, digest, meta.get("enabled").is_none_or(|v| v == true))
+        }
+        Format::Legacy => {
+            let (tool, digest) =
+                ImportedTool::open_snapshot_in(directory, id).map_err(|e| e.to_string())?;
+            (tool, digest, true)
+        }
+    };
     if !tool.id().eq_ignore_ascii_case(id) {
         return Err("The library tool ID does not match its filename.".into());
     }
@@ -467,6 +523,8 @@ fn load(
         id: id.to_owned(),
         name: tool.name().to_owned(),
         kind: tool.kind(),
+        enabled,
+        fingerprint: tool.fingerprint(),
         digest,
         directory: directory.identity(),
         format,
@@ -512,7 +570,12 @@ fn asset_metadata(asset: &ScriptAsset) -> Result<Value, String> {
     Ok(metadata)
 }
 
-pub(super) fn export(path: &Path, asset: &ScriptAsset) -> Result<(), String> {
+pub(super) fn choose_export(id: &str) -> Option<PathBuf> {
+    crate::files::choose_destination("Export a Nota tool", id, "notatool", None)
+}
+
+pub(super) fn export(destination: &Destination, asset: &ScriptAsset) -> Result<(), String> {
+    let path = destination.path();
     if !path.is_absolute()
         || !path
             .extension()
@@ -523,21 +586,10 @@ pub(super) fn export(path: &Path, asset: &ScriptAsset) -> Result<(), String> {
     let mut exchange = asset_metadata(asset)?;
     exchange["format"] = json!("nota.tool");
     exchange["formatVersion"] = json!(1);
-    publish_new(stage(path, &exchange.to_string())?, path)
-}
-
-fn stage(path: &Path, text: &str) -> Result<tempfile::NamedTempFile, String> {
-    let parent = path.parent().ok_or("Choose a destination folder.")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io_message)?;
-    file.write_all(text.as_bytes()).map_err(io_message)?;
-    file.as_file().sync_all().map_err(io_message)?;
-    Ok(file)
-}
-
-fn publish_new(file: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
-    file.persist_noclobber(path)
-        .map(|_| ())
-        .map_err(|error| publish_error(error.error))
+    destination.write(|file| {
+        file.write_all(exchange.to_string().as_bytes())
+            .map_err(io_message)
+    })
 }
 
 fn publish_error(error: io::Error) -> String {

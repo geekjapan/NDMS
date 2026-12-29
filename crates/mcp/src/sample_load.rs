@@ -728,6 +728,7 @@ fn master_chamber_host_request_requires_current_approval_and_backing() {
         let version = catalogs.lock().unwrap().host.version;
         (
             HostRequest {
+                analysis: Default::default(),
                 rpc_id: json!(1),
                 tool,
                 action: HostAction::SampleLoad(

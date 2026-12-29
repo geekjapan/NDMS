@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 use ndms_session::Stamp;
 
+use super::{Card, Chain, ControlValue, instrument_control, record_touch};
 use crate::{
     browser::{BrowserAudio, ClipSample},
     song::Waveform,
@@ -26,12 +27,13 @@ pub(super) struct Display<'a> {
 
 pub(super) fn show(
     ui: &mut Ui,
-    stamp: Stamp,
-    track: ndms_session::TrackId,
-    position: f64,
-    default: f64,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    control: &ControlValue,
     display: Display<'_>,
 ) -> (Option<f64>, Option<PathBuf>) {
+    let stamp = chain.session.stamp();
+    let position = control.value;
     let (frame, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), HEIGHT),
         Sense::click_and_drag(),
@@ -45,7 +47,7 @@ pub(super) fn show(
         ui,
         frame,
         ndms_session::PreparedSampleTarget::Instrument {
-            track,
+            track: chain.track,
             kind: ndms_session::SampleInstrumentKind::Grain,
         },
     );
@@ -93,7 +95,7 @@ pub(super) fn show(
         None
     };
     let selected = if owns && response.double_clicked_by(primary) {
-        Some(default)
+        Some(control.default)
     } else {
         keyboard.or(pointer_position)
     };
@@ -101,9 +103,13 @@ pub(super) fn show(
     response.widget_info(|| {
         egui::WidgetInfo::slider(response.enabled(), visual, "Grain read position")
     });
+    paint(ui, frame, plot, visual as f32, display, hover_drop);
+    instrument_control(ui, &response, card, chain, control.index);
+    if pointer_position.is_some() {
+        record_touch(ui, card, chain, control.index, Some((visual, committed)));
+    }
     response
         .on_hover_text("Drag to move Position · double-click to reset · drop a sample to load it");
-    paint(ui, frame, plot, visual as f32, display, hover_drop);
     let edit = selected.filter(|value| {
         (committed || keyboard.is_some()) && (value - position).abs() > f64::from(f32::EPSILON)
     });
