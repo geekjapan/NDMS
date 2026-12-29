@@ -574,7 +574,7 @@ fn draw_grid(p: &Painter, axis: Axis, piano: bool) {
             Stroke::new(
                 1.0,
                 if db == 0.0 {
-                    role("TextTertiary").gamma_multiply(0.4)
+                    role("TextTertiary") // EqProCore.cs:484
                 } else {
                     grid
                 },
@@ -995,7 +995,7 @@ impl Curves {
             );
         }
         if !selection.is_empty() {
-            // Eq8Views.cs:820-824
+            // Eq8Views.cs:74,820-824
             let ink = channel_ink(self.channels[selected], true);
             let wash = match ink {
                 Some(ink) => ink.gamma_multiply_u8(0x24),
@@ -1005,7 +1005,7 @@ impl Curves {
             fill(p, &selection, axis.y(0.0), wash);
             p.extend(Shape::dashed_line(
                 &selection,
-                Stroke::new(1.2, color.gamma_multiply(0.8)),
+                Stroke::new(1.2, color),
                 4.0,
                 3.0,
             ));
@@ -1016,7 +1016,7 @@ impl Curves {
             if !static_curve.is_empty() {
                 p.extend(Shape::dashed_line(
                     &static_curve,
-                    Stroke::new(1.1, role("TextTertiary").gamma_multiply(0.48)),
+                    Stroke::new(1.1, role("TextTertiary")), // DynamicEqCurve.cs:73
                     3.0,
                     3.0,
                 ));
@@ -1066,7 +1066,12 @@ impl Curves {
                 p.line_segment([at, cap], Stroke::new(if chosen { 1.8 } else { 1.2 }, ink));
                 p.hline(cap.x - 4.0..=cap.x + 4.0, cap.y, Stroke::new(1.5, ink));
                 if let Some(delta) = self.delta[b] {
-                    p.circle_filled(axis.point(band.hz, band.gain + delta), 2.5, ink);
+                    p.circle(
+                        axis.point(band.hz, band.gain + delta),
+                        1.75,
+                        role("BgSunken"),
+                        Stroke::new(1.5, ink),
+                    );
                 }
             }
             let hot = p

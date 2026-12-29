@@ -34,11 +34,12 @@ pub(super) fn bands(
                 if band.on { "On" } else { "Off" }
             );
             let picked = selected.contains(b);
+            let main = b == selected.band;
             let response = if detailed {
                 let delta = (dynamic && band.on && band.has_gain() && band.mode != 0)
                     .then(|| panel.scope[b])
                     .filter(|db| db.is_finite());
-                let response = slot(ui, width, b, band, picked, delta);
+                let response = slot(ui, width, b, band, [picked, main], delta);
                 response.widget_info(|| {
                     WidgetInfo::selected(
                         WidgetType::SelectableLabel,
@@ -49,20 +50,29 @@ pub(super) fn bands(
                 });
                 response
             } else {
-                // EqDeviceBody.cs:429
+                // EqDeviceBody.cs:429-431, EqBottomDock.cs:165-168
                 let color = if !band.on {
                     role("TextDisabled")
-                } else if picked {
+                } else if main {
                     role("AccentBright")
                 } else {
                     role("TextPrimary")
                 };
-                ui.selectable_label(
+                let mut cell = egui::Button::selectable(
                     picked,
                     RichText::new((b + 1).to_string())
                         .font(numeric(12.0))
                         .color(color),
-                )
+                );
+                if picked {
+                    let [fill, edge] = if main {
+                        ["SurfaceRaised", "Accent"].map(role)
+                    } else {
+                        ["SurfaceHover", "BorderStrong"].map(role)
+                    };
+                    cell = cell.fill(fill).stroke(Stroke::new(1., edge));
+                }
+                ui.add(cell)
             }
             .on_hover_text(caption);
             let on = b * layout.stride;
@@ -85,23 +95,23 @@ fn slot(
     width: f32,
     b: usize,
     band: Band,
-    selected: bool,
+    [picked, main]: [bool; 2],
     delta: Option<f32>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 40.), Sense::click());
     // EqBottomDock.cs:149-168
-    let fill = if selected {
+    let fill = if main {
         role("AccentSoft")
-    } else if response.hovered() {
+    } else if picked || response.hovered() {
         role("SurfaceHover")
     } else if band.on {
         role("SurfaceRaised")
     } else {
         role("SurfaceCard")
     };
-    let edge = if selected {
+    let edge = if main {
         role("Accent")
-    } else if band.on {
+    } else if picked || band.on {
         role("BorderStrong")
     } else {
         role("BorderDefault")
@@ -111,7 +121,7 @@ fn slot(
     p.rect(rect, 3., fill, stroke, StrokeKind::Inside);
     let [text, glyph] = if !band.on {
         [role("TextDisabled"); 2]
-    } else if selected {
+    } else if main {
         [role("TextStrong"), role("AccentBright")]
     } else {
         [role("TextPrimary"), role("TextSecondary")]
@@ -135,11 +145,11 @@ fn slot(
         Align2::CENTER_CENTER,
         CHANNELS[band.channel],
         font,
-        match graph::channel_ink(band.channel, selected) {
+        match graph::channel_ink(band.channel, main) {
             Some(ink) if band.on => ink,
             Some(ink) => ink.gamma_multiply_u8(0xA8),
             None if !band.on => role("TextDisabled"),
-            None if selected => role("TextSecondary"),
+            None if main => role("TextSecondary"),
             None => role("TextTertiary"),
         },
     );
