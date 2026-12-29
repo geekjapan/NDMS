@@ -19,7 +19,9 @@ pub(in crate::devices_editor) enum Scale {
     Signed(f64, &'static str, usize),
     Volume,
     Glide,
+    Contour(f64, f64),
     Cutoff,
+    LfoRate,
     LfoPitch,
 }
 
@@ -55,6 +57,14 @@ impl Scale {
                     format!("{:.1} ms", ms).replace(".0 ", " ")
                 }
             }
+            Self::Contour(lo, hi) => {
+                let ms = lo * (hi / lo).powf(raw);
+                if ms < 999.5 {
+                    format!("{ms:.0} ms")
+                } else {
+                    format!("{:.2} s", ms / 1000.)
+                }
+            }
             Self::Cutoff => {
                 let hz = 20. * 1000f64.powf(raw);
                 if hz >= 1000. {
@@ -62,6 +72,14 @@ impl Scale {
                 } else {
                     format!("{hz:.0} Hz")
                 }
+            }
+            Self::LfoRate => {
+                let hz = 0.05 * 600f64.powf(raw);
+                let mut number = format!("{hz:.2}");
+                if number.ends_with('0') {
+                    number.pop();
+                }
+                format!("{number} Hz")
             }
             Self::LfoPitch => {
                 let b = raw * 2. - 1.;
@@ -99,7 +117,9 @@ impl Scale {
                     (ms / 5.).log(1000.).max(0.002)
                 }
             }
+            Self::Contour(lo, hi) => return Quantity::Log(lo, hi, "ms", 0).parse(text),
             Self::Cutoff => return Quantity::Log(20., 20_000., "Hz", 0).parse(text),
+            Self::LfoRate => return Quantity::Log(0.05, 30., "Hz", 2).parse(text),
             Self::LfoPitch => {
                 let cents = parse_parameter_quantity(&text.replace('¢', "c"), "c")?;
                 0.5 + 0.5 * cents.signum() * (cents.abs() / 1200.).sqrt()
@@ -118,8 +138,8 @@ pub(in crate::devices_editor) fn display(
     const WAVE: Quantity = Quantity::Choices(&["Triangle", "Saw", "Square", "Pulse"]);
     const FREQ: Quantity = Quantity::Consort(Scale::Signed(7., "st", 2));
     const CURVE: Quantity = Quantity::Consort(Scale::Signed(100., "%", 0));
-    const ATTACK: Quantity = Quantity::Log(1., 10_000., "ms", 1);
-    const DECAY: Quantity = Quantity::Log(3., 15_000., "ms", 1);
+    const ATTACK: Quantity = Quantity::Consort(Scale::Contour(1., 10_000.));
+    const DECAY: Quantity = Quantity::Consort(Scale::Contour(3., 15_000.));
     const SHAPE: Quantity = Quantity::Choices(&["Lin", "Exp"]);
     Some(match id {
         "tune" => ("Master tune", Consort(Signed(2., "st", 1))),
@@ -197,7 +217,7 @@ pub(in crate::devices_editor) fn display(
             ]),
         ),
         "lforate" if *values.get(56)? > 0.5 => ("LFO rate", Choices(&SYNC)),
-        "lforate" => ("LFO rate", Log(0.05, 30., "Hz", 2)),
+        "lforate" => ("LFO rate", Consort(LfoRate)),
         "lfosync" => ("LFO sync", SWITCH),
         "lfopitch" => ("LFO pitch", Consort(LfoPitch)),
         "lfocut" => ("LFO cutoff", PERCENT),

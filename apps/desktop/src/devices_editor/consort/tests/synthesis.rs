@@ -84,9 +84,22 @@ fn f1257_musical_inputs_preserve_native_scales_and_reject_incompatible_units() {
             "{id}: {text}"
         );
     }
+    for id in [
+        "fattack", "fdecay", "frelease", "aattack", "adecay", "arelease",
+    ] {
+        let (_, time) = units::display(id, &values).unwrap();
+        for (input, output) in [
+            ("999.4 ms", "999 ms"),
+            ("999.6 ms", "1.00 s"),
+            ("1250 ms", "1.25 s"),
+        ] {
+            assert_eq!(time.format(time.parse(input).unwrap()), output, "{id}");
+        }
+    }
     values[parameter_index("lfosync")] = 1.;
     let (_, rate) = units::display("lforate", &values).unwrap();
     assert_eq!(rate.parse("0.5 Hz"), None);
+    assert_eq!(rate.format(0.5), "1/8.");
     for (i, name) in [
         "8 bar", "4 bar", "2 bar", "1 bar", "1/2", "1/4.", "1/4", "1/8.", "1/4T", "1/8", "1/8T",
         "1/16", "1/16T", "1/32",
@@ -276,12 +289,14 @@ fn f1257_contours_keep_separate_shape_times_levels_and_live_handles() {
     let mut h = Harness::new(780.);
     assert!(h.press("Env").is_empty());
     h.edit("Lin", "fenvexp", 0.);
-    h.type_edit("1.0 ms", "100 ms", "fattack", 0.5);
-    h.type_edit("1.0 ms", "10 s", "aattack", 1.);
+    h.type_edit("1 ms", "100 ms", "fattack", 0.5);
+    h.type_edit("1 ms", "10 s", "aattack", 1.);
     h.type_edit("40%", "25%", "fsustain", 0.25);
     h.type_edit("85%", "60%", "asustain", 0.6);
     h.type_edit("0%", "−50%", "fdcurve", 0.25);
     let (frame, _) = h.frame(vec![]);
+    position(&frame, "100 ms");
+    position(&frame, "10.00 s");
     position(&frame, "Filter envelope");
     position(&frame, "Amplitude envelope");
     assert_eq!(
@@ -319,7 +334,7 @@ fn f1257_lfo_sync_keeps_the_rate_and_routes_signed_pitch() {
     let hz = 0.05 * 600f64.powf(10. / 13.);
     h.type_edit(&format!("{hz:.2} Hz"), "30 Hz", "lforate", 1.);
     position(&frame, "−300 c");
-    assert!(h.type_value("30 Hz", "1/8T").is_empty());
+    assert!(h.type_value("30.0 Hz", "1/8T").is_empty());
 }
 
 #[test]
@@ -461,9 +476,9 @@ fn f1257_render_changes_with_card_edits_and_repeats_after_history_and_reopen() {
     h.edit("HP/LP ser", "filtmode", 0.);
     changed(&h, "ladder");
     assert!(h.press("Env").is_empty());
-    h.type_edit("1.0 ms", "100 ms", "fattack", 0.5);
+    h.type_edit("1 ms", "100 ms", "fattack", 0.5);
     changed(&h, "filter attack");
-    h.type_edit("1.0 ms", "100 ms", "aattack", 0.5);
+    h.type_edit("1 ms", "100 ms", "aattack", 0.5);
     changed(&h, "amp attack");
     assert!(h.press("LFO · Delay").is_empty());
     h.type_edit("0 c", "+300 c", "lfopitch", 0.75);
