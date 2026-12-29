@@ -690,3 +690,57 @@ fn the_three_cards_paint_no_stock_colour_on_a_light_palette() {
     }
     assert_eq!(found, BTreeSet::new());
 }
+
+#[test]
+fn aurora_matrix_values_line_up_with_their_sources() {
+    let mut rig = Rig::new(AURORA, 900.0);
+    rig.click("Mod");
+    let nodes = rig.frame(vec![]).0;
+    let bounds = |name: &str| {
+        let named = |node: &&Node| node.label().or(node.value()) == Some(name);
+        nodes.iter().find(named).unwrap().bounds().unwrap()
+    };
+    let mut above = f64::MIN;
+    for (source, label) in ["Env 1", "Env 2", "LFO 1", "LFO 2"].into_iter().enumerate() {
+        let value = rig.index(&format!("mtx{source}_0"));
+        let value = ndms_instruments::parameter_name(AURORA, value).unwrap();
+        let (label, value) = (bounds(label), bounds(value));
+        let apart = (label.y0 + label.y1 - value.y0 - value.y1) / 2.0;
+        assert!(apart.abs() < 2.0, "row {source} is {apart} points off");
+        assert!(value.y0 >= above, "row {source} covers the row above");
+        above = value.y1;
+    }
+}
+
+#[test]
+fn aurora_draws_only_sounding_waves_in_ink() {
+    // Whether each plot on the page holds an ink line, from top left to bottom right.
+    fn inked(rig: &mut Rig) -> Vec<bool> {
+        rig.frame(vec![]);
+        let shapes: Vec<_> = rig.paint.iter().map(|clipped| &clipped.shape).collect();
+        let plots = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == theme::WELL => Some(rect.rect),
+            _ => None,
+        });
+        plots
+            .filter(|plot| plot.height() > 50.0)
+            .map(|plot| {
+                shapes.iter().any(|shape| match shape {
+                    egui::Shape::Path(path) => {
+                        path.stroke.color == egui::epaint::ColorMode::Solid(theme::INK)
+                            && plot
+                                .expand(path.stroke.width)
+                                .contains_rect(shape.visual_bounding_rect())
+                    }
+                    _ => false,
+                })
+            })
+            .collect()
+    }
+    let mut rig = Rig::new(AURORA, 900.0);
+    assert_eq!(inked(&mut rig), [true, false]);
+    rig.set("osc2on", 1.0);
+    assert_eq!(inked(&mut rig), [true, true]);
+    rig.click("LFO");
+    assert_eq!(inked(&mut rig), [true, true]);
+}

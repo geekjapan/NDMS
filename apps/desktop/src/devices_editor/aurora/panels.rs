@@ -156,7 +156,7 @@ fn lfo_controls(ui: &mut Ui, chain: Chain<'_>, lfo: usize, controls: &mut Fields
             .collect();
         ui.painter().add(egui::Shape::line(
             points,
-            Stroke::new(1.5, theme::color(theme::SELECTED)),
+            Stroke::new(1.5, theme::color(theme::INK)),
         ));
     }
     row(ui, |ui| {

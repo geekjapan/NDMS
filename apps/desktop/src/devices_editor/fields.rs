@@ -264,8 +264,15 @@ impl<'a> Fields<'a> {
         let Some((index, _)) = self.parameter(id) else {
             return;
         };
+        // A grid centres a cell in its row by the asked height, so a bare value asks for all of it.
+        let height = if caption.is_empty() {
+            ui.spacing().interact_size.y
+        } else {
+            0.
+        };
+        let layout = egui::Layout::top_down(egui::Align::Min);
         // The cell comes first: a wrapping row places it, but not a scope around it.
-        cell(ui, unit.width(), |ui| {
+        ui.allocate_ui_with_layout(vec2(unit.width(), height), layout, |ui| {
             ui.push_id(id, |ui| {
                 if !caption.is_empty() {
                     let title = ui

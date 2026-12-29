@@ -496,7 +496,7 @@ fn waveform_stack<const N: usize>(
         position,
         Stroke::new(
             2.0,
-            theme::color(if on { theme::SELECTED } else { theme::MUTED }),
+            theme::color(if on { theme::INK } else { theme::SUBTLE }),
         ),
     );
     response
