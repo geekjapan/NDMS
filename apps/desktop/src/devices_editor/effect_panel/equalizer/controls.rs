@@ -4,7 +4,6 @@
 use eframe::egui::DragValue;
 
 use super::*;
-use crate::devices_editor::parameters::cv_control;
 
 pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
@@ -88,7 +87,7 @@ pub(super) fn routing(
         }
         let solo = choice(panel, layout.solo) == selected + 1;
         let response = ui.selectable_label(solo, "Listen");
-        cv_control(ui, &response, layout.solo);
+        panel.automation(ui, layout.solo, &response);
         if response.clicked() {
             panel.set(layout.solo, if solo { 0. } else { (selected + 1) as f64 });
         }
@@ -146,7 +145,7 @@ pub(super) fn band(
         ui.horizontal_wrapped(|ui| {
             let mut shape = band.shape;
             let response = choice_box(ui, "Shape", &SHAPES, 0..SHAPES.len(), &mut shape);
-            cv_control(ui, &response, base + 1);
+            panel.automation(ui, base + 1, &response);
             if shape != band.shape {
                 actions::Action::Shape(shape).apply(panel, layout, selected);
             }
@@ -154,7 +153,7 @@ pub(super) fn band(
             if !slopes.is_empty() {
                 let mut slope = band.slope;
                 let response = choice_box(ui, "Slope", &SLOPES, slopes.iter().copied(), &mut slope);
-                cv_control(ui, &response, layout.slope + selected);
+                panel.automation(ui, layout.slope + selected, &response);
                 if slope != band.slope {
                     panel.set(layout.slope + selected, slope as f64);
                 }
@@ -164,7 +163,7 @@ pub(super) fn band(
             ui.horizontal_wrapped(|ui| {
                 let mut mode = band.mode;
                 let response = choice_box(ui, "Mode", &MODES, 0..MODES.len(), &mut mode);
-                cv_control(ui, &response, base + 5);
+                panel.automation(ui, base + 5, &response);
                 if mode != band.mode {
                     actions::Action::Mode(mode).apply(panel, layout, selected);
                 }
@@ -205,7 +204,7 @@ pub(super) fn band_key(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
     let mut external = usize::from(all || panel.value(KEY + selected) >= 0.5);
     let before = external;
     let response = choice_box(ui, "Band key", &["Self", "External"], 0..2, &mut external);
-    cv_control(ui, &response, KEY + selected);
+    panel.automation(ui, KEY + selected, &response);
     if external == before {
         return;
     }
@@ -288,7 +287,7 @@ pub(super) fn engine(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: u
 fn toggle(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
     let value = panel.value(index) >= 0.5;
     let response = ui.selectable_label(value, label);
-    cv_control(ui, &response, index);
+    panel.automation(ui, index, &response);
     if response.clicked() {
         panel.set(index, f64::from(!value));
     }
@@ -298,7 +297,7 @@ fn menu(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str, names: &[
     let old = choice(panel, index).min(names.len() - 1);
     let mut next = old;
     let response = choice_box(ui, label, names, 0..names.len(), &mut next);
-    cv_control(ui, &response, index);
+    panel.automation(ui, index, &response);
     if next != old {
         panel.set(index, next as f64);
     }
@@ -357,7 +356,7 @@ fn number(
         })
         .update_while_editing(false);
     let response = ui.add(drag);
-    cv_control(ui, &response, index);
+    panel.automation(ui, index, &response);
     let stale = stale || !super::super::preview::valid_number_drag(&response, panel.stamp);
     if !stale
         && let Some((value, released)) = crate::mixer::pointer_touch(ui, &response, preview, value)

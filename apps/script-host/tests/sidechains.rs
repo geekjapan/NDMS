@@ -117,8 +117,51 @@ fn sidechains_follow_staged_track_and_device_order_and_undo_together() {
     assert!(!session.can_undo());
 }
 
+// A key only needs an existing source: one that closes a loop reads its previous block
+// (EngineRouting.cpp:147-174, 180-206 at ea4778c2).
 #[test]
-fn sidechain_edits_reject_feedback_and_invalid_targets_atomically() {
+fn sidechain_edits_may_close_a_loop_and_undo_together() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for (edit, device, instrument) in [
+        (
+            "nota.set_device_sidechain({...flux,deviceIndex:0,sourceTrackId:group.trackId})",
+            1,
+            -1,
+        ),
+        (
+            "nota.set_instrument_sidechain({...flux,sourceTrackId:group.trackId})",
+            -1,
+            1,
+        ),
+    ] {
+        let mut session = session(json!([
+            {"type":1,"name":"Flux","groupId":1,"instrument":{"kind":11},"devices":[{"builtinKind":1}]},
+            {"type":3,"name":"Group"}
+        ]));
+        let before = session.document().manifest().clone();
+        let source = format!(
+            r#"
+            tool({{can:'change',run() {{
+                const [flux,group] = nota.get_overview().tracks.map(t=>({{trackId:t.id}}));
+                {edit};
+            }}}});
+        "#
+        );
+        let staged = stage(&host, &session, &source, &cancel).unwrap();
+        let result = host.commit(&mut session, staged, &cancel).unwrap();
+        let flux = &session.document().manifest()["tracks"][0];
+        let source = |node: &Value| node["sidechainSource"].as_i64().unwrap_or(-1);
+        assert_eq!(source(&flux["devices"][0]), device, "{edit}");
+        assert_eq!(source(&flux["instrument"]), instrument, "{edit}");
+        session.undo(result.stamp).unwrap();
+        assert_eq!(session.document().manifest(), &before, "{edit}");
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn sidechain_edits_reject_invalid_targets_atomically() {
     let host = host();
     let cancel = Cancellation::default();
     let session = session(json!([
@@ -128,8 +171,6 @@ fn sidechain_edits_reject_feedback_and_invalid_targets_atomically() {
         {"type":1,"name":"Rhythm","instrument":{"kind":12,"bypassed":true}}
     ]));
     for edit in [
-        "nota.set_device_sidechain({...flux,deviceIndex:0,sourceTrackId:group.trackId})",
-        "nota.set_instrument_sidechain({...flux,sourceTrackId:group.trackId})",
         "nota.set_instrument_sidechain({...flux,sourceTrackId:flux.trackId})",
         "nota.set_instrument_sidechain({...flux,sourceTrackId:rhythm.trackId,sourcePart:0})",
         "nota.set_instrument_sidechain({...flux,sourceTrackId:-1,sourcePart:0})",
