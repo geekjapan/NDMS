@@ -95,10 +95,11 @@ fn scan_approved_binary(
         return Err(PluginError::Protocol("expected a catalog"));
     };
     let mut ids = std::collections::HashSet::new();
-    if catalog
-        .iter()
-        .any(|entry| entry.id.binary_format() != Some(format) || !ids.insert(entry.id))
-    {
+    if catalog.iter().any(|entry| {
+        entry.id.binary_format() != Some(format)
+            || !entry.id.supports_role(entry.instrument)
+            || !ids.insert(entry.id)
+    }) {
         return Err(PluginError::Protocol(
             "unexpected or duplicate class in scanner reply",
         ));
@@ -119,11 +120,17 @@ pub fn probe_binary(
     let Reply::Info(info) = process.request(&Request::ProbeBinary { id, path })? else {
         return Err(PluginError::Protocol("expected plugin information"));
     };
-    if info.descriptor.id != id {
+    if !matches_id(&info, id) {
         return Err(PluginError::Protocol("worker probed a different plugin"));
     }
     process.finish()?;
     Ok(info)
+}
+
+fn matches_id(info: &PluginInfo, id: PluginId) -> bool {
+    info.descriptor.id == id
+        && id.supports_role(info.instrument)
+        && id.supports_role(info.descriptor.instrument)
 }
 
 fn check_format(id: PluginId, approval: &ApprovedBinary) -> Result<(), PluginError> {
@@ -388,7 +395,7 @@ impl PluginHost {
             }
             *state = Opening::Finished(Arc::downgrade(&process.child));
         }
-        if info.descriptor.id != id || info.sample_rate != sample_rate {
+        if !matches_id(&info, id) || info.sample_rate != sample_rate {
             return Err(PluginError::Protocol(
                 "worker opened a different plugin or sample rate",
             ));
@@ -435,6 +442,18 @@ impl PluginHost {
         midi: &[MidiEvent],
         transport: Option<crate::PluginTransport>,
     ) -> Result<AudioBlock, PluginError> {
+        self.process_block_with_sidechain(input, None, events, midi, transport)
+    }
+
+    pub fn process_block_with_sidechain(
+        &mut self,
+        input: &AudioBlock,
+        sidechain: Option<&AudioBlock>,
+        events: &[ParameterEvent],
+        midi: &[MidiEvent],
+        transport: Option<crate::PluginTransport>,
+    ) -> Result<AudioBlock, PluginError> {
+        let sidechain = sidechain.filter(|_| self.info.descriptor.sidechain.is_some());
         if let Some(position) = transport {
             position.validate()?;
         }
@@ -461,7 +480,11 @@ impl PluginHost {
             || events
                 .windows(2)
                 .any(|pair| pair[0].frame_offset > pair[1].frame_offset)
-            || input.iter().flatten().any(|sample| !sample.is_finite())
+            || input
+                .iter()
+                .chain(sidechain.into_iter().flatten())
+                .flatten()
+                .any(|sample| !sample.is_finite())
         {
             return Err(PluginError::InvalidRequest(
                 "invalid audio or parameter events",
@@ -475,6 +498,7 @@ impl PluginHost {
         }
         let Reply::Audio(output) = self.process.request(&Request::Process {
             input: input.to_vec(),
+            sidechain: sidechain.map(|key| key.to_vec()),
             events: events.to_vec(),
             midi: midi.to_vec(),
             transport,

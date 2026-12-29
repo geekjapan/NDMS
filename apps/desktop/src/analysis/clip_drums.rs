@@ -9,7 +9,7 @@ use ndms_racks::{Chain, Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{AudioAnalysisEdit, AudioClipAnalysis, SessionNote};
 use ndms_transport::TempoMap;
 
-use super::clip_midi::MidiInput;
+use super::clip_midi::{MidiInput, Timing};
 
 const DRUM_PADS: [(u8, &str); 3] = [(36, "Kick"), (38, "Snare"), (42, "Hat")];
 
@@ -17,6 +17,8 @@ const DRUM_PADS: [(u8, &str); 3] = [(36, "Kick"), (38, "Snare"), (42, "Hat")];
 pub(crate) enum DrumMidiMode {
     Drums,
     Slice,
+    PlaybackDrums,
+    PlaybackSlice,
 }
 
 pub(super) fn convert_drums_or_slices(
@@ -30,15 +32,12 @@ pub(super) fn convert_drums_or_slices(
         completed: 0,
         total: 0,
     });
-    let input = MidiInput::read(&source, tempo, job)?;
-    let rate = input.audio.sample_rate as usize;
-    let mut mono = Vec::new();
-    mono.try_reserve_exact(input.audio.frames.len())
-        .map_err(|_| AnalysisError::TooLarge)?;
-    for block in input.audio.frames.chunks(8192) {
-        job.cancellation.check()?;
-        mono.extend(block.iter().map(|[left, right]| left * 0.5 + right * 0.5));
-    }
+    let timing = match mode {
+        DrumMidiMode::Drums | DrumMidiMode::Slice => Timing::Source,
+        DrumMidiMode::PlaybackDrums | DrumMidiMode::PlaybackSlice => Timing::Playback,
+    };
+    let mut input = MidiInput::open(&source, tempo, timing, job)?;
+    let (mono, rate) = input.mono(job)?;
     let onsets = detect_onsets(&mono, rate, job.cancellation)?;
 
     (job.progress)(Progress {
@@ -51,15 +50,19 @@ pub(super) fn convert_drums_or_slices(
         mono: &mono,
         rate,
     };
-    let (chains, notes) = match mode {
-        DrumMidiMode::Drums => clip.drums(onsets, job.cancellation)?,
-        DrumMidiMode::Slice => clip.slices(onsets, job.cancellation)?,
+    let (result, empty_message) = match mode {
+        DrumMidiMode::Drums | DrumMidiMode::PlaybackDrums => (
+            clip.drums(onsets, job.cancellation)?,
+            "no drum hits found in the audio clip",
+        ),
+        DrumMidiMode::Slice | DrumMidiMode::PlaybackSlice => (
+            clip.slices(onsets, job.cancellation)?,
+            "the clip has no playable slices",
+        ),
     };
+    let (chains, notes) = result;
     if notes.is_empty() {
-        return Err(AnalysisError::Audio(match mode {
-            DrumMidiMode::Drums => "no drum hits found in the audio clip",
-            DrumMidiMode::Slice => "the clip has no playable slices",
-        }));
+        return Err(AnalysisError::Audio(empty_message));
     }
     let mut rack = RackState::empty(RackKind::Drum);
     rack.chains = chains;

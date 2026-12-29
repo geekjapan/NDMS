@@ -10,6 +10,7 @@ mod rack;
 pub use ndms_racks::HostedTelemetry;
 pub use rack::{PreparedOfflineRackEffect, PreparedOfflineRackInstrument};
 
+use ndms_effects::Sidechain;
 use ndms_media::Audio;
 use ndms_midi::MidiEvent;
 use ndms_mixer::{EffectId, Frame, NodeId};
@@ -350,7 +351,7 @@ impl HostedOfflineRenderer {
         ),
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl IntoIterator<Item = crate::FrozenPlaybackSource>,
     ) -> Result<Self, RenderError> {
         Self::prepare_with_frozen_in_mode(
             document, rate, inserts, racks, custom, policy, frozen, true,
@@ -372,7 +373,7 @@ impl HostedOfflineRenderer {
         ),
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl IntoIterator<Item = crate::FrozenPlaybackSource>,
         offline_mode: bool,
     ) -> Result<Self, RenderError> {
         let (rack_effects, rack_instruments) = racks;
@@ -733,10 +734,7 @@ impl HostedInserts {
             });
         }
         let manifest = document.manifest();
-        let owner = match insert.node {
-            NodeId::Track(track) => &manifest["tracks"][track],
-            NodeId::Master => &manifest["master"],
-        };
+        let owner = rack::owner_row(manifest, insert.node);
         let (device, kind) = if let Some(slot) = insert.slot {
             (&owner["devices"][slot], "builtinKind")
         } else {
@@ -754,12 +752,6 @@ impl HostedInserts {
         if device["pluginId"].as_str().and_then(|id| id.parse().ok()) != Some(binding.plugin) {
             return Err(HostedInsertError::PluginMismatch(insert));
         }
-        if device["sidechainSource"]
-            .as_i64()
-            .is_some_and(|track| track >= 0)
-        {
-            return Err(HostedInsertError::UnsupportedRouting(insert));
-        }
         let info = host.info().ok_or(HostedInsertError::NotReady)?;
         let automation = automation::AutomationLanes::bind(owner, insert.slot, info, &clock.tempo)
             .ok_or(HostedInsertError::UnsupportedRouting(insert))?;
@@ -770,12 +762,11 @@ impl HostedInserts {
             Host::Offline(offline) => synchronous_latency(&mut offline.host, offline_mode)?,
             _ => binding.latency,
         };
-        entry.insert(HostedProcessor::new(
-            host,
-            latency,
-            clock.clone(),
-            automation,
-        )?);
+        let mut processor = HostedProcessor::new(host, latency, clock.clone(), automation)?;
+        if processor.accepts_sidechain() {
+            processor.mix = device["sidechainMix"].as_f64().unwrap_or(1.).clamp(0., 1.) as f32;
+        }
+        entry.insert(processor);
         Ok(())
     }
 
@@ -783,17 +774,29 @@ impl HostedInserts {
         self.processors.remove(&insert)
     }
 
-    /// Leave hosted automation out of the native mixer's document.
+    /// Keep disconnected routes and hosted automation in the saved document only.
     pub(crate) fn mixer_document(
         &self,
         document: &ProjectDocument,
     ) -> Result<Option<ProjectDocument>, RenderError> {
         let mut projection = None;
-        for insert in self
-            .processors
-            .keys()
-            .filter(|insert| insert.slot.is_none())
-        {
+        for (insert, processor) in &self.processors {
+            if let Some(slot) = insert.slot {
+                let owner = rack::owner_row(document.manifest(), insert.node);
+                let device = &owner["devices"][slot];
+                if let Some(source) = device["sidechainSource"].as_u64()
+                    && (!processor.accepts_sidechain()
+                        || document.manifest()["tracks"].get(source as usize).is_none())
+                {
+                    let manifest = projection.get_or_insert_with(|| document.manifest().clone());
+                    let owner = match insert.node {
+                        NodeId::Track(track) => &mut manifest["tracks"][track],
+                        NodeId::Master => &mut manifest["master"],
+                    };
+                    owner["devices"][slot]["sidechainSource"] = (-1).into();
+                }
+                continue;
+            }
             let NodeId::Track(track) = insert.node else {
                 continue;
             };
@@ -892,6 +895,8 @@ pub(crate) struct HostedProcessor {
     host: Host,
     identity: Option<Arc<()>>,
     input: AudioBlock,
+    sidechain: Option<AudioBlock>,
+    mix: f32,
     wet: Option<AudioBlock>,
     tile_offset: usize,
     dry: DryDelay,
@@ -921,6 +926,8 @@ impl HostedProcessor {
             host,
             identity: None,
             input: [[0.0; 2]; BLOCK_FRAMES],
+            sidechain: None,
+            mix: 1.,
             wet: None,
             tile_offset: 0,
             dry: DryDelay::new(latency)?,
@@ -934,6 +941,12 @@ impl HostedProcessor {
             invalid_tile: false,
             dropped_events: false,
         })
+    }
+
+    fn accepts_sidechain(&self) -> bool {
+        self.host
+            .info()
+            .is_some_and(|info| info.descriptor.sidechain.is_some())
     }
 
     pub(crate) fn latency_frames(&self) -> usize {
@@ -960,12 +973,14 @@ impl HostedProcessor {
         std::mem::swap(next, old);
         // Keep the open tile and worker state while adopting the incoming graph's clock.
         std::mem::swap(&mut next.clock, &mut old.clock);
+        std::mem::swap(&mut next.mix, &mut old.mix);
         std::mem::swap(&mut next.automation, &mut old.automation);
         std::mem::swap(&mut next.mapped_parameters, &mut old.mapped_parameters);
     }
 
     pub(crate) fn reset(&mut self) {
         self.wet = None;
+        self.sidechain = None;
         self.tile_offset = 0;
         self.dry.reset();
         self.parameter_count = 0;
@@ -989,7 +1004,41 @@ impl HostedProcessor {
         }
     }
 
-    pub(crate) fn process(&mut self, frames: &mut [Frame], start: u64, mut events: &[MidiEvent]) {
+    pub(crate) fn process(&mut self, frames: &mut [Frame], start: u64, events: &[MidiEvent]) {
+        self.process_with_sidechain(frames, start, events, None);
+    }
+
+    pub(crate) fn process_with_sidechain(
+        &mut self,
+        frames: &mut [Frame],
+        start: u64,
+        events: &[MidiEvent],
+        sidechain: Option<Sidechain<'_>>,
+    ) {
+        self.process_block(frames, start, events, sidechain, None);
+    }
+
+    pub(crate) fn process_instrument(
+        &mut self,
+        frames: &mut [Frame],
+        start: u64,
+        events: &[MidiEvent],
+        timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        self.process_block(frames, start, events, None, timeline);
+    }
+
+    fn process_block(
+        &mut self,
+        frames: &mut [Frame],
+        start: u64,
+        mut events: &[MidiEvent],
+        sidechain: Option<Sidechain<'_>>,
+        timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        let key = sidechain.filter(|_| self.accepts_sidechain());
+        let gain = key.map_or(1., |key| 10_f32.powf(key.gain_db.clamp(-24., 24.) * 0.05));
+        let mix = key.map_or(self.mix, |key| key.mix);
         for (index, frame) in frames.iter_mut().enumerate() {
             let absolute = start.saturating_add(index as u64);
             if self.tile_offset == 0 {
@@ -1018,7 +1067,7 @@ impl HostedProcessor {
                         break;
                     }
                     self.invalid_tile |= event.frame_offset as usize != index
-                        || (!self.invalid_tile && !midi.push(event, offset));
+                        || (!self.invalid_tile && !midi.push(event, offset, timeline));
                     events = rest;
                 }
             }
@@ -1029,8 +1078,20 @@ impl HostedProcessor {
                 frame.map(|value| if value.is_finite() { value } else { 0.0 })
             };
             self.input[offset] = input;
-            let dry = self.dry.tick(input);
-            *frame = self.wet.as_ref().map_or(dry, |wet| wet[offset]);
+            if let Some(sample) = key.and_then(|key| key.frames.get(index)) {
+                self.sidechain.get_or_insert([[0.; 2]; BLOCK_FRAMES])[offset] = sample.map(|v| {
+                    let scaled = v * gain;
+                    if scaled.is_finite() { scaled } else { 0. }
+                });
+            }
+            let (dry, amount) = self.dry.tick(input, mix);
+            *frame = match &self.wet {
+                Some(wet) if amount == 1. => wet[offset],
+                Some(wet) => {
+                    std::array::from_fn(|i| dry[i] * (1. - amount) + wet[offset][i] * amount)
+                }
+                None => dry,
+            };
             self.tile_offset += 1;
             if self.tile_offset == BLOCK_FRAMES {
                 self.render_tile();
@@ -1041,7 +1102,8 @@ impl HostedProcessor {
                 if event.frame_offset as usize != frames.len() {
                     break;
                 }
-                self.invalid_tile |= !self.invalid_tile && !midi.push(event, self.tile_offset);
+                self.invalid_tile |=
+                    !self.invalid_tile && !midi.push(event, self.tile_offset, timeline);
             }
         }
         self.check_offline_events();
@@ -1100,8 +1162,9 @@ impl HostedProcessor {
                     host.endpoint.reset_audio();
                     self.dropped_events = true;
                     resend = true;
-                } else if !host.endpoint.submit_timed_block(
+                } else if !host.endpoint.submit_block_with_sidechain(
                     &self.input,
+                    self.sidechain.as_ref(),
                     parameters,
                     midi,
                     self.transport,
@@ -1115,10 +1178,13 @@ impl HostedProcessor {
                 }
             }
             Host::Offline(host) if !host.failed => {
-                match host
-                    .host
-                    .process_block(&self.input, parameters, midi, self.transport)
-                {
+                match host.host.process_block_with_sidechain(
+                    &self.input,
+                    self.sidechain.as_ref(),
+                    parameters,
+                    midi,
+                    self.transport,
+                ) {
                     Ok(wet) => host.output = Some(wet),
                     Err(error) => host.fail(error),
                 }
@@ -1141,6 +1207,7 @@ impl HostedProcessor {
                 midi.finish();
             }
         }
+        self.sidechain = None;
         if resend {
             self.resend_mapped_parameters();
         }
@@ -1192,7 +1259,7 @@ impl HostedProcessor {
 }
 
 struct DryDelay {
-    samples: Vec<Frame>,
+    samples: Vec<(Frame, f32)>,
     position: usize,
     filled: usize,
 }
@@ -1206,7 +1273,7 @@ impl DryDelay {
         samples
             .try_reserve_exact(frames)
             .map_err(HostedInsertError::Allocation)?;
-        samples.resize(frames, [0.0; 2]);
+        samples.resize(frames, ([0.0; 2], 1.));
         Ok(Self {
             samples,
             position: 0,
@@ -1219,8 +1286,8 @@ impl DryDelay {
         self.filled = 0;
     }
 
-    fn tick(&mut self, input: Frame) -> Frame {
-        let old = std::mem::replace(&mut self.samples[self.position], input);
+    fn tick(&mut self, input: Frame, mix: f32) -> (Frame, f32) {
+        let old = std::mem::replace(&mut self.samples[self.position], (input, mix));
         self.position += 1;
         if self.position == self.samples.len() {
             self.position = 0;
@@ -1229,7 +1296,7 @@ impl DryDelay {
             return old;
         }
         self.filled += 1;
-        [0.0; 2]
+        ([0.0; 2], 1.)
     }
 }
 

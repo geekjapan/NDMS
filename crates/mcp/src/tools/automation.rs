@@ -3,8 +3,8 @@
 
 use crate::automation_controls::AutomationPublication;
 use ndms_session::{
-    AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceKind, ProjectSession,
-    Stamp, TrackId, builtin_instrument_parameter_index,
+    AutomationBreakpoint, AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command,
+    DeviceKind, ProjectSession, Stamp, TrackId, builtin_instrument_parameter_index,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,14 +24,6 @@ const TARGETS: [&str; 8] = [
     "tempo",
     "midi_cc",
 ];
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Point {
-    beat: f64,
-    value: f64,
-    curve: f64,
-}
 
 fn lane_owner<'a>(
     args: &Value,
@@ -263,11 +255,18 @@ pub(super) fn edit(
         return add_instrument_lane(args, session, stamp);
     }
     if name == "remove_automation_lane" {
-        let (track, _) = lane_owner(args, session)?;
+        let (track, owner) = lane_owner(args, session)?;
         let index = index(args, "laneIndex")?;
-        session
-            .apply(stamp, &[Command::RemoveAutomationLane { track, index }])
-            .map_err(session_error)?;
+        let command = if track.is_none() && owner["automation"][index]["target"] == 6 {
+            Command::EditBuiltinAutomation {
+                track,
+                expected: AutomationLaneKey(6, -1, -1),
+                action: BuiltinAutomationEdit::Remove { index },
+            }
+        } else {
+            Command::RemoveAutomationLane { track, index }
+        };
+        session.apply(stamp, &[command]).map_err(session_error)?;
         return Ok(Value::Null);
     }
     Err("Unknown automation edit".into())
@@ -334,35 +333,19 @@ pub(crate) fn set_points(
     } else {
         resolve_target(session, track, kind, device, parameter)?
     };
-    let mut points: Vec<Point> = serde_json::from_value(args["points"].clone())
+    let mut points = Vec::<AutomationBreakpoint>::deserialize(&args["points"])
         .map_err(|_| "Each point needs beat, value and curve numbers")?;
-    points.sort_by(|left, right| left.beat.total_cmp(&right.beat));
-    if points.windows(2).any(|pair| pair[0].beat == pair[1].beat) {
-        return Err("Point beats must be unique for this edit".into());
+    if target == AutomationTarget::Tempo {
+        for point in &mut points {
+            point.beat = point.beat.max(0.);
+            point.value = point.value.clamp(20., 300.);
+        }
     }
-    let existing = items(&lane["points"]);
-    if existing.len() > super::MAX_EDITS {
-        return Err("Existing lane exceeds the MCP edit limit".into());
-    }
-    let mut commands = Vec::with_capacity(points.len() + existing.len());
-    for point in existing {
-        let beat = point["beat"]
-            .as_f64()
-            .ok_or("Invalid existing automation beat")?;
-        commands.push(Command::SetAutomationPoint {
-            target,
-            beat,
-            point: None,
-        });
-    }
-    commands.extend(points.into_iter().map(|point| Command::SetAutomationPoint {
+    let commands = [Command::ReplaceAutomationPoints {
         target,
-        beat: point.beat,
-        point: Some(AutomationPoint {
-            value: point.value,
-            curve: point.curve,
-        }),
-    }));
+        index: index(args, "laneIndex")?,
+        points,
+    }];
     if let Some((slot, grant)) = hosted {
         let preview = session.preview(stamp, &commands).map_err(session_error)?;
         grant.validate(

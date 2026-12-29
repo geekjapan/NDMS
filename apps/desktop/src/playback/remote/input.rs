@@ -17,9 +17,10 @@ pub(crate) struct Input {
 }
 
 /// Release against the accepted press address even while an edit is preparing.
-pub(super) fn enqueue(
+pub(super) fn route(
     input: &mut Input,
-    control: &mut Control,
+    control: Option<&mut Control>,
+    record: impl FnOnce(MidiEvent),
     session: &ProjectSession,
     event: &RemoteEvent,
 ) -> Result<(), LiveMidiSubmitError> {
@@ -132,6 +133,10 @@ pub(super) fn enqueue(
         role: 0,
         channel,
         kind,
+    };
+    record(wire);
+    let Some(control) = control else {
+        return Ok(());
     };
     let message = if matches!(kind, MidiEventKind::ControlChange { .. }) {
         LiveMidiEvent::addressed_controller(wire)

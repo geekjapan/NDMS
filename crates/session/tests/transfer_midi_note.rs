@@ -122,3 +122,67 @@ fn cross_clip_copy_keeps_original_and_rejects_incompatible_or_out_of_bounds_batc
         }
     }
 }
+
+#[test]
+fn piano_clipboard_survives_cut_retimes_mpe_and_cannot_cross_projects() {
+    let mut session = fixture(false);
+    let track = session.track_id(0).unwrap();
+    let source = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let target = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    let note = session.note_id(source, 0).unwrap();
+    let mut snapshot = session.copy_note(note).unwrap();
+    snapshot.start = 1.75;
+    snapshot.length = 0.25;
+    snapshot.pitch = 61;
+    let before = session.document().manifest().clone();
+    session
+        .apply(session.stamp(), &[Command::DeleteNote { note }])
+        .unwrap();
+    let paste = Command::PasteNotes {
+        clip: target,
+        notes: vec![snapshot],
+        duplicate: false,
+    };
+    assert!(serde_json::to_value(&paste).is_err());
+    session
+        .apply(session.stamp(), std::slice::from_ref(&paste))
+        .unwrap();
+    let after = session.document().manifest().clone();
+    assert_eq!(
+        after["tracks"][0]["midiClips"][1]["notes"][1],
+        json!({
+            "pitch":61, "start":1.75, "length":0.25, "velocity":0.7, "muted":true,
+            "extension":{"source":"keep"}, "mpe":{"pressure":[0.125,0.5]}
+        })
+    );
+    for _ in 0..2 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest()["tracks"], before["tracks"]);
+    for _ in 0..2 {
+        session.redo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest()["tracks"], after["tracks"]);
+    let mut other = fixture(false);
+    let Command::PasteNotes { notes, .. } = paste else {
+        unreachable!()
+    };
+    let stamp = other.stamp();
+    let clip = other
+        .clip_id(other.track_id(0).unwrap(), ClipKind::Midi, 0)
+        .unwrap();
+    assert!(
+        other
+            .apply(
+                stamp,
+                &[Command::PasteNotes {
+                    clip,
+                    notes,
+                    duplicate: true
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(other.stamp(), stamp);
+    assert!(!other.can_undo());
+}

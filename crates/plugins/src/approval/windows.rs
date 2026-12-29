@@ -53,24 +53,35 @@ pub struct StagedBinary(Selection);
 pub struct ApprovedBinary(Arc<Selection>);
 
 impl StagedBinary {
-    pub fn stage(format: BinaryFormat, path: &Path) -> Result<Self, PluginError> {
-        let source = absolute_local(path)?;
+    fn bundle_module(format: BinaryFormat, source: &Path) -> Result<Option<PathBuf>, PluginError> {
         let name = source.file_name().ok_or(invalid(INVALID_ARTIFACT))?;
         let directory = match (format, source.extension().and_then(OsStr::to_str)) {
             (BinaryFormat::Vst2, Some("dll")) => false,
             (BinaryFormat::Vst3, Some("vst3")) => true,
             _ => return Err(invalid(INVALID_ARTIFACT)),
         };
-        let temp = absolute_local(&std::env::temp_dir())?;
-        if temp.starts_with(&source) {
-            return Err(invalid(INVALID_ARTIFACT));
-        }
         #[cfg(target_arch = "x86_64")]
         let folder = "x86_64-win";
         #[cfg(target_arch = "aarch64")]
         let folder = "arm64-win";
-        let bundle_module = directory.then(|| Path::new("Contents").join(folder).join(name));
+        Ok(directory.then(|| Path::new("Contents").join(folder).join(name)))
+    }
 
+    /// Recheck catalog metadata without copying the artifact or granting launch permission.
+    pub fn source_digest(format: BinaryFormat, source: &Path) -> Result<[u8; 32], PluginError> {
+        let source = absolute_local(source)?;
+        let module = Self::bundle_module(format, &source)?;
+        Ok(inspect(&source, module.as_deref(), None, false)?.0.digest)
+    }
+
+    pub fn stage(format: BinaryFormat, path: &Path) -> Result<Self, PluginError> {
+        let source = absolute_local(path)?;
+        let name = source.file_name().ok_or(invalid(INVALID_ARTIFACT))?;
+        let bundle_module = Self::bundle_module(format, &source)?;
+        let temp = absolute_local(&std::env::temp_dir())?;
+        if temp.starts_with(&source) {
+            return Err(invalid(INVALID_ARTIFACT));
+        }
         let (_temp_parents, temp_root, _) = pin(&temp, true)?;
         if volume_flags(&temp_root)? & FILE_PERSISTENT_ACLS == 0 {
             return Err(invalid(
@@ -121,6 +132,13 @@ impl ApprovedBinary {
     pub fn format(&self) -> BinaryFormat {
         self.0.format
     }
+    /// Matches the selected file identity and contents, independent of the approval session.
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.format() == other.format()
+            && self.source_path() == other.source_path()
+            && self.0.selected == other.0.selected
+    }
+
     pub fn same_approval(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

@@ -2,7 +2,7 @@
 
 [Nota の固定版](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7) を Rust に移植しています。対象はアプリ 0.64.1、エンジン 0.42.1、保存形式 v39 です。開発中のため、動作確認には合成データか、バックアップのある曲の複製を使ってください。
 
-[ロードマップと受け入れ条件](docs/roadmap.md) ・ [検証結果と操作動画](docs/verification/README.md) ・ [進捗 Issue](https://github.com/geekjapan/NDMS/issues/1) ・ [ローカル配布物](packaging/README.md)
+[ロードマップと受け入れ条件](docs/roadmap.md) ・ [移植範囲と残件](docs/verification/port/README.md) ・ [検証結果と操作動画](docs/verification/README.md) ・ [進捗 Issue](https://github.com/geekjapan/NDMS/issues/1) ・ [ローカル配布物](packaging/README.md)
 
 ビルドには Rust 1.95.0 と対象環境の C/C++20 ツールチェーンを使います。音程を保つワープには [Signalsmith Stretch](crates/clip/vendor/README.md) を静的リンクします。元版のエンジンは不要です。
 

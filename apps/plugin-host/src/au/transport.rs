@@ -307,7 +307,7 @@ mod tests {
         let mut render_position = 0.;
         let mut render = |unit: &mut Unit, transport| {
             PluginBackend::set_transport(unit, transport);
-            let output = PluginBackend::process(unit, &input, &[]).unwrap();
+            let output = PluginBackend::process(unit, &input, None, &[], &[]).unwrap();
             assert!(output.iter().any(|frame| frame[0].abs() > 0.));
             let read = probe
                 .reading
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(render(&mut unit, Some(position)).changed, 1);
 
         PluginBackend::reset(&mut unit).unwrap();
-        PluginBackend::process(&mut unit, &input, &[]).unwrap();
+        PluginBackend::process(&mut unit, &input, None, &[], &[]).unwrap();
         let reset = probe.reading.take().unwrap();
         assert_eq!(reset.statuses, [0; 4]);
         assert_eq!((reset.sample, reset.tempo, reset.changed), (0., 120., 0));

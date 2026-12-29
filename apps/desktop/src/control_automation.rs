@@ -86,7 +86,9 @@ impl Control<'_> {
             )
         } else {
             let Some((lane, resume)) = lane_status(self.session, self.track, |lane| {
-                if let Some(name) = name {
+                if matches!(self.target, AutomationTarget::RackCustom { .. }) {
+                    crate::custom_devices::rack_lane(lane) == Some(self.key)
+                } else if let Some(name) = name {
                     named_slot(lane, -1) && lane["pluginParamId"] == name
                 } else {
                     AutomationLaneKey::from_lane(lane) == Some(self.key)
@@ -96,7 +98,7 @@ impl Control<'_> {
                 return;
             };
             let delete = lane.map(|index| {
-                if name.is_some() {
+                if name.is_some() || matches!(self.target, AutomationTarget::RackCustom { .. }) {
                     Command::RemoveAutomationLane {
                         track: self.track,
                         index,

@@ -16,6 +16,18 @@ use super::*;
 
 const RATE: u32 = 48_000;
 
+fn load_arrangement(workspace: &mut Workspace) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while workspace.assets.validation.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        if workspace.assets.poll() {
+            workspace.refresh();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(workspace.playable());
+}
+
 fn frame(ctx: &Context, form: &mut ExportForm, events: Vec<Event>) -> (TreeUpdate, Option<bool>) {
     let mut result = None;
     let output = ctx.run(
@@ -88,6 +100,24 @@ fn edit(ctx: &Context, form: &mut ExportForm, previous: &str, input: &str) -> Tr
     .0
 }
 
+fn has(tree: &TreeUpdate, label: &str) -> bool {
+    tree.nodes
+        .iter()
+        .any(|(_, node)| node.label().or(node.value()) == Some(label))
+}
+fn select(ctx: &Context, form: &mut ExportForm, current: &str, choice: &str) {
+    let tree = frame(ctx, form, vec![]).0;
+    click(ctx, form, &tree, current);
+    let menu = frame(ctx, form, vec![]).0;
+    click(ctx, form, &menu, choice);
+    let closed = frame(ctx, form, vec![]).0;
+    assert!(
+        !has(&closed, current),
+        "Menu stayed open after choosing {choice}"
+    );
+    control(&closed, choice);
+}
+
 #[test]
 fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
     let root = tempfile::tempdir().unwrap();
@@ -125,8 +155,11 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
     assert_eq!(renderer.duration_frames(), 240_000);
     let full_pcm = renderer.render(240_000, 257).unwrap().frames;
     let mut workspace = Workspace::new(document, &ctx, false);
-    workspace.assets.validation = Some(Ok(240_000));
+    load_arrangement(&mut workspace);
     let mut form = ExportForm::new(&workspace);
+    select(&ctx, &mut form, "WAV 24-bit PCM", "WAV 32-bit float");
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    click(&ctx, &mut form, &tree, "Add a one-bar tail");
     let output = root.path().join("section.wav");
     let write = |form: &ExportForm, expected: Option<Range<u64>>, output_frames: usize| {
         let options = form.draft.options_at(&workspace.song.tempo);
@@ -169,7 +202,7 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
         click(&ctx, &mut form, &tree, "Choose destination…"),
         Some(true)
     );
-    assert_eq!(write(&form, None, 240_000), full_pcm);
+    assert_eq!(write(&form, Some(0..240_000), 240_000), full_pcm);
 
     click(&ctx, &mut form, &tree, "Custom");
     let tree = frame(&ctx, &mut form, vec![]).0;
@@ -194,7 +227,7 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
         click(&ctx, &mut form, &tree, "Choose destination…"),
         Some(true)
     );
-    let custom = write(&form, Some(84_002..144_000), 203_998);
+    let custom = write(&form, Some(84_002..288_000), 203_998);
     assert_eq!(custom[..155_998], full_pcm[84_002..]);
     assert_eq!(custom[155_998..], [[0.0; 2]; 48_000]);
 
@@ -204,6 +237,11 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
         &tree,
         "Estimated output · 4.2 s · ≈ 1.63 MB · one file per track",
     );
+    control(&tree, "Selected folder");
+    assert!(!has(&tree, "New folder name"));
+    assert!(!has(&tree, "Group routing"));
+    click(&ctx, &mut form, &tree, "New subfolder");
+    let tree = frame(&ctx, &mut form, vec![]).0;
     control(&tree, "New folder name");
     for (format, rate, kbps, estimate) in [
         (ExportFormat::Wav24, 96_000, 320, "2.45"),
@@ -234,27 +272,9 @@ fn export_format_menu_gates_dither_rates_and_mp3_quality() {
     let mut form = ExportForm::new(&workspace);
 
     const DITHER: &str = "Apply TPDF dither";
-    fn has(tree: &TreeUpdate, label: &str) -> bool {
-        tree.nodes
-            .iter()
-            .any(|(_, node)| node.label().or(node.value()) == Some(label))
-    }
-    fn select(ctx: &Context, form: &mut ExportForm, current: &str, choice: &str) {
-        let tree = frame(ctx, form, vec![]).0;
-        click(ctx, form, &tree, current);
-        let menu = frame(ctx, form, vec![]).0;
-        click(ctx, form, &menu, choice);
-        let closed = frame(ctx, form, vec![]).0;
-        assert!(
-            !has(&closed, current),
-            "Menu stayed open after choosing {choice}"
-        );
-        control(&closed, choice);
-    }
-
     let tree = frame(&ctx, &mut form, vec![]).0;
     assert!(!has(&tree, DITHER));
-    let mut current = "WAV 32-bit float";
+    let mut current = "WAV 24-bit PCM";
     for (label, format, allows_dither) in [
         ("WAV 16-bit PCM", ExportFormat::Wav16, true),
         ("WAV 24-bit PCM", ExportFormat::Wav24, false),
@@ -347,7 +367,7 @@ fn export_loop_defaults_to_four_bars_in_the_project_meter() {
     );
     assert_eq!(
         form.draft.options_at(&workspace.song.tempo).range,
-        Some(0..288_000)
+        Some(0..360_000)
     );
 }
 
@@ -370,4 +390,203 @@ fn export_positions_preserve_fractional_beats_across_meter_changes() {
             Some(position)
         );
     }
+}
+
+#[test]
+fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("Pulse.nota");
+    fs::create_dir(&source).unwrap();
+    let mut audio = Audio {
+        sample_rate: RATE,
+        frames: vec![[0.0; 2]; 6000],
+    };
+    audio.frames[5900] = [0.5, -0.25];
+    audio.write_wav(&source.join("input.wav")).unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["loopStart"] = json!(0.0);
+    manifest["transport"]["loopEnd"] = json!(0.25);
+    manifest["tracks"] = json!([{
+        "type":0, "audioClips":[{"sample":"input.wav", "lengthFrames":6000}],
+        "devices":[{"builtinKind":3}]
+    }]);
+    fs::write(source.join("project.json"), manifest.to_string()).unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let document = ProjectDocument::open(&source).unwrap();
+    let mut workspace = Workspace::new(document, &ctx, false);
+    load_arrangement(&mut workspace);
+    let mut form = ExportForm::new(&workspace);
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "WAV 24-bit PCM");
+    control(&tree, "48000 Hz");
+    control(&tree, "Estimated output · 2.1 s · ≈ 0.61 MB · one file");
+    let mut reference: Option<Vec<[f32; 2]>> = None;
+    for (name, n) in [
+        ("Loop", 102_000),
+        ("Full song", 102_000),
+        ("Add a one-bar tail", 6000),
+    ] {
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        click(&ctx, &mut form, &tree, name);
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        assert_eq!(
+            click(&ctx, &mut form, &tree, "Choose destination…"),
+            Some(true)
+        );
+        let target = root.path().join(format!("{name}.wav"));
+        let options = form.draft.options_at(&workspace.song.tempo);
+        let report = form
+            .draft
+            .mode
+            .write(
+                workspace.session.document(),
+                &target,
+                &options,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let actual = ndms_import::decode_with_metadata(&target).unwrap();
+        assert_eq!(actual.wav_encoding, Some(ndms_media::WavEncoding::Pcm24));
+        assert_eq!(actual.metadata.sample_rate, RATE);
+        assert_eq!(actual.audio.frames.len(), n, "{name}");
+        assert_eq!(report.frames, n as u64);
+        if let Some(expected) = reference.as_deref() {
+            assert_eq!(actual.audio.frames, expected[..n]);
+        } else {
+            assert!(
+                actual.audio.frames[6000..]
+                    .iter()
+                    .flatten()
+                    .any(|s| s.abs() > 0.001)
+            );
+            reference = Some(actual.audio.frames);
+        }
+    }
+}
+
+#[test]
+fn export_rounds_the_duration_up_even_when_the_start_rounds_up() {
+    let ctx = Context::default();
+    let workspace = Workspace::new(ProjectDocument::new(), &ctx, false);
+    let mut form = ExportForm::new(&workspace);
+    form.draft.beats = Some((0.25, 0.50001));
+    form.draft.options.sample_rate = 44_100;
+    let range = form.draft.options_at(&workspace.song.tempo).range.unwrap();
+    // Start at frame 5512.5. Duration is 5512.7205 frames.
+    assert_eq!(range, 5513..11026);
+}
+
+#[test]
+fn desktop_stem_job_uses_the_selected_folder_and_keeps_undo_redo_and_saved_mix() {
+    use ndms_session::Command;
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("Group.nota");
+    let output = root.path().join("chosen");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("notes"), b"keep").unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["loopStart"] = json!(0.125);
+    manifest["transport"]["loopEnd"] = json!(0.375);
+    manifest["tracks"] = json!([
+        {"id":21, "type":1, "groupId":1, "mute":true, "instrument":{"kind":0},
+            "midiClips":[{"startBeat":0.125, "lengthBeats":0.25,
+                "notes":[{"pitch":60,"start":0.01,"length":0.125,"velocity":0.6}]}]},
+        {"id":22, "type":3, "groupId":2, "volume":0.75},
+        {"id":23, "type":3, "volume":0.5, "sends":[0.25]},
+        {"id":24, "type":2, "returnIndex":0, "volume":0.5}
+    ]);
+    let original = manifest.to_string();
+    fs::write(source.join("project.json"), &original).unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::open(&source).unwrap(), &ctx);
+    let workspace = app.workspace.as_mut().unwrap();
+    load_arrangement(workspace);
+    let session = &mut workspace.session;
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session
+        .apply_manual(session.stamp(), &[Command::SetSolo { track, value: true }])
+        .unwrap();
+    let edited = session.document().manifest().clone();
+    assert_eq!(edited["tracks"][0]["muteBeforeSolo"], true);
+    workspace.refresh();
+    let mut form = ExportForm::new(workspace);
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    click(&ctx, &mut form, &tree, "Track stems");
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    control(&tree, "Nota 0.64.1");
+    control(
+        &tree,
+        "Nota mutes groups and members in separate passes. Both can be silent.",
+    );
+    click(&ctx, &mut form, &tree, "New subfolder");
+    let invalid = edit(&ctx, &mut form, "Group stems", "../outside");
+    assert!(control(&invalid, "Choose destination…").1.is_disabled());
+    let valid = edit(&ctx, &mut form, "../outside", "Take 1");
+    assert_eq!(
+        click(&ctx, &mut form, &valid, "Choose destination…"),
+        Some(true)
+    );
+    assert_eq!(form.draft.stems_folder, "Take 1");
+    assert_eq!(
+        form.draft.options.stem_destination,
+        StemDestination::NewFolder
+    );
+    for label in ["Selected folder", "Include members", "Add a one-bar tail"] {
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        click(&ctx, &mut form, &tree, label);
+    }
+    select(&ctx, &mut form, "WAV 24-bit PCM", "FLAC 24-bit");
+    select(&ctx, &mut form, "48000 Hz", "96000 Hz");
+    let tree = frame(&ctx, &mut form, vec![]).0;
+    assert_eq!(
+        click(&ctx, &mut form, &tree, "Choose destination…"),
+        Some(true)
+    );
+    assert!(form.draft.stems_folder.is_empty());
+    files::TEST_DESTINATION.set(Some(output.clone()));
+    assert!(app.begin_export(&form.draft, &ctx, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.export.is_some() {
+        assert!(Instant::now() < deadline);
+        app.tick_export(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let read = |name: &str| {
+        let decoded = ndms_import::decode_with_metadata(&output.join(name)).unwrap();
+        assert_eq!(decoded.metadata.sample_rate, 96_000);
+        assert_eq!(decoded.metadata.format, ndms_import::InputFormat::Flac);
+        assert_eq!(decoded.audio.frames.len(), 12_000);
+        decoded.audio.frames
+    };
+    let instrument = read("01 Inst 21.flac");
+    assert!(instrument.iter().flatten().any(|s| s.abs() > 0.005));
+    assert_eq!(read("02 Audio 22.flac"), instrument);
+    assert_eq!(read("03 Audio 23.flac"), instrument);
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
+    assert_eq!(fs::read(output.join("notes")).unwrap(), b"keep");
+
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &edited);
+    let undone = session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    let copy = root.path().join("Saved.nota");
+    files::save_copy(session.document(), &copy, false).unwrap();
+    let reopened = ProjectDocument::open(&copy).unwrap();
+    assert_eq!(reopened.manifest()["tracks"], edited["tracks"]);
+    assert_eq!(
+        fs::read_to_string(source.join("project.json")).unwrap(),
+        original
+    );
 }

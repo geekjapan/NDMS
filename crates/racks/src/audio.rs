@@ -6,8 +6,8 @@ use ndms_effects::{Effect, Frame, PrepareSpec, ProcessContext, Processor, Sidech
 use serde_json::json;
 
 use crate::{
-    Child, HostedEffect, HostedEffectAddress, HostedEffects, HostedTelemetry, MacroMapping,
-    RackError, RackKind, RackReadback, RackState, hosted,
+    Child, CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedTelemetry,
+    MacroMapping, RackError, RackHosts, RackKind, RackReadback, RackState, hosted,
 };
 
 const MAX_BLOCK: usize = 16_384;
@@ -52,6 +52,7 @@ pub(crate) enum AudioChild {
     Bypassed,
     UnavailableHosted,
     Effect(Effect),
+    Custom(Box<dyn CustomEffect>),
     Hosted(Box<dyn HostedEffect>),
 }
 
@@ -155,6 +156,9 @@ impl AudioRack {
             next.delay.continue_from(&mut old.delay);
             for (next, old) in next.devices.iter_mut().zip(&mut old.devices) {
                 match (next, old) {
+                    (AudioChild::Custom(next), AudioChild::Custom(old)) => {
+                        std::mem::swap(next, old)
+                    }
                     (AudioChild::Hosted(next), AudioChild::Hosted(old)) => {
                         next.continue_from(old.as_mut());
                     }
@@ -182,12 +186,19 @@ impl AudioRack {
         total
     }
 
+    pub fn custom_faulted(&self) -> bool {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.devices)
+            .any(AudioChild::custom_faulted)
+    }
+
     pub fn is_builtin(&self) -> bool {
         self.chains.iter().all(|chain| {
             chain
                 .devices
                 .iter()
-                .all(|child| !matches!(child, AudioChild::Hosted(_)))
+                .all(|child| !matches!(child, AudioChild::Hosted(_) | AudioChild::Custom(_)))
         })
     }
 
@@ -240,7 +251,22 @@ impl AudioRack {
     pub fn prepare_with_hosted(
         state: &RackState,
         spec: PrepareSpec<impl Into<f64>>,
-        mut hosts: HostedEffects,
+        effects: HostedEffects,
+    ) -> Result<Self, RackError> {
+        Self::prepare_with_bindings(
+            state,
+            spec,
+            RackHosts {
+                effects,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn prepare_with_bindings(
+        state: &RackState,
+        spec: PrepareSpec<impl Into<f64>>,
+        mut hosts: RackHosts,
     ) -> Result<Self, RackError> {
         let spec = PrepareSpec {
             sample_rate: spec.sample_rate.into(),
@@ -256,7 +282,7 @@ impl AudioRack {
             &resolved
         };
         let rack = Self::prepare_applied(state, spec, &mut hosts)?;
-        if !hosts.is_empty() {
+        if !hosts.effects.is_empty() || !hosts.custom.is_empty() || !hosts.instruments.is_empty() {
             return Err(RackError::Invalid("unused hosted rack effect binding"));
         }
         Ok(rack)
@@ -265,7 +291,7 @@ impl AudioRack {
     fn prepare_applied(
         state: &RackState,
         spec: PrepareSpec<f64>,
-        hosts: &mut HostedEffects,
+        hosts: &mut RackHosts,
     ) -> Result<Self, RackError> {
         if state.kind != RackKind::Audio
             || !crate::valid_processing_rate(spec.sample_rate)
@@ -362,6 +388,16 @@ impl AudioRack {
         let bindings = make_bindings(&mut chains, &state.mappings)?;
         for (index, bindings) in bindings.iter().enumerate() {
             for binding in bindings {
+                if let Target::Parameter {
+                    chain,
+                    slot,
+                    parameter,
+                } = binding.target
+                    && let AudioChild::Custom(effect) = &mut chains[chain].devices[slot]
+                {
+                    effect
+                        .set_parameter(parameter, binding.mapping.value(state.macro_values[index]));
+                }
                 if let Target::HostedParameter {
                     chain,
                     slot,
@@ -402,6 +438,13 @@ impl AudioRack {
                 .and_then(|chain| chain.devices.get(slot)),
             Some(AudioChild::Hosted(_) | AudioChild::UnavailableHosted)
         )
+    }
+
+    pub fn chain_cv_output(&self, chain: usize, slot: usize, parameter: u32) -> Option<f32> {
+        let AudioChild::Effect(effect) = self.chains.get(chain)?.devices.get(slot)? else {
+            return None;
+        };
+        effect.cv_output(parameter)
     }
 
     pub fn supports_chain_parameter(&self, chain: usize, slot: usize, parameter: u32) -> bool {
@@ -583,18 +626,26 @@ impl AudioChild {
     pub(crate) fn observe(&mut self) -> crate::observation::AudioObservation {
         match self {
             Self::Effect(effect) => (effect.enable_observation(), effect.enable_actions()),
-            Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) => (None, None),
+            Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) | Self::Custom(_) => {
+                (None, None)
+            }
         }
     }
 
     pub(crate) fn prepare_hosted(
         child: &Child,
         spec: PrepareSpec<f64>,
-        hosts: &mut HostedEffects,
+        hosts: &mut RackHosts,
         address: HostedEffectAddress,
         allow_unavailable: bool,
     ) -> Result<Self, RackError> {
-        if let Some(host) = hosted::take(hosts, address, child)? {
+        if child.kind == 28 && child.plugin_id.is_empty() && !child.bypassed {
+            return Ok(hosts
+                .custom
+                .remove(&address)
+                .map_or(Self::Bypassed, Self::Custom));
+        }
+        if let Some(host) = hosted::take(&mut hosts.effects, address, child)? {
             return Ok(Self::Hosted(host));
         }
         if allow_unavailable && child.is_hosted_effect() {
@@ -605,6 +656,8 @@ impl AudioChild {
 
     pub(crate) fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         match (self, previous) {
+            (Self::Custom(next), Self::Custom(old)) => next.same_grant(old.as_ref()),
+            (Self::Custom(next), Self::Bypassed) => next.latency_frames() == 0,
             (Self::Hosted(next), Self::Hosted(old)) => next.can_continue_from(old.as_ref()),
             (Self::Hosted(next), Self::UnavailableHosted) => next.is_prepared_live(),
             (Self::Effect(next), Self::Effect(old)) => next.id() == old.id(),
@@ -638,9 +691,14 @@ impl AudioChild {
     pub(crate) fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
+            Self::Custom(effect) => effect.process(frames, ctx),
             Self::Effect(effect) => effect.process(frames, ctx),
             Self::Hosted(host) => host.process(frames, ctx),
         }
+    }
+
+    pub(crate) fn custom_faulted(&self) -> bool {
+        matches!(self, Self::Custom(effect) if effect.faulted())
     }
 
     pub(crate) fn hosted_telemetry(&self) -> HostedTelemetry {
@@ -653,6 +711,7 @@ impl AudioChild {
     pub(crate) fn latency(&self) -> usize {
         match self {
             Self::Bypassed | Self::UnavailableHosted => 0,
+            Self::Custom(effect) => effect.latency_frames(),
             Self::Effect(effect) => effect.latency_frames(),
             Self::Hosted(host) => host.latency_frames(),
         }
@@ -661,6 +720,7 @@ impl AudioChild {
     pub(crate) fn tail(&self) -> u64 {
         match self {
             Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) => 0,
+            Self::Custom(effect) => effect.tail_frames(),
             Self::Effect(effect) => effect.tail_frames(),
         }
     }
@@ -669,6 +729,8 @@ impl AudioChild {
         match self {
             Self::Bypassed | Self::UnavailableHosted => true,
             Self::Hosted(_) => false,
+            // A removed Custom knob leaves a dormant automation slot.
+            Self::Custom(_) => parameter < 64,
             Self::Effect(effect) => effect.supports_parameter(parameter),
         }
     }
@@ -676,6 +738,7 @@ impl AudioChild {
     pub(crate) fn set_parameter(&mut self, parameter: u32, value: f32) {
         match self {
             Self::Bypassed | Self::UnavailableHosted | Self::Hosted(_) => {}
+            Self::Custom(effect) => effect.set_parameter(parameter, value),
             Self::Effect(effect) => effect.set_parameter(parameter, value),
         }
     }
@@ -683,6 +746,7 @@ impl AudioChild {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Bypassed | Self::UnavailableHosted => {}
+            Self::Custom(effect) => effect.reset(),
             Self::Effect(effect) => effect.reset(),
             Self::Hosted(host) => host.reset(),
         }

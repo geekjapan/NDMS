@@ -17,6 +17,7 @@ pub(super) struct Editor {
     refreshed: bool,
     catalog_reload: bool,
     theme_status: Option<String>,
+    pub(super) submission: Option<ndms_mcp::ThemeDraft>,
 }
 
 impl Editor {
@@ -165,6 +166,7 @@ impl Editor {
     ) {
         let tr = |s| translation.text(s);
         let mut copy = None;
+        let mut submission = None;
         let appearance = draft.appearance;
         let can_duplicate = self.themes.is_some();
         let catalog = self.catalog();
@@ -207,7 +209,12 @@ impl Editor {
                             draft.appearance.color_mode = mode;
                         }
                     }
-                    if can_duplicate && duplicate_menu(&card, translation) {
+                    if can_duplicate
+                        && matches!(
+                            card_menu(&card, translation, false),
+                            Some(CardAction::Duplicate)
+                        )
+                    {
                         copy = Some((mode, data));
                     }
                 }
@@ -289,13 +296,18 @@ impl Editor {
                             draft.appearance.color_mode = mode;
                         }
                     }
-                    if receipt.is_none() && duplicate_menu(&card, translation) {
-                        copy = Some((mode, data));
+                    if receipt.is_none() {
+                        match card_menu(&card, translation, true) {
+                            Some(CardAction::Duplicate) => copy = Some((mode, data)),
+                            Some(CardAction::Submit) => submission = Some(user.clone()),
+                            None => {}
+                        }
                     }
                 }
             });
         }
         let copy = copy.map(|(mode, data)| (mode, data.clone()));
+        self.submission = submission;
         let Some((path, catalog)) = &mut self.themes else {
             return;
         };
@@ -445,7 +457,16 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn duplicate_menu(card: &egui::Response, translation: &Translation) -> bool {
+enum CardAction {
+    Duplicate,
+    Submit,
+}
+
+fn card_menu(
+    card: &egui::Response,
+    translation: &Translation,
+    user_theme: bool,
+) -> Option<CardAction> {
     use egui::SetOpenCommand;
 
     card.ctx.accesskit_node_builder(card.id, |node| {
@@ -462,18 +483,22 @@ fn duplicate_menu(card: &egui::Response, translation: &Translation) -> bool {
     } else {
         None
     };
-    let mut copy = false;
+    let mut action = None;
     egui::Popup::menu(card).open_memory(command).show(|ui| {
         let button = ui.button(translation.text("Duplicate"));
         if keyboard {
             button.request_focus();
         }
         if button.clicked() {
-            copy = true;
+            action = Some(CardAction::Duplicate);
+            ui.close();
+        }
+        if user_theme && ui.button(translation.text("Submit theme…")).clicked() {
+            action = Some(CardAction::Submit);
             ui.close();
         }
     });
-    copy
+    action
 }
 
 fn theme_card(

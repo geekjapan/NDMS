@@ -8,9 +8,9 @@ use serde_json::json;
 use super::*;
 use crate::song::{Assets, Song};
 
-const PATTERN_TARGET: Address = Address(2, 0, 16);
-const PATTERN_RETRIG: Address = Address(2, 0, 24);
-const PATTERN_OUT: Address = Address(2, 0, 27);
+const PATTERN_TARGET: LaneKey = Address(2, 0, 16);
+const PATTERN_RETRIG: LaneKey = Address(2, 0, 24);
+const PATTERN_OUT: LaneKey = Address(2, 0, 27);
 
 fn session(track: Value) -> ProjectSession {
     let doc = ProjectDocument::new();
@@ -138,7 +138,7 @@ fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
 }
 
 #[test]
-fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
+fn chord_picker_offers_strum_and_voice_lanes_with_renderable_tails() {
     let mut session = session(json!({
         "type":1, "instrument":{"kind":0}, "midiEffects":[{"kind":1}],
     }));
@@ -148,29 +148,16 @@ fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
     let device = session
         .device_id(track.unwrap().id, DeviceKind::Midi, 0)
         .unwrap();
-    let mut unsupported = ProjectSession::new(session.document().clone());
-    let unsupported_device = unsupported
-        .device_id(unsupported.track_id(0).unwrap(), DeviceKind::Midi, 0)
-        .unwrap();
-    add_point(
-        &mut unsupported,
-        AutomationTarget::Device {
-            device: unsupported_device,
-            param: 6,
-        },
-        0.5,
-    );
-    let error = Renderer::prepare(unsupported.document(), 48_000)
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("MIDI effect automation parameter")
-    );
-
     let controls: Vec<_> = owner.controls(DeviceKind::Midi, 0).collect();
-    assert!(!controls.iter().any(|(_, control)| control.name == "Strum"));
+    let (_, strum) = controls
+        .iter()
+        .find(|(_, control)| control.name == "Strum")
+        .unwrap();
+    assert_eq!(
+        strum.lane.target,
+        AutomationTarget::Device { device, param: 6 }
+    );
+    add_point(&mut session, strum.lane.target, 75.);
     let (_, voice) = controls
         .iter()
         .find(|(_, control)| control.name == "Voice 1")
@@ -185,19 +172,19 @@ fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
 }
 
 #[test]
-fn f1016_twin_picker_writes_renderable_named_lanes_and_excludes_unimplemented_parameters() {
+fn f1016_twin_picker_writes_renderable_named_lanes_and_excludes_the_view() {
     let mut project = session(json!({"type":1, "instrument":{"kind":18}}));
     Renderer::prepare(project.document(), 48_000).unwrap();
     let song = song(&project);
     let track = song.tracks.first().unwrap();
     let owner = Owner::new(&project, Some(track));
     let pad_x = ndms_instruments::twin_authoring::twin_parameter_index("padx").unwrap();
-    let mode = ndms_instruments::twin_authoring::twin_parameter_index("mode").unwrap();
+    let view = ndms_instruments::twin_authoring::twin_parameter_index("view").unwrap();
     let controls: Vec<_> = owner.controls(DeviceKind::Instrument, 0).collect();
     assert!(
         controls
             .iter()
-            .all(|(key, _)| *key != Address(2, -1, mode as i64))
+            .all(|(key, _)| *key != Address(2, -1, view as i64))
     );
     let (_, control) = controls
         .iter()
@@ -416,4 +403,171 @@ fn automation_picker_moves_marked_parameters_first_and_keeps_target_identity() {
         row.resolve(&owner, selected).unwrap().lane.target,
         AutomationTarget::Device { device, param: 16 }
     );
+}
+
+#[test]
+fn f2372_custom_picker_follows_named_instrument_and_numeric_effects_without_running_code() {
+    let mut session = session(
+        json!({"type":1,"instrument":{"kind":20},"midiEffects":[{"kind":7}],"devices":[{"builtinKind":28}]}),
+    );
+    let track = session.track_id(0).unwrap();
+    for (stage, source, key) in [
+        (
+            DeviceKind::Instrument,
+            "export default device({kind:'instrument', params:{amount:percent(25)},voice:{process(){return [amount,0];}}});",
+            Address(2, -1, 0),
+        ),
+        (
+            DeviceKind::Midi,
+            "export default device({kind:'midi',params:{amount:percent(25)},onNote(n){send(n);}});",
+            Address(4, 0, 0),
+        ),
+        (
+            DeviceKind::Audio,
+            "export default device({params:{amount:percent(25)},process(l,r){return [amount*l,r];}});",
+            Address(2, 0, 0),
+        ),
+    ] {
+        let device = session.device_id(track, stage, 0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetCustomDeviceSource {
+                    device,
+                    source: source.into(),
+                }],
+            )
+            .unwrap();
+        let target = AutomationTarget::Device { device, param: 0 };
+        add_point(&mut session, target, 0.75);
+        let song = song(&session);
+        let owner = Owner::new(&session, song.tracks.first());
+        let mut lanes = ArrangementLanes::default();
+        assert!(
+            lanes.follow(&session, song.tracks.first(), target),
+            "{stage:?}"
+        );
+        let mut row = Row::default();
+        let control = row.resolve(&owner, key).unwrap();
+        assert_eq!(control.name, "amount");
+        assert_eq!(control.lane.range, [0., 1.]);
+        assert_eq!(control.lane.current, 0.25);
+        assert_eq!(owner.points(key).unwrap()[0]["value"], 0.75);
+    }
+}
+
+#[test]
+fn rack_midi_picker_binds_the_second_arp_and_reopens_its_saved_lane() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    for kind in [DeviceKind::Midi, DeviceKind::Instrument] {
+        let mut rack = RackState::empty(if kind == DeviceKind::Midi {
+            RackKind::Midi
+        } else {
+            RackKind::Instrument
+        });
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: if kind == DeviceKind::Midi { -1 } else { 0 },
+                ..Child::default()
+            },
+            midi: vec![
+                Child {
+                    kind: 0,
+                    params: vec![6.],
+                    ..Child::default()
+                };
+                2
+            ],
+            ..Chain::default()
+        });
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut track = json!({"type":1,"instrument":{"kind":0}});
+        if kind == DeviceKind::Midi {
+            track["midiEffects"] = json!([{"kind":6,"state":state}]);
+        } else {
+            track["instrument"] = json!({"kind":3,"state":state});
+        }
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({"formatVersion":39,"tracks":[track]}))
+                .unwrap(),
+        );
+        let song_data = song(&session);
+        let owner = Owner::new(&session, song_data.tracks.first());
+        let rack = session
+            .device_id(session.track_id(0).unwrap(), kind, 0)
+            .unwrap();
+        let target = AutomationTarget::RackMidi {
+            rack,
+            chain: 0,
+            slot: 1,
+            param: 0,
+        };
+        let mut row = Row::default();
+        let (_, control) = row
+            .controls(&owner, kind, 0)
+            .iter()
+            .find(|(_, c)| c.lane.target == target)
+            .expect("second nested Arp Rate");
+        assert_eq!(control.lane.current, 6.);
+        assert_eq!(control.lane.range, [0., 7.]);
+        assert_eq!(control.lane.levels, 8);
+        assert!(control.name.contains("Rate"));
+        add_point(&mut session, target, 7.);
+        let updated = song(&session);
+        let owner = Owner::new(&session, updated.tracks.first());
+        let mut row = Row::default();
+        let selected = row.parameter(&owner).unwrap();
+        assert_eq!(row.resolve(&owner, selected).unwrap().lane.target, target);
+        assert_eq!(owner.points(selected).unwrap()[0]["value"], 7.);
+        Renderer::prepare(session.document(), 48_000).unwrap();
+    }
+}
+
+#[test]
+fn f2372_rack_picker_preserves_the_owner_chain_and_slot_of_each_custom_curve() {
+    use ndms_session::RackEdit;
+    let mut session = session(json!({"type":0, "devices":[{"builtinKind":5}]}));
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = edit(RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 28,
+    });
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RackEdit::AddChain {
+                    instrument_kind: None,
+                }),
+                add.clone(),
+                add,
+            ],
+        )
+        .unwrap();
+    let before = song(&session);
+    let owner = Owner::new(&session, before.tracks.first());
+    let choices = owner
+        .controls(DeviceKind::Audio, 0)
+        .filter(|(_, control)| matches!(control.lane.target, AutomationTarget::RackCustom { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(choices.len(), 2);
+    assert_ne!(choices[0].0, choices[1].0);
+    let (address, control) = &choices[1];
+    assert!(control.name.contains("Custom Audio Effect 2"));
+    let target = control.lane.target;
+    assert_eq!(owner.address(target), Some(*address));
+    add_point(&mut session, target, 0.25);
+    let after = song(&session);
+    let owner = Owner::new(&session, after.tracks.first());
+    assert!(!owner.automated(choices[0].0));
+    let mut row = Row::default();
+    assert_eq!(row.parameter(&owner), Some(*address));
+    assert_eq!(row.resolve(&owner, *address).unwrap().lane.target, target);
+    assert_eq!(owner.points(*address).unwrap()[0]["value"], 0.25);
 }

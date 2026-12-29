@@ -253,7 +253,7 @@ fn large_file_search_previews_only_the_current_visible_selection() {
     assert_count(
         &results,
         "ＦＩＥＬＤ９９９",
-        "11",
+        "10",
         "Matching files and folders",
         "10 files",
     );
@@ -318,6 +318,11 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
     ui.app.browser.preferences.roots.push(root.clone());
     ui.app
         .browser
+        .preferences
+        .roots
+        .push(temp.path().join("Second"));
+    ui.app
+        .browser
         .scanned_directories
         .insert(root.clone(), vec![empty]);
     ui.app.browser.preferences.sample_player.auto = false;
@@ -332,7 +337,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
     assert_count(
         &output,
         "Search files and tags",
-        "2",
+        "3",
         "Matching files and folders",
         "0 files",
     );
@@ -667,8 +672,11 @@ fn custom_rack_preset_roundtrip(source: &str, program: &[u8]) {
         .pending
         .pop()
         .unwrap();
-    assert!(review.location.approvable().is_none());
-    assert_eq!(review.location.saved_source(&session).unwrap(), source);
+    let saved = crate::custom_devices::Review::read(&session, review.location).unwrap();
+    assert_eq!(saved.source, source);
+    let restored = saved.validation.as_ref().unwrap();
+    assert_eq!(restored.source_fingerprint, program.source_fingerprint);
+    assert_eq!(restored.digest, program.digest);
     ndms_engine::Renderer::prepare(session.document(), 48_000)
         .unwrap()
         .render(64, 64)
@@ -909,34 +917,40 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
         "Show"
     };
     open_menu(&mut ui, &initial, "Menu fixture");
-    ui.click(&format!("{verb} preset storage in {manager}"));
+    ui.click(&format!("{verb} preset file in {manager}"));
     let browser = &mut ui.app.browser;
     let request = browser.presets.take_storage_action().unwrap();
-    assert_eq!(
-        request.reveal_target(&browser.preferences, &path).unwrap(),
-        Some((path.clone(), false))
-    );
+    let (selected, folder) = request
+        .reveal_target(&browser.preferences, &path)
+        .unwrap()
+        .unwrap();
+    let active = path.parent().unwrap().join("presets");
+    assert!(!folder);
+    assert_eq!(selected.parent(), Some(active.as_path()));
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&selected).unwrap()).unwrap();
+    assert_eq!(json["name"], "Menu fixture");
+    assert!(json.get("roots").is_none() && json.get("presets").is_none());
 
     let current = ui.frame(vec![]);
     open_menu(&mut ui, &current, "Utility");
-    ui.click(&format!("{verb} preset storage folder in {manager}"));
+    ui.click(&format!("{verb} presets folder in {manager}"));
     let browser = &mut ui.app.browser;
     let request = browser.presets.take_storage_action().unwrap();
     assert_eq!(
         request.reveal_target(&browser.preferences, &path).unwrap(),
-        Some((path.parent().unwrap().to_owned(), true))
+        Some((active.clone(), true))
     );
 
     let current = ui.frame(vec![]);
     open_menu(&mut ui, &current, "Menu fixture");
-    ui.click("Move to Preset Trash…");
+    ui.click("Delete preset…");
     assert!(ui.app.browser.presets.take_storage_action().is_none());
     ui.click("Cancel");
     assert!(ui.app.browser.presets.take_storage_action().is_none());
 
     let current = ui.frame(vec![]);
     open_menu(&mut ui, &current, "Menu fixture");
-    ui.click("Move to Preset Trash…");
+    ui.click("Delete preset…");
     ui.click("Move to Preset Trash");
     let pump = |ui: &mut DesktopBrowser| {
         let workspace = ui.app.workspace.as_mut().unwrap();
@@ -951,6 +965,13 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
     };
     pump(&mut ui);
     assert!(ui.app.browser.preferences.presets.is_empty());
+    assert!(!selected.exists());
+    let local = path
+        .parent()
+        .unwrap()
+        .join("preset-trash")
+        .join(selected.file_name().unwrap());
+    assert!(local.is_file());
     assert_eq!(
         Preferences::load(&path).unwrap().preset_trash[0].name(),
         "Menu fixture"
@@ -974,16 +995,27 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
     assert!(stored.preset_trash.is_empty());
     assert_eq!(stored.presets[0].name(), "Menu fixture (restored)");
     assert_eq!(stored.presets[1].name(), "Menu fixture");
+    assert!(!local.exists());
+    let updated: serde_json::Value = serde_json::from_slice(&fs::read(&selected).unwrap()).unwrap();
+    assert_eq!(updated["name"], "Menu fixture (restored)");
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        let other = fs::read_dir(&active)
+            .unwrap()
+            .map(|it| it.unwrap().path())
+            .find(|path| path != &selected)
+            .unwrap();
+        let saved_bytes = fs::read(&other).unwrap();
+        #[cfg(unix)]
+        let original_id = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&other).unwrap());
         let mock = state.path().join("mock-trash");
         fs::create_dir(&mock).unwrap();
         ui.app.browser.system_trash.mock = Some(mock.clone());
         let current = ui.frame(vec![]);
         open_menu(&mut ui, &current, "Menu fixture");
-        ui.click("Move to Preset Trash…");
-        ui.click("Move to Preset Trash and send a copy");
+        ui.click("Delete preset…");
+        ui.click("Move to System Trash");
         pump(&mut ui);
         let deadline = Instant::now() + Duration::from_secs(5);
         while ui.app.browser.system_trash.busy() {
@@ -992,6 +1024,14 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
             std::thread::yield_now();
         }
         let copied = fs::read_dir(&mock).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(copied.file_name(), other.file_name());
+        assert_eq!(fs::read(&copied).unwrap(), saved_bytes);
+        assert!(!other.exists());
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(&copied).unwrap()),
+            original_id
+        );
         assert_ne!(copied.file_name(), path.file_name());
         let data: serde_json::Value = serde_json::from_slice(&fs::read(copied).unwrap()).unwrap();
         assert_eq!(data["name"], "Menu fixture");
@@ -1006,5 +1046,6 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
         let restored = Preferences::load(&path).unwrap();
         assert_eq!(restored.presets.len(), 2);
         assert!(restored.preset_trash.is_empty());
+        assert_eq!(fs::read(other).unwrap(), saved_bytes);
     }
 }

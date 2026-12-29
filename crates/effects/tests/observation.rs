@@ -510,6 +510,162 @@ fn device_text_matches_pinned_control_formatters() {
 }
 
 #[test]
+fn utility_pre_gain_follows_pinned_native_measurements() {
+    // Utility::gainMatch, Nota ea4778c2.
+    for (mode, expected) in [(0.0, 6.057163), (1.0, 6.020601), (2.0, 9.030899)] {
+        let mut effect = fx(4, &[(0, 3.0), (12, 1.0), (13, -6.0206), (14, mode)], None);
+        let observer = effect.enable_observation().unwrap();
+        render(&mut effect, 600, 1000.0, 0.25, 0);
+        let mut scope = [0.0; 48];
+        assert_eq!(observer.read_scope(&mut scope), 48);
+        let gain = effect.utility_gain_match().unwrap().db();
+        assert!((gain - expected).abs() < 0.001, "mode {mode}: {gain}");
+        assert!((scope[35] + gain + 6.0206).abs() < 0.001);
+        assert!(effect.device_action(1, 0, 0.0));
+        assert!(effect.utility_gain_match().is_none());
+    }
+}
+
+#[test]
+fn level_response_and_scales_follow_pinned_native_measurements() {
+    // AutoGain::scopeRead, Nota ea4778c2.
+    for (scale, input, corrections) in [
+        (0.0, -8.324319, [-6.057616, -1.957453]),
+        (0.5, -12.93737, [-4.032321, -1.266163]),
+        (1.0, -18.3785, [-1.619492, -0.51707]),
+    ] {
+        for (response, correction) in corrections.into_iter().enumerate() {
+            let mut effect = fx(
+                18,
+                &[(0, 13.0 / 36.0), (1, scale), (4, response as f32)],
+                None,
+            );
+            let observer = effect.enable_observation().unwrap();
+            render(&mut effect, 192, 1000.0, 0.1, 0);
+            render(&mut effect, 192, 1000.0, 0.4, 192 * 256);
+            let mut scope = [0.0; 21];
+            assert_eq!(observer.read_scope(&mut scope), 21);
+            for (slot, expected) in [
+                (3, -23.0),
+                (9, input),
+                (10, input + correction),
+                (12, correction),
+                (16, [241.0, 961.0][response]),
+                (18, 1.0),
+            ] {
+                assert!(
+                    (scope[slot] - expected).abs() < 0.01,
+                    "scale {scale} response {response} slot {slot}: {} vs {expected}",
+                    scope[slot]
+                );
+            }
+            assert!(effect.device_action(0, 0, 0.0));
+            let (_, reset) = effect.level_measurement().unwrap().values();
+            assert!((reset[9] - scope[2]).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn ceiling_character_and_release_follow_native_reduction_and_delta_reconstructs_dry() {
+    // Nota ea4778c2, Ceiling::scopeRead after 94 loud blocks and 9 quieter ones.
+    for (character, reduction, release, peak) in [
+        (0., [5.51914, 7.710503], [120., 600.], -6.),
+        (1., [4.125401, 7.405519], [78., 390.], -6.),
+        (2., [7.187251, 8.060335], [312., 1560.], -7.169251),
+    ] {
+        for automatic in 0..2 {
+            let make = |delta| {
+                fx(
+                    14,
+                    &[
+                        (0, -6.),
+                        (3, automatic as f32),
+                        (4, character),
+                        (7, 1.),
+                        (8, delta),
+                    ],
+                    None,
+                )
+            };
+            let run = |effect: &mut Effect| {
+                render(effect, 94, 1000., 1.25, 0);
+                render(effect, 9, 1000., 0.25, 94 * 256)
+            };
+            let mut limiter = make(0.);
+            let observer = limiter.enable_observation().unwrap();
+            let limited = run(&mut limiter);
+            let mut scope = [0.; 40];
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            for (index, expected) in [
+                (2, reduction[automatic]),
+                (9, 8.278557),
+                (10, peak),
+                (16, release[automatic]),
+                (22, 144.),
+            ] {
+                assert!(
+                    (scope[index] - expected).abs() < 0.01,
+                    "character {character}, auto {automatic}, slot {index}: {} vs {expected}",
+                    scope[index]
+                );
+            }
+            let delta = run(&mut make(1.));
+            for (i, (wet, difference)) in limited.iter().zip(delta).enumerate() {
+                let dry_at = 102 * 256 + i - limiter.latency_frames();
+                let dry =
+                    (dry_at as f32 * std::f32::consts::TAU * 1000. / RATE as f32).sin() * 0.25;
+                for channel in 0..2 {
+                    assert!((wet[channel] + difference[channel] - dry).abs() < 1e-6);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ceiling_loudness_reset_restarts_the_window_but_peak_reset_preserves_it() {
+    let mut effect = fx(14, &[(10, -23.0)], None);
+    let observer = effect.enable_observation().unwrap();
+    let read = || {
+        let mut scope = [0.0; 848];
+        assert_eq!(observer.read_scope(&mut scope), 848);
+        scope
+    };
+    render(&mut effect, 960, 1000.0, 0.1, 0);
+    render(&mut effect, 960, 1000.0, 0.4, 960 * 256);
+    let before = read();
+    // Nota ea4778c2, 1 kHz at 0.1 then 0.4, 960 blocks of 256 frames each.
+    for (slot, expected) in [(5, -10.760268), (11, 12.1), (12, 2.80194), (30, 10.2)] {
+        assert!(
+            (before[slot] - expected).abs() < 0.01,
+            "{slot}: {}",
+            before[slot]
+        );
+    }
+    assert!((before[12] - (before[10] - before[5])).abs() < 0.001);
+    assert!(effect.device_action(0, 0, 0.0));
+    render(&mut effect, 1, 1000.0, 0.0, 1920 * 256);
+    let peaks = read();
+    for i in [3, 4, 5, 11, 30, 31, 32] {
+        assert_eq!(peaks[i], before[i]);
+    }
+    assert!(effect.device_action(1, 0, 0.0));
+    render(&mut effect, 1, 1000.0, 0.0, 1921 * 256);
+    let reset = read();
+    assert_eq!(&reset[3..6], &[-120.0; 3]);
+    assert_eq!(&reset[11..13], &[0.0; 2]);
+    assert_eq!(&reset[30..33], &[0.0, -120.0, -120.0]);
+    assert!(reset[488..].iter().all(|&sample| sample == -120.0));
+    render(&mut effect, 73, 1000.0, 0.1, 1922 * 256);
+    assert_eq!(read()[5], -120.0);
+    render(&mut effect, 1, 1000.0, 0.1, 1995 * 256);
+    let resumed = read();
+    assert_eq!(resumed[30], 0.4);
+    assert!((resumed[5] + 20.0).abs() < 0.2);
+}
+
+#[test]
 fn final_scope_families_match_pinned_native_meters() {
     for (kind, params, values) in [
         (

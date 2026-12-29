@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(super) mod files;
+
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
@@ -10,6 +12,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
+use ndms_instruments::twin_authoring::{PresetPatterns, TwinProgram};
 
 use eframe::egui::{self, Ui};
 use ndms_session::preset::{self, GrainSample, GrainSource, PresetPatch, PresetTarget, RackPreset};
@@ -60,6 +63,8 @@ impl Family {
 pub(super) struct Preset {
     #[serde(skip)]
     identity: Arc<()>,
+    #[serde(default, skip_serializing_if = "unnumbered")]
+    file_id: std::cell::Cell<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trash_position: Option<usize>,
     name: String,
@@ -69,7 +74,11 @@ pub(super) struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    twin: Option<PortableTwinPatterns>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     grain: Option<PortableGrain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampler: Option<PortableSampler>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rack: Option<PortableRack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,25 +101,61 @@ enum PortableGrain {
 #[serde(remote = "GrainSample", rename_all = "camelCase")]
 struct GrainFile {
     root_note: u8,
-    #[serde(serialize_with = "encode_grain", deserialize_with = "decode_grain")]
+    #[serde(serialize_with = "encode_bytes", deserialize_with = "decode_wav")]
     wav: Arc<[u8]>,
 }
 
-fn encode_grain<S: Serializer>(wav: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+fn encode_bytes<S: Serializer>(wav: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&STANDARD.encode(wav))
 }
 
-fn decode_grain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+fn decode_bytes<'de, D: Deserializer<'de>, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<Arc<[u8]>, D::Error> {
     let encoded = String::deserialize(deserializer)?;
-    let limit = ndms_project::MAX_STATE_BYTES;
-    if encoded.len() > limit.div_ceil(3) * 4 {
-        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    if encoded.len() > LIMIT.div_ceil(3) * 4 {
+        return Err(de::Error::custom("Preset data exceeds its size limit"));
     }
-    let wav = STANDARD.decode(encoded).map_err(de::Error::custom)?;
-    if wav.len() > limit {
-        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    let bytes = STANDARD.decode(encoded).map_err(de::Error::custom)?;
+    if bytes.len() > LIMIT {
+        return Err(de::Error::custom("Preset data exceeds its size limit"));
     }
-    Ok(wav.into())
+    Ok(bytes.into())
+}
+
+fn decode_wav<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+    decode_bytes::<D, { ndms_project::MAX_STATE_BYTES }>(deserializer)
+}
+
+fn decode_sampler_state<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+    decode_bytes::<D, { preset::MAX_SAMPLER_STATE_BYTES }>(deserializer)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PortableSampler {
+    #[serde(
+        serialize_with = "encode_bytes",
+        deserialize_with = "decode_sampler_state"
+    )]
+    state: Arc<[u8]>,
+    source: Option<PortableSource>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PortableSource(#[serde(with = "SamplerFile")] preset::SamplerSource);
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    remote = "preset::SamplerSource",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+struct SamplerFile {
+    name: String,
+    root_note: u8,
+    #[serde(serialize_with = "encode_bytes", deserialize_with = "decode_wav")]
+    wav: Arc<[u8]>,
 }
 
 #[derive(Clone)]
@@ -292,13 +337,51 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
     }
 }
 
+#[derive(Clone)]
+struct PortableTwinPatterns(PresetPatterns);
+
+impl Serialize for PortableTwinPatterns {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(self.0.bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for PortableTwinPatterns {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() != PresetPatterns::SIZE.div_ceil(3) * 4 {
+            return Err(de::Error::custom("Invalid Twin preset length"));
+        }
+        let bytes = STANDARD.decode(text).map_err(de::Error::custom)?;
+        PresetPatterns::from_bytes(bytes)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+impl super::BrowserState {
+    pub(crate) fn twin_part_presets(&self) -> Vec<(String, PresetPatch)> {
+        self.preferences
+            .presets
+            .iter()
+            .filter(|p| p.family == Family::Instrument && p.kind == 18)
+            .filter_map(|p| Some((p.name.clone(), p.load_patch()?)))
+            .collect()
+    }
+}
+
+fn unnumbered(id: &std::cell::Cell<u64>) -> bool {
+    id.get() == 0
+}
+
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.plugin.is_some()
             || self.rack.is_some()
             || self.grain.is_some()
+            || self.sampler.is_some()
             || (self.family == Family::Instrument
-                && (self.kind == i64::from(AURORA) || self.kind == 10))
+                && (self.kind == i64::from(AURORA) || matches!(self.kind, 10 | 18)))
         {
             return None;
         }
@@ -323,13 +406,16 @@ impl Preset {
         };
         let preset = Self {
             identity: Arc::new(()),
+            file_id: Default::default(),
             trash_position: None,
             name: save.display_name.clone(),
             family,
             kind: i64::from(kind),
             params: values.into_iter().map(f64::from).collect(),
             aurora: None,
+            twin: None,
             grain: None,
+            sampler: None,
             rack: None,
             plugin: None,
         };
@@ -393,6 +479,36 @@ impl Preset {
         }
         preset::valid_preset_name(&self.name).then_some(())?;
         let builtin = i32::try_from(self.kind).ok()?;
+        if let Some(sampler) = &self.sampler {
+            if self.family != Family::Sampler
+                || builtin != 1
+                || self.grain.is_some()
+                || self.aurora.is_some()
+            {
+                return None;
+            }
+            return preset::SamplerPreset {
+                state: sampler.state.clone(),
+                source: sampler.source.as_ref().map(|source| source.0.clone()),
+            }
+            .patch();
+        }
+        if self.family == Family::Sampler {
+            if builtin != 1
+                || self.params.is_empty()
+                || self.grain.is_some()
+                || self.aurora.is_some()
+            {
+                return None;
+            }
+            let mut values = DeviceKind::Instrument.builtin_parameter_defaults(builtin)?;
+            values
+                .get_mut(..self.params.len())?
+                .copy_from_slice(&self.params);
+            let mut patch = PresetPatch::from_values(DeviceKind::Instrument, builtin, &values)?;
+            patch.values[self.params.len()..].fill(None);
+            return Some(patch);
+        }
         let mut patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
         if let Some(grain) = &self.grain {
             if self.family != Family::Instrument || builtin != 10 || self.aurora.is_some() {
@@ -405,6 +521,12 @@ impl Preset {
                     patch.grain_source = *source;
                 }
             }
+        }
+        if let Some(patterns) = &self.twin {
+            if self.family != Family::Instrument || self.aurora.is_some() {
+                return None;
+            }
+            patch = patch.with_twin_patterns(patterns.0.clone())?;
         }
         Some(patch)
     }
@@ -464,18 +586,33 @@ impl Device<'_> {
                 .map_err(|error| format!("Could not save rack preset: {error}"))?;
             return Ok(Preset {
                 identity: Arc::new(()),
+                file_id: Default::default(),
                 trash_position: None,
                 name,
                 family: self.family,
                 kind: i64::from(self.kind),
                 params: Vec::new(),
                 aurora: None,
+                twin: None,
                 grain: None,
+                sampler: None,
                 rack: Some(PortableRack(Arc::new(rack))),
                 plugin: None,
             });
         }
-        let params = if self.shared_count.is_some() {
+        let sampler = if self.family == Family::Sampler {
+            let captured = preset::SamplerPreset::capture(session, self.track)
+                .map_err(|error| format!("Could not save Sampler preset: {error}"))?;
+            Some(PortableSampler {
+                state: captured.state,
+                source: captured.source.map(PortableSource),
+            })
+        } else {
+            None
+        };
+        let mut params: Vec<f64> = if sampler.is_some() {
+            Vec::new()
+        } else if self.shared_count.is_some() {
             preset::capture(session, self.track, self.family.kind(), self.index)
                 .map_err(|error| error.to_string())?
                 .1
@@ -489,6 +626,22 @@ impl Device<'_> {
                 .map(Value::as_f64)
                 .collect::<Option<Vec<_>>>()
                 .ok_or("Invalid device parameters")?
+        };
+        let twin = if self.family == Family::Instrument && self.kind == 18 {
+            let doc = session.document();
+            let track = session
+                .track_index(self.track)
+                .ok_or("The selected track is no longer available.")?;
+            let instrument = &doc.manifest()["tracks"][track]["instrument"];
+            let bank = TwinProgram::from_instrument(doc, instrument)
+                .and_then(|program| program.preset_patterns())
+                .map_err(|error| error.to_string())?;
+            // Editor size belongs to the destination, independent of this sound.
+            let view = ndms_instruments::twin_authoring::twin_parameter_index("view").unwrap();
+            params[view] = 0.;
+            Some(PortableTwinPatterns(bank))
+        } else {
+            None
         };
         let aurora = if self.family == Family::Instrument && self.kind == AURORA {
             let doc = session.document();
@@ -512,13 +665,16 @@ impl Device<'_> {
         };
         Ok(Preset {
             identity: Arc::new(()),
+            file_id: Default::default(),
             trash_position: None,
             name,
             family: self.family,
             kind: i64::from(self.kind),
             params,
             aurora,
+            twin,
             grain,
+            sampler,
             rack: None,
             plugin: None,
         })
@@ -537,7 +693,7 @@ impl Device<'_> {
                 index: self.index,
             })?]);
         }
-        if self.shared_count == Some(preset.params.len()) {
+        if self.family == Family::Sampler || self.shared_count == Some(preset.params.len()) {
             let patch = preset.audition_patch()?;
             return Some(vec![Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace {
@@ -571,7 +727,7 @@ pub(super) enum StorageAction {
     RevealPreset(Arc<()>),
     RevealFolder,
     Trash(Arc<()>),
-    TrashWithSystemCopy(Arc<()>),
+    SystemTrash(Arc<()>),
     Restore(Arc<()>),
 }
 
@@ -804,10 +960,7 @@ impl PresetState {
                         ui.close();
                     }
                     if ui
-                        .add_enabled(
-                            storage_available,
-                            egui::Button::new("Move to Preset Trash…"),
-                        )
+                        .add_enabled(storage_available, egui::Button::new("Delete preset…"))
                         .clicked()
                     {
                         self.confirm_trash(preset);
@@ -1040,7 +1193,7 @@ impl PresetState {
                     }
                     ui.label(name);
                     ui.label("This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack.");
-                    ui.label("External plug-ins need approval again. Custom effects stay bypassed inside the rack.");
+                    ui.label("External plug-ins need approval again. Review each Custom effect and clear its bypass to enable it.");
                     ui.horizontal_wrapped(|ui| {
                         let cancel = ui.button("Cancel");
                         let confirm = ui.button("Replace rack contents");
@@ -1063,14 +1216,12 @@ impl PresetState {
             Some(PresetDialog::ConfirmTrash { identity, name }) => {
                 let modal = egui::Modal::new("confirm-saved-preset-trash".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Move saved preset to Preset Trash?");
+                    ui.heading("Where should this preset go?");
                     ui.label(name);
                     ui.label("You can restore this preset from Preset Trash.");
-                    let copy = super::system_trash::SUPPORTED && {
-                        ui.label(
-                            "You can also send a JSON copy of just this preset to System Trash.",
-                        );
-                        let button = ui.button("Move to Preset Trash and send a copy");
+                    let system = super::system_trash::SUPPORTED && {
+                        ui.label("System Trash moves the preset file to your computer’s trash. NDMS keeps a recovery entry in Preset Trash.");
+                        let button = ui.button("Move to System Trash");
                         project_focus(ui, button).clicked()
                     };
                     let buttons = ui
@@ -1083,16 +1234,15 @@ impl PresetState {
                             )
                         })
                         .inner;
-                    (buttons, copy)
+                    (buttons, system)
                 });
-                let ((cancel, confirm), copy) = modal.inner;
-                if copy {
-                    self.storage_action =
-                        Some(StorageAction::TrashWithSystemCopy(identity.clone()));
+                let ((cancel, confirm), system) = modal.inner;
+                if system {
+                    self.storage_action = Some(StorageAction::SystemTrash(identity.clone()));
                 } else if confirm {
                     self.storage_action = Some(StorageAction::Trash(identity.clone()));
                 }
-                if copy || confirm || cancel || modal.should_close() {
+                if system || confirm || cancel || modal.should_close() {
                     self.dialog = None;
                 }
             }
@@ -1200,23 +1350,24 @@ impl StorageAction {
         preferences: &Preferences,
         path: &Path,
     ) -> Result<Option<(std::path::PathBuf, bool)>, String> {
-        let folder = match self {
-            Self::RevealPreset(identity) => {
-                find_preset(&preferences.presets, identity)?;
-                false
-            }
-            Self::RevealFolder => true,
+        let selected = match self {
+            Self::RevealPreset(identity) => Some(find_preset(&preferences.presets, identity)?),
+            Self::RevealFolder => None,
             _ => return Ok(None),
         };
-        let path = preferences.revealable_path(path)?;
-        Ok(Some((
-            if folder {
-                path.parent().expect("settings directory").to_owned()
-            } else {
-                path
-            },
-            folder,
-        )))
+        let settings = preferences.revealable_path(path)?;
+        let root = settings.parent().expect("settings directory");
+        let store = ndms_scripts::LibraryDirectory::open(root, false).map_err(|e| e.to_string())?;
+        let _lock = store.update_lock().map_err(|e| e.to_string())?;
+        preferences.revealable_path(path)?;
+        if let Some(index) = selected {
+            let (dir, name, _) = preferences.presets[index]
+                .checked_preset_file(&settings, false)
+                .map_err(|e| e.to_string())?;
+            return Ok(Some((dir.path().join(name), false)));
+        }
+        let folder = files::active_folder(root, &preferences.presets).map_err(|e| e.to_string())?;
+        Ok(Some((folder, true)))
     }
 
     pub(super) fn move_preset(
@@ -1225,17 +1376,26 @@ impl StorageAction {
         path: &Path,
     ) -> Result<String, String> {
         let (restore, identity) = match self {
-            Self::Trash(identity) | Self::TrashWithSystemCopy(identity) => (false, identity),
+            Self::Trash(identity) | Self::SystemTrash(identity) => (false, identity),
             Self::Restore(identity) => (true, identity),
             _ => unreachable!("reveal action cannot move a preset"),
         };
+        let source = if restore {
+            &preferences.preset_trash
+        } else {
+            &preferences.presets
+        };
+        let index = find_preset(source, &identity)?;
+        if unnumbered(&source[index].file_id) {
+            preferences.save(path)?;
+        }
         let (source, destination) = if restore {
             (&mut preferences.preset_trash, &mut preferences.presets)
         } else {
             (&mut preferences.presets, &mut preferences.preset_trash)
         };
-        let index = find_preset(source, &identity)?;
         let mut moved = source.remove(index);
+        let original = moved.clone();
         let old_position = moved.trash_position;
         let (insertion, new_name) = if restore {
             let insertion = old_position.map_or(destination.len(), |position| {
@@ -1264,20 +1424,23 @@ impl StorageAction {
             moved.trash_position = Some(position);
             (destination.len(), None)
         };
-        let old_name = new_name.map(|name| std::mem::replace(&mut moved.name, name));
+        if let Some(name) = new_name {
+            moved.name = name;
+        }
         destination.insert(insertion, moved);
-        if let Err(error) = preferences.save(path) {
+        let after = if restore {
+            &preferences.presets[insertion]
+        } else {
+            &preferences.preset_trash[insertion]
+        };
+        if let Err(error) = preferences.save_with_move(path, Some((&original, after, restore))) {
             let (source, destination) = if restore {
                 (&mut preferences.preset_trash, &mut preferences.presets)
             } else {
                 (&mut preferences.presets, &mut preferences.preset_trash)
             };
-            let mut moved = destination.remove(insertion);
-            moved.trash_position = old_position;
-            if let Some(old_name) = old_name {
-                moved.name = old_name;
-            }
-            source.insert(index, moved);
+            destination.remove(insertion);
+            source.insert(index, original);
             return Err(error);
         }
         let destination = if restore {
@@ -1287,7 +1450,7 @@ impl StorageAction {
         };
         let moved = &mut destination[insertion];
         moved.identity = Arc::new(());
-        Ok(if old_name.is_some() {
+        Ok(if moved.name != original.name {
             format!("Saved preset restored as “{}”.", moved.name)
         } else if restore {
             "Saved preset restored.".into()
@@ -1345,9 +1508,9 @@ fn reveal_label(folder: bool) -> String {
         "Show"
     };
     let target = if folder {
-        "preset storage folder"
+        "presets folder"
     } else {
-        "preset storage"
+        "preset file"
     };
     format!("{verb} {target} in {manager}")
 }
@@ -1476,7 +1639,7 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
         ) {
             devices.push(device);
         }
-    } else if kind == Some(1) && instrument["state"].is_null() {
+    } else if kind == Some(1) && instrument["pluginId"].is_null() {
         if let Some(device) = device(
             session,
             track,
@@ -1484,7 +1647,7 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
             Family::Sampler,
             1,
             "Sampler",
-            &instrument["sampler"]["params"],
+            &Value::Null,
         ) {
             devices.push(device);
         }
@@ -1526,7 +1689,8 @@ fn device<'a>(
     let shared_count = preset::capture_target(session, track, family.kind(), index)
         .ok()
         .map(|(_, count)| count);
-    if preset::rack_preset_label(family.kind(), kind).is_none()
+    if family != Family::Sampler
+        && preset::rack_preset_label(family.kind(), kind).is_none()
         && inline.is_none()
         && shared_count.is_none()
     {
@@ -1946,3 +2110,9 @@ mod rack_tests;
 
 #[cfg(test)]
 mod storage_tests;
+
+#[cfg(test)]
+mod sampler_tests;
+
+#[cfg(test)]
+mod twin_tests;

@@ -127,7 +127,7 @@ impl Desktop {
             }
         };
         if let MidiDrop::Library(path) = &drop
-            && !self.browser.in_approved_folder(path)
+            && !self.browser.can_read_browser_file(path)
         {
             self.error(
                 "Could not import MIDI",
@@ -195,6 +195,8 @@ impl Desktop {
                 workspace.arrangement.select_added_track(track);
                 if let MidiImportTarget::Session { scene, .. } = target {
                     self.studio.select_slot(stamp, track, scene);
+                } else {
+                    self.browser.remember_instrument_track(stamp, track);
                 }
                 self.revision_changed(ctx);
                 self.status("MIDI imported");

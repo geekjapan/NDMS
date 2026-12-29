@@ -293,6 +293,16 @@ impl DeviceEditor {
                                 .collect();
                             move_to_track_menu(ui, chain, &selected, commands);
                         });
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(
+                                any(windows, target_os = "linux"),
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
+                        ))]
+                        if self.selected == Some(card.id) {
+                            self.plugins.show_master_parameters(ui, session, card);
+                        }
                     });
                 }
             });
@@ -430,7 +440,7 @@ impl DeviceEditor {
             .iter()
             .any(|member| member.value["builtinKind"] == 28);
         let notice = custom.then_some(
-            "Custom audio effects stay bypassed in racks. Ungroup to review and enable them.",
+            "Custom effects start bypassed. Review and approve each effect in its rack, then clear Bypass device.",
         );
         if clipboard::apply(ui, chain.session, commands, vec![group], notice) {
             self.follow_edit(

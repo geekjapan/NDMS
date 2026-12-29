@@ -61,13 +61,22 @@ fn click(output: &FullOutput, label: &str) -> Event {
     })
 }
 
-#[test]
-fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
-    let primary = if cfg!(target_os = "macos") {
+fn command_modifiers() -> Modifiers {
+    if cfg!(target_os = "macos") {
         Modifiers::MAC_CMD | Modifiers::COMMAND
     } else {
         Modifiers::CTRL | Modifiers::COMMAND
-    };
+    }
+}
+
+pub(super) fn press_retry(app: &mut Desktop, ctx: &Context) {
+    let period = |pressed| key(Key::Period, command_modifiers(), pressed);
+    frame(app, ctx, vec![period(true), period(false)], false);
+}
+
+#[test]
+fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
+    let primary = command_modifiers();
     let period = |pressed| key(Key::Period, primary, pressed);
     let palette = || {
         vec![

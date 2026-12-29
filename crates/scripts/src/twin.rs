@@ -140,6 +140,7 @@ impl ProjectView {
             return Err("Twin changes need a new script run after raw parameter edits");
         }
         Ok(match edit {
+            TwinEdit::Sequence { .. } => return Err("Use set_twin_pattern for script edits"),
             TwinEdit::ReplacePattern {
                 pattern,
                 steps,

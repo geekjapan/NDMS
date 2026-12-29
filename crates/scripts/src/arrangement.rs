@@ -17,14 +17,14 @@ mod launcher;
 const MAX_CLIPS: usize = 2048;
 const MAX_COPY_METADATA_BYTES: usize = 128 * 1024;
 const MAX_NOTES: usize = 8192;
-const MAX_NOTES_PER_CLIP: usize = 512;
+pub(crate) const MAX_NOTES_PER_CLIP: usize = 4096;
 const MAX_CONTROLLER_POINTS: usize = 8192;
-const MAX_CONTROLLER_POINTS_PER_CLIP: usize = 512;
+pub(crate) const MAX_CONTROLLER_POINTS_PER_CLIP: usize = 4096;
 const MAX_CONTROLLER_CURVES_PER_CLIP: usize = 130 * 16;
 const MAX_SLOTS: usize = 512;
 const MAX_SCENES: usize = 65_536;
-const MAX_SLOT_NOTES: usize = 4096;
-const MAX_SLOT_CONTROLLER_POINTS: usize = 4096;
+const MAX_SLOT_NOTES: usize = MAX_NOTES_PER_CLIP;
+const MAX_SLOT_CONTROLLER_POINTS: usize = MAX_CONTROLLER_POINTS_PER_CLIP;
 const MAX_BEAT: f64 = 100_000_000.;
 
 type Controllers = BTreeMap<u16, Vec<ControllerPoint>>;
@@ -40,6 +40,8 @@ pub(crate) struct Arrangement {
     pub sections: Sections,
     #[serde(skip)]
     clips_need_refresh: bool,
+    #[serde(skip)]
+    written_notes: usize,
     #[serde(skip)]
     converted_twin_clips: bool,
     #[serde(skip)]
@@ -191,6 +193,7 @@ impl Arrangement {
             active_slots: None,
             sections: Sections::capture(&manifest["sections"]),
             clips_need_refresh: false,
+            written_notes: 0,
             converted_twin_clips: false,
             slots_need_refresh: false,
         }
@@ -539,7 +542,7 @@ impl Arrangement {
                 clip_index,
                 notes,
             } => {
-                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.append(notes))?;
+                self.edit_arrangement_notes(*track_id, *clip_index, notes, true)?;
                 Ok(EditResult::Void)
             }
             Edit::SetClipNotes {
@@ -547,14 +550,14 @@ impl Arrangement {
                 clip_index,
                 notes,
             } => {
-                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.replace(notes))?;
+                self.edit_arrangement_notes(*track_id, *clip_index, notes, false)?;
                 Ok(EditResult::Value(Value::Null))
             }
             Edit::ClearNotes {
                 track_id,
                 clip_index,
             } => {
-                self.edit_arrangement_notes(*track_id, *clip_index, |clip| clip.replace(&[]))?;
+                self.edit_arrangement_notes(*track_id, *clip_index, &[], false)?;
                 Ok(EditResult::Value(Value::Null))
             }
             Edit::SetSessionNotes {
@@ -571,7 +574,7 @@ impl Arrangement {
                     .slots_mut()?
                     .get_mut(scene)
                     .ok_or("session slot is empty")?;
-                if slot.notes.is_none() {
+                if slot.notes.is_none() || notes.len() > MAX_NOTES_PER_CLIP {
                     return Err("slot notes exceed the script snapshot limit");
                 }
                 // The Session validator preserves metadata on retained rows.
@@ -584,6 +587,9 @@ impl Arrangement {
                 ctl,
                 points,
             } => {
+                if points.len() > MAX_CONTROLLER_POINTS_PER_CLIP {
+                    return Err("too many MIDI controller points");
+                }
                 let (ctl, points) = controller::replacement(ctl, points)?;
                 let clip = self.clip_mut(*track_id, *clip_index)?;
                 if !clip.is_midi {
@@ -828,6 +834,9 @@ impl Arrangement {
         start: f64,
         end: f64,
     ) -> Result<EditResult, &'static str> {
+        if track_ids.len() > crate::wire::MAX_EDITS {
+            return Err("too many tracks to consolidate");
+        }
         if end <= start + 1e-9 || track_ids.is_empty() {
             return Ok(EditResult::Unchanged(json!([])));
         }
@@ -907,25 +916,60 @@ impl Arrangement {
         &mut self,
         track_id: u32,
         clip_index: usize,
-        apply: impl Fn(&mut Clip),
+        notes: &[SessionNote],
+        append: bool,
     ) -> Result<(), &'static str> {
+        let remaining = MAX_NOTES - self.written_notes;
         let clip = self.clip_mut(track_id, clip_index)?;
         if !clip.is_midi {
             return Err("notes require a MIDI clip");
         }
-        apply(clip);
+        // A single edit also writes every linked clip. Count those copies
+        // before cloning any rows, both here and on the owner's replay.
+        let mut targets = Vec::new();
         if let Some(source) = clip.source {
-            for (&id, track) in &mut self.tracks {
-                for (index, peer) in track.clips.iter_mut().enumerate() {
-                    if (id, index) != (track_id, clip_index)
-                        && peer.is_midi
-                        && peer.source == Some(source)
-                    {
-                        apply(peer);
-                    }
+            for track in self.tracks.values_mut() {
+                if track.midi_count > track.clips.len() && !notes.is_empty() {
+                    return Err("linked clips exceed the script snapshot limit");
                 }
+                targets.extend(
+                    track
+                        .clips
+                        .iter_mut()
+                        .filter(|peer| peer.is_midi && peer.source == Some(source)),
+                );
+            }
+        } else {
+            targets.push(self.clip_mut(track_id, clip_index)?);
+        }
+        let written = notes.len() * targets.len();
+        if written > remaining {
+            return Err("total linked note limit reached");
+        }
+        if notes.len() > MAX_NOTES_PER_CLIP
+            || (append
+                && targets.iter().any(|target| {
+                    target
+                        .notes
+                        .as_ref()
+                        .is_none_or(|current| current.len() + notes.len() > MAX_NOTES_PER_CLIP)
+                }))
+        {
+            return Err("clip notes exceed the script snapshot limit");
+        }
+        for target in targets {
+            if append {
+                target
+                    .notes
+                    .as_mut()
+                    .expect("checked above")
+                    .extend_from_slice(notes);
+            } else {
+                target.notes = Some(notes.to_vec());
+                target.has_note_playback_data = false;
             }
         }
+        self.written_notes += written;
         Ok(())
     }
 
@@ -1146,21 +1190,6 @@ impl Clip {
             ..Self::midi(start, end - start)
         }
     }
-
-    fn replace(&mut self, notes: &[SessionNote]) {
-        self.notes = (notes.len() <= MAX_NOTES_PER_CLIP).then(|| notes.to_vec());
-        self.has_note_playback_data = false;
-    }
-
-    fn append(&mut self, added: &[SessionNote]) {
-        if let Some(notes) = &mut self.notes {
-            if notes.len() + added.len() <= MAX_NOTES_PER_CLIP {
-                notes.extend_from_slice(added);
-            } else {
-                self.notes = None;
-            }
-        }
-    }
 }
 
 fn slot_length(length: f64) -> Result<f64, &'static str> {
@@ -1221,9 +1250,10 @@ fn capture_notes(value: &Value, budget: &mut usize) -> Option<Vec<SessionNote>> 
         .map(|row| {
             Some(SessionNote {
                 pitch: u8::try_from(row["pitch"].as_u64()?).ok()?,
-                start: row["start"].as_f64()?,
+                // Session note writers omit the default start and velocity.
+                start: row.get("start").map_or(Some(0.), Value::as_f64)?,
                 length: row["length"].as_f64()?,
-                velocity: row["velocity"].as_f64()?,
+                velocity: row.get("velocity").map_or(Some(1.), Value::as_f64)?,
                 articulation: row["articulation"]
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())

@@ -8,6 +8,7 @@ use serde_json::json;
 use crate::{
     NotaEngine, NotaResult, access,
     devices::{self, Node},
+    instruments::rhythm::{MacroSnapshot, Receiver},
     plugin_host::device,
     state::{Engine, MASTER_TRACK_ID},
     tracks::identity::RoutingIdentities,
@@ -194,16 +195,25 @@ impl Key {
         document: &ProjectDocument,
         identities: &RoutingIdentities,
         index_of: impl Fn(i32) -> Option<usize>,
-    ) -> Option<f64> {
+    ) -> Option<SavedValue> {
         if let Self::Parameter(key) = self {
             let (node, slot) = key.resolve(document, identities, index_of)?;
-            return key.read(document, node, slot).map(f64::from);
+            if key.kind == ParameterKind::Instrument
+                && let Node::Track(index) = node
+                && let Some(snapshot) =
+                    MacroSnapshot::read(document, index, key.track, key.param as usize)
+            {
+                return Some(SavedValue::RhythmMacro(snapshot));
+            }
+            return Some(SavedValue::Scalar(f64::from(
+                key.read(document, node, slot)?,
+            )));
         }
         let manifest = document.manifest();
         let (index, section, field, default) = self.field(index_of)?;
         let section = &manifest[section];
         let value = index.map_or(section, |index| &section[index]);
-        Some(value[field].as_f64().unwrap_or(default))
+        Some(SavedValue::Scalar(value[field].as_f64().unwrap_or(default)))
     }
 
     pub(crate) fn write(
@@ -211,14 +221,23 @@ impl Key {
         document: &ProjectDocument,
         identities: &RoutingIdentities,
         index_of: impl Fn(i32) -> Option<usize>,
-        value: f64,
+        value: SavedValue,
     ) -> Result<ProjectDocument, NotaResult> {
         if let Self::Parameter(key) = self {
-            if let Some((node, slot)) = key.resolve(document, identities, index_of) {
-                return key.write(document, node, slot, value as f32);
-            }
-            return Ok(document.clone());
+            let Some((node, slot)) = key.resolve(document, identities, index_of) else {
+                return Ok(document.clone());
+            };
+            return match (node, value) {
+                (_, SavedValue::Scalar(value)) => key.write(document, node, slot, value as f32),
+                (Node::Track(index), SavedValue::RhythmMacro(snapshot)) => {
+                    snapshot.restore(document, index, key.track, key.param as usize)
+                }
+                _ => Err(NotaResult::InvalidArg),
+            };
         }
+        let SavedValue::Scalar(value) = value else {
+            return Err(NotaResult::InvalidArg);
+        };
         let Some((index, section, field, _)) = self.field(index_of) else {
             return Ok(document.clone());
         };
@@ -234,7 +253,46 @@ impl Key {
     }
 }
 
-pub(crate) type Values = BTreeMap<Key, f64>;
+#[derive(Clone, PartialEq)]
+pub(crate) enum SavedValue {
+    Scalar(f64),
+    RhythmMacro(MacroSnapshot),
+}
+
+pub(crate) type Values = BTreeMap<Key, SavedValue>;
+
+// An undo group may move the same receiver through different knobs. Keep
+// the value from before the first gesture, regardless of macro index order.
+pub(crate) fn retain_new_rhythm_receivers(first: &Values, later: &mut Values) {
+    for (key, value) in later {
+        let (Key::Parameter(key), SavedValue::RhythmMacro(snapshot)) = (key, value) else {
+            continue;
+        };
+        for (earlier, saved) in first {
+            let Key::Parameter(earlier) = earlier else {
+                continue;
+            };
+            if earlier.kind != key.kind
+                || earlier.track != key.track
+                || earlier.identity != key.identity
+            {
+                continue;
+            }
+            match saved {
+                SavedValue::Scalar(_) => {
+                    snapshot
+                        .receivers
+                        .remove(&Receiver::Parameter(earlier.param as usize));
+                }
+                SavedValue::RhythmMacro(previous) => {
+                    snapshot
+                        .receivers
+                        .retain(|target, _| !previous.receivers.contains_key(target));
+                }
+            }
+        }
+    }
+}
 
 /// # Safety
 /// Non-null `targets` must point to `count` initialized records.

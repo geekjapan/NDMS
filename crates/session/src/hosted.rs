@@ -30,7 +30,7 @@ pub(crate) fn insert_instrument(
     plugin: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
-    if plugin.binary_format().is_none() {
+    if !plugin.supports_role(true) {
         return Err(SessionError::InvalidEdit(
             "hosted instruments require a binary plugin",
         ));
@@ -43,15 +43,12 @@ pub(crate) fn insert_instrument(
     device::insert_instrument(edit, index, instrument)
 }
 
-fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
+pub(crate) fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
     match kind {
         DeviceKind::Audio => {
-            node["builtinKind"].as_i64() == Some(-1)
-                && !matches!(plugin, PluginId::AuInstrument { .. })
+            node["builtinKind"].as_i64() == Some(-1) && plugin.supports_role(false)
         }
-        DeviceKind::Instrument => {
-            node["kind"].as_i64() == Some(-1) && plugin.binary_format().is_some()
-        }
+        DeviceKind::Instrument => node["kind"].as_i64() == Some(-1) && plugin.supports_role(true),
         DeviceKind::Midi => false,
     }
 }
@@ -77,7 +74,41 @@ pub(crate) fn effect_at<'a>(
         .then_some((track, index, node))
 }
 
+pub(crate) fn automation_at<'a>(
+    manifest: &'a Value,
+    ids: &Identities,
+    device: DeviceId,
+    plugin: PluginId,
+) -> Option<(Option<usize>, Option<usize>, &'a Value)> {
+    if let Some(index) = ids.master_audio_device_index(device) {
+        let (_, _, node) = effect_at(manifest, ids, HostedEffect::Master(index), plugin)?;
+        return Some((None, Some(index), node));
+    }
+    let pos = ids.device_position(device)?;
+    let node = device::node(manifest, pos);
+    if !supports(node, pos.kind, plugin) || id(node).ok()?? != plugin {
+        return None;
+    }
+    let slot = (pos.kind == DeviceKind::Audio).then_some(pos.index);
+    Some((Some(pos.track), slot, node))
+}
+
 impl crate::ProjectSession {
+    /// Master has no track ID. A track instrument has no insert slot.
+    pub fn hosted_automation_device(
+        &self,
+        device: DeviceId,
+        plugin: PluginId,
+    ) -> Option<(Option<TrackId>, Option<usize>, &Value)> {
+        let (track, slot, node) = automation_at(
+            self.document().manifest(),
+            &self.current.ids,
+            device,
+            plugin,
+        )?;
+        Some((track.and_then(|index| self.track_id(index)), slot, node))
+    }
+
     pub fn hosted_effect(
         &self,
         effect: HostedEffect,
@@ -99,15 +130,8 @@ impl crate::ProjectSession {
         device: DeviceId,
         plugin: PluginId,
     ) -> Option<(Option<usize>, &Value)> {
-        let pos = self.current.ids.device_position(device)?;
-        if self.track_index(track)? != pos.track {
-            return None;
-        }
-        let node = device::node(self.document().manifest(), pos);
-        if !supports(node, pos.kind, plugin) || id(node).ok()?? != plugin {
-            return None;
-        }
-        Some(((pos.kind == DeviceKind::Audio).then_some(pos.index), node))
+        let (owner, slot, node) = self.hosted_automation_device(device, plugin)?;
+        (owner == Some(track)).then_some((slot, node))
     }
 }
 
@@ -118,11 +142,7 @@ pub(crate) fn insert(
     plugin_id: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
-    if matches!(plugin_id, PluginId::AuInstrument { .. }) {
-        return Err(SessionError::InvalidEdit(
-            "AU instruments require an instrument slot",
-        ));
-    }
+    let effect = effect_row(plugin_id, name)?;
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();
     if index > count {
@@ -136,15 +156,41 @@ pub(crate) fn insert(
             .collect();
         device::remap(edit, track, DeviceKind::Audio, &mapping)?;
     }
-    let mut effect = json!({"builtinKind":-1,"pluginId":plugin_id,"bypassed":true,"params":[]});
-    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
-        effect["pluginName"] = json!(name);
-    }
     list(&mut edit.manifest["tracks"][track], "devices")?.insert(index, effect);
     edit.ids.0[track]
         .device_chain_mut(DeviceKind::Audio)
         .insert(index, DeviceId::new());
     Ok(())
+}
+
+pub(crate) fn append_master(
+    edit: &mut Candidate<'_>,
+    plugin_id: PluginId,
+    name: &str,
+) -> Result<(), SessionError> {
+    let effect = effect_row(plugin_id, Some(name))?;
+    let master = object(&mut edit.manifest, "project")?
+        .entry("master")
+        .or_insert_with(|| json!({}));
+    if master.is_null() {
+        *master = json!({});
+    }
+    list(master, "devices")?.push(effect);
+    edit.ids.master_audio_devices_mut().push(DeviceId::new());
+    Ok(())
+}
+
+fn effect_row(plugin_id: PluginId, name: Option<&str>) -> Result<Value, SessionError> {
+    if !plugin_id.supports_role(false) {
+        return Err(SessionError::InvalidEdit(
+            "AU instruments require an instrument slot",
+        ));
+    }
+    let mut effect = json!({"builtinKind":-1,"pluginId":plugin_id,"bypassed":true,"params":[]});
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        effect["pluginName"] = json!(name);
+    }
+    Ok(effect)
 }
 
 /// Read a bounded, bundle-relative hosted device state without contacting its binary.
@@ -166,10 +212,8 @@ pub fn read_hosted_plugin_state(
 
 pub(crate) fn validate_state(plugin: PluginId, bytes: &[u8]) -> Result<(), SessionError> {
     if bytes.len() > 32 * 1024
-        || (matches!(
-            plugin,
-            PluginId::AppleLowPass | PluginId::AuInstrument { .. }
-        ) && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
+        || (plugin.audio_unit_codes().is_some()
+            && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
     {
         return Err(PluginError::InvalidState.into());
     }
@@ -183,10 +227,18 @@ pub(crate) fn set_state(
     expected: Option<Option<&str>>,
     bytes: &[u8],
 ) -> Result<(), SessionError> {
-    let position = device::position(edit, device_id)?;
-    let node = device::get(edit, position);
+    let master = edit.ids.master_audio_device_index(device_id);
+    let (node, kind) = if let Some(index) = master {
+        (
+            &edit.manifest["master"]["devices"][index],
+            DeviceKind::Audio,
+        )
+    } else {
+        let position = device::position(edit, device_id)?;
+        (device::get(edit, position), position.kind)
+    };
     let plugin = id(node)?.ok_or(SessionError::InvalidEdit("plugin is not approved"))?;
-    if !supports(node, position.kind, plugin) {
+    if !supports(node, kind, plugin) {
         return Err(SessionError::InvalidEdit("expected a hosted plugin"));
     }
     let reference = match node.get("state").filter(|value| !value.is_null()) {
@@ -216,8 +268,12 @@ pub(crate) fn set_state(
     }
     let (document, reference) = edit.document.with_plugin_state(bytes)?;
     edit.document = Cow::Owned(document);
-    object(device::get_mut(edit, position)?, "plugin device")?
-        .insert("state".into(), json!(reference));
+    let node = if let Some(index) = master {
+        &mut edit.manifest["master"]["devices"][index]
+    } else {
+        device::get_mut(edit, device::position(edit, device_id)?)?
+    };
+    object(node, "plugin device")?.insert("state".into(), json!(reference));
     Ok(())
 }
 
@@ -300,11 +356,11 @@ pub(crate) fn set_preview(
     Ok(())
 }
 
-/// Check a prepared hosted effect edit against the approved worker and engine limits.
+/// Check a prepared hosted automation edit against the approved worker and engine limits.
 pub fn validate_hosted_automation(
     document: &ndms_project::ProjectDocument,
     track: Option<usize>,
-    slot: usize,
+    slot: impl Into<Option<usize>>,
     plugin: PluginId,
     sample_rate: u32,
     sample_offsets: bool,
@@ -315,7 +371,7 @@ pub fn validate_hosted_automation(
     let tempo = ndms_transport::TempoMap::from_manifest(manifest)?;
     ndms_plugins::automation::compile(
         owner,
-        Some(slot),
+        slot.into(),
         plugin,
         sample_offsets,
         known_parameter,

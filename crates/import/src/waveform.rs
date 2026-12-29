@@ -43,8 +43,12 @@ impl Waveform {
     }
 
     pub(crate) fn from_base(frame_count: u64, base: Vec<Peak>) -> Self {
+        Self::from_peaks(frame_count, PEAK_BLOCK_FRAMES as u64, base)
+    }
+
+    fn from_peaks(frame_count: u64, frames_per_peak: u64, base: Vec<Peak>) -> Self {
         let mut levels = vec![PeakLevel {
-            frames_per_peak: PEAK_BLOCK_FRAMES as u64,
+            frames_per_peak,
             peaks: base,
         }];
         while let Some(previous) = levels.last().filter(|level| level.peaks.len() > 1) {
@@ -68,17 +72,35 @@ impl Waveform {
 #[derive(Default)]
 pub(crate) struct WaveformBuilder {
     frames: u64,
+    preview: bool,
+    shift: u32,
     partial: Option<Peak>,
     base: Vec<Peak>,
 }
 
 impl WaveformBuilder {
+    pub(crate) fn preview() -> Self {
+        Self {
+            preview: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn push(&mut self, mut frames: &[[f32; 2]]) -> Result<(), ImportError> {
         self.base
             .try_reserve(frames.len().div_ceil(PEAK_BLOCK_FRAMES))
             .map_err(|_| ImportError::TooLarge)?;
         while let Some(&first) = frames.first() {
-            let room = PEAK_BLOCK_FRAMES - self.frames as usize % PEAK_BLOCK_FRAMES;
+            // The browser needs an overview. Keep the import cache at its full resolution.
+            if self.preview && self.base.len() == 4096 {
+                for i in 0..2048 {
+                    self.base[i] = self.base[2 * i].merge(self.base[2 * i + 1]);
+                }
+                self.base.truncate(2048);
+                self.shift += 1;
+            }
+            let span = (PEAK_BLOCK_FRAMES as u64) << self.shift;
+            let room = usize::try_from(span - self.frames % span).unwrap_or(usize::MAX);
             let (block, rest) = frames.split_at(room.min(frames.len()));
             frames = rest;
             let start = self.partial.take().unwrap_or(Peak {
@@ -105,7 +127,11 @@ impl WaveformBuilder {
         if let Some(peak) = self.partial {
             self.base.push(peak);
         }
-        Waveform::from_base(self.frames, self.base)
+        Waveform::from_peaks(
+            self.frames,
+            (PEAK_BLOCK_FRAMES as u64) << self.shift,
+            self.base,
+        )
     }
 }
 

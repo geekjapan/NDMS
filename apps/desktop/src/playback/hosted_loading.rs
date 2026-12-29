@@ -7,6 +7,8 @@ use ndms_plugins::{PluginEffect, prepare_playback_for_callback};
 use super::*;
 
 mod journal;
+#[cfg(all(test, target_os = "linux"))]
+mod preparation;
 use journal::{Journal, Marker};
 
 const LOAD_WAIT: Duration = Duration::from_secs(30);
@@ -34,6 +36,7 @@ impl From<&PluginInfo> for CardFacts {
 pub(crate) enum Status {
     Loading,
     TimedOut,
+    Ready,
     Attaching,
     Failed(String),
 }
@@ -65,6 +68,10 @@ impl Status {
                     true => Some(Action::KeepWaiting),
                     false => ui.button("Give up").clicked().then_some(Action::GiveUp),
                 }
+            }
+            Self::Ready => {
+                ui.label(secondary("Plug-in ready for playback."));
+                return None;
             }
             Self::Attaching => {
                 ui.spinner();
@@ -139,31 +146,78 @@ impl HostedBinding {
             .map_or(self.slot.is_none(), |address| address.slot.is_none())
     }
 
-    fn owner_mut<'a>(&self, manifest: &'a mut serde_json::Value) -> &'a mut serde_json::Value {
-        match self.track {
-            Some(track) => &mut manifest["tracks"][track],
-            None => &mut manifest["master"],
-        }
-    }
-
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn bypass_pending(&self, manifest: &mut serde_json::Value) {
-        if self.rack.is_some() {
-            return;
-        }
-        let owner = self.owner_mut(manifest);
-        match self.slot {
-            Some(slot) => owner["devices"][slot]["bypassed"] = serde_json::Value::Bool(true),
-            None => {
-                owner["instrument"]["bypassed"] = serde_json::Value::Bool(true);
-                // Hosted instrument lanes are reattached with the worker.
-                if let Some(lanes) = owner["automation"].as_array_mut() {
-                    lanes.retain(|lane| {
-                        !(lane["target"].as_i64() == Some(3)
-                            && lane["deviceIndex"].as_i64().is_none_or(|slot| slot < 0))
-                    });
-                }
+        bypass(manifest, self.track, self.slot);
+    }
+}
+
+fn bypass(manifest: &mut serde_json::Value, track: Option<usize>, slot: Option<usize>) {
+    let owner = match track {
+        Some(track) => &mut manifest["tracks"][track],
+        None => &mut manifest["master"],
+    };
+    match slot {
+        Some(slot) => owner["devices"][slot]["bypassed"] = serde_json::Value::Bool(true),
+        None => {
+            owner["instrument"]["bypassed"] = serde_json::Value::Bool(true);
+            if let Some(lanes) = owner["automation"].as_array_mut() {
+                lanes.retain(|lane| {
+                    !(lane["target"].as_i64() == Some(3)
+                        && lane["deviceIndex"].as_i64().is_none_or(|slot| slot < 0))
+                });
             }
         }
+    }
+}
+
+pub(super) fn playback_document(
+    document: ProjectDocument,
+    inserts: &[HostedBinding],
+) -> Result<ProjectDocument, String> {
+    let source = document.manifest();
+    let mut temporary = None;
+    let mut check = |track, slot: Option<usize>, device: &serde_json::Value| {
+        let kind = if slot.is_some() {
+            "builtinKind"
+        } else {
+            "kind"
+        };
+        if device[kind] != -1 || device["bypassed"] == true {
+            return;
+        }
+        let Some(plugin) = device["pluginId"]
+            .as_str()
+            .and_then(|id| id.parse::<PluginId>().ok())
+        else {
+            return;
+        };
+        if !inserts.iter().any(|binding| {
+            binding.rack.is_none()
+                && binding.track == track
+                && binding.slot == slot
+                && binding.id == plugin
+        }) {
+            bypass(temporary.get_or_insert_with(|| source.clone()), track, slot);
+        }
+    };
+    let tracks = array(&source["tracks"])
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (Some(index), row));
+    for (track, row) in tracks.chain([(None, &source["master"])]) {
+        if track.is_some() {
+            check(track, None, &row["instrument"]);
+        }
+        for (slot, device) in array(&row["devices"]).iter().enumerate() {
+            check(track, Some(slot), device);
+        }
+    }
+    match temporary {
+        Some(manifest) => document
+            .with_manifest(manifest)
+            .map_err(|error| error.to_string()),
+        None => Ok(document),
     }
 }
 
@@ -212,20 +266,33 @@ impl Loads {
                 .any(|worker| worker.binding.same_instance(binding))
         };
         let target = stamp(session);
-        self.entries.retain(|entry| {
-            !matches!(entry.phase, Phase::Submitted(old) if old != target)
-                && (matches!(entry.phase, Phase::Failed(_))
-                    || (entry.rate == rate && entry.frames == frames))
-                && !installed(&entry.binding)
-                && plan
-                    .inserts
-                    .iter()
-                    .any(|binding| binding.same_instance(&entry.binding))
+        self.entries.retain_mut(|entry| {
+            if matches!(entry.phase, Phase::Submitted(old) if old != target)
+                || installed(&entry.binding)
+            {
+                return false;
+            }
+            let Some(current) = plan
+                .inserts
+                .iter()
+                .find(|binding| binding.same_instance(&entry.binding))
+            else {
+                return false;
+            };
+            if matches!(entry.phase, Phase::Failed(_)) {
+                entry.rate = rate;
+                entry.frames = frames;
+            } else if entry.rate != rate || entry.frames < frames {
+                return false;
+            }
+            if current.track != entry.binding.track
+                || current.slot != entry.binding.slot
+                || current.rack_address() != entry.binding.rack_address()
+            {
+                entry.binding = current.clone();
+            }
+            true
         });
-        for entry in &mut self.entries {
-            entry.rate = rate;
-            entry.frames = frames;
-        }
         for binding in &plan.inserts {
             if !installed(binding)
                 && !self
@@ -296,10 +363,14 @@ impl Loads {
                 _ => None,
             };
             if let Some(phase) = phase {
-                if matches!(phase, Phase::Ready(_)) {
-                    self.journal.loaded(entry.binding.id);
+                if let Phase::Failed(reason) = phase {
+                    entry.retire(reason);
+                } else {
+                    if matches!(phase, Phase::Ready(_)) {
+                        self.journal.loaded(entry.binding.id);
+                    }
+                    entry.phase = phase;
                 }
-                entry.phase = phase;
                 ctx.request_repaint();
             }
             ready |= matches!(entry.phase, Phase::Ready(_));
@@ -317,7 +388,6 @@ impl Loads {
         include_ready: bool,
     ) -> LiveHostedPlan {
         let mut ready = Vec::new();
-        let mut unavailable = Vec::new();
         plan.inserts.retain(|binding| {
             let Some(entry) = self
                 .entries
@@ -335,13 +405,11 @@ impl Loads {
                 ready.push(*worker);
                 return true;
             }
-            unavailable.push(binding.clone());
             false
         });
         LiveHostedPlan {
             plan,
             ready,
-            unavailable,
             attach: false,
         }
     }
@@ -371,12 +439,11 @@ impl Loads {
         slot: usize,
         plugin: PluginId,
     ) -> Option<Status> {
+        let owner = HostedOwner::Master(session.master_audio_device_id(slot)?);
         self.entries
             .iter()
             .find(|entry| {
-                entry.binding.owner == HostedOwner::Master(slot)
-                    && entry.binding.id == plugin
-                    && entry.matches(session)
+                entry.binding.owner == owner && entry.binding.id == plugin && entry.matches(session)
             })
             .map(Entry::status)
     }
@@ -401,15 +468,7 @@ impl Loads {
                 entry.deadline = Instant::now() + LOAD_WAIT;
             }
             (Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_), Action::GiveUp) => {
-                if let Phase::Preparing(launch) = &entry.phase {
-                    launch.cancel.0.store(true, Ordering::Release);
-                }
-                let retired = std::mem::replace(
-                    &mut entry.phase,
-                    Phase::Failed("The plug-in load was skipped.".into()),
-                );
-                // PluginControl joins its worker on drop.
-                std::thread::spawn(move || drop(retired));
+                entry.retire("The plug-in load was skipped.".into());
             }
             (Phase::Failed(_), Action::Retry) => {
                 *entry = Entry::start(
@@ -429,27 +488,32 @@ impl Loads {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        if let Phase::Preparing(launch) = &self.phase {
-            launch.cancel.0.store(true, Ordering::Release);
-        }
-        if matches!(
-            self.phase,
-            Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_)
-        ) {
-            let retiring = std::mem::replace(&mut self.phase, Phase::Failed(String::new()));
-            std::thread::spawn(move || drop(retiring));
-        }
+        self.retire(String::new());
     }
 }
 
 impl Entry {
+    fn retire(&mut self, reason: String) {
+        let retired = std::mem::replace(&mut self.phase, Phase::Failed(reason));
+        if let Phase::Preparing(launch) = &retired {
+            launch.cancel.0.store(true, Ordering::Release);
+        }
+        if matches!(
+            retired,
+            Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_)
+        ) {
+            // PluginControl joins its worker on drop.
+            std::thread::spawn(move || drop(retired));
+        }
+    }
+
     fn matches(&self, session: &ProjectSession) -> bool {
         let row = match self.binding.owner {
             HostedOwner::Track { track, device } => session
                 .hosted_device(track, device, self.binding.id)
                 .map(|(_, row)| row),
-            HostedOwner::Master(slot) => session
-                .hosted_effect(HostedEffect::Master(slot), self.binding.id)
+            HostedOwner::Master(device) => master_slot(session, device)
+                .and_then(|slot| session.hosted_effect(HostedEffect::Master(slot), self.binding.id))
                 .map(|(_, _, row)| row),
             HostedOwner::Rack {
                 track,
@@ -479,6 +543,7 @@ impl Entry {
                 Status::TimedOut
             }
             Phase::Failed(reason) => Status::Failed(reason.clone()),
+            Phase::Ready(_) => Status::Ready,
             Phase::Submitted(_) => Status::Attaching,
             _ => Status::Loading,
         }
@@ -522,7 +587,11 @@ impl Entry {
                         let name = launch
                             .rack
                             .is_none()
-                            .then(|| device["name"].as_str())
+                            .then(|| {
+                                device["pluginName"]
+                                    .as_str()
+                                    .or_else(|| device["name"].as_str())
+                            })
                             .flatten()
                             .filter(|name| !name.is_empty())
                             .unwrap_or(&identifier);
@@ -691,11 +760,7 @@ impl Playback {
         &self,
         session: &ProjectSession,
     ) -> HashMap<(TrackId, DeviceId), Status> {
-        if self.output.is_none() && self.pending.is_none() {
-            HashMap::new()
-        } else {
-            self.hosted_loads.statuses(session)
-        }
+        self.hosted_loads.statuses(session)
     }
 
     pub(crate) fn hosted_load_action(
@@ -733,15 +798,41 @@ impl Playback {
         plugin: PluginId,
         action: Action,
     ) {
-        if checked == session.stamp() {
+        if checked == session.stamp()
+            && let Some(device) = session.master_audio_device_id(slot)
+        {
             self.hosted_loads.act(
                 ctx,
                 session,
-                HostedOwner::Master(slot),
+                HostedOwner::Master(device),
                 Some(plugin),
                 action,
             );
         }
+    }
+
+    pub(super) fn prepare_disconnected_hosted(&mut self, ctx: &Context, session: &ProjectSession) {
+        if self.hosted_permissions.is_empty() {
+            self.hosted_loads.clear();
+            return;
+        }
+        let plan = match self.hosted_insert_plan(session) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.hosted_loads.clear();
+                self.error = Some(error);
+                return;
+            }
+        };
+        let settings = &self.route.settings;
+        self.hosted_loads.sync(
+            ctx,
+            session,
+            &plan,
+            &[],
+            settings.sample_rate.unwrap_or(48_000),
+            settings.buffer_frames.unwrap_or(512) as usize,
+        );
     }
 
     pub(super) fn poll_hosted_loads(
@@ -760,6 +851,10 @@ impl Playback {
             return;
         }
         let Some(output) = self.output.as_ref() else {
+            if self.hosted_loads.refresh {
+                self.prepare_disconnected_hosted(ctx, session);
+            }
+            self.hosted_loads.poll(ctx, target, false);
             return;
         };
         let config = output.config();
@@ -1577,7 +1672,7 @@ pub(super) mod tests {
             binding: HostedBinding {
                 track: None,
                 slot: Some(0),
-                owner: HostedOwner::Master(0),
+                owner: HostedOwner::Master(serde_json::from_value(json!(0)).unwrap()),
                 id: PluginId::Vst2(42),
                 state: None,
                 rack: None,
@@ -1902,6 +1997,7 @@ pub(super) mod tests {
                 effect,
                 info: PluginInfo {
                     descriptor: ndms_plugins::PluginDescriptor {
+                        sidechain: None,
                         instrument: false,
                         id: plugin,
                         name: "Synthetic".into(),
@@ -2043,7 +2139,7 @@ pub(super) mod tests {
             binding: HostedBinding {
                 track: None,
                 slot: Some(0),
-                owner: HostedOwner::Master(0),
+                owner: HostedOwner::Master(device),
                 id: plugin,
                 state: None,
                 rack: None,
@@ -2201,7 +2297,7 @@ pub(super) mod tests {
                 binding: HostedBinding {
                     track: None,
                     slot: Some(slot),
-                    owner: HostedOwner::Master(slot),
+                    owner: HostedOwner::Master(session.master_audio_device_id(slot).unwrap()),
                     id,
                     state: None,
                     rack: None,
@@ -2224,7 +2320,7 @@ pub(super) mod tests {
         loads.act(
             &ctx,
             &session,
-            HostedOwner::Master(1),
+            HostedOwner::Master(session.master_audio_device_id(1).unwrap()),
             Some(first),
             Action::GiveUp,
         );
@@ -2236,7 +2332,7 @@ pub(super) mod tests {
         loads.act(
             &ctx,
             &session,
-            HostedOwner::Master(1),
+            HostedOwner::Master(session.master_audio_device_id(1).unwrap()),
             Some(second),
             Action::GiveUp,
         );

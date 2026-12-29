@@ -66,6 +66,33 @@ impl FrozenState {
         Ok(Self(Arc::new(frozen.encoded().ok_or_else(invalid)?)))
     }
 
+    /// Keep the first playback clock across subsequent tempo edits.
+    pub fn retain_clock(
+        doc: &ProjectDocument,
+        index: usize,
+        reference: &str,
+        bpm: f64,
+        source: Option<&Mapping>,
+    ) -> Result<Option<Self>, RenderError> {
+        Frozen::read_state(doc, index, reference, |bytes| {
+            // Older prints without a rate stored only samples per beat.
+            let rate = Blob(bytes).f64()?.abs() * bpm / 60.;
+            let mut frozen = Frozen::decode_project(bytes, rate)?;
+            if frozen
+                .mapping
+                .as_ref()
+                .is_some_and(|m| m.playback.is_some())
+            {
+                return Some(None);
+            }
+            if !(1.0..=999.0).contains(&bpm) {
+                return None;
+            }
+            frozen.mapping = Some(frozen.retained_mapping(bpm, source));
+            Some(Some(Self(Arc::new(frozen.encoded()?))))
+        })
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
@@ -108,16 +135,28 @@ struct Point {
 impl Frozen {
     /// Read the checked, portable frozen state for an arrangement track.
     pub fn read_track(doc: &ProjectDocument, index: usize, rate: f64) -> Result<Self, RenderError> {
+        let reference = doc.manifest()["tracks"][index]["frozenState"]
+            .as_str()
+            .unwrap_or_default();
+        Self::read_state(doc, index, reference, |bytes| {
+            Self::decode_project(bytes, rate)
+        })
+    }
+
+    fn read_state<T>(
+        doc: &ProjectDocument,
+        index: usize,
+        reference: &str,
+        parse: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<T, RenderError> {
         let invalid = |detail: &str| {
             RenderError::InvalidSetting(format!("Track {}.frozenState: {detail}", index + 1))
         };
-        let reference = doc.manifest()["tracks"][index]["frozenState"]
-            .as_str()
-            .filter(|path| path.replace('\\', "/").starts_with("plugin-states/"))
-            .ok_or_else(|| invalid("expected a plugin-states/ bundle reference"))?;
+        if !reference.replace('\\', "/").starts_with("plugin-states/") {
+            return Err(invalid("expected a plugin-states/ bundle reference"));
+        }
         let decode = |bytes: &[u8]| {
-            Self::decode_project(bytes, rate)
-                .ok_or_else(|| invalid("unsupported or corrupt frozen audio"))
+            parse(bytes).ok_or_else(|| invalid("unsupported or corrupt frozen audio"))
         };
         if let Some(bytes) = doc.staged_plugin_bytes(reference) {
             return decode(bytes);

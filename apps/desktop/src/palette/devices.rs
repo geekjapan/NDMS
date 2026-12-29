@@ -5,6 +5,7 @@
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Context, Id, Modifiers};
+use ndms_instruments::factory_kits::{Kit, factory_kits};
 use ndms_plugins::{PluginDescriptor, PluginId};
 use ndms_session::preset::{self, PresetPatch, PresetTarget};
 use ndms_session::{Command, DeviceId, DeviceKind, SessionError, Stamp, TrackId, TrackKind};
@@ -22,6 +23,7 @@ enum Source {
     Plugin(Box<PluginDescriptor>, String),
     Factory(&'static str),
     User(PresetPatch),
+    Kit(&'static str),
 }
 
 impl Source {
@@ -29,7 +31,8 @@ impl Source {
         match self {
             Self::Builtin => UsageKey::Builtin(stage, builtin),
             Self::Plugin(plugin, _) => UsageKey::Plugin(plugin.id),
-            Self::Factory(id) => UsageKey::Factory(id),
+            Self::Factory(id) => UsageKey::Factory(std::borrow::Cow::Borrowed(id)),
+            Self::Kit(id) => UsageKey::Kit(builtin, std::borrow::Cow::Borrowed(id)),
             Self::User(_) => UsageKey::User(UserPresetId::new(stage, builtin, name)),
         }
     }
@@ -74,6 +77,8 @@ impl Entry {
             Source::Builtin => family(self.stage),
             Source::Factory(_) => "Factory preset",
             Source::User(_) => "User preset",
+            Source::Kit(_) if self.builtin == 12 => "Rhythm · Drum kit",
+            Source::Kit(_) => "Drum Rack · Drum kit",
         }
     }
 
@@ -211,6 +216,36 @@ fn factory() -> &'static [Entry] {
     })
 }
 
+fn kits() -> &'static [Entry] {
+    static ENTRIES: OnceLock<Vec<Entry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        factory_kits()
+            .iter()
+            .flat_map(|kit| {
+                [(4, "Drum Rack"), (12, "Rhythm")].map(|(kind, device)| {
+                    let category = format!(
+                        "{device} drum kit drums percussion ドラムキット {} {}",
+                        kit.id, kit.blurb
+                    );
+                    Entry::new(
+                        kit.name.clone(),
+                        DeviceKind::Instrument,
+                        kind,
+                        Source::Kit(&kit.id),
+                        &category,
+                        semantic::Descriptor::preset(
+                            DeviceKind::Instrument,
+                            kind,
+                            &semantic::normalize(&kit.name),
+                            &semantic::normalize(&category),
+                        ),
+                    )
+                })
+            })
+            .collect()
+    })
+}
+
 pub(super) fn user_presets(browser: &BrowserState) -> Vec<Entry> {
     browser
         .palette_presets()
@@ -269,7 +304,7 @@ pub(super) fn entries<'a>(
         .into_iter()
         .flatten();
     let presets = (prefix != Some('+'))
-        .then(|| factory().iter().chain(user))
+        .then(|| factory().iter().chain(kits()).chain(user))
         .into_iter()
         .flatten();
     devices.chain(presets)
@@ -286,7 +321,7 @@ pub(super) struct ItemId {
 impl ItemId {
     fn patch(&self, browser: &BrowserState) -> Option<(PresetPatch, (String, String))> {
         match &self.source {
-            Source::Builtin | Source::Plugin(..) => None,
+            Source::Builtin | Source::Plugin(..) | Source::Kit(_) => None,
             Source::Factory(id) => preset::factory_catalog()
                 .iter()
                 .find(|row| {
@@ -365,8 +400,19 @@ impl Target {
         if instrument && (mode.new_track || !midi_track) {
             return Ok(Destination::New);
         }
+        if matches!(source, Source::Kit(_))
+            && (!matches!(node["instrument"]["kind"].as_i64(), Some(4 | 12))
+                || node["instrument"]["pluginId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()))
+        {
+            return Ok(Destination::New);
+        }
         if !node["frozenState"].is_null() && node["frozenState"] != "" {
             return Err("The target track is frozen.");
+        }
+        if matches!(source, Source::Kit(_)) {
+            return Ok(Destination::Apply { track });
         }
         if stage == DeviceKind::Midi && !midi_track {
             return Err("MIDI effects require an instrument track.");
@@ -772,7 +818,70 @@ pub(crate) struct UndoNotice {
     pub(super) expires: f64,
 }
 
+pub(crate) struct PendingKit {
+    stamp: Stamp,
+    viewport: egui::ViewportId,
+    target: Target,
+    keep_open: bool,
+    kind: i32,
+    kit: &'static Kit,
+}
+
 impl Desktop {
+    pub(crate) fn finish_palette_kit(&mut self, ctx: &Context, previous: Stamp, track: TrackId) {
+        let Some(request) = self
+            .palette_kit
+            .take()
+            .filter(|request| request.stamp == previous)
+        else {
+            return;
+        };
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let session = &workspace.session;
+        let stamp = session.stamp();
+        let device = session.device_id(track, DeviceKind::Instrument, 0);
+        let kit = request.kit;
+        let matches_kit = if let Ok(state) = session.rhythm_state(track) {
+            state.factory_kit_id.as_deref() == Some(&kit.id)
+        } else {
+            device
+                .and_then(|id| session.rack_state(id).ok())
+                .is_some_and(|state| {
+                    state.chains.len() == kit.pads.len()
+                        && kit.pads.iter().all(|pad| {
+                            state.chains.iter().any(|chain| {
+                                chain.trigger == i32::from(pad.note) && chain.name == pad.name
+                            })
+                        })
+                })
+        };
+        if !matches_kit || stamp == previous {
+            return;
+        }
+        self.palette_usage
+            .record(UsageKey::Kit(request.kind, kit.id.as_str().into()), true);
+        self.palette_undo = Some(UndoNotice {
+            viewport: request.viewport,
+            stamp,
+            message: format!("Applied {}", kit.name),
+            expires: ctx.input_for(request.viewport, |input| input.time) + 5.0,
+        });
+        if request.keep_open
+            && self.palette_host == request.viewport
+            && let Some(palette) = &mut self.palette
+            && palette.device_target == request.target
+        {
+            palette.device_target = Target {
+                track: Some(track),
+                anchor: device,
+            };
+            palette.focus_search = true;
+            ctx.request_repaint_of(request.viewport);
+        }
+    }
+
     pub(crate) fn insert_palette_item(&mut self, insert: Insert, ctx: &Context) {
         if self.palette.as_ref().is_none_or(|palette| {
             palette.generation != insert.stamp.generation || palette.device_target != insert.target
@@ -799,6 +908,40 @@ impl Desktop {
         {
             self.palette.as_mut().unwrap().device_notice =
                 Some("The plug-in is no longer available in the approved catalog.".into());
+            return;
+        }
+        if let Source::Kit(id) = insert.item.source {
+            let Some(kit) = factory_kits().iter().find(|kit| kit.id == id) else {
+                return;
+            };
+            let track = match insert.target.resolve(
+                insert.item.stage,
+                insert.item.builtin,
+                &insert.item.source,
+                insert.mode,
+                workspace,
+            ) {
+                Ok(Destination::New) => None,
+                Ok(Destination::Apply { track }) => Some(track),
+                _ => return,
+            };
+            crate::devices_editor::factory_kits::BrowserKit::new(
+                insert.stamp,
+                kit,
+                insert.item.builtin == 12,
+            )
+            .enqueue(ctx, &workspace.session, track);
+            self.palette_kit = Some(PendingKit {
+                stamp: insert.stamp,
+                viewport: self.palette_host,
+                target: insert.target,
+                keep_open: insert.mode.keep_open,
+                kind: insert.item.builtin,
+                kit,
+            });
+            if !insert.mode.keep_open {
+                self.toggle_palette(ctx);
+            }
             return;
         }
         let (track, index, commands, new_track) = match insert.commands(workspace, &self.browser) {

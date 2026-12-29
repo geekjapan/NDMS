@@ -62,7 +62,7 @@ pub(super) fn info(
         .filter(|vendor| !vendor.trim().is_empty())
         .unwrap_or("Unknown vendor");
     let format = match plugin {
-        PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AU",
+        PluginId::AppleLowPass | PluginId::AuEffect(_) | PluginId::AuInstrument { .. } => "AU",
         PluginId::Vst2(_) => "VST2",
         PluginId::Vst3(_) => "VST3",
     };
@@ -304,23 +304,29 @@ fn parameter_cell(
         let writable = hosted::writable(parameter);
         let mut focus = None;
         let automation = automation.and_then(|(session, device)| {
-            let (slot, node) = session.hosted_device(device.track, device.id, device.plugin)?;
+            let (slot, _) = crate::devices_editor::parameter_device(
+                session,
+                device.track,
+                device.id,
+                device.plugin,
+            )?;
             if !writable
                 || !reading.value.is_finite()
-                || node["sidechainSource"]
-                    .as_i64()
-                    .is_some_and(|source| source >= 0)
+                || device.generation != session.stamp().generation
             {
                 return None;
             }
-            let (lane, resume) =
-                control_automation::lane_status(session, Some(device.track), |lane| {
+            let (lane, resume) = control_automation::lane_status(
+                session,
+                (device.track != ndms_session::TrackId::MASTER).then_some(device.track),
+                |lane| {
                     control_automation::named_slot(lane, slot.map_or(-1, |slot| slot as i64))
                         && lane["pluginParamId"]
                             .as_str()
                             .and_then(|id| device.plugin.automation_parameter_number(id))
                             == Some(parameter.id)
-                })?;
+                },
+            )?;
             let address = HostedFocus {
                 stamp: session.stamp(),
                 track: device.track,
@@ -346,7 +352,7 @@ fn parameter_cell(
                 );
                 change = knob.or(numeric.map(|value| value as f32));
                 if let Some((lane, resume, address)) = automation {
-                    let track = Some(address.track);
+                    let track = address.owner();
                     let stamp = address.stamp;
                     let resettable = parameter.default.is_finite()
                         && (parameter.min..=parameter.max).contains(&parameter.default);
@@ -454,6 +460,7 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
 fn f1706_prepared_card_reports_real_zero_parameters_and_uses_the_native_rate() {
     let prepared = PluginInfo {
         descriptor: PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst2(42),
             name: "Delay".into(),
             vendor: Some("Synthetic".into()),
@@ -491,5 +498,5 @@ fn f1706_prepared_card_reports_real_zero_parameters_and_uses_the_native_rate() {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests;

@@ -27,6 +27,8 @@ mod levels;
 mod modulation;
 mod orbit;
 mod physical;
+mod preview;
+pub(crate) use preview::take_effect_previews;
 mod prism;
 mod reverb;
 mod shifter;
@@ -186,7 +188,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
     let descriptions = ndms_effects::builtin_actions(kind);
     if panel.observer.is_none()
         || panel.card.value["bypassed"] == true
-        || kind == 18
+        || matches!(kind, 4 | 14 | 18)
         || descriptions.is_empty()
     {
         return;
@@ -206,9 +208,8 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
                 (7, 1) => "Reset env",
                 (7 | 9 | 23..=25, 0) => "Restart",
                 (11, 1) => "Trigger",
-                (14, 0) => "Peaks",
-                (14, 1) => "Loudness",
                 (23..=25, 1) => "Clear",
+                (9, 1) | (23..=25, 2) => "Reset meters",
                 _ => "Reset",
             };
             if ui.button(label).on_hover_text(*description).clicked() {
@@ -372,6 +373,8 @@ impl Panel<'_> {
         }
         if gesture.commit {
             self.set(index, value);
+        } else {
+            self.preview(index, value);
         }
         value
     }

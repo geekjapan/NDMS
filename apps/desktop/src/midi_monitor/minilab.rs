@@ -504,6 +504,7 @@ mod tests {
         };
         let info = PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id: plugin,
                 name: "Synthetic FX".into(),
                 vendor: None,

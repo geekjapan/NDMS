@@ -251,7 +251,11 @@ impl Reviews {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use eframe::egui::{
         CentralPanel, Event, RawInput,
@@ -275,7 +279,7 @@ mod tests {
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
                         let server = app.mcp.server.as_mut().unwrap();
-                        app.analysis.mcp_sharing(ui, server);
+                        app.analysis.mcp_sharing(ui, server, &mut app.browser);
                         app.mcp.host.sample_sharing(
                             ui,
                             server,
@@ -285,19 +289,121 @@ mod tests {
                 },
             )
         };
-        let target = frame(vec![])
-            .platform_output
-            .accesskit_update
-            .unwrap()
-            .nodes
-            .into_iter()
-            .find_map(|(id, node)| (node.label() == Some(label)).then_some(id))
-            .unwrap_or_else(|| panic!("Missing {label}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let target = loop {
+            if let Some(target) = frame(vec![])
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .find_map(|(id, node)| (node.label() == Some(label)).then_some(id))
+            {
+                break target;
+            }
+            assert!(Instant::now() < deadline, "Missing {label}");
+            thread::sleep(Duration::from_millis(5));
+        };
         frame(vec![Event::AccessKitActionRequest(ActionRequest {
             action: Action::Click,
             target,
             data: None,
         })]);
+    }
+
+    #[test]
+    fn selected_long_sample_reaches_the_approved_instrument_and_survives_undo_redo_and_save() {
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = start(
+            &ctx,
+            fixture.path(),
+            "instruments,devices,library",
+            ProjectDocument::new(),
+        );
+        let source = fixture.path().join("private-tone_F#3.wav");
+        ndms_media::Audio {
+            sample_rate: 8000,
+            frames: (0..32 * 8000)
+                .map(|i| [(i as f32 * std::f32::consts::TAU * 220. / 8000.).sin() * 0.25; 2])
+                .collect(),
+        }
+        .write_wav(&source)
+        .unwrap();
+        app.analysis.prepare_mcp_samples(&ctx, vec![source.clone()]);
+        toggle(&mut app, &ctx, "Share candidates");
+        let catalog = result(&call(&mut app, &ctx, "search_samples", json!({}), |_| {}));
+        let reference = &catalog["samples"][0]["path"];
+        assert!(reference.as_str().unwrap().starts_with("ndms-sample:"));
+        assert!(!catalog.to_string().contains("private-tone"));
+        toggle(&mut app, &ctx, "Review approved sample loading requests");
+        toggle(
+            &mut app,
+            &ctx,
+            "Share metadata for approved instrument samples, including detected root notes",
+        );
+        let mut approved = 0;
+        let track = result(&call(
+            &mut app,
+            &ctx,
+            "add_sampler_track",
+            json!({"path":reference,"detectRoot":true}),
+            |app| {
+                let mut frame = |events| {
+                    ctx.run(
+                        RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| app.mcp_reviews(ctx),
+                    )
+                };
+                if let Some(target) = frame(vec![])
+                    .platform_output
+                    .accesskit_update
+                    .unwrap()
+                    .nodes
+                    .into_iter()
+                    .find_map(|(id, node)| (node.label() == Some("Load sample")).then_some(id))
+                {
+                    approved += 1;
+                    frame(vec![Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target,
+                        data: None,
+                    })]);
+                }
+            },
+        ));
+        assert_eq!(approved, 1);
+        let info = result(&call(
+            &mut app,
+            &ctx,
+            "get_sampler_info",
+            json!({"trackId":track}),
+            |_| {},
+        ));
+        assert_eq!(info["rootNote"], 54, "{info}");
+        assert_eq!(info["frames"], 32 * 8000, "{info}");
+        assert!(!info.to_string().contains("private-tone"));
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.document().manifest()["tracks"][0].clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest()["tracks"], json!([]));
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest()["tracks"][0], track);
+        let bundle = fixture.path().join("Sampler.nota");
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        let reopened = ProjectDocument::open(&bundle).unwrap();
+        assert_eq!(
+            reopened.manifest()["tracks"][0]["instrument"]["sampler"]["rootNote"],
+            54
+        );
+        assert_eq!(
+            ndms_media::Audio::read(&source).unwrap().frames.len(),
+            32 * 8000
+        );
     }
 
     #[test]

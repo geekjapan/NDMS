@@ -580,3 +580,21 @@ fn mosaic_macro_tail_uses_both_release_zones_and_envelope_extrema() {
     );
     assert_eq!(mosaic.tail_frames(), plain);
 }
+
+#[test]
+fn f1121_mosaic_reports_elapsed_attack_even_when_its_level_is_curved() {
+    let mut synth = automated_mosaic(ZONES, &[]);
+    synth.set_automated_parameter(4, 0.);
+    synth.set_automated_parameter(33, 1.);
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut data = [0.; 138];
+    let mut block = [[0.; 2]; 6];
+    synth.process(&mut block, &[note_on(60)]);
+    assert_eq!(scope.read(&mut data), 138);
+    assert!(data[8] > 0.55);
+    assert_eq!(data[136], 0.);
+    assert!((data[137] - 0.25).abs() < 1e-6, "{}", data[137]);
+    synth.process(&mut block, &[]);
+    scope.read(&mut data);
+    assert!((data[137] - 0.5).abs() < 1e-6);
+}

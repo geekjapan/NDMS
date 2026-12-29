@@ -12,7 +12,7 @@ use crate::effects::Effects;
 use ndms_clip::{Clip, ClipError, ClipTempo};
 use ndms_media::Audio;
 use ndms_midi::MidiTimeline;
-use ndms_mixer::{Automation, Mixer, Point};
+use ndms_mixer::{Automation, Mixer, Point, SourceLatency};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap};
 use serde::de::DeserializeOwned;
@@ -55,14 +55,33 @@ impl FrozenAudio {
     }
 }
 
-pub(crate) type FrozenTracks = BTreeMap<usize, (FrozenAudio, usize)>;
+/// Track index, rendered PCM and the cumulative latency from the optional FRT1 footer.
+pub type FrozenPlaybackSource = (usize, Arc<Audio<f64>>, Option<usize>);
+
+impl Frozen {
+    pub fn playback_source(
+        &self,
+        index: usize,
+        tempo: &TempoMap,
+        rate: f64,
+    ) -> Result<FrozenPlaybackSource, RenderError> {
+        let audio = self.for_playback(tempo, rate)?;
+        let latency = self.routing.as_ref().map(|_| self.routing_latency(rate));
+        Ok((index, audio, latency))
+    }
+}
+
+pub(crate) type FrozenTracks = BTreeMap<usize, (FrozenAudio, Option<usize>)>;
 
 pub(crate) fn frozen_tracks(
-    sources: impl IntoIterator<Item = (usize, impl Into<FrozenAudio>, usize)>,
+    sources: impl IntoIterator<Item = (usize, impl Into<FrozenAudio>, impl Into<Option<usize>>)>,
 ) -> Result<FrozenTracks, RenderError> {
     let mut frozen = BTreeMap::new();
     for (track, audio, latency) in sources {
-        if frozen.insert(track, (audio.into(), latency)).is_some() {
+        if frozen
+            .insert(track, (audio.into(), latency.into()))
+            .is_some()
+        {
             return Err(RenderError::InvalidSetting(format!(
                 "duplicate frozen track index {track}"
             )));
@@ -113,8 +132,8 @@ pub(super) fn renderer(
     for (index, track) in tracks.iter().enumerate() {
         if !track["frozenState"].is_null() && !frozen.contains_key(&index) {
             let state = Frozen::read_track(doc, index, sample_rate)?;
-            let audio = state.for_playback(&tempo, sample_rate)?;
-            frozen.insert(index, (audio.into(), state.routing_latency(sample_rate)));
+            let (_, audio, latency) = state.playback_source(index, &tempo, sample_rate)?;
+            frozen.insert(index, (audio.into(), latency));
         }
     }
     let mixer_doc = (!frozen.is_empty())
@@ -168,7 +187,8 @@ pub(super) fn renderer(
         let track_type = setting::<i32>(track, "type", 0)?;
         if let Some((audio, latency)) = frozen.remove(&index) {
             let audio = frozen_audio(audio, sample_rate)?;
-            duration = duration.max(audio.frames().len().saturating_sub(latency) as u64);
+            duration =
+                duration.max(audio.frames().len().saturating_sub(latency.unwrap_or(0)) as u64);
             prepared.push(TrackSource::Frozen { audio, latency });
             continue;
         }
@@ -357,9 +377,9 @@ pub(super) fn renderer(
         Ok(())
     };
     let routed_doc = mixer_doc.as_ref().unwrap_or(doc);
-    for track in list(routed_doc.manifest(), "tracks")?
+    for track in list(processing_doc.manifest(), "tracks")?
         .iter()
-        .chain(std::iter::once(&routed_doc.manifest()["master"]))
+        .chain(std::iter::once(&processing_doc.manifest()["master"]))
     {
         let instrument = &track["instrument"];
         let listening = instrument["kind"].as_i64() == Some(11);
@@ -368,10 +388,16 @@ pub(super) fn renderer(
             .chain(listening.then_some(instrument))
         {
             if device["bypassed"].as_bool() != Some(true) {
-                enable_part(
+                let tap = enable_part(
                     setting(device, "sidechainSource", -1)?,
                     setting(device, "sidechainPart", -1)?,
-                )?;
+                );
+                // A saved plug-in key may outlive its pad. An absent tap feeds silence.
+                if device["builtinKind"] != -1
+                    || matches!(tap, Err(RenderError::OutputAllocation(_)))
+                {
+                    tap?;
+                }
             }
         }
         for route in list(track, "nestedSidechains")? {
@@ -379,6 +405,7 @@ pub(super) fn renderer(
         }
     }
     let mut effects = Effects::prepare(processing_doc, &tempo, sample_rate, hosted, custom)?;
+    effects.midi_keys.prepare_scales(&mut prepared);
     let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
     let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared)?;
     let instrument_mixer_doc =
@@ -393,7 +420,14 @@ pub(super) fn renderer(
             .as_array()
             .is_some_and(|slots| slots.iter().any(|slot| !slot["audio"].is_null()))
     });
-    let allow_audio_session = has_audio_slots && loop_window.is_none();
+    // Empty audio slots accept physical inputs. Arming an Arrangement bus alone
+    // must not defer control recording until the first Session snapshot.
+    let armed_input = tracks.iter().any(|track| {
+        track["armed"] == true
+            && track["type"].as_u64().unwrap_or(0) == 0
+            && track["recordInput"].as_i64().unwrap_or(0) == 0
+    });
+    let allow_audio_session = (has_audio_slots || armed_input) && loop_window.is_none();
     let scene_tempo = !tempo.has_tempo_lane()
         && list(&manifest["session"], "scenes")?
             .iter()
@@ -475,33 +509,39 @@ pub(super) fn renderer(
         let timeline_end = timeline.duration_frames();
         let max_note_beats = tempo.frame_to_beat(timeline_end, sample_rate);
         let mut tail = 0;
+        let input_tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         let note_tails = prepared
             .iter()
             .map(|track| match track {
                 TrackSource::Instrument(source) => source
                     .chain
-                    .tail_frames(max_note_beats)
-                    .or_else(|| bounded_audition.then_some(0))
+                    .tail(max_note_beats)
+                    .or_else(|| bounded_audition.then_some(input_tail))
                     .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail")),
-                _ => Ok(0),
+                _ => Ok(input_tail),
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (track, source) in prepared.iter().enumerate() {
             if let TrackSource::Instrument(source) = source {
-                let midi_tail = midi_sources[track]
-                    .iter()
-                    .fold(note_tails[track], |tail, &source| {
-                        tail.max(note_tails[source])
-                    });
+                let midi_tail =
+                    midi_sources[track]
+                        .iter()
+                        .fold(note_tails[track], |tail, &source| {
+                            ndms_midi_effects::MidiTail {
+                                frames: tail.frames.max(note_tails[source].frames),
+                                note_beats: tail.note_beats.max(note_tails[source].note_beats),
+                            }
+                        });
                 tail = tail.max(
                     midi_tail
+                        .frames
                         .checked_add(
                             source
                                 .automation
                                 .tail_frames(
                                     &source.instrument,
-                                    max_note_beats,
-                                    timeline_end.saturating_add(midi_tail),
+                                    midi_tail.note_beats,
+                                    timeline_end.saturating_add(midi_tail.frames),
                                     &tempo,
                                     sample_rate,
                                 )
@@ -534,7 +574,7 @@ pub(super) fn renderer(
             allow_audio_session,
             &prepared,
             (midi_sources, loop_releases),
-            effects.midi_keys.sources(),
+            effects.midi_keys.processing_sources(),
         )?)
     } else {
         None
@@ -545,9 +585,11 @@ pub(super) fn renderer(
         sample_rate,
         MIX_FRAMES,
         |index| match &prepared[index] {
-            TrackSource::Instrument(source) => source.instrument.latency_frames(),
-            TrackSource::Frozen { latency, .. } => *latency,
-            _ => 0,
+            TrackSource::Instrument(source) => {
+                SourceLatency::Live(source.instrument.latency_frames())
+            }
+            TrackSource::Frozen { latency, .. } => SourceLatency::Frozen(*latency),
+            _ => SourceLatency::Live(0),
         },
         |id| effects.latency(id),
     )?;
@@ -711,14 +753,6 @@ fn without_frozen_inserts(
     }
     for (index, track) in tracks.iter_mut().enumerate() {
         without_frozen_cv_targets(track, Some(index), frozen);
-        if track["mainOutput"]
-            .as_u64()
-            .and_then(|index| usize::try_from(index).ok())
-            .is_some_and(|index| frozen.contains_key(&index))
-        {
-            // The print already contains this input at its compensated arrival.
-            track["mainOutput"] = Value::from(-1);
-        }
     }
     if let Some(master) = manifest.get_mut("master") {
         without_frozen_cv_targets(master, None, frozen);

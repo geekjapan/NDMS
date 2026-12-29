@@ -5,11 +5,15 @@
 #[cfg(test)]
 mod eligibility_tests;
 mod hosted;
+mod rack_midi;
+
+use rack_midi::{LaneKey, LaneKey::Flat as Address};
 
 use super::*;
 use crate::{
     arrangement::{ClipClipboardAction, Scale, clipboard_shortcut, delete_pressed},
     control_automation::{self, Request},
+    custom_devices::{self, Device, Review, Target},
     devices_editor::HostedFocus,
     edit_grid::EditGrid,
     editor::AutomationPreview,
@@ -17,14 +21,13 @@ use crate::{
 };
 use eframe::egui::{self, Key, PointerButton};
 use ndms_session::{
-    AutomationBreakpoint as Breakpoint, AutomationLaneKey as Address, DeviceKind, ProjectSession,
-    TrackId,
+    AutomationBreakpoint as Breakpoint, AutomationLaneKey, DeviceKind, ProjectSession, TrackId,
 };
 use std::collections::HashMap;
 
-const VOLUME: Address = Address(0, -1, -1);
-const PAN: Address = Address(1, -1, -1);
-const TEMPO: Address = Address(6, -1, -1);
+const VOLUME: LaneKey = Address(0, -1, -1);
+const PAN: LaneKey = Address(1, -1, -1);
+const TEMPO: LaneKey = Address(6, -1, -1);
 const BEAT_EPSILON: f64 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,7 +41,7 @@ pub(crate) struct ArrangementLanes {
     rows: HashMap<Option<TrackId>, Row>,
     stamp: Option<Stamp>,
     clipboard: RangeClipboard,
-    pub(crate) approved: Vec<ndms_mcp::ApprovedHostedAutomation>,
+    pub(crate) approved: Vec<crate::playback::HostedAutomation>,
     card: Option<hosted::Card>,
 }
 
@@ -59,7 +62,7 @@ struct Row {
 struct DeviceControls {
     kind: DeviceKind,
     slot: usize,
-    choices: Vec<(Address, Control)>,
+    choices: Vec<(LaneKey, Control)>,
 }
 
 #[derive(Clone)]
@@ -78,7 +81,7 @@ struct Owner<'a> {
     session: &'a ProjectSession,
     track: Option<&'a Track>,
     node: &'a Value,
-    approved: &'a [ndms_mcp::ApprovedHostedAutomation],
+    approved: &'a [crate::playback::HostedAutomation],
     card: Option<&'a hosted::Card>,
 }
 
@@ -125,29 +128,54 @@ impl<'a> Owner<'a> {
         ui.separator();
     }
 
-    fn lane_key(&self, lane: &Value) -> Option<Address> {
+    fn hosted_plugin(&self, slot: i64) -> Option<ndms_session::PluginId> {
+        if let Some(card) = self.card_at(slot) {
+            return Some(card.plugin);
+        }
+        self.grant(slot)?;
+        let node = if slot == -1 {
+            &self.node["instrument"]
+        } else {
+            self.node["devices"].get(usize::try_from(slot).ok()?)?
+        };
+        node["pluginId"].as_str()?.parse().ok()
+    }
+
+    fn lane_key(&self, lane: &Value) -> Option<LaneKey> {
+        if lane["target"] == 2 && !lane["chain"].is_null() {
+            return custom_devices::rack_lane(lane).map(LaneKey::from);
+        }
+        if lane["target"] == custom_devices::RACK_TARGET {
+            return None;
+        }
         if lane["target"].as_i64() == Some(3) {
             let slot = lane["deviceIndex"].as_i64().unwrap_or(-1);
             if !control_automation::named_slot(lane, slot) {
                 return None;
             }
-            if let Some(card) = self.card_at(slot) {
-                let parameter = card
-                    .plugin
-                    .automation_parameter_number(lane["pluginParamId"].as_str()?)?;
+            if let Some(plugin) = self.hosted_plugin(slot) {
+                let parameter =
+                    plugin.automation_parameter_number(lane["pluginParamId"].as_str()?)?;
                 return Some(Address(3, slot, i64::from(parameter)));
             }
-            if slot != -1 {
-                let grant = self.grant(usize::try_from(slot).ok()?)?;
-                let parameter = grant.parameter_number(&lane["pluginParamId"])?;
-                return Some(Address(3, slot, i64::from(parameter)));
+            if self.node["instrument"]["kind"] == 20 {
+                let track = self.id()?;
+                let stage = DeviceKind::Instrument;
+                let id = self.session.device_id(track, stage, 0)?;
+                let controls =
+                    Review::controller_parameters(self.session, Device { track, stage, id })?;
+                return Some(Address(
+                    2,
+                    -1,
+                    controls.instrument_slot(lane["pluginParamId"].as_str()?)? as i64,
+                ));
             }
-            return Address::named_instrument(self.node, lane);
+            return AutomationLaneKey::named_instrument(self.node, lane).map(LaneKey::from);
         }
-        Address::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
+        LaneKey::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
     }
 
-    fn points(&self, key: Address) -> Option<&[Value]> {
+    fn points(&self, key: LaneKey) -> Option<&[Value]> {
         if self.track.is_none() && key == VOLUME {
             return Some(array(
                 &self.session.document().manifest()["masterVolumeAutomation"],
@@ -163,7 +191,7 @@ impl<'a> Owner<'a> {
             || if matches!(key, Address(2, -1, _) | Address(3, _, _)) {
                 lane["suppressRead"] == true
             } else {
-                Address::concealed(lane)
+                AutomationLaneKey::concealed(lane)
             }
             || (!lane["points"].is_null() && !lane["points"].is_array())
         {
@@ -172,29 +200,64 @@ impl<'a> Owner<'a> {
         Some(array(&lane["points"]))
     }
 
-    fn automated(&self, key: Address) -> bool {
+    fn automated(&self, key: LaneKey) -> bool {
         self.points(key).is_some_and(|points| !points.is_empty())
     }
 
-    fn address(&self, target: AutomationTarget) -> Option<Address> {
+    fn address(&self, target: AutomationTarget) -> Option<LaneKey> {
         match target {
             AutomationTarget::Volume { track } if self.id() == Some(track) => Some(VOLUME),
             AutomationTarget::Pan { track } if self.id() == Some(track) => Some(PAN),
             AutomationTarget::MasterVolume if self.id().is_none() => Some(VOLUME),
             AutomationTarget::MasterPan if self.id().is_none() => Some(PAN),
-            AutomationTarget::HostedEffect {
-                effect,
+            AutomationTarget::HostedDevice {
+                device,
                 plugin,
                 parameter,
             } => {
-                let (owner, slot, _) = self.session.hosted_effect(effect, plugin)?;
-                (owner == self.id()).then_some(Address(3, slot as i64, i64::from(parameter)))
+                let (owner, slot, _) = self.session.hosted_automation_device(device, plugin)?;
+                (owner == self.id()).then_some(Address(
+                    3,
+                    slot.map_or(-1, |i| i as i64),
+                    i64::from(parameter),
+                ))
             }
             AutomationTarget::MidiController { track, controller } if self.id() == Some(track) => {
                 Some(Address(7, -1, i64::from(controller)))
             }
             AutomationTarget::MasterDevice { index, param } if self.id().is_none() => {
                 Some(Address(2, index as i64, param as i64))
+            }
+            AutomationTarget::RackMidi {
+                rack,
+                chain,
+                slot,
+                param,
+            } => Some(LaneKey::RackMidi {
+                host: self.rack_host(rack)?,
+                chain,
+                slot,
+                param,
+            }),
+            AutomationTarget::RackCustom { rack, control } => {
+                let host = if let Some(track) = self.id()
+                    && self.session.device_id(track, DeviceKind::Instrument, 0) == Some(rack)
+                {
+                    -1
+                } else {
+                    array(&self.node["devices"])
+                        .iter()
+                        .enumerate()
+                        .position(|(slot, _)| {
+                            (match self.id() {
+                                Some(track) => {
+                                    self.session.device_id(track, DeviceKind::Audio, slot)
+                                }
+                                None => self.session.master_audio_device_id(slot),
+                            }) == Some(rack)
+                        })? as i64
+                };
+                Some(custom_devices::rack_key(host, control).into())
             }
             AutomationTarget::Device { device, param } => {
                 let track = self.id()?;
@@ -220,13 +283,35 @@ impl<'a> Owner<'a> {
         }
     }
 
-    fn base(&self, key: Address) -> Option<Control> {
+    fn base(&self, key: LaneKey) -> Option<Control> {
         let (target, name, range, value, levels) = match key {
             Address(3, slot, number) => {
-                let grant = self.grant(usize::try_from(slot).ok()?)?;
-                let id = u32::try_from(number).ok()?;
-                let (_, name) = grant.parameters().iter().find(|(param, _)| *param == id)?;
-                (grant.target(id)?, name.clone(), [0., 1.], 0., 0)
+                let grant = self.grant(slot)?;
+                let parameter = u32::try_from(number).ok()?;
+                let (_, name) = grant
+                    .parameters()
+                    .iter()
+                    .find(|(param, _)| *param == parameter)?;
+                let (kind, index) = if slot == -1 {
+                    (DeviceKind::Instrument, 0)
+                } else {
+                    (DeviceKind::Audio, usize::try_from(slot).ok()?)
+                };
+                let device =
+                    self.session
+                        .device_id(self.id().unwrap_or(TrackId::MASTER), kind, index)?;
+                let plugin = self.hosted_plugin(slot)?;
+                (
+                    AutomationTarget::HostedDevice {
+                        device,
+                        plugin,
+                        parameter,
+                    },
+                    name.clone(),
+                    [0., 1.],
+                    0.,
+                    0,
+                )
             }
             VOLUME => (
                 self.id().map_or(AutomationTarget::MasterVolume, |track| {
@@ -287,16 +372,47 @@ impl<'a> Owner<'a> {
         &self,
         kind: DeviceKind,
         slot: usize,
-    ) -> impl Iterator<Item = (Address, Control)> + '_ {
+    ) -> impl Iterator<Item = (LaneKey, Control)> + '_ {
         let (node, target, index) = match kind {
             DeviceKind::Instrument => (&self.node["instrument"], 2, -1),
             DeviceKind::Audio => (&self.node["devices"][slot], 2, slot as i64),
             DeviceKind::Midi => (&self.node["midiEffects"][slot], 4, slot as i64),
         };
-        crate::devices_editor::automation_parameters(self.session.document(), kind, node)
+        let custom = custom_devices::kind(kind, node).is_some();
+        let parameters = if custom {
+            let target = match self.id() {
+                Some(track) => self.session.device_id(track, kind, slot).map(|id| {
+                    Target::Track(Device {
+                        track,
+                        id,
+                        stage: kind,
+                    })
+                }),
+                None => Some(Target::Master(slot)),
+            };
+            target
+                .and_then(|target| Review::controller_parameters(self.session, target))
+                .map(|controls| {
+                    controls
+                        .parameters
+                        .iter()
+                        .map(|p| (usize::from(p.slot), p.name.clone(), p.current, p.levels))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            crate::devices_editor::automation_parameters(self.session.document(), kind, node)
+                .collect()
+        };
+        parameters
+            .into_iter()
             .filter_map(move |(param, name, current, levels)| {
-                let key = Address(target, index, param as i64);
-                let (low, high) = key.owner_range(self.node, self.track.is_none()).ok()?;
+                let key = AutomationLaneKey(target, index, param as i64);
+                let (low, high) = if custom {
+                    (0., 1.)
+                } else {
+                    key.owner_range(self.node, self.track.is_none()).ok()?
+                };
                 let target = if let Some(id) = self.id() {
                     let device = self.session.device_id(id, kind, slot)?;
                     AutomationTarget::Device { device, param }
@@ -304,7 +420,7 @@ impl<'a> Owner<'a> {
                     AutomationTarget::MasterDevice { index: slot, param }
                 };
                 Some((
-                    key,
+                    key.into(),
                     Control {
                         name,
                         lane: AutomationLane {
@@ -316,17 +432,82 @@ impl<'a> Owner<'a> {
                     },
                 ))
             })
+            .chain(self.rack_controls(kind, slot, node, index))
+    }
+
+    fn rack_controls(
+        &self,
+        kind: DeviceKind,
+        slot: usize,
+        node: &Value,
+        host: i64,
+    ) -> Vec<(LaneKey, Control)> {
+        use custom_devices::RackOwner;
+        let mut choices = Vec::new();
+        let (owner, rack) = match self.id() {
+            Some(track) => {
+                let Some(id) = self.session.device_id(track, kind, slot) else {
+                    return choices;
+                };
+                (
+                    RackOwner::Track(Device {
+                        track,
+                        id,
+                        stage: kind,
+                    }),
+                    id,
+                )
+            }
+            None => {
+                let Some(id) = self.session.master_audio_device_id(slot) else {
+                    return choices;
+                };
+                (RackOwner::Master(slot), id)
+            }
+        };
+        for (effect, controls) in custom_devices::rack_controls(self.session, owner, node, slot) {
+            let Target::Rack {
+                outer_chain,
+                chain,
+                slot,
+                ..
+            } = effect.location
+            else {
+                continue;
+            };
+            for parameter in &controls.parameters {
+                let control = ndms_session::RackCustomParameter {
+                    outer_chain,
+                    chain,
+                    slot,
+                    parameter: parameter.slot,
+                };
+                choices.push((
+                    custom_devices::rack_key(host, control).into(),
+                    Control {
+                        name: format!("{} · {}", effect.label, parameter.name),
+                        lane: AutomationLane {
+                            target: AutomationTarget::RackCustom { rack, control },
+                            range: [0., 1.],
+                            current: parameter.current,
+                            levels: parameter.levels,
+                        },
+                    },
+                ));
+            }
+        }
+        choices
     }
 
     fn choose(
         &self,
         ui: &mut Ui,
         row: &mut Row,
-        key: Option<Address>,
+        key: Option<LaneKey>,
         include_tempo: bool,
-    ) -> Option<Address> {
+    ) -> Option<LaneKey> {
         let mut picked = None;
-        let mut option = |ui: &mut Ui, id: Address, label: String, quick_access: bool| {
+        let mut option = |ui: &mut Ui, id: LaneKey, label: String, quick_access: bool| {
             let Some(points) = self.points(id) else {
                 return;
             };
@@ -337,7 +518,7 @@ impl<'a> Owner<'a> {
                 label.clone()
             };
             let response = ui
-                .push_id((quick_access, id.0, id.1, id.2), |ui| {
+                .push_id((quick_access, id), |ui| {
                     ui.selectable_label(key == Some(id), text)
                 })
                 .inner;
@@ -363,7 +544,11 @@ impl<'a> Owner<'a> {
                 Some("Tempo".into())
             } else if let Address(3, slot, parameter) = id {
                 self.base(id).map(|control| {
-                    format!("Audio FX {} · {} · {parameter}", slot + 1, control.name)
+                    if slot == -1 {
+                        format!("Instrument · {} · {parameter}", control.name)
+                    } else {
+                        format!("Audio FX {} · {} · {parameter}", slot + 1, control.name)
+                    }
                 })
             } else {
                 row.resolve(self, id).map(|control| {
@@ -421,8 +606,13 @@ impl<'a> Owner<'a> {
             (DeviceKind::Audio, array(&self.node["devices"]).len()),
         ] {
             for index in 0..count {
-                if kind == DeviceKind::Audio
-                    && let Some(grant) = self.grant(index)
+                let slot = if kind == DeviceKind::Instrument {
+                    -1
+                } else {
+                    index as i64
+                };
+                if kind != DeviceKind::Midi
+                    && let Some(grant) = self.grant(slot)
                 {
                     let title = format!("{} · {}", device_title(kind, index), grant.name());
                     let parameters = grant
@@ -430,15 +620,10 @@ impl<'a> Owner<'a> {
                         .iter()
                         .map(|(id, name)| (*id, name.as_str()));
                     hosted::menu(ui, title, parameters, |ui, id, label| {
-                        option(ui, Address(3, index as i64, i64::from(id)), label, false)
+                        option(ui, Address(3, slot, i64::from(id)), label, false)
                     });
                     continue;
                 }
-                let slot = if kind == DeviceKind::Instrument {
-                    -1
-                } else {
-                    index as i64
-                };
                 if kind != DeviceKind::Midi
                     && let Some(card) = self.card_at(slot)
                 {
@@ -490,13 +675,15 @@ fn device_title(kind: DeviceKind, index: usize) -> String {
 }
 
 impl Row {
-    fn parameter(&mut self, owner: &Owner<'_>) -> Option<Address> {
+    fn parameter(&mut self, owner: &Owner<'_>) -> Option<LaneKey> {
         if self.hosted.is_some() {
-            return None;
+            let (focus, slot) = self.hosted(owner)?;
+            let key = Address(3, slot, i64::from(focus.parameter));
+            return (owner.base(key)?.name == focus.name).then_some(key);
         }
         if let Some(target) = self.parameter {
             return match target {
-                AutomationTarget::HostedEffect { .. } => owner.address(target),
+                AutomationTarget::HostedDevice { .. } => owner.address(target),
                 _ => Some(owner.address(target).unwrap_or(VOLUME)),
             };
         }
@@ -520,7 +707,7 @@ impl Row {
         }
     }
 
-    fn select(&mut self, owner: &Owner<'_>, key: Address) {
+    fn select(&mut self, owner: &Owner<'_>, key: LaneKey) {
         self.clear_drag();
         self.edit.automation_range = None;
         self.hosted = None;
@@ -539,17 +726,29 @@ impl Row {
 
     fn hosted<'a>(&'a self, owner: &'a Owner<'_>) -> Option<(&'a HostedFocus, i64)> {
         let focus = self.hosted.as_ref()?.resolve(owner)?;
-        let (slot, _) = owner
-            .session
-            .hosted_device(owner.id()?, focus.device, focus.plugin)?;
+        let (slot, _) = crate::devices_editor::parameter_device(
+            owner.session,
+            owner.id().unwrap_or(TrackId::MASTER),
+            focus.device,
+            focus.plugin,
+        )?;
         Some((focus, slot.map_or(-1, |slot| slot as i64)))
     }
 
-    fn resolve(&mut self, owner: &Owner<'_>, key: Address) -> Option<Control> {
+    fn resolve(&mut self, owner: &Owner<'_>, key: LaneKey) -> Option<Control> {
         if let Some(control) = owner.base(key) {
             return Some(control);
         }
-        let (kind, slot, _) = key.device()?;
+        let (kind, slot) = if let Address(custom_devices::RACK_TARGET, host, _) = key {
+            if host < 0 {
+                (DeviceKind::Instrument, 0)
+            } else {
+                (DeviceKind::Audio, host as usize)
+            }
+        } else {
+            let (kind, slot, _) = key.device()?;
+            (kind, slot)
+        };
         self.controls(owner, kind, slot)
             .iter()
             .find_map(|(id, control)| (*id == key).then(|| control.clone()))
@@ -560,7 +759,7 @@ impl Row {
         owner: &Owner<'_>,
         kind: DeviceKind,
         slot: usize,
-    ) -> &[(Address, Control)] {
+    ) -> &[(LaneKey, Control)] {
         if let Some(index) = self
             .devices
             .iter()
@@ -569,6 +768,7 @@ impl Row {
             return &self.devices[index].choices;
         }
         let mut choices: Vec<_> = owner.controls(kind, slot).collect();
+        owner.rack_midi_controls(kind, slot, &mut choices);
         choices.sort_by_cached_key(|(key, _)| !owner.automated(*key));
         &self
             .devices
@@ -644,16 +844,28 @@ impl ArrangementLanes {
 
     pub(crate) fn follow_hosted(&mut self, session: &ProjectSession, focus: HostedFocus) -> bool {
         if session.stamp() != focus.stamp
-            || session
-                .hosted_device(focus.track, focus.device, focus.plugin)
-                .is_none()
+            || crate::devices_editor::parameter_device(
+                session,
+                focus.track,
+                focus.device,
+                focus.plugin,
+            )
+            .is_none()
         {
             return false;
         }
         self.sync(session);
-        let row = self.rows.entry(Some(focus.track)).or_default();
-        row.clear_drag();
-        row.edit.automation_range = None;
+        let row = self.rows.entry(focus.owner()).or_default();
+        let target = AutomationTarget::HostedDevice {
+            device: focus.device,
+            plugin: focus.plugin,
+            parameter: focus.parameter,
+        };
+        if row.parameter != Some(target) {
+            row.clear_drag();
+            row.edit.automation_range = None;
+        }
+        row.parameter = Some(target);
         row.hosted = Some(hosted::View::Follow(focus));
         true
     }
@@ -714,7 +926,6 @@ impl ArrangementLanes {
             LaneKind::Parameter => key,
         };
         let hosted = row.hosted(&owner);
-        let selected_key = value.filter(|_| hosted.is_none());
         let override_index = owner.override_index(|lane| {
             hosted.map_or_else(
                 || value.is_some() && owner.lane_key(lane) == value,
@@ -734,7 +945,7 @@ impl ArrangementLanes {
             if let Some(index) = override_index {
                 owner.reenable_item(ui, index);
             }
-            if let Some(id) = owner.choose(ui, row, selected_key, track.is_none()) {
+            if let Some(id) = owner.choose(ui, row, value, track.is_none()) {
                 if id == TEMPO {
                     row.clear_drag();
                     row.edit.automation_range = None;
@@ -791,7 +1002,12 @@ impl ArrangementLanes {
         let row = self.rows.entry(owner.id()).or_default();
         row.visible = true;
         let key = row.parameter(&owner);
-        if let Some((focus, slot)) = row.hosted(&owner) {
+        if key.is_none() {
+            row.clear_drag();
+        }
+        if key.is_none()
+            && let Some((focus, slot)) = row.hosted(&owner)
+        {
             let overridden = owner.override_index(|lane| matches_hosted(lane, focus, slot));
             let mut matching = array(&owner.node["automation"])
                 .iter()
@@ -1015,7 +1231,7 @@ impl ArrangementLanes {
                 pending.map_or(&[][..], |preview| preview.commands.as_slice())
             };
             let now = ui.input(|input| input.time);
-            if !commands.is_empty() && !owner.accepts(slot as usize, commands) {
+            if !commands.is_empty() && !owner.accepts(slot, commands) {
                 out.truncate(before);
                 row.clear_drag();
                 row.warning_until = now + 2.;

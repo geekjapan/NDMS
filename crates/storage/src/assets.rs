@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
 
-use ndms_media::Audio;
+use ndms_media::{Audio, DiskAudio, WavReader};
 use ndms_project::{PreparedAudioInfo, ProjectDocument};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -37,8 +37,13 @@ impl Asset {
         }
     }
 
-    fn read(self, path: &Path) -> Result<Content, SaveError> {
+    fn read(self, path: &Path, stage: Option<&Path>) -> Result<Content, SaveError> {
         let input = File::open(path).map_err(|error| SaveError::io(path, error))?;
+        if self == Self::Sample
+            && let Some(sample) = Content::large_wav(path, &input, stage)?
+        {
+            return Ok(sample);
+        }
         self.read_file(path, &input)
     }
 
@@ -102,15 +107,47 @@ impl Asset {
     }
 }
 
+enum SampleData {
+    Decoded(Audio, u16),
+    Staged(tempfile::NamedTempFile),
+}
+
 enum Content {
     Named {
         digest: [u8; 32],
-        wav: Option<(Audio, u16)>,
+        wav: Option<SampleData>,
     },
     LegacyStereoTable,
 }
 
 impl Content {
+    fn large_wav(
+        path: &Path,
+        mut input: &File,
+        stage: Option<&Path>,
+    ) -> Result<Option<Self>, SaveError> {
+        let failure = |error| SaveError::io(path, error);
+        if input.metadata().map_err(failure)?.len() <= 8 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let Ok(reader) = WavReader::open(input.try_clone().map_err(failure)?) else {
+            input.rewind().map_err(failure)?;
+            return Ok(None);
+        };
+        let mut copy = stage
+            .map(tempfile::NamedTempFile::new_in)
+            .transpose()
+            .map_err(failure)?;
+        let info = PreparedAudioInfo::from_disk(
+            &DiskAudio::new(reader),
+            copy.as_mut().map(|file| file.as_file_mut()),
+        )?;
+        Ok(Some(Self::Named {
+            digest: info.digest,
+            wav: copy.map(SampleData::Staged),
+        }))
+    }
+
     fn matches_digest(&self, expected: &[u8; 32]) -> bool {
         matches!(self, Self::Named { digest, .. } if digest == expected)
     }
@@ -120,7 +157,7 @@ impl Content {
             .ok_or_else(|| SaveError::Reference(path.display().to_string()))?;
         Ok(Self::Named {
             digest: info.digest,
-            wav: Some((audio, channels)),
+            wav: Some(SampleData::Decoded(audio, channels)),
         })
     }
 }
@@ -327,6 +364,9 @@ impl Assets<'_, '_> {
         let from = input.path();
         let content = if matches!(input, InputFile::GrantedSample(_)) {
             self.stage.read_external(from, |file| {
+                if let Some(sample) = Content::large_wav(from, file, Some(self.stage.path()))? {
+                    return Ok(sample);
+                }
                 let input = file
                     .try_clone()
                     .map_err(|error| SaveError::io(from, error))?;
@@ -338,7 +378,8 @@ impl Assets<'_, '_> {
                 Content::sample(from, audio, channels)
             })?
         } else {
-            kind.read(from)?
+            let copy = (!original_sample_name(&normalized)).then_some(self.stage.path());
+            kind.read(from, copy)?
         };
         let Content::Named { digest, wav } = content else {
             // The bundle snapshot already contains the original stereo file. Never publish
@@ -373,15 +414,18 @@ impl Assets<'_, '_> {
         let target = self.stage.path().join(&name);
         if target != from {
             match fs::symlink_metadata(&target) {
-                Ok(info) if info.is_file() && kind.read(&target)?.matches_digest(&digest) => {}
-                Ok(_) => return Err(SaveError::AssetCollision(target)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if let Some((audio, channels)) = wav {
-                        self.stage.write_sample(&target, &audio, channels)?;
-                    } else {
-                        self.stage.copy_asset(from, &target)?;
-                    }
+                Ok(info) if info.is_file() && kind.read(&target, None)?.matches_digest(&digest) => {
                 }
+                Ok(_) => return Err(SaveError::AssetCollision(target)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => match wav {
+                    Some(SampleData::Decoded(audio, channels)) => {
+                        self.stage.write_sample(&target, &audio, channels)?
+                    }
+                    Some(SampleData::Staged(file)) => {
+                        self.stage.copy_asset(file.path(), &target)?
+                    }
+                    None => self.stage.copy_asset(from, &target)?,
+                },
                 Err(error) => return Err(SaveError::io(&target, error)),
             }
         }

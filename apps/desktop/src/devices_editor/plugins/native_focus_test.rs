@@ -320,7 +320,7 @@ fn project_save_as_restores_native_vst3_editor_state() {
         panic!("leaving should offer to save the current editor settings");
     };
     crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(final_copy.clone()));
-    app.save_as(&ctx, false, Some(transition));
+    app.save_as(&ctx, false, Some(transition), None);
     finish_save(&mut app, &ctx, &final_copy, &copy);
     assert!(app.path().is_none());
     assert_ne!(
@@ -366,6 +366,7 @@ fn approve_fixture(
             PLUGIN,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     instrument: false,
                     id: PLUGIN,
                     name: "NDMS VST3 Gain".into(),

@@ -6,7 +6,8 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, auto_shift, beat_repeat, color, compressor, crush, delay, levels,
+    modulation, orbit, reverb, utility, valve, vintage,
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
@@ -26,7 +27,13 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         7 => auto_filter::small,
         8 => vintage::small,
         9 => orbit::small,
+        10 => auto_shift::small,
         11 => beat_repeat::small,
+        14 => levels::small_ceiling,
+        18 => levels::small_level,
+        12 => crush::small,
+        27 => color::small,
+        23..=25 => modulation::small,
         _ => return None,
     })
 }
@@ -48,8 +55,28 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
     Some((index, value.round_ties_even() == 1.0))
 }
 
+impl Panel<'_> {
+    pub(super) fn sections(
+        &mut self,
+        ui: &mut Ui,
+        center: impl FnOnce(&mut Ui, &mut Self),
+        right: impl FnOnce(&mut Ui, &mut Self),
+    ) {
+        if ui.available_width() >= 560.0 {
+            ui.columns(2, |columns| {
+                center(&mut columns[0], self);
+                right(&mut columns[1], self);
+            });
+        } else {
+            center(ui, self);
+            ui.separator();
+            right(ui, self);
+        }
+    }
+}
+
 pub(super) struct Controls {
-    track: Option<TrackId>,
+    pub(super) track: Option<TrackId>,
 }
 
 #[derive(Clone, Copy)]
@@ -176,13 +203,17 @@ impl Controls {
                 cv_control(ui, &text, index);
                 self.automation(ui, panel, index, &response, Some(response.id));
                 if let Some((value, released)) = touch {
+                    let value = scale.raw(display(value));
+                    if !released {
+                        panel.preview(index, value);
+                    }
                     crate::record::parameters::touch(
                         ui.ctx(),
                         panel.stamp,
                         Command::SetDeviceParameter {
                             device: panel.card.id,
                             index,
-                            value: scale.raw(display(value)),
+                            value,
                         },
                         released,
                     );
@@ -200,6 +231,15 @@ impl Controls {
             })
             .inner
         })
+    }
+
+    pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+        let on = panel.value(index) >= 0.5;
+        let response = ui.selectable_label(on, label);
+        self.automation(ui, panel, index, &response, None);
+        if response.clicked() {
+            panel.set(index, f64::from(!on));
+        }
     }
 
     pub(super) fn segments(

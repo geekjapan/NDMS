@@ -1100,6 +1100,21 @@ impl Engine {
             }
             return Ok(());
         }
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if self.recording.active()
+            || self
+                .runtime
+                .asio()
+                .is_some_and(ndms_io::asio::Active::panel_open)
+        {
+            return Err(NotaResult::AudioDevice);
+        }
+        if self.runtime.has_output() && !self.runtime.running() {
+            self.stop_runtime();
+        }
+        if !self.recording.active() && self.freeze.capture_track().is_none() {
+            self.close_midi_inputs()?;
+        }
         let settings = self.audio.output_settings()?;
         #[cfg(all(windows, target_pointer_width = "64"))]
         let started = self.start_windows_output(settings);
@@ -1135,6 +1150,7 @@ impl Engine {
         let playing = self.playing();
         let routing_activity = self.routing_activity_plan();
         let track_ids = self.ordered_track_ids();
+        self.close_midi_inputs()?;
         let (runtime, graph) = self.graph_sources(&document, &overrides, &track_ids);
         runtime.start(graph, negotiation, frame, playing, routing_activity)?;
         let config = self
@@ -1152,11 +1168,13 @@ impl Engine {
         let (reason, silent) = ("", false);
         self.audio
             .set_output_state(Some(config), reason.into(), false, silent);
+        let _ = self.open_midi_inputs();
         Ok(())
     }
 
     pub(crate) fn stop_runtime(&mut self) {
         crate::transport::cancel_device_count_in(self);
+        let _ = self.close_midi_inputs();
         if let Some((frame, rate)) = self.runtime.stop() {
             self.restore_device_position(frame, rate);
         }

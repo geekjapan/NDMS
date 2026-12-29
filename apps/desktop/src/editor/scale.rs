@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Scale choices follow Nota ea4778c2 MidiScales.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{Popup, PopupCloseBehavior, Ui};
+use eframe::egui::{self, Popup, PopupCloseBehavior, Ui};
 use ndms_midi_effects::SCALE_MASKS;
 
 use super::NOTES;
@@ -51,6 +51,28 @@ impl Scale {
                     }
                 });
             });
+    }
+
+    pub(super) fn hatch(self, painter: &egui::Painter, rect: egui::Rect, pitch: i32) {
+        if self.contains(pitch) {
+            return;
+        }
+        let bounds = rect.intersect(painter.clip_rect());
+        if !bounds.is_positive() {
+            return;
+        }
+        let painter = painter.with_clip_rect(bounds);
+        let mut x = bounds.left() - bounds.height();
+        while x < bounds.right() {
+            painter.line_segment(
+                [
+                    egui::pos2(x, bounds.bottom()),
+                    egui::pos2(x + bounds.height(), bounds.top()),
+                ],
+                egui::Stroke::new(1., super::WELL.gamma_multiply(0.48)),
+            );
+            x += 6.;
+        }
     }
 
     pub(super) fn mask(self) -> u16 {

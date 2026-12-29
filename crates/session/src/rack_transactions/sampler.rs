@@ -6,7 +6,7 @@ use ndms_instruments::{
     SamplerProgram, sampler_control_state, sampler_controls, sampler_editor_program,
     sampler_program_state, validate_sampler_geometry,
 };
-use ndms_racks::{EmbeddedSample, Payload, RackKind, RackState};
+use ndms_racks::{Chain, EmbeddedSample, Payload, RackKind, RackState};
 
 use crate::{RackEdit, SessionError, edit::Candidate, identity::DevicePosition};
 
@@ -40,6 +40,59 @@ pub(crate) fn install_pad_sampler(
     super::grain::remap(batch, position, host, &edit, None)
 }
 
+fn sampler_chain(rack: &mut RackState, chain: usize) -> Result<&mut Chain, SessionError> {
+    rack.chains
+        .get_mut(chain)
+        .filter(|chain| {
+            matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                && chain.instrument.kind == 1
+                && chain.instrument.plugin_id.is_empty()
+        })
+        .ok_or(SessionError::InvalidEdit("chain needs a native Sampler"))
+}
+
+pub(super) fn load(
+    rack: &mut RackState,
+    chain: usize,
+    preset: &crate::preset::SamplerPreset,
+) -> Result<bool, SessionError> {
+    let chain = sampler_chain(rack, chain)?;
+    let Payload::Bytes(state) = &mut chain.instrument.payload else {
+        return Err(SessionError::InvalidEdit("invalid rack Sampler state"));
+    };
+    let patch = preset
+        .patch()
+        .ok_or(SessionError::InvalidEdit("invalid Sampler preset"))?;
+    if let Some(source) = &preset.source {
+        let (audio, channels) = source.decode()?;
+        let sample = EmbeddedSample {
+            channels: i32::from(channels),
+            frames: audio.frames.len() as i64,
+            sample_rate: f64::from(audio.sample_rate),
+            root: i32::from(source.root_note),
+            loop_enabled: patch.values[7].is_some_and(|value| value >= 0.25),
+            samples: audio
+                .frames
+                .iter()
+                .flat_map(|frame| &frame[..usize::from(channels)])
+                .copied()
+                .collect(),
+        };
+        ndms_instruments::Instrument::prepare_embedded_sampler(
+            audio,
+            source.root_note,
+            sample.loop_enabled,
+            Some(&preset.state),
+            48_000,
+        )?;
+        chain.sampler = Some(sample);
+    } else if state.as_slice() == preset.state.as_ref() {
+        return Ok(false);
+    }
+    *state = preset.state.to_vec();
+    Ok(true)
+}
+
 pub(super) fn apply(
     rack: &mut RackState,
     chain: usize,
@@ -47,15 +100,7 @@ pub(super) fn apply(
     program: Option<&SamplerProgram>,
     values: &[(usize, f32)],
 ) -> Result<bool, SessionError> {
-    let chain = rack
-        .chains
-        .get_mut(chain)
-        .filter(|chain| {
-            matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
-                && chain.instrument.kind == 1
-                && chain.instrument.plugin_id.is_empty()
-        })
-        .ok_or(SessionError::InvalidEdit("chain needs a native Sampler"))?;
+    let chain = sampler_chain(rack, chain)?;
     let Payload::Bytes(state) = &mut chain.instrument.payload else {
         return Err(SessionError::InvalidEdit("invalid rack Sampler state"));
     };

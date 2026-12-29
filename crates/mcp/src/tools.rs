@@ -29,8 +29,8 @@ pub use mixer::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, Met
 mod project_settings;
 mod rack;
 pub(crate) mod rhythm;
-mod skills;
-pub use skills::{BundledSkill, bundled_skills};
+pub(crate) mod skills;
+pub use skills::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
 pub(crate) mod twin;
 
 const GROUPS: &[&str] = &[
@@ -51,6 +51,8 @@ const GROUPS: &[&str] = &[
     "scripting",
 ];
 const MAX_EDITS: usize = 256;
+const MAX_NOTES: usize = 4096;
+const MAX_CURVE_POINTS: usize = 2 * ndms_transport::TempoMap::MAX_POINTS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Toolsets(u16);
@@ -103,7 +105,7 @@ impl Toolsets {
             "list_mosaic_presets" => Ok(json!(
                 crate::mosaic_packs::factory_rows().collect::<Vec<_>>()
             )),
-            _ if tool.access == Access::Reference => reference(name, &args),
+            _ if tool.access == Access::Reference => reference(name, &args, &skills::BUNDLED),
             _ => Err("Expected a bundled reference operation".into()),
         }
     }
@@ -215,7 +217,7 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
             }
             schema
         }
-        "notes" => json!({"type": "array", "maxItems": MAX_EDITS, "items": {
+        "notes" => json!({"type": "array", "maxItems": MAX_NOTES, "items": {
             "type": "object", "properties": {"pitch": {"type": "integer", "minimum": 0, "maximum": 127},
                 "start": {"type": "number"}, "length": {"type": "number"}, "velocity": {"type": "number"},
                 "articulation": {"type": "integer", "minimum": 0,"default":0}},
@@ -248,12 +250,12 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         },"required":["startBeat","lengthBeats","name"],"additionalProperties":false}})
         }
         "controller_points" => {
-            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            json!({"type":"array","maxItems":MAX_CURVE_POINTS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"}
         },"required":["beat","value"],"additionalProperties":false}})
         }
         "points" => {
-            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            json!({"type":"array","maxItems":MAX_CURVE_POINTS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"},"curve":{"type":"number"}
         },"required":["beat","value","curve"],"additionalProperties":false}})
         }
@@ -329,8 +331,14 @@ impl Tool {
                 "rhythm_steps" | "midi_inputs" => {
                     value.as_array().is_some_and(|steps| steps.len() <= 16)
                 }
-                "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
-                | "edits" | "track_ids" | "group_track_ids" | "download_ids" => value
+                "notes" => value
+                    .as_array()
+                    .is_some_and(|notes| notes.len() <= MAX_NOTES),
+                "points" | "controller_points" => value
+                    .as_array()
+                    .is_some_and(|points| points.len() <= MAX_CURVE_POINTS),
+                "array" | "raw" | "sections" | "edits" | "track_ids" | "group_track_ids"
+                | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "preview_surfaces" => value.as_array().is_some_and(|names| {
@@ -434,11 +442,11 @@ static TOOLS: &[Tool] = &[
     tool!("add_session_audio_file", ["session"], HostChange, "Load an approved sample reference into a Session audio slot after desktop confirmation.", "trackId":"integer","scene":"integer","path":"string"),
     tool!("add_session_midi_clip", ["session"], Change, "Create a looping MIDI clip in an empty Session slot.", "trackId":"integer","scene":"integer","lengthBeats":"number?" = 4),
     tool!("clear_session_slot", ["session"], Destroy, "Clear the clip in a Session slot, or return false if it is empty.", "trackId":"integer","scene":"integer"),
-    tool!("copy_session_slot", ["session"], Destroy, "Copy or move a Session slot to an empty slot on a track of the same kind.", "srcTrackId":"integer","srcScene":"integer","dstTrackId":"integer","dstScene":"integer","move":"boolean?" = false),
-    tool!("set_session_notes", ["session"], Destroy, "Replace the notes of an existing Session MIDI clip.", "trackId":"integer","scene":"integer","notes":"notes"),
+    tool!("copy_session_slot", ["session"], Destroy, "Copy or move a Session clip to a track of the same kind. Replace the destination in one undo step.", "srcTrackId":"integer","srcScene":"integer","dstTrackId":"integer","dstScene":"integer","move":"boolean?" = false),
+    tool!("set_session_notes", ["session"], Destroy, "Replace all notes in a Session MIDI clip. Omitted notes are deleted. Shorter notes keep their expression scaled to fit.", "trackId":"integer","scene":"integer","notes":"notes"),
     tool!("set_session_slot_length", ["session"], Change, "Set the loop length of a Session MIDI slot.", "trackId":"integer","scene":"integer","lengthBeats":"number"),
     tool!("session_slot_to_arrangement", ["session"], Change, "Copy a Session slot to an arrangement beat on its own track. Returns the new clip index.", "trackId":"integer","scene":"integer","startBeat":"number"),
-    tool!("arrangement_clip_to_session", ["session"], Change, "Copy an authored arrangement clip to an empty Session slot without opening an input path.", "trackId":"integer","clipIndex":"integer","scene":"integer"),
+    tool!("arrangement_clip_to_session", ["session"], Destroy, "Copy an authored arrangement clip into a Session slot, replacing its clip in one undo step.", "trackId":"integer","clipIndex":"integer","scene":"integer"),
     tool!(
         "list_factory_presets",
         ["library"],
@@ -475,8 +483,8 @@ static TOOLS: &[Tool] = &[
         ProjectHistory,
         "List the owner's published project history and current version."
     ),
-    tool!("save_version", ["project"], HostChange, "Ask the owner to pick a fresh copy and save a version of the open project.", "note":"string?"),
-    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to open the selected version in a fresh bundle. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
+    tool!("save_version", ["project"], HostChange, "Ask the owner to save a version in the current working copy when available, or in a fresh project bundle.", "note":"string?"),
+    tool!("switch_version", ["project"], HostDestroy, "Ask the owner to switch a working copy or open a version in a fresh bundle. Undo starts fresh. Unsaved edits require both explicit discard and owner approval.", "versionId":"string","discardUnsavedChanges":"boolean?" = false),
     tool!("annotate_version", ["project"], HostChange, "Ask the owner to name, note or star a saved version. Empty text clears a field.", "versionId":"string","label":"string?","note":"string?","starred":"boolean?"),
     tool!("set_metronome", ["core"], Change, "Enable or disable the project metronome.", "enabled":"boolean"),
     tool!(
@@ -611,25 +619,25 @@ static TOOLS: &[Tool] = &[
     tool!("set_scene", ["session"], Change, "Update a scene's supplied metadata, leaving omitted properties unchanged.", "scene":"integer","name":"string?","color":"integer?","tempo":"number?","signature":"string?","followNextAfterBeats":"number?"),
     tool!("set_session_clip", ["session"], Change, "Update a filled Session clip's supplied launch and follow settings.", "trackId":"integer","scene":"integer","name":"string?","color":"integer?","launchMode":"string?","quantBeats":"number?","legato":"boolean?","loop":"boolean?","velocityAmount":"number?","followA":"string?","chanceA":"integer?","followB":"string?","chanceB":"integer?","followBeats":"number?","jumpScene":"integer?","followBypass":"boolean?"),
     tool!("set_session_slot_stop_button", ["session"], Change, "Set whether an empty Session slot stops the track on scene launch.", "trackId":"integer","scene":"integer","on":"boolean"),
-    tool!("launch_scene", ["session"], HostChange, "Launch a Session scene through the approved active playback engine.", "scene":"integer"),
-    tool!("launch_slot", ["session"], HostChange, "Launch a Session slot through the approved active playback engine. Nondefault velocity is accepted only when the owner supports it.", "trackId":"integer","scene":"integer","velocity":"number?" = 1),
+    tool!("launch_scene", ["session"], HostChange, "Launch a scene on the connected engine. If stopped, start only the Session clock.", "scene":"integer"),
+    tool!("launch_slot", ["session"], HostChange, "Launch a slot on the connected engine. If stopped, start only the Session clock. Nondefault velocity is accepted only when the owner supports it.", "trackId":"integer","scene":"integer","velocity":"number?" = 1),
     tool!("release_slot", ["session"], HostChange, "Release a Session slot's gate or repeat trigger.", "trackId":"integer","scene":"integer"),
     tool!("stop_scene", ["session"], HostChange, "Stop the Session clips belonging to a scene without returning to Arrangement.", "scene":"integer"),
     tool!(
         "stop_all_session",
         ["session"],
         HostChange,
-        "Stop Session playback without returning the tracks to Arrangement."
+        "Stop Session playback. Ending slot takes requires owner approval and skips their landing rules."
     ),
-    tool!("stop_slot", ["session"], HostChange, "Stop the track's active Session slot.", "trackId":"integer"),
-    tool!("cancel_scene_launch", ["session"], HostChange, "Cancel the specified queued scene before launch and return whether it was cancelled.", "scene":"integer"),
+    tool!("stop_slot", ["session"], HostChange, "Stop the track's active Session slot. Ending a take requires owner approval and skips its landing rule.", "trackId":"integer"),
+    tool!("cancel_scene_launch", ["session"], HostChange, "Cancel the queued scene and direct slot launches in this row. Return whether any launch was cancelled.", "scene":"integer"),
     tool!("cancel_slot_launch", ["session"], HostChange, "Cancel queued launches in the specified scene on this track and its group descendants. Return whether any launch was cancelled.", "trackId":"integer","scene":"integer"),
-    tool!("back_to_arrangement", ["session"], HostChange, "Return Session playback to Arrangement through the owner. A per-track return requires owner support.", "trackId":"integer?"),
+    tool!("back_to_arrangement", ["session"], HostChange, "Return Session playback to Arrangement. Returning all tracks ends slot takes with owner approval and skips their landing rules.", "trackId":"integer?"),
     tool!("get_session_notes", ["session"], Read, "Read the notes in a Session MIDI slot.", "trackId":"integer","scene":"integer"),
     tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"group_track_ids"),
     tool!("ungroup", ["arrangement"], Change, "Dissolve a group and reparent its children to the group's parent.", "groupId":"integer"),
     tool!("get_clip_controllers", ["arrangement"], Read, "Read channel-one controller curves in a MIDI clip.", "trackId":"integer","clipIndex":"integer"),
-    tool!("set_clip_controller", ["arrangement"], Change, "Replace a channel-one controller curve in a MIDI clip atomically.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
+    tool!("set_clip_controller", ["arrangement"], Change, "Replace one channel-one MIDI clip curve. Points are clip-relative. At equal beats the last value wins. An empty list removes the curve.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
     tool!(
         "list_sections",
         ["project"],
@@ -709,7 +717,7 @@ static TOOLS: &[Tool] = &[
         HostChange,
         "Request owner approval to end a temporary desktop theme preview."
     ),
-    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save validated standalone theme JSON to a new file.", "theme":"string","overwrite":"boolean?" = false),
+    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save a new theme. With overwrite, request confirmation to replace the same ID in the last approved file or the shared Themes folder. Does not apply it.", "theme":"string","overwrite":"boolean?" = false),
     tool!("validate_theme", ["settings"], Reference, "Validate inline theme JSON syntax, formatting, font declarations, radii, contrast and colour distance.", "theme":"string"),
     tool!(
         "get_theme_catalogue",
@@ -744,8 +752,8 @@ static TOOLS: &[Tool] = &[
         "List saved whole-track and instrument-part audio keys and the remaining sidechain routes."
     ),
     tool!("get_instrument_sidechain", ["devices"], Read, "Read a built-in instrument's saved audio sidechain route.", "trackId":"integer"),
-    tool!("get_device_sidechain", ["devices"], Read, "Read built-in device sidechain routing.", "trackId":"integer","deviceIndex":"integer"),
-    tool!("set_device_sidechain", ["devices"], Change, "Route another track or an instrument part to a built-in audio effect. Omit sourcePart or use -1 for the whole track. Use sourceTrackId -1 to clear. Omitted tapPre and gainDb keep their saved values. Gain is clamped to ±24 dB.", "trackId":"integer","deviceIndex":"integer","sourceTrackId":"integer","tapPre":"boolean?","gainDb":"number?","sourcePart":"integer?"),
+    tool!("get_device_sidechain", ["devices"], Read, "Read sidechain routing for a built-in effect or a shared plug-in.", "trackId":"integer","deviceIndex":"integer"),
+    tool!("set_device_sidechain", ["devices"], Change, "Route another track or an instrument part to a built-in audio effect or an approved VST effect with a shared sidechain input and project edit permission. Omit sourcePart or use -1 for the whole track. Use sourceTrackId -1 to clear. Omitted tapPre and gainDb keep their saved values. Gain is clamped to ±24 dB.", "trackId":"integer","deviceIndex":"integer","sourceTrackId":"integer","tapPre":"boolean?","gainDb":"number?","sourcePart":"integer?"),
     tool!("get_effect_rack", ["devices"], Read, "Read an audio effect rack and its chain layout.", "trackId":"integer", "deviceIndex":"integer"),
     tool!("get_midi_rack", ["devices"], Read, "Read a MIDI effect rack and its chain layout.", "trackId":"integer", "midiIndex":"integer"),
     tool!("get_rack", ["instruments"], Read, "Read an instrument rack or its nested Drum Rack layout.", "trackId":"integer", "nestedChain":"integer?" = -1),
@@ -764,9 +772,9 @@ static TOOLS: &[Tool] = &[
     tool!("open_plugin_editor", ["plugins"], HostChange, "Ask the owner to open the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("close_plugin_editor", ["plugins"], HostChange, "Ask the owner to close the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?" = 0, "floatArg":"number?" = 0),
-    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child, its raw parameters, and any supported profile values.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
-    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Top-level built-in audio effects report a summary (text ID 0) and a reading (ID 1). Pass text as an array of IDs to return them in texts, keyed by ID. See the device skill in get_skill for supported IDs. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
-    tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in profile values or raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
+    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a device or rack child. Shared plug-ins expose stable IDs and values. Use offset and limit (1 to 256, default 64) to page.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
+    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a device or rack child, including a shared plug-in. Top-level built-in audio effects report a summary (text ID 0) and a reading (ID 1). Pass text as an array of IDs to return them in texts, keyed by ID. See the device skill in get_skill for supported IDs. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
+    tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply profile values or raw parameter edits atomically and read back the state. For shared plug-ins use raw with index or stable id.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
     tool!(
         "list_device_kinds",
         ["devices"],
@@ -867,7 +875,7 @@ static TOOLS: &[Tool] = &[
     tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?" = -1),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
-    tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
+    tool!("set_automation_points", ["arrangement"], Change, "Replace one automation lane in one undo step. Equal-beat points form a jump in input order. Tempo allows 4096 distinct beats including beat zero.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
     tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
     tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1.", "trackId":"integer", "returnBus":"integer", "level":"number"),
     tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),
@@ -944,9 +952,9 @@ static TOOLS: &[Tool] = &[
     tool!("set_clip_notes", ["arrangement"], Destroy, "Replace notes in a MIDI clip in one undo step.", "trackId":"integer", "clipIndex":"integer", "notes":"notes"),
     tool!("clear_notes", ["arrangement"], Destroy, "Remove notes from a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
     tool!("apply_edits", ["arrangement", "mixer"], Change, "Apply enabled track fader, pan, mute, solo, name, or tempo calls atomically in one undo step.", "edits":"edits"),
-    tool!("list_skills", ["skills", "devices", "instruments", "plugins"], Reference, "List bundled reference material by kind.", "kind":"string?"),
-    tool!("get_skill", ["skills", "devices", "instruments", "plugins"], Reference, "Read a bundled reference skill.", "id":"string", "file":"string?"),
-    tool!("search_skills", ["skills", "devices", "instruments", "plugins"], Reference, "Search bundled reference skills.",
+    tool!("list_skills", ["skills", "devices", "instruments", "plugins"], Reference, "List active reference skills by kind.", "kind":"string?"),
+    tool!("get_skill", ["skills", "devices", "instruments", "plugins"], Reference, "Read a reference skill as data, including its version and origin.", "id":"string", "file":"string?"),
+    tool!("search_skills", ["skills", "devices", "instruments", "plugins"], Reference, "Search active reference skills by target, tag or text.",
         "query":"string?", "kind":"string?", "tag":"string?", "deviceKind":"integer?", "pluginId":"string?", "genre":"string?", "limit":"integer?" = 10, "deviceFamily":"string?"),
 ];
 
@@ -1056,6 +1064,7 @@ pub(crate) fn query(
             "loopRecordReplace": loop_record_replace
         })),
         "get_overview" => {
+            let catalog = host.plugin_catalog(session);
             let tracks = items(&manifest["tracks"]).iter().enumerate().map(|(index, track)| {
                 let track_clips = clips(track).enumerate().map(|(index, (kind, _, clip))| json!({
                     "index": index,
@@ -1065,8 +1074,8 @@ pub(crate) fn query(
                     "isMidi": kind == ClipKind::Midi,
                     "name": clip["name"].as_str().unwrap_or_default()
                 })).collect::<Vec<_>>();
-                let midi_fx = devices(&track["midiEffects"], DeviceKind::Midi);
-                let audio_fx = devices(&track["devices"], DeviceKind::Audio);
+                let midi_fx = devices(&track["midiEffects"], DeviceKind::Midi, None);
+                let audio_fx = devices(&track["devices"], DeviceKind::Audio, catalog);
                 let kind = track["type"].as_u64().and_then(|kind| usize::try_from(kind).ok())
                     .and_then(|kind| ["audio", "instrument", "return", "group"].get(kind))
                     .copied().unwrap_or("unknown");
@@ -1112,10 +1121,7 @@ pub(crate) fn query(
             if kind != ClipKind::Midi {
                 return Err("Clip does not contain MIDI notes".into());
             }
-            Ok(json!(items(&clip["notes"]).iter().map(|note| json!({
-                "pitch": note["pitch"], "start": note["start"], "length": note["length"],
-                "velocity": note["velocity"], "articulation": note["articulation"].as_u64().unwrap_or(0)
-            })).collect::<Vec<_>>()))
+            Ok(note_rows(items(&clip["notes"])))
         }
         "list_automation" | "get_automation_points" => automation::query(name, args, session),
         "get_clip_controllers" | "get_session_notes" | "list_sections" | "get_piano_fold" | "get_group_link" |
@@ -1124,7 +1130,11 @@ pub(crate) fn query(
     }
 }
 
-fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
+fn devices(
+    chain: &Value,
+    family: DeviceKind,
+    catalog: Option<&crate::plugin_tools::PluginPublication>,
+) -> Vec<Value> {
     let kind = if family == DeviceKind::Audio {
         "builtinKind"
     } else {
@@ -1141,6 +1151,16 @@ fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
             let name = device["name"]
                 .as_str()
                 .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    device["pluginName"]
+                        .as_str()
+                        .filter(|name| code == -1 && !name.is_empty())
+                })
+                .or_else(|| {
+                    let catalog = catalog.filter(|_| family == DeviceKind::Audio && code == -1)?;
+                    let plugin = device["pluginId"].as_str()?.parse().ok()?;
+                    Some(catalog.entry_for(plugin, false)?.name())
+                })
                 .or_else(|| device::name_for(family, code))
                 .unwrap_or_default();
             let mut result = json!({
@@ -1565,6 +1585,23 @@ fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     }
 }
 
+fn note_rows(notes: &[Value]) -> Value {
+    Value::Array(
+        notes
+            .iter()
+            .map(|note| {
+                json!({
+                    "pitch":note["pitch"].as_u64().unwrap_or(0),
+                    "start":number(&note["start"],0.),
+                    "length":note["length"],
+                    "velocity":number(&note["velocity"],1.),
+                    "articulation":note["articulation"].as_u64().unwrap_or(0)
+                })
+            })
+            .collect(),
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoteInput {
@@ -1577,7 +1614,7 @@ struct NoteInput {
 }
 
 fn parse_notes(value: &Value) -> serde_json::Result<Vec<SessionNote>> {
-    let notes: Vec<NoteInput> = serde_json::from_value(value.clone())?;
+    let notes = Vec::<NoteInput>::deserialize(value)?;
     Ok(notes
         .into_iter()
         .map(|note| SessionNote {
@@ -1611,11 +1648,11 @@ pub(crate) fn resource_templates() -> Value {
     ]})
 }
 
-pub(crate) fn read_resource(uri: &str) -> Option<Value> {
-    skills::read_resource(uri)
-}
-
-pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
+pub(crate) fn reference(
+    name: &str,
+    args: &Value,
+    library: &skills::SkillLibrary,
+) -> Result<Value, String> {
     if name == "get_theme_catalogue" {
         return Ok(crate::theme_validation::catalogue().clone());
     }
@@ -1661,12 +1698,7 @@ pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
         .map_err(|error| error.to_string())?;
         return serde_json::to_value(hits).map_err(|error| error.to_string());
     }
-    match name {
-        "list_skills" => skills::list(args),
-        "get_skill" => skills::get(args),
-        "search_skills" => skills::search(args),
-        _ => Err("Unsupported reference query".into()),
-    }
+    library.query(name, args)
 }
 
 #[cfg(test)]

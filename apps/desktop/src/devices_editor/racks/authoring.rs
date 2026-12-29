@@ -14,6 +14,7 @@ use crate::{mixer, theme};
 use super::super::{Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
+mod custom;
 pub(super) mod drum;
 mod macros;
 mod rows;
@@ -103,6 +104,7 @@ pub(super) struct RackEditor<'a> {
     track: TrackId,
     commands: &'a mut Vec<Command>,
     confirmation: &'a mut Option<ConfirmRackEdit>,
+    custom_action: &'a mut Option<crate::custom_devices::Action>,
 }
 
 impl<'a> RackEditor<'a> {
@@ -122,6 +124,11 @@ impl<'a> RackEditor<'a> {
             )
         ))]
         if let Some(hosted) = self.hosted.as_deref_mut() {
+            let key_slot = slot.filter(|_| {
+                hosted
+                    .sidechain_name(self.stamp.generation, plugin)
+                    .is_some()
+            });
             hosted.show_rack_effect(
                 ui,
                 self.session,
@@ -143,6 +150,9 @@ impl<'a> RackEditor<'a> {
                 },
                 bypassed,
             );
+            if let Some(slot) = key_slot {
+                self.sidechain(ui, chain, slot, -1);
+            }
         }
         #[cfg(not(any(
             target_os = "macos",
@@ -195,6 +205,7 @@ impl<'a> RackEditor<'a> {
         track: TrackId,
         commands: &'a mut Vec<Command>,
         confirmation: &'a mut Option<ConfirmRackEdit>,
+        custom_action: &'a mut Option<crate::custom_devices::Action>,
         surface: &super::RackSurface<'a>,
     ) -> Self {
         Self {
@@ -223,6 +234,7 @@ impl<'a> RackEditor<'a> {
             track,
             commands,
             confirmation,
+            custom_action,
         }
     }
 
@@ -249,6 +261,7 @@ impl<'a> RackEditor<'a> {
             track: self.track,
             commands: self.commands,
             confirmation: self.confirmation,
+            custom_action: self.custom_action,
         }
     }
 
@@ -259,17 +272,21 @@ impl<'a> RackEditor<'a> {
         Some(data)
     }
 
+    fn host_index(&self) -> i32 {
+        match self.address {
+            RackAddress::Instrument => -1,
+            RackAddress::Audio(slot) => slot as i32,
+            RackAddress::Midi(slot) => ndms_racks::grouping::MIDI_BASE - slot as i32,
+            RackAddress::Drum(outer) => ndms_racks::grouping::DRUM_BASE - outer as i32,
+        }
+    }
+
     pub(super) fn sidechain(&mut self, ui: &mut Ui, chain: usize, slot: usize, kind: i32) {
         let Some(index) = self.session.track_index(self.track) else {
             return;
         };
         let bus = &self.session.document().manifest()["tracks"][index];
-        let host = match self.address {
-            RackAddress::Instrument => -1,
-            RackAddress::Audio(slot) => slot as i32,
-            RackAddress::Midi(slot) => ndms_racks::grouping::MIDI_BASE - slot as i32,
-            RackAddress::Drum(outer) => ndms_racks::grouping::DRUM_BASE - outer as i32,
-        };
+        let host = self.host_index();
         let row = array(&bus["nestedSidechains"]).iter().find(|row| {
             row["host"].as_i64().unwrap_or(0) == i64::from(host)
                 && row["chain"].as_u64().unwrap_or(0) == chain as u64
@@ -935,7 +952,7 @@ fn add_effect(
         kind,
         count < CHILD_LIMIT,
         |code| match kind {
-            DeviceKind::Audio => !matches!(code, 5 | 28),
+            DeviceKind::Audio => code != 5,
             DeviceKind::Midi => !matches!(code, 6 | 7),
             DeviceKind::Instrument => false,
         },

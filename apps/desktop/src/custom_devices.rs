@@ -2,7 +2,9 @@
 
 mod bundle;
 mod controller;
+pub(crate) use controller::{RACK_TARGET, rack_key, rack_lane};
 mod diagnostics;
+pub(crate) mod export;
 pub(crate) use bundle::SOURCE_LIMIT;
 pub(crate) use diagnostics::fault_status;
 pub(crate) mod import;
@@ -13,12 +15,13 @@ mod replacement;
 mod review_targets;
 mod source_share;
 pub(crate) use replacement::{ApprovedReplacement, ReplacementReview, source_edit};
-pub(crate) use review_targets::{ReviewLocation, ReviewTarget};
+pub(crate) use review_targets::{
+    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget, rack_controls,
+};
 pub(crate) use source_share::ReviewedAudioSource;
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use ndms_custom::{Approval, Kind, Program, ProgramDescription, ProgramDigest, SavedState};
@@ -47,12 +50,6 @@ impl Hash for Device {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Target {
-    Track(Device),
-    Master(usize),
-}
-
 impl From<Device> for Target {
     fn from(device: Device) -> Self {
         Self::Track(device)
@@ -63,6 +60,8 @@ impl From<Device> for Target {
 enum GrantKey {
     Track(DeviceId),
     Master(usize),
+    RackTrack(DeviceId, ndms_racks::HostedEffectAddress),
+    RackMaster(usize, ndms_racks::HostedEffectAddress),
 }
 
 impl Target {
@@ -70,6 +69,13 @@ impl Target {
         match self {
             Self::Track(device) => GrantKey::Track(device.id),
             Self::Master(slot) => GrantKey::Master(slot),
+            Self::Rack { owner, .. } => {
+                let path = self.rack_address().unwrap();
+                match owner {
+                    RackOwner::Track(device) => GrantKey::RackTrack(device.id, path),
+                    RackOwner::Master(slot) => GrantKey::RackMaster(slot, path),
+                }
+            }
         }
     }
 }
@@ -90,7 +96,7 @@ pub(crate) enum Action {
     Export {
         stamp: Stamp,
         device: Device,
-        path: PathBuf,
+        path: export::Destination,
         reviewed: Option<Arc<Review>>,
     },
     Library {
@@ -163,7 +169,9 @@ pub(crate) struct Review {
     pub(crate) samples: [[u8; 32]; 8],
     pub(crate) sample_labels: Vec<String>,
     pub(crate) sample_pcm_bytes: Option<usize>,
+    missing_samples: [bool; 8],
     generation: u64,
+    rack_layout: u64,
     master_chain: Option<ProgramDigest>,
     identity: BundleIdentity,
     bytes: Vec<u8>,
@@ -212,6 +220,7 @@ impl Consent {
 #[derive(Default)]
 pub(crate) struct Reviews<'a> {
     pub(crate) pending: Vec<&'a ReviewTarget>,
+    pub(crate) approved_racks: Vec<&'a ReviewTarget>,
     pub(crate) approved_master: Vec<&'a ReviewTarget>,
 }
 
@@ -307,7 +316,7 @@ impl Approvals {
         }
         let before = self.active.len();
         self.active.retain(|target, grant| {
-            matches!(target, GrantKey::Master(_)) || !self.remembered.keys.contains(&grant.key)
+            !matches!(target, GrantKey::Track(_)) || !self.remembered.keys.contains(&grant.key)
         });
         for grant in self.active.values_mut() {
             grant.revoke_tail();
@@ -350,6 +359,7 @@ impl Approvals {
                     }
                     if let (Some(kind), Some(id)) =
                         (kind(stage, row), session.device_id(track, stage, slot))
+                        && !self.active.contains_key(&GrantKey::Track(id))
                         && let Ok(stored) = bundle::read(session.document(), row)
                     {
                         let binding = Key::binding(kind, &stored.identity);
@@ -366,7 +376,7 @@ impl Approvals {
                         {
                             let device = Device { track, id, stage };
                             let review = Review::from_bundle(
-                                session.stamp().generation,
+                                session,
                                 session.document(),
                                 device.into(),
                                 row,
@@ -391,12 +401,21 @@ impl Approvals {
                 return false;
             }
             if grant.source_stamp != session.stamp() {
+                if grant.review.needs_sample_reload(|i| {
+                    matches!(
+                        bundle::sample_info(session.document(), grant.review.samples[i]),
+                        bundle::SampleInfo::Missing
+                    )
+                }) {
+                    return false;
+                }
                 grant.revoke_tail();
                 grant.source_stamp = session.stamp();
                 grant.source_lease = Arc::new(());
             }
             true
         });
+        self.restore(session);
     }
 
     pub(crate) fn apply(
@@ -448,9 +467,10 @@ impl Approvals {
                 }
                 let key = review.key()?;
                 if remember {
-                    if matches!(review.target, Target::Master(_)) {
+                    if !matches!(review.target, Target::Track(_)) {
                         return Err(
-                            "Master Custom DSP can only be approved for the open project.".into(),
+                            "Master and rack Custom DSP can only be approved for the open project."
+                                .into(),
                         );
                     }
                     if !self.remembered.available {
@@ -480,7 +500,7 @@ impl Approvals {
             Action::ApplyReviewed(..) => unreachable!("handled before dispatch"),
             Action::Revoke { device, .. } => {
                 let active = self.active.remove(&device.key());
-                if matches!(device, Target::Master(_)) {
+                if !matches!(device, Target::Track(_)) {
                     return Ok(if active.is_some() {
                         Notice::Revoked(device)
                     } else {
@@ -505,7 +525,7 @@ impl Approvals {
                     if self.remembered.keys.remove(&key) {
                         self.remembered.changed = true;
                         self.active.retain(|target, grant| {
-                            matches!(target, GrantKey::Master(_)) || grant.key != key
+                            !matches!(target, GrantKey::Track(_)) || grant.key != key
                         });
                         revoked = true;
                     }
@@ -574,7 +594,7 @@ impl Approvals {
             .sum();
         // Two fully loaded instruments can overlap their replacements during graph handoff.
         const BUDGET: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES * 4;
-        let samples = bundle::samples(document, &review.samples, BUDGET.saturating_sub(used))?;
+        let samples = bundle::samples(document, &review, BUDGET.saturating_sub(used))?;
         let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
         let program =
             Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
@@ -606,15 +626,17 @@ impl Approvals {
         }
         let mut reviews = Reviews::default();
         for target in self.review_targets.iter().flat_map(|(_, targets)| targets) {
-            let approved = target.location.approvable().is_some_and(|device| {
-                self.active.get(&device.key()).is_some_and(|grant| {
-                    grant.review.target == device && grant.source_stamp == stamp
-                })
-            });
+            let device = target.location;
+            let approved = self
+                .active
+                .get(&device.key())
+                .is_some_and(|grant| grant.review.target == device && grant.source_stamp == stamp);
             if !approved {
                 reviews.pending.push(target);
             } else if matches!(target.location, ReviewLocation::Master(_)) {
                 reviews.approved_master.push(target);
+            } else if matches!(target.location, ReviewLocation::Rack { .. }) {
+                reviews.approved_racks.push(target);
             }
         }
         reviews
@@ -625,9 +647,13 @@ impl Approvals {
         (grant.source_stamp == stamp
             && grant.review.target == review.target
             && grant.review.generation == review.generation
+            && grant.review.rack_layout == review.rack_layout
             && grant.review.master_chain == review.master_chain
-            && grant.review.identity == review.identity)
-            .then_some(&grant.telemetry)
+            && grant.review.identity == review.identity
+            && !grant
+                .review
+                .needs_sample_reload(|i| review.missing_samples[i]))
+        .then_some(&grant.telemetry)
     }
 
     pub(crate) fn defer_live_audio(&mut self, target: Target) -> bool {
@@ -703,6 +729,7 @@ impl Approvals {
                     successor.map(|_| grant.token.as_ref().expect("active approval").clone());
                 let grant = successor.unwrap_or(grant);
                 if grant.review.generation != generation
+                    || grant.review.target.layout(session) != grant.review.rack_layout
                     || (!include_deferred && grant.deferred_live_audio)
                 {
                     return None;
@@ -737,6 +764,23 @@ impl Approvals {
                     }
                     continue;
                 };
+                if let Some(child) = review.target.rack_address() {
+                    let owner = match row {
+                        Row::Master(slot) => ndms_engine::EffectId {
+                            node: ndms_engine::NodeId::Master,
+                            slot: Some(slot),
+                        },
+                        Row::Track { track, stage, slot } => ndms_engine::EffectId {
+                            node: ndms_engine::NodeId::Track(track),
+                            slot: (stage == 0).then_some(slot),
+                        },
+                    };
+                    plan.programs
+                        .register_rack_effect(instance, owner, child, program, telemetry)
+                        .map_err(|e| e.to_string())?;
+                    plan.needed = true;
+                    continue;
+                }
                 let state = SavedState::from_parts(
                     *program.source_fingerprint(),
                     stored.state.values().to_vec(),
@@ -837,19 +881,35 @@ impl Plan {
 }
 
 impl Review {
+    // A grant retains its verified PCM if a file disappears. A restored slot
+    // needs verification and loading even when its fingerprint hasn't changed.
+    fn needs_sample_reload(&self, still_missing: impl Fn(usize) -> bool) -> bool {
+        self.missing_samples
+            .iter()
+            .enumerate()
+            .any(|(i, &missing)| missing && !still_missing(i))
+    }
+
     pub(crate) fn read(
         session: &ProjectSession,
         target: impl Into<Target>,
     ) -> Result<Arc<Self>, String> {
         let target = target.into();
         let (_, row) = resolve(session, target).ok_or("This custom device was replaced.")?;
-        let stored = bundle::read(session.document(), row)?;
+        let child;
+        let (stored, row) = if matches!(target, Target::Rack { .. }) {
+            let (stored, values) = target.read_child(session.document(), row)?;
+            child = values;
+            (stored, &child)
+        } else {
+            (bundle::read(session.document(), row)?, row)
+        };
         let expected = match target {
             Target::Track(device) => kind(device.stage, row).expect("resolved custom kind"),
-            Target::Master(_) => Kind::Audio,
+            Target::Master(_) | Target::Rack { .. } => Kind::Audio,
         };
         Ok(Self::from_bundle(
-            session.stamp().generation,
+            session,
             session.document(),
             target,
             row,
@@ -859,7 +919,7 @@ impl Review {
     }
 
     fn from_bundle(
-        generation: u64,
+        session: &ProjectSession,
         document: &ProjectDocument,
         target: Target,
         row: &Value,
@@ -868,60 +928,77 @@ impl Review {
     ) -> Arc<Self> {
         let (source, slots) = bundle::unpack(stored.source);
         let mut bytes = Vec::new();
-        let validation = ndms_session::device_patch::compile(&source, &slots)
-            .map_err(|error| error.to_string())
-            .and_then(|compiled| {
-                let metadata =
-                    ndms_custom::inspect_bytes(&compiled).map_err(|error| error.to_string())?;
-                if metadata.kind != expected {
-                    return Err(format!(
-                        "This device needs a {expected:?} program. The source declares {:?}.",
-                        metadata.kind
-                    ));
-                }
-                if expected != Kind::Instrument && stored.state.sample_fingerprints().is_some() {
-                    return Err("Only a custom instrument can bind samples.".into());
-                }
-                bytes = compiled;
-                Ok(metadata)
-            });
+        let validation =
+            ndms_session::device_patch::compile_saved(&source, &slots, &stored.identity.program)
+                .map_err(|error| error.to_string())
+                .and_then(|(compiled, metadata)| {
+                    if metadata.kind != expected {
+                        return Err(format!(
+                            "This device needs a {expected:?} program. The source declares {:?}.",
+                            metadata.kind
+                        ));
+                    }
+                    if matches!(target, Target::Rack { .. })
+                        && metadata.source_fingerprint != stored.identity.program
+                    {
+                        return Err("The saved rack effect differs from its source.".into());
+                    }
+                    if expected != Kind::Instrument && stored.state.sample_fingerprints().is_some()
+                    {
+                        return Err("Only a custom instrument can bind samples.".into());
+                    }
+                    bytes = compiled;
+                    Ok(metadata)
+                });
         let samples = stored
             .state
             .sample_fingerprints()
             .copied()
             .unwrap_or_default();
-        let mut sample_labels = Vec::new();
-        let mut sample_pcm_bytes = Some(0);
-        if expected == Kind::Instrument && validation.is_ok() {
-            sample_labels = ndms_custom::compiler::sample_names(&source).unwrap_or_default();
-            // Playback loads each bound slot, including repeated or no longer declared samples.
-            for (slot, fingerprint) in samples.iter().enumerate() {
-                if *fingerprint == [0; 32] {
-                    continue;
-                }
-                let label = sample_labels.get_mut(slot);
-                if let Some((bytes, seconds)) = bundle::sample_info(document, *fingerprint) {
-                    sample_pcm_bytes = sample_pcm_bytes.map(|total| total + bytes);
-                    if let Some(name) = label {
-                        name.push_str(&format!(" · {seconds:.2} s"));
-                    }
-                } else {
-                    sample_pcm_bytes = None;
-                    if let Some(name) = label {
-                        name.push_str(" · Missing or invalid WAV");
-                    }
-                }
-            }
-        }
+        use bundle::SampleInfo;
+        let mut sample_pcm_bytes = Some(0usize);
+        let mut missing_samples = [false; 8];
+        let sample_labels = if expected == Kind::Instrument && validation.is_ok() {
+            let info = samples.map(|fingerprint| bundle::sample_info(document, fingerprint));
+            sample_pcm_bytes = info.iter().try_fold(0usize, |total, slot| match slot {
+                SampleInfo::Audio { bytes, .. } => total.checked_add(*bytes),
+                SampleInfo::Empty => Some(total),
+                SampleInfo::Missing | SampleInfo::Invalid => None,
+            });
+            missing_samples = info.map(|slot| matches!(slot, SampleInfo::Missing));
+            ndms_custom::compiler::sample_names(&source)
+                .unwrap_or_default()
+                .into_iter()
+                .zip(info)
+                .map(|(name, info)| match info {
+                    SampleInfo::Empty => name,
+                    SampleInfo::Missing => format!("{name} · Missing WAV"),
+                    SampleInfo::Invalid => format!("{name} · Invalid WAV"),
+                    SampleInfo::Audio { seconds, .. } => format!("{name} · {seconds:.2} s"),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Arc::new(Self {
             target,
             sample_labels,
+            missing_samples,
             sample_pcm_bytes,
             source,
             validation,
             samples,
-            generation,
-            master_chain: matches!(target, Target::Master(_)).then(|| master_chain(document)),
+            generation: session.stamp().generation,
+            rack_layout: target.layout(session),
+            master_chain: matches!(
+                target,
+                Target::Master(_)
+                    | Target::Rack {
+                        owner: RackOwner::Master(_),
+                        ..
+                    }
+            )
+            .then(|| master_chain(document)),
             identity: stored.identity,
             bytes,
             state: stored.state,
@@ -959,6 +1036,7 @@ impl Review {
 
     fn matches(&self, session: &ProjectSession) -> bool {
         self.generation == session.stamp().generation
+            && self.target.layout(session) == self.rack_layout
             && resolve(session, self.target)
                 .is_some_and(|(row, _)| self.stored_at(session.document(), row).is_some())
     }
@@ -974,9 +1052,15 @@ impl Review {
         if !row["pluginId"].is_null() {
             return None;
         }
-        bundle::read(document, row)
-            .ok()
-            .filter(|stored| stored.identity == self.identity)
+        if self.target.rack_address().is_some() {
+            self.target
+                .read_child(document, row)
+                .ok()
+                .map(|(stored, _)| stored)
+        } else {
+            bundle::read(document, row).ok()
+        }
+        .filter(|stored| stored.identity == self.identity)
     }
 }
 
@@ -988,7 +1072,19 @@ fn master_chain(document: &ProjectDocument) -> ProgramDigest {
 fn resolve(session: &ProjectSession, target: Target) -> Option<(Row, &Value)> {
     let manifest = session.document().manifest();
     let device = match target {
-        Target::Track(device) => device,
+        Target::Track(device)
+        | Target::Rack {
+            owner: RackOwner::Track(device),
+            ..
+        } => device,
+        Target::Rack {
+            owner: RackOwner::Master(slot),
+            ..
+        } => {
+            let position = Row::Master(slot);
+            let row = position.get(manifest);
+            return review_targets::rack_input(DeviceKind::Audio, row).map(|_| (position, row));
+        }
         Target::Master(slot) => {
             let position = Row::Master(slot);
             let row = position.get(manifest);
@@ -1006,7 +1102,11 @@ fn resolve(session: &ProjectSession, target: Target) -> Option<(Row, &Value)> {
     let (slot, row) = values.iter().enumerate().find(|(slot, row)| {
         session.device_id(device.track, device.stage, *slot) == Some(device.id)
             && row["pluginId"].is_null()
-            && kind(device.stage, row).is_some()
+            && if target.rack_address().is_some() {
+                review_targets::rack_input(device.stage, row).is_some()
+            } else {
+                kind(device.stage, row).is_some()
+            }
     })?;
     Some((Row::Track { track, stage, slot }, row))
 }

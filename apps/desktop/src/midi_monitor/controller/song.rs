@@ -8,7 +8,9 @@ use super::*;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
 use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
-use ndms_session::{SongMidiMapping, SongMidiTarget};
+use ndms_session::{LaunchSource, SongMidiMapping, SongMidiTarget};
+
+mod phone;
 
 const TRANSPORT: [(Target, ProfileAction, &str); 6] = [
     (Target::Play, ProfileAction::Play, "Play"),
@@ -116,6 +118,7 @@ pub(super) struct Song {
     using_defaults: bool,
     submitted: Option<(Target, Change)>,
     pub(super) learn: bool,
+    pub(super) phone_connected: bool,
     learned: Vec<SongMidiMapping>,
     pub(super) routes: mapping::SongRoutes,
     picker: Option<Target>,
@@ -408,7 +411,19 @@ pub(super) fn bind(
     let source = control
         .launch_source()
         .ok_or("Use a MIDI CC or note to learn into a song.")?;
-    let (target, name) = match target {
+    let (target, name) = song_target(session, target)?;
+    Ok(Command::SetSongMidiMapping {
+        target,
+        mapping: Some(LaunchMapping::new(source)),
+        name,
+    })
+}
+
+fn song_target(
+    session: &ProjectSession,
+    target: LearnTarget,
+) -> Result<(SongMidiTarget, String), &'static str> {
+    Ok(match target {
         LearnTarget::Fixed(track, param) if session.track_index(track).is_some() => (
             SongMidiTarget::Mixer(track_target(track, param).ok_or("Select a mixer control.")?),
             param.label().to_owned(),
@@ -425,11 +440,6 @@ pub(super) fn bind(
             .song_target(session)
             .ok_or("Select an available built-in or Custom device parameter.")?,
         _ => return Err("Select a fixed track, Cue level or a device parameter."),
-    };
-    Ok(Command::SetSongMidiMapping {
-        target,
-        mapping: Some(LaunchMapping::new(source)),
-        name,
     })
 }
 
@@ -441,11 +451,11 @@ impl Controller {
         selected: Option<TrackId>,
     ) {
         let learn = ui.add_enabled(
-            self.input_connected() && !self.listening_paused,
+            (self.input_connected() && !self.listening_paused) || self.song.phone_connected,
             egui::Checkbox::new(&mut self.song.learn, "Save MIDI Learn in song"),
         );
         if learn
-            .on_hover_text("Save fixed mixer, Cue and built-in or Custom device controls with the song. Use a MIDI CC or note.")
+            .on_hover_text("Save fixed mixer, Cue and built-in or Custom device controls with the song. Use a MIDI CC or note, or grant a phone Control access in Remote.")
             .changed()
         {
             self.pending = None;
@@ -482,10 +492,15 @@ impl Controller {
                             .unwrap_or_else(|| name.clone()),
                     };
                     let mut m = *binding;
-                    ui.label(format!(
-                        "Song · {} → {title}",
-                        gamepad::source_label(m.source)
-                    ));
+                    let mut source = gamepad::source_label(m.source);
+                    if let LaunchSource::Phone {
+                        scope: Some(track), ..
+                    } = m.source
+                        && let Some(index) = session.track_index(track)
+                    {
+                        source.push_str(&format!(" · Track {}", index + 1));
+                    }
+                    ui.label(format!("Song · {source} → {title}"));
                     ui.add(
                         egui::DragValue::new(&mut m.min)
                             .range(0.0..=1.0)

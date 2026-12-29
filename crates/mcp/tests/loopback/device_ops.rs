@@ -151,15 +151,20 @@ fn groups_audio_and_midi_separately_and_preserves_unaffected_devices() {
 
 #[test]
 fn loads_chamber_impulse_only_from_a_current_owner_approval() {
-    loads_chamber_impulse(2);
+    loads_chamber_impulse(2, false);
 }
 
 #[test]
 fn loads_true_stereo_chamber_impulse_with_public_text_and_undo() {
-    loads_chamber_impulse(4);
+    loads_chamber_impulse(4, false);
 }
 
-fn loads_chamber_impulse(channels: u16) {
+#[test]
+fn f2211_master_true_stereo_chamber_keeps_approved_text_through_undo_and_redo() {
+    loads_chamber_impulse(4, true);
+}
+
+fn loads_chamber_impulse(channels: u16, master: bool) {
     use std::sync::Arc;
 
     use ndms_mcp::{
@@ -170,11 +175,16 @@ fn loads_chamber_impulse(channels: u16) {
 
     let document = ProjectDocument::new();
     let mut manifest = document.manifest().clone();
-    manifest["tracks"] = json!([
-        {"type":0,"devices":[{"builtinKind":20,"params":[0.5]},{"builtinKind":4}]}
-    ]);
+    let devices = json!([{"builtinKind":20,"params":[0.5]},{"builtinKind":4}]);
+    let path = if master {
+        manifest["master"] = json!({"devices":devices});
+        "/master/devices/0"
+    } else {
+        manifest["tracks"] = json!([{"type":0,"devices":devices}]);
+        "/tracks/0/devices/0"
+    };
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
-    let track = session.track_id(0).unwrap();
+    let track = session.track_id(0).unwrap_or(ndms_session::TrackId::MASTER);
     let mut server =
         McpServer::start_with_toolsets(0, Toolsets::parse("core,devices,library").unwrap())
             .unwrap();
@@ -267,12 +277,12 @@ fn loads_chamber_impulse(channels: u16) {
     });
     assert_eq!(offered, 2);
     assert_eq!(session.stamp().revision, before.revision + 1);
-    let row = &session.document().manifest()["tracks"][0]["devices"][0];
+    let row = session.document().manifest().pointer(path).unwrap();
     assert_eq!(row["params"][0], 0.5);
     assert_eq!(row["params"][6], 1.0);
     let reference = row["state"].as_str().unwrap();
-    let path = session.document().resolve_bundle_file(reference).unwrap();
-    let bytes = std::fs::read(path).unwrap();
+    let file = session.document().resolve_bundle_file(reference).unwrap();
+    let bytes = std::fs::read(file).unwrap();
     assert_eq!(&bytes[..4], b"CHMB");
     assert!(!bytes.windows(8).any(|bytes| bytes == b"/private"));
     ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
@@ -297,11 +307,14 @@ fn loads_chamber_impulse(channels: u16) {
             assert_eq!(undone["texts"]["1"], "HALL");
             assert_eq!(undone["texts"]["2"], "");
             assert_eq!(undone["texts"]["10"], catalog);
+            result(&client.tool("redo", json!({}), None));
+            assert_eq!(read()["texts"], loaded["texts"]);
+            result(&client.tool("undo", json!({}), None));
         });
     } else {
         session.undo(session.stamp()).unwrap();
     }
-    assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+    assert!(session.document().manifest().pointer(path).unwrap()["state"].is_null());
 }
 
 #[test]

@@ -218,6 +218,11 @@ fn browser_lists_midi_drags_to_a_slot_and_double_clicks_into_a_new_track() {
     assert_eq!(tracks(&app).as_array().unwrap().len(), 3);
     assert_eq!(tracks(&app)[2]["name"], "Browser");
     assert_eq!(tracks(&app)[2]["midiClips"][0]["startBeat"], 0.0);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        app.browser.last_instrument(),
+        Some((session.stamp().generation, session.track_id(2).unwrap()))
+    );
 }
 
 #[test]

@@ -83,7 +83,7 @@ class LocalDependencyTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
         missing = {
-            "block": "MIT", "malloc_buf": "MIT", "hexf-parse": "CC0-1.0", "spirv": "Apache-2.0",
+            "block": "MIT", "malloc_buf": "MIT", "hexf-parse": "CC0-1.0",
             **{name: "MIT OR Apache-2.0" for name in
                ("gpu-alloc", "gpu-alloc-types", "gpu-descriptor", "gpu-descriptor-types")},
         }
@@ -93,7 +93,7 @@ class LocalDependencyTest(unittest.TestCase):
             shutil.copytree(root / "packaging/cargo-notices", store)
             shutil.copyfile(root / "Cargo.lock", repo / "Cargo.lock")
             packages = [
-                {**p, "license": missing[p["name"]], "repository": None,
+                {**p, "license": missing[p["name"]], "repository": None, "authors": ["Author <test@example.org>"],
                  "manifest_path": str(Path(out) / p["name"] / "Cargo.toml")}
                 for p in lock["package"] if p["name"] in missing
             ]
@@ -108,6 +108,7 @@ class LocalDependencyTest(unittest.TestCase):
             self.assertEqual({r["name"] for r in records}, set(missing))
             for record in records:
                 self.assertNotIn("upstream_notice_source", record)
+                self.assertEqual(record["declared_license_source"]["authors"], ["Author"])
                 self.assertIn("REVIEW", record["notice_review"])
                 [notice] = record["notices"]
                 text = (Path(out) / notice).read_text(encoding="utf-8")
@@ -121,6 +122,30 @@ class LocalDependencyTest(unittest.TestCase):
             (store / "declared/LICENSE-CC0-1.0.txt").write_text("changed")
             with self.assertRaisesRegex(ValueError, "Invalid declared license"):
                 inventory()
+
+    def test_gpu_credits_keep_the_full_license_alongside_the_upstream_notice(self):
+        root = Path(__file__).resolve().parents[2]
+        revision = "61020bdcb4eb04fca6bbf748aeb9570e859236e0"
+        with tempfile.TemporaryDirectory() as out:
+            crate = Path(out) / "crate"
+            crate.mkdir()
+            (crate / ".cargo_vcs_info.json").write_text(json.dumps({
+                "git": {"sha1": revision}, "path_in_vcs": "gpu-alloc",
+            }))
+            package = {
+                "name": "gpu-alloc", "version": "0.6.2", "license": "MIT OR Apache-2.0",
+                "authors": ["Zakarum"], "repository": "https://github.com/zakarumych/gpu-alloc",
+                "source": "registry+https://github.com/rust-lang/crates.io-index",
+                "manifest_path": str(crate / "Cargo.toml"),
+            }
+            with patch("inventory.text", side_effect=[json.dumps({"packages": [package]}), "gpu-alloc v0.6.2"]):
+                [record] = collect(root, "x86_64-unknown-linux-gnu", Path(out))
+            self.assertEqual(record["upstream_notice_source"]["commit"], revision)
+            texts = {Path(p).name: (Path(out) / p).read_text(encoding="utf-8") for p in record["notices"]}
+            self.assertIn("The gpu-alloc Project Developers", texts["COPYING"])
+            self.assertIn("Copyright", texts["MIT"])
+            self.assertIn("Copyright", texts["APACHE"])
+            self.assertIn("Grant of Patent License", texts["LICENSE-Apache-2.0.txt"])
 
     def test_only_the_pinned_local_dispatch_uses_the_ndms_notice(self):
         root = Path(__file__).resolve().parents[2]

@@ -147,7 +147,7 @@ fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source(
     let mut browser = Browser::open(&root.join("state"), Tab::Files);
     browser.drop_folders(&[&samples]);
     browser.wait_for_scans();
-    browser.state.files.expanded.insert(samples);
+
     let ink = |frame: &FullOutput, name: &str| {
         frame
             .shapes
@@ -169,7 +169,7 @@ fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source(
             .unwrap_or_else(|| panic!("missing {name}"))
     };
     let tree = browser.frame(vec![]);
-    assert_eq!(ink(&tree, "SamplesRoot"), theme::color(theme::INK));
+    assert!(!has_label(&tree, "SamplesRoot"));
     assert_eq!(ink(&tree, "Subfolder"), theme::color(theme::MUTED));
     assert_eq!(ink(&tree, "Signal.wav"), theme::color(theme::MUTED));
     browser.click(&tree, "Browse", 0);
@@ -184,7 +184,7 @@ fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source(
 }
 
 #[test]
-fn f1781_selecting_a_volume_requests_the_picker_and_indexes_only_its_explicit_result() {
+fn f1781_browsing_a_volume_only_indexes_the_subfolder_added_from_its_menu() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let volume = folder(&root, "Test drive");
@@ -200,21 +200,53 @@ fn f1781_selecting_a_volume_requests_the_picker_and_indexes_only_its_explicit_re
     browser.click(&frame, "Volumes", 0);
     browser.state.files.volumes = Some(vec![volume.clone()]);
     let menu = browser.frame(vec![]);
-    let click = Browser::click_event(&menu, volume.to_str().unwrap(), 0);
-    browser.render(RawInput {
-        events: vec![click],
-        ..Default::default()
-    });
-    assert!(
-        matches!(browser.state.requests.pop(), Some(Request::ChooseFolder(Some(path))) if path == volume)
-    );
+    browser.click(&menu, volume.to_str().unwrap(), 0);
+    assert_eq!(browser.state.files.location.as_ref(), Some(&volume));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let listed = loop {
+        let frame = browser.frame(vec![]);
+        if has_label(&frame, "outside.mid") {
+            break frame;
+        }
+        assert!(Instant::now() < deadline, "volume was not listed");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(!has_label(&listed, "inside.mid"));
     assert!(browser.state.preferences.roots.is_empty());
-    assert!(browser.state.scans.is_empty());
-    browser
-        .state
-        .open_picked_folder(&browser.ctx, &selected)
+    assert!(browser.state.scans.is_empty() && browser.state.library.is_empty());
+    let pos = listed
+        .shapes
+        .iter()
+        .find_map(|paint| match &paint.shape {
+            egui::Shape::Text(text) if text.galley.text() == "▸ Selected" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
         .unwrap();
+    let right = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Secondary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    browser.frame(vec![Event::PointerMoved(pos), right(true)]);
+    browser.frame(vec![right(false)]);
+    let menu = browser.frame(vec![]);
+    browser.click(&menu, "Add to sample folders", 0);
     browser.wait_for_scans();
+    assert_eq!(
+        browser.state.preferences.roots,
+        std::slice::from_ref(&selected)
+    );
+    assert!(
+        !browser
+            .state
+            .in_approved_folder(&volume.join("outside.mid"))
+    );
+    assert_eq!(browser.state.files.location.as_ref(), Some(&volume));
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "▸ Selected", 0);
     assert_eq!(browser.state.files.location.as_ref(), Some(&selected));
     browser
         .state
@@ -231,7 +263,7 @@ fn f1781_selecting_a_volume_requests_the_picker_and_indexes_only_its_explicit_re
 }
 
 #[test]
-fn f1781_volume_menu_only_navigates_directly_to_approved_locations() {
+fn f1781_volume_menu_keeps_registered_shortcuts_without_indexing_neighbors() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let a = folder(&root, "First");
@@ -247,7 +279,7 @@ fn f1781_volume_menu_only_navigates_directly_to_approved_locations() {
     let frame = browser.frame(vec![]);
     browser.click(&frame, "Volumes", 0);
     let menu = browser.frame(vec![]);
-    assert!(has_label(&menu, "Choose a folder to add and index"));
+    assert!(has_label(&menu, "Browse without indexing"));
     assert!(!browser.state.in_approved_folder(&unapproved));
     assert!(browser.state.scans.is_empty());
     browser.click(&menu, "Second", 0);
@@ -358,7 +390,7 @@ fn f1775_folder_labels_defaults_and_removal_persist_through_browser_controls() {
     assert!(matches!(reopened.state.files.mode, Mode::Browse));
     assert_eq!(reopened.state.files.location.as_ref(), Some(&b));
     let frame = reopened.frame(Vec::new());
-    reopened.click(&frame, "Approved folders", 0);
+    reopened.click(&frame, "Computer", 0);
     assert!(reopened.state.files.location.is_none());
     let frame = reopened.frame(Vec::new());
     reopened.click(&frame, "Home", 0);
@@ -375,7 +407,7 @@ fn f1775_folder_labels_defaults_and_removal_persist_through_browser_controls() {
 }
 
 #[test]
-fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_the_choice() {
+fn f1775_legacy_home_is_the_pack_destination_even_when_temporarily_unavailable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let first = folder(&root, "First");
@@ -389,14 +421,9 @@ fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_t
     let frame = browser.frame(vec![]);
     assert_eq!(browser.state.default_folder(), Some(&first));
     assert_eq!(browser.state.preferences.default_folder, None);
-    browser.click(&frame, "Use for packs", 0);
-    assert_eq!(
-        Preferences::load(&settings)
-            .unwrap()
-            .default_folder
-            .as_ref(),
-        Some(&first)
-    );
+    assert_eq!(browser.state.sample_pack_folder(), Some(&first));
+    assert!(has_label(&frame, "Default · New packs in Downloaded"));
+    assert!(!first.join("Downloaded").exists());
 
     let offline = root.join("offline");
     fs::rename(&first, &offline).unwrap();
@@ -404,10 +431,7 @@ fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_t
     reopened.wait_for_scans();
     let frame = reopened.frame(vec![]);
     assert!(has_label(&frame, "First (Unavailable)"));
-    assert_eq!(
-        reopened.state.preferences.default_folder.as_ref(),
-        Some(&first)
-    );
+    assert_eq!(reopened.state.sample_pack_folder(), Some(&first));
     assert!(!first.exists() && !second.join("Downloaded").exists());
     reopened.click(&frame, "Set as default", 0);
     assert_eq!(
@@ -419,7 +443,10 @@ fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_t
     );
     let frame = reopened.frame(vec![]);
     reopened.click(&frame, "Remove from browser", 1);
-    assert_eq!(Preferences::load(&settings).unwrap().default_folder, None);
+    assert_eq!(
+        Preferences::load(&settings).unwrap().default_folder,
+        Some(first)
+    );
     assert!(!reopened.session.can_undo());
 }
 
@@ -802,4 +829,175 @@ fn reject_invalid_library_target(target_exists: bool) {
         reopened.state.project_picker_directory(),
         Some(valid.as_path())
     );
+}
+
+#[test]
+fn f1775_normal_add_sets_pack_home_and_removing_the_default_promotes_its_neighbor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = folder(&root, "First");
+    let middle = folder(&root, "Middle");
+    let last = folder(&root, "Last");
+    let state = root.join("state");
+    let mut browser = Browser::open(&state, Tab::Files);
+    browser.drop_folders(&[&first]);
+    browser.wait_for_scans();
+    assert_eq!(browser.state.sample_pack_folder(), Some(&first));
+    assert_eq!(
+        Preferences::load(&state.join("browser/settings.json"))
+            .unwrap()
+            .default_folder
+            .as_ref(),
+        Some(&first)
+    );
+    browser.drop_folders(&[&middle, &last]);
+    browser.wait_for_scans();
+    assert_eq!(browser.state.sample_pack_folder(), Some(&first));
+    let mut reopened = Browser::open(&state, Tab::Settings);
+    reopened.wait_for_scans();
+    let frame = reopened.frame(vec![]);
+    reopened.click(&frame, "Set as default", 0);
+    assert_eq!(reopened.state.sample_pack_folder(), Some(&middle));
+    let frame = reopened.frame(vec![]);
+    reopened.click(&frame, "Remove from browser", 1);
+    let restored = Browser::open(&state, Tab::Files);
+    assert_eq!(restored.state.sample_pack_folder(), Some(&last));
+    assert_eq!(restored.state.default_folder(), Some(&last));
+    for path in [first, middle, last] {
+        assert!(path.is_dir() && !path.join("Downloaded").exists());
+    }
+    assert!(!reopened.session.can_undo() && !reopened.session.can_redo());
+}
+
+#[test]
+fn f1781_pasted_file_previews_and_imports_without_granting_its_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = folder(&root, "Library");
+    let external = folder(&root, "External");
+    let wave = external.join("Impulse.wav");
+    let midi = external.join("Event.mid");
+    let nested = folder(&external, "Nested").join("Private.wav");
+    fs::write(&nested, []).unwrap();
+    fs::write(external.join("Notes.txt"), b"fixture").unwrap();
+    fs::write(external.join(".ignored.wav"), []).unwrap();
+    fs::write(
+        &midi,
+        b"MThd\0\0\0\x06\0\0\0\x01\0\x78MTrk\0\0\0\x0c\0\x90\x43\x64\x78\x80\x43\0\0\xff\x2f\0",
+    )
+    .unwrap();
+    let mut frames = vec![[0.; 2]; 8000];
+    frames[0] = [0.2, -0.2];
+    ndms_media::Audio {
+        sample_rate: 8000,
+        frames,
+    }
+    .write_wav(&wave)
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&wave, external.join("Alias.wav")).unwrap();
+    let state = root.join("state");
+    let mut browser = Browser::open(&state, Tab::Files);
+    browser.state.preferences.sample_player.auto = false;
+    browser.drop_folders(&[&home]);
+    browser.wait_for_scans();
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Browse", 0);
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Path…", 0);
+    browser.frame(vec![]);
+    browser.frame(vec![Event::Paste(wave.display().to_string())]);
+    browser.frame(vec![Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let mut playback = crate::playback::Playback::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let listed = loop {
+        let frame = browser.frame(vec![]);
+        browser.state.pump_previews(&browser.ctx, &mut playback);
+        if has_label(&frame, "1.00 s · 8k · 32-bit float · S") {
+            break frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "preview timed out at {:?}, {:?}",
+            browser.state.files.location,
+            browser.state.notice
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(has_label(&listed, "Notes.txt") && has_label(&listed, "Event.mid"));
+    for hidden in ["Private.wav", "Alias.wav", ".ignored.wav"] {
+        assert!(!has_label(&listed, hidden));
+    }
+    assert!(!browser.state.can_read_browser_file(&nested));
+    assert!(!browser.state.in_approved_folder(&wave));
+    assert!(browser.state.library.is_empty() && browser.state.scans.is_empty());
+    assert!(!browser.session.can_undo());
+    let before = browser.session.document().manifest().clone();
+    browser.click(&listed, "Add audio track", 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !browser.session.can_undo() {
+        browser.frame(vec![]);
+        assert!(Instant::now() < deadline, "audio import timed out");
+    }
+    let inserted = browser.session.document().manifest().clone();
+    browser.session.undo(browser.session.stamp()).unwrap();
+    assert_eq!(browser.session.document().manifest(), &before);
+    browser.session.redo(browser.session.stamp()).unwrap();
+    assert_eq!(browser.session.document().manifest(), &inserted);
+    browser.state.query = "event".into();
+    let filtered = browser.frame(vec![]);
+    assert!(!has_label(&filtered, "Notes.txt"));
+    browser.click(&filtered, "Event.mid", 0);
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Add MIDI track", 0);
+    let path = browser.state.take_midi_open().unwrap();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.workspace = Some(crate::Workspace::new(
+        ProjectDocument::new(),
+        &browser.ctx,
+        false,
+    ));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    app.browser = std::mem::take(&mut browser.state);
+    app.begin_midi_drop(
+        &browser.ctx,
+        stamp,
+        ndms_session::MidiImportTarget::Arrangement {
+            track: None,
+            beat: 0.,
+        },
+        crate::midi_drop::MidiDrop::Library(path),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.midi_drop.is_some() {
+        app.tick_midi_drop(&browser.ctx);
+        assert!(Instant::now() < deadline);
+    }
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let inserted = session.document().manifest().clone();
+    assert_eq!(
+        inserted["tracks"][0]["midiClips"][0]["notes"][0]["pitch"],
+        67
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &inserted);
+    browser.state = std::mem::take(&mut app.browser);
+    let frame = browser.frame(vec![]);
+    browser.click(&frame, "Home", 0);
+    assert!(!browser.state.can_read_browser_file(&midi));
+    assert_eq!(browser.state.sample_pack_folder(), Some(&home));
+    let reopened = Browser::open(&state, Tab::Files);
+    assert!(reopened.state.files.mode == Mode::Browse);
+    assert_eq!(reopened.state.files.location.as_ref(), Some(&home));
+    assert!(!reopened.state.in_approved_folder(&wave));
 }

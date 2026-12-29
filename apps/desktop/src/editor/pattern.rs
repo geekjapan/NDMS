@@ -88,14 +88,18 @@ impl Resolution {
 
 #[derive(Default)]
 pub(super) struct Pattern {
+    // Automatically seeded octaves belong to the track, but do not dirty the project.
+    seeds: BTreeMap<ndms_session::TrackId, std::ops::RangeInclusive<u8>>,
     rows: BTreeMap<u8, (Option<Resolution>, Resolution)>,
     pitch: Option<u8>,
     page_beat: Option<f64>,
     stroke: Option<Stroke>,
+    wheel: Option<Wheel>,
     held_row: Option<RowTarget>,
     row_menu: Option<RowMenu>,
     pub(super) audition: Option<(usize, u8)>,
-    solo_restore: BTreeSet<NoteId>,
+    solo_restore: Option<MutedStarts>,
+    last_scale: Option<ndms_session::PatternScale>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,31 @@ struct Hit {
     muted: bool,
 }
 
+// A hit repainted at the same start while soloing gets a fresh NoteId.
+type MutedStarts = BTreeSet<(u8, u64)>;
+
+impl Hit {
+    fn position(&self, pitch: u8) -> (u8, u64) {
+        (
+            pitch,
+            if self.beat == 0. {
+                0
+            } else {
+                self.beat.to_bits()
+            },
+        )
+    }
+}
+
+fn soloed_pitch(hits: &BTreeMap<u8, Vec<Hit>>) -> Option<u8> {
+    let mut playing = hits
+        .iter()
+        .filter(|(_, row)| row.iter().any(|hit| !hit.muted));
+    let (&pitch, row) = playing.next()?;
+    (hits.len() > 1 && playing.next().is_none() && row.iter().all(|hit| !hit.muted))
+        .then_some(pitch)
+}
+
 #[derive(Default)]
 struct Cell {
     notes: Vec<NoteId>,
@@ -138,6 +167,13 @@ enum Gesture {
     Brush,
 }
 
+struct Wheel {
+    start: Stamp,
+    expected: Stamp,
+    until: f64,
+    tip: (Pos2, f64),
+}
+
 struct Stroke {
     stamp: Stamp,
     row: (u8, Resolution, f64, f64, f32),
@@ -146,9 +182,79 @@ struct Stroke {
     origin: Pos2,
     last: Pos2,
     values: BTreeMap<usize, f64>,
+    preview: Vec<Command>,
+    revision: u64,
 }
 
 impl Stroke {
+    // A single frame may contain an entire sweep, including changes of direction.
+    fn trace(&mut self, ui: &Ui, rects: &[Rect]) -> bool {
+        ui.input(|input| {
+            let mut changed = self.values.is_empty();
+            let mut pressed = !input.pointer.button_pressed(PointerButton::Primary);
+            if changed {
+                self.advance(self.origin, rects);
+            }
+            for event in &input.events {
+                match *event {
+                    egui::Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: down,
+                        pos,
+                        ..
+                    } => {
+                        if !down {
+                            if pos != self.last {
+                                self.advance(pos, rects);
+                            }
+                            return true;
+                        }
+                        pressed = true;
+                    }
+                    egui::Event::PointerMoved(pos) if pressed && pos != self.last => {
+                        self.advance(pos, rects);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        })
+    }
+
+    fn stage(&mut self, ui: &Ui, target: SelectedClip<'_>, mut edits: Vec<Command>) {
+        if let Some(scene) = target.session_slot
+            && !edits.is_empty()
+        {
+            edits = vec![Command::EditSessionClip {
+                track: target.track.id,
+                scene,
+                clip: target.id,
+                edits,
+            }];
+        }
+        if edits != self.preview {
+            self.revision = ui.ctx().cumulative_pass_nr();
+            self.preview = edits;
+        }
+    }
+
+    fn show_tip(&self, ui: &Ui, rects: &[Rect]) {
+        if self.preview.is_empty() || matches!(self.mode, Gesture::Paint(false)) {
+            return;
+        }
+        let index = rects
+            .partition_point(|rect| rect.right() <= self.last.x)
+            .min(rects.len() - 1);
+        if let Some(&velocity) = self
+            .values
+            .get(&index)
+            .or_else(|| self.values.values().next())
+        {
+            velocity_tip(ui, (self.last, velocity));
+        }
+    }
+
     fn advance(&mut self, point: Pos2, rects: &[Rect]) {
         let index = |x| {
             rects
@@ -186,17 +292,20 @@ impl Stroke {
                     .take(first.max(last) + 1)
                     .skip(first.min(last))
                 {
-                    let x = point.x.clamp(rect.left(), rect.right());
-                    let delta = point.x - self.last.x;
-                    let y = if delta == 0.0 {
-                        point.y
+                    // PatternLane samples every two pixels and keeps the first sample in a step.
+                    let delta = point - self.last;
+                    let n = (delta.x.abs().max(delta.y.abs()) / 2.).ceil().max(1.);
+                    let sample = if step == first {
+                        0.
+                    } else if delta.x > 0. {
+                        ((rect.left() - self.last.x) * n / delta.x).ceil()
                     } else {
-                        let fraction = ((x - self.last.x) / delta).clamp(0.0, 1.0);
-                        egui::lerp(self.last.y..=point.y, fraction)
+                        ((rect.right() - self.last.x) * n / delta.x).floor() + 1.
                     };
+                    let at = self.last + delta * (sample / n).clamp(0., 1.);
                     self.values
                         .entry(step)
-                        .or_insert_with(|| velocity_at(rect, pos2(x, y)));
+                        .or_insert_with(|| velocity_at(rect, at));
                 }
             }
             Gesture::Accent => unreachable!("accents are committed on release"),
@@ -210,8 +319,32 @@ fn velocity_at(rect: Rect, point: Pos2) -> f64 {
 }
 
 impl Pattern {
+    pub(super) fn change_clip(&mut self) {
+        *self = Self {
+            seeds: std::mem::take(&mut self.seeds),
+            last_scale: self.last_scale,
+            ..Self::default()
+        };
+    }
+
+    fn set_all_steps(&mut self, layout: &Rows, res: Resolution, out: &mut Vec<Command>) {
+        for (&pitch, choice) in &mut self.rows {
+            if *choice != (Some(res), res) {
+                layout.set_step(pitch, res, out);
+                *choice = (Some(res), res);
+            }
+        }
+    }
+
+    pub(super) fn preview(&self, stamp: Stamp) -> Option<(u64, &[Command])> {
+        let stroke = self.stroke.as_ref()?;
+        (stroke.stamp == stamp && !stroke.preview.is_empty())
+            .then_some((stroke.revision, stroke.preview.as_slice()))
+    }
+
     pub(super) fn cancel(&mut self) {
         self.stroke = None;
+        self.wheel = None;
         self.held_row = None;
         self.row_menu = None;
         self.audition = None;
@@ -247,7 +380,8 @@ impl Pattern {
             ui.label(secondary("Pattern rows are unavailable for this track."));
             return;
         };
-        let layout = Rows::new(target.track.id, &mut meta, pads, &hits);
+        let solo = soloed_pitch(&hits);
+        let layout = Rows::new(target.track.id, &mut meta, pads, &hits, &mut self.seeds);
         if pads.is_some() && layout.all.is_empty() {
             self.cancel();
             ui.label(secondary("Load a Drum Rack pad to add Pattern steps."));
@@ -282,17 +416,17 @@ impl Pattern {
             .collect();
 
         let primary = PointerButton::Primary;
-        let (press, point, down, released, shift, cancelled) = ui.input(|input| {
+        let (press, down, released, shift, cancelled) = ui.input(|input| {
             (
                 input
                     .pointer
                     .press_origin()
                     .filter(|_| input.pointer.button_pressed(primary)),
-                input.pointer.interact_pos(),
                 input.pointer.button_down(primary),
                 input.pointer.button_released(primary),
                 input.modifiers.shift,
-                !input.focused
+                !ui.is_enabled()
+                    || !input.focused
                     || input.key_pressed(Key::Escape)
                     || input.events.iter().any(|event| {
                         matches!(
@@ -303,6 +437,16 @@ impl Pattern {
             )
         });
         let stamp = target.session.stamp();
+        let now = ui.input(|i| i.time);
+        if cancelled
+            || press.is_some()
+            || self
+                .wheel
+                .as_ref()
+                .is_some_and(|w| w.expected != stamp || now >= w.until)
+        {
+            self.wheel = None;
+        }
         let viewport = ui.ctx().viewport_id();
         if self.stroke.as_ref().is_some_and(|stroke| {
             stroke.stamp != stamp
@@ -342,7 +486,20 @@ impl Pattern {
             .data_mut(|d| d.get_persisted::<bool>(height_id))
             .unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
-            layout.header(ui, &hits, out);
+            layout.header(ui, &hits, &mut self.last_scale, out);
+            let can_clear = rows.iter().any(|row| hits.contains_key(&row.pitch));
+            if ui
+                .add_enabled(can_clear, Button::new("Clear pattern"))
+                .on_hover_text("Clear notes on all visible rows, including off-grid notes")
+                .clicked()
+            {
+                out.extend(
+                    rows.iter()
+                        .filter_map(|row| hits.get(&row.pitch))
+                        .flatten()
+                        .map(|hit| Command::DeleteNote { note: hit.id }),
+                );
+            }
             if ui.checkbox(&mut compact, "Compact").changed() {
                 ui.data_mut(|d| d.insert_persisted(height_id, compact));
             }
@@ -371,12 +528,7 @@ impl Pattern {
             if !layout.all.is_empty()
                 && let Some(res) = resolution_picker(ui, "all-rows", "All rows", common)
             {
-                for (&pitch, choice) in &mut self.rows {
-                    if *choice != (Some(res), res) {
-                        layout.set_step(pitch, res, out);
-                        *choice = (Some(res), res);
-                    }
-                }
+                self.set_all_steps(&layout, res, out);
             }
             let finest = rows
                 .iter()
@@ -478,11 +630,14 @@ impl Pattern {
             scroll = scroll.vertical_scroll_offset(index as f32 * (height + row_spacing));
         }
         let mut menu_shown = false;
-        scroll.show_rows(ui, height, rows.len(), |ui, visible| {
+        let mut all_steps = None;
+        let grid = scroll.show_rows(ui, height, rows.len(), |ui, visible| {
             ui.spacing_mut().interact_size.y = height.min(ui.spacing().interact_size.y);
             ui.spacing_mut().button_padding = vec2(3.0, 1.0);
             for &row in &rows[visible] {
                 let pitch = row.pitch;
+                let muted = hits.get(&pitch).is_some_and(|row| row.iter().all(|hit| hit.muted));
+                let new_muted = muted || solo.is_some_and(|p| p != pitch);
                 ui.push_id(pitch, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -540,17 +695,18 @@ impl Pattern {
                                         .open_memory(None)
                                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                         .show(|ui| {
-                                            layout.menu(
+                                            all_steps = layout.menu(
                                                 ui,
                                                 menu,
                                                 row,
                                                 hits.get(&pitch).map_or(&[][..], Vec::as_slice),
+                                                (length, *resolution),
                                                 out,
                                             );
                                         });
                                     menu_shown = egui::Popup::is_id_open(ui.ctx(), menu.popup);
                                 }
-                                row_buttons(ui, pitch, &hits, &mut self.solo_restore, out);
+                                row_buttons(ui, pitch, &hits, muted, solo, &mut self.solo_restore, out);
                                 if let Some(res) = resolution_picker(
                                     ui,
                                     "row-resolution",
@@ -589,6 +745,15 @@ impl Pattern {
                             }
                         }
                         let row = (pitch, *resolution, first, end, beat_width);
+                        let create = |start: f64, velocity| {
+                            let clip = target.id;
+                            let length = (length - start).min(step_beats);
+                            if new_muted {
+                                Command::CreateMutedNote { clip, pitch, start, length, velocity }
+                            } else {
+                                Command::CreateNote { clip, pitch, start, length, velocity }
+                            }
+                        };
                         let mut rects = Vec::with_capacity(cells.len());
                         ui.push_id((first.to_bits(), resolution.ticks, stamp.generation), |ui| {
                             for (index, cell) in cells.iter().enumerate() {
@@ -597,13 +762,6 @@ impl Pattern {
                                 let duration = (length - start).min(step_beats);
                                 let visible = start.max(first)..(start + duration).min(end);
                                 let width = (visible.end - visible.start) as f32 * beat_width;
-                                let create = |velocity| Command::CreateNote {
-                                    clip: target.id,
-                                    pitch,
-                                    start,
-                                    length: duration,
-                                    velocity,
-                                };
                                 let preview = self.stroke.as_ref().and_then(|stroke| {
                                     (stroke.row == row && stroke.viewport == viewport)
                                         .then_some(stroke)
@@ -643,54 +801,61 @@ impl Pattern {
                                             Gesture::Paint(!cell.on_grid)
                                         },
                                         values: BTreeMap::new(),
+                                        preview: Vec::new(),
+                                        revision: 0,
                                     });
                                 }
-                                cell.controls(
-                                    ui,
-                                    &response,
-                                    create,
-                                    cancelled || self.stroke.is_some(),
-                                    out,
-                                );
+                                if !cancelled && self.stroke.is_none() {
+                                    cell.controls(ui, &response, |v| create(start, v), &mut self.wheel, stamp, out);
+                                }
                             }
                         });
                         if let Some(stroke) = self.stroke.as_mut().filter(|stroke| {
                             stroke.row == row && stroke.viewport == viewport && !rects.is_empty()
                         }) {
-                            if let Some(point) = point {
-                                stroke.advance(point, &rects);
+                            if stroke.trace(ui, &rects) {
                                 ui.ctx().request_repaint();
-                            }
-                            if released {
-                                let stroke = self.stroke.take().unwrap();
-                                for (index, velocity) in stroke.values {
+                                let mut edits = Vec::new();
+                                let mode = match stroke.mode {
+                                    Gesture::ShiftPending if released => Gesture::Accent,
+                                    other => other,
+                                };
+                                for (&index, &velocity) in &stroke.values {
                                     let start = (first_step + index) as f64 * step_beats;
-                                    let mode = if matches!(stroke.mode, Gesture::ShiftPending) {
-                                        Gesture::Accent
-                                    } else {
-                                        stroke.mode
-                                    };
-                                    cells[index].write(
-                                        mode,
-                                        velocity,
-                                        |velocity| Command::CreateNote {
-                                            clip: target.id,
-                                            pitch,
-                                            start,
-                                            length: (length - start).min(step_beats),
-                                            velocity,
-                                        },
-                                        out,
-                                    );
+                                    cells[index].write(mode, velocity, |v| create(start, v), &mut edits);
                                 }
+                                if released {
+                                    out.extend(edits);
+                                } else {
+                                    stroke.stage(ui, target, edits);
+                                }
+                            }
+                            if !released {
+                                stroke.show_tip(ui, &rects);
                             }
                         }
                     });
                 });
             }
         });
+        if let Some(res) = all_steps {
+            self.set_all_steps(&layout, res, out);
+        }
         if let Some(left) = grid_left {
             pattern_ruler(ui, ruler, left, first..end, beat_width, meter, cursor);
+            if let Some(beat) = cursor.filter(|beat| (first..end).contains(beat)) {
+                let x = left + (beat - first) as f32 * beat_width;
+                ui.painter().with_clip_rect(grid.inner_rect).vline(
+                    x,
+                    grid.inner_rect.y_range(),
+                    egui::Stroke::new(1., AMBER),
+                );
+            }
+        }
+        if let Some(wheel) = &self.wheel {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wheel.until - now));
+            velocity_tip(ui, wheel.tip);
         }
         if self.held_row.is_some_and(|row| row.viewport == viewport) && self.audition.is_none() {
             self.held_row = None;
@@ -718,6 +883,21 @@ impl Pattern {
             egui::Popup::close_id(ctx, menu.popup);
         }
     }
+}
+
+fn velocity_tip(ui: &Ui, (at, velocity): (Pos2, f64)) {
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id()));
+    let label = Rect::from_center_size(at - vec2(0., 18.), vec2(85., 18.));
+    painter.rect_filled(label, 3., crate::theme::WELL);
+    painter.text(
+        label.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("Velocity {:.0}", (velocity * 127.).round_ties_even()),
+        crate::theme::numeric(11.),
+        crate::theme::INK,
+    );
 }
 
 fn pattern_ruler(
@@ -820,15 +1000,13 @@ fn row_buttons(
     ui: &mut Ui,
     pitch: u8,
     hits: &BTreeMap<u8, Vec<Hit>>,
-    solo_restore: &mut BTreeSet<NoteId>,
+    muted: bool,
+    soloed: Option<u8>,
+    solo_restore: &mut Option<MutedStarts>,
     out: &mut Vec<Command>,
 ) {
     let row = hits.get(&pitch).map_or(&[][..], Vec::as_slice);
-    let muted = !row.is_empty() && row.iter().all(|hit| hit.muted);
-    let playing = |row: &[Hit]| row.iter().any(|hit| !hit.muted);
-    let any_other = hits.keys().any(|&p| p != pitch);
-    let other_playing = hits.iter().any(|(&p, row)| p != pitch && playing(row));
-    let solo = any_other && !row.is_empty() && row.iter().all(|hit| !hit.muted) && !other_playing;
+    let solo = soloed == Some(pitch);
     let set_mute = |hit: &Hit, mute| {
         (hit.muted != mute).then_some(Command::SetNoteMute {
             note: hit.id,
@@ -841,30 +1019,35 @@ fn row_buttons(
         .on_hover_text(format!("Mute {}", note_name(pitch)))
         .clicked()
     {
-        solo_restore.clear();
+        *solo_restore = None;
         out.extend(row.iter().filter_map(|hit| set_mute(hit, !muted)));
     }
     if ui
-        .add_enabled(any_other && !row.is_empty(), label("S").selected(solo))
+        .add_enabled(!row.is_empty(), label("S").selected(solo))
         .on_hover_text(format!("Solo {}", note_name(pitch)))
         .clicked()
     {
         if solo {
-            out.extend(
-                hits.values()
-                    .flatten()
-                    .filter_map(|hit| set_mute(hit, solo_restore.contains(&hit.id))),
-            );
-            solo_restore.clear();
+            let previous = solo_restore.take().unwrap_or_default();
+            for (&p, notes) in hits {
+                out.extend(
+                    notes
+                        .iter()
+                        .filter_map(|hit| set_mute(hit, previous.contains(&hit.position(p)))),
+                );
+            }
         } else {
-            let prior_solo = hits.values().filter(|row| playing(row)).count() == 1;
-            if !prior_solo || solo_restore.is_empty() {
-                *solo_restore = hits
-                    .values()
-                    .flatten()
-                    .filter(|hit| hit.muted)
-                    .map(|hit| hit.id)
-                    .collect();
+            if soloed.is_none() || solo_restore.is_none() {
+                *solo_restore = Some(
+                    hits.iter()
+                        .flat_map(|(&p, notes)| {
+                            notes
+                                .iter()
+                                .filter(|hit| hit.muted)
+                                .map(move |hit| hit.position(p))
+                        })
+                        .collect(),
+                );
             }
             for (&p, notes) in hits {
                 out.extend(notes.iter().filter_map(|hit| set_mute(hit, p != pitch)));
@@ -908,11 +1091,7 @@ impl Cell {
             }
         );
         let mut on_grid = self.on_grid;
-        let mut fill = if self.notes.is_empty() {
-            None
-        } else {
-            Some(self.loudest)
-        };
+        let mut fill = on_grid.then_some(self.loudest);
         let mut color = if self.audible { MUTED } else { SUBTLE };
         match preview {
             Some((Gesture::Paint(true), velocity)) if !on_grid => {
@@ -927,7 +1106,7 @@ impl Cell {
             Some((Gesture::Brush, velocity)) if on_grid => fill = Some(velocity),
             Some((Gesture::Velocity, velocity)) => {
                 on_grid |= self.notes.is_empty();
-                fill = Some(velocity);
+                fill = on_grid.then_some(velocity);
             }
             _ => {}
         }
@@ -954,12 +1133,12 @@ impl Cell {
         });
         let rect = response.rect.shrink2(vec2((size.x * 0.25).min(3.0), 3.0));
         if let Some(velocity) = fill {
-            let top = rect.bottom() - rect.height() * velocity as f32;
+            let top = rect.bottom() - rect.height() * velocity.max(0.08) as f32;
             let fill = Rect::from_min_max(pos2(rect.left(), top), rect.right_bottom());
             ui.painter()
                 .rect_filled(fill, 1.0, color.gamma_multiply(0.28));
         }
-        if fill.is_some() && has_off_grid {
+        if has_off_grid && !matches!(preview, Some((Gesture::Paint(false), _))) {
             for &beat in self.off_grid.iter().filter(|beat| visible.contains(beat)) {
                 let fraction = (beat - visible.start) / (visible.end - visible.start);
                 let x = egui::lerp(rect.x_range(), fraction as f32);
@@ -983,7 +1162,8 @@ impl Cell {
         ui: &mut Ui,
         response: &egui::Response,
         create: impl Fn(f64) -> Command,
-        stroke_active: bool,
+        wheel: &mut Option<Wheel>,
+        stamp: Stamp,
         out: &mut Vec<Command>,
     ) {
         if !self.notes.is_empty() {
@@ -996,25 +1176,45 @@ impl Cell {
                 }
             });
         }
-        if stroke_active {
-            return;
-        }
         if response.hovered() && self.on_grid {
-            let delta = ui.input(|input| {
-                if input.modifiers.command || input.modifiers.ctrl {
-                    input.raw_scroll_delta.y
-                } else {
-                    0.0
+            let mut velocity = self.loudest;
+            let mut nudged = false;
+            ui.input_mut(|input| {
+                for event in &input.events {
+                    if let egui::Event::MouseWheel {
+                        delta, modifiers, ..
+                    } = event
+                        && (modifiers.command || modifiers.ctrl)
+                        && delta.y != 0.
+                    {
+                        velocity = (velocity + f64::from(delta.y.signum()) * 4. / 127.)
+                            .clamp(MIN_VELOCITY, 1.);
+                        nudged = true;
+                    }
+                }
+                if nudged {
+                    input.smooth_scroll_delta = egui::Vec2::ZERO;
+                    input.raw_scroll_delta = egui::Vec2::ZERO;
                 }
             });
-            if delta != 0.0 {
-                ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
-                self.write(
-                    Gesture::Velocity,
-                    self.loudest + delta.signum() as f64 * 4.0 / 127.0,
-                    &create,
-                    out,
-                );
+            if nudged {
+                let start = wheel.as_ref().map_or(stamp, |wheel| wheel.start);
+                out.push(Command::WheelNoteVelocity {
+                    start,
+                    values: self.notes.iter().map(|&note| (note, velocity)).collect(),
+                });
+                *wheel = Some(Wheel {
+                    start,
+                    expected: Stamp {
+                        revision: stamp.revision + 1,
+                        ..stamp
+                    },
+                    until: ui.input(|i| i.time) + 0.4,
+                    tip: (
+                        response.hover_pos().unwrap_or(response.rect.center()),
+                        velocity,
+                    ),
+                });
             }
         }
         if response.clicked() {

@@ -772,3 +772,117 @@ fn velocity_readout_moves_the_group_by_ten_and_stops_at_the_first_limit() {
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.velocities(), original);
 }
+
+#[test]
+fn f0495_typed_pitch_and_velocity_apply_to_the_group_but_leave_unselected_notes_unchanged() {
+    for (label, input) in [("0.6", "0.45"), ("58", "63")] {
+        let mut roll = Roll::new();
+        roll.editor.clip_panel.midi.shown = false;
+        let before = roll.session.document().manifest().clone();
+        let [first, second, _] = roll.notes().map(|r| r.center());
+        roll.click(first, Modifiers::NONE);
+        roll.click(second, Modifiers::SHIFT);
+        let output = roll.frame(vec![]).0;
+        let field = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().parse::<f64>() == label.parse::<f64>() => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        roll.click(field, Modifiers::NONE);
+        roll.frame(vec![]);
+        assert!(roll.frame(vec![Event::Text(input.into())]).1.is_empty());
+        let edits = roll.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(edits.len(), 2);
+        roll.apply(&edits);
+        let mut expected = before.clone();
+        for clip in expected["tracks"][0]["midiClips"].as_array_mut().unwrap() {
+            for n in clip["notes"].as_array_mut().unwrap().iter_mut().take(2) {
+                if label == "58" {
+                    n["pitch"] = json!(63);
+                } else {
+                    n["velocity"] = json!(0.45);
+                }
+            }
+        }
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+    }
+}
+
+#[test]
+fn f0495_wheel_speed_persists_off_fractional_and_double_steps() {
+    for (speed, notches, expected) in [
+        (0, 4, 0.8),
+        (1, 3, 0.8),
+        (1, 4, 103. / 127.),
+        (8, 1, 104. / 127.),
+    ] {
+        let mut roll = Roll::new();
+        roll.editor.clip_panel.wheel_quarters = speed;
+        let saved = serde_json::to_string(&roll.editor.clip_panel).unwrap();
+        roll.editor.clip_panel = serde_json::from_str(&saved).unwrap();
+        let pos = roll.notes()[0].center();
+        for _ in 0..notches {
+            roll.wheel(pos, vec2(0., 50.), Modifiers::SHIFT);
+        }
+        assert_eq!(roll.velocities(), [expected, 0.6, 0.7]);
+        assert_eq!(roll.session.can_undo(), expected != 0.8);
+        if expected != 0.8 {
+            roll.session.undo(roll.session.stamp()).unwrap();
+            assert_eq!(roll.velocities(), [0.8, 0.6, 0.7]);
+        }
+    }
+}
+
+#[test]
+fn f2043_roll_remap_moves_only_selected_notes_and_reloads_both_bindings() {
+    let mut roll = Roll::new();
+    let chord = |key| egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, key);
+    let prefs: crate::settings::Preferences = serde_json::from_value(json!({
+        "shortcuts": {"roll.transposeUp": chord(Key::K)},
+        "alternate_shortcuts": {"roll.transposeUp": chord(Key::J)}
+    }))
+    .unwrap();
+    let reloaded = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+    editor_keys::install(&roll.ctx, &reloaded);
+    let [first, second, _] = roll.notes();
+    let initial = roll.session.document().manifest().clone();
+    let mods = Modifiers::COMMAND | Modifiers::ALT;
+    assert!(roll.key(Key::K, mods).is_empty());
+    roll.click(first.center(), Modifiers::NONE);
+    roll.click(second.center(), Modifiers::SHIFT);
+    assert!(roll.key(Key::ArrowUp, Modifiers::NONE).is_empty());
+    let edits = roll.key(Key::K, mods);
+    assert_eq!(edits.len(), 2);
+    assert_eq!(roll.key(Key::J, mods), edits);
+    roll.apply(&edits);
+    let after = roll.session.document().manifest().clone();
+    for clip in 0..2 {
+        let notes = &after["tracks"][0]["midiClips"][clip]["notes"];
+        assert_eq!(notes[0]["pitch"], 61);
+        assert_eq!(notes[1]["pitch"], 59);
+        assert_eq!(notes[2]["pitch"], 61);
+        assert_eq!(
+            notes[0]["mpe"],
+            initial["tracks"][0]["midiClips"][clip]["notes"][0]["mpe"]
+        );
+    }
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &initial);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+}

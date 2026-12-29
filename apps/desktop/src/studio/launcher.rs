@@ -1402,14 +1402,15 @@ impl GridControls<'_> {
                     body.context_menu(show_menu);
                 }
             }
+            let rect = edit
+                .as_ref()
+                .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if track.kind == TrackKind::Audio
                 && !track.slots.contains_key(&scene)
                 && !self.runtime.session_recording
                 && let Some(drop) = crate::browser::ClipSample::take(ui, launch.rect)
                     .map(crate::browser::AudioDrop::Clip)
-                    .or_else(|| {
-                        crate::browser::take_audio_drop(ui, launch.rect).map(|(drop, _)| drop)
-                    })
+                    .or_else(|| crate::browser::take_audio_drop(ui, rect).map(|(drop, _)| drop))
             {
                 self.input.audio_drop = Some((drop, track.id, scene));
             }
@@ -1421,9 +1422,6 @@ impl GridControls<'_> {
                 self.input.select_track = Some(track.id);
                 *self.edit = Some(target);
             }
-            let rect = edit
-                .as_ref()
-                .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if editable {
                 self.drag_cell(
                     ui,

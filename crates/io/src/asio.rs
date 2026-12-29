@@ -84,6 +84,9 @@ impl OutputNegotiation {
         let Device::Asio(driver) = &self.device else {
             return false;
         };
+        let Some(cue) = cue.available(self.config.channels) else {
+            return false;
+        };
         if !cue.supported_by(&driver.config().supported_outputs)
             || (OutputSettings {
                 pair: self.config.pair,
@@ -125,16 +128,10 @@ impl Output {
         if channels == 0 {
             return Err(backend_error("start ASIO", "invalid output channel count"));
         }
-        let left = if settings.pair.left < channels {
-            settings.pair.left
-        } else {
-            0
-        };
-        let right = if left + 1 < channels { left + 1 } else { left };
-        let pair = ChannelPair { left, right };
+        let pair = asio_output::main_pair(settings.pair, channels);
         if let Some(cue) = settings.cue_pair {
             cue.validate(channels)?;
-            if [left, right]
+            if [pair.left, pair.right]
                 .iter()
                 .any(|c| *c == cue.left || *c == cue.right)
             {
@@ -193,7 +190,9 @@ impl Device {
     ) -> Result<(Stream, OutputConfig), IoError> {
         let mut driver = match self {
             Self::System(device) => {
-                let (stream, config) = device.start(config, endpoint, counters, monitor)?;
+                let (stream, config) = device
+                    .start(config, endpoint, counters, monitor)
+                    .map_err(|(error, _)| error)?;
                 return Ok((Stream::System(stream), config));
             }
             Self::WasapiExclusive(device) => {
@@ -227,7 +226,7 @@ impl Device {
         } else {
             (None, None)
         };
-        let mut routing = asio_output::Routing::new(config.clone(), info.buffer_frames);
+        let mut routing = asio_output::Routing::new(config.clone());
         let channels = usize::from(config.channels);
         let mut cursor = 0i64;
         let _ = midi_host_time();

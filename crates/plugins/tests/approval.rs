@@ -17,6 +17,11 @@ fn file_snapshot_binds_source_bytes_and_survives_until_last_permission_drops() {
     assert_eq!(staged.source_path(), file.canonicalize().unwrap());
     assert_eq!(staged.format(), BinaryFormat::Vst2);
     assert_eq!(
+        StagedBinary::source_digest(staged.format(), staged.source_path()).unwrap(),
+        staged.digest()
+    );
+    assert!(StagedBinary::source_digest(BinaryFormat::Vst3, staged.source_path()).is_err());
+    assert_eq!(
         staged.digest().map(|b| format!("{b:02x}")).concat(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
@@ -39,6 +44,7 @@ fn file_snapshot_binds_source_bytes_and_survives_until_last_permission_drops() {
     let separately_confirmed = StagedBinary::stage(BinaryFormat::Vst2, &file)
         .unwrap()
         .approve();
+    assert!(approval.same_source(&separately_confirmed));
     assert!(!approval.same_approval(&separately_confirmed));
     drop(approval);
     assert!(copy.exists());
@@ -81,6 +87,9 @@ fn bundle_snapshot_is_complete_and_does_not_depend_on_traversal_order() {
         .approve();
     let second = StagedBinary::stage(BinaryFormat::Vst3, &second).unwrap();
     assert_eq!(first.digest(), second.digest());
+    let current_digest =
+        || StagedBinary::source_digest(BinaryFormat::Vst3, first.source_path()).unwrap();
+    assert_eq!(current_digest(), first.digest());
     let copy = first.validate_for_launch().unwrap().to_owned();
     let private = copy.parent().unwrap().to_owned();
     assert_eq!(
@@ -97,6 +106,7 @@ fn bundle_snapshot_is_complete_and_does_not_depend_on_traversal_order() {
     );
 
     fs::write(first.source_path().join("Contents/bin"), b"changed content").unwrap();
+    assert_ne!(current_digest(), first.digest());
     assert!(first.validate_for_launch().is_err());
     drop(first);
     assert!(!private.exists());
@@ -110,6 +120,7 @@ fn source_symlinks_and_special_files_are_rejected() {
     let alias = fixture.path().join("alias.so");
     symlink(&outside, &alias).unwrap();
     assert!(StagedBinary::stage(BinaryFormat::Vst2, &alias).is_err());
+    assert!(StagedBinary::source_digest(BinaryFormat::Vst2, &alias).is_err());
 
     let socket = fixture.path().join("socket.so");
     let _listener = UnixListener::bind(&socket).unwrap();

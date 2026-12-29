@@ -660,6 +660,29 @@ fn failed_device_workers_fall_back_until_a_fresh_graph_replaces_them() {
 #[test]
 #[ignore = "requires measured sustained load and a release build"]
 fn measured_overruns_activate_insert_workers_during_monitored_recording() {
+    measure_keyed_recording(false, true, 1);
+}
+
+#[test]
+#[ignore = "release-mode comparison with normal device blocks"]
+fn monitored_recording_without_overruns() {
+    measure_keyed_recording(false, false, 1);
+    measure_keyed_recording(true, false, 1);
+}
+
+#[test]
+#[ignore = "release-mode comparison with two filtered detectors per track"]
+fn measured_overruns_distribute_filtered_stereo_detectors() {
+    measure_keyed_recording(true, true, 1);
+}
+
+#[test]
+#[ignore = "requires enough insert work to overrun normal release-mode callbacks"]
+fn sustained_load_distributes_monitored_insert_chains() {
+    measure_keyed_recording(true, false, 3);
+}
+
+fn measure_keyed_recording(filtered: bool, pressure: bool, stages: usize) {
     const WIDTH: usize = 192;
     let source = impulse();
     let mut manifest = source.manifest().clone();
@@ -670,6 +693,15 @@ fn measured_overruns_activate_insert_workers_during_monitored_recording() {
         "builtinKind":1, "params":[-35,8,0.1,20,0,0,100,1],
         "sidechainSource":WIDTH
     }]);
+    if filtered {
+        // Unlinked detectors, each with a high-pass and a low-pass filter.
+        row["devices"][0]["params"] = json!([
+            -35, 8, 0.1, 20, 0, 0, 100, 1, 1, 1, 0, 48, 0, 80, 12000, 0, 0, 0, 0.7, 1, 0
+        ]);
+    }
+    if stages > 1 {
+        row["devices"] = json!(vec![row["devices"][0].clone(); stages]);
+    }
     let mut rows = vec![row; WIDTH];
     rows[0]["cue"] = json!(true);
     rows.push(json!({"type":0, "mainOutput":-1}));
@@ -684,8 +716,8 @@ fn measured_overruns_activate_insert_workers_during_monitored_recording() {
     let mut reference_capture = reference
         .start_bus_capture(FIRST, NodeId::Track(0), 32768)
         .unwrap();
-    // Four tiny buffers expose scheduler overhead without injecting fake timings.
-    // Then measure normal device blocks and check the same stereo impulse and key.
+    // Only the short-buffer scenario uses one-frame warmups. The sustained
+    // load must activate workers at the normal device period.
     let mut times = [[Duration::ZERO; 64]; 2];
     let mut actual = [0.0; 1024];
     let mut expected = actual;
@@ -698,7 +730,7 @@ fn measured_overruns_activate_insert_workers_during_monitored_recording() {
             reference.seek(0);
             control.seek(0);
         }
-        let count = if i < 4 { 1 } else { 256 };
+        let count = if pressure && i < 4 { 1 } else { 256 };
         let input = if i % 16 < 8 { 0.9 } else { 0.3 };
         let mut run = |index: usize, endpoint: &mut AudioEndpoint, pcm: &mut [f32]| {
             let began = Instant::now();
@@ -718,7 +750,12 @@ fn measured_overruns_activate_insert_workers_during_monitored_recording() {
             run(0, &mut serial, &mut expected);
         }
         peak = peak.max(observer.insert_helpers());
-        assert_eq!(control.snapshot(), reference.snapshot());
+        assert_eq!(
+            control.snapshot(),
+            reference.snapshot(),
+            "block {i}, late={}",
+            observer.late_inserts()
+        );
         assert_eq!(capture.read(&mut recorded), count);
         assert_eq!(reference_capture.read(&mut reference_bus), count);
         assert!(
@@ -741,18 +778,24 @@ fn measured_overruns_activate_insert_workers_during_monitored_recording() {
     for series in &mut times {
         series.sort_unstable();
     }
+    let period = Duration::from_secs_f64(256.0 / f64::from(RATE));
+    let missed = times.map(|series| series.into_iter().filter(|&t| t > period).count());
     println!(
-        "serial_ns={} auto_ns={} serial_max_ns={} auto_max_ns={} peak_helpers={peak} completed={} late={} failures={} nonzero={nonzero}",
+        "serial_ns={} auto_ns={} serial_max_ns={} auto_max_ns={} peak_helpers={peak} completed={} late={} failures={} nonzero={nonzero} filtered={filtered} pressure={pressure} stages={stages} serial_misses={} auto_misses={}",
         times[0][32].as_nanos(),
         times[1][32].as_nanos(),
         times[0][63].as_nanos(),
         times[1][63].as_nanos(),
         observer.callback_worker_inserts(),
         observer.late_inserts(),
-        observer.failed_workers()
+        observer.failed_workers(),
+        missed[0],
+        missed[1]
     );
     assert!(nonzero > 0);
-    assert!(peak > 0 && observer.callback_worker_inserts() > 0);
+    if pressure || stages > 1 {
+        assert!(peak > 0 && observer.callback_worker_inserts() > 0);
+    }
     assert_eq!(observer.failed_workers(), 0);
     assert_eq!(observer.late_inserts(), 0);
 }

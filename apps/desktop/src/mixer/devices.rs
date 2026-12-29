@@ -8,24 +8,6 @@ use super::*;
 use crate::devices_editor::chain_rows;
 use crate::workspace_ui::pointer_double_click;
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(super) enum Visibility {
-    #[default]
-    Auto,
-    Hidden,
-    Pinned,
-}
-
-impl Visibility {
-    pub(super) fn shown(self, layout: StripLayout, height: f32) -> bool {
-        match self {
-            Self::Auto => height >= layout.devices_height(),
-            Self::Hidden => false,
-            Self::Pinned => true,
-        }
-    }
-}
-
 pub(super) fn show(
     ui: &mut Ui,
     layout: StripLayout,

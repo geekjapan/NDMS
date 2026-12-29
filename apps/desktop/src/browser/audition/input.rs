@@ -7,6 +7,7 @@ use ndms_session::{DeviceKind, SessionNote, preset::PresetPatch};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Input {
     Groove,
+    Sampler(u8),
     Held,
     Bass,
     Pad,
@@ -33,6 +34,22 @@ impl Input {
                 4 => Self::Velocity,
                 _ => Self::Repeat,
             };
+        }
+        if let Some(sampler) = patch.sampler() {
+            let program = ndms_instruments::sampler_editor_program(
+                &serde_json::Value::Null,
+                Some(&sampler.state),
+            )
+            .expect("validated Sampler preset");
+            let pitch = if program.sliced {
+                program.first_note
+            } else {
+                sampler
+                    .source
+                    .as_ref()
+                    .map_or(60, |source| source.root_note)
+            };
+            return Self::Sampler(pitch);
         }
         Self::instrument(kind, category, name)
     }
@@ -92,6 +109,7 @@ impl Input {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Groove => "groove",
+            Self::Sampler(_) => "sample",
             Self::Held => "held chord",
             Self::Bass => "bass",
             Self::Pad => "pad chord",
@@ -116,6 +134,7 @@ impl Input {
         };
         match self {
             Self::Groove => vec![note(36, 0., 0.2, 0.8), note(38, 1., 0.2, 0.7)],
+            Self::Sampler(pitch) => single(pitch, 1.),
             Self::Held => chord(2.5),
             Self::Bass => single(40, 1.25),
             Self::Pad => chord(3.25),

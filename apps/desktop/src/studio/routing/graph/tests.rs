@@ -11,6 +11,7 @@ use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
 mod cv;
+mod racks;
 mod scope;
 mod search;
 mod track;
@@ -27,6 +28,7 @@ struct Surface {
     tree: accesskit::TreeUpdate,
     shapes: Vec<egui::epaint::ClippedShape>,
     studio: StudioState,
+    devices: crate::devices_editor::DeviceEditor,
     selected: Option<ndms_session::TrackId>,
     editable: bool,
 }
@@ -41,12 +43,22 @@ impl Surface {
         crate::theme::install_offscreen(&ctx, false);
         ctx.enable_accesskit();
         let selected = session.track_id(0);
-        let (_, output) = frame(&ctx, &mut studio, session, selected, (None, true), vec![]);
+        let mut devices = Default::default();
+        let (_, output) = frame(
+            &ctx,
+            &mut studio,
+            session,
+            selected,
+            &mut devices,
+            (None, true),
+            vec![],
+        );
         let mut surface = Self {
             ctx,
             tree: output.platform_output.accesskit_update.unwrap(),
             shapes: output.shapes,
             studio,
+            devices,
             selected,
             editable: true,
         };
@@ -72,6 +84,7 @@ impl Surface {
             &mut self.studio,
             session,
             self.selected,
+            &mut self.devices,
             (cv, self.editable),
             events,
         );
@@ -139,6 +152,7 @@ fn frame(
     studio: &mut StudioState,
     session: &ProjectSession,
     selected: Option<ndms_session::TrackId>,
+    devices: &mut crate::devices_editor::DeviceEditor,
     (cv, editable): (Option<crate::playback::cv_monitors::CvReadback<'_>>, bool),
     events: Vec<egui::Event>,
 ) -> (StudioInput, egui::FullOutput) {
@@ -161,7 +175,10 @@ fn frame(
                     None,
                     Language::English,
                     crate::studio::ModularCards {
-                        editor: &mut Default::default(),
+                        headers: None,
+                        shortcuts: None,
+                        activity: None,
+                        editor: devices,
                         editable,
                         cv_readback: cv,
                     },
@@ -179,6 +196,81 @@ fn pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
         button: egui::PointerButton::Primary,
         modifiers: egui::Modifiers::NONE,
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires sibling scanner and self-built VST fixtures"]
+fn f0442_plugin_jack_tracks_scanned_class_even_without_project_edits() {
+    use ndms_plugins::BinaryFormat;
+    let mut session = ProjectSession::new(project(json!([
+        {"type":0,"name":"Source"},
+        {"type":0,"name":"Sink","devices":[
+            {"builtinKind":-1,"pluginName":"Stereo","pluginId":"vst3:4e444d53544553544741494e56335431"},
+            {"builtinKind":-1,"pluginName":"Plain","pluginId":"vst2:4e444732"}
+        ]}
+    ])));
+    let mut graph = Surface::new(&session);
+    let stamp = session.stamp();
+    let jack = "Stereo · Sidechain in";
+    let has = |surface: &Surface, name: &str| {
+        surface
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(name) || node.value() == Some(name))
+    };
+    assert!(!has(&graph, jack));
+    graph
+        .devices
+        .scan_test_effect(&session, BinaryFormat::Vst2, "NDMS_TEST_VST2_FIXTURE");
+    graph
+        .devices
+        .scan_test_effect(&session, BinaryFormat::Vst3, "NDMS_TEST_VST3_KEY");
+    graph.frame(&session, vec![]);
+    assert!(has(&graph, jack));
+    assert!(!has(&graph, "Plain · Sidechain in"));
+    assert_eq!(stamp, session.stamp());
+    graph.selected = session.track_id(1);
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    assert!(
+        has(&graph, "1 · Stereo"),
+        "{:?}",
+        graph
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()))
+            .collect::<Vec<_>>()
+    );
+    assert!(!has(
+        &graph,
+        "No top-level sidechain-capable effects on this track."
+    ));
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    let commands = graph.patch(&session, "Source · Output · Sidechain out", jack);
+    assert_eq!(commands.len(), 1);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    let saved = session.document().manifest().clone();
+    assert_eq!(saved["tracks"][1]["devices"][0]["sidechainSource"], 0);
+    graph.frame(&session, vec![]);
+    graph
+        .devices
+        .scan_test_effect(&session, BinaryFormat::Vst3, "NDMS_TEST_VST3_FIXTURE");
+    graph.frame(&session, vec![]);
+    assert!(!has(&graph, jack));
+    graph.click(&session, "Routing graph");
+    graph.frame(&session, vec![]);
+    assert!(has(
+        &graph,
+        "No top-level sidechain-capable effects on this track."
+    ));
+    assert_eq!(session.document().manifest(), &saved);
+    session.undo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &saved);
 }
 
 #[test]
@@ -596,7 +688,7 @@ fn missing_midi_sources_stay_visible_with_their_wires_and_cannot_start_patches()
     let mut view = Surface::new(&session);
     view.node("Missing MIDI source · 100");
     let count = |session: &ProjectSession| {
-        let graph = Graph::read(session, &super::super::strips(session));
+        let graph = Graph::read(session, &super::super::strips(session), None);
         let target = session
             .device_id(
                 session.track_id(1).unwrap(),

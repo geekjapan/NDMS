@@ -8,8 +8,29 @@ use super::core_audio as native;
 use super::cpal_audio as native;
 pub(crate) use native::enumerate;
 
+// HAL buffer and latency properties use hardware frames. The render graph and
+// latency display use frames at the negotiated AudioUnit client rate.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn client_frames(frames: Option<u32>, hardware: u32, client: u32) -> Option<u32> {
+    let hardware = u64::from(hardware);
+    let scaled = u64::from(frames?) * u64::from(client) + hardware / 2;
+    u32::try_from(scaled.checked_div(hardware)?).ok()
+}
+
+#[test]
+fn f2056_coreaudio_client_clock_preserves_buffer_and_latency_durations() {
+    assert_eq!(client_frames(Some(128), 48_000, 96_000), Some(256));
+    assert_eq!(client_frames(Some(160), 48_000, 44_100), Some(147));
+    assert_eq!(client_frames(Some(128), 44_100, 48_000), Some(139));
+    assert_eq!(client_frames(None, 48_000, 44_100), None);
+    assert_eq!(client_frames(Some(128), 0, 48_000), None);
+    assert_eq!(client_frames(Some(u32::MAX), 1, 96_000), None);
+}
+
 pub(crate) enum Device {
     Native(Box<native::Device>),
+    #[cfg(target_os = "linux")]
+    Automatic(Box<native::Device>),
     Silent,
 }
 
@@ -43,8 +64,24 @@ impl Device {
             Self::Native(device) => {
                 #[cfg(target_os = "macos")]
                 let counters = Arc::clone(counters);
-                let (stream, config) = device.start(config, endpoint, counters, monitor)?;
-                Ok((Stream::Native(stream), config))
+                let started = device.start(config, endpoint, counters, monitor);
+                #[cfg(target_os = "linux")]
+                let started = started.map_err(|(error, _)| error);
+                started.map(|(stream, config)| (Stream::Native(stream), config))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Automatic(device) => {
+                let rate = config.sample_rate;
+                match device.start(config, endpoint, counters, monitor) {
+                    Ok((stream, config)) => Ok((Stream::Native(stream), config)),
+                    Err((error, Some(render))) if unavailable(&error) => {
+                        let (endpoint, monitor) = *render;
+                        let mut silent = Output::negotiate_silent().config;
+                        silent.sample_rate = rate;
+                        Self::Silent.start(silent, endpoint, counters, monitor)
+                    }
+                    Err((error, _)) => Err(error),
+                }
             }
             Self::Silent => {
                 let clock =
@@ -65,23 +102,67 @@ impl Stream {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn fallback(
+fn unavailable(error: &IoError) -> bool {
+    matches!(
+        error,
+        IoError::NoDefaultOutput | IoError::UnsupportedOutputConfig | IoError::AudioBackend { .. }
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn playback(
     settings: &OutputSettings,
-    negotiated: Result<OutputNegotiation, IoError>,
+    mut negotiate: impl FnMut(&OutputSettings) -> Result<OutputNegotiation, IoError>,
 ) -> Result<OutputNegotiation, IoError> {
-    match negotiated {
-        Err(IoError::NoDefaultOutput) if settings.device_id.is_none() => {
-            Ok(Output::negotiate_silent())
-        }
+    let mut result = negotiate(settings);
+    if settings.device_id.is_some() {
+        return result;
+    }
+    if (settings.sample_rate.is_some() || settings.buffer_frames.is_some())
+        && result.as_ref().is_err_and(unavailable)
+    {
+        let mut defaults = settings.clone();
+        defaults.sample_rate = None;
+        defaults.buffer_frames = None;
+        result = negotiate(&defaults);
+    }
+    allow_silent(result)
+}
+
+#[cfg(target_os = "linux")]
+fn allow_silent(result: Result<OutputNegotiation, IoError>) -> Result<OutputNegotiation, IoError> {
+    match result {
+        Ok(OutputNegotiation {
+            device: Device::Native(device),
+            config,
+        }) => Ok(OutputNegotiation {
+            device: Device::Automatic(device),
+            config,
+        }),
+        Err(IoError::AudioDeviceUnavailable(_)) => Ok(Output::negotiate_silent()),
+        Err(error) if unavailable(&error) => Ok(Output::negotiate_silent()),
         other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Output {
+    /// Keep a transport clock if a previously selected device is missing. Only
+    /// retry the same device. Explicit connection requests still report errors.
+    pub fn negotiate_resume(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+        if settings.device_id.is_some() {
+            allow_silent(Self::negotiate(settings))
+        } else {
+            Self::negotiate_playback(settings)
+        }
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-fn only_a_missing_automatic_output_gets_a_silent_clock() {
+fn f0038_automatic_playback_can_run_without_a_usable_pcm_configuration() {
     let automatic = OutputSettings::default();
-    let negotiation = fallback(&automatic, Err(IoError::NoDefaultOutput)).unwrap();
+    let negotiation = playback(&automatic, |_| Err(IoError::NoDefaultOutput)).unwrap();
     assert!(negotiation.config().is_silent());
 
     let explicit = OutputSettings {
@@ -89,11 +170,13 @@ fn only_a_missing_automatic_output_gets_a_silent_clock() {
         ..OutputSettings::default()
     };
     assert!(matches!(
-        fallback(&explicit, Err(IoError::NoDefaultOutput)),
+        playback(&explicit, |_| Err(IoError::NoDefaultOutput)),
         Err(IoError::NoDefaultOutput)
     ));
+    let unsupported = playback(&automatic, |_| Err(IoError::UnsupportedOutputConfig)).unwrap();
+    assert!(unsupported.config().is_silent());
     assert!(matches!(
-        fallback(&automatic, Err(IoError::UnsupportedOutputConfig)),
+        playback(&explicit, |_| Err(IoError::UnsupportedOutputConfig)),
         Err(IoError::UnsupportedOutputConfig)
     ));
     assert!(matches!(
@@ -103,4 +186,60 @@ fn only_a_missing_automatic_output_gets_a_silent_clock() {
         }),
         Err(IoError::ZeroSetting { .. })
     ));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn f0038_default_format_retry_preserves_routes_and_never_hides_invalid_settings() {
+    let settings = OutputSettings {
+        sample_rate: Some(96_000),
+        buffer_frames: Some(64),
+        pair: ChannelPair { left: 2, right: 2 },
+        cue_pair: Some(ChannelPair::default()),
+        ..Default::default()
+    };
+    let mut attempts = Vec::new();
+    let output = playback(&settings, |request| {
+        attempts.push(request.clone());
+        Err(backend_error(
+            "get default configuration",
+            "mock PCM unavailable",
+        ))
+    })
+    .unwrap();
+    assert!(output.config().is_silent());
+    assert_eq!(
+        attempts,
+        [
+            settings.clone(),
+            OutputSettings {
+                sample_rate: None,
+                buffer_frames: None,
+                ..settings.clone()
+            }
+        ]
+    );
+    assert!(matches!(
+        playback(&settings, |_| Err(IoError::OverlappingCue)),
+        Err(IoError::OverlappingCue)
+    ));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn f0038_failed_formats_only_return_the_graph_before_callback_handoff() {
+    use crate::cpal_startup::try_layouts;
+    let error = || backend_error("open output", "no virtual PCM");
+    let mut attempts = vec![];
+    let failed: Result<(), _> = try_layouts(&[4, 2], 17, |width, _, graph| {
+        attempts.push(width);
+        Err((error(), Some(graph)))
+    });
+    assert_eq!(attempts, [4, 2]);
+    assert_eq!(failed.unwrap_err().1, Some(17));
+    let failed: Result<(), _> = try_layouts(&[4, 2], 17, |width, _, _| {
+        assert_eq!(width, 4);
+        Err((error(), None))
+    });
+    assert!(failed.unwrap_err().1.is_none());
 }

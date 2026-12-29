@@ -16,7 +16,9 @@ use ndms_plugins::{
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, TrackId};
 
-use super::{BinarySelection, Card, DeviceEditorEdit, HostedApproval, read_hosted_state};
+use super::{
+    BinarySelection, Card, DeviceEditorEdit, HostedApproval, HostedProcessing, read_hosted_state,
+};
 use crate::{
     midi_monitor::hosted,
     playback::{hosted_loading, installed_worker as worker, same_binary},
@@ -51,9 +53,10 @@ pub(super) struct PluginInspector {
     #[cfg(target_os = "macos")]
     catalog: Option<Result<Vec<PluginDescriptor>, String>>,
     editor: Option<ActiveEditor>,
+    parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
     pub(super) focus: Option<super::HostedFocus>,
-    approval: Option<(HostedApproval, bool)>,
+    approval: Option<(HostedApproval, HostedProcessing)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
     pub(super) rack_approved: HashMap<DeviceId, Option<ApprovedBinary>>,
     pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
@@ -179,6 +182,10 @@ enum HostEvent {
 
 impl ActiveEditor {
     fn midi_enabled(&self) -> bool {
+        self.target.track != TrackId::MASTER && self.parameters_enabled()
+    }
+
+    fn parameters_enabled(&self) -> bool {
         matches!(self.target.saved, SavedState::Insert(_))
             && self.capture.is_none()
             && self.mcp.is_none()
@@ -189,11 +196,6 @@ impl ActiveEditor {
                     | Phase::ParametersOpen
                     | Phase::ParametersClosed
             )
-    }
-
-    fn midi_surface(&self) -> Option<hosted::Surface<'_>> {
-        self.midi_enabled().then_some(())?;
-        self.parameters.midi_surface(self.target.midi_device())
     }
 
     fn show_settings(
@@ -281,7 +283,9 @@ impl ActiveEditor {
 }
 
 impl super::DeviceEditor {
-    pub(crate) fn set_plugin_picture_preference(&mut self, enabled: bool) {
+    pub(crate) fn set_plugin_preferences(&mut self, settings: &crate::settings::Settings) {
+        self.plugins.binaries.store = Arc::clone(&settings.plugin_catalog);
+        let enabled = settings.current.save_plugin_card_pictures;
         if self.plugins.save_card_pictures
             && !enabled
             && let Some(editor) = &self.plugins.editor
@@ -298,12 +302,21 @@ impl super::DeviceEditor {
         &self,
         session: &ProjectSession,
     ) -> Option<hosted::Surface<'_>> {
+        self.hosted_automation_surface(session)
+            .filter(|surface| surface.device.track != TrackId::MASTER)
+    }
+
+    pub(crate) fn hosted_automation_surface(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<hosted::Surface<'_>> {
         let editor = self.plugins.editor.as_ref()?;
         editor
             .target
             .matches(session, &self.plugins.binaries, &self.plugins.rack_approved)
             .then_some(())?;
-        editor.midi_surface()
+        editor.parameters_enabled().then_some(())?;
+        editor.parameters.midi_surface(editor.target.midi_device())
     }
 
     pub(crate) fn stage_hosted_midi(
@@ -507,7 +520,7 @@ impl PluginInspector {
         }
     }
 
-    pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, bool)> {
+    pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, HostedProcessing)> {
         self.approval.take().filter(|(approval, _)| {
             same_binary(
                 approval.binary.as_ref(),
@@ -562,6 +575,38 @@ impl PluginInspector {
             && self.queue_editor(session, track, device, plugin, true)
     }
 
+    pub(super) fn show_master_parameters(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        card: Card<'_>,
+    ) {
+        let Some(plugin) = plugin_id(card) else {
+            return;
+        };
+        if self.effect_approval(plugin).is_none() {
+            return;
+        }
+        self.show_editor_notice(ui, card.id);
+        if self.show_load_failure(ui, session, card.id) {
+            return;
+        }
+        if self.editor.is_some() {
+            let mut view = ViewState::load(ui);
+            view.full = true;
+            self.show_editor_controls(ui, session, card.id, plugin, view);
+        } else if ui
+            .add_enabled(
+                self.pending_open.is_none(),
+                egui::Button::new("Load plug-in parameters"),
+            )
+            .clicked()
+            && self.queue_editor(session, TrackId::MASTER, card.id, plugin, false)
+        {
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn queue_editor(
         &mut self,
         session: &ProjectSession,
@@ -573,7 +618,7 @@ impl PluginInspector {
         if self.editor.is_some() || self.pending_open.is_some() {
             return false;
         }
-        let Some((index, value)) = session.hosted_device(track, device, plugin) else {
+        let Some((index, value)) = super::parameter_device(session, track, device, plugin) else {
             return false;
         };
         let card = Card {
@@ -927,16 +972,15 @@ impl PluginInspector {
         session: &ProjectSession,
         track: TrackId,
         index: usize,
+        visibility: &crate::settings::plugin_visibility::Visibility,
         commands: &mut Vec<Command>,
     ) {
-        self.binaries.catalog(ui, session, track, index, commands);
+        self.binaries
+            .catalog(ui, session, track, index, visibility, commands);
         #[cfg(target_os = "macos")]
-        ui.collapsing("Audio Units", |ui| {
+        ui.collapsing("Apple Lowpass (Audio Unit)", |ui| {
             if ui
-                .add_enabled(
-                    self.scan.is_none(),
-                    egui::Button::new("Scan approved Audio Unit"),
-                )
+                .add_enabled(self.scan.is_none(), egui::Button::new("Scan Apple Lowpass"))
                 .clicked()
             {
                 self.scan_requested = true;
@@ -947,6 +991,9 @@ impl PluginInspector {
             }
             match &self.catalog {
                 Some(Ok(items)) => {
+                    if !visibility.enabled(APPROVED) {
+                        return;
+                    }
                     if let Some(plugin) = items.iter().find(|plugin| plugin.id == APPROVED) {
                         if ui.button(format!("Add {}", plugin.name)).clicked() {
                             commands.push(Command::InsertNamedHostedPlugin {
@@ -975,6 +1022,7 @@ impl PluginInspector {
         track: TrackId,
         card: Card<'_>,
         modular_small: Option<bool>,
+        commands: &mut Vec<Command>,
     ) {
         let Some(plugin) = plugin_id(card) else {
             return;
@@ -1010,8 +1058,15 @@ impl PluginInspector {
                 .or_else(|| info.map(hosted_loading::CardFacts::from));
             card::info(ui, plugin, descriptor, facts);
             let info_bottom = backdrop.as_ref().map(|picture| picture.bottom(ui));
-            full_picture_bottom = info_bottom
-                .filter(|_| modular_small.map_or_else(|| ViewState::load(ui).full, |small| !small));
+            let full = modular_small.map_or_else(|| ViewState::load(ui).full, |small| !small);
+            full_picture_bottom = info_bottom.filter(|_| full);
+            if card.stage == DeviceKind::Audio
+                && matches!(plugin, PluginId::Vst2(_) | PluginId::Vst3(_))
+            {
+                let supported =
+                    descriptor.is_some_and(|item| !item.instrument && item.sidechain.is_some());
+                super::sidechain::hosted(ui, session, track, card, supported, full, commands);
+            }
             if plugin.binary_format().is_some() && binary.is_none() {
                 ui.label(theme::secondary(
                     "Plug-in unavailable. Saved state is retained.",
@@ -1030,36 +1085,45 @@ impl PluginInspector {
                 self.binaries.choose_for_device(ui, session, track, plugin);
                 return;
             }
-            if self.processing_allowed(session, card) {
+            let processing = if self.processing_allowed(session, card) {
                 ui.label(theme::secondary(
                     "Processing allowed for this project session.",
                 ));
+                ui.button("Revoke processing approval")
+                    .clicked()
+                    .then_some(HostedProcessing::Revoke)
             } else {
-                let enable = card.value["bypassed"] == true
+                ui.label(theme::secondary(if card.stage == DeviceKind::Instrument {
+                    "Without approval, this instrument stays silent."
+                } else {
+                    "Without approval, audio passes through this effect."
+                }));
+                if card.value["bypassed"] == true
                     && ui.button("Allow and enable this plug-in")
                         .on_hover_text("Allow audio processing for this device in this project session and turn off bypass.")
-                        .clicked();
-                if enable
-                    || ui
-                        .button(if plugin == APPROVED {
-                            "Allow Apple Lowpass processing"
-                        } else {
-                            "Allow this plug-in to process audio"
-                        })
                         .clicked()
                 {
-                    self.approval = Some((
-                        HostedApproval {
-                            stamp: session.stamp(),
-                            track,
-                            device: card.id,
-                            plugin_id: plugin,
-                            binary: binary.clone(),
-                        },
-                        enable,
-                    ));
-                    ui.ctx().request_repaint();
+                    Some(HostedProcessing::AllowAndEnable)
+                } else {
+                    ui.button(if plugin == APPROVED {
+                        "Allow Apple Lowpass processing"
+                    } else {
+                        "Allow this plug-in to process audio"
+                    }).clicked().then_some(HostedProcessing::Allow)
                 }
+            };
+            if let Some(processing) = processing {
+                self.approval = Some((
+                    HostedApproval {
+                        stamp: session.stamp(),
+                        track,
+                        device: card.id,
+                        plugin_id: plugin,
+                        binary: binary.clone(),
+                    },
+                    processing,
+                ));
+                ui.ctx().request_repaint();
             }
             self.show_editor_notice(ui, card.id);
             if let Some(status) = self.playback_loads.get(&(track, card.id)) {
@@ -1067,8 +1131,11 @@ impl PluginInspector {
                     self.playback_load_action = Some((session.stamp(), track, card.id, action));
                     ui.ctx().request_repaint();
                 }
+                if matches!(status, hosted_loading::Status::Failed(_)) {
+                    self.binaries.choose_for_device(ui, session, track, plugin);
+                }
                 // Keep an already-open editor's controls accessible while playback prepares.
-                if current.is_none() {
+                if current.is_none() && !matches!(status, hosted_loading::Status::Ready) {
                     return;
                 }
             }
@@ -1352,6 +1419,9 @@ pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
     {
         return None;
     }
+    if !plugin.supports_role(card.stage == DeviceKind::Instrument) {
+        return None;
+    }
     match card.stage {
         DeviceKind::Audio if card.value["builtinKind"].as_i64() == Some(-1) => Some(plugin),
         DeviceKind::Instrument
@@ -1416,12 +1486,12 @@ impl Target {
     fn current_state(&self, session: &ProjectSession) -> Option<SavedState> {
         match self.saved {
             SavedState::Insert(_) => {
-                let (_, value) = session.hosted_device(self.track, self.device, self.plugin)?;
+                let (_, value) =
+                    super::parameter_device(session, self.track, self.device, self.plugin)?;
                 Some(SavedState::Insert(state_reference(value).ok()?))
             }
             SavedState::Rack { rack, .. } => {
-                let leaf =
-                    session.hosted_rack_effect(self.track, rack, self.device, self.plugin)?;
+                let leaf = session.hosted_rack_child(self.track, rack, self.device, self.plugin)?;
                 Some(SavedState::Rack {
                     rack,
                     bytes: leaf.state,
@@ -1569,14 +1639,19 @@ fn start_editor(
 }
 
 fn automation_parameters(session: &ProjectSession, target: &Target) -> Vec<u32> {
-    let Some(track) = session.track_index(target.track) else {
+    let manifest = session.document().manifest();
+    let owner = if target.track == TrackId::MASTER {
+        &manifest["master"]
+    } else if let Some(track) = session.track_index(target.track) {
+        &manifest["tracks"][track]
+    } else {
         return Vec::new();
     };
-    let owner = &session.document().manifest()["tracks"][track];
     let lanes = crate::song::array(&owner["automation"]).iter();
     let parameters = match target.saved {
         SavedState::Insert(_) => {
-            let Some((slot, _)) = session.hosted_device(target.track, target.device, target.plugin)
+            let Some((slot, _)) =
+                super::parameter_device(session, target.track, target.device, target.plugin)
             else {
                 return Vec::new();
             };

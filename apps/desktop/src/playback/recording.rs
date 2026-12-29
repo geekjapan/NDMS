@@ -76,6 +76,10 @@ impl SlotCountIn {
 }
 
 impl Playback {
+    pub(crate) fn recording_preview_control(&mut self) -> Option<&mut ndms_realtime::Control> {
+        Some(self.output.as_mut()?.control())
+    }
+
     pub(crate) fn live_recording_document(
         session: &ndms_session::ProjectSession,
     ) -> Result<Cow<'_, ProjectDocument>, String> {
@@ -519,6 +523,7 @@ impl Playback {
         self.reserve_recording_boundary(
             session,
             plan,
+            &[(plan.track_index, plan.scene)],
             !immediate && plan.start_frame > plan.capture_frame,
         )?;
         Ok(true)
@@ -528,6 +533,7 @@ impl Playback {
         &mut self,
         session: &ndms_session::ProjectSession,
         plan: ndms_session::SessionTakePlan,
+        slots: &[(usize, usize)],
         quantized: bool,
     ) -> Result<ndms_realtime::SessionRequestId, String> {
         let snapshot = self
@@ -542,10 +548,9 @@ impl Playback {
             .as_mut()
             .expect("clock has output")
             .control()
-            .queue_recording_boundary(
+            .queue_recording_boundaries(
                 snapshot.stamp,
-                plan.track_index,
-                plan.scene,
+                slots,
                 quantized.then_some(plan.start_frame),
             )
             .map_err(|error| error.to_string())?;
@@ -569,6 +574,15 @@ impl Playback {
         plan: ndms_session::SessionTakePlan,
         queued: ndms_session::Stamp,
     ) {
+        self.cancel_recording_boundaries(plan, queued, &[(plan.track_index, plan.scene)]);
+    }
+
+    pub(crate) fn cancel_recording_boundaries(
+        &mut self,
+        plan: ndms_session::SessionTakePlan,
+        queued: ndms_session::Stamp,
+        slots: &[(usize, usize)],
+    ) {
         if let Some(output) = &mut self.output {
             let control = output.control();
             let snapshot = control.snapshot();
@@ -579,8 +593,7 @@ impl Playback {
                 && queued.generation == plan.stamp.generation
                 && target.generation == plan.stamp.generation
                 && (queued.revision..=plan.stamp.revision).contains(&target.revision)
-                && let Ok(request) =
-                    control.cancel_slot_if_pending(target, plan.track_index, plan.scene)
+                && let Ok(request) = control.cancel_recording_boundaries(target, slots)
             {
                 self.studio_requests
                     .insert(request, Some(super::StudioRequest::RecordingBoundary));
