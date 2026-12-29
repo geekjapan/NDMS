@@ -1804,7 +1804,7 @@ impl Arrangement {
                         clip,
                         song,
                         &outline,
-                        &rows,
+                        rows,
                         assets,
                         session,
                         &mut result,
@@ -1890,7 +1890,7 @@ impl Arrangement {
                     y..=y + rows.clip_height(index),
                 ));
                 lane.max.y = top + rows.top(index + 1);
-                self.row_resize_handles(ui, (header, lane), track, song, &outline, top, pinned);
+                self.row_resize_handles(ui, (header, lane), track, song, &outline, (top, pinned));
             }
             if pinned {
                 return;
@@ -1906,7 +1906,7 @@ impl Arrangement {
                     },
                     move_drag::Lanes {
                         outline: &outline,
-                        rows: &rows,
+                        rows,
                         top,
                         canvas,
                         last,
@@ -3069,11 +3069,13 @@ impl Arrangement {
         if large {
             levels.sends(
                 &mut mix_ui,
-                Rect::from_min_max(
-                    pos2(rect.left() + 12.0, below + 6.0),
-                    pos2(content_right, content_bottom),
+                (
+                    Rect::from_min_max(
+                        pos2(rect.left() + 12.0, below + 6.0),
+                        pos2(content_right, content_bottom),
+                    ),
+                    rect.height(),
                 ),
-                rect.height(),
                 session,
                 track,
                 route,

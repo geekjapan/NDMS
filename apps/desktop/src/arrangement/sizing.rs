@@ -513,8 +513,7 @@ impl Arrangement {
         track: &Track,
         song: &Song,
         outline: &Outline,
-        row_top: f32,
-        pinned: bool,
+        (row_top, pinned): (f32, bool),
     ) {
         if self.sizing.slim(track.id) {
             return;

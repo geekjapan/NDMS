@@ -124,8 +124,7 @@ impl<'a> HeaderMix<'a> {
     pub(super) fn sends(
         &self,
         ui: &mut Ui,
-        area: Rect,
-        row_height: f32,
+        (area, row_height): (Rect, f32),
         session: &ProjectSession,
         track: &Track,
         route: &Value,
