@@ -2186,7 +2186,10 @@ impl Desktop {
             id,
             ViewportBuilder::default()
                 .with_title(tr("Mixer · NDMS"))
-                .with_inner_size([720.0, (heights.natural + chrome).max(460.)])
+                .with_inner_size([
+                    mixer::window_width(ctx, id),
+                    (heights.natural + chrome).max(460.),
+                ])
                 .with_min_inner_size([440.0, heights.minimum + chrome]),
             |ctx, class| {
                 let floating = class == ViewportClass::Immediate

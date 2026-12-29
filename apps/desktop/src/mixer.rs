@@ -32,7 +32,7 @@ pub(crate) use numeric::parse_parameter_quantity;
 mod stereo_map;
 mod track_faders;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum MixerView {
     #[default]
     Strips,
@@ -41,8 +41,13 @@ enum MixerView {
 
 const VIEW: &str = "mixer-view";
 
+pub(crate) fn routes_id() -> Id {
+    Id::new("mixer-midi-routes-visible")
+}
+
 pub(crate) fn map_selected(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<MixerView>(Id::new(VIEW))) == Some(MixerView::StereoMap)
+    ctx.data_mut(|data| data.get_persisted::<MixerView>(Id::new(VIEW)))
+        == Some(MixerView::StereoMap)
 }
 
 pub(crate) use cue::{Output as CueOutput, track_key as cue_key};
@@ -63,7 +68,7 @@ pub(crate) fn view_selector(ui: &mut Ui) {
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
         });
         if project_focus(ui, response).clicked() {
-            ui.data_mut(|data| data.insert_temp(Id::new(VIEW), view));
+            ui.data_mut(|data| data.insert_persisted(Id::new(VIEW), view));
         }
     }
 }
@@ -137,6 +142,33 @@ const STRIP_MIN: f32 = 180.;
 
 fn height_id(host: egui::ViewportId) -> Id {
     Id::new(("mixer-content-height", host))
+}
+
+const STRIPS_WIDTH: &str = "mixer-strips-width";
+const ROUTES_WIDTH: f32 = 280.;
+
+pub(crate) fn window_width(ctx: &egui::Context, host: egui::ViewportId) -> f32 {
+    let (width, routes) = ctx.data_mut(|data| {
+        (
+            data.get_temp::<f32>(Id::new(STRIPS_WIDTH)).unwrap_or(720.),
+            data.get_persisted::<bool>(routes_id()).unwrap_or_default(),
+        )
+    });
+    let limit = ctx.input(|input| {
+        input
+            .raw
+            .viewports
+            .get(&host)
+            .and_then(|info| info.monitor_size)
+            .or(input.viewport().monitor_size)
+            .map_or(f32::INFINITY, |size| size.x.max(560.))
+    });
+    let extra = if routes {
+        ROUTES_WIDTH + ctx.style().spacing.item_spacing.x
+    } else {
+        0.
+    };
+    (width.max(560.) + extra).ceil().min(limit)
 }
 
 pub(crate) fn heights(ctx: &egui::Context, host: egui::ViewportId) -> Heights {
@@ -325,7 +357,21 @@ pub(crate) fn show_with_stereo(
                 }
                 let offset_id = Id::new("mixer-track-scroll-offset");
                 let previous = ui.data(|data| data.get_temp::<(u64, Id, f32)>(offset_id));
+                let follow_id = Id::new("mixer-follow-selection");
+                let target = (
+                    stamp.generation,
+                    selected,
+                    selected_strip,
+                    layout,
+                    track_width,
+                );
+                let reveal = ui.data_mut(|data| {
+                    let previous = data.get_temp(follow_id);
+                    data.insert_temp(follow_id, target);
+                    previous != Some(target)
+                });
                 let mut scroll = egui::ScrollArea::both()
+                    .animated(false)
                     .id_salt("mixer-tracks")
                     .max_height(track_height)
                     .auto_shrink([false, true]);
@@ -366,9 +412,29 @@ pub(crate) fn show_with_stereo(
                                     input,
                                 );
                             });
-                            strips.push(card.response.rect);
+                            let rect = card.response.rect;
+                            if reveal && selected_strip == Some(track.id) {
+                                ui.scroll_to_rect(rect, None);
+                            }
+                            strips.push(rect);
                         }
                     });
+                    if !map {
+                        let span = strips
+                            .first()
+                            .zip(strips.last())
+                            .map_or(0., |(first, last)| last.right() - first.left());
+                        let width = span + output_room + 26.;
+                        let key = Id::new(STRIPS_WIDTH);
+                        let changed = ui.data_mut(|data| {
+                            let old = data.get_temp::<f32>(key);
+                            data.insert_temp(key, width);
+                            old != Some(width)
+                        });
+                        if changed {
+                            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    }
                     folds::bands(ui, &outline, song, &groups, &strips, top, tint);
                     input.strips.core += bands_height;
                     input.strips.full += bands_height;
@@ -448,11 +514,11 @@ pub(crate) fn show_with_stereo(
             ui.horizontal_top(|ui| show_strips(ui, input));
         }
     };
-    let routes_id = Id::new("mixer-midi-routes-visible");
+    let routes_id = routes_id();
     let mut show_routes =
         ui.data_mut(|data| data.get_persisted::<bool>(routes_id).unwrap_or_default());
     if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {
-        let routes_width = 280.0;
+        let routes_width = ROUTES_WIDTH;
         let strips_width = ui.available_width() - routes_width - ui.spacing().item_spacing.x;
         let height = track_height + if map { 2. * MAP_MARGIN } else { 0. };
         ui.horizontal_top(|ui| {
@@ -596,6 +662,7 @@ fn strip(
             egui::Margin::symmetric(9, 7)
         });
     let mut optional = 0.;
+    let mut fold_hovered = false;
     let strip = frame.show(ui, |ui| {
         ui.vertical(|ui| {
             ui.set_width(layout.content_width());
@@ -614,7 +681,12 @@ fn strip(
                 );
                 let mut title_width = if compact { 53.0 } else { 80.0 };
                 if track.kind == "Group" {
+                    let start = ui.cursor().left_top();
                     title_width -= group.button(ui, track, input);
+                    fold_hovered = ui.rect_contains_pointer(Rect::from_min_max(
+                        start,
+                        ui.cursor().left_bottom(),
+                    ));
                 }
                 if group_links.linked(track.id) {
                     group_link::linked_mark(ui, &track.title);
@@ -784,7 +856,16 @@ fn strip(
             }
         });
     });
-    let height = strip.response.rect.height();
+    let rect = strip.response.rect;
+    if !selected
+        && ui.is_enabled()
+        && ui.rect_contains_pointer(rect)
+        && ui.input(|i| i.pointer.primary_pressed())
+        && !fold_hovered
+    {
+        input.selection = Some(MixerSelection::Track(track.id));
+    }
+    let height = rect.height();
     input.strips.core = input.strips.core.max((height - optional).ceil());
     input.strips.full = input.strips.full.max(height.ceil());
     device_drop::drop_on(

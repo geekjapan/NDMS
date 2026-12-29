@@ -2360,3 +2360,53 @@ fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrollin
         .collect::<Vec<_>>();
     assert_eq!(pages.len(), 4, "{pages:?}");
 }
+
+#[test]
+fn f0383_floating_strips_refit_on_folds_and_share_the_arrangement() {
+    let mut ui = DesktopWindows::new();
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39, "tracks": [
+                {"name":"One","type":0,"groupId":1},
+                {"name":"Kit","type":3},
+                {"name":"Two","type":0,"groupId":1},
+                {"name":"Three","type":0,"groupId":1},
+                {"name":"Room","type":2,"returnIndex":0}
+            ]
+        }))
+        .unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    ui.idle(ROOT);
+    ui.click(ROOT, "Pop out");
+    let id = mixer_id();
+    ui.idle(id);
+    let width = |ui: &DesktopWindows| ui.root.viewport_output[&id].builder.inner_size.unwrap().x;
+    let expanded = width(&ui);
+    ui.click(id, "Collapse Kit");
+    ui.idle(ROOT);
+    control(&ui.root, "Expand Kit in Arrangement");
+    ui.inspect(id, |out| {
+        control(out, "Group · Kit +3");
+        control(out, "Mixer · Room");
+    });
+    let collapsed = width(&ui);
+    assert!(expanded > collapsed, "{expanded} vs {collapsed}");
+    ui.click(ROOT, "Expand Kit in Arrangement");
+    ui.idle(id);
+    assert_eq!(width(&ui), expanded);
+    ui.click(id, "Compact");
+    ui.idle(id);
+    assert!(width(&ui) < expanded);
+    ui.click(id, "Mixer · Two");
+    assert_eq!(
+        ui.app.workspace.as_ref().unwrap().selected_track(),
+        ui.app.workspace.as_ref().unwrap().session.track_id(2)
+    );
+    ui.control(id, "Dock mixer", AccessAction::Click, None);
+    ui.idle(ROOT);
+    assert_eq!(
+        control(&ui.root, "Compact").1.toggled(),
+        Some(Toggled::True)
+    );
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}

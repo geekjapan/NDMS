@@ -485,3 +485,47 @@ fn f0383_hidden_peaks_latch_per_group_and_clear_on_click_or_expansion() {
         "Reset hidden clipping in Inner"
     ));
 }
+
+#[test]
+fn f0383_reveals_the_picked_strip_without_chasing_manual_scrolling() {
+    let mut dock = Dock::new(scattered(), vec2(890., 880.));
+    dock.app.browser_visible = false;
+    dock.app.show_inspector = false;
+    dock.frame(vec![]);
+    let lead = dock.session().track_id(0).unwrap();
+    let room = dock.session().track_id(5).unwrap();
+    dock.app
+        .dispatch(crate::Action::SelectTrack(room), &dock.ctx);
+    dock.frame(vec![]);
+    let frame = dock.frame(vec![]);
+    assert!(track_card(&frame).contains(point(&frame, "Mixer · Room")));
+    assert!(point(&frame, "Mixer · Room").x < point(&frame, "Master gain").x);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(1800., 0.),
+        modifiers: egui::Modifiers::NONE,
+    };
+    dock.frame(vec![
+        egui::Event::PointerMoved(point(&frame, "Mixer · Echo")),
+        wheel,
+    ]);
+    for _ in 0..10 {
+        dock.frame(vec![]);
+    }
+    let frame = dock.frame(vec![]);
+    assert!(point(&frame, "Mixer · Outer").x > 0.);
+    assert_eq!(
+        dock.app.workspace.as_ref().unwrap().selected_track(),
+        Some(room)
+    );
+    let at = point(&frame, "Mute Lead");
+    pointer_click(&mut dock, at);
+    assert_eq!(
+        dock.app.workspace.as_ref().unwrap().selected_track(),
+        Some(lead)
+    );
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["mute"],
+        true
+    );
+}
