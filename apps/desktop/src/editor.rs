@@ -534,6 +534,7 @@ impl Editor {
                 matches!(
                     command,
                     Command::EditPatternRows { .. }
+                        | Command::SetSessionSlotLength { .. }
                         | Command::SetPianoFold { .. }
                         | Command::SetTrackArticulationMap { .. }
                         | Command::SetTrackMidiOffset { .. }
@@ -1904,7 +1905,8 @@ impl Editor {
             );
             seek_response |= ui.interact(ruler, grid_id.with("ruler"), Sense::CLICK | Sense::DRAG);
         }
-        let scrubbing = timeline.is_some()
+        let ruler_enabled = timeline.is_some() || target.session_slot.is_some();
+        let scrubbing = ruler_enabled
             && can_resize
             && !previewing
             && response.enabled()
@@ -1927,7 +1929,7 @@ impl Editor {
                 );
             }
         }
-        if timeline.is_some() && !previewing {
+        if ruler_enabled && !previewing {
             self.paint_ruler_edges(&painter, clips, grid);
         }
         if strip > 0.0 {
