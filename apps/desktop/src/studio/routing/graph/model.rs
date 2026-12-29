@@ -520,7 +520,7 @@ impl Graph {
         }
     }
 
-    fn is_instrument(session: &ProjectSession, node: NodeId, track: TrackId) -> bool {
+    pub(super) fn is_instrument(session: &ProjectSession, node: NodeId, track: TrackId) -> bool {
         matches!(node, NodeId::Device(id) if session.device_id(track, DeviceKind::Instrument, 0) == Some(id))
     }
 }
@@ -550,7 +550,7 @@ fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (TrackId, u8)> +
     })
 }
 
-fn midi_sources(session: &ProjectSession, strip: &Strip<'_>) -> Option<Vec<TrackId>> {
+pub(super) fn midi_sources(session: &ProjectSession, strip: &Strip<'_>) -> Option<Vec<TrackId>> {
     let node = strip.data;
     if node["midiFromTracks"].is_null() {
         return Some(
