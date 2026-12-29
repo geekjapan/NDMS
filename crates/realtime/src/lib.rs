@@ -2511,6 +2511,8 @@ impl AudioEndpoint {
                             .map_or(current.stamp, |intent| intent.stamp);
                         graph.external_routes_from = current.external_routes_from;
                         graph.notes_from = current.notes_from;
+                        // Another attach is refused between this event and the stored outcome.
+                        graph.renderer.continue_loops_from(&mut current.renderer);
                         self.session.event(
                             graph.stamp,
                             SessionEventKind::GraphReplaced {
@@ -2521,7 +2523,6 @@ impl AudioEndpoint {
                         graph
                             .renderer
                             .continue_click_sounds_from(&mut current.renderer);
-                        graph.renderer.continue_loops_from(&mut current.renderer);
                         self.custom_fades_pending = true;
                         slot.fill_from_iter(self.active.replace(graph).map(Retired::Graph));
                         self.active
