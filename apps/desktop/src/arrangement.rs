@@ -47,7 +47,9 @@ mod loop_brace;
 mod loop_outline;
 mod meter_track;
 mod modular;
+mod pitch_scale;
 pub(crate) use modular::ModularHeaders;
+use pitch_scale::PitchScale;
 mod sections;
 mod selection;
 pub(crate) use sections::ArrangementCommand;
@@ -67,7 +69,7 @@ use add_track::{AddTrack, TrackMenu};
 const HEADER: f32 = 204.0;
 const OVERVIEW: f32 = 31.0;
 const RULER: f32 = 28.0;
-const ROW: f32 = 72.0;
+const ROW: f32 = 54.0;
 const MIN_ZOOM: f64 = 6.0;
 const MAX_ZOOM: f64 = 524_288.0;
 
@@ -120,6 +122,7 @@ struct ClipBody<'a> {
     start_beat: f64,
     selected: bool,
     response: Option<&'a egui::Response>,
+    pitches: Option<PitchScale>,
     adsr_edit: Option<(
         audio_view::AdsrInteraction,
         Option<audio_tools::RetainedTime>,
@@ -1509,6 +1512,7 @@ impl Arrangement {
         let mut outline = Outline::new(session, song);
         outline.apply_folds(song, &self.folded_groups);
         self.takes.sync(session, ui);
+        self.sizing.follow(song);
         let rows = Rows::new(&self.sizing, &outline, song, |track| {
             self.takes.height(session, track)
         });
@@ -1732,6 +1736,10 @@ impl Arrangement {
                             self.snap_beat(song, scale.beat(pointer.x.max(origin))),
                         ));
                     }
+                    let take = recording
+                        .iter()
+                        .find(|take| take.track == track.id && take.scene.is_none());
+                    let pitches = PitchScale::of_track(&track.clips, take);
                     for (clip_index, clip) in track.clips.iter().enumerate() {
                         self.clip(
                             ui,
@@ -1745,6 +1753,7 @@ impl Arrangement {
                             clip_index,
                             track,
                             clip,
+                            pitches,
                             song,
                             &outline,
                             &rows,
@@ -1757,10 +1766,7 @@ impl Arrangement {
                             track_menu.language,
                         );
                     }
-                    if let Some(take) = recording
-                        .iter()
-                        .find(|take| take.track == track.id && take.scene.is_none())
-                    {
+                    if let Some(take) = take {
                         let left = scale.x(take.start);
                         let rect = clip_rect(
                             left,
@@ -1788,7 +1794,15 @@ impl Arrangement {
                         }
                         let color = track_color(track.color);
                         painter.rect_filled(rect, 2.0, color.gamma_multiply(0.24));
-                        take.paint_miniature(&painter, rect, color, |beat| scale.x(beat));
+                        let area = waveform_rect(rect);
+                        if let Some(pitches) = pitches.filter(|_| area.is_positive()) {
+                            take.paint_notes(
+                                &painter.with_clip_rect(area.intersect(lane)),
+                                color,
+                                |beat| scale.x(beat),
+                                |pitch| pitches.place(area, pitch),
+                            );
+                        }
                     }
                     if let Some(pending) =
                         placeholder.as_ref().filter(|p| p.track == Some(track.id))
@@ -2616,7 +2630,7 @@ impl Arrangement {
             || crate::song::array(&route["automation"])
                 .iter()
                 .any(|lane| !crate::song::array(&lane["points"]).is_empty());
-        let picker = Rect::from_min_max(
+        let mut picker = Rect::from_min_max(
             rect.min
                 + if compact {
                     vec2(6., 24.)
@@ -2644,10 +2658,10 @@ impl Arrangement {
             let button = Rect::from_min_size(rect.min + offset, size);
             self.lane_switch(ui, key, button, session, &track.title);
         }
-        let show_picker = !frozen
-            && picker.width() >= 44.
-            && picker.height() >= 20.
-            && self.automation.shows(self.automation_mode, key);
+        let lane_shown = !frozen && self.automation.shows(self.automation_mode, key);
+        let mut show_picker = lane_shown && picker.width() >= 44. && picker.height() >= 20.;
+        // A row this low has one line, which the name and the lane's target share.
+        let one_line = lane_shown && picker.height() < 20.;
         let title_y = if !compact {
             23.
         } else if frozen {
@@ -2704,7 +2718,7 @@ impl Arrangement {
         };
         let link_size = if compact { 36.0 } else { 45.0 };
         let link_rightmost = target.right() - link_size - 3.0;
-        let link_left = if show_picker {
+        let link_left = if show_picker || one_line {
             link_rightmost
         } else {
             (rect.left() + 84.0).min(link_rightmost)
@@ -2754,6 +2768,17 @@ impl Arrangement {
             crate::mixer::group_link::linked_mark(&mut badge, &track.title);
             name_x += 18.;
         }
+        if one_line {
+            let width = (title_right - name_x - 34.0).clamp(36.0, 110.0);
+            let left = title_right - 3.0 - width;
+            if left >= name_x - 3.0 {
+                let center = rect.top() + title_y;
+                picker =
+                    Rect::from_x_y_ranges(left..=title_right - 3.0, center - 10.0..=center + 10.0);
+                title_right = left;
+                show_picker = true;
+            }
+        }
         let indent =
             (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
         title(
@@ -2788,6 +2813,9 @@ impl Arrangement {
             );
             picker_ui.spacing_mut().interact_size.y =
                 ui.spacing().interact_size.y.min(picker.height());
+            if one_line {
+                picker_ui.spacing_mut().button_padding.y = 1.0;
+            }
             self.lanes.picker(
                 &mut picker_ui,
                 session,
@@ -2849,7 +2877,14 @@ impl Arrangement {
             let response = ui
                 .push_id(
                     ("group-link", track.id, stamp.generation, stamp.revision),
-                    |ui| ui.place(key, state_button("Link", linked, SOLO)),
+                    |ui| {
+                        // Wrapped onto a second line, the button would cover the row below.
+                        let spacing = ui.spacing_mut();
+                        spacing.button_padding.x = 4.0;
+                        spacing.interact_size.y = spacing.interact_size.y.min(height);
+                        let button = state_button("Link", linked, SOLO);
+                        ui.place(key, button.wrap_mode(egui::TextWrapMode::Extend))
+                    },
                 )
                 .inner
                 .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
@@ -2981,6 +3016,7 @@ impl Arrangement {
         index: usize,
         track: &Track,
         clip: &Clip,
+        pitches: Option<PitchScale>,
         song: &'a Song,
         outline: &Outline,
         rows: &Rows,
@@ -3607,6 +3643,7 @@ impl Arrangement {
                 start_beat: clip.start,
                 selected,
                 response: Some(&response),
+                pitches,
                 adsr_edit: adsr_edit.map(|edit| (edit, retained)),
             },
         );
@@ -3643,6 +3680,7 @@ impl Arrangement {
             start_beat,
             selected,
             response,
+            pitches,
             adsr_edit,
         } = body;
         let ClipTarget {
@@ -3698,7 +3736,10 @@ impl Arrangement {
         });
         let band = Rect::from_min_max(
             rect.min + vec2(1.0, 1.0),
-            pos2(rect.right() - 1.0, rect.top() + 17.0),
+            pos2(
+                rect.right() - 1.0,
+                rect.top() + if named(rect) { 15.0 } else { 3.0 },
+            ),
         );
         let painter = if let Some(joints) = &joints {
             joints.paint(&painter, body, title_fill, stroke)
@@ -3718,8 +3759,7 @@ impl Arrangement {
             );
             painter
         };
-        let compact_loop = joints.is_some() && rect.height() <= 30.;
-        if !compact_loop && self.labels.visible(self.clip_names, track, index, authored) {
+        if named(rect) && self.labels.visible(self.clip_names, track, index, authored) {
             let y = if joints.is_some() {
                 rect.top() + 11.
             } else {
@@ -3734,26 +3774,16 @@ impl Arrangement {
                 contrast_ink(title_fill),
             );
         }
-        let waveform_area = if compact_loop {
-            rect.shrink2(vec2(2., 6.))
-        } else {
-            waveform_rect(rect)
-        };
+        let waveform_area = waveform_rect(rect);
         let inner = waveform_area.intersect(lane);
         if !inner.is_positive() {
             return;
         }
         match &clip.content {
             ClipContent::Midi(notes) => {
-                let low = notes
-                    .iter()
-                    .map(|note| note.pitch)
-                    .fold(f32::INFINITY, f32::min);
-                let high = notes
-                    .iter()
-                    .map(|note| note.pitch)
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let pitch_span = (high - low).max(6.0);
+                let Some(pitches) = pitches else {
+                    return;
+                };
                 for part in occurrences(
                     loop_region,
                     length,
@@ -3770,11 +3800,11 @@ impl Arrangement {
                         let left = scale.x(origin + start).max(waveform_area.left());
                         let right = scale.x(origin + end).min(waveform_area.right());
                         if left < right {
-                            let y = inner.bottom()
-                                - (note.pitch - low + 1.0) / (pitch_span + 2.0) * inner.height();
+                            let (top, height) = pitches.place(waveform_area, note.pitch);
+                            let y = top + height / 2.0;
                             painter.line_segment(
-                                [pos2(left, y), pos2(right, y)],
-                                Stroke::new(2.0, detail),
+                                [pos2(left, y), pos2(right.max(left + 2.0), y)],
+                                Stroke::new(height, detail),
                             );
                         }
                     }
@@ -4177,19 +4207,21 @@ fn paint_session_recording(
         }
     } else {
         let rect = paint_piece(start, end);
-        let area = waveform_rect(rect).intersect(lane);
+        let area = waveform_rect(rect);
         if area.is_positive()
+            && let Some(pitches) = PitchScale::of_track(std::slice::from_ref(&clip), None)
             && let Ok(midi) = ndms_recording::unroll_midi(slot, span, length, looping)
         {
-            let painter = painter.with_clip_rect(area);
+            let painter = painter.with_clip_rect(area.intersect(lane));
             for note in crate::song::array(&midi["notes"]) {
                 let at = start + note["start"].as_f64().unwrap_or_default();
                 let length = note["length"].as_f64().unwrap_or_default();
                 let pitch = note["pitch"].as_f64().unwrap_or(60.0) as f32;
-                let y = area.bottom() - pitch.clamp(0.0, 127.0) / 127.0 * area.height();
+                let (top, height) = pitches.place(area, pitch);
+                let (left, y) = (scale.x(at), top + height / 2.0);
                 painter.line_segment(
-                    [pos2(scale.x(at), y), pos2(scale.x(at + length), y)],
-                    Stroke::new(1.5, themed(INK)),
+                    [pos2(left, y), pos2(scale.x(at + length).max(left + 2.0), y)],
+                    Stroke::new(height, themed(INK)),
                 );
             }
         }
@@ -4283,17 +4315,19 @@ fn paint_pending_audio_clip(
             },
         );
     }
-    painter.text(
-        pos2(visible.left() + 6.0, visible.top() + 5.0),
-        Align2::LEFT_TOP,
-        &pending.name,
-        egui::FontId::proportional(11.0),
-        themed(MUTED),
-    );
+    if named(clip) {
+        painter.text(
+            pos2(visible.left() + 6.0, visible.top() + 2.0),
+            Align2::LEFT_TOP,
+            &pending.name,
+            egui::FontId::proportional(11.0),
+            themed(MUTED),
+        );
+    }
 }
 
 fn clip_rect(left: f32, right: f32, top: f32, height: f32) -> Rect {
-    Rect::from_min_max(pos2(left, top + 8.0), pos2(right, top + height - 8.0))
+    Rect::from_min_max(pos2(left, top + 2.0), pos2(right, top + height - 2.0))
 }
 
 fn clip_adsr_frame(rect: Rect, length: f64) -> audio_view::AdsrFrame {
@@ -4315,7 +4349,13 @@ fn clip_adsr_frame(rect: Rect, length: f64) -> audio_view::AdsrFrame {
 }
 
 fn waveform_rect(clip: Rect) -> Rect {
-    Rect::from_min_max(clip.min + vec2(2.0, 20.0), clip.max - vec2(2.0, 3.0))
+    let top = if named(clip) { 17.0 } else { 2.0 };
+    Rect::from_min_max(clip.min + vec2(1.0, top), clip.max - vec2(1.0, 3.0))
+}
+
+/// A clip in a row of up to 34 px keeps a thin band without its name.
+fn named(clip: Rect) -> bool {
+    clip.height() > 30.0
 }
 
 fn clip_location(track: &Track, index: usize) -> Option<(ClipKind, usize)> {

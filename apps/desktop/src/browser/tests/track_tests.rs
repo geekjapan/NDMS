@@ -276,7 +276,7 @@ fn f1741_track_inspector_changes_only_the_selected_row_and_restores_height_on_re
         ui.click(label);
         let frame = ui.frame();
         assert_eq!(lane_height(&frame, "Lead"), height);
-        assert_eq!(lane_height(&frame, "Bus"), 72.);
+        assert_eq!(lane_height(&frame, "Bus"), 54.);
         assert_eq!(
             control(&frame, label).unwrap().toggled(),
             Some(egui::accesskit::Toggled::True)
@@ -295,7 +295,7 @@ fn f1741_track_inspector_changes_only_the_selected_row_and_restores_height_on_re
     reopened.click("Lead");
     let frame = reopened.frame();
     assert_eq!(lane_height(&frame, "Lead"), 128.);
-    assert_eq!(lane_height(&frame, "Bus"), 72.);
+    assert_eq!(lane_height(&frame, "Bus"), 54.);
     assert_eq!(
         control(&frame, "Large").unwrap().toggled(),
         Some(egui::accesskit::Toggled::True)

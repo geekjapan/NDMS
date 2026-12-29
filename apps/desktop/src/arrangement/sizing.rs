@@ -2,7 +2,7 @@
 // Resize gestures follow Nota ArrangementView.Sizing.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
@@ -10,7 +10,9 @@ mod persistence;
 
 const MIN_ROW: f32 = 30.0;
 const MAX_ROW: f32 = 256.0;
-const ROW_PRESETS: [f32; 3] = [MIN_ROW, 54.0, 128.0];
+const ROW_PRESETS: [f32; 3] = [MIN_ROW, ROW, 128.0];
+// Returns and Master stay low so the tracks get the room.
+pub(super) const FOOTER_ROW: f32 = MIN_ROW;
 const MIN_HEADER: f32 = 160.0;
 const MAX_HEADER: f32 = 480.0;
 const MIN_LANE: f32 = 240.0;
@@ -129,6 +131,7 @@ pub(super) struct Sizing {
     header: f32,
     master: f32,
     heights: BTreeMap<TrackId, f32>,
+    returns: BTreeSet<TrackId>,
     gesture: Option<Resize>,
     pub(super) changed: bool,
     managed: bool,
@@ -138,8 +141,9 @@ impl Default for Sizing {
     fn default() -> Self {
         Self {
             header: HEADER,
-            master: ROW,
+            master: FOOTER_ROW,
             heights: BTreeMap::new(),
+            returns: BTreeSet::new(),
             gesture: None,
             changed: false,
             managed: false,
@@ -191,8 +195,25 @@ impl Sizing {
         true
     }
 
+    pub(super) fn follow(&mut self, song: &Song) {
+        self.returns.clear();
+        let returns = song.tracks.iter().filter(|track| track.kind == "Return");
+        self.returns.extend(returns.map(|track| track.id));
+    }
+
+    fn default_height(&self, track: TrackId) -> f32 {
+        if self.returns.contains(&track) {
+            FOOTER_ROW
+        } else {
+            ROW
+        }
+    }
+
     fn height(&self, track: TrackId) -> f32 {
-        self.heights.get(&track).copied().unwrap_or(ROW)
+        self.heights
+            .get(&track)
+            .copied()
+            .unwrap_or_else(|| self.default_height(track))
     }
 
     fn set_header(&mut self, width: f32) -> bool {
@@ -205,11 +226,19 @@ impl Sizing {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn set_all_heights(&mut self, song: &Song, height: f32) {
+        self.follow(song);
+        let tracks: Vec<_> = song.tracks.iter().map(|track| track.id).collect();
+        self.set_heights(&tracks, height);
+        self.set_master_height(height);
+    }
+
     pub(super) fn set_heights(&mut self, tracks: &[TrackId], height: f32) -> bool {
         let mut changed = false;
         for &track in tracks {
             if self.height(track) != height {
-                if height == ROW {
+                if height == self.default_height(track) {
                     self.heights.remove(&track);
                 } else {
                     self.heights.insert(track, height);
@@ -266,14 +295,13 @@ impl Sizing {
         grip.max.y = grip.min.y + SEAM;
         let bottom =
             Rect::from_x_y_ranges(lane.x_range(), lane.bottom() - SEAM / 2.0..=lane.bottom());
-        for (grip, id, label, handle, direction, default) in [
+        for (grip, id, label, handle, direction) in [
             (
                 grip,
                 "arrangement-master-height",
                 "Arrangement row height for Master",
                 ResizeHandle::Master,
                 -1.,
-                ROW,
             ),
             (
                 bottom,
@@ -281,7 +309,6 @@ impl Sizing {
                 "Master lane height",
                 ResizeHandle::Lane,
                 1.,
-                MIN_ROW,
             ),
         ] {
             if !grip.is_positive() {
@@ -290,9 +317,9 @@ impl Sizing {
             let response = resize_handle(ui, grip, id, label, handle);
             let step = resize_key(ui, &response, egui::Key::ArrowUp, egui::Key::ArrowDown);
             if reset(&response) || step.is_some() {
-                if self
-                    .set_master_height(step.map_or(default, |step| self.master + direction * step))
-                {
+                if self.set_master_height(
+                    step.map_or(FOOTER_ROW, |step| self.master + direction * step),
+                ) {
                     ui.ctx().request_repaint();
                 }
             } else if response.drag_started_by(egui::PointerButton::Primary)
@@ -488,8 +515,7 @@ impl Arrangement {
             .find_map(|response| {
                 resize_key(ui, response, egui::Key::ArrowUp, egui::Key::ArrowDown)
             });
-        let reset_lane = reset(&lane_response);
-        let reset = reset_lane || reset(&header_response);
+        let reset = reset(&lane_response) || reset(&header_response);
         let start_drag =
             (header_response | lane_response).drag_started_by(egui::PointerButton::Primary);
         if !reset && step.is_none() && !start_drag {
@@ -526,15 +552,7 @@ impl Arrangement {
         };
         let start = self.sizing.height(track.id);
         if reset || step.is_some() {
-            let default = if reset_lane {
-                if track.kind == "Return" {
-                    MIN_ROW
-                } else {
-                    ROW_PRESETS[1]
-                }
-            } else {
-                ROW
-            };
+            let default = self.sizing.default_height(track.id);
             let height = step.map_or(default, |step| (start + step).clamp(MIN_ROW, MAX_ROW));
             if self.sizing.set_heights(&targets, height) {
                 ui.ctx().request_repaint();

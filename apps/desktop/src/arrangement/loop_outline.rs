@@ -67,7 +67,7 @@ impl LoopOutline {
     ) -> Painter {
         let rect = self.rect;
         let mut band = rect;
-        band.max.y = rect.top() + if rect.height() > 30. { 17. } else { 2. };
+        band.max.y = rect.top() + if named(rect) { 15. } else { 3. };
         let title_painter = painter.with_clip_rect(band);
         let outer = |x| Joint {
             x,

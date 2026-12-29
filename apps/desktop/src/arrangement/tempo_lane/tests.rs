@@ -30,6 +30,12 @@ impl Harness {
         }
     }
 
+    /// Points are placed by the pixel, so give the lanes more room than the defaults.
+    fn rows_of_72(&mut self) {
+        let ws = self.app.workspace.as_mut().unwrap();
+        ws.arrangement.sizing.set_all_heights(&ws.song, 72.0);
+    }
+
     fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) -> FullOutput {
         self.time += 0.01;
         self.ctx.run(
@@ -232,6 +238,7 @@ fn tempo_range_reads_the_original_track_view_and_ignores_invalid_bounds() {
 #[test]
 fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
     let mut ui = Harness::new(ProjectDocument::new());
+    ui.rows_of_72();
     let initial = ui.frame(vec![], Modifiers::NONE);
     ui.click(rect(&initial, "Volume").center(), PointerButton::Primary);
     let expanded = ui.frame(vec![], Modifiers::NONE);
@@ -282,6 +289,7 @@ fn desktop_tempo_step_and_range_paste_survive_save_and_reopen() {
     manifest["master"] =
         json!({"automation":[{"target":6,"points":[{"beat":0.0,"value":120.0,"curve":0.0}]}]});
     let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    ui.rows_of_72();
     ui.frame(vec![], Modifiers::NONE);
     let canvas = ui.canvas();
 

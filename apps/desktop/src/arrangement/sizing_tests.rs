@@ -17,6 +17,12 @@ fn grip(frame: &FullOutput, name: &str) -> Pos2 {
     widget(frame, &format!("Arrangement row height for {name}")).center()
 }
 
+/// Tests about something else keep rows of 72 px, whatever the defaults are.
+fn rows_of_72(ui: &mut Harness) {
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 72.0);
+}
+
 fn bare() -> Harness {
     let mut ui = Harness::new(48.0);
     ui.app.browser_visible = false;
@@ -36,6 +42,7 @@ fn lane_seams_resize_tracks_and_returns_without_stealing_a_clip_drag() {
         &ui.ctx,
         false,
     ));
+    rows_of_72(&mut ui);
     let initial = ui.frame(vec![]);
     let start = lane(&initial, "Lead").center_bottom() + vec2(0., 2.);
     let hovered = ui.frame(vec![Event::PointerMoved(start)]);
@@ -87,6 +94,7 @@ fn a_return_seam_resizes_the_selected_returns_only_and_resets_them_together() {
         &ui.ctx,
         false,
     ));
+    rows_of_72(&mut ui);
     let initial = ui.frame(vec![]);
     click(
         &mut ui,
@@ -130,6 +138,7 @@ fn lane_seams_win_over_automation_and_time_mapping_and_persist_without_edits() {
         ws.arrangement.set_automation_mode(true);
         ws.arrangement.pixels_per_beat = 48.;
         ui.app.workspace = Some(ws);
+        rows_of_72(&mut ui);
         let stamp = ui.workspace().session.stamp();
         let initial = ui.frame(vec![]);
         let tempo = |frame: &FullOutput| widget(frame, "Master tempo automation lane");
@@ -217,6 +226,7 @@ fn key(ui: &mut Harness, key: egui::Key) {
 #[test]
 fn f0170_resize_divider_and_selected_rows_preserves_timeline_and_project() {
     let mut ui = bare();
+    rows_of_72(&mut ui);
     let initial = ui.frame(vec![]);
     let before = ui.workspace().session.stamp();
     let ruler_origin = widget(&initial, RULER_CONTROL).left();
@@ -305,12 +315,13 @@ fn f0170_compact_controls_are_visible_and_keyboard_resize_is_available() {
     assert_eq!(lane(&raised, "Lead").height(), 38.0);
     key(&mut ui, egui::Key::Enter);
     let reset = ui.frame(vec![]);
-    assert_eq!(lane(&reset, "Lead").height(), 72.0);
+    assert_eq!(lane(&reset, "Lead").height(), 54.0);
 }
 
 #[test]
 fn f0170_clip_drag_uses_the_resized_lanes() {
     let mut ui = bare();
+    rows_of_72(&mut ui);
     let initial = ui.frame(vec![]);
     let lead = grip(&initial, "Lead");
     drag(&mut ui, lead, lead + vec2(0.0, 100.0), Modifiers::NONE);
@@ -342,7 +353,7 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
     drag(&mut ui, seam, seam + vec2(110.0, 0.0), Modifiers::NONE);
     let frame = ui.frame(vec![]);
     let row = grip(&frame, "Lead");
-    drag(&mut ui, row, row + vec2(0.0, 55.0), Modifiers::NONE);
+    drag(&mut ui, row, row + vec2(0.0, 73.0), Modifiers::NONE);
     assert!(ui.app.save_to(&ui.ctx, &saved, false));
 
     let mut reopened = bare();
@@ -354,33 +365,33 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
     let frame = open(&mut reopened);
     assert_eq!(lane(&frame, "Lead").left(), 314.0);
     assert_eq!(lane(&frame, "Lead").height(), 128.0);
-    assert_eq!(lane(&frame, "Bus").height(), 72.0);
+    assert_eq!(lane(&frame, "Bus").height(), 54.0);
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let frame = ui.frame(vec![]);
         let row = grip(&frame, "Bus");
-        drag(&mut ui, row, row - vec2(0.0, 18.0), Modifiers::NONE);
+        drag(&mut ui, row, row + vec2(0.0, 18.0), Modifiers::NONE);
         assert!(!ui.workspace().session.is_dirty());
         assert!(ui.app.save_working_copy(&ui.ctx));
-        assert_eq!(lane(&open(&mut reopened), "Bus").height(), 54.0);
+        assert_eq!(lane(&open(&mut reopened), "Bus").height(), 72.0);
     }
 
     let layout = saved.join("ndms-arrangement-layout.json");
     std::fs::write(&layout, b"{broken").unwrap();
     let frame = open(&mut reopened);
     assert_eq!(lane(&frame, "Lead").left(), 204.0);
-    assert_eq!(lane(&frame, "Lead").height(), 72.0);
+    assert_eq!(lane(&frame, "Lead").height(), 54.0);
     assert_eq!(std::fs::read(&layout).unwrap(), b"{broken");
 
     std::fs::remove_file(layout).unwrap();
     let legacy = saved.join("track-view.json");
-    let original = br#"{"trackHeights":[{"index":1,"height":54}],"collapsedGroups":[7]}"#;
+    let original = br#"{"trackHeights":[{"index":1,"height":72}],"collapsedGroups":[7]}"#;
     std::fs::write(&legacy, original).unwrap();
     let frame = open(&mut reopened);
     assert_eq!(lane(&frame, "Lead").left(), 204.0);
-    assert_eq!(lane(&frame, "Lead").height(), 72.0);
-    assert_eq!(lane(&frame, "Bus").height(), 54.0);
+    assert_eq!(lane(&frame, "Lead").height(), 54.0);
+    assert_eq!(lane(&frame, "Bus").height(), 72.0);
     assert_eq!(std::fs::read(legacy).unwrap(), original);
 }
 
@@ -474,6 +485,7 @@ fn f2112_right_arrangement_gestures_use_the_rendered_columns() {
     let mut ui = bare();
     ui.app.settings.current.dock_placement.track_headers = TrackHeadersSide::Right;
     ui.app.settings.current.arrangement_show_meter_track = true;
+    rows_of_72(&mut ui);
     let initial = ui.frame(vec![]);
     let ruler = widget(&initial, RULER_CONTROL);
     let lead = lane(&initial, "Lead");
@@ -547,7 +559,7 @@ fn f0170_master_resize_keeps_the_footer_pinned_and_reopens_on_either_side() {
         drag(
             &mut ui,
             master_top,
-            master_top - vec2(0.0, 56.0),
+            master_top - vec2(0.0, 98.0),
             Modifiers::ALT,
         );
         let taller = ui.frame(vec![]);
@@ -618,6 +630,7 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
         &ui.ctx,
         false,
     ));
+    rows_of_72(&mut ui);
     let before = ui.workspace().session.stamp();
     for (name, height) in [("Lead", 54.), ("Bus", 30.), ("Room", 30.)] {
         let edge = grip(&ui.frame(vec![]), name);
@@ -639,11 +652,11 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
         let shown = ui.frame(vec![]);
         assert_eq!(widget(&shown, &format!("{name} automation · Pan")), row);
         lane(&shown, "Other");
-        if height == 54. {
-            let picker = widget(&shown, "Lead automation destination");
-            assert!(picker.bottom() <= row.bottom() - 6.);
-            assert!(!picker.intersects(toggle));
-        }
+        let picker = widget(&shown, &format!("{name} automation destination"));
+        assert!(picker.top() >= row.top() && picker.bottom() <= row.bottom() - 6.);
+        // Mute and solo take the last 62 px of the header.
+        assert!(picker.right() <= row.left() - 62.);
+        assert!(!picker.intersects(widget(&shown, &format!("{name} automation lane"))));
     }
     let frame = ui.frame(vec![]);
     assert!(
@@ -720,4 +733,32 @@ fn f0996_switch_labels_follow_only_pedal_lanes_even_on_short_rows() {
             assert_eq!(paints_text(&frame, "Off", bottom), cc != 128);
         }
     }
+}
+
+#[test]
+fn rows_open_at_54_px_and_returns_and_the_master_at_30_px() {
+    // ArrangementView.Sizing.cs 31-37 and 86-94.
+    let mut ui = bare();
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    manifest["tracks"] = json!([
+        {"type":0,"name":"Voice"},
+        {"type":1,"name":"Keys"},
+        {"type":3,"name":"Bus"},
+        {"type":2,"name":"Room","returnIndex":0}
+    ]);
+    ui.app.workspace = Some(Workspace::new(
+        doc.with_manifest(manifest).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    let frame = ui.frame(vec![]);
+    for (name, height) in [("Voice", 54.), ("Keys", 54.), ("Bus", 54.), ("Room", 30.)] {
+        assert_eq!(lane(&frame, name).height(), height, "{name}");
+    }
+    let master = widget(&frame, "Master tempo automation lane");
+    assert_eq!(master.height(), 30.);
+    let picker = widget(&frame, "Master automation destination");
+    assert!(picker.top() >= master.top() && picker.bottom() <= master.bottom());
 }

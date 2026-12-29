@@ -117,6 +117,8 @@ impl Arrangement {
                             start_beat: start,
                             selected: false,
                             response: None,
+                            // A new track holds this clip alone.
+                            pitches: PitchScale::of_track(std::slice::from_ref(item.clip), None),
                             adsr_edit: None,
                         },
                     );

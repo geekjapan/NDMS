@@ -116,6 +116,9 @@ fn f0442_arrangement_midi_picker_preserves_routes_and_rejects_cycles() {
             {"type": 0, "name": "Audio"},
         ]),
     );
+    // The picker needs a taller row than the default.
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 72.);
     let label = "MIDI from for Lead";
     let frame = ui.frame(vec![]);
     let picker = control(&frame, label).1;
@@ -161,6 +164,8 @@ fn f0442_arrangement_midi_picker_preserves_routes_and_rejects_cycles() {
         &ui.ctx,
         false,
     ));
+    let ws = ui.app.workspace.as_mut().unwrap();
+    ws.arrangement.sizing.set_all_heights(&ws.song, 72.);
     assert_eq!(
         control(&ui.frame(vec![]), label).1.value(),
         Some("2 MIDI sources")

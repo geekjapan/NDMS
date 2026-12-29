@@ -417,6 +417,9 @@ mod loop_outline_tests;
 #[path = "sizing_tests.rs"]
 mod sizing_tests;
 
+#[path = "clip_content_tests.rs"]
+mod clip_content_tests;
+
 #[path = "header_routing_tests.rs"]
 mod header_routing_tests;
 

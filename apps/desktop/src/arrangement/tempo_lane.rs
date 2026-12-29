@@ -263,6 +263,9 @@ impl Arrangement {
                 egui::UiBuilder::new().max_rect(header.shrink2(vec2(10.0, 4.0))),
                 |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(header));
+                    let line = ui.max_rect().height();
+                    let control = &mut ui.spacing_mut().interact_size.y;
+                    *control = control.min(line.max(0.0));
                     let selected = ui
                         .horizontal(|ui| {
                             let master = ui.selectable_label(self.master_selected, "Master");

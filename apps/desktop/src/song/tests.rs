@@ -120,8 +120,11 @@ fn disk_overview_matches_eager_bins_of_large_sparse_wav() {
         let squares = samples.map(|sample| sample * sample).iter().sum::<f32>();
         assert!((rms - (squares / disk.bin_frames as f32).sqrt()).abs() < 1e-6);
     }
-    let overview = disk.smooth_statistics(0.0, frames as f64);
-    assert_eq!(overview, memory.smooth_statistics(0.0, frames as f64));
+    let overview = disk.smooth_channel_statistics(Channels::Both, 0.0, frames as f64);
+    assert_eq!(
+        overview,
+        memory.smooth_channel_statistics(Channels::Both, 0.0, frames as f64)
+    );
     let expected_rms = (2.046875 / (2 * frames) as f64).sqrt() as f32;
     assert!((overview[2] - expected_rms).abs() < 1e-9);
     assert!(Waveform::from_wav(&path, &AtomicBool::new(true)).is_err());

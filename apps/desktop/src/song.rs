@@ -469,10 +469,6 @@ impl Waveform {
         [low.min(0.0), high.max(0.0)]
     }
 
-    pub(crate) fn smooth_statistics(&self, start: f64, end: f64) -> [f32; 3] {
-        self.smooth_channel_statistics(Channels::Both, start, end)
-    }
-
     pub(crate) fn smooth_channel_statistics(
         &self,
         channels: Channels,
