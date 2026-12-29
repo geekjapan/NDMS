@@ -289,6 +289,7 @@ fn settings_access(error: impl std::fmt::Display) -> String {
     format!("Browser settings could not be accessed: {error}")
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub(super) path: PathBuf,
     pub(super) name: String,
@@ -342,6 +343,7 @@ pub(super) fn supported(path: &Path) -> bool {
     })
 }
 
+#[derive(Clone)]
 pub(super) struct OtherFile {
     pub(super) name: OsString,
     pub(super) bytes: u64,

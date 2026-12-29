@@ -7,12 +7,12 @@ use std::{
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{
-    AppearanceAction, AppearanceLook, HostAction, HostRequest, HostRequestError, McpServer,
-    ThemeAction, ThemeDraft, ThemeReceipt, theme_template,
+    AppearanceAction, HostAction, HostRequest, HostRequestError, McpServer, ThemeAction,
+    ThemeDraft, ThemeReceipt, theme_template,
 };
 use ndms_session::Stamp;
 
-use crate::{settings::Settings, theme};
+use crate::{settings::Settings, theme, workspace_ui::PreviewScene};
 
 #[derive(Default)]
 pub(super) struct Reviews {
@@ -20,6 +20,7 @@ pub(super) struct Reviews {
     allow_changes: bool,
     allow_save: bool,
     allow_render: bool,
+    live_preview: bool,
     render: Option<std::thread::JoinHandle<()>>,
     pending: Option<HostRequest>,
 }
@@ -40,8 +41,47 @@ impl Reviews {
         ui.checkbox(&mut self.allow_save, "Review standalone theme saves");
         ui.checkbox(&mut self.allow_render, "Allow offscreen theme previews")
             .on_hover_text(
-                "Render a synthetic workspace. Requests may use the current Appearance look.",
+                "Use a sample workspace by default. Requests may use the current Appearance look.",
             );
+        if self.allow_render {
+            if crate::settings::settings_switch(
+                ui,
+                &mut self.live_preview,
+                "Include the current project and browser in theme previews",
+            )
+            .changed()
+            {
+                // Invalidate pending replies before publishing the new scope on the next sync.
+                server.set_theme_render_enabled(false);
+            }
+            ui.small("Local clients can see track names, searches, file names and paths in images. This permission ends when you change projects.");
+        } else {
+            self.revoke_live_preview(server);
+        }
+    }
+
+    pub(super) fn revoke_live_preview(&mut self, server: &mut McpServer) {
+        if std::mem::take(&mut self.live_preview) {
+            server.set_theme_render_enabled(false);
+        }
+    }
+
+    pub(super) fn preview_scene(
+        &self,
+        app: &crate::Desktop,
+        ctx: &Context,
+        request: &HostRequest,
+    ) -> PreviewScene {
+        if self.allow_render
+            && self.live_preview
+            && !app.settings.has_script_preview()
+            && !app.show_welcome
+            && self.render.as_ref().is_none_or(|job| job.is_finished())
+            && let HostAction::Theme(ThemeAction::Render(preview)) = request.action()
+        {
+            return app.theme_preview_scene(ctx, preview);
+        }
+        app.settings.offscreen_appearance().into()
     }
 
     pub(super) fn sync(&self, server: &mut McpServer, settings: &mut Settings) {
@@ -77,12 +117,7 @@ impl Reviews {
         }
     }
 
-    pub(super) fn submit(
-        &mut self,
-        request: HostRequest,
-        stamp: Stamp,
-        look: (AppearanceLook, theme::Appearance),
-    ) {
+    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp, scene: PreviewScene) {
         if matches!(request.action(), HostAction::Theme(ThemeAction::Render(_))) {
             if !self.allow_render || self.render.as_ref().is_some_and(|job| !job.is_finished()) {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -94,8 +129,9 @@ impl Reviews {
                     let HostAction::Theme(ThemeAction::Render(preview)) = request.action() else {
                         unreachable!();
                     };
-                    let images =
-                        crate::workspace_ui::render_theme(preview, look, || request.is_cancelled());
+                    let images = crate::workspace_ui::render_theme(preview, scene, || {
+                        request.is_cancelled()
+                    });
                     request.finish_theme_preview(stamp, images);
                 })
                 .ok();
@@ -176,7 +212,7 @@ pub(crate) fn prompt(action: &HostAction) -> (String, &'static str) {
 
         HostAction::Theme(ThemeAction::Render(preview)) => (
             format!(
-                "Render {} synthetic views using {} for this panel",
+                "Show {} previews of {} here. Overview, transport and browser use your current workspace. The script receives no images.",
                 preview.surfaces().len(),
                 name(&preview.theme)
             ),

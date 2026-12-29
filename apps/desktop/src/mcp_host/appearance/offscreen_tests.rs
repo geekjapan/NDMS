@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use ndms_mcp::{Toolsets, TransportView};
+use ndms_mcp::{AppearanceLook, Toolsets, TransportView};
 use ndms_project::ProjectDocument;
 use ndms_session::ProjectSession;
 use std::{
@@ -49,7 +49,7 @@ fn offscreen_theme_preview_through_mcp_sdk() {
             TransportView::default(),
             |_, _| unreachable!(),
             |_, _| unreachable!(),
-            |_, request| reviews.submit(request, stamp, settings.offscreen_appearance()),
+            |_, request| reviews.submit(request, stamp, settings.offscreen_appearance().into()),
         );
         std::thread::sleep(Duration::from_millis(8));
     };

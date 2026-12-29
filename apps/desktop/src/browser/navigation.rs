@@ -30,7 +30,7 @@ pub(super) enum KeyAction {
     Audition,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Files {
     pub(super) mode: Mode,
     pub(super) volumes: Option<Vec<PathBuf>>,

@@ -28,6 +28,8 @@ mod sample_player;
 mod spectrum;
 pub(crate) mod system_trash;
 mod tags;
+#[path = "theme/offscreen/browser.rs"]
+mod theme_preview;
 mod track;
 mod user_dirs;
 

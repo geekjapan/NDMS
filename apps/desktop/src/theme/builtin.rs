@@ -233,6 +233,22 @@ pub(super) fn text_step() -> f32 {
     f32::from(TEXT_STEP.get())
 }
 
+/// Call on a card's child UI. Its style is local, but painter fonts also read TEXT_STEP.
+#[must_use]
+pub(crate) fn device_card_text(ui: &mut egui::Ui) -> impl Drop + use<> {
+    struct Restore(i8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEXT_STEP.set(self.0);
+        }
+    }
+    let restore = Restore(TEXT_STEP.replace(0));
+    if restore.0 != 0 {
+        super::text_styles(ui.style_mut());
+    }
+    restore
+}
+
 pub(crate) fn solid_clips() -> bool {
     SOLID_CLIPS.get()
 }

@@ -701,7 +701,7 @@ static TOOLS: &[Tool] = &[
         "List installed font family names explicitly shared by the desktop owner."
     ),
     tool!("get_theme", ["settings"], AppearanceView, "Read a published desktop theme as JSON using its selector from list_themes. Look selects a built-in palette. User theme documents retain their original ID and colors.", "id":"string","look":"string?"),
-    tool!("preview_theme", ["settings"], AppearanceView, "Preview an inline theme as offscreen PNGs of NDMS using a synthetic project and library. Omit surfaces for all, or choose overview, top-bar, arrangement, mixer, device-rack, piano-roll, browser, preferences, menu, or dialog. Accent is user (default) or theme. Look is new or classic, or the owner's look when omitted.", "theme":"string","surfaces":"preview_surfaces?","accent":"string?","look":"string?"),
+    tool!("preview_theme", ["settings"], AppearanceView, "Preview an inline theme as offscreen PNGs of NDMS. Images use a sample project unless the owner separately shares the current overview, top-bar and browser. Omit surfaces for all, or choose overview, top-bar, arrangement, mixer, device-rack, piano-roll, browser, preferences, menu, or dialog. Accent is user (default) or theme. Look is new or classic, or the owner's look when omitted.", "theme":"string","surfaces":"preview_surfaces?","accent":"string?","look":"string?"),
     tool!("try_on_theme", ["settings"], HostChange, "Request a temporary preview of supported desktop colours and radii. The owner reviews each change.", "theme":"string"),
     tool!(
         "revert_try_on",

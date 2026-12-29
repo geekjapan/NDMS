@@ -590,6 +590,13 @@ pub(super) struct PresetState {
 }
 
 impl PresetState {
+    pub(super) fn theme_preview(&self) -> Self {
+        Self {
+            query: self.query.clone(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         self.target = None;
         self.apply = None;

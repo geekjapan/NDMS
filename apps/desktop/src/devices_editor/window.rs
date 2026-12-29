@@ -551,6 +551,7 @@ impl DeviceEditor {
                         if let (Some((page, _)), Some(address), Some(aurora)) =
                             (child_page, target.child, aurora.as_deref_mut())
                         {
+                            let _text = theme::device_card_text(ui);
                             if let Some((_, mini)) = view {
                                 ui.set_max_width(if mini { 260.0 } else { 700.0 });
                             }

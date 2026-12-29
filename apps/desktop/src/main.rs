@@ -444,7 +444,7 @@ enum Action {
     AsioControlPanel,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Inspector {
     #[default]
     Selection,
@@ -3496,16 +3496,7 @@ impl Desktop {
                 if self.resolve_script_host(&action, ctx, confirmation_allowed) {
                     return;
                 }
-                if let Some(workspace) = &mut self.workspace
-                    && self.scripts.resolve_theme(
-                        &action,
-                        &mut workspace.session,
-                        ctx,
-                        &mut self.settings,
-                        confirmation_allowed,
-                        crate::mcp_host::appearance::choose_destination,
-                    )
-                {
+                if self.resolve_script_theme(&action, ctx, confirmation_allowed) {
                     return;
                 }
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

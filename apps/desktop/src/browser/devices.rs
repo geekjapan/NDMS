@@ -121,7 +121,7 @@ pub(super) struct State {
     trash_page: Option<TrashPage>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Page {
     query: String,
     category: Option<&'static str>,
@@ -129,6 +129,7 @@ struct Page {
     plugins: PluginView,
 }
 
+#[derive(Clone)]
 struct PluginView {
     format: Option<Format>,
     vendor: Option<String>,
@@ -218,7 +219,7 @@ impl PluginView {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     type_tags: bool,
@@ -595,6 +596,13 @@ fn show_trash_path(ui: &mut Ui, library: &SavedLibrary) {
 }
 
 impl State {
+    pub(super) fn theme_preview(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,

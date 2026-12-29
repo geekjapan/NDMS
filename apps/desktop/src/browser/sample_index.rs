@@ -175,6 +175,17 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub(super) fn theme_preview(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            filter: self.filter,
+            similar: self.similar.clone(),
+            skipped: self.skipped,
+            error: self.error,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn prioritize(&mut self, added: Vec<PathBuf>) {
         self.priority = added;
     }

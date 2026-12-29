@@ -599,7 +599,7 @@ impl McpServer {
             .update(|host| std::mem::replace(&mut host.theme_save, enabled) != enabled);
     }
 
-    /// Allow offscreen PNGs from the desktop's synthetic workspace.
+    /// Allow offscreen PNGs. The desktop owner separately controls current workspace sharing.
     pub fn set_theme_render_enabled(&mut self, enabled: bool) {
         let enabled = enabled && self.toolsets.includes("settings");
         self.catalogs

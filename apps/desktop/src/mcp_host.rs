@@ -449,6 +449,7 @@ impl Desktop {
                 .as_ref()
                 .map(|workspace| workspace.session.stamp().generation);
             if self.mcp.host.script_project != project {
+                self.mcp.host.appearance.revoke_live_preview(server);
                 self.mcp.host.script_project = project;
                 server.set_midi_route_view(None);
                 self.mcp.host.script_drafts = false;
@@ -572,8 +573,8 @@ impl Desktop {
                     .submit(request, stamp, self.recording.active_take_journal())
             }
             HostAction::Appearance(_) | HostAction::Theme(_) => {
-                let look = self.settings.offscreen_appearance();
-                self.mcp.host.appearance.submit(request, stamp, look)
+                let scene = self.mcp.host.appearance.preview_scene(self, ctx, &request);
+                self.mcp.host.appearance.submit(request, stamp, scene)
             }
             HostAction::Analysis(_) => self
                 .analysis
