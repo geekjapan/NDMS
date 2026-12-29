@@ -293,7 +293,9 @@ fn export_loop(ui: &mut Ui, panel: &mut Panel<'_>, source: Source<'_>, status: e
 }
 
 fn layer_shade(index: usize, count: usize) -> u8 {
-    230 - (count - index - 1) as u8 * 18
+    // StrataDeviceBody.cs:548,565
+    let step = (0x86 / (count - 1).max(1)).min(0x18);
+    (0xE6 - (count - index - 1) * step) as u8
 }
 
 fn draw_layer(
@@ -368,11 +370,24 @@ fn draw_layer(
             true
         });
         let p = ui.painter_at(rect);
+        // StrataDeviceBody.cs:561,567-568
+        let edge = if layer.recording {
+            role("Record")
+        } else if layer.muted {
+            role("GraphBorder")
+        } else {
+            let shade = u16::from(view.shade) * 0x73 / 0xFF;
+            role("VizInk").gamma_multiply_u8(shade as u8)
+        };
         p.rect(
             rect,
             3,
-            role("BgSunken"),
-            Stroke::new(1.0, role("GraphBorder")),
+            if layer.recording {
+                role("Record").gamma_multiply_u8(0x14)
+            } else {
+                role("BgSunken")
+            },
+            Stroke::new(1.0, edge),
             StrokeKind::Inside,
         );
         let rect = rect.shrink(3.0);
@@ -450,7 +465,7 @@ fn draw_layer(
 
 fn paint_wave(p: &egui::Painter, rect: Rect, layer: &Layer, view: &View<'_>) {
     // StrataWave.cs:34-36, StrataDeviceBody.cs:565-569
-    let ink = if layer.recording {
+    let ink = if layer.recording && !layer.muted {
         role("Record")
     } else if layer.muted {
         role("BorderStrong")
