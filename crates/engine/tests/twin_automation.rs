@@ -161,9 +161,9 @@ fn layered_voices_keep_independent_automation_and_empty_or_unknown_lanes_are_ine
 }
 
 #[test]
-fn configuration_and_numeric_addresses_remain_unsupported() {
+fn view_and_numeric_addresses_remain_unsupported() {
     let mut config = cutoff();
-    config["pluginParamId"] = json!("mode");
+    config["pluginParamId"] = json!("view");
     let mut numeric = cutoff();
     numeric["target"] = json!(2);
     numeric["paramIndex"] = json!(twin_parameter_index("lo.a.ldcut").unwrap());

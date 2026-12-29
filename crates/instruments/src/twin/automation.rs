@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::Twin;
 use super::parameters::{
     COUNT, DESTINATIONS, GLOBAL_KEYS, GLOBALS, Global, PART, PART_HEAD, PartParam, ROUTE_START,
     SIDE, SIDE_HEAD, SIDE_V1,
 };
+use super::{BEND_RANGES, Layout, Twin, steps};
 
 enum Control {
     Global(Global),
@@ -43,9 +43,10 @@ pub fn twin_automation_parameter_supported(index: usize) -> bool {
     use Global::*;
     match control(index) {
         Some(Control::Global(
-            GPadX | GPadY | GPadZ | GSeqOn | GSeqLatch | GArpHold | GSeqPattern | GSeqRate,
+            GMode | GSplitKey | GShare | GVoices | GBendRange | GPadX | GPadY | GPadZ | GSeqOn
+            | GSeqLatch | GArpHold | GSeqPattern | GSeqRate,
         )) => true,
-        Some(Control::Part(_, offset)) => offset != PartParam::VoiceMode as usize,
+        Some(Control::Part(..)) => true,
         Some(Control::Side(..)) => true,
         _ => false,
     }
@@ -54,10 +55,26 @@ pub fn twin_automation_parameter_supported(index: usize) -> bool {
 impl Twin {
     pub(super) fn apply_automation(&mut self, index: usize, value: f32) {
         use Global::*;
-        if !twin_automation_parameter_supported(index) {
+        if !value.is_finite() {
             return;
         }
+        let value = value.clamp(0., 1.);
+        self.quiet_frames = 0;
         match control(index) {
+            Some(Control::Global(GMode)) => self.set_layout(Layout {
+                mode: steps(value, 2.),
+                ..self.layout
+            }),
+            Some(Control::Global(GShare)) => self.set_layout(Layout {
+                share: 2 + 2 * steps(value, 4.),
+                ..self.layout
+            }),
+            Some(Control::Global(GVoices)) => self.set_layout(Layout {
+                cap: 4 + steps(value, 8.),
+                ..self.layout
+            }),
+            Some(Control::Global(GSplitKey)) => self.split = steps(value, 127.) as u8,
+            Some(Control::Global(GBendRange)) => self.bend_range = BEND_RANGES[steps(value, 3.)],
             Some(Control::Global(GSeqOn)) => self.sequence.set_enabled(value >= 0.5),
             Some(Control::Global(GArpHold | GSeqLatch)) => self
                 .sequence
@@ -68,6 +85,13 @@ impl Twin {
                 self.pad[index - GPadX as usize] = value
             }
             Some(Control::Part(part, offset)) => {
+                if offset == PartParam::VoiceMode as usize {
+                    let mode = steps(value, 3.);
+                    if mode != self.parts[part].controls.mode {
+                        self.release_part(part);
+                        self.parts[part].controls.mode = mode;
+                    }
+                }
                 let patch = &mut self.parts[part].patch;
                 patch.routes_dirty |= offset >= ROUTE_START && patch.fixed[offset] != value;
                 patch.fixed[offset] = value;

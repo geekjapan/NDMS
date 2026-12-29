@@ -466,19 +466,35 @@ impl Part {
     }
 }
 
+const BEND_RANGES: [f32; 4] = [2.0, 5.0, 12.0, 24.0];
+
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    mode: usize,
+    cap: usize,
+    share: usize,
+}
+
+impl Layout {
+    fn lower(self) -> usize {
+        if self.mode == 0 {
+            self.cap
+        } else {
+            self.share.min(self.cap - 2)
+        }
+    }
+}
+
 pub(crate) struct Twin {
     parts: [Part; 2],
     voices: [Voice; VOICES],
-    held_pitches: u128,
     last_key: Option<u8>,
     sustain: Sustain,
     sequence: Sequence,
     quiet_frames: usize,
     upper_quiet_frames: Option<usize>,
-    layout: usize,
+    layout: Layout,
     split: u8,
-    cap: usize,
-    share: usize,
     pad: [f32; 3],
     bend_range: f32,
     wheel: f32,
@@ -507,9 +523,11 @@ impl Twin {
         let (values, patterns) = read_state(state)?;
         let global = |i: Global| values[i as usize];
         let sequence = Sequence::new(&values, patterns);
-        let layout = steps(global(Global::GMode), 2.0);
-        let cap = 4 + steps(global(Global::GVoices), 8.0);
-        let share = (2 + 2 * steps(global(Global::GShare), 4.0)).clamp(2, cap - 2);
+        let layout = Layout {
+            mode: steps(global(Global::GMode), 2.0),
+            cap: 4 + steps(global(Global::GVoices), 8.0),
+            share: 2 + 2 * steps(global(Global::GShare), 4.0),
+        };
         let rate = sample_rate;
         let samples_per_beat = rate * 0.5;
         let parts = [
@@ -519,28 +537,25 @@ impl Twin {
         let voices = std::array::from_fn(|index| {
             Voice::new(
                 index,
-                parts[usize::from(layout != 0 && index >= share)].controls,
+                parts[usize::from(layout.mode != 0 && index >= layout.lower())].controls,
             )
         });
         Ok(Self {
             parts,
             voices,
-            held_pitches: 0,
             last_key: None,
             sustain: Sustain::default(),
             sequence,
             quiet_frames: 0,
             upper_quiet_frames: None,
             layout,
-            cap,
-            share,
             split: steps(global(Global::GSplitKey), 127.0) as u8,
             pad: [
                 global(Global::GPadX),
                 global(Global::GPadY),
                 global(Global::GPadZ),
             ],
-            bend_range: [2.0, 5.0, 12.0, 24.0][steps(global(Global::GBendRange), 3.0)],
+            bend_range: BEND_RANGES[steps(global(Global::GBendRange), 3.0)],
             wheel: 0.0,
             mod_wheel: 0.0,
             pressure: 0.0,
@@ -559,11 +574,10 @@ impl Twin {
     }
 
     fn slice(&self, part: usize) -> Range<usize> {
-        match (self.layout, part) {
-            (0, 0) => 0..self.cap,
-            (0, _) => self.cap..self.cap,
-            (_, 0) => 0..self.share,
-            (_, _) => self.share..self.cap,
+        if part == 0 {
+            0..self.layout.lower()
+        } else {
+            self.layout.lower()..self.layout.cap
         }
     }
 
@@ -603,22 +617,25 @@ impl Twin {
             }
     }
 
-    fn set_layout(&mut self, layout: usize) {
+    fn release_part(&mut self, part: usize) {
+        self.parts[part].held = Held::default();
+        for voice in &mut self.voices {
+            if voice.pending.is_some_and(|note| note.part == part) {
+                voice.pending = None;
+            }
+            if voice.gate && voice.part == part {
+                voice.release(voice.release_velocity);
+            }
+        }
+    }
+
+    fn set_layout(&mut self, layout: Layout) {
         if self.layout == layout {
             return;
         }
         self.layout = layout;
-        self.quiet_frames = 0;
-        self.held_pitches = 0;
-        for part in &mut self.parts {
-            part.held = Held::default();
-        }
-        for voice in &mut self.voices {
-            voice.pending = None;
-            if voice.gate {
-                voice.release(voice.release_velocity);
-            }
-        }
+        self.release_part(0);
+        self.release_part(1);
         if self
             .voices
             .iter()
@@ -654,8 +671,7 @@ impl Twin {
         {
             return;
         }
-        self.held_pitches |= 1u128 << key.pitch;
-        let parts = match self.layout {
+        let parts = match self.layout.mode {
             1 => 0..2,
             2 if key.pitch >= self.split => 1..2,
             _ => 0..1,
@@ -696,7 +712,13 @@ impl Twin {
                     note.stack = stack;
                     self.place_note(index, note, false);
                 } else {
-                    self.voices[index].tune(key, glide);
+                    let voice = &mut self.voices[index];
+                    if let Some(pending) = &mut voice.pending {
+                        pending.key = key;
+                        pending.glide = glide;
+                    } else {
+                        voice.tune(key, glide);
+                    }
                 }
             }
         }
@@ -728,7 +750,7 @@ impl Twin {
         let mut events = [None; 64];
         let count = sequence.service(now, self.samples_per_beat, self.playing, &mut events);
         let target = sequence.target;
-        let parts = match (self.layout, target) {
+        let parts = match (self.layout.mode, target) {
             (0, _) | (_, 0) => 0..1,
             (_, 1) => 1..2,
             _ => 0..2,
@@ -799,7 +821,6 @@ impl Twin {
         if self.sequence.release(key.pitch) {
             return;
         }
-        self.held_pitches &= !(1u128 << key.pitch);
         for part in 0..2 {
             let slice = self.slice(part);
             let held = self.parts[part].held.remove(key);
@@ -819,6 +840,16 @@ impl Twin {
             } else if held {
                 let fallback = self.parts[part].held.last();
                 for voice in &mut self.voices[slice] {
+                    if let Some(note) = &mut voice.pending
+                        && !note.sequence
+                        && note.key == key
+                    {
+                        if let Some(key) = fallback {
+                            note.key = key;
+                        } else {
+                            voice.pending = None;
+                        }
+                    }
                     if voice.gate && !voice.sequence && voice.note == key {
                         if let Some(key) = fallback {
                             voice.tune(key, ctl.glide > 0.0);
@@ -877,7 +908,7 @@ impl Twin {
                 pad[target] = value;
             }
         }
-        for part_index in 0..if self.layout == 0 { 1 } else { 2 } {
+        for part_index in 0..if self.layout.mode == 0 { 1 } else { 2 } {
             let part = &mut self.parts[part_index];
             part.patch.refresh_routes();
             let base = part.patch.eval(
@@ -1069,10 +1100,6 @@ pub(super) fn mod_fx_preview(
     Ok(voices)
 }
 
-pub(super) fn supports_live_parameter(index: usize) -> bool {
-    index == Global::GMode as usize || automation::twin_automation_parameter_supported(index)
-}
-
 impl VoiceEngine for Twin {
     fn editor_actions_survive_seek(&self) -> bool {
         true
@@ -1085,14 +1112,6 @@ impl VoiceEngine for Twin {
     fn apply_action(&mut self, action: ndms_effects::DeviceAction) {
         if action.id == 14 {
             self.sequence.arm_motion_record(action.index);
-        }
-    }
-
-    fn set_live_parameter(&mut self, index: usize, value: f32) {
-        if index == Global::GMode as usize {
-            self.set_layout(steps(value, 2.0));
-        } else {
-            self.apply_automation(index, value);
         }
     }
 
@@ -1157,7 +1176,11 @@ impl VoiceEngine for Twin {
     }
 
     fn held_notes(&self, output: &mut [u8]) -> usize {
-        let mut bits = self.held_pitches;
+        let mut bits = self
+            .parts
+            .iter()
+            .flat_map(|part| part.held.keys())
+            .fold(0u128, |bits, key| bits | (1u128 << key.pitch));
         let mut count = 0;
         for slot in output {
             if bits == 0 {
@@ -1250,7 +1273,7 @@ impl VoiceEngine for Twin {
         };
         let mut cursor = 0;
         while cursor < output.len() {
-            let parts = if self.layout == 0 && self.upper_quiet_frames.is_none() {
+            let parts = if self.layout.mode == 0 && self.upper_quiet_frames.is_none() {
                 1
             } else {
                 2
@@ -1265,7 +1288,8 @@ impl VoiceEngine for Twin {
                     self.sequence_events(self.transport_frame + frame as f64);
                 }
                 let mut mix = [[[0.0; 2]; 2]; 2];
-                for index in 0..self.cap {
+                // A smaller cap limits new notes only. Released slots still render their tails.
+                for index in 0..VOICES {
                     if !self.voices[index].active {
                         continue;
                     }
@@ -1369,11 +1393,10 @@ impl VoiceEngine for Twin {
     }
 
     fn reset(&mut self) {
-        let cap = self.share;
-        self.held_pitches = 0;
-        let split = self.layout != 0;
+        let lower = self.layout.lower();
+        let split = self.layout.mode != 0;
         self.voices = std::array::from_fn(|i| {
-            Voice::new(i, self.parts[usize::from(split && i >= cap)].controls)
+            Voice::new(i, self.parts[usize::from(split && i >= lower)].controls)
         });
         self.parts[0].reset(0);
         self.parts[1].reset(1);

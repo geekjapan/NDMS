@@ -747,3 +747,130 @@ fn tail_budget_includes_automated_inserts_only_when_reachable() {
         assert!(tail(id, 0.5) > dry, "{id}");
     }
 }
+
+#[test]
+fn structural_changes_release_all_old_slots_even_above_the_new_cap() {
+    let state = layout_state(&[("lo.a.aenvr", 0.), ("up.a.aenvr", 0.)]);
+    for (id, value) in [
+        ("mode", 0.5),
+        ("share", 0.),
+        ("voices", 0.),
+        ("lo.voicemode", 1.),
+    ] {
+        let mut synth = new(Some(&state), 48000).unwrap();
+        let mut block = [[0.; 2]; 1024];
+        let notes = std::array::from_fn::<_, 12, _>(|i| on(0, 48 + i as u8));
+        allocator::assert_no_heap(|| {
+            synth.process(&mut block, &notes);
+            assert_eq!(synth.active_voices(), Some(12));
+            synth.process(&mut block[..8], &[on(0, 69)]);
+            automate(&mut synth, id, value);
+            synth.process(&mut block[..64], &[]);
+            assert!(
+                block[..64].iter().flatten().any(|v| v.abs() > 0.001),
+                "{id}"
+            );
+            synth.process(&mut block, &[]);
+            assert_eq!(synth.active_voices(), Some(0), "{id}");
+            synth.process(&mut block, &[on(0, 71)]);
+            let count = match id {
+                "mode" => 2,
+                "lo.voicemode" => 12,
+                _ => 1,
+            };
+            assert_eq!(synth.active_voices(), Some(count), "{id}");
+            automate(&mut synth, id, value + 0.01);
+            synth.process(&mut block, &[]);
+            assert_eq!(synth.active_voices(), Some(count), "{id}");
+            synth.process(&mut block, &[off(0, 71)]);
+            assert_eq!(synth.active_voices(), Some(0), "{id}");
+        });
+    }
+}
+
+#[test]
+fn mode_change_is_local_and_voice_shares_recover_after_a_cap_increase() {
+    let state = layout_state(&[("mode", 0.5), ("lo.a.aenvr", 0.), ("up.a.aenvr", 0.)]);
+    let mut synth = new(Some(&state), 48000).unwrap();
+    let mut block = [[0.; 2]; 1024];
+    allocator::assert_no_heap(|| {
+        synth.process(&mut block, &[on(0, 69)]);
+        automate(&mut synth, "lo.voicemode", 1.);
+        synth.process(&mut block, &[]);
+        assert_eq!(synth.active_voices(), Some(1));
+        synth.process(&mut block, &[off(0, 69)]);
+        assert_eq!(synth.active_voices(), Some(0));
+        automate(&mut synth, "mode", 1.);
+        automate(&mut synth, "voices", 0.);
+        automate(&mut synth, "share", 1.);
+        synth.process(&mut block, &[on(0, 48)]);
+        assert_eq!(synth.active_voices(), Some(2));
+        automate(&mut synth, "voices", 1.);
+        synth.process(&mut block, &[]);
+        assert_eq!(synth.active_voices(), Some(0));
+        synth.process(&mut block, &[on(0, 48)]);
+        assert_eq!(synth.active_voices(), Some(10));
+        automate(&mut synth, "splitkey", 0.);
+        synth.process(&mut block, &[on(0, 49)]);
+        assert_eq!(synth.active_voices(), Some(11));
+        synth.process(&mut block, &[off(0, 48), off(0, 49)]);
+        assert_eq!(synth.active_voices(), Some(0));
+    });
+}
+
+// Last stereo frame of each 512-frame interval from Nota ea4778c2 at 48 kHz.
+#[test]
+fn live_matrix_inserts_and_unison_match_native_intervals() {
+    let mut synth = new(None, 48000).unwrap();
+    let mut block = [[0.; 2]; 512];
+    let mut interval = |edits: &[(&str, f32)], notes: &[MidiEvent], expected: [f32; 2]| {
+        allocator::assert_no_heap(|| {
+            for &(id, value) in edits {
+                automate(&mut synth, id, value);
+            }
+            synth.process(&mut block, notes);
+        });
+        for (actual, reference) in block[511].into_iter().zip(expected) {
+            assert!(
+                (actual - reference).abs() < 2e-6,
+                "{edits:?} expected {reference}, got {actual}"
+            );
+        }
+    };
+    interval(&[], &[on(0, 69)], [0.11538154, 0.07070591]);
+    interval(
+        &[
+            ("lo.m64.src", 26. / 63.),
+            ("lo.m64.dst", 2. / 255.),
+            ("lo.macro8", 0.5),
+            ("lo.a.m64amt", 1.),
+        ],
+        &[],
+        [-0.1388323, -0.08507655],
+    );
+    interval(&[("lo.a.o1wave", 0.1)], &[], [0.095841706, 0.058731865]);
+    interval(&[("lo.a.m64amt", 0.5)], &[], [0.025972044, 0.015915688]);
+    interval(&[("lo.vol", 0.3)], &[], [-0.024490517, -0.015007808]);
+    interval(
+        &[("lo.a.modfxon", 1.), ("lo.a.modfxmix", 0.7)],
+        &[],
+        [-0.004018944, -0.0017241945],
+    );
+    interval(
+        &[("lo.a.modfxtype", 1. / 3.)],
+        &[],
+        [-0.006797234, 0.00021497],
+    );
+    interval(
+        &[("lo.a.modfxtype", 2. / 3.)],
+        &[],
+        [-0.000289631, -0.003496948],
+    );
+    interval(
+        &[("lo.fxon", 0.), ("lo.voicemode", 1.)],
+        &[],
+        [0.000007635, 0.000004679],
+    );
+    interval(&[], &[on(0, 57)], [0.014340586, 0.021334687]);
+    interval(&[("voices", 0.)], &[], [-0.00002594, -0.0001722]);
+}
