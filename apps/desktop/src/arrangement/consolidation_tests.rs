@@ -34,7 +34,13 @@ fn fixture(ctx: &Context) -> (tempfile::TempDir, Desktop) {
                  "audioClips": [{"sample": "samples/input.wav", "startBeat": 1, "lengthFrames": 24000}]},
                 {"type": 1, "name": "MIDI",
                  "midiClips": [{"name": "Phrase", "startBeat": 1, "lengthBeats": 6,
-                                "notes": [{"pitch": 60, "start": 3, "length": 1}]}]}
+                                "controllers":[
+                                    {"ctl":64,"beats":[0.5,5.5],"values":[0.625,0]},
+                                    {"ctl":128,"beats":[0,2],"values":[0,-0.5]},
+                                    {"ctl":129,"beats":[2,4],"values":[0.75,0.25],"curves":[0.5,0]}
+                                ],
+                                "velocityEnvelope":[{"beat":0,"value":0.5}],
+                                "notes": [{"pitch": 60, "start": 3, "length": 1, "velocity":0.75}]}]}
             ]
         })
         .to_string(),
@@ -226,6 +232,14 @@ fn consolidation_context_menu_uses_dragged_range_and_undo_restores_audio_and_mid
     );
     assert_eq!(midi[2]["name"], "Phrase");
     assert_eq!(midi[2]["notes"][0]["pitch"], 60);
+    assert_eq!(midi[2]["notes"][0]["velocity"], 0.375);
+    let controllers = &midi[2]["controllers"];
+    assert_eq!(controllers[0]["beats"], json!([0., 4.]));
+    assert_eq!(controllers[0]["values"], json!([0.625, 0.]));
+    assert_eq!(controllers[1]["values"], json!([-0.25, -0.5, 0.]));
+    assert_eq!(controllers[2]["beats"], json!([1., 3., 4.]));
+    assert_eq!(controllers[2]["curves"], json!([0.5, 0., 0.]));
+    let after = document.manifest().clone();
     let placed = workspace
         .arrangement
         .selected_scope(&workspace.session, &workspace.song);
@@ -241,6 +255,9 @@ fn consolidation_context_menu_uses_dragged_range_and_undo_restores_audio_and_mid
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
+    app.dispatch(Action::Redo, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &after);
 }
 
 #[test]

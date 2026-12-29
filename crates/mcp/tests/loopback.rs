@@ -3445,7 +3445,10 @@ fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges()
     let mut session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
         "formatVersion":39,
         "tracks":[{"type":1,"name":"Synthetic MIDI","instrument":{"kind":6},"midiClips":[
-            {"startBeat":2,"lengthBeats":4,"notes":[
+            {"startBeat":2,"lengthBeats":4,"controllers":[
+                {"ctl":64,"beats":[0.5],"values":[0.625]},
+                {"ctl":128,"beats":[0,2],"values":[-0.75,0.25]}
+            ],"notes":[
                 {"pitch":60,"start":0.5,"length":1,"velocity":0.5},
                 {"pitch":61,"start":1.5,"length":2,"velocity":0.5},
                 {"pitch":62,"start":3,"length":0.5,"velocity":0.5}
@@ -3487,6 +3490,16 @@ fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges()
         assert_eq!(notes[0]["pitch"], 60);
         assert_eq!(notes[3]["pitch"], 64);
         assert_eq!(notes[3]["start"].as_f64(), Some(4.));
+        let lanes = result(&client.tool(
+            "get_clip_controllers",
+            json!({"trackId":track,"clipIndex":1}),
+            None,
+        ));
+        assert_eq!(lanes[0]["ctl"], 64);
+        assert_eq!(
+            lanes[0]["points"],
+            json!([{"beat":0.5,"value":0.625},{"beat":4.,"value":0.}])
+        );
         assert_eq!(
             client.tool("consolidate_clips", args(2., 7.), Some(&stamp))["result"]["isError"],
             true
@@ -3530,6 +3543,16 @@ fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges()
         assert_eq!(notes[0]["pitch"], 61);
         assert_eq!(notes[0]["start"].as_f64(), Some(0.5));
         assert_eq!(notes[0]["length"].as_f64(), Some(1.5));
+        let lanes = result(&client.tool(
+            "get_clip_controllers",
+            json!({"trackId":track,"clipIndex":4}),
+            None,
+        ));
+        assert_eq!(lanes[1]["ctl"], 128);
+        assert_eq!(
+            lanes[1]["points"],
+            json!([{"beat":0.,"value":-0.25},{"beat":1.,"value":0.25},{"beat":2.,"value":0.}])
+        );
     });
 }
 
