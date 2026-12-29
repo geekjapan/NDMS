@@ -113,6 +113,7 @@ pub(super) enum SavedAction {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) query: String,
     pages: [Page; 3],
     filter: tags::Filter,
     notice: Option<String>,
@@ -124,7 +125,6 @@ pub(super) struct State {
 
 #[derive(Clone, Default)]
 struct Page {
-    query: String,
     category: Option<&'static str>,
     plugins: PluginView,
 }
@@ -657,6 +657,7 @@ impl State {
     pub(super) fn theme_preview(&self) -> Self {
         Self {
             pages: self.pages.clone(),
+            query: self.query.clone(),
             filter: self.filter.clone(),
             ..Self::default()
         }
@@ -701,9 +702,8 @@ impl State {
             .horizontal(|ui| {
                 let (count_rect, search) = results::search(
                     ui,
-                    egui::TextEdit::singleline(&mut page.query)
-                        .id_salt(("device browser search", title))
-                        .char_limit(128),
+                    egui::TextEdit::singleline(&mut self.query)
+                        .id_salt(("device browser search", title)),
                     "Search devices",
                     44.0,
                 );
@@ -819,7 +819,7 @@ impl State {
             });
         }
 
-        let query = normalize(&page.query);
+        let query = normalize(&self.query);
         let terms: Vec<_> = query.split_whitespace().collect();
         visible_rows(
             &mut rows,

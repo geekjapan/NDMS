@@ -150,6 +150,25 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     );
     frame(vec![click(&output, "Audio Effects")]);
     let output = frame(Vec::new());
+    let query = text_position(&output, "Ｎｏｔａ aurora").unwrap();
+    frame(pointer(query, egui::PointerButton::Primary, true));
+    frame(pointer(query, egui::PointerButton::Primary, false));
+    let output = frame(vec![
+        Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        },
+        Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
     frame(vec![click(&output, "Dynamics")]);
     let output = frame(Vec::new());
     let compressor = text_position(&output, "Compressor").unwrap();
@@ -168,7 +187,7 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     let output = frame(Vec::new());
     frame(vec![click(&output, "Instruments")]);
     let output = frame(Vec::new());
-    assert!(text_position(&output, "7").is_some());
+    let query = text_position(&output, "Search devices").unwrap();
     assert!(!desktop.browser.files_have_focus(&ctx));
 
     let session = &desktop.workspace.as_ref().unwrap().session;
@@ -189,25 +208,9 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
 
     let stamp = session.stamp();
     let mut frame = |events| desktop_draw(&ctx, &mut desktop, events);
-    let query = text_position(&output, "Ｎｏｔａ aurora").unwrap();
     frame(pointer(query, egui::PointerButton::Primary, true));
     frame(pointer(query, egui::PointerButton::Primary, false));
-    let all = egui::Modifiers {
-        command: true,
-        ctrl: !cfg!(target_os = "macos"),
-        mac_cmd: cfg!(target_os = "macos"),
-        ..Default::default()
-    };
-    let output = frame(vec![
-        Event::Key {
-            key: egui::Key::A,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: all,
-        },
-        Event::Text("volt".into()),
-    ]);
+    let output = frame(vec![Event::Text("volt".into())]);
     let volt = text_position(&output, "Volt").unwrap();
     frame(pointer(volt, egui::PointerButton::Primary, true));
     frame(pointer(volt, egui::PointerButton::Primary, false));

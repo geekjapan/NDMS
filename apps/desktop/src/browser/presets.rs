@@ -590,7 +590,7 @@ pub(super) struct PresetState {
     target: Option<DeviceId>,
     active: Option<usize>,
     name: String,
-    query: String,
+    pub(super) query: String,
     apply: Option<PendingApply>,
     confirmed_replacement: Option<Box<EditPreview>>,
     applied_usage: Option<crate::palette::UserPresetId>,

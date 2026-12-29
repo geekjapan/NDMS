@@ -83,7 +83,7 @@ fn bundle_name(path: &Path) -> bool {
 #[derive(Default)]
 pub(super) struct Projects {
     preview: bool,
-    query: String,
+    pub(super) query: String,
     sources: Sources,
     interactive: bool,
     show_trash: bool,

@@ -986,6 +986,15 @@ impl BrowserState {
             })
     }
 
+    fn active_query(&mut self) -> &mut String {
+        match self.tab {
+            Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => &mut self.devices.query,
+            Tab::Presets => &mut self.presets.query,
+            Tab::Projects => &mut self.projects.query,
+            _ => &mut self.query,
+        }
+    }
+
     fn select_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tool_bounds = None;
@@ -1001,7 +1010,9 @@ impl BrowserState {
             if tab == Tab::Projects {
                 self.projects.refresh();
             }
+            let query = std::mem::take(self.active_query());
             self.tab = tab;
+            *self.active_query() = query;
         }
     }
 
@@ -1177,7 +1188,7 @@ impl BrowserState {
                         Tab::TrackInspector => {
                             commands = self.track_inspector.show(ui, &target, controls.inspector)
                         }
-                        Tab::Modular => self.modular.show(ui, &target),
+                        Tab::Modular => self.modular.show(ui, &target, &mut self.query),
                         Tab::Map => {
                             if let Some(monitor) = controls.monitor {
                                 monitor.show_mappings(ui, session, selected_track);

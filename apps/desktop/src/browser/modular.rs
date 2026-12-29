@@ -44,13 +44,12 @@ pub(crate) struct Insert {
 
 #[derive(Default)]
 pub(crate) struct Browser {
-    query: String,
     selected: Option<u8>,
     pub(crate) insert: Option<Insert>,
 }
 
 impl Browser {
-    pub(super) fn show(&mut self, ui: &mut Ui, target: &BrowserTarget<'_>) {
+    pub(super) fn show(&mut self, ui: &mut Ui, target: &BrowserTarget<'_>, query: &mut String) {
         let session = target.session;
         let track = target.selected_track.filter(|track| {
             !target.master_selected
@@ -63,15 +62,11 @@ impl Browser {
         ui.label(strong("Modular nodes", 14.0));
         let (count, search) = results::search(
             ui,
-            TextEdit::singleline(&mut self.query).id_salt("node-search"),
+            TextEdit::singleline(query).id_salt("node-search"),
             "Search nodes",
             0.0,
         );
-        let words: Vec<_> = self
-            .query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
+        let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
         let nodes: Vec<_> = MODULAR_NODES
             .into_iter()
             .zip(DETAILS)
