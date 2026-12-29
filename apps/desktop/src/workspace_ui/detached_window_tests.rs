@@ -11,6 +11,7 @@ use super::*;
 
 mod clip_scope;
 mod device_chain;
+mod modular;
 
 const ROOT: ViewportId = ViewportId::ROOT;
 
