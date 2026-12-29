@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::state::Engine;
+use crate::transport::placement::split_fade_beats;
 use crate::{NotaEngine, NotaResult, access, change};
 
 use super::media::{region, source_sample};
@@ -678,7 +679,7 @@ pub extern "C" fn nota_clip_split(engine: *mut NotaEngine, track: i32, clip: i32
                     .as_bool()
                     .unwrap_or(true)
             {
-                let fade = e.bpm() * 0.004 / 60.0;
+                let fade = split_fade_beats(e.document().manifest());
                 raise_fade(&mut left, false, true, fade, at - start);
                 raise_fade(&mut right, true, false, fade, end - at);
             }
@@ -1137,6 +1138,50 @@ mod tests {
         assert_eq!(authored_warp_beats(engine, track, 0), [3.0, 0.0, 0.25]);
         assert_eq!(authored_warp_beats(engine, track, 1), [3.25, 0.25, 0.5]);
         nota_engine_destroy(engine);
+    }
+
+    #[test]
+    fn split_fades_are_measured_at_the_project_bpm_under_a_tempo_lane() {
+        use crate::clips::ranges::nota_clips_split_range;
+        use crate::clips::warp::nota_clip_set_warp_length;
+
+        for range in [false, true] {
+            let (_root, engine, track) = implicit_warp_clip();
+            assert_eq!(
+                nota_clip_set_warp_length(engine, track, 0, 0.5),
+                NotaResult::Ok
+            );
+            set_fixture_warp_trim(engine, track, 0.75, 0.0);
+            access(engine, (), (), |e| {
+                e.edit_manifest(|m| {
+                    m["transport"]["bpm"] = json!(120.0);
+                    m["master"]["automation"] =
+                        json!([{"target":6,"points":[{"beat":0.0,"value":60.0}]}]);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            if range {
+                assert_eq!(
+                    unsafe { nota_clips_split_range(engine, &track, 1, 3.25, 9.0) },
+                    NotaResult::Ok
+                );
+            } else {
+                assert_eq!(nota_clip_split(engine, track, 0, 3.25), 1);
+            }
+            // `access` swallows panics, so compare outside it.
+            let fades = access(engine, [0.0; 3], [0.0; 3], |e| {
+                let track = e.track_index(track).unwrap();
+                let clips = &e.document().manifest()["tracks"][track]["audioClips"];
+                [
+                    e.tempo_at(0.0),
+                    field(&clips[0]["adsr"], "release", 0.0),
+                    field(&clips[1]["adsr"], "attack", 0.0),
+                ]
+            });
+            assert_eq!(fades, [60.0, 0.008, 0.008]);
+            nota_engine_destroy(engine);
+        }
     }
 
     #[test]
