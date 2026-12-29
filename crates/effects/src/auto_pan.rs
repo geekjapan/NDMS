@@ -212,7 +212,7 @@ impl Processor for AutoPan {
 
     fn observed_scope(&self, output: &mut [f32]) {
         let Some(meter) = &self.meter else { return };
-        let [left, right] = meter.gains.unwrap_or([1.0; 2]);
+        let [left, right] = shown(meter.gains).unwrap_or([1.0; 2]);
         let [rate, bpm, playing, locked, bar] = meter.timing;
         let Position {
             cycle,
@@ -370,11 +370,8 @@ impl Processor for AutoPan {
     }
 
     fn observed_gain(&self) -> f32 {
-        self.meter
-            .as_ref()
-            .and_then(|meter| meter.gains)
-            .or(self.gains)
-            .map_or(0.5, |[left, right]| 0.5 + 0.5 * (right - left))
+        let live = self.meter.as_ref().and_then(|meter| meter.gains);
+        shown(live.or(self.gains)).map_or(0.5, |[left, right]| 0.5 + 0.5 * (right - left))
     }
 
     fn reset(&mut self) {
@@ -523,10 +520,20 @@ impl Processor for AutoPan {
 
 fn follow(gains: &mut Option<Frame>, target: Frame, slew: f32) -> Frame {
     let gains = gains.get_or_insert(target);
+    // AutoPan.cpp marks an unset gain as negative. At full amount the sine approximation passes
+    // -1, so the left gain reaches that mark and both sides take their target again.
+    if gains[0] < 0.0 {
+        *gains = target;
+    }
     for (gain, target) in gains.iter_mut().zip(target) {
         *gain += slew * (target - *gain);
     }
     *gains
+}
+
+/// The gains the meters show. Nota shows a gain below zero as unity.
+fn shown(gains: Option<Frame>) -> Option<Frame> {
+    gains.map(|gains| gains.map(|gain| if gain < 0.0 { 1.0 } else { gain }))
 }
 
 fn hash_bipolar(cycle: i64) -> f32 {
