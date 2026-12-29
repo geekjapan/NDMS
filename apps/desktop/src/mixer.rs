@@ -1584,6 +1584,7 @@ mod tests {
                         | crate::Action::ReenableAutomation
                         | crate::Action::ControlAutomation(..)
                         | crate::Action::Undo
+                        | crate::Action::Redo
                 ));
                 self.app.dispatch(action, &self.ctx);
             }
