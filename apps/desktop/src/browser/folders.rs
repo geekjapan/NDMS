@@ -149,7 +149,14 @@ impl BrowserState {
                 self.preferences.default_folder = Some(root);
                 self.dirty = true;
             }
-            Action::Reveal(root) if self.preferences.roots.contains(&root) => {
+            Action::Reveal(root)
+                if self.in_approved_folder(&root)
+                    && (self.roots().any(|path| path == &root)
+                        || self
+                            .scanned_directories
+                            .values()
+                            .any(|dirs| dirs.contains(&root))) =>
+            {
                 let mut child = reveal_command(&root)?
                     .spawn()
                     .map_err(|error| format!("Could not show the sample folder: {error}"))?;

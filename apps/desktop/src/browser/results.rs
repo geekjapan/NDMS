@@ -9,6 +9,12 @@ use crate::theme;
 pub(super) const NO_MATCHES: (&str, &str) =
     ("No matches", "Try a different search or clear the filters.");
 
+pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
+    ui.add(egui::Label::new(theme::secondary(format!("{name} · {kind}"))).truncate())
+        .on_hover_text(name);
+    ui.separator();
+}
+
 pub(super) fn search(
     ui: &mut Ui,
     edit: egui::TextEdit<'_>,

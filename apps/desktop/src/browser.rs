@@ -1613,14 +1613,14 @@ impl BrowserState {
                                 }
                             }
                         }
-                        let name = row.file.map_or_else(
+                        let title = row.file.map_or_else(
                             || folders::label(&self.preferences, row.path),
                             |entry| entry.name.as_str(),
                         );
                         let mut name = if row.file.is_none() && !tree {
-                            egui::RichText::new(format!("▸ {name}"))
+                            egui::RichText::new(format!("▸ {title}"))
                         } else {
-                            egui::RichText::new(name)
+                            egui::RichText::new(title)
                         };
                         if !row.selectable() || self.folders.unavailable.contains(row.path) {
                             name = name.color(theme::MUTED);
@@ -1707,6 +1707,25 @@ impl BrowserState {
                             }
                         }
                         response.context_menu(|ui| {
+                            if kit_sound.is_some() || kit_samples::is_folder(row.path) {
+                                return;
+                            }
+                            let kind = if row.file.is_none() {
+                                "Folder"
+                            } else if is_midi(row.path) {
+                                "MIDI file"
+                            } else {
+                                "Sample"
+                            };
+                            results::menu_header(ui, title, kind);
+                            if row.file.is_none()
+                                && self.files.mode == Mode::Browse
+                                && ui.button("Open").clicked()
+                            {
+                                open = Some(row.path.to_owned());
+                                focus_list = true;
+                                ui.close();
+                            }
                             if self.preferences.roots.iter().any(|root| root == row.path)
                                 && let Some(action) = folders::folder_buttons(
                                     ui,
@@ -1718,6 +1737,13 @@ impl BrowserState {
                                 folder_action = Some(action);
                                 ui.close();
                             }
+                            if row.file.is_none()
+                                && !self.preferences.roots.iter().any(|root| root == row.path)
+                                && ui.button("Show in file manager").clicked()
+                            {
+                                folder_action = Some(folders::Action::Reveal(row.path.to_owned()));
+                                ui.close();
+                            }
                             if facts.is_some()
                                 && row.path.to_str().is_some()
                                 && ui.button("Show similar sounds").clicked()
@@ -1726,7 +1752,6 @@ impl BrowserState {
                                 ui.close();
                             }
                             if row.file.is_some()
-                                && kit_sound.is_none()
                                 && Some(row.path) != project_file
                                 && ui
                                     .button(format!(
@@ -1738,9 +1763,7 @@ impl BrowserState {
                                 reveal_file = Some(row.path.to_owned());
                                 ui.close();
                             }
-                            if kit_sound.is_none()
-                                && !kit_samples::is_folder(row.path)
-                                && let Some(path) = row.path.to_str()
+                            if let Some(path) = row.path.to_str()
                                 && ui.button("Copy path").clicked()
                             {
                                 ui.ctx().copy_text(path.to_owned());
@@ -4094,6 +4117,7 @@ mod tests {
             ]);
         }
         let menu = frame(vec![]);
+        assert!(label_position(&menu, "Drum - (take).wav · Sample").is_some());
         let label = format!("Show in {}", crate::file_reveal::manager_name());
         let reveal = label_position(&menu, &label).expect("show file menu action");
         frame(vec![

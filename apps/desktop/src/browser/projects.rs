@@ -113,7 +113,14 @@ impl BrowserState {
         known: impl Iterator<Item = &'a Path>,
         interactive: bool,
     ) {
-        self.projects.sources.known = known.map(Path::to_path_buf).collect();
+        let known: Vec<_> = known.map(Path::to_path_buf).collect();
+        if known
+            .iter()
+            .any(|path| !self.projects.sources.known.contains(path))
+        {
+            self.projects.refresh();
+        }
+        self.projects.sources.known = known;
         self.projects.interactive = interactive;
     }
 
@@ -243,8 +250,16 @@ impl BrowserState {
                 let title = files::title(path);
                 let name = normalize(&title);
                 let detail = entry.detail();
-                (query.is_empty() || name.contains(query) || normalize(&detail).contains(query))
-                    .then_some((name, path, entry.stamp.modified, title, detail, entry))
+                if !query.is_empty() {
+                    let metadata = normalize(&detail);
+                    if !query
+                        .split_whitespace()
+                        .all(|term| name.contains(term) || metadata.contains(term))
+                    {
+                        return None;
+                    }
+                }
+                Some((name, path, entry.stamp.modified, title, detail, entry))
             })
             .collect();
         rows.sort_by(
@@ -330,6 +345,7 @@ impl BrowserState {
                     && let Some(revision) = entry.revision
                 {
                     let show_menu = |ui: &mut Ui| {
+                        super::results::menu_header(ui, &title, "Project");
                         let target = || ProjectTarget {
                             path: path.clone(),
                             revision,
