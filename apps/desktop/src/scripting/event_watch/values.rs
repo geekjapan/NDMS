@@ -66,6 +66,7 @@ struct Watch {
     slots: Vec<usize>,
     track_index: Option<usize>,
     source: Option<Source>,
+    modulated: bool,
     baseline: Option<(DeviceId, f32)>,
 }
 
@@ -93,11 +94,12 @@ impl Watches {
                     slots: vec![slot],
                     track_index: None,
                     source: None,
+                    modulated: false,
                     baseline: None,
                 });
             }
         }
-        watches.observe(session, None, |_, _| {});
+        watches.observe(session, None, None, |_, _| {});
         watches
     }
 
@@ -108,10 +110,21 @@ impl Watches {
         });
     }
 
+    pub(super) fn reset_modulation(&mut self, mut discard: impl FnMut(Key, &[usize])) {
+        for watch in &mut self.entries {
+            if watch.modulated {
+                discard(watch.key, &watch.slots);
+                watch.baseline = None;
+                watch.modulated = false;
+            }
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         session: &ProjectSession,
         beat: Option<f64>,
+        cv: Option<CvReadback<'_>>,
         mut changed: impl FnMut(Key, Option<f32>),
     ) {
         let stamp = session.stamp();
@@ -122,6 +135,11 @@ impl Watches {
                 watch.source = samples.read(session, watch);
             }
             let next = watch.source.as_ref().map(|source| {
+                let live = cv.and_then(|cv| cv.parameter(session, source.device, watch.key.param));
+                watch.modulated = live.is_some();
+                if let Some(value) = live {
+                    return (source.device, value);
+                }
                 let value = match (&source.automation, beat) {
                     (Some(curve), Some(beat)) => {
                         let value = curve.value_at(beat);
@@ -200,9 +218,7 @@ impl Key {
     fn automation(self, session: &ProjectSession, row: &Value) -> Option<MixerAutomation> {
         let lanes = row["automation"].as_array()?;
         let (index, lane) = lanes.iter().enumerate().rev().find(|(_, lane)| {
-            if lane["suppressRead"] == true
-                || !lane["points"].as_array().is_some_and(|p| !p.is_empty())
-            {
+            if lane["suppressRead"] == true || lane["points"].as_array().is_none_or(Vec::is_empty) {
                 return false;
             }
             match self.kind {

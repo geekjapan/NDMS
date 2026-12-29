@@ -23,6 +23,7 @@ mod appearance;
 mod authoring;
 mod code_editor;
 mod event_watch;
+pub(crate) use event_watch::ListenerPlayback;
 mod host_tools;
 mod library;
 mod midi_runs;

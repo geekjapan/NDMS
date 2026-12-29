@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::playback::cv_monitors::CvReadback;
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
@@ -13,11 +14,17 @@ mod values;
 
 const FAILURE_LIMIT: u8 = 3;
 
+pub(crate) struct ListenerPlayback<'a> {
+    pub(crate) scene: Option<&'a Snapshot>,
+    pub(crate) cv: Option<CvReadback<'a>>,
+}
+
 pub(super) struct EventWatch {
     pub(super) listener: ListenerSession,
     pub(super) stamp: Stamp,
     playback: Playback,
     values: values::Watches,
+    cv_stream: Option<Weak<()>>,
     pending: VecDeque<Invocation>,
     active: Option<usize>,
     selection: Option<Value>,
@@ -299,8 +306,27 @@ impl EventWatch {
         );
     }
 
-    fn observe_values(&mut self, session: &ProjectSession, ctx: &Context, beat: Option<f64>) {
-        self.values.observe(session, beat, |key, value| {
+    fn update_stream(&mut self, cv: Option<CvReadback<'_>>) {
+        let next = cv.map(|readback| Arc::downgrade(readback.stream()));
+        if let Some(previous) = self.cv_stream.take()
+            && next.as_ref().is_none_or(|stream| !stream.ptr_eq(&previous))
+        {
+            self.values.reset_modulation(|key, slots| {
+                self.pending.retain(|event| event.value_key != Some(key));
+                self.active = self.active.filter(|slot| !slots.contains(slot));
+            });
+        }
+        self.cv_stream = next;
+    }
+
+    fn observe_values(
+        &mut self,
+        session: &ProjectSession,
+        ctx: &Context,
+        beat: Option<f64>,
+        cv: Option<CvReadback<'_>>,
+    ) {
+        self.values.observe(session, beat, cv, |key, value| {
             if let Some(value) = value {
                 Self::enqueue(
                     &self.listener,
@@ -507,6 +533,7 @@ impl ScriptPanel {
         self.watch = Some(EventWatch {
             playback: Playback::new(session, listener.listeners())?,
             values: values::Watches::new(session, listener.listeners()),
+            cv_stream: None,
             status: vec![ListenerStatus::default(); listener.listeners().len()],
             pending: VecDeque::new(),
             active: None,
@@ -530,17 +557,28 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
-        session_clock: Option<&Snapshot>,
+        playback: Option<ListenerPlayback<'_>>,
         server: Option<&ndms_mcp::McpServer>,
         devices: &mut crate::devices_editor::DeviceEditor,
     ) {
-        self.poll_run(session, ctx, transport, session_clock, devices);
+        let cv = playback.as_ref().and_then(|p| p.cv);
+        if let Some(watch) = &mut self.watch {
+            watch.update_stream(cv);
+        }
+        self.poll_run(
+            session,
+            ctx,
+            transport,
+            playback.and_then(|p| p.scene),
+            devices,
+        );
         self.poll_midi_tools(session, ctx, transport, server);
         if let Some(watch) = &mut self.watch {
             watch.observe_values(
                 session,
                 ctx,
                 transport.playing.then_some(transport.position_beats),
+                cv,
             );
         }
         if self.pending.is_none()

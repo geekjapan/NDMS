@@ -3,6 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
 use ndms_effects::{ParameterInfo, builtin_parameters};
 use ndms_midi::{MidiEvent, MidiEventKind};
@@ -70,6 +74,22 @@ struct Port {
     affected: Vec<(usize, MacroMapping)>,
 }
 
+/// Last rendered value of a top-level CV target. A missing slot denotes the instrument.
+#[derive(Clone)]
+pub struct CvParameterObserver {
+    pub track: usize,
+    pub slot: Option<usize>,
+    pub parameter: u32,
+    value: Arc<AtomicU32>,
+}
+
+impl CvParameterObserver {
+    pub fn get(&self) -> Option<f32> {
+        let value = f32::from_bits(self.value.load(Ordering::Relaxed));
+        value.is_finite().then_some(value)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MidiSignals {
     held: u32,
@@ -103,6 +123,7 @@ pub(crate) struct Modulation {
     indices: HashMap<(usize, i32), usize>,
     ports: Vec<Port>,
     values: Vec<f32>,
+    pub(crate) targets: Vec<(usize, CvParameterObserver)>,
     timing: Timing,
     beat: f64,
     seconds: f64,
@@ -316,6 +337,36 @@ impl Modulation {
                 })
                 .count(),
         );
+        let mut indices_to_watch: Vec<_> = links.iter().map(|link| link.target).collect();
+        indices_to_watch.sort_unstable();
+        indices_to_watch.dedup();
+        let targets = indices_to_watch
+            .into_iter()
+            .filter_map(|index| {
+                let address = ports[index].address;
+                let (track, slot) = match address.endpoint {
+                    Endpoint::Audio {
+                        insert:
+                            EffectId {
+                                node: NodeId::Track(track),
+                                slot: Some(slot),
+                            },
+                        child: None,
+                    } => (track, Some(slot)),
+                    Endpoint::InstrumentParameter { track, outer: None } => (track, None),
+                    _ => return None,
+                };
+                Some((
+                    index,
+                    CvParameterObserver {
+                        track,
+                        slot,
+                        parameter: address.parameter,
+                        value: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+                    },
+                ))
+            })
+            .collect();
         let values = ports.iter().map(|port| port.initial).collect();
         let program = Program::new(
             modulators,
@@ -328,6 +379,7 @@ impl Modulation {
             indices,
             ports,
             values,
+            targets,
             timing: Timing::default(),
             level,
             midi,
@@ -338,6 +390,9 @@ impl Modulation {
 
     pub(crate) fn chase(&mut self) {
         self.timing = Timing::default();
+        for (_, target) in &self.targets {
+            target.value.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        }
         for signal in self.midi.iter_mut().flatten() {
             *signal = MidiSignals::default();
         }
@@ -478,6 +533,11 @@ impl Modulation {
                 },
             )
             .expect("one prepared value per CV parameter");
+        for (index, target) in &self.targets {
+            target
+                .value
+                .store(self.values[*index].to_bits(), Ordering::Relaxed);
+        }
         frames
     }
 
