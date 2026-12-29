@@ -32,6 +32,8 @@ enum Place {
     Rack,
     /// On the track. The instrument and the effect come from the same VST2 shell file.
     Shell,
+    /// The gain effect in an Audio Effect Rack on Master, on the second macro.
+    MasterRack,
 }
 
 struct Rig {
@@ -103,7 +105,7 @@ impl Rig {
         let (on_track, on_master) = match place {
             Place::Track | Place::Keyed | Place::Shell => (&chain, &empty),
             Place::Master => (&empty, &chain),
-            Place::Rack => (&empty, &empty),
+            Place::Rack | Place::MasterRack => (&empty, &empty),
         };
         let mut document = ProjectDocument::new();
         let mut source = json!({"kind": -1, "pluginId": instrument, "bypassed": false});
@@ -113,6 +115,18 @@ impl Rig {
                 .unwrap();
             document = staged;
             source = json!({"kind": 3, "state": state});
+        }
+        let mut on_master = on_master.clone();
+        if place == Place::MasterRack {
+            let mut state = rack(instrument, effect);
+            state.kind = ndms_racks::RackKind::Audio;
+            state.chains[0].instrument = ndms_racks::Child::default();
+            state.mappings.remove(0);
+            let (staged, state) = document
+                .with_plugin_state(&state.encode().unwrap())
+                .unwrap();
+            document = staged;
+            on_master = json!({"devices": [{"builtinKind": 5, "params": [], "state": state}], "automation": []});
         }
         let document = document
             .with_manifest(json!({
@@ -164,7 +178,7 @@ impl Rig {
                 self.allow_master(true);
                 continue;
             }
-            if self.place == Place::Rack {
+            if self.in_rack(index) {
                 self.allow_in_rack(index, true);
                 continue;
             }
@@ -184,8 +198,13 @@ impl Rig {
         });
     }
 
+    fn in_rack(&self, index: usize) -> bool {
+        self.place == Place::Rack || index == 1 && self.place == Place::MasterRack
+    }
+
     fn all_play(&self) -> bool {
-        self.place == Place::Rack || self.app.playback.playing_devices(self.session()).count() == 2
+        let outside_racks = (0..2).filter(|index| !self.in_rack(*index)).count();
+        self.app.playback.playing_devices(self.session()).count() == outside_racks
     }
 
     fn scan(&mut self, index: usize) -> ApprovedBinary {
@@ -213,10 +232,16 @@ impl Rig {
 
     fn allow_in_rack(&mut self, index: usize, enabled: bool) {
         let session = self.session();
+        let (track, rack) = if self.place == Place::MasterRack {
+            let master = session.device_id(TrackId::MASTER, DeviceKind::Audio, 0);
+            (TrackId::MASTER, master.unwrap())
+        } else {
+            (session.track_id(0).unwrap(), self.device(0))
+        };
         let request = crate::devices_editor::RackHostedRequest {
             stamp: session.stamp(),
-            track: session.track_id(0).unwrap(),
-            rack: self.device(0),
+            track,
+            rack,
             rack_slot: None,
             address: ndms_session::RackHostedAddress {
                 drum: None,
@@ -369,7 +394,7 @@ impl Rig {
         controller.preferences.source = Some(source());
         controller.test = Some(TestPort::default());
         for (index, cc) in [(0, INSTRUMENT_CC), (1, EFFECT_CC)] {
-            if self.place == Place::Rack {
+            if self.in_rack(index) {
                 self.learn_macro(index);
                 self.turn(cc, 127);
                 continue;
@@ -402,8 +427,13 @@ impl Rig {
 
     fn learn_macro(&mut self, index: usize) {
         let session = &self.app.workspace.as_ref().unwrap().session;
-        let label = format!("1 Rack · Macro {}", index + 1);
-        let (target, _) = device::choices(session, session.track_id(0).unwrap())
+        let (track, owner) = if self.place == Place::MasterRack {
+            (TrackId::MASTER, "Master · ")
+        } else {
+            (session.track_id(0).unwrap(), "")
+        };
+        let label = format!("{owner}1 Rack · Macro {}", index + 1);
+        let (target, _) = device::choices(session, track)
             .into_iter()
             .find(|(_, choice)| *choice == label)
             .unwrap_or_else(|| panic!("missing MIDI Learn target {label}"));
@@ -1069,4 +1099,45 @@ fn rack_macros_move_plugins_without_an_editor(format: BinaryFormat) {
     rig.settle(full);
     rig.allow_in_rack(1, true);
     rig.settle(full * norm(16));
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_macros_of_a_master_rack_move_its_plugin_without_an_editor() {
+    macros_of_a_master_rack_move_its_plugin(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_macros_of_a_master_rack_move_its_plugin_without_an_editor() {
+    macros_of_a_master_rack_move_its_plugin(BinaryFormat::Vst3);
+}
+
+fn macros_of_a_master_rack_move_its_plugin(format: BinaryFormat) {
+    let mut rig = Rig::build(format, Place::MasterRack, None);
+    rig.learn();
+    assert!(!rig.app.device_editor.has_plugin_editor());
+    let full = rig.full();
+    rig.turn(EFFECT_CC, 64);
+    rig.settle(full * norm(64));
+    rig.act(Action::Undo);
+    rig.settle(full);
+    rig.act(Action::Redo);
+    rig.settle(full * norm(64));
+
+    rig.allow_in_rack(1, false);
+    rig.app.dispatch(Action::PlayPause, &rig.ctx);
+    rig.settle(full);
+    rig.allow_in_rack(1, true);
+    rig.settle(full * norm(64));
+
+    // The saved macro plays again. The mapping ends with the project, as every Master mapping.
+    rig.act(Action::Save);
+    rig.until("the project save", |rig| !rig.app.dirty());
+    let path = rig.app.path().unwrap().to_owned();
+    rig.app
+        .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
+    rig.frame();
+    rig.play();
+    rig.settle(full * norm(64));
 }
