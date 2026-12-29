@@ -2,8 +2,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Port of instruments/operator/OperatorSynth.{h,cpp} at ea4778c2d0b1048340542d955fdaec28642636e7.
 
+mod spectrum;
+pub(crate) use spectrum::Spectrum;
+
 use std::array;
 use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
 
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -172,6 +176,9 @@ struct Voice {
 
 pub(crate) struct Operator {
     voices: [Voice; 12],
+    last_voice: Option<usize>,
+    positions: [[f32; 2]; 4],
+    spectrum: Option<Arc<Spectrum>>,
     pedal: Sustain,
     operators: [Oscillator; 4],
     route: [usize; 4],
@@ -232,6 +239,9 @@ impl Operator {
         let bend_range = (1.0 + f64::from(p[44]) * 11.0).round() as f32;
         Ok(Self {
             voices: [Voice::default(); 12],
+            last_voice: None,
+            positions: [[4., 0.]; 4],
+            spectrum: None,
             pedal: Sustain::default(),
             operators,
             route,
@@ -301,6 +311,7 @@ impl Operator {
             }
         }
         self.last_frequency = target;
+        self.last_voice = Some(index);
         voice.active = true;
         voice.key = key;
         voice.velocity = velocity.into();
@@ -338,6 +349,17 @@ impl Operator {
 }
 
 impl VoiceEngine for Operator {
+    fn bind_operator_spectrum(&mut self, spectrum: Arc<Spectrum>) {
+        self.spectrum = Some(spectrum);
+    }
+
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        Some(crate::SynthScope::Operator {
+            positions: std::array::from_fn(|i| self.positions[i / 2][i % 2]),
+            rate: self.sample_rate,
+        })
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let v = f64::from(value);
         match index {
@@ -478,7 +500,9 @@ impl VoiceEngine for Operator {
                 voice.filter_coefficients = Some([goal, self.filter_k]);
             }
         }
-        for frame in output {
+        let mut fundamental = 0.;
+        let all_straight = self.operators.iter().all(|op| op.env.bends == [0.; 3]);
+        for (i, frame) in output.iter_mut().enumerate() {
             let mut mono = 0.0;
             for (index, voice) in self.voices.iter_mut().enumerate() {
                 if !voice.active {
@@ -502,6 +526,10 @@ impl VoiceEngine for Operator {
                 let mut phase_mod = [self.feedback * voice.previous_a, 0.0, 0.0, 0.0];
                 let mut carrier = 0.0;
                 for (op, oscillator) in self.operators.iter().enumerate() {
+                    if !all_straight && oscillator.env.bends == [0.; 3] {
+                        // Nota advances all four as shaped when any operator has a bend.
+                        voice.env[op].trace(oscillator.env.sustain);
+                    }
                     voice.env[op].tick_tracked(&oscillator.env);
                     let sample = waveform(oscillator.wave, voice.phase[op] + phase_mod[op])
                         * oscillator.level
@@ -524,6 +552,9 @@ impl VoiceEngine for Operator {
                     voice.active = false;
                     continue;
                 }
+                if fundamental == 0. {
+                    fundamental = hz as f32;
+                }
                 let sample = carrier * self.carrier_gain;
                 let a1 = 1.0 / (1.0 + *g * (*g + *k));
                 let [one, two] = voice.filter;
@@ -539,13 +570,36 @@ impl VoiceEngine for Operator {
                     * (1.0 - self.velocity_level * (1.0 - voice.velocity))
                     * (1.0 + 0.5 * pressure)) as f32;
             }
+            if i % 4 == 0
+                && let Some(spectrum) = &self.spectrum
+            {
+                spectrum.push(mono);
+            }
             let sample = mono * self.volume * 0.4;
             frame[0] += sample;
             frame[1] += sample;
         }
+        if fundamental > 0.
+            && let Some(spectrum) = &self.spectrum
+        {
+            spectrum.set_frequency(fundamental);
+        }
+        self.positions = if let Some(index) = self.last_voice
+            && self.voices[index].active
+        {
+            let voice = &mut self.voices[index];
+            array::from_fn(|op| voice.env[op].trace(self.operators[op].env.sustain))
+        } else {
+            [[4., 0.]; 4]
+        };
     }
 
     fn reset(&mut self) {
+        self.last_voice = None;
+        self.positions = [[4., 0.]; 4];
+        if let Some(spectrum) = &self.spectrum {
+            spectrum.reset();
+        }
         self.voices = [Voice::default(); 12];
         self.pedal = Sustain::default();
         self.global = [0.0; 3];

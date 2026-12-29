@@ -24,6 +24,7 @@ const MOSAIC_PEAK: usize = 6;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
+    Operator { positions: [f32; 8], rate: f64 },
     Physical([f32; 22]),
     Mosaic,
     Pendulum,
@@ -66,12 +67,8 @@ impl SynthScope {
                 }
                 return;
             }
-            Self::Physical(values) => {
-                if let Some(snapshot) = &state.snapshot {
-                    snapshot.publish(values, 0.);
-                }
-                return;
-            }
+            Self::Operator { positions, .. } => positions,
+            Self::Physical(values) => values,
             Self::Mosaic => {
                 if let Some(snapshot) = &state.snapshot {
                     let mut values = [0.0; MOSAIC_SCOPE_VALUES];
@@ -116,6 +113,10 @@ impl SynthScope {
             Self::EnvelopePair(values) => values,
             Self::Bass(values) => values,
         };
+        if let Some(snapshot) = &state.snapshot {
+            snapshot.publish(samples, 0.);
+            return;
+        }
         for (slot, value) in state.values.iter().zip(samples) {
             slot.store(value.to_bits(), Relaxed);
         }
@@ -124,6 +125,7 @@ impl SynthScope {
 
 enum SnapshotFormat {
     Direct,
+    Operator(Arc<crate::operator::Spectrum>),
     Physical,
 }
 
@@ -160,6 +162,13 @@ impl SnapshotScope {
     fn read(&self, output: &mut [f32]) -> usize {
         match self.format {
             SnapshotFormat::Direct => self.read_values(output),
+            SnapshotFormat::Operator(ref spectrum) => {
+                let mut positions = [0.; 8];
+                if self.read_values(&mut positions) != positions.len() {
+                    return 0;
+                }
+                spectrum.read(&positions, output)
+            }
             SnapshotFormat::Physical => {
                 let mut values = [0.; 22];
                 if self.read_values(&mut values) != values.len() {
@@ -252,9 +261,10 @@ pub(crate) struct ScopeTiming {
 }
 
 impl ScopeTiming {
-    pub(crate) fn new(scope: SynthScope, device: &dyn VoiceEngine) -> Self {
+    pub(crate) fn new(scope: SynthScope, device: &mut dyn VoiceEngine) -> Self {
         let (length, cpu) = match scope {
             SynthScope::Consort { rate, values } => (values.len(), Some((4, rate))),
+            SynthScope::Operator { positions, .. } => (positions.len(), None),
             SynthScope::Physical(values) => (values.len(), None),
             SynthScope::Pentad { rate, values } => (values.len(), Some((5, rate))),
             SynthScope::Keys(_) | SynthScope::Flux(_) => (SCALAR_SCOPE_VALUES, None),
@@ -272,6 +282,14 @@ impl ScopeTiming {
             length,
             values: std::array::from_fn(|_| AtomicU32::new(0)),
             snapshot: match scope {
+                SynthScope::Operator { rate, .. } => {
+                    let spectrum = Arc::new(crate::operator::Spectrum::new(rate));
+                    device.bind_operator_spectrum(spectrum.clone());
+                    Some(SnapshotScope {
+                        format: SnapshotFormat::Operator(spectrum),
+                        ..SnapshotScope::new(length, None)
+                    })
+                }
                 SynthScope::Physical(_) => Some(SnapshotScope {
                     format: SnapshotFormat::Physical,
                     ..SnapshotScope::new(length, None)

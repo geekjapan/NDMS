@@ -385,3 +385,73 @@ fn f1121_physical_tracks_the_noise_burst_and_the_last_struck_resonators() {
     assert_eq!(partial[..5], data[..5]);
     assert!(partial[5].is_nan());
 }
+
+#[test]
+fn f1121_operator_preserves_the_spectrum_and_follows_one_trigger_across_all_four_operators() {
+    let mut synth = instrument(
+        9,
+        &[
+            ("batk", 0.3),
+            ("catk", 0.4),
+            ("datk", 0.5),
+            ("arel", 0.),
+            ("brel", 0.),
+            ("crel", 0.),
+            ("drel", 0.),
+        ],
+    );
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut audio = [[0.; 2]; 4096];
+    let mut render = |n, events: &[MidiEvent]| {
+        allocation::assert_no_heap(|| synth.process(&mut audio[..n], events));
+        let mut data = [f32::NAN; 41];
+        allocation::assert_no_heap(|| assert_eq!(scope.read(&mut data), 40));
+        assert!(data[40].is_nan());
+        data
+    };
+    let idle = render(128, &[]);
+    assert_eq!(idle[..32], [0.; 32]);
+    assert_eq!(idle[32..40], [4., 0., 4., 0., 4., 0., 4., 0.]);
+    let first = render(12, &[note(1, 69, true)]);
+    assert_eq!(first[32..40], [0.; 8]);
+    let second = render(12, &[]);
+    // Pinned OperatorSynth at 48 kHz, 440 Hz, two 12-frame blocks.
+    for (slot, expected) in [
+        (0, 1.),
+        (1, 0.9950329),
+        (31, 0.31879613),
+        (33, 0.33333346),
+        (35, 0.02120484),
+        (37, 0.009142571),
+        (39, 0.0039685364),
+    ] {
+        assert!(
+            (second[slot] - expected).abs() < 1e-5,
+            "slot {slot}: {}",
+            second[slot]
+        );
+    }
+    let mut short = [f32::NAN; 36];
+    assert_eq!(scope.read(&mut short[..35]), 35);
+    assert_eq!(short[..35], second[..35]);
+    assert!(short[35].is_nan());
+    assert_eq!(render(64, &[])[32], 1.);
+    assert_eq!(render(4096, &[])[32..40], [2., 0., 2., 0., 1., 0., 1., 0.]);
+    assert_eq!(render(12, &[note(2, 57, true)])[32..40], [0.; 8]);
+    render(12, &[]);
+    assert_eq!(
+        render(12, &[note(2, 57, false)])[32..40],
+        [3., 0., 4., 0., 4., 0., 4., 0.]
+    );
+    assert_eq!(render(512, &[])[32..40], idle[32..40]);
+    assert!(
+        audio[..512]
+            .iter()
+            .flatten()
+            .any(|sample| sample.abs() > 1e-5)
+    );
+    synth.reset();
+    let mut data = [0.; 40];
+    assert_eq!(scope.read(&mut data), 40);
+    assert_eq!(data, idle[..40]);
+}

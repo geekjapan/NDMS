@@ -289,6 +289,7 @@ pub(crate) trait VoiceEngine: Send {
     fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
+    fn bind_operator_spectrum(&mut self, _: Arc<operator::Spectrum>) {}
     fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
         [0.0; PENDULUM_SCOPE_VALUES]
     }
@@ -907,7 +908,7 @@ impl Instrument {
     pub fn observe_synth_scope(&mut self) -> Option<InstrumentScope> {
         if self.scope.is_none() {
             let device = self.device.as_mut()?;
-            self.scope = Some(ScopeTiming::new(device.synth_scope()?, device.as_ref()));
+            self.scope = Some(ScopeTiming::new(device.synth_scope()?, device.as_mut()));
         }
         Some(self.scope.as_ref()?.readback())
     }
