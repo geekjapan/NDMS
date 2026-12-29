@@ -328,7 +328,7 @@ impl Placement {
         if !rect.is_positive() {
             return;
         }
-        painter.rect_filled(rect, 0., WELL.gamma_multiply(0.65));
+        painter.rect_filled(rect, 0., role("BgSunken").gamma_multiply(0.65));
         let path = [
             rect.left_top(),
             rect.right_top(),
@@ -336,9 +336,15 @@ impl Placement {
             rect.left_bottom(),
             rect.left_top(),
         ];
+        // PianoRollView.cs:2780,2819
+        let edge = if tools::is_muted(shown.note.data()) {
+            role("TextMuted")
+        } else {
+            track_color(shown.note.clip.target.track.color)
+        };
         painter.extend(egui::Shape::dashed_line(
             &path,
-            Stroke::new(1., MUTED),
+            Stroke::new(1., edge),
             3.,
             3.,
         ));

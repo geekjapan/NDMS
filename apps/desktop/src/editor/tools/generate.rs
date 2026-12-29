@@ -313,7 +313,7 @@ impl Generate {
                         let start = rect.left_bottom() + vec2(1.0, -2.0);
                         painter.line_segment(
                             [start, pos2((start.x + velocity).min(rect.right()), start.y)],
-                            Stroke::new(1.0, INK),
+                            Stroke::new(1.0, role("AccentDim")), // PianoRollView.cs:400
                         );
                     }
                 }
