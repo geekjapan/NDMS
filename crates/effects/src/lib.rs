@@ -196,6 +196,9 @@ pub enum MidiKey {
 }
 
 pub trait Processor: Send + std::any::Any {
+    /// Finish deferred parameter changes before an offline span. May block and allocate.
+    fn prepare_offline_span(&mut self) {}
+
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
@@ -641,6 +644,13 @@ impl Effect {
     pub fn set_midi_key(&mut self, key: MidiKey) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_midi_key(key);
+        }
+    }
+
+    /// Call after applying automation and only on an offline renderer.
+    pub fn prepare_offline_span(&mut self) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.prepare_offline_span();
         }
     }
 

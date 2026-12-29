@@ -564,6 +564,12 @@ impl PreparedChain {
 }
 
 impl AudioChild {
+    pub(crate) fn prepare_offline_span(&mut self) {
+        if let Self::Effect(effect) = self {
+            effect.prepare_offline_span();
+        }
+    }
+
     pub(crate) fn needs_stopped_idle_render(&self) -> bool {
         matches!(self, Self::Effect(effect) if effect.needs_stopped_idle_render())
     }
@@ -743,6 +749,15 @@ fn level_selector(input: &[Frame]) -> f32 {
 }
 
 impl Processor for AudioRack {
+    fn prepare_offline_span(&mut self) {
+        for chain in self.chains.iter_mut().filter(|chain| chain.active) {
+            chain
+                .devices
+                .iter_mut()
+                .for_each(AudioChild::prepare_offline_span);
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {
         self.process_with_sidechains(frames, ctx, |_| None);
     }

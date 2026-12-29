@@ -179,6 +179,7 @@ pub(crate) struct Effects {
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
     preview: bool,
+    pub(crate) offline: bool,
     pub(crate) sleep_inhibited: Option<Arc<AtomicBool>>,
     tail: u64,
     applied_rack_parameters: Vec<AppliedRackParameter>,
@@ -616,6 +617,7 @@ impl Effects {
             clock,
             tails,
             preview: false,
+            offline: false,
             sleep_inhibited: None,
             tail,
             applied_rack_parameters,
@@ -763,8 +765,9 @@ impl Effects {
             })
     }
 
-    pub(crate) fn set_preview(&mut self, preview: bool) {
+    pub(crate) fn set_render_mode(&mut self, preview: bool, offline: bool) {
         self.preview = preview;
+        self.offline = offline;
     }
 
     pub(crate) fn needs_stopped_idle_render(&self, track: usize) -> bool {
@@ -1223,6 +1226,13 @@ impl Effects {
                 .clock
                 .context(frame, beat, (span, !self.preview), meter, key);
             let block = &mut frames[offset..end];
+            if self.offline {
+                match effect {
+                    Insert::Leaf(leaf) => leaf.prepare_offline_span(),
+                    Insert::Rack(rack) => rack.prepare_offline_span(),
+                    _ => {}
+                }
+            }
             match effect {
                 Insert::Rack(rack) => rack.process_with_sidechains(block, context, |path| {
                     let &[child] = path else { return None };

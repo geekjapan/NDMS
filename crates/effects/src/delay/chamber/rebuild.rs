@@ -5,7 +5,7 @@
 use std::{
     ptr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{
             AtomicBool, AtomicPtr, AtomicU64,
             Ordering::{AcqRel, Acquire, Release},
@@ -63,7 +63,7 @@ impl Slot {
         self.0.load(Acquire).is_null()
     }
 
-    // Each slot has exactly one writer. Only the reader removes a published box.
+    // Producers serialize publication. Each swap transfers a box to one reader.
     fn publish(&self, value: Box<Prepared>) {
         debug_assert!(self.empty());
         self.0.store(Box::into_raw(value), Release);
@@ -90,6 +90,8 @@ struct Shared {
     ready: Slot,
     retired: [Slot; 4],
     stop: AtomicBool,
+    // The live callback only consumes ready. Offline rendering can also build.
+    builder: Mutex<()>,
     // Only the builder and GUI acquire this lock. The render thread publishes
     // the selection by storing the installed key.
     waves: RwLock<[(u64, Arc<ChamberWaves>); 2]>,
@@ -100,9 +102,7 @@ impl Shared {
         let mut earliest = Instant::now();
         while !self.stop.load(Acquire) {
             thread::park_timeout(Duration::from_millis(10));
-            for slot in &self.retired {
-                drop(slot.take());
-            }
+            self.drain_retired();
             let key = self.requested.load(Acquire);
             if self.stop.load(Acquire)
                 || key == self.installed.load(Acquire)
@@ -112,20 +112,43 @@ impl Shared {
             {
                 continue;
             }
-            let result = build(&parameters(key), rate, user.clone());
+            self.rebuild(rate, user.clone(), false);
             earliest = Instant::now() + Duration::from_millis(25);
-            let Ok(next) = result else {
-                self.failed.store(key, Release);
-                continue;
-            };
-            let mut waves = self.waves.write().unwrap();
-            if waves[1].0 == self.installed.load(Acquire) {
-                waves.swap(0, 1);
-            }
-            waves[1] = (key, next.waves.clone());
-            self.ready.publish(next);
         }
         drop(self.ready.take());
+        self.drain_retired();
+    }
+
+    fn rebuild(&self, rate: f64, user: Option<Arc<ir::Source>>, offline: bool) {
+        let _builder = self.builder.lock().unwrap();
+        let key = self.requested.load(Acquire);
+        if key == self.installed.load(Acquire) || key == self.failed.load(Acquire) {
+            return;
+        }
+        if offline {
+            // The offline caller also owns the consumer. Reuse only an exact match.
+            if let Some(next) = self.ready.take()
+                && next.key == key
+            {
+                self.ready.publish(next);
+                return;
+            }
+        } else if !self.ready.empty() {
+            return;
+        }
+        let Ok(next) = build(&parameters(key), rate, user) else {
+            self.failed.store(key, Release);
+            return;
+        };
+        let mut waves = self.waves.write().unwrap();
+        if waves[1].0 == self.installed.load(Acquire) {
+            waves.swap(0, 1);
+        }
+        waves[1] = (key, next.waves.clone());
+        self.ready.publish(next);
+    }
+
+    fn drain_retired(&self) {
         for slot in &self.retired {
             drop(slot.take());
         }
@@ -178,6 +201,7 @@ impl Convolution {
             ready: Slot::default(),
             retired: Default::default(),
             stop: AtomicBool::new(false),
+            builder: Mutex::new(()),
             waves: RwLock::new(std::array::from_fn(|_| (key, current.waves.clone()))),
         });
         let builder = shared.clone();
@@ -218,6 +242,14 @@ impl Convolution {
     pub fn pending(&self) -> bool {
         let key = self.shared.requested.load(Acquire);
         key != self.current.key && key != self.shared.failed.load(Acquire)
+    }
+
+    pub fn prepare_offline_span(&mut self, rate: f64) {
+        if self.morph.is_none() && self.pending() {
+            self.shared.drain_retired();
+            self.shared
+                .rebuild(rate, self.current.waves.user_ir.clone(), true);
+        }
     }
 
     pub fn install(&mut self, active: bool) -> bool {
