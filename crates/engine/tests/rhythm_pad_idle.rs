@@ -7,8 +7,8 @@ use serde_json::json;
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 
-fn snare(chain: &[(u32, bool, &[f32])]) -> Renderer {
-    let mut bytes = ndms_instruments::with_parameter_value(12, None, 0, 0.22).unwrap();
+fn snare(volume: f32, chain: &[(u32, bool, &[f32])]) -> Renderer {
+    let mut bytes = ndms_instruments::with_parameter_value(12, None, 59, volume).unwrap();
     bytes.extend(b"RFX1");
     bytes.extend([0, chain.len() as u8]);
     for &(kind, bypass, params) in chain {
@@ -30,7 +30,7 @@ fn snare(chain: &[(u32, bool, &[f32])]) -> Renderer {
 
 #[test]
 fn eq_snare_sleeps_after_both_hangovers_and_wakes_for_another_hit() {
-    let mut renderer = snare(&[(0, false, &[])]);
+    let mut renderer = snare(0.8, &[(0, false, &[])]);
     let readback = renderer.observe_instruments().unwrap().unwrap();
     let actions = readback.instrument_actions(0).unwrap();
     let mut audio = [[0.0; 2]; BLOCK];
@@ -54,5 +54,26 @@ fn eq_snare_sleeps_after_both_hangovers_and_wakes_for_another_hit() {
         );
         assert!((blocks - last_loud) * BLOCK > 2 * 16_384);
         assert_eq!(renderer.position(), 0);
+    }
+}
+
+#[test]
+fn snare_hangover_starts_at_the_same_block_with_the_kit_muted() {
+    for volume in [0.0, 0.8, 1.0] {
+        let mut renderer = snare(volume, &[]);
+        let readback = renderer.observe_instruments().unwrap().unwrap();
+        assert!(readback.instrument_actions(0).unwrap().enqueue(8, 1, 0.9));
+        let mut audio = [[0.; 2]; BLOCK];
+        let mut audible = false;
+        for block in 0..185 {
+            assert!(
+                renderer.has_live_preview(),
+                "volume {volume}, block {block}"
+            );
+            renderer.process_live_preview(&mut audio, None);
+            audible |= audio.iter().flatten().any(|s| s.abs() > 1e-5);
+        }
+        assert_eq!(audible, volume != 0.0);
+        assert!(!renderer.has_live_preview());
     }
 }
