@@ -591,3 +591,76 @@ fn spectrum_grab_drag_clamps_gain_and_respects_band_capacity() {
 mod graph;
 mod menu;
 mod speed;
+
+/// DynamicEqDeviceBody.cs:77 and 331-344.
+#[test]
+fn f1433_a_band_leaves_the_global_key_without_taking_the_others_along() {
+    use crate::devices_editor::effect_panel::tests::click_scope;
+
+    let ctx = editor::test_context();
+    let mut song = session(13);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device,
+            index: 81,
+            value: 1.0,
+        }],
+    )
+    .unwrap();
+    let keyed = song.document().manifest().clone();
+    let params = |song: &ProjectSession| {
+        song.document().manifest()["tracks"][0]["devices"][0]["params"].clone()
+    };
+    let choose = |song: &ProjectSession, from, to| {
+        let draw = |ui: &mut Ui, panel: &mut Panel<'_>| controls::band_key(ui, panel, 2);
+        let (edits, request) = click_scope(&ctx, song, &[], draw, from);
+        assert!(edits.is_empty() && request.is_none());
+        click_scope(&ctx, song, &[], draw, to).0
+    };
+    let edits = choose(&song, "External ▾", "Self");
+    song.apply(song.stamp(), &edits).unwrap();
+    let own = params(&song);
+    assert_eq!(own[81], 0.0);
+    for band in 0..8 {
+        assert_eq!(own[84 + band], f64::from(u8::from(band != 2)), "{band}");
+    }
+    let edits = choose(&song, "Self ▾", "External");
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(changed(&edits, 86), 1.0);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), keyed);
+}
+
+/// EqBottomDock.cs:639-642.
+#[test]
+fn f1330_f1433_both_equalizers_reset_their_peaks() {
+    for kind in [0, 13] {
+        let ctx = editor::test_context();
+        let song = session(kind);
+        let mut effect =
+            Effect::prepare(&serde_json::json!({"builtinKind":kind}), 48_000, 512).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let draw = |events| {
+            crate::devices_editor::effect_panel::tests::frame_with_request(
+                &ctx,
+                &song,
+                events,
+                700.0,
+                Some((48_000.0, &observer)),
+            )
+        };
+        let at = editor::text_position(&draw(vec![]).0.shapes, "Reset peaks");
+        let (_, edits, request) = draw(click(at));
+        assert!(edits.is_empty());
+        let Some(crate::devices_editor::effect_panel::Request::DeviceAction(action)) = request
+        else {
+            panic!("missing reset on {kind}");
+        };
+        assert_eq!((action.id, action.index), (0, 0));
+        assert!(ndms_effects::accepts_live_action(kind, action));
+    }
+}

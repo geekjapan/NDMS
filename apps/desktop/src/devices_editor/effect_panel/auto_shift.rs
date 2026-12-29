@@ -389,10 +389,28 @@ fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView) {
     ui.horizontal_wrapped(|ui| {
         for (i, title) in ["Auto", "Manual", "MIDI"].into_iter().enumerate() {
             if ui.selectable_label(i == source, title).clicked() {
+                if source == 0 && i != 0 {
+                    keep_found_key(panel, view);
+                }
                 panel.set(SOURCE, i as f64 / 2.0);
             }
         }
     });
+}
+
+/// Auto writes the key that it follows into Key and Scale (AutoShift.cpp:745-770), so another
+/// source starts from that key.
+fn keep_found_key(panel: &mut Panel<'_>, PitchView { key, mask, source }: PitchView) {
+    if source.is_some() || panel.value(CUSTOM) >= 0.5 {
+        return;
+    }
+    let found = PRESETS
+        .iter()
+        .position(|&(_, preset)| rotate(preset, key as i32) == mask);
+    if let Some(scale) = found {
+        panel.set(KEY, key as f64 / 11.0);
+        panel.set(SCALE, scale as f64 / 4.0);
+    }
 }
 
 fn pitch_choices(ui: &mut Ui, panel: &mut Panel<'_>, PitchView { key, mask, source }: PitchView) {
@@ -973,6 +991,54 @@ pub(super) mod tests {
         assert!(commands.is_empty() && stop(same));
         song.undo(song.stamp()).unwrap();
         assert!(!song.can_undo());
+    }
+
+    /// AutoShift.cpp:745-770 writes the key that Auto follows into the saved controls.
+    #[test]
+    fn the_key_that_auto_follows_stays_when_the_source_turns_manual() {
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let device = song
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: SOURCE,
+                value: 0.0,
+            }],
+        )
+        .unwrap();
+        let old = song.document().manifest().clone();
+        let source = |ui: &mut Ui, panel: &mut Panel<'_>| {
+            let view = pitches(panel);
+            scale_controls(ui, panel, view);
+        };
+        let press = |song: &ProjectSession, scope: &[f32]| {
+            let (edits, request) =
+                super::super::tests::click_scope(&ctx, song, scope, source, "Manual");
+            assert!(request.is_none());
+            edits
+        };
+        // D minor was heard.
+        let mut scope = [0.0; 28];
+        scope[26] = f32::from(rotate(0x5ad, 2));
+        scope[27] = 2.0;
+        let edits = press(&song, &scope);
+        song.apply(song.stamp(), &edits).unwrap();
+        let params = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+        assert!((params[KEY].as_f64().unwrap() - 2.0 / 11.0).abs() < 1e-6);
+        assert_eq!(params[SCALE], 0.5);
+        assert_eq!(params[SOURCE], 0.5);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), old);
+        // Without a live key only the source changes.
+        assert_eq!(press(&song, &[]).len(), 1);
     }
 
     #[test]
