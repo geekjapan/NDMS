@@ -2,13 +2,13 @@
 
 use std::time::{Duration, Instant};
 
-use crate::custom_devices::{Action as CustomAction, Device, Notice};
+use crate::custom_devices::{Action as CustomAction, Device, Notice, RackOwner, Review, Target};
 use crate::files::{ExportJob, ExportMode};
 use crate::{Action, Desktop, Workspace};
 use eframe::egui::Context;
 use ndms_engine::Renderer;
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, DeviceKind, ProjectSession};
+use ndms_session::{Command, DeviceKind, ProjectSession, RackCustomParameter, RackEdit};
 use serde_json::json;
 
 const RATE: u32 = 48_000;
@@ -229,15 +229,20 @@ fn f2372_reopened_curves_need_grants_and_reach_desktop_wav_export() {
     assert_eq!(pcm, [[0.; 2]; 1152]);
 
     approved(&mut app);
+    let wav = export(&app, &ctx, folder.path().join("automation.wav"));
+    check(wav.frames[32][0], 63., 0.25 * 0.25);
+    check(wav.frames[992][0], 72., 1.);
+}
+
+fn export(app: &Desktop, ctx: &Context, destination: std::path::PathBuf) -> ndms_media::Audio {
     let session = &app.workspace.as_ref().unwrap().session;
     let plan = app.playback.hosted_plan(session).unwrap();
-    let destination = folder.path().join("automation.wav");
     let options = ndms_export::ExportOptions {
         range: Some(0..1152),
         ..Default::default()
     };
     let job = ExportJob::start(
-        &ctx,
+        ctx,
         session.document(),
         destination.clone(),
         ExportMode::Mix,
@@ -254,9 +259,7 @@ fn f2372_reopened_curves_need_grants_and_reach_desktop_wav_export() {
         assert!(Instant::now() < deadline, "export timed out");
         std::thread::sleep(Duration::from_millis(2));
     }
-    let wav = ndms_media::Audio::read(&destination).unwrap();
-    check(wav.frames[32][0], 63., 0.25 * 0.25);
-    check(wav.frames[992][0], 72., 1.);
+    ndms_media::Audio::read(&destination).unwrap()
 }
 
 #[test]
@@ -287,5 +290,323 @@ fn f2372_unarmed_pointer_drag_auditions_only_its_approved_slot() {
         check(pcm[32][0], pitch, gain);
         assert!(!app.parameter_recording_pending());
         assert_eq!(stamp, app.workspace.as_ref().unwrap().session.stamp());
+    }
+}
+
+const SECOND: RackCustomParameter = RackCustomParameter {
+    outer_chain: None,
+    chain: 0,
+    slot: 1,
+    parameter: 0,
+};
+
+fn with_rack() -> ProjectDocument {
+    let mut session = ProjectSession::new(project());
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 5,
+                index: 1,
+            }],
+        )
+        .unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = edit(RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 28,
+    });
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(RackEdit::AddChain {
+                    instrument_kind: None,
+                }),
+                add.clone(),
+                add,
+                RackCustomParameter { slot: 0, ..SECOND }.command(rack, 0.125),
+                SECOND.command(rack, 0.75),
+            ],
+        )
+        .unwrap();
+    session.document().clone()
+}
+
+fn rack_device(session: &ProjectSession) -> Device {
+    let track = session.track_id(0).unwrap();
+    let stage = DeviceKind::Audio;
+    Device {
+        track,
+        stage,
+        id: session.device_id(track, stage, 1).unwrap(),
+    }
+}
+
+fn approve_second(app: &mut Desktop) -> std::sync::Arc<Review> {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let device = rack_device(session);
+    let target = Target::Rack {
+        owner: RackOwner::Track(device),
+        outer_chain: None,
+        chain: 0,
+        slot: 1,
+    };
+    let review = Review::read(session, target).unwrap();
+    let stamp = session.stamp();
+    assert!(
+        app.playback
+            .apply_custom_action(
+                session,
+                CustomAction::Remember {
+                    stamp,
+                    review: review.clone()
+                }
+            )
+            .is_err()
+    );
+    app.playback
+        .apply_custom_action(
+            session,
+            CustomAction::Approve {
+                stamp,
+                review: review.clone(),
+            },
+        )
+        .unwrap();
+    review
+}
+
+fn live_graph(app: &Desktop) -> Renderer {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let plan = app.playback.custom_permissions.live_plan(session).unwrap();
+    let doc = plan.prepare_document(session.document()).unwrap();
+    Renderer::prepare_with_custom(&doc, RATE, plan.programs()).unwrap()
+}
+
+#[test]
+fn f2372_live_rack_take_reopens_and_exports_only_the_approved_child() {
+    let ctx = Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(with_rack(), &ctx, false));
+    approved(&mut app);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let old = session.document().manifest().clone();
+    let rack = rack_device(session).id;
+    let stamp = session.stamp();
+    let mut dry = live_graph(&app);
+    let mut pcm = [[0.; 2]; 960];
+    dry.process(&mut pcm);
+    check(pcm[32][0], 63., 0.25 * 0.25);
+    let review = approve_second(&mut app);
+    let mut attached = live_graph(&app);
+    assert!(attached.continue_hosted_attach_from(&mut dry, true));
+    attached.process(&mut pcm);
+    check(pcm[128][0], 72., 0.75);
+
+    let mut live = live_graph(&app);
+    live.process(&mut pcm);
+    check(pcm[32][0], 63., 0.25 * 0.25 * 0.75);
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    let command = SECOND.command(rack, 0.25);
+    for released in [false, true] {
+        app.playback.beat = if released { 0.045 } else { 0.04 };
+        let _ = ctx.run(Default::default(), |ctx| {
+            crate::record::parameters::touch(ctx, stamp, command.clone(), released);
+            app.record_parameter_drags(ctx);
+            app.hold_parameter_latches();
+        });
+        if !released {
+            assert!(app.parameter_recording_pending());
+            assert_eq!(
+                app.workspace
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .document()
+                    .manifest(),
+                &old
+            );
+            live.process(&mut pcm);
+            check(pcm[32][0], 72., 0.25);
+            let wav = export(&app, &ctx, folder.path().join("before.wav"));
+            check(wav.frames[992][0], 72., 0.75);
+        }
+    }
+    app.dispatch(Action::PanelCommands(stamp, vec![command]), &ctx);
+    app.dispatch(Action::Stop, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let recorded = session.document().manifest().clone();
+    let lanes = recorded["tracks"][0]["automation"].as_array().unwrap();
+    assert_eq!(lanes.len(), 4);
+    assert_eq!(
+        lanes[..3],
+        old["tracks"][0]["automation"].as_array().unwrap()[..]
+    );
+    assert_eq!(lanes[3]["deviceIndex"], 1);
+    assert_eq!(lanes[3]["slot"], 1);
+    assert_eq!(lanes[3]["chain"], 0);
+    assert!(
+        lanes[3]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["beat"] == 0.04 && p["value"] == 0.25)
+    );
+    assert!(
+        app.playback
+            .custom_review_telemetry(&review, session.stamp())
+            .is_some()
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &old
+    );
+    app.dispatch(Action::Redo, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &recorded);
+    let root = folder.path().join("saved.nota");
+    ndms_storage::save_as(session.document(), &root).unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(
+        ProjectDocument::open(&root).unwrap(),
+        &ctx,
+        false,
+    ));
+    approved(&mut app);
+    let wav = export(&app, &ctx, folder.path().join("pending.wav"));
+    check(wav.frames[992][0], 72., 1.);
+    approve_second(&mut app);
+    let wav = export(&app, &ctx, folder.path().join("approved.wav"));
+    check(wav.frames[32][0], 63., 0.25 * 0.25 * 0.75);
+    check(wav.frames[992][0], 72., 0.25);
+}
+
+#[test]
+fn f2356_identical_children_and_code_replacement_cannot_inherit_rack_grants() {
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(with_rack(), &ctx, false));
+    approved(&mut app);
+    let original = approve_second(&mut app);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let rack = rack_device(session).id;
+    let edit = |edit| Action::Commands(vec![Command::EditRack { rack, edit }]);
+    let mut prepared = live_graph(&app);
+    app.dispatch(
+        edit(RackEdit::MoveChild {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 0,
+            index: 1,
+        }),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(
+        app.playback
+            .custom_device_reviews(session)
+            .approved_racks
+            .is_empty()
+    );
+    assert!(
+        app.playback
+            .apply_custom_action(
+                session,
+                CustomAction::Approve {
+                    stamp: session.stamp(),
+                    review: original
+                }
+            )
+            .is_err()
+    );
+    let mut pcm = [[0.; 2]; 64];
+    prepared.process(&mut pcm);
+    check(pcm[32][0], 63., 0.25 * 0.25);
+    let review = approve_second(&mut app);
+    let mut old = live_graph(&app);
+    let invert = "export default device({
+        params:{gain:percent(100)},process(l,r){return [-l*gain,-r*gain];}
+    });";
+    app.dispatch(
+        edit(RackEdit::SetCustomSource {
+            chain: 0,
+            slot: 1,
+            expected: Some(review.validation.as_ref().unwrap().source_fingerprint),
+            source: invert.into(),
+        }),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(
+        app.playback
+            .custom_device_reviews(session)
+            .approved_racks
+            .is_empty()
+    );
+    assert!(
+        app.playback
+            .apply_custom_action(
+                session,
+                CustomAction::Approve {
+                    stamp: session.stamp(),
+                    review
+                }
+            )
+            .is_err()
+    );
+    old.process(&mut pcm);
+    check(pcm[32][0], 63., 0.25 * 0.25);
+    approve_second(&mut app);
+    live_graph(&app).process(&mut pcm);
+    check(pcm[32][0], 63., -0.25 * 0.25 * 0.125);
+    for action in [Action::Undo, Action::Redo] {
+        app.dispatch(action, &ctx);
+        live_graph(&app).process(&mut pcm);
+        check(pcm[32][0], 63., 0.25 * 0.25);
+    }
+}
+
+#[test]
+fn f2356_unarmed_rack_drag_only_previews_the_matching_grant() {
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(with_rack(), &ctx, false));
+    approved(&mut app);
+    approve_second(&mut app);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let rack = rack_device(session).id;
+    let stamp = session.stamp();
+    let mut live = live_graph(&app);
+    app.playback.playing = true;
+    let mut pcm = [[0.; 2]; 960];
+    for (slot, released, pitch, gain) in [
+        (0, false, 63., 0.25 * 0.25 * 0.75),
+        (1, false, 72., 0.375),
+        (1, true, 72., 0.75),
+    ] {
+        let _ = ctx.run(Default::default(), |ctx| {
+            let change = RackCustomParameter { slot, ..SECOND }.command(rack, 0.375);
+            crate::record::parameters::touch(ctx, stamp, change, released);
+            app.record_parameter_drags(ctx);
+            app.hold_parameter_latches();
+        });
+        live.process(&mut pcm);
+        check(pcm[32][0], pitch, gain);
+        assert!(!app.parameter_recording_pending());
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     }
 }
