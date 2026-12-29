@@ -105,7 +105,10 @@ impl<'a> Candidate<'a> {
         if self.validate_midi_routes {
             routing::validate_midi(&self.manifest)?;
         }
-        if self.document.has_pattern_rows_sidecar() || !self.document.midi_map_rows().is_empty() {
+        if self.document.has_pattern_rows_sidecar()
+            || !self.document.midi_map_rows().is_empty()
+            || self.document.controller_overrides().is_some()
+        {
             self.sync_track_sidecars()?;
         }
         crate::rack_edit::hosted::prune(&mut self);
@@ -150,6 +153,7 @@ impl<'a> Candidate<'a> {
         self.document
             .to_mut()
             .remap_pattern_rows(&positions, self.ids.0.len())?;
+        crate::controller_overrides::remap_tracks(self.document.to_mut(), &positions)?;
         crate::launch_mapping::remap_tracks(self.document.to_mut(), &positions, self.ids.0.len())?;
         self.sidecar_track_ids = Some(self.ids.0.iter().map(|track| track.id).collect());
         Ok(())
@@ -574,6 +578,10 @@ impl<'a> Candidate<'a> {
             | SetSessionSlotTakeLength { .. }
             | SetSessionSlotLandingRule { .. }
             | SetSessionSlotStopButton { .. } => crate::session_scenes::apply(self, command)?,
+            SetControllerOverride { target, change } => {
+                self.sync_track_sidecars()?;
+                crate::controller_overrides::edit(self, *target, change)?;
+            }
             SetSessionLaunchMapping { target, mapping } => {
                 self.sync_track_sidecars()?;
                 crate::launch_mapping::edit(self, *target, *mapping)?;

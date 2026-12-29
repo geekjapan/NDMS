@@ -761,6 +761,10 @@ pub enum Command {
         scene: usize,
         rule: crate::SessionLandingRule,
     },
+    SetControllerOverride {
+        target: crate::ControllerTarget,
+        change: crate::ControllerOverride,
+    },
     SetSessionLaunchMapping {
         target: crate::LaunchTarget,
         mapping: Option<crate::LaunchMapping>,

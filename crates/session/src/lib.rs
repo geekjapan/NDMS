@@ -8,6 +8,8 @@ mod clip_edit;
 mod clipboard;
 mod command;
 mod consolidate_audio;
+mod controller_overrides;
+pub use controller_overrides::{ControllerOverride, ControllerTarget};
 mod curves;
 pub use curves::builtin::{
     AutomationBreakpoint, AutomationLaneKey, BuiltinAutomationEdit, MAX_BUILTIN_AUTOMATION_POINTS,

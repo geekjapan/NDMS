@@ -6,7 +6,7 @@ mod json;
 mod midi_geometry;
 mod midi_map;
 pub use midi_geometry::{MidiNoteGeometry, MidiNoteValues, NoteSpanReader};
-pub use midi_map::{MIDI_MAP_SIDECAR, midi_track_fields};
+pub use midi_map::{CONTROLLER_OVERRIDES_SIDECAR, MIDI_MAP_SIDECAR, midi_track_fields};
 mod note_starts;
 mod pattern_rows;
 pub use pattern_rows::{
@@ -122,6 +122,7 @@ pub struct ProjectDocument {
     pattern_rows: pattern_rows::PatternRows,
     freeze_links: freeze_links::FreezeSidecar,
     midi_map: midi_map::MidiMap,
+    controller_overrides: midi_map::MidiMap,
     // Holding another Arc to the original manifest would force a full copy on note edits.
     source_digest: Option<[u8; 32]>,
     midi_geometry: midi_geometry::MidiGeometry,
@@ -194,7 +195,8 @@ impl ProjectDocument {
                 "Could not verify freeze-links.json; its contents were left untouched".into(),
             );
         }
-        let midi_map = midi_map::MidiMap::open(&bundle);
+        let midi_map = midi_map::MidiMap::open(&bundle, MIDI_MAP_SIDECAR);
+        let controller_overrides = midi_map::MidiMap::open(&bundle, CONTROLLER_OVERRIDES_SIDECAR);
         let sample_roots = search_roots(roots)?;
         let pattern_rows = pattern_rows::PatternRows::open(&bundle);
         let manifest = note_starts::NoteManifest::new(manifest);
@@ -211,6 +213,7 @@ impl ProjectDocument {
             pattern_rows,
             freeze_links,
             midi_map,
+            controller_overrides,
             source_digest: Some(source_digest),
             manifest,
             original_version,
@@ -662,7 +665,9 @@ impl ProjectDocument {
     }
 
     pub fn same_track_sidecars(&self, other: &Self) -> bool {
-        self.same_pattern_rows(other) && self.midi_map_rows() == other.midi_map_rows()
+        self.same_pattern_rows(other)
+            && self.midi_map_rows() == other.midi_map_rows()
+            && self.same_controller_overrides(other)
     }
 
     pub fn same_pattern_rows(&self, other: &Self) -> bool {
@@ -735,6 +740,9 @@ impl ProjectDocument {
             if !document.midi_map_rows().is_empty() {
                 document.midi_map.unverified_layout = true;
             }
+            if document.controller_overrides.current.is_some() {
+                document.controller_overrides.unverified_layout = true;
+            }
         }
         Ok(document)
     }
@@ -762,6 +770,7 @@ impl ProjectDocument {
             pattern_rows: self.pattern_rows.clone(),
             freeze_links: self.freeze_links.clone(),
             midi_map: self.midi_map.clone(),
+            controller_overrides: self.controller_overrides.clone(),
             source_digest: self.source_digest,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
@@ -787,6 +796,7 @@ impl ProjectDocument {
             pattern_rows: Default::default(),
             freeze_links: Default::default(),
             midi_map: Default::default(),
+            controller_overrides: Default::default(),
             source_digest: None,
             manifest: note_starts::NoteManifest::new(json!({
                 "formatVersion": CURRENT_VERSION,
