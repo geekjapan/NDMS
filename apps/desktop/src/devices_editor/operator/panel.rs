@@ -251,6 +251,7 @@ impl Panel<'_> {
         }
         ui.spacing_mut().interact_size.y = 18.;
         let field = self.field(ui, numbers, index, value);
+        crate::control_automation::typed_in(ui, response.id, field.id);
         if typing {
             field.request_focus();
         }

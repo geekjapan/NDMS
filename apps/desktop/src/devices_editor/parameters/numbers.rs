@@ -71,6 +71,7 @@ impl super::focus::Scope {
                         }),
                 );
                 self.register(ui, ui.id(), response.rect, 1);
+                crate::control_automation::typed_in(ui, id, id);
                 if focus {
                     response.scroll_to_me(None);
                 }

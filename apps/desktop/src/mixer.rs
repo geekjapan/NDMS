@@ -1272,9 +1272,9 @@ fn number_response_as(
             });
         }
         let response = ui.add(field).on_hover_text(format!("Edit {name}"));
-        if reading.is_some()
-            && let Some(initial) = entry
-        {
+        crate::control_automation::typed_in(ui, response.id, response.id);
+        // A menu can give the field focus after DragValue has already drawn.
+        if let Some(initial) = entry {
             let id = response.id;
             let selected = id.with("unit-entry-selected");
             let starting = ui.data(|data| data.get_temp::<bool>(selected)).is_none();

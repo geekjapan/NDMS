@@ -358,6 +358,39 @@ fn choices_switches_and_routes_open_their_automation_lane() {
     }
 }
 
+/// ValueEntry.cs 105-113 and 332-361: the menu types over the whole value.
+#[test]
+fn f2014_instrument_value_menus_offer_typing() {
+    const FLUX: i32 = 11;
+    for (kind, label, id, typed, stored) in [
+        (AURORA, "Osc1 Detune", "osc1detune", "-10 c", 0.4),
+        (FLUX, "Space", "space", "0.25", 0.25),
+    ] {
+        let mut rig = Rig::new(kind, 720.0);
+        rig.set(id, 0.75);
+        let at = rig.at(label);
+        assert!(rig.press(at, PointerButton::Secondary).is_empty());
+        rig.click("Type value…");
+        rig.frame(vec![]);
+        assert!(rig.ctx.wants_keyboard_input(), "{label} takes no typing");
+        rig.frame(vec![Event::Text(typed.into())]);
+        let commands = rig.frame(key(Key::Enter, Modifiers::NONE)).1;
+        assert_eq!(commands.len(), 1, "{label}: {commands:?}");
+        rig.edit(commands);
+        assert!((rig.value(id) - stored).abs() < 1e-6, "{label}");
+        rig.undo();
+        assert_eq!(rig.value(id), 0.75, "{label}");
+    }
+    // A switch has nothing to type.
+    let mut rig = Rig::new(PHYSICAL, 720.0);
+    rig.click("Exciter");
+    let at = rig.at("Mono");
+    rig.press(at, PointerButton::Secondary);
+    let (nodes, _) = rig.frame(vec![]);
+    let offers = |text| nodes.iter().any(|node| node.label() == Some(text));
+    assert!(offers("Show automation") && !offers("Type value…"));
+}
+
 #[test]
 fn cards_show_and_accept_the_engines_own_units() {
     // Label, parameter, stored value, what Nota prints for it, typed text and the value it stores.

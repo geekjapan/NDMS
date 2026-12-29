@@ -611,3 +611,51 @@ fn f2014_midi_effect_values_take_their_units_and_note_names() {
     }
     assert!(type_over(&scale, Scale, "C2", "H2").is_empty());
 }
+
+/// ValueEntry.cs 105-113 and LengthMidiBody.cs 181.
+#[test]
+fn f2014_midi_effect_value_menu_types_over_the_value() {
+    let effect = MidiEffectKind::NoteLength;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let commands = [(2, 1.0), (3, 333.0)].map(|(index, value)| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    });
+    session.apply(session.stamp(), &commands).unwrap();
+    let draw = |events| frame(&ctx, &session, effect, None, events);
+    draw(vec![]);
+    let at = text_position(&draw(vec![]).0, "333") + egui::vec2(3.0, 5.0);
+    let secondary = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    draw(vec![
+        Event::PointerMoved(at),
+        secondary(true),
+        secondary(false),
+    ]);
+    draw(vec![]);
+    let entry = text_position(&draw(vec![]).0, "Type value…") + egui::vec2(3.0, 5.0);
+    assert!(draw(click(entry)).1.is_empty());
+    draw(vec![]);
+    assert!(draw(vec![Event::Text("250 ms".into())]).1.is_empty());
+    let key = Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut edits = draw(vec![key]).1;
+    edits.extend(draw(vec![]).1);
+    assert!(
+        matches!(edits[..], [Command::SetDeviceParameter { index: 3, value, .. }] if value == 250.0),
+        "{edits:?}"
+    );
+}

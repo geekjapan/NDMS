@@ -114,6 +114,7 @@ impl Panel<'_> {
             p.hline(from.min(x)..=from.max(x), y, Stroke::new(2., theme::AMBER));
             p.circle_filled(egui::pos2(x, y), 3., theme::INK);
             let field = self.field(ui, index, raw, label, scale);
+            crate::control_automation::typed_in(ui, slider.id, field.id);
             if graph_entry::option_clicked(ui, &slider) {
                 field.request_focus();
             }
@@ -227,6 +228,7 @@ impl Panel<'_> {
             let accent = matches!(id, "velhard" | "keybright" | "tremdepth");
             draw_knob(ui, rect, raw as f32, accent);
             let field = self.field(ui, index, raw, label, scale);
+            crate::control_automation::typed_in(ui, knob.id, field.id);
             if graph_entry::option_clicked(ui, &knob) {
                 field.request_focus();
             }

@@ -47,6 +47,14 @@ enum ValueEntry<'a> {
     Graph(&'a mut dyn FnMut(&mut Ui)),
 }
 
+const TYPED_IN: &str = "value-typed-in";
+
+/// Names the number field that types the value of `control`, which can be the field itself.
+/// The menu of the control then offers "Type value…" (Nota's ValueEntry.cs 105-113 and 332-361).
+pub(crate) fn typed_in(ui: &Ui, control: Id, field: Id) {
+    ui.data_mut(|data| data.insert_temp(control.with(TYPED_IN), field));
+}
+
 impl Control<'_> {
     pub(crate) fn show(self, ui: &Ui, response: &Response) {
         self.show_inner(ui, response, None, None);
@@ -77,6 +85,10 @@ impl Control<'_> {
         name: Option<&str>,
         entry: Option<ValueEntry<'_>>,
     ) {
+        let entry = entry.or_else(|| {
+            let field = ui.data(|data| data.get_temp::<Id>(response.id.with(TYPED_IN)))?;
+            Some(ValueEntry::Field(field))
+        });
         let manifest = self.session.document().manifest();
         let (resume, delete) = if self.target == AutomationTarget::MasterVolume {
             (
