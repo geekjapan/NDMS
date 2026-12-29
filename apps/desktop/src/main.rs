@@ -4866,6 +4866,13 @@ impl Desktop {
         {
             return;
         }
+        if self.palette_host_available(ctx.viewport_id())
+            && !egui::Popup::is_any_open(ctx)
+            && palette::shortcut(ctx)
+        {
+            actions.push(Action::TogglePalette);
+            return;
+        }
         if self.settings.is_open() {
             let tools = self
                 .workspace
@@ -4875,10 +4882,6 @@ impl Desktop {
                     self.scripts.keyboard_tools(&workspace.session)
                 });
             self.settings.capture(ctx, &tools);
-            return;
-        }
-        if self.palette_available() && palette::shortcut(ctx) {
-            actions.push(Action::TogglePalette);
             return;
         }
         if self.palette.is_some() {

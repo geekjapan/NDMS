@@ -21,6 +21,7 @@ pub(crate) use devices::{Insert, UndoNotice};
 
 pub(crate) struct Palette {
     generation: u64,
+    settings_only: bool,
     target: Option<(Stamp, ClipId)>,
     envelope_target: Option<EnvelopeTarget>,
     query: String,
@@ -230,14 +231,12 @@ pub(crate) enum PaletteCommand {
     EditSelectedClips,
     FadeAtSplits,
     ShowScripts,
-    GraphicsSettings,
-    UpdateSettings,
     ImportCustomDevice,
     Envelope(EnvelopeCommand),
     Standard(StandardCommand),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsPage {
     Audio,
     Graphics,
@@ -255,6 +254,8 @@ pub(crate) enum StandardCommand {
     ShowView(View),
     AudioSettings,
     ShortcutSettings,
+    GraphicsSettings,
+    UpdateSettings,
 }
 
 type StandardItem = (
@@ -266,7 +267,17 @@ type StandardItem = (
 );
 
 impl StandardCommand {
-    const ALL: [StandardItem; 9] = [
+    fn opens_settings(self) -> bool {
+        matches!(
+            self,
+            Self::AudioSettings
+                | Self::ShortcutSettings
+                | Self::GraphicsSettings
+                | Self::UpdateSettings
+        )
+    }
+
+    const ALL: [StandardItem; 11] = [
         (
             Self::Undo,
             "Undo",
@@ -324,6 +335,20 @@ impl StandardCommand {
             "preferences hotkeys keys keyboard",
             None,
         ),
+        (
+            Self::GraphicsSettings,
+            "Settings: Graphics",
+            "Settings",
+            "graphics rendering opengl frame presentation vsync fps",
+            None,
+        ),
+        (
+            Self::UpdateSettings,
+            "Settings: Updates",
+            "Settings",
+            "release version github updates",
+            None,
+        ),
     ];
 
     fn action(
@@ -355,6 +380,8 @@ impl StandardCommand {
             Self::ShowView(view) => Action::ShowWorkspaceView(view),
             Self::AudioSettings => Action::OpenPaletteSettings(SettingsPage::Audio, host),
             Self::ShortcutSettings => Action::OpenPaletteSettings(SettingsPage::Shortcuts, host),
+            Self::GraphicsSettings => Action::OpenPaletteSettings(SettingsPage::Graphics, host),
+            Self::UpdateSettings => Action::OpenPaletteSettings(SettingsPage::Updates, host),
         })
     }
 }
@@ -565,13 +592,18 @@ pub(crate) fn shortcut_label(ctx: &Context) -> String {
 
 impl Desktop {
     pub(crate) fn palette_available(&self) -> bool {
+        !self.settings.is_open() && self.palette_host_available(egui::ViewportId::ROOT)
+    }
+
+    pub(crate) fn palette_host_available(&self, host: egui::ViewportId) -> bool {
         self.workspace.is_some()
             && !self.show_welcome
             && !self.strata_busy()
             && self.modal.is_none()
             && !self.operation_modal_active()
             && self.pending_project_save.is_none()
-            && !self.settings.is_open()
+            && (!self.settings.is_open()
+                || host == egui::ViewportId::ROOT && !self.settings.editing_shortcut())
             && (!self.recording.busy() || self.recording.can_retry_take())
             && !self.exit_approved
     }
@@ -583,12 +615,13 @@ impl Desktop {
         host: egui::ViewportId,
         ctx: &Context,
     ) {
-        if host != self.palette_host
+        if self.settings.is_open() && !command.opens_settings()
+            || host != self.palette_host
             || self.palette.is_some()
             || !ctx.input_for(host, |input| {
                 input_focused(input) && !input.viewport().close_requested()
             })
-            || !self.palette_available()
+            || !self.palette_host_available(host)
             || host == egui::ViewportId::ROOT && (self.ime_active || self.ime_input)
         {
             return;
@@ -614,7 +647,7 @@ impl Desktop {
         if self.palette.is_some()
             || host != self.palette_host
             || !ctx.input_for(host, input_focused)
-            || !self.palette_available()
+            || !self.palette_host_available(host)
         {
             return;
         }
@@ -634,7 +667,7 @@ impl Desktop {
     }
 
     pub(crate) fn review_assistant_tool(&mut self, ctx: &Context, tool: PaletteTool) {
-        if self.palette.is_none() && !self.recording.busy() {
+        if self.palette.is_none() && self.palette_available() && !self.recording.busy() {
             self.toggle_palette(ctx);
             if let Some(palette) = &mut self.palette {
                 palette.form = Some(Form::new(tool));
@@ -708,7 +741,7 @@ impl Desktop {
             {
                 ctx.memory_mut(|memory| memory.request_focus(id));
             }
-        } else if self.palette_available()
+        } else if self.palette_host_available(host)
             && let Some(workspace) = &self.workspace
         {
             self.palette_host = host;
@@ -737,7 +770,13 @@ impl Desktop {
                 ),
             };
             let envelope = self.envelope_context().map(|context| context.target);
-            self.palette = Some(Palette::new(workspace, target, modular, envelope));
+            self.palette = Some(Palette::new(
+                workspace,
+                target,
+                modular,
+                envelope,
+                self.settings.is_open(),
+            ));
         }
         ctx.request_repaint_of(self.palette_host);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -760,11 +799,16 @@ impl Desktop {
             restore_focus(
                 ctx,
                 self.palette_return_focus.take(),
-                self.palette_available(),
+                self.palette_host_available(self.palette_host),
             );
             return;
         }
-        if !self.palette_available() {
+        if !self.palette_host_available(self.palette_host)
+            || self
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.settings_only != self.settings.is_open())
+        {
             self.toggle_palette(ctx);
             return;
         }
@@ -800,7 +844,8 @@ impl Desktop {
         ctx: &Context,
         translation: &'a crate::settings::Translation,
     ) -> Contents<'a> {
-        let can_edit = !self.recording.busy();
+        let settings_only = self.settings.is_open();
+        let can_edit = !settings_only && !self.recording.busy();
         let can_insert = can_edit && !self.device_editing_blocked();
         let user_presets = if can_insert {
             devices::user_presets(&self.browser)
@@ -901,24 +946,6 @@ impl Desktop {
                 shortcut: String::new(),
             },
             ResultItem::Command {
-                command: PaletteCommand::UpdateSettings,
-                category: tr("Settings"),
-                name: tr("Settings: Updates"),
-                aliases: "release version github updates",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
-                command: PaletteCommand::GraphicsSettings,
-                category: tr("Settings"),
-                name: tr("Settings: Graphics"),
-                aliases: "graphics rendering opengl frame presentation vsync fps",
-                enabled: true,
-                disabled_reason: None,
-                shortcut: String::new(),
-            },
-            ResultItem::Command {
                 command: PaletteCommand::ShowScripts,
                 category: tr("View"),
                 name: tr("Show scripts"),
@@ -992,6 +1019,16 @@ impl Desktop {
                 .chain(standard_commands)
                 .chain(arrangement_commands)
                 .chain(envelope_commands)
+                .filter(|item| {
+                    !settings_only
+                        || matches!(
+                            item,
+                            ResultItem::Command {
+                                command: PaletteCommand::Standard(command),
+                                ..
+                            } if command.opens_settings()
+                        )
+                })
                 .collect(),
         }
     }
@@ -1173,25 +1210,16 @@ impl Contents<'_> {
         if workspace.session.stamp().generation != palette.generation {
             return Some(Action::TogglePalette);
         }
-        let Self {
-            heading,
-            can_edit,
-            can_insert,
-            plugins,
-            user_presets,
-            tools,
-            commands,
-        } = self;
-        if !*can_edit && palette.form.take().is_some() {
+        if !self.can_edit && palette.form.take().is_some() {
             palette.focus_search = true;
         }
         let modal = egui::Modal::new(Id::new("command-palette")).show(ctx, |ui| {
             let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
             ui.set_width(width);
             ui.set_max_width(width);
-            ui.heading(*heading);
+            ui.heading(self.heading);
             if let Some(form) = &mut palette.form {
-                let current = tools.iter().find(|tool| **tool == form.tool);
+                let current = self.tools.iter().find(|tool| **tool == form.tool);
                 let outcome = form.show(ui, current, workspace);
                 if matches!(outcome, FormOutcome::Cancel) {
                     palette.form = None;
@@ -1202,16 +1230,25 @@ impl Contents<'_> {
                 }
                 None
             } else {
-                palette.search(
-                    ui,
-                    tools,
-                    can_edit.then_some(workspace),
-                    can_insert.then_some((plugins.as_slice(), user_presets.as_slice())),
-                    commands.iter().cloned(),
-                    usage,
-                )
+                palette.search(ui, self, workspace, usage, ime)
             }
         });
+        if ime {
+            // Immediate viewports filter IME keys after egui's focus pass.
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.set_focus_lock_filter(
+                        id,
+                        egui::EventFilter {
+                            escape: true,
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                        },
+                    );
+                }
+            });
+        }
         if ime || !ctx.input(input_focused) {
             return None;
         }
@@ -1248,8 +1285,10 @@ impl Palette {
         device_target: devices::Target,
         modular: Option<ModularTarget>,
         envelope_target: Option<EnvelopeTarget>,
+        settings_only: bool,
     ) -> Self {
         Self {
+            settings_only,
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
             envelope_target,
@@ -1266,16 +1305,33 @@ impl Palette {
         }
     }
 
-    fn search<'a>(
+    fn search(
         &mut self,
         ui: &mut Ui,
-        tools: &'a [PaletteTool],
-        workspace: Option<&'a Workspace>,
-        device_entries: Option<(&'a [devices::Entry], &'a [devices::Entry])>,
-        commands: impl Iterator<Item = ResultItem<'a>>,
+        contents: &Contents<'_>,
+        project: &Workspace,
         usage: &mut Usage,
+        ime: bool,
     ) -> Option<Action> {
+        let workspace = contents.can_edit.then_some(project);
+        let device_entries = contents.can_insert.then_some((
+            contents.plugins.as_slice(),
+            contents.user_presets.as_slice(),
+        ));
+        let commands = contents.commands.iter().cloned();
+        let tools = &contents.tools;
         let (up, down, enter, enter_press, apply_mode, mode, tab) = ui.input_mut(|input| {
+            if ime {
+                return (
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    devices::Mode::default(),
+                    None,
+                );
+            }
             let enter_modifiers = input.events.iter().find_map(|event| match event {
                 egui::Event::Key {
                     key: Key::Enter,
@@ -1307,7 +1363,9 @@ impl Palette {
         });
         if let Some(step) = tab {
             let filters = [None, Some('>'), Some('@'), Some('+'), Some('#'), Some('~')];
-            let filters = if self.modular.is_some() {
+            let filters = if self.settings_only {
+                &filters[..2]
+            } else if self.modular.is_some() {
                 &filters[..]
             } else {
                 &filters[..5]
@@ -1352,7 +1410,9 @@ impl Palette {
         let (prefix, query) = split_prefix(&query);
         let empty = query.is_empty() && prefix.is_none();
         if empty {
-            ui.label(if self.modular.is_some() {
+            ui.label(if self.settings_only {
+                "> Settings"
+            } else if self.modular.is_some() {
                 "> Commands · @ Tracks · + Devices · # Presets · ~ Modular"
             } else {
                 "> Commands · @ Tracks · + Devices · # Presets"
@@ -1635,7 +1695,8 @@ impl Palette {
                 }
             });
         let item = &hits.get(picked?)?.4;
-        if !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx()) {
+        if ime || !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx())
+        {
             return None;
         }
         match item {
@@ -1644,7 +1705,7 @@ impl Palette {
                 ..
             } => Some(Action::RunPaletteCommand(
                 *command,
-                workspace?.session.stamp(),
+                project.session.stamp(),
                 ui.ctx().viewport_id(),
             )),
             ResultItem::Command { command, .. } => {
@@ -1659,12 +1720,6 @@ impl Palette {
                     PaletteCommand::ToggleAutomationMode => Action::ToggleAutomationMode,
                     PaletteCommand::ToggleClipTrackMode => Action::ToggleClipTrackMode,
                     PaletteCommand::ShowScripts => Action::OpenScripts,
-                    PaletteCommand::GraphicsSettings => {
-                        Action::OpenPaletteSettings(SettingsPage::Graphics, ui.ctx().viewport_id())
-                    }
-                    PaletteCommand::UpdateSettings => {
-                        Action::OpenPaletteSettings(SettingsPage::Updates, ui.ctx().viewport_id())
-                    }
                     PaletteCommand::ImportCustomDevice => Action::ImportCustomDevice,
                     PaletteCommand::FadeAtSplits => {
                         let workspace = workspace?;

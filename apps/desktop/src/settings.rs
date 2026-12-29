@@ -2601,19 +2601,28 @@ impl Settings {
             .label(self.current.show_graphics_fps)
     }
 
+    pub(crate) fn editing_shortcut(&self) -> bool {
+        self.shortcut_editor.editing()
+    }
+
+    fn open_page(&mut self, page: Page) {
+        if !self.is_open() {
+            self.open();
+        }
+        self.page = page;
+        self.reveal_settings_page = true;
+    }
+
     pub(crate) fn open_graphics(&mut self) {
-        self.open();
-        self.page = Page::Graphics;
+        self.open_page(Page::Graphics);
     }
 
     pub(crate) fn open_audio(&mut self) {
-        self.open();
-        self.page = Page::AudioEngine;
+        self.open_page(Page::AudioEngine);
     }
 
     pub(crate) fn open_shortcuts(&mut self) {
-        self.open();
-        self.page = Page::Shortcuts;
+        self.open_page(Page::Shortcuts);
     }
 
     pub(crate) fn open_midi(&mut self) {

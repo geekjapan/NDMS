@@ -1378,6 +1378,16 @@ fn f0120_detached_track_follow_suspends_and_reveals_in_both_viewports() {
     assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
 }
 
+fn enter_released() -> Event {
+    Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
 fn palette_chord() -> Vec<Event> {
     let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
     vec![
@@ -1965,4 +1975,138 @@ fn f1880_device_palette_closes_with_its_host_and_never_processes_the_close_key()
     ui.idle(ROOT);
     ui.idle(ROOT);
     assert!(palette_drawn(&ui, ROOT));
+}
+
+#[test]
+fn f1880_settings_palette_preserves_the_draft_and_only_navigates_settings() {
+    let mut ui = DesktopWindows::new();
+    ui.app.settings.open_audio();
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let stream = "Stream arrangement WAVs from disk";
+    let saved = ui.app.settings.current.stream_wav;
+    ui.click(ROOT, stream);
+    assert_eq!(ui.app.settings.preview().stream_wav, !saved);
+    ui.control(ROOT, stream, AccessAction::Focus, None);
+    let previous = control(&ui.root, stream).0;
+    let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
+    ui.frame(raw(ROOT, true, vec![Event::Text("+compressor".into())]));
+    assert!(text_is_painted(&ui.root, "No matching results"));
+    ui.frame(raw(
+        ROOT,
+        true,
+        vec![key(Key::Enter, Modifiers::NONE), enter_released()],
+    ));
+    assert!(palette_drawn(&ui, ROOT));
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    ui.idle(ROOT);
+    assert!(!palette_drawn(&ui, ROOT));
+    assert!(ui.app.settings.is_open());
+    assert_eq!(
+        ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        previous
+    );
+
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, vec![Event::Text(">hotkeys".into())]));
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    assert!(ui.app.settings.showing_shortcuts());
+    assert_eq!(ui.app.settings.preview().stream_wav, !saved);
+    assert_eq!(ui.app.settings.current.stream_wav, saved);
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    assert!(!ui.app.settings.is_open());
+    assert_eq!(ui.app.settings.preview().stream_wav, saved);
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+fn f1880_settings_chord_respects_shortcut_capture_and_restores_text_focus() {
+    let mut ui = DesktopWindows::new();
+    ui.app.settings.open_shortcuts();
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let chord = ui
+        .ctx
+        .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::O));
+    ui.click(ROOT, &format!("Open project… · Primary shortcut · {chord}"));
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(!palette_drawn(&ui, ROOT));
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    assert!(ui.app.settings.showing_shortcuts());
+
+    let filter = "Filter names or keys";
+    ui.control(ROOT, filter, AccessAction::Focus, None);
+    let previous = control(&ui.root, filter).0;
+    ui.frame(raw(ROOT, true, vec![Event::Text("open".into())]));
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(!palette_drawn(&ui, ROOT));
+    assert_eq!(
+        ui.root
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        previous
+    );
+    ui.frame(raw(ROOT, true, vec![Event::Text(" project".into())]));
+    assert_eq!(control(&ui.root, filter).1.value(), Some("open project"));
+}
+
+#[test]
+fn f1880_device_ime_commit_never_applies_or_dismisses_the_pending_result() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    ui.idle(device);
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    ui.frame(raw(
+        device,
+        true,
+        vec![
+            Event::Ime(egui::ImeEvent::Enabled),
+            Event::Ime(egui::ImeEvent::Preedit("+comp".into())),
+        ],
+    ));
+    ui.shortcut(device, Key::Escape, Modifiers::NONE);
+    assert!(palette_drawn(&ui, device));
+    ui.frame(raw(
+        device,
+        true,
+        vec![
+            Event::Ime(egui::ImeEvent::Commit("+compressor".into())),
+            key(Key::Enter, Modifiers::NONE),
+            enter_released(),
+        ],
+    ));
+    ui.idle(device);
+    assert!(palette_drawn(&ui, device));
+    assert!(ui.inspect(device, |output| text_is_painted(output, "+compressor")));
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+    ui.shortcut(device, Key::Enter, Modifiers::NONE);
+    assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+    assert!(!palette_drawn(&ui, device));
 }
