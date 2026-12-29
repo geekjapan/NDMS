@@ -37,17 +37,20 @@ impl Panel {
     }
 
     fn frame(&self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
-        let track = self.session.track_id(0).unwrap();
-        let tracks = self.session.document().manifest()["tracks"]
-            .as_array()
-            .unwrap();
+        self.frame_for(&self.session, events)
+    }
+
+    fn frame_for(
+        &self,
+        session: &ProjectSession,
+        events: Vec<Event>,
+    ) -> (Vec<ClippedShape>, Vec<Command>) {
+        let track = session.track_id(0).unwrap();
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
         let node = &tracks[0];
-        let id = self
-            .session
-            .device_id(track, DeviceKind::Instrument, 0)
-            .unwrap();
-        let card = find_card(&self.session, track, node, id).unwrap();
-        let native = Ok(self.session.rhythm_state(track).unwrap().parameters);
+        let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let card = find_card(session, track, node, id).unwrap();
+        let native = Ok(session.rhythm_state(track).unwrap().parameters);
         let params = parameters(card.stage, card.value, Some(&native)).unwrap();
         let mut commands = Vec::new();
         let output = self.ctx.run(
@@ -67,7 +70,7 @@ impl Panel {
                         ui,
                         card,
                         Chain {
-                            session: &self.session,
+                            session,
                             track,
                             tracks,
                             node,
@@ -799,4 +802,105 @@ fn rhythm_lane_picker_lists_the_kit_and_card_macro_drag_records_its_own_id() {
         target,
         ndms_session::AutomationTarget::Device { device, param: 85 }
     );
+}
+
+#[test]
+fn rhythm_drags_record_intermediate_moves_and_undo_together() {
+    use crate::{Action, Desktop, Workspace};
+    for (tab, label, ids) in [
+        ("Macros", Some("0.000"), vec!["macro1"]),
+        ("Voice controls", Some("0.220"), vec!["v0_tune"]),
+        ("Hit contour", None, vec!["v0_decay", "v0_tune"]),
+    ] {
+        let panel = Panel::new(460.);
+        let ctx = &panel.ctx;
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(panel.session.document().clone(), ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, ctx);
+        app.playback.playing = true;
+        let mut frame = |beat, events| {
+            app.playback.beat = beat;
+            app.publish_graph_recording(ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let (shapes, commands) = panel.frame_for(session, events);
+            app.record_parameter_drags(ctx);
+            if !commands.is_empty() {
+                app.dispatch(Action::PanelCommands(stamp, commands), ctx);
+            }
+            app.finish_parameter_pointer(ctx);
+            shapes
+        };
+        let at = tests::text_position(&frame(0., vec![]), tab);
+        frame(
+            0.,
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, true, Modifiers::NONE),
+                pointer(at, false, Modifiers::NONE),
+            ],
+        );
+        let shapes = frame(0., vec![]);
+        let origin = if let Some(label) = label {
+            tests::text_position(&shapes, label)
+        } else {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if (r.rect.height() - 58.).abs() < 0.5 && r.rect.width() > 200. =>
+                    {
+                        Some(r.rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        frame(
+            0.25,
+            vec![
+                Event::PointerMoved(origin),
+                pointer(origin, true, Modifiers::NONE),
+            ],
+        );
+        for (beat, delta) in [(0.5, 20.), (0.75, 40.)] {
+            frame(
+                beat,
+                vec![Event::PointerMoved(origin + egui::vec2(delta, -delta / 4.))],
+            );
+        }
+        frame(
+            1.,
+            vec![pointer(
+                origin + egui::vec2(40., -10.),
+                false,
+                Modifiers::NONE,
+            )],
+        );
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let lanes = &session.document().manifest()["tracks"][0]["automation"];
+        assert_eq!(
+            lanes.as_array().map(Vec::len),
+            Some(ids.len()),
+            "{tab} {lanes}"
+        );
+        for id in ids {
+            let lane = lanes
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|lane| lane["pluginParamId"] == id)
+                .unwrap();
+            let points = lane["points"].as_array().unwrap();
+            assert!(points.iter().any(|p| p["beat"] == 0.5), "{id} {points:?}");
+            assert_eq!(points.last().unwrap()["beat"], 1.);
+            assert_ne!(
+                points.first().unwrap()["value"],
+                points.last().unwrap()["value"]
+            );
+        }
+        session.undo(session.stamp()).unwrap();
+        assert!(!session.can_undo());
+        assert!(session.document().manifest()["tracks"][0]["automation"].is_null());
+    }
 }

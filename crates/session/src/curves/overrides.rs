@@ -192,13 +192,21 @@ impl ProjectSession {
         {
             return self.apply_live_mix(expected, commands, control);
         }
-        if let [command @ Command::EditRhythm { .. }] = commands
-            && let Some((AutomationTarget::Device { device, param }, _)) =
-                self.recordable_parameter(command)
+        if let [Command::EditRhythm { track, edit }] = commands
+            && let Some(device) = self.device_id(*track, DeviceKind::Instrument, 0)
         {
+            // An XY gesture changes both lanes in a single undoable command.
+            let (values, single) = match edit {
+                crate::RhythmEdit::SetParameters { values } => (values.as_slice(), None),
+                _ => (
+                    &[][..],
+                    crate::device::rhythm::automation_value(edit).map(|(index, _)| index),
+                ),
+            };
+            let indices = values.iter().map(|&(index, _)| index).chain(single);
             return self.apply_with_overrides(
                 expected,
-                std::iter::once(ManualTarget::Parameter(device, param)),
+                indices.map(|index| ManualTarget::Parameter(device, index)),
                 |session| session.apply(expected, commands),
             );
         }

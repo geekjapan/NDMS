@@ -80,6 +80,21 @@ fn every_rhythm_card_parameter_records_as_one_named_lane() {
     assert!(s.document().manifest()["tracks"][0]["automation"].is_null());
     s.redo(s.stamp()).unwrap();
     assert_eq!(s.document().manifest(), song.manifest());
+    // A single graph drag can take over two lanes in one manual edit.
+    s.apply_manual(
+        s.stamp(),
+        &[Command::EditRhythm {
+            track,
+            edit: RhythmEdit::SetParameters {
+                values: vec![(0, 0.15), (1, 0.35)],
+            },
+        }],
+    )
+    .unwrap();
+    assert_eq!(s.automation_override_count(), 2);
+    let mut lanes: Vec<_> = s.overridden_automation(Some(track)).collect();
+    lanes.sort_unstable();
+    assert_eq!(lanes, [0, 1]);
 }
 
 #[test]
