@@ -2967,9 +2967,9 @@ impl Editor {
             (
                 Section::Clip,
                 if midi_loop(target.data).is_some() {
-                    14.0
+                    15.0
                 } else {
-                    7.0
+                    8.0
                 },
             ),
             (Section::Notes, if self.note.is_some() { 7.0 } else { 3.0 }),
@@ -3091,9 +3091,22 @@ impl Editor {
     ) {
         let clip = target.id;
         let length = (target.clip.end - target.clip.start).max(MIN_LENGTH);
-        if target.session_slot.is_some() {
-            ui.label(secondary(format!("Length  ·  {length} beats")));
+        if let Some(scene) = target.session_slot {
+            if let Some(length_beats) = field::slot_length(ui, target, length) {
+                out.push(Command::SetSessionSlotLength {
+                    track: target.track.id,
+                    scene,
+                    length_beats,
+                });
+            }
             return;
+        }
+        if let Some(start) = field::start(ui, target) {
+            let place = (clip, target.track.id, start);
+            out.push(target.session.arrangement_move(vec![place]));
+        }
+        if let Some(length_beats) = field::length(ui, target, length) {
+            out.push(Command::ResizeMidiClip { clip, length_beats });
         }
         let region = midi_loop(target.data);
         let mut enabled = region.is_some();
@@ -3161,9 +3174,6 @@ impl Editor {
                     start_beat: beat - 1.0,
                 });
             }
-            if let Some(length_beats) = field::length(ui, target, length) {
-                out.push(Command::ResizeMidiClip { clip, length_beats });
-            }
             let duplicate = ui.button("Duplicate linked").clicked();
             if duplicate {
                 out.push(Command::DuplicateClip {
@@ -3183,7 +3193,7 @@ impl Editor {
             }
         };
         if in_panel {
-            side_panel::more(ui, if region.is_some() { 12.0 } else { 5.0 }, details);
+            side_panel::more(ui, if region.is_some() { 11.0 } else { 4.0 }, details);
         } else {
             details(ui);
         }

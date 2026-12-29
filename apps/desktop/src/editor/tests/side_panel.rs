@@ -16,6 +16,8 @@ struct ClipView {
     selection: Selection,
     size: Vec2,
     time: f64,
+    /// The Session scene on screen in place of the arrangement clip.
+    scene: Option<usize>,
 }
 
 impl ClipView {
@@ -59,6 +61,7 @@ impl ClipView {
             editor: Editor::default(),
             size: vec2(940.0, 580.0),
             time: 0.0,
+            scene: None,
         }
     }
 
@@ -75,6 +78,21 @@ impl ClipView {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(scene) = self.scene {
+                        let track = self.selection.track;
+                        let index = self.session.track_index(track).unwrap();
+                        let tracks = &self.session.document().manifest()["tracks"];
+                        let row = &tracks[index]["sessionSlots"][scene];
+                        commands = self.editor.show_session_slot(
+                            ui,
+                            &self.session,
+                            &song,
+                            &self.assets,
+                            (track, scene, &Clip::session_slot(row), row),
+                            None,
+                        );
+                        return;
+                    }
                     commands = self.editor.show(
                         ui,
                         &self.session,
@@ -300,6 +318,111 @@ fn length_uses_bars_beats_sixteenths_and_refuses_overlap_without_changing_the_lo
 }
 
 #[test]
+fn start_moves_the_clip_by_bars_beats_sixteenths_and_refuses_another_clips_place() {
+    let mut view = ClipView::new();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(3);
+    manifest["tracks"] = json!([{"type":1,"midiClips":[
+        {"startBeat":1.25,"lengthBeats":4.,"notes":[{"pitch":60,"start":0.5,"length":1}]},
+        {"startBeat":12.,"lengthBeats":4.,"notes":[]}
+    ]}]);
+    view.session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    view.selection.track = view.session.track_id(0).unwrap();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    // BeatText.cs counts positions from 1, here in bars of three beats.
+    assert!(painted(&view.idle(), "1.2.2"));
+    let before = view.session.document().manifest().clone();
+    // Beat 9 reaches the clip at 12, and 15 lies inside it (Timeline.MoveClipTo 96-105).
+    for input in [
+        "4.1.1", "6.1.1", "0.1.1", "1.4.1", "1.1.5", "1.1.1.1", "-1", "1.2.2",
+    ] {
+        assert!(
+            typed_readout(&mut view, "Clip start", input, Key::Enter).is_empty(),
+            "{input}"
+        );
+    }
+    assert!(typed_readout(&mut view, "Clip start", "2", Key::Escape).is_empty());
+    assert!(!view.session.can_undo());
+
+    let commands = typed_readout(&mut view, "Clip start", "3:2:3", Key::Enter);
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    assert!(painted(&view.idle(), "3.2.3"));
+    let after = view.session.document().manifest().clone();
+    let mut expected = before.clone();
+    expected["tracks"][0]["midiClips"][0]["startBeat"] = json!(7.5);
+    assert_eq!(after["tracks"], expected["tracks"]);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+    assert!(!view.session.can_undo());
+
+    // Six pixels are one beat, and a drag stops at the start of the song.
+    for (distance, beat) in [(-12., 3.), (60., 0.)] {
+        let at = buttons(&view.idle(), "Clip start")
+            .next()
+            .unwrap()
+            .1
+            .center();
+        let to = at + vec2(0., distance);
+        view.frame(vec![Event::PointerMoved(at), click(at, true)]);
+        assert!(view.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        let commands = view.frame(vec![click(to, false)]).1;
+        assert_eq!(commands.len(), 1);
+        view.session.apply(view.session.stamp(), &commands).unwrap();
+        assert_eq!(
+            view.session.document().manifest()["tracks"][0]["midiClips"][0]["startBeat"],
+            json!(beat)
+        );
+        view.session.undo(view.session.stamp()).unwrap();
+    }
+}
+
+#[test]
+fn a_session_clip_takes_a_length_of_a_sixteenth_to_256_bars_and_has_no_start() {
+    let mut view = ClipView::new();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["tracks"] = json!([{"type":1,"sessionSlots":[
+        {"scene":0,"lengthBeats":6,"loop":true,"notes":[{"pitch":60,"start":4,"length":1}]}
+    ]}]);
+    view.session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    view.selection.track = view.session.track_id(0).unwrap();
+    view.scene = Some(0);
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    let shown = view.idle();
+    assert!(painted(&shown, "1.2.0"));
+    assert!(buttons(&shown, "Clip start").next().is_none());
+    let before = view.session.document().manifest().clone();
+    // SessionClipLength.cs 14-24.
+    for input in ["0.0.0", "256.0.1", "1.4.0", "1.2.0"] {
+        assert!(
+            typed_readout(&mut view, "Clip length", input, Key::Enter).is_empty(),
+            "{input}"
+        );
+    }
+    for (input, beats) in [("0.0.1", 0.25), ("0.3.2", 3.5), ("256", 1024.)] {
+        let commands = typed_readout(&mut view, "Clip length", input, Key::Enter);
+        assert!(
+            matches!(commands.as_slice(),
+                [Command::SetSessionSlotLength { scene: 0, length_beats, .. }]
+                    if *length_beats == beats),
+            "{input} {commands:?}"
+        );
+        view.session.apply(view.session.stamp(), &commands).unwrap();
+        // The notes past a shorter end stay in the clip.
+        let mut expected = before.clone();
+        expected["tracks"][0]["sessionSlots"][0]["lengthBeats"] = json!(beats);
+        assert_eq!(
+            view.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+        view.session.undo(view.session.stamp()).unwrap();
+        assert_eq!(view.session.document().manifest(), &before);
+    }
+}
+
+#[test]
 fn length_drag_is_one_edit_and_escape_or_lost_focus_does_not_resize() {
     let mut view = ClipView::new();
     view.editor.clip_panel.midi.picked = Section::Clip;
@@ -355,6 +478,29 @@ fn points_view() -> ClipView {
     assert!(painted(&view.idle(), "Points"));
     select_all_points(&mut view);
     view
+}
+
+/// Picks Pan in the list of envelopes.
+fn show_pan(view: &mut ClipView) {
+    for label in ["Volume", "Pan"] {
+        let at = view
+            .idle()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert!(
+            view.frame(vec![Event::PointerMoved(at), click(at, true)])
+                .1
+                .is_empty()
+        );
+        assert!(view.frame(vec![click(at, false)]).1.is_empty());
+    }
 }
 
 fn select_all_points(view: &mut ClipView) {
@@ -475,27 +621,10 @@ fn points_drag_previews_then_cancels_or_commits_and_time_entry_moves_the_group()
 #[test]
 fn points_pan_and_position_stop_as_a_group_and_reject_invalid_readouts() {
     let mut view = points_view();
-    for label in ["Volume", "Pan"] {
-        let at = view
-            .idle()
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing {label}"));
-        assert!(
-            view.frame(vec![Event::PointerMoved(at), click(at, true)])
-                .1
-                .is_empty()
-        );
-        assert!(view.frame(vec![click(at, false)]).1.is_empty());
-    }
+    show_pan(&mut view);
     select_all_points(&mut view);
-    assert!(painted(&view.idle(), "-25.0% – 75.0%"));
+    // NotaNum.cs 59-63.
+    assert!(painted(&view.idle(), "25L – 75R"));
     for input in ["NaN", "inf", "0 – 50", "abc", "10 dB"] {
         assert!(typed_readout(&mut view, "Value (%)", input, Key::Enter).is_empty());
     }
@@ -816,6 +945,106 @@ fn envelope_panels_prioritize_the_primary_rows_at_intermediate_heights() {
     assert!(view.click("More…").is_empty());
     assert!(painted(&view.idle(), "Leave selected points"));
     assert!(!view.session.can_undo());
+}
+
+/// The spin buttons that read as a level, from left to right.
+fn heights(output: &FullOutput) -> Vec<(String, Rect)> {
+    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+    let mut found: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::SpinButton)
+        .filter_map(|(_, node)| {
+            let text = node.value()?.to_owned();
+            let bounds = node.bounds()?;
+            let level = text.contains("dB") || text.ends_with(['L', 'R', 'C']);
+            level.then(|| {
+                let min = pos2(bounds.x0 as f32, bounds.y0 as f32);
+                (
+                    text,
+                    Rect::from_min_max(min, pos2(bounds.x1 as f32, bounds.y1 as f32)),
+                )
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+    found
+}
+
+/// EnvelopeShapesSection.cs 45-46 and 109-110.
+#[test]
+fn shape_heights_read_and_take_the_unit_of_the_envelope() {
+    let mut view = points_view();
+    view.size = vec2(940., 720.);
+    assert!(view.click("Shapes").is_empty());
+    let texts = |view: &mut ClipView| -> Vec<String> {
+        heights(&view.idle())
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    };
+    let type_height = |view: &mut ClipView, index: usize, text: &str| {
+        let at = heights(&view.idle())[index].1.center();
+        assert!(
+            view.frame(vec![Event::PointerMoved(at), click(at, true)])
+                .1
+                .is_empty()
+        );
+        assert!(view.frame(vec![click(at, false)]).1.is_empty());
+        view.idle();
+        assert!(view.frame(vec![Event::Text(text.into())]).1.is_empty());
+        assert!(view.frame(vec![press(Key::Enter)]).1.is_empty());
+        view.idle();
+    };
+    assert_eq!(texts(&mut view), ["-14.0 dB", "-0.9 dB"]);
+    type_height(&mut view, 0, "-20 dB");
+    type_height(&mut view, 1, "−6");
+    assert_eq!(texts(&mut view), ["-20.0 dB", "-6.0 dB"]);
+    // Low stays at or below High, and High ends at the top of the range.
+    type_height(&mut view, 0, "0");
+    assert_eq!(texts(&mut view), ["-6.0 dB", "-6.0 dB"]);
+    type_height(&mut view, 0, "-∞");
+    type_height(&mut view, 1, "12");
+    assert_eq!(texts(&mut view), ["−∞ dB", "0.0 dB"]);
+    type_height(&mut view, 0, "-20");
+    type_height(&mut view, 1, "loud");
+    assert_eq!(texts(&mut view), ["-20.0 dB", "0.0 dB"]);
+    let edits = view.click("Insert shape");
+    let points = apply_points(&mut view, edits);
+    let levels = points.iter().map(|p| p.value);
+    let inside = |v: &f64| (0.1 - 1e-9..=1. + 1e-9).contains(v);
+    assert!(
+        levels
+            .clone()
+            .filter(inside)
+            .any(|v| (v - 0.1).abs() < 1e-6)
+    );
+    assert!(levels.clone().any(|v| (v - 1.).abs() < 1e-6));
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(!view.session.can_undo());
+}
+
+/// The same heights on Pan, whose range is −1 to 1.
+#[test]
+fn shape_heights_on_pan_read_as_the_mixer_writes_them() {
+    let mut view = points_view();
+    view.size = vec2(940., 720.);
+    show_pan(&mut view);
+    assert!(view.click("Shapes").is_empty());
+    let shown = |view: &mut ClipView| {
+        let shown = heights(&view.idle());
+        [shown[0].0.clone(), shown[1].0.clone()]
+    };
+    assert_eq!(shown(&mut view), ["60L", "80R"]);
+    for (index, text) in [(0, "30L"), (1, "C")] {
+        let at = heights(&view.idle())[index].1.center();
+        view.frame(vec![Event::PointerMoved(at), click(at, true)]);
+        view.frame(vec![click(at, false)]);
+        view.idle();
+        view.frame(vec![Event::Text(text.into())]);
+        view.frame(vec![press(Key::Enter)]);
+    }
+    assert_eq!(shown(&mut view), ["30L", "C"]);
 }
 
 #[test]

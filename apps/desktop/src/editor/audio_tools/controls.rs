@@ -5,6 +5,7 @@
 use super::edits::{
     self, Bounds, CleanOptions, CopiedEnvelope, Item, Shape, ShapeOptions, TimeRange, Transform,
 };
+use super::points::{level, read_level};
 use super::{
     ClipId, Frame, Key, Lane, Modifiers, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum,
     pos2, side_panel,
@@ -329,7 +330,7 @@ impl Controls {
                 if picked {
                     self.view = Some(Preview::Shape);
                 }
-                self.shape_options(ui);
+                self.shape_options(ui, bounds.lane);
             }
             Section::Clean => {
                 if items.len() >= 3 {
@@ -573,7 +574,7 @@ impl Controls {
         }
     }
 
-    fn shape_options(&mut self, ui: &mut Ui) {
+    fn shape_options(&mut self, ui: &mut Ui, lane: Lane) {
         let choices = [
             (Shape::Ramp, "Ramp"),
             (Shape::Sine, "Sine"),
@@ -588,7 +589,9 @@ impl Controls {
             .1;
         let shapes = |ui: &mut Ui| {
             for (shape, label) in choices {
-                ui.selectable_value(&mut self.shape.shape, shape, label);
+                if shape_button(ui, shape, label, self.shape.shape == shape).clicked() {
+                    self.shape.shape = shape;
+                }
             }
         };
         let menu = egui::containers::menu::is_in_menu(ui);
@@ -603,19 +606,24 @@ impl Controls {
             ui.label("Repeats");
             ui.add(egui::DragValue::new(&mut self.shape.repeats).range(1..=16));
         });
+        // A height is a share of the envelope's range and reads as the level it stands for.
+        let least = minimum(lane);
+        let says = move |height: f64, _| level(lane, least + height * (1. - least));
+        let reads = move |text: &str| Some((read_level(lane, text)? - least) / (1. - least));
         let heights = |ui: &mut Ui, shape: &mut ShapeOptions| {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Low / high");
-                ui.add(
-                    egui::DragValue::new(&mut shape.low)
-                        .range(0.0..=shape.high)
-                        .speed(0.01),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut shape.high)
-                        .range(shape.low..=1.0)
-                        .speed(0.01),
-                );
+                let (low, high) = (shape.low, shape.high);
+                for (value, range) in [(&mut shape.low, 0.0..=high), (&mut shape.high, low..=1.0)] {
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .range(range)
+                            .speed(0.01)
+                            .custom_formatter(says)
+                            .custom_parser(reads)
+                            .update_while_editing(false),
+                    );
+                }
             });
         };
         let mode = |ui: &mut Ui, shape: &mut ShapeOptions| {
@@ -925,4 +933,42 @@ mod tests {
         assert_eq!(Handle::hit(rect, rect.left_top()), Some(Handle::TiltLeft));
         assert_eq!(Handle::hit(rect, rect.right_top()), Some(Handle::TiltRight));
     }
+}
+
+/// A shape's name behind its outline, as Glyph.cs draws it on a 24 px field.
+fn shape_button(ui: &mut Ui, shape: Shape, label: &str, selected: bool) -> Response {
+    const SIZE: f32 = 16.;
+    let id = egui::Id::new("envelope-shape-outline");
+    let outline = egui::Atom::custom(id, egui::Vec2::splat(SIZE));
+    let button = egui::Button::selectable(selected, (outline, label)).atom_ui(ui);
+    if let Some(area) = button.rect(id) {
+        let at = |[x, y]: [f32; 2]| area.min + egui::vec2(x, y) * (SIZE / 24.);
+        let points: Vec<_> = match shape {
+            Shape::Ramp => [[3., 17.], [21., 7.]].map(at).into(),
+            Shape::Triangle => [[3., 17.], [12., 7.], [21., 17.]].map(at).into(),
+            Shape::Square => [
+                [3., 17.],
+                [3., 7.],
+                [12., 7.],
+                [12., 17.],
+                [21., 17.],
+                [21., 7.],
+            ]
+            .map(at)
+            .into(),
+            Shape::Adsr => [[3., 17.], [7., 7.], [11., 12.], [16., 12.], [21., 17.]]
+                .map(at)
+                .into(),
+            Shape::Sine => (0..=18_u8)
+                .map(f32::from)
+                .map(|x| at([3. + x, 12. + 5. * (x / 18. * std::f32::consts::TAU).cos()]))
+                .collect(),
+        };
+        let color = ui
+            .style()
+            .interact_selectable(&button.response, selected)
+            .text_color();
+        ui.painter().line(points, egui::Stroke::new(1.5, color));
+    }
+    button.response
 }
