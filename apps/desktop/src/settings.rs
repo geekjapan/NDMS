@@ -4025,6 +4025,7 @@ mod tests {
         let defaults = Preferences::default();
         for (action, key) in [
             (Export, SaveAs),
+            (Export, SaveVersionWithNote),
             (SaveAs, Save),
             (Export, Consolidate),
             (Export, Record),
