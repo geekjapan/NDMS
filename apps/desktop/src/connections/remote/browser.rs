@@ -196,7 +196,8 @@ fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port(
     let mut app = Desktop::empty(None, vec![]);
     let before = json!({"formatVersion":39,"uid":"aa7d0e42-1b58-4477-8571-0f5cd180ac91",
         "transport":{"bpm":120,"masterVolume":1.0,"timeSigDenominator":4,"timeSigNumerator":4},"tracks":[
-        {"name":"Synthetic A","type":1,"armed":true,"instrument":{"kind":0}},
+        {"name":"Synthetic A","type":1,"armed":true,"instrument":{"kind":0},
+            "devices":[{"builtinKind":7,"params":[0.3,0.4,0,0,0,0.5,0.15,0.45,0]}]},
         {"name":"Synthetic B","type":1,"armed":true,"instrument":{"kind":0}}
     ]});
     app.workspace = Some(Workspace::new(
@@ -232,6 +233,27 @@ fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port(
             assert!(app.recording.active_take_journal().is_some());
             return;
         }
+        if step == "grant" {
+            let phone = app.remote.hub.active_clients().pop().unwrap();
+            app.remote
+                .handle(Intent::Access(phone.device.id, Access::Control))
+                .unwrap();
+            assert!(app.parameter_write_available());
+            return;
+        }
+        if step == "written" {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !app.parameter_recording_pending() {
+                app.tick_remote(&ctx, false);
+                app.recording_tick(&ctx);
+                assert!(
+                    Instant::now() < deadline,
+                    "no automation in the active MIDI take"
+                );
+                thread::sleep(Duration::from_millis(3));
+            }
+            return;
+        }
         if step == "second" {
             app.remote.handle(Intent::NewCode).unwrap();
             return;
@@ -261,12 +283,22 @@ fn f0772_remote_chromium_records_keys_pads_and_a_disconnect_without_a_midi_port(
             pitches.push(pitch);
         }
     });
-    assert_eq!(steps.len(), 7);
+    assert_eq!(steps.len(), 9);
     assert_eq!(pitches.len(), 2);
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
     let path = temp.path().join("remote.nota");
     app.save_remote_test_take(&ctx, &path);
     let saved = ProjectDocument::open(&path).unwrap();
+    let lane = &saved.manifest()["tracks"][0]["automation"][0];
+    assert_eq!(lane["target"], 2);
+    assert!(
+        lane["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["value"] == 0.6),
+        "{lane}"
+    );
     for (i, pitch) in pitches.into_iter().enumerate() {
         let clips = &saved.manifest()["tracks"][i]["midiClips"];
         let notes = clips[0]["notes"].as_array().unwrap();

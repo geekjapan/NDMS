@@ -4599,7 +4599,10 @@ impl Desktop {
             } else if !draining {
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 if let HostAction::PhoneControls { moves, learning } = event.action {
-                    if let Some(workspace) = &self.workspace {
+                    // A preceding transport command in this batch may have closed the pass.
+                    if writing == self.parameter_write_available()
+                        && let Some(workspace) = &self.workspace
+                    {
                         let commands = self.midi_monitor.phone_commands(
                             &workspace.session,
                             moves,

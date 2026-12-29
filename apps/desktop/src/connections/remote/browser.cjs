@@ -112,6 +112,14 @@ async function exercise(browser) {
     await step('record');
     for (const [index, screen] of ['Keys', 'Pads'].entries()) {
       if (index) {
+        await step('grant');
+        await button('XY').tap();
+        await page.locator('.xy-help').filter({ hasText: 'Recording automation' }).waitFor();
+        await page.locator('[data-xy-axis="1"]').evaluate(input => {
+          input.value = '60';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await step('written');
         const tracks = page.locator('#tracks');
         const id = await tracks.locator('option').nth(1).getAttribute('value');
         const changed = ws.waitForEvent('framereceived', { predicate: ({ payload }) => {
