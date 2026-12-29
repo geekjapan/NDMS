@@ -10,19 +10,19 @@ use std::{
 };
 
 use eframe::egui::{self, ScrollArea, Ui};
-use ndms_engine::EffectTouch;
+use ndms_engine::{EffectTarget, EffectTouch};
 use ndms_remote::{
     Access, ApprovedBinding, ArticulationSelection, Client, Fader, HostCapabilities, LocalAddress,
     LocalAddressKind, LocalBinding, LocalInterfaces, PhoneMove, PrivateNetwork, RemoteEvent,
     RemoteHub, TRUST_LIFETIME, TrustedDevice, local_interfaces,
 };
-use ndms_session::{Command, ProjectSession, RackEdit, Stamp, TrackId};
+use ndms_session::{AutomationTarget, Command, ProjectSession, RackEdit, Stamp, TrackId};
 use ndms_transport::Transport;
 
 use super::port_in_use;
 use crate::{
     Workspace,
-    devices_editor::{device_target, rack_macros},
+    devices_editor::{insert_id, lane_target, rack_macros},
     midi_monitor::EditedPages,
     playback::Playback,
     record::RemoteSlotTake,
@@ -1122,12 +1122,16 @@ pub(crate) fn preview_commands(
             Command::SetMasterVolume { volume } => mix.push((Fader::MasterVolume, volume)),
             Command::SetDeviceParameter {
                 device,
-                index,
+                index: param,
                 value,
             } => {
-                if let Some(target) = device_target(session, device)
-                    && let Ok(index) = u32::try_from(index)
-                {
+                let target = match insert_id(session, device) {
+                    Some(id) => {
+                        (u32::try_from(param).ok()).map(|index| (EffectTarget::Insert(id), index))
+                    }
+                    None => lane_target(session, AutomationTarget::Device { device, param }),
+                };
+                if let Some((target, index)) = target {
                     effects.push((target, index, value as f32));
                 }
             }

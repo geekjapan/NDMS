@@ -19,11 +19,11 @@ pub enum EffectTarget {
         rack: RackAddress,
         control: RackControl,
     },
-    /// The built-in instrument of a track, which is not in a rack.
+    /// A parameter of a track's own instrument.
     Instrument {
         track: usize,
     },
-    /// A built-in MIDI effect of a track, which is not in a rack.
+    /// A parameter of a MIDI device in the track's own chain.
     Midi {
         track: usize,
         slot: usize,

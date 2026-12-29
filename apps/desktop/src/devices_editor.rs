@@ -25,7 +25,7 @@ mod effect_panel;
 use effect_panel::preview::Audition;
 pub(crate) use effect_panel::{
     Request as EffectRequest,
-    preview::{device_target, node_id, rack_macros},
+    preview::{insert_id, lane_target, node_id, rack_macros},
     take_effect_previews,
 };
 mod envelope;

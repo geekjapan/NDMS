@@ -965,8 +965,8 @@ impl Control {
         self.mix.replace(&[]);
     }
 
-    /// Replace the built-in device touches on this exact graph. Live notes hear them while the
-    /// transport is stopped, as Nota writes a control at once (ControlParams.cs 97-127).
+    /// Replace the held device controls on this exact graph. A stopped transport still
+    /// sounds live notes and monitored inputs, so it takes them too.
     /// Unknown controls and out-of-range values are ignored.
     pub fn preview_effect_parameters(
         &mut self,

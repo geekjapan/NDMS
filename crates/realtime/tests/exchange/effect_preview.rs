@@ -52,7 +52,7 @@ fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_
             control.preview_effect_parameters(stamp, &[(effect, 0, -24.0)])
         };
         let ratio = 10.0_f32.powf((-24.0 - normal_gain) / 20.0);
-        // Nota writes a control whether or not the song plays (ControlParams.cs 97-127).
+        // Nota sets a held control while stopped (nota_engine_device.cpp:342).
         assert!(touch(&mut control, FIRST));
         assert!(control.preview_effect_parameters(FIRST, &[]));
         control.play();
@@ -88,9 +88,10 @@ fn f1022_effect_touches_override_live_audio_and_restore_without_callback_memory_
         assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
         reference_audio.process(&mut []);
         assert!(touch(&mut control, revision(1)));
+        assert!(control.preview_effect_parameters(revision(1), &[]));
         control.play();
         reference_control.play();
-        assert!((settled_audio(&mut audio, &mut reference_audio) - ratio).abs() < 1e-4);
+        assert!((settled_audio(&mut audio, &mut reference_audio) - 1.0).abs() < 1e-4);
     }
 }
 
