@@ -339,3 +339,78 @@ fn mcp_plugins_editor_calls_wait_for_the_owner_and_require_an_approved_target() 
     });
     assert_eq!(forwarded, [true, false]);
 }
+
+#[test]
+fn f2204_replace_hosted_instrument_preserves_the_track_and_undo_restores_state() {
+    let mut server = McpServer::start_with_toolsets(
+        0,
+        Toolsets::parse("core,devices,instruments,plugins").unwrap(),
+    )
+    .unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    server.set_plugin_catalog(session.stamp().generation, Some(catalog(1)), permissions());
+    owner(&mut server, &mut session, |client| {
+        let added = client.tool(
+            "set_track_instrument_plugin",
+            json!({"trackId":track,"catalogIndex":1}),
+            None,
+        );
+        assert!(result(&added).is_null());
+        let enabled = client.tool(
+            "set_device_bypass",
+            json!({"trackId":track,"deviceIndex":-1,"bypassed":false}),
+            Some(recent(&added)),
+        );
+        assert!(result(&enabled).is_null());
+        assert_eq!(
+            result(&client.tool("get_overview", json!({}), None))["tracks"][0]["instrumentOff"],
+            false
+        );
+    });
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .set_plugin_state(session.stamp(), device, b"synth state")
+        .unwrap();
+    let before = session.document().manifest().clone();
+    server.set_plugin_catalog(
+        session.stamp().generation,
+        None,
+        PluginPermissions::default(),
+    );
+    for kind in [3, 4, 2] {
+        owner(&mut server, &mut session, |client| {
+            assert_eq!(
+                result(&client.tool(
+                    "set_track_instrument",
+                    json!({"trackId":track,"kind":kind}),
+                    None
+                )),
+                true
+            );
+        });
+        let mut after = before.clone();
+        after["tracks"][0]["instrument"] = json!({"kind":kind});
+        assert_eq!(session.document().manifest(), &after);
+        assert_ne!(
+            session.device_id(track, DeviceKind::Instrument, 0),
+            Some(device)
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        let (_, node) = session.hosted_device(track, device, SYNTH).unwrap();
+        assert_eq!(
+            ndms_session::read_hosted_plugin_state(
+                session.document(),
+                SYNTH,
+                node["state"].as_str().unwrap()
+            )
+            .unwrap()
+            .as_bytes(),
+            b"synth state"
+        );
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        session.undo(session.stamp()).unwrap();
+    }
+}

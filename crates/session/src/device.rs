@@ -564,7 +564,17 @@ fn replace_builtin_instrument(
         return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
     }
     let track = edit.track_index(track)?;
-    validate_builtin_instrument_replacement(edit, track)?;
+    let node = &edit.manifest["tracks"][track];
+    if let Some(plugin) = crate::hosted::id(&node["instrument"])? {
+        if node["type"] != 1
+            || !node["frozenState"].is_null() && node["frozenState"] != ""
+            || !crate::hosted::supports(&node["instrument"], DeviceKind::Instrument, plugin)
+        {
+            return Err(SessionError::InvalidEdit("cannot replace hosted instrument"));
+        }
+    } else {
+        validate_builtin_instrument_replacement(edit, track)?;
+    }
     if !edit.document.midi_map_rows().is_empty() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(

@@ -1104,9 +1104,6 @@ pub(super) fn edit(
                 _ => return Err("This built-in device kind is unavailable".into()),
             };
             let (command, result) = if kind == DeviceKind::Instrument {
-                if !node["instrument"]["pluginId"].is_null() {
-                    return Err("Use the desktop to replace a hosted instrument".into());
-                }
                 (
                     Command::ReplaceBuiltinInstrument {
                         track,
