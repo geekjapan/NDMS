@@ -21,7 +21,8 @@ use crate::Desktop;
 use crate::browser::device_drop::{Source, Target};
 use crate::devices_editor::MosaicFileImport;
 
-const MAX_DEPENDENCIES: usize = 128;
+/// One Mosaic program holds up to 4096 samples.
+const MAX_DEPENDENCIES: usize = 4096;
 
 #[derive(Clone)]
 struct Inputs {
@@ -75,7 +76,7 @@ impl Inputs {
             .parent()
             .ok_or("The SFZ must have a parent folder.")?;
         if selected.len() > MAX_DEPENDENCIES {
-            return Err("Select up to 128 dependency files.");
+            return Err("Select up to 4096 dependency files.");
         }
         let mut dependencies = self.dependencies.clone();
         for path in selected {
@@ -102,7 +103,7 @@ impl Inputs {
             dependencies.insert(name, path);
         }
         if dependencies.len() > MAX_DEPENDENCIES {
-            return Err("Select up to 128 dependency files.");
+            return Err("Select up to 4096 dependency files.");
         }
         self.dependencies = dependencies;
         Ok(())
@@ -136,7 +137,22 @@ impl Dependencies<'_> {
         let open = |path: &PathBuf| ndms_project::windows_files::open_dependency(&self.root, path);
         #[cfg(not(windows))]
         let open = |path: &PathBuf| open_file(path);
-        self.selected.get(name).map(open).transpose()
+        // Nota finds a name in another case (SfzImporter.cs FindFile). Take it from the selected
+        // files only when one of them matches.
+        let folded = || {
+            let name = name.to_lowercase();
+            let mut matches = self
+                .selected
+                .iter()
+                .filter(|(selected, _)| selected.to_lowercase() == name);
+            let (_, path) = matches.next()?;
+            matches.next().is_none().then_some(path)
+        };
+        self.selected
+            .get(name)
+            .or_else(folded)
+            .map(open)
+            .transpose()
     }
 }
 
@@ -202,7 +218,7 @@ impl Selection {
                 "{} SFZ dependencies selected",
                 self.inputs.dependencies.len()
             ));
-            if ui.button("Add WAV samples and include files…").clicked() {
+            if ui.button("Add samples and include files…").clicked() {
                 let mut picker = crate::chooser::FileDialog::new()
                     .set_title("Choose exact SFZ dependency files");
                 if let Some(root) = self.inputs.source.parent() {

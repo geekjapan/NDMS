@@ -257,10 +257,21 @@ fn chamber_quad_cannot_be_attached_as_session_or_arrangement_audio() {
             frames: vec![frame; 64],
         })
     };
+    let three = PreparedAudio::stage_chamber_ir(stereo([0.25, -0.5]), 3, None).unwrap();
+    assert!(document.with_prepared_audio_asset(three.clone()).is_err());
+    assert!(three.streamed().is_err());
     let quad =
         PreparedAudio::stage_chamber_ir(stereo([0.25, -0.5]), 4, Some(stereo([-0.25, 0.75])))
             .unwrap();
     let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[Command::add_prepared_session_audio(track, 0, three, 1.0)],
+            )
+            .is_err()
+    );
     let rejected = session.apply(
         stamp,
         &[
