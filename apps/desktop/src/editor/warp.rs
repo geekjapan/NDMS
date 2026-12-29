@@ -1623,12 +1623,8 @@ mod tests {
             }
             let (screen, _) = frame(&session, vec![]);
             // The marker that the previous pass moved stays picked.
-            let mut lines = [MUTED, AMBER]
-                .into_iter()
-                .flat_map(|ink| crate::editor::audio_view_tests::warp_marks(&screen, ink))
-                .collect::<Vec<_>>();
-            lines.sort_by(|a, b| a.x.total_cmp(&b.x));
-            let mut lines = lines.into_iter();
+            let mut lines =
+                crate::editor::audio_view_tests::warp_marks(&screen, &[MUTED, AMBER]).into_iter();
             let (left, middle, right) = (
                 lines.next().unwrap(),
                 lines.next().unwrap(),
