@@ -11,11 +11,13 @@ use super::{ClipSnapshot, paste};
 use crate::edit::{Candidate, list, set_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, TrackIdentity};
 use crate::section_edit::{ArrangementClip, SessionMedia};
-use crate::{ClipId, ClipKind, DeviceId, ProjectSession, SessionError, TrackId, TrackKind};
+use crate::{
+    ClipId, ClipKind, Command, DeviceId, ProjectSession, SessionError, TrackId, TrackKind,
+};
 
 const EDGE: f64 = 1e-6;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct AutomationSlice {
     lanes: Vec<Value>,
     bindings: Option<AutomationBindings>,
@@ -218,12 +220,44 @@ struct Landing<'a> {
     automation: &'a AutomationSlice,
 }
 
-// Nota ClipArrangementOps.cpp copies full clips (including loops and links), then
-// carves stationary material and lands the captured automation in two passes.
-pub(crate) fn duplicate_block(
+pub(crate) enum BlockAction {
+    Move,
+    Copy { linked: bool },
+}
+
+impl ProjectSession {
+    /// A lone clip with no automation or neighbours can move even when its media is offline.
+    pub fn arrangement_move(&self, clips: Vec<(ClipId, TrackId, f64)>) -> Command {
+        let tracks = &self.document().manifest()["tracks"];
+        if let &[(clip, track, start_beat)] = clips.as_slice()
+            && let Some(source) = self.current.ids.clip_position(clip)
+            && !source.session
+            && let Some(dest) = self.track_index(track)
+            && self.current.ids.0[dest]
+                .clips(source.kind)
+                .iter()
+                .all(|c| c.id == clip)
+            && rows(&tracks[source.track]["automation"], "automation").is_ok_and(<[_]>::is_empty)
+            && ensure_unfrozen(&tracks[source.track]).is_ok()
+            && ensure_unfrozen(&tracks[dest]).is_ok()
+        {
+            return Command::MoveClip {
+                clip,
+                track,
+                start_beat,
+            };
+        }
+        Command::MoveClipBlock {
+            clips,
+            manual_tempo: self.manual_tempo_bpm(),
+        }
+    }
+}
+
+pub(crate) fn place_block(
     edit: &mut Candidate<'_>,
     clips: &[(ClipId, TrackId, f64)],
-    linked: bool,
+    action: BlockAction,
     manual_tempo: Option<f64>,
 ) -> Result<(), SessionError> {
     let clock = tempo(&edit.manifest, manual_tempo)?;
@@ -231,7 +265,8 @@ pub(crate) fn duplicate_block(
     let mut seen = BTreeSet::new();
     let mut sources = Vec::with_capacity(clips.len());
     let mut saved = Vec::with_capacity(clips.len());
-    for &(clip, track, _) in clips {
+    let locked = edit.manifest["transport"]["automationLock"] == true;
+    for &(clip, track, start) in clips {
         let pos = edit.clip_position(clip)?;
         if pos.session || !seen.insert(clip) {
             return Err(SessionError::InvalidEdit(
@@ -246,14 +281,19 @@ pub(crate) fn duplicate_block(
         let span = media
             .arrangement_clip(edit.clip(pos), pos.kind, f64::INFINITY)?
             .ok_or(SessionError::InvalidEdit("missing source clip span"))?;
-        let automation = capture_automation(
-            &edit.manifest,
-            &edit.ids.0,
-            pos.track,
-            span.start,
-            span.end,
-            0.,
-        )?;
+        let automation =
+            if locked || (pos.track == destination && (start - span.start).abs() <= 1e-9) {
+                AutomationSlice::default()
+            } else {
+                capture_automation(
+                    &edit.manifest,
+                    &edit.ids.0,
+                    pos.track,
+                    span.start,
+                    span.end,
+                    0.,
+                )?
+            };
         let layout_matches = pos.track == destination
             || src["instrument"]["kind"] == dst["instrument"]["kind"]
                 && rows(&src["devices"], "devices")?
@@ -265,12 +305,32 @@ pub(crate) fn duplicate_block(
         sources.push((pos.track, span.start, span.end));
         saved.push((destination, pos.kind, layout_matches, automation));
     }
+    if matches!(action, BlockAction::Move) {
+        for (&(track, from, to), (_, _, layout_matches, automation)) in sources.iter().zip(&saved) {
+            land_automation(
+                &mut edit.manifest["tracks"][track],
+                [from, to],
+                *layout_matches,
+                automation,
+                true,
+            )?;
+        }
+        sources.clear();
+    }
     let mut landings = Vec::with_capacity(clips.len());
     for (&(clip, track, start), (destination, kind, layout_matches, automation)) in
         clips.iter().zip(&saved)
     {
-        edit.duplicate_clip(clip, track, start, linked)?;
-        let id = edit.ids.0[*destination].clips(*kind).last().unwrap().id;
+        let id = match action {
+            BlockAction::Move => {
+                edit.move_clip(clip, track, start)?;
+                clip
+            }
+            BlockAction::Copy { linked } => {
+                edit.duplicate_clip(clip, track, start, linked)?;
+                edit.ids.0[*destination].clips(*kind).last().unwrap().id
+            }
+        };
         landings.push(Landing {
             track: *destination,
             kind: *kind,

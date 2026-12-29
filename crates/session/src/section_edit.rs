@@ -12,7 +12,7 @@ pub(crate) use lanes::{check_automation_overdub_start, overdub_automation};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, validate_span};
-use crate::{Command, SessionError};
+use crate::{Command, ProjectSession, Section, SessionError};
 
 const EPSILON: f64 = 1e-6;
 const END: f64 = f64::INFINITY;
@@ -54,14 +54,8 @@ struct Remap {
     regions: Vec<Region>,
 }
 
-pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
-    let index = match *command {
-        Command::MoveSectionWithContent { index, .. }
-        | Command::DuplicateSectionWithContent { index }
-        | Command::DeleteSectionWithContent { index } => index,
-        _ => unreachable!(),
-    };
-    let mut sections = array(&edit.manifest["sections"], "sections")?
+fn ordered(manifest: &Value) -> Result<Vec<(Section, &Value)>, SessionError> {
+    let mut sections = array(&manifest["sections"], "sections")?
         .iter()
         .map(|section| {
             let start = number(section, "start", None)?;
@@ -73,23 +67,85 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                     "section end must follow its start",
                 ));
             }
-            Ok(((start, end), section.clone()))
+            let name = match &section["name"] {
+                Value::Null => String::new(),
+                Value::String(name) => name.clone(),
+                _ => return Err(SessionError::MalformedField("section name")),
+            };
+            Ok((
+                Section {
+                    start_beat: start,
+                    length_beats: length,
+                    automatic: name.trim().is_empty(),
+                    name,
+                },
+                section,
+            ))
         })
         .collect::<Result<Vec<_>, SessionError>>()?;
-    sections.sort_by(|((left, _), _), ((right, _), _)| left.total_cmp(right));
-    let spans = sections.iter().map(|(span, _)| *span).collect::<Vec<_>>();
-    let &(a, b) = spans
+    sections.sort_by(|(left, _), (right, _)| left.start_beat.total_cmp(&right.start_beat));
+    Ok(sections)
+}
+
+impl ProjectSession {
+    pub fn arrangement_sections(&self) -> Result<Vec<Section>, SessionError> {
+        Ok(ordered(self.document().manifest())?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect())
+    }
+}
+
+impl Section {
+    pub fn end_beat(&self) -> f64 {
+        self.start_beat + self.length_beats
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.end_beat().min(other.end_beat()) - self.start_beat.max(other.start_beat) > EPSILON
+    }
+
+    /// Start beats in original index order, using the same regions as the content edit.
+    pub fn preview_move(
+        sections: &[Self],
+        index: usize,
+        to_boundary: usize,
+    ) -> Result<Vec<f64>, SessionError> {
+        let remap = plan(
+            sections,
+            index,
+            &Command::MoveSectionWithContent { index, to_boundary },
+        )?;
+        Ok(sections
+            .iter()
+            .map(|s| remap.position(s.start_beat))
+            .collect())
+    }
+}
+
+impl Remap {
+    fn position(&self, start: f64) -> f64 {
+        self.regions
+            .iter()
+            .find(|region| !region.copied && region.contains(start))
+            .map_or(start, |region| start + region.shift)
+    }
+}
+
+fn plan(spans: &[Section], index: usize, command: &Command) -> Result<Remap, SessionError> {
+    let current = spans
         .get(index)
         .ok_or(SessionError::InvalidEdit("section index is out of range"))?;
     if spans
         .iter()
         .enumerate()
-        .any(|(i, &(start, end))| i != index && b.min(end) - a.max(start) > EPSILON)
+        .any(|(i, other)| i != index && current.overlaps(other))
     {
         return Err(SessionError::InvalidEdit(
             "section overlaps another section",
         ));
     }
+    let (a, b) = (current.start_beat, current.end_beat());
     let length = b - a;
     let (from, to, regions) = match *command {
         Command::MoveSectionWithContent { to_boundary, .. } => {
@@ -104,13 +160,12 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 ));
             }
             let destination = spans.get(to_boundary).map_or_else(
-                || spans.iter().map(|span| span.1).fold(0., f64::max),
-                |span| span.0,
+                || spans.iter().map(Section::end_beat).fold(0., f64::max),
+                |span| span.start_beat,
             );
-            if spans
-                .iter()
-                .any(|&(start, end)| destination > start + EPSILON && destination < end - EPSILON)
-            {
+            if spans.iter().any(|s| {
+                destination > s.start_beat + EPSILON && destination < s.end_beat() - EPSILON
+            }) {
                 return Err(SessionError::InvalidEdit(
                     "section insertion boundary cuts another section",
                 ));
@@ -144,17 +199,61 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         _ => unreachable!(),
     };
 
-    let remap = Remap { from, to, regions };
+    Ok(Remap { from, to, regions })
+}
+
+pub(crate) fn update_marker(
+    edit: &mut Candidate<'_>,
+    index: usize,
+    section: &Section,
+) -> Result<(), SessionError> {
+    validate_span(section.start_beat, section.length_beats)?;
+    if section.end_beat() <= section.start_beat || section.name.contains('\0') {
+        return Err(SessionError::InvalidEdit("invalid section marker"));
+    }
+    let mut rows: Vec<_> = ordered(&edit.manifest)?
+        .into_iter()
+        .map(|(_, row)| row.clone())
+        .collect();
+    let row = rows
+        .get_mut(index)
+        .ok_or(SessionError::InvalidEdit("section index is out of range"))?;
+    row["start"] = json!(section.start_beat);
+    row["length"] = json!(section.length_beats);
+    row["name"] = if section.automatic {
+        json!("")
+    } else {
+        json!(section.name)
+    };
+    rows.sort_by(|a, b| {
+        a["start"]
+            .as_f64()
+            .unwrap()
+            .total_cmp(&b["start"].as_f64().unwrap())
+    });
+    edit.manifest["sections"] = Value::Array(rows);
+    Ok(())
+}
+
+pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
+    let index = match *command {
+        Command::MoveSectionWithContent { index, .. }
+        | Command::DuplicateSectionWithContent { index }
+        | Command::DeleteSectionWithContent { index } => index,
+        _ => unreachable!(),
+    };
+    let (spans, sections): (Vec<_>, Vec<_>) = ordered(&edit.manifest)?.into_iter().unzip();
+    let remap = plan(&spans, index, command)?;
+    let (a, b) = (spans[index].start_beat, spans[index].end_beat());
+    let length = b - a;
     let mut next = Vec::with_capacity(sections.len() + 1);
-    for (i, ((start, end), mut section)) in sections.into_iter().enumerate() {
+    for (i, (span, section)) in spans.iter().zip(sections).enumerate() {
+        let (start, end) = (span.start_beat, span.end_beat());
         if i == index && matches!(command, Command::DeleteSectionWithContent { .. }) {
             continue;
         }
-        let position = remap
-            .regions
-            .iter()
-            .find(|region| !region.copied && region.contains(start))
-            .map_or(start, |region| start + region.shift);
+        let mut section = section.clone();
+        let position = remap.position(start);
         validate_span(position, end - start)?;
         if position + (end - start) <= position {
             return Err(SessionError::InvalidEdit(

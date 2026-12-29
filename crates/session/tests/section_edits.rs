@@ -2,7 +2,7 @@
 
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
-use ndms_session::{ClipKind, Command, ProjectSession};
+use ndms_session::{ClipKind, Command, ProjectSession, Section};
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
@@ -73,6 +73,65 @@ fn placed_notes(track: &Value) -> Vec<(i64, f64)> {
     }
     positions.sort_by(|a, b| a.1.total_cmp(&b.1));
     positions
+}
+
+#[test]
+fn section_drag_preview_matches_both_move_directions_with_gaps_and_unequal_lengths() {
+    let data = json!([
+        {"start":8,"length":6,"name":"C"},
+        {"start":0,"length":2,"name":"A"},
+        {"start":3,"length":4,"name":"B","extra":true}
+    ]);
+    for (index, to_boundary, expected) in [(0, 3, [12., 1., 6.]), (2, 0, [6., 9., 0.])] {
+        let mut session = fixture(ProjectDocument::new(), data.clone(), json!([]));
+        let before = session.document().manifest().clone();
+        let sections = session.arrangement_sections().unwrap();
+        let starts = Section::preview_move(&sections, index, to_boundary).unwrap();
+        assert_eq!(starts, expected);
+        assert!(!session.can_undo());
+        apply(
+            &mut session,
+            Command::MoveSectionWithContent { index, to_boundary },
+        );
+        let moved = session.arrangement_sections().unwrap();
+        for (section, start) in sections.iter().zip(starts) {
+            assert_eq!(
+                moved
+                    .iter()
+                    .find(|s| s.name == section.name)
+                    .unwrap()
+                    .start_beat,
+                start
+            );
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn marker_edit_preserves_extension_and_overlap_blocks_content_preview() {
+    let mut session = fixture(ProjectDocument::new(), project(), json!([]));
+    let mut marker = session.arrangement_sections().unwrap()[1].clone();
+    marker.start_beat = 2.;
+    apply(
+        &mut session,
+        Command::UpdateSectionMarker {
+            index: 1,
+            section: marker,
+        },
+    );
+    assert_eq!(
+        session.document().manifest()["sections"][1]["extension"],
+        true
+    );
+    let sections = session.arrangement_sections().unwrap();
+    assert!(Section::preview_move(&sections, 0, 3).is_err());
+    assert!(Section::preview_move(&sections, 2, 1).is_err());
+    assert_eq!(
+        Section::preview_move(&sections, 2, 0).unwrap(),
+        [4., 6., 0.]
+    );
 }
 
 #[test]

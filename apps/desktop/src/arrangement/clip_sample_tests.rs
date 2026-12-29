@@ -139,12 +139,86 @@ fn finish_sample(app: &mut Desktop, ctx: &Context) {
 }
 
 #[test]
+fn new_track_drop_scrolls_past_the_source_and_leaves_implicit_partners_alone() {
+    let ctx = Context::default();
+    let (_temp, mut app) = project_with(&ctx, |data| {
+        data["tracks"] = json!([
+            {"type":3, "editLink":true},
+            {"type":1,"groupId":0,"midiClips":[{"startBeat":1,"lengthBeats":2,"name":"A"}]},
+            {"type":1,"groupId":0,"midiClips":[{"startBeat":1,"lengthBeats":2,"name":"B"}]},
+            {"type":0},{"type":0},{"type":0},{"type":0},{"type":0},
+            {"type":2,"returnIndex":0}
+        ]);
+    });
+    let start = pos2(
+        8. + HEADER + 2. * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + ROW + 20.,
+    );
+    let end = pos2(start.x, 500. - 8. - ROW - 6.);
+    press(&mut app, &ctx, 0., start);
+    for i in 1..=90 {
+        frame(
+            &mut app,
+            &ctx,
+            0.02 * f64::from(i),
+            vec![Event::PointerMoved(end)],
+        );
+    }
+    assert_eq!(
+        session(&app).document().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        9
+    );
+    frame(&mut app, &ctx, 2., vec![pointer(end, false)]);
+    let rows = &session(&app).document().manifest()["tracks"];
+    assert_eq!(rows.as_array().unwrap().len(), 10);
+    assert_eq!(rows[1]["midiClips"], json!([]));
+    assert_eq!(rows[2]["midiClips"][0]["name"], "B");
+    assert_eq!(rows[8]["midiClips"][0]["name"], "A");
+    assert_eq!(rows[9]["type"], 2);
+}
+
+#[test]
+fn audio_drop_below_tracks_keeps_the_trim_and_does_not_load_the_sampler() {
+    let ctx = Context::default();
+    let (_temp, mut app) = project(&ctx);
+    let before = session(&app).document().manifest().clone();
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
+    let end = clip + vec2(56., 4. * ROW);
+    press(&mut app, &ctx, 0., clip);
+    frame(&mut app, &ctx, 0.05, vec![Event::PointerMoved(end)]);
+    assert_eq!(session(&app).document().manifest(), &before);
+    frame(&mut app, &ctx, 0.1, vec![pointer(end, false)]);
+    let after = session(&app).document().manifest().clone();
+    let rows = &after["tracks"];
+    assert_eq!(rows.as_array().unwrap().len(), 5);
+    assert_eq!(rows[0]["audioClips"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[1], before["tracks"][1]);
+    assert_eq!(rows[4]["audioClips"][0]["startBeat"], 3.);
+    assert_eq!(rows[4]["audioClips"][0]["sourceOffsetFrames"], 6000);
+    assert_eq!(rows[4]["audioClips"][0]["reversed"], true);
+    assert!(app.card_job.is_none());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
 fn f0897_arrangement_drag_peeks_and_assigns_the_reversed_trim_in_one_undo() {
     let ctx = Context::default();
     let (temp, mut app) = project(&ctx);
     let before = session(&app).document().manifest().clone();
     let track = session(&app).track_id(1).unwrap();
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = clip + vec2(18., ROW);
 
     press(&mut app, &ctx, 0., clip);
@@ -220,7 +294,10 @@ fn render_sampler_drop(document: &ProjectDocument, bpm: u32) -> Vec<[f32; 2]> {
 }
 
 fn drop_on_sampler(app: &mut Desktop, ctx: &Context) {
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = clip + vec2(18., ROW);
     let start = ctx.input(|input| input.time) + 1.;
     press(app, ctx, start, clip);
@@ -326,7 +403,7 @@ fn f2129_narrow_unfaded_mid_edge_still_trims_instead_of_writing_a_release() {
         frame(&mut app, &ctx, 0., vec![]);
         let start = pos2(
             8. + HEADER + 1.5 * 28. - 1.,
-            8. + OVERVIEW + RULER + height / 2.,
+            8. + OVERVIEW + sections::HEIGHT + RULER + height / 2.,
         );
         let end = start - vec2(8., 0.);
         frame(
@@ -379,7 +456,7 @@ fn f2129_split_fade_corners_preview_cancel_and_commit_one_undo_per_drag() {
         );
         let before = session(&app).document().manifest().clone();
         let cut_x = 8. + HEADER + 1.5 * zoom as f32;
-        let content_y = 8. + OVERVIEW + RULER + 33.;
+        let content_y = 8. + OVERVIEW + sections::HEIGHT + RULER + 33.;
         let mut time = 0.0;
         let mut draw = |app: &mut Desktop, events| {
             time += 0.25;
@@ -1144,7 +1221,10 @@ fn f0897_drum_rack_assigns_the_first_free_pad_and_preserves_the_clip() {
     let ctx = Context::default();
     let (_temp, mut app) = project(&ctx);
     let before = session(&app).document().manifest().clone();
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let drum = clip + vec2(18., ROW * 2.);
     let track = session(&app).track_id(2).unwrap();
     let rack = session(&app)
@@ -1174,7 +1254,10 @@ fn f0897_drum_rack_assigns_the_first_free_pad_and_preserves_the_clip() {
 fn f0897_cancelled_and_stale_drags_leave_no_sample_or_clip_move() {
     let ctx = Context::default();
     let (_temp, mut app) = project(&ctx);
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = clip + vec2(18., ROW);
     press(&mut app, &ctx, 0., clip);
     frame(&mut app, &ctx, 0.05, vec![Event::PointerMoved(sampler)]);
@@ -1304,7 +1387,10 @@ fn f0897_held_clip_switches_to_session_and_drops_into_its_audio_slot() {
 fn audio_copy_drag_never_hands_a_sample_to_a_device_and_preserves_the_trim() {
     let ctx = Context::default();
     let (_temp, mut app) = project(&ctx);
-    let start = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let start = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = start + vec2(18., ROW);
     let other = start + vec2(0., ROW * 3.);
     frame(&mut app, &ctx, 0., Vec::new());

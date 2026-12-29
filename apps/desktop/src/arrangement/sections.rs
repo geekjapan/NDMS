@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Section gestures follow Nota ArrangementView.Sections.cs at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use super::*;
+use ndms_session::Section;
+
+pub(super) const HEIGHT: f32 = 22.;
+
+#[derive(Default)]
+pub(super) struct Lane {
+    hidden: bool,
+    drag: Option<Drag>,
+    pub(super) pending: Option<Stamp>,
+    pub(super) end: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    stamp: Stamp,
+    press: f64,
+    moved: bool,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Draft,
+    Marker {
+        index: usize,
+        edge: Option<TrimEdge>,
+    },
+    Reorder {
+        index: usize,
+        boundary: usize,
+    },
+}
+
+fn overlaps(sections: &[Section], index: usize) -> bool {
+    sections
+        .iter()
+        .enumerate()
+        .any(|(i, other)| i != index && sections[index].overlaps(other))
+}
+
+fn hit(sections: &[Section], scale: Scale<'_>, x: f32) -> Option<(usize, Option<TrimEdge>)> {
+    sections.iter().enumerate().find_map(|(i, span)| {
+        let (left, right) = (scale.x(span.start_beat), scale.x(span.end_beat()));
+        if x < left - 4. || x > right + 4. {
+            return None;
+        }
+        let edge = if right - left <= 12. {
+            None
+        } else if (x - left).abs() <= 4. {
+            Some(TrimEdge::Start)
+        } else if (x - right).abs() <= 4. {
+            Some(TrimEdge::End)
+        } else {
+            None
+        };
+        Some((i, edge))
+    })
+}
+
+fn target(sections: &[Section], index: usize, ghost: f64) -> usize {
+    let centre = ghost + sections[index].length_beats / 2.;
+    let rank = sections
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| *i != index && s.start_beat + s.length_beats / 2. < centre)
+        .count();
+    rank + usize::from(rank > index)
+}
+
+#[derive(Default)]
+struct Preview {
+    ghost: Option<(usize, f64)>,
+    draft: Option<Section>,
+    marker_changed: bool,
+}
+
+impl Drag {
+    fn advance(&mut self, sections: &mut [Section], meter: &MeterMap, beat: f64) -> Preview {
+        let mut preview = Preview::default();
+        let snap = |at| meter.snap_beat_to_bar(at);
+        let bar = |at| meter.at_beat(at).marker.beats_per_bar();
+        match &mut self.mode {
+            Mode::Draft => {
+                let start = snap(self.press.min(beat));
+                let end = snap(self.press.max(beat));
+                preview.draft = Some(Section {
+                    start_beat: start,
+                    length_beats: (end - start).max(bar(start)),
+                    name: String::new(),
+                    automatic: true,
+                });
+            }
+            Mode::Marker { index, edge } => {
+                let span = &mut sections[*index];
+                let original = (span.start_beat, span.length_beats);
+                match edge {
+                    None => span.start_beat = snap(span.start_beat + beat - self.press),
+                    Some(TrimEdge::Start) => {
+                        let end = span.end_beat();
+                        span.start_beat = snap(beat).min(end - bar(span.start_beat)).max(0.);
+                        span.length_beats = end - span.start_beat;
+                    }
+                    Some(TrimEdge::End) => {
+                        span.length_beats = (snap(beat) - span.start_beat).max(bar(span.start_beat))
+                    }
+                }
+                preview.marker_changed = original != (span.start_beat, span.length_beats);
+            }
+            Mode::Reorder { index, boundary } => {
+                let ghost = sections[*index].start_beat + beat - self.press;
+                let next = target(sections, *index, ghost);
+                let starts = if next == *index {
+                    *boundary = next;
+                    None
+                } else if let Ok(starts) = Section::preview_move(sections, *index, next) {
+                    *boundary = next;
+                    Some(starts)
+                } else {
+                    Section::preview_move(sections, *index, *boundary).ok()
+                };
+                if let Some(starts) = starts {
+                    for (span, start) in sections.iter_mut().zip(starts) {
+                        span.start_beat = start;
+                    }
+                }
+                preview.ghost = Some((*index, ghost));
+            }
+        }
+        preview
+    }
+}
+
+impl Lane {
+    pub(super) fn height(&self) -> f32 {
+        if self.hidden { 0. } else { HEIGHT }
+    }
+
+    pub(super) fn scroll_delta(&self, ui: &Ui, rect: Rect, stamp: Stamp) -> f64 {
+        let Some(Drag {
+            stamp: start,
+            moved: true,
+            mode: Mode::Reorder { .. } | Mode::Marker { edge: None, .. },
+            ..
+        }) = self.drag
+        else {
+            return 0.;
+        };
+        let Some(x) = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .filter(|_| {
+                    i.focused && i.pointer.primary_down() && !i.key_pressed(egui::Key::Escape)
+                })
+                .map(|p| p.x)
+        }) else {
+            return 0.;
+        };
+        let depth = (x - (rect.right() - 40.)).max(0.) - (rect.left() + 40. - x).max(0.);
+        if start == stamp && depth != 0. {
+            ui.ctx().request_repaint();
+            f64::from(depth.signum()) * f64::from(depth.abs() / 40.).clamp(0.15, 1.) * 2.
+        } else {
+            0.
+        }
+    }
+
+    pub(super) fn toggle(&mut self, ui: &mut Ui, header: Rect) {
+        let button = Rect::from_center_size(header.right_center() - vec2(42., 0.), vec2(72., 20.));
+        if ui
+            .place(button, Button::new("Sections").selected(!self.hidden))
+            .on_hover_text("Toggle sections")
+            .clicked()
+        {
+            self.hidden = !self.hidden;
+            self.drag = None;
+        }
+    }
+}
+
+impl Arrangement {
+    pub(super) fn show_sections(
+        &mut self,
+        ui: &mut Ui,
+        model: (Stamp, Option<Vec<Section>>),
+        song: &Song,
+        scale: Scale<'_>,
+        rect: Rect,
+        result: &mut ArrangementInput,
+    ) {
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 0., themed(WELL));
+        let (stamp, Some(mut sections)) = model else {
+            painter.text(
+                rect.left_center(),
+                Align2::LEFT_CENTER,
+                "Invalid section data",
+                readable(10.),
+                themed(WARNING),
+            );
+            return;
+        };
+        let response = ui.interact(
+            rect,
+            ui.id().with("arrangement-sections"),
+            Sense::click_and_drag(),
+        );
+        response
+            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Arrangement sections"));
+        let primary = egui::PointerButton::Primary;
+        let (pointer, pressed, released, alt, cancelled) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.button_pressed(primary),
+                i.pointer.button_released(primary),
+                i.modifiers.alt,
+                !i.focused
+                    || i.key_pressed(egui::Key::Escape)
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::WindowFocused(false) | egui::Event::PointerGone
+                        )
+                    })
+                    || !(i.pointer.primary_down() || i.pointer.button_released(primary)),
+            )
+        });
+        let hovered = pointer.and_then(|p| hit(&sections, scale, p.x));
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(match hovered {
+                Some((_, Some(_))) => egui::CursorIcon::ResizeHorizontal,
+                Some(_) => egui::CursorIcon::Grab,
+                None => egui::CursorIcon::Crosshair,
+            });
+        }
+        if cancelled || self.sections.drag.is_some_and(|drag| drag.stamp != stamp) {
+            self.sections.drag = None;
+        } else if pressed
+            && response.is_pointer_button_down_on()
+            && let Some(p) = pointer
+        {
+            let mode = match hovered {
+                None => Mode::Draft,
+                Some((index, None))
+                    if !alt && sections.len() > 1 && !overlaps(&sections, index) =>
+                {
+                    Mode::Reorder {
+                        index,
+                        boundary: index,
+                    }
+                }
+                Some((index, edge)) => Mode::Marker { index, edge },
+            };
+            self.sections.drag = Some(Drag {
+                stamp,
+                press: scale.beat(p.x),
+                moved: false,
+                mode,
+            });
+        }
+        let mut preview = Preview::default();
+        if let (Some(mut drag), Some(p)) = (self.sections.drag.take(), pointer) {
+            drag.moved |= (p.x - scale.x(drag.press)).abs() > 3.;
+            if drag.moved {
+                preview = drag.advance(&mut sections, &song.meter, scale.beat(p.x));
+            }
+            if !released {
+                self.sections.drag = Some(drag);
+            } else if !drag.moved {
+                result.seek = Some(match drag.mode {
+                    Mode::Draft => song.meter.snap_beat_to_bar(drag.press),
+                    Mode::Marker { index, .. } | Mode::Reorder { index, .. } => {
+                        sections[index].start_beat
+                    }
+                });
+            } else {
+                match drag.mode {
+                    Mode::Draft => {
+                        if let Some(draft) = preview.draft.take() {
+                            sections.push(draft);
+                            result.commands.push(Command::SetSections {
+                                sections: sections.clone(),
+                            });
+                        }
+                    }
+                    Mode::Marker { index, .. } => {
+                        if preview.marker_changed {
+                            result.commands.push(Command::UpdateSectionMarker {
+                                index,
+                                section: sections[index].clone(),
+                            });
+                        }
+                    }
+                    Mode::Reorder { index, boundary } => {
+                        preview.ghost = None;
+                        if boundary != index {
+                            self.sections.pending = Some(stamp);
+                            result.commands.push(Command::MoveSectionWithContent {
+                                index,
+                                to_boundary: boundary,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        paint(&painter, rect, scale, &sections, preview);
+        painter.vline(
+            scale.x(self.playhead),
+            rect.y_range(),
+            Stroke::new(1., themed(AMBER)),
+        );
+    }
+}
+
+fn paint(painter: &Painter, lane: Rect, scale: Scale<'_>, sections: &[Section], preview: Preview) {
+    let rect = |start: f64, length: f64| {
+        let x = scale.x(start);
+        Rect::from_min_max(
+            pos2(x, lane.top() + 2.),
+            pos2(scale.x(start + length).max(x + 2.), lane.bottom() - 2.),
+        )
+    };
+    let draw = |painter: &Painter, rect: Rect, i: usize, warm: bool| {
+        if !lane.intersects(rect) {
+            return;
+        }
+        let color = themed(if warm { AMBER } else { SOLO });
+        painter.rect_filled(rect, 2., color.linear_multiply(0.17));
+        painter.vline(rect.left() + 1., rect.y_range(), Stroke::new(2., color));
+        let name = if sections[i].automatic {
+            format!("Section {}", i + 1)
+        } else {
+            sections[i].name.clone()
+        };
+        title(
+            painter.with_clip_rect(rect),
+            rect.left_center() + vec2(7., 0.),
+            &name,
+            rect.width() - 10.,
+            10.,
+            color,
+        );
+    };
+    if sections.is_empty() && preview.draft.is_none() {
+        painter.text(
+            lane.left_center() + vec2(8., 0.),
+            Align2::LEFT_CENTER,
+            "Drag to mark a section",
+            readable(10.),
+            themed(MUTED),
+        );
+    }
+    let mut order: Vec<_> = (0..sections.len()).collect();
+    order.sort_by(|&a, &b| sections[a].start_beat.total_cmp(&sections[b].start_beat));
+    let accent = themed(AMBER);
+    for (rank, index) in order.into_iter().enumerate() {
+        let s = &sections[index];
+        let r = rect(s.start_beat, s.length_beats);
+        if preview.ghost.is_some_and(|(i, _)| index == i) {
+            painter.rect_filled(r, 2., accent.linear_multiply(0.08));
+            painter.rect_stroke(r, 2., Stroke::new(1., accent), StrokeKind::Inside);
+            painter.vline(r.left(), lane.y_range(), Stroke::new(2., accent));
+        } else {
+            draw(painter, r, index, rank % 2 == 0);
+        }
+    }
+    if let Some((i, start)) = preview.ghost {
+        let r = rect(start, sections[i].length_beats);
+        let mut ghost = painter.clone();
+        ghost.multiply_opacity(0.8);
+        draw(&ghost, r, i, true);
+        ghost.rect_stroke(r, 2., Stroke::new(1., themed(MUTED)), StrokeKind::Inside);
+    }
+    if let Some(span) = preview.draft {
+        let r = rect(span.start_beat, span.length_beats);
+        painter.rect_filled(r, 2., accent.linear_multiply(0.1));
+        painter.rect_stroke(r, 2., Stroke::new(1., accent), StrokeKind::Inside);
+    }
+}

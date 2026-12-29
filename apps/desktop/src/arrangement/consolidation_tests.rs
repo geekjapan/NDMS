@@ -111,7 +111,10 @@ fn consolidation_context_menu_uses_dragged_range_and_undo_restores_audio_and_mid
         .document()
         .manifest()
         .clone();
-    let start = pos2(8. + HEADER + 2. * 28., 8. + OVERVIEW + RULER + 4.);
+    let start = pos2(
+        8. + HEADER + 2. * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 4.,
+    );
     let end = pos2(8. + HEADER + 6. * 28., start.y + ROW);
     let pointer = |pos, button, pressed, modifiers| Event::PointerButton {
         pos,

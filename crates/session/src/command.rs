@@ -511,6 +511,11 @@ pub enum Command {
     SetSections {
         sections: Vec<Section>,
     },
+    #[serde(skip)]
+    UpdateSectionMarker {
+        index: usize,
+        section: Section,
+    },
     SetGridAccents {
         bar: u32,
         count: u8,
@@ -753,6 +758,17 @@ pub enum Command {
     #[serde(skip)]
     PasteClipRange {
         clips: Vec<(TrackId, f64, ClipSnapshot)>,
+        manual_tempo: Option<f64>,
+    },
+    #[serde(skip)]
+    MoveClipBlock {
+        clips: Vec<(ClipId, TrackId, f64)>,
+        manual_tempo: Option<f64>,
+    },
+    /// Create one empty track per source, in the order they first occur in the drag.
+    #[serde(skip)]
+    MoveClipsToNewTracks {
+        clips: Vec<(ClipId, f64)>,
         manual_tempo: Option<f64>,
     },
     /// Copy a dragged group together, preserving sources and replacing only its landing spans.

@@ -322,6 +322,9 @@ impl<'a> Candidate<'a> {
             | SetTrackColor { .. }
             | SetPianoFold { .. }
             | SetGroupLink { .. } => crate::properties::apply(self, command)?,
+            UpdateSectionMarker { index, section } => {
+                crate::section_edit::update_marker(self, *index, section)?;
+            }
             MoveSectionWithContent { .. }
             | DuplicateSectionWithContent { .. }
             | DeleteSectionWithContent { .. } => crate::section_edit::apply(self, command)?,
@@ -581,12 +584,40 @@ impl<'a> Candidate<'a> {
                 start_beat,
                 clip,
             } => crate::clipboard::paste(self, *track, *start_beat, clip)?,
+            MoveClipBlock {
+                clips,
+                manual_tempo,
+            } => {
+                crate::clipboard::place_block(
+                    self,
+                    clips,
+                    crate::clipboard::BlockAction::Move,
+                    *manual_tempo,
+                )?;
+            }
+            MoveClipsToNewTracks {
+                clips,
+                manual_tempo,
+            } => {
+                let moves = crate::track_authoring::new_track_drop(self, clips)?;
+                crate::clipboard::place_block(
+                    self,
+                    &moves,
+                    crate::clipboard::BlockAction::Move,
+                    *manual_tempo,
+                )?;
+            }
             DuplicateClipBlock {
                 clips,
                 linked,
                 manual_tempo,
             } => {
-                crate::clipboard::duplicate_block(self, clips, *linked, *manual_tempo)?;
+                crate::clipboard::place_block(
+                    self,
+                    clips,
+                    crate::clipboard::BlockAction::Copy { linked: *linked },
+                    *manual_tempo,
+                )?;
             }
             DuplicateClip {
                 clip,
@@ -1394,7 +1425,12 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    fn move_clip(&mut self, id: ClipId, track: TrackId, start: f64) -> Result<(), SessionError> {
+    pub(crate) fn move_clip(
+        &mut self,
+        id: ClipId,
+        track: TrackId,
+        start: f64,
+    ) -> Result<(), SessionError> {
         let source = self.clip_position(id)?;
         let destination = self.track_index(track)?;
         self.validate_placement(source, destination, start)?;

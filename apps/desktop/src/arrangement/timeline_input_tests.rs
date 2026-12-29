@@ -579,6 +579,8 @@ fn f0120_follow_uses_tempo_axis_with_a_narrow_viewport() {
     assert_playhead_at(&ui.frame(vec![]), 0.5);
 }
 
+#[path = "section_tests.rs"]
+mod section_tests;
 #[path = "take_lane_tests.rs"]
 mod take_lane_tests;
 
@@ -595,6 +597,201 @@ fn clip_press(ui: &mut Harness, pos: Pos2, modifiers: Modifiers) {
         ],
         modifiers,
     );
+}
+
+#[test]
+fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
+    let mut ui = Harness::new(48.);
+    let doc = ProjectDocument::new();
+    let mut data = doc.manifest().clone();
+    data["tracks"] = json!([
+        {"type":1,"name":"Source","instrument":{"kind":0},
+         "midiClips":[{"name":"Moving","startBeat":1,"lengthBeats":2}],
+         "automation":[
+             {"target":0,"points":[{"beat":1.5,"value":0.3,"curve":0.2},{"beat":5,"value":0.6}]},
+             {"target":2,"deviceIndex":-1,"paramIndex":1,"points":[{"beat":2,"value":0.5}]}]},
+        {"type":1,"name":"Destination","instrument":{"kind":1},
+         "midiClips":[{"name":"Bed","startBeat":0,"lengthBeats":8}],
+         "automation":[{"target":0,"points":[{"beat":1,"value":0.1},{"beat":5,"value":0.8}]}]}
+    ]);
+    ui.app.replace(doc.with_manifest(data).unwrap(), &ui.ctx);
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 48.;
+    let initial = ui.frame(vec![]);
+    let a = bounds(control(&initial, "Moving").1).center();
+    let b = a + vec2(3. * 48., ROW);
+    let before = ui.workspace().session.document().manifest().clone();
+    clip_press(&mut ui, a, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(b)]);
+    ui.frame(vec![pointer(b, false)]);
+    ui.frame(vec![]);
+    let workspace = ui.workspace();
+    let after = workspace.session.document().manifest().clone();
+    let src = &after["tracks"][0];
+    let dst = &after["tracks"][1];
+    assert_eq!(src["midiClips"], json!([]));
+    assert_eq!(
+        src["automation"][0]["points"],
+        json!([{"beat":5,"value":0.6}])
+    );
+    assert_eq!(src["automation"][1], before["tracks"][0]["automation"][1]);
+    assert_eq!(
+        dst["automation"][0]["points"],
+        json!([{"beat":1,"value":0.1},{"beat":4.5,"value":0.3,"curve":0.2}])
+    );
+    assert_eq!(dst["automation"].as_array().unwrap().len(), 1);
+    let mut spans: Vec<_> = workspace.song.tracks[1]
+        .clips
+        .iter()
+        .map(|clip| (clip.start, clip.end))
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(spans, [(0., 4.), (4., 6.), (6., 8.)]);
+    let selected = workspace
+        .arrangement
+        .selected_scope(&workspace.session, &workspace.song);
+    assert_eq!(selected[0].clip.title, "Moving");
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &after);
+}
+
+#[test]
+fn dragging_below_the_last_row_previews_then_moves_in_source_order() {
+    let mut ui = Harness::new(48.);
+    let initial = ui.frame(vec![]);
+    let a = bounds(control(&initial, "Phrase").1);
+    let b = bounds(control(&initial, "Alternate").1);
+    let before = ui.workspace().session.document().manifest().clone();
+    clip_press(&mut ui, a.center(), Modifiers::NONE);
+    ui.frame(vec![pointer(a.center(), false)]);
+    clip_press(&mut ui, b.center(), Modifiers::COMMAND);
+    ui.frame_with_modifiers(vec![pointer(b.center(), false)], Modifiers::COMMAND);
+    let end = b.center() + vec2(3.125 * 48., ROW);
+    clip_press(&mut ui, b.center(), Modifiers::NONE);
+    let preview = ui.frame_with_modifiers(vec![Event::PointerMoved(end)], Modifiers::ALT);
+    let landing = a.translate(vec2(3.125 * 48., end.y - a.center().y));
+    assert!(paints_text(&preview, "Phrase", landing));
+    assert!(paints_text(
+        &preview,
+        "Alternate",
+        landing.translate(vec2(0., ROW))
+    ));
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+    ui.frame_with_modifiers(vec![pointer(end, false)], Modifiers::ALT);
+    ui.frame(vec![]);
+    let workspace = ui.workspace();
+    assert_eq!(workspace.song.tracks.len(), 5);
+    assert_eq!(workspace.song.tracks[3].clips[0].title, "Phrase");
+    assert_eq!(workspace.song.tracks[4].clips[0].title, "Alternate");
+    let selected = workspace
+        .arrangement
+        .selected_scope(&workspace.session, &workspace.song);
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().all(|s| s.clip.start == 4.125));
+    let ids = selected.iter().map(|item| item.id).collect::<Vec<_>>();
+    let after = workspace.session.document().manifest().clone();
+    for (action, state) in [(Action::Undo, &before), (Action::Redo, &after)] {
+        ui.app.dispatch(action, &ui.ctx);
+        ui.frame(vec![]);
+        let workspace = ui.workspace();
+        assert_eq!(workspace.session.document().manifest(), state);
+        let selected = workspace
+            .arrangement
+            .selected_scope(&workspace.session, &workspace.song);
+        assert_eq!(selected.iter().map(|item| item.id).collect::<Vec<_>>(), ids);
+    }
+}
+
+#[test]
+fn a_refused_new_track_drop_preserves_selection_and_leaves_no_preview_or_undo_step() {
+    let mut ui = Harness::new(48.);
+    let doc = ProjectDocument::new();
+    let mut data = doc.manifest().clone();
+    data["tracks"] = json!([
+        {"type":1,"midiClips":[{"startBeat":1,"lengthBeats":2,"name":"Phrase"}],
+         "automation":[{"target":0,"points":[{"beat":1.5,"value":0.3}]},
+                       {"target":0,"points":[{"beat":2.0,"value":0.6}]}]}
+    ]);
+    ui.app.replace(doc.with_manifest(data).unwrap(), &ui.ctx);
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 48.;
+    let a = bounds(control(&ui.frame(vec![]), "Phrase").1);
+    let end = a.center() + vec2(96., ROW);
+    let before = ui.workspace().session.document().manifest().clone();
+    let stamp = ui.workspace().session.stamp();
+    clip_press(&mut ui, a.center(), Modifiers::NONE);
+    let preview = ui.frame(vec![Event::PointerMoved(end)]);
+    assert!(paints_text(
+        &preview,
+        "Phrase",
+        a.translate(end - a.center())
+    ));
+    ui.frame(vec![pointer(end, false)]);
+    let restored = ui.frame(vec![]);
+    assert!(paints_text(&restored, "Phrase", a));
+    assert!(!paints_text(
+        &restored,
+        "Phrase",
+        a.translate(end - a.center())
+    ));
+    let workspace = ui.workspace();
+    assert_eq!(workspace.session.stamp(), stamp);
+    assert_eq!(workspace.session.document().manifest(), &before);
+    assert!(!workspace.session.can_undo());
+    assert_eq!(
+        workspace
+            .arrangement
+            .selected_scope(&workspace.session, &workspace.song)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn leaving_or_cancelling_a_new_track_preview_never_creates_rows() {
+    let mut ui = Harness::new(48.);
+    let initial = ui.frame(vec![]);
+    let a = bounds(control(&initial, "Phrase").1).center();
+    let b = bounds(control(&initial, "Alternate").1).center();
+    let end = b + vec2(96., ROW);
+    let stamp = ui.workspace().session.stamp();
+    for cancel in [
+        Event::PointerGone,
+        Event::WindowFocused(false),
+        Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+        Event::PointerMoved(a),
+    ] {
+        clip_press(&mut ui, a, Modifiers::NONE);
+        ui.frame(vec![Event::PointerMoved(end)]);
+        let release = if matches!(cancel, Event::PointerMoved(_)) {
+            a
+        } else {
+            end
+        };
+        ui.frame(vec![cancel]);
+        ui.frame(vec![pointer(release, false)]);
+        assert_eq!(ui.workspace().session.stamp(), stamp);
+    }
+    clip_press(&mut ui, a, Modifiers::COMMAND);
+    ui.frame(vec![Event::PointerMoved(end)]);
+    ui.frame(vec![pointer(end, false)]);
+    assert_eq!(ui.workspace().session.stamp(), stamp);
 }
 
 #[test]
