@@ -19,6 +19,8 @@ pub(crate) use appearance::http_tests::call as test_call;
 pub(crate) mod controllers;
 mod factory_kit;
 pub(crate) mod history;
+#[cfg(test)]
+mod master;
 mod midi;
 mod mixer;
 pub(crate) mod mosaic_import;
