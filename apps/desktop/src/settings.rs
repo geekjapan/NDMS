@@ -392,6 +392,8 @@ pub enum Shortcut {
     FreezeTrack,
     #[serde(rename = "roll.removeOutOfScale")]
     RollRemoveOutOfScale,
+    #[serde(rename = "prefs.outputs")]
+    OutputSettings,
     UserTool([u8; 16]),
 }
 
@@ -911,6 +913,7 @@ impl Language {
                 "有効なスケールの外に編集可能なノートがありません。"
             }
             "Remove out-of-scale notes" => "スケール外のノートを削除",
+            "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {

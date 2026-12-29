@@ -504,3 +504,32 @@ fn f1880_track_freeze_checks_readiness_renders_and_restores_the_selected_track()
         before["tracks"][0]["midiClips"]
     );
 }
+
+#[test]
+fn f1880_output_command_routes_to_the_existing_audio_device_window() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    let (nodes, _) = frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">prefs.outputs".into())],
+    );
+    assert!(
+        !node(
+            &nodes,
+            "Settings: Audio output and MIDI ports   ·   Settings"
+        )
+        .is_disabled()
+    );
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    let [Action::RunPaletteCommand(id, stamp, host)] = actions.as_slice() else {
+        panic!("expected the output command")
+    };
+    assert_eq!(*stamp, app.workspace.as_ref().unwrap().session.stamp());
+    assert!(matches!(
+        app.command_action(*id, &ctx, *host),
+        Ok(Action::DeviceWindow)
+    ));
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
