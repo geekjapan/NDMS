@@ -119,6 +119,53 @@ fn a_return_seam_resizes_the_selected_returns_only_and_resets_them_together() {
 }
 
 #[test]
+fn f0170_alt_on_a_height_preset_sizes_every_track_but_no_return() {
+    let mut ui = bare();
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":0,"name":"Channel"},
+        {"type":0,"name":"Drums"},
+        {"type":2,"name":"Room","returnIndex":0},
+        {"type":2,"name":"Echo","returnIndex":1}
+    ]);
+    ui.app.workspace = Some(Workspace::new(
+        doc.with_manifest(manifest).unwrap(),
+        &ui.ctx,
+        false,
+    ));
+    let mut choose = |track: &str, preset: &str, modifiers| {
+        let header = widget(&ui.frame(vec![]), track).center();
+        let secondary = |pressed| Event::PointerButton {
+            pos: header,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        ui.frame(vec![Event::PointerMoved(header), secondary(true)]);
+        ui.frame(vec![secondary(false)]);
+        let menu = ui.frame(vec![]);
+        click(&mut ui, widget(&menu, preset).center(), modifiers);
+        let shown = ui.frame(vec![]);
+        assert!(!ui.workspace().session.can_undo());
+        ["Channel", "Drums", "Room", "Echo"].map(|name| lane(&shown, name).height())
+    };
+    assert_eq!(
+        choose("Channel", "Compact", Modifiers::NONE),
+        [30., 72., 72., 72.]
+    );
+    assert_eq!(
+        choose("Channel", "Standard", Modifiers::ALT),
+        [54., 54., 72., 72.]
+    );
+    // Returns keep their own heights, so Alt changes nothing about their menu.
+    assert_eq!(
+        choose("Room", "Compact", Modifiers::ALT),
+        [54., 54., 30., 72.]
+    );
+}
+
+#[test]
 fn lane_seams_win_over_automation_and_time_mapping_and_persist_without_edits() {
     for side in [TrackHeadersSide::Left, TrackHeadersSide::Right] {
         let mut ui = bare();

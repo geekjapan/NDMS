@@ -373,7 +373,7 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
     if let Some(bands) = panel
         .scope
         .get(KEY..)
-        .and_then(|key| spectrum_bands(panel.rate, key, frequency))
+        .and_then(|key| spectrum_bands::<128>(panel.rate, key, frequency))
     {
         if let Some((i, _)) = bands.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) {
             let hz = frequency((i as f64 + 0.5) / bands.len() as f64);

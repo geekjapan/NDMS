@@ -103,6 +103,44 @@ fn f2204_mcp_pendulum_edit_survives_desktop_history_save_and_playback() {
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 ))]
+fn wait_for_swing(app: &mut Desktop, ctx: &egui::Context, reached: &dyn Fn(f32) -> bool) -> f32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let workspace = app.workspace.as_mut().unwrap();
+        app.playback.tick(
+            ctx,
+            &mut workspace.session,
+            &workspace.song.tempo,
+            64.,
+            Default::default(),
+            |_| {},
+        );
+        let track = workspace.session.track_id(0).unwrap();
+        let phase = app
+            .playback
+            .device_meters(&workspace.session)
+            .and_then(|meters| meters.pendulum(&workspace.session, track).0)
+            .map(|snapshot| snapshot.balls[0].phase);
+        if app.playback.playing
+            && let Some(phase) = phase
+            && reached(phase)
+        {
+            return phase;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "phase {phase:?}, playing {}",
+            app.playback.playing
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
 #[test]
 fn f2204_mcp_restart_reaches_the_playing_pendulum_and_its_replacement() {
     let dir = tempfile::tempdir().unwrap();
@@ -123,38 +161,8 @@ fn f2204_mcp_restart_reaches_the_playing_pendulum_and_its_replacement() {
     app.playback
         .prepare_test_output(&ctx, &app.workspace.as_ref().unwrap().session, Some(0.))
         .unwrap();
-    let wait = |app: &mut Desktop, reached: &dyn Fn(f32) -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
-            let workspace = app.workspace.as_mut().unwrap();
-            app.playback.tick(
-                &ctx,
-                &mut workspace.session,
-                &workspace.song.tempo,
-                64.,
-                Default::default(),
-                |_| {},
-            );
-            let track = workspace.session.track_id(0).unwrap();
-            let phase = app
-                .playback
-                .device_meters(&workspace.session)
-                .and_then(|meters| meters.pendulum(&workspace.session, track).0)
-                .map(|snapshot| snapshot.balls[0].phase);
-            if app.playback.playing
-                && let Some(phase) = phase
-                && reached(phase)
-            {
-                return phase;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "phase {phase:?}, playing {}",
-                app.playback.playing
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    };
+    let wait =
+        |app: &mut Desktop, reached: &dyn Fn(f32) -> bool| wait_for_swing(app, &ctx, reached);
     let restart = json!({"values":{"restart":true}});
 
     let swung = wait(&mut app, &|phase| phase > 0.03);
@@ -194,4 +202,72 @@ fn f2204_mcp_restart_reaches_the_playing_pendulum_and_its_replacement() {
     assert!((off - on - 1. / 24_000.).abs() < 1e-9, "{on} {off}");
     assert_eq!(call(&mut app, &ctx, "undo", json!({})), true);
     assert_eq!(session(&app).document().manifest(), &before);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f2204_mcp_edits_leave_the_playing_pendulum_swinging() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = editor::test_context();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":8},"midiClips":[
+                {"startBeat":0,"lengthBeats":64,"active":true,"notes":[
+                    {"pitch":57,"start":0,"length":64,"velocity":0.7}]}]},
+            {"type":1,"instrument":{"kind":2}}]}))
+        .unwrap();
+    let mut app = Desktop::empty(Some(dir.path()), vec![]);
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.mcp.toolsets = "instruments,mixer".into();
+    app.mcp.port = 0;
+    app.start_mcp(&ctx);
+    call(
+        &mut app,
+        &ctx,
+        "set_device_params",
+        json!({"values":{"freeSeconds":4,"ratePercent":20,"spreadPercent":0,"motion":"Linear"}}),
+    );
+    app.playback
+        .prepare_test_output(&ctx, &app.workspace.as_ref().unwrap().session, Some(0.))
+        .unwrap();
+    let other = session(&app).track_id(1).unwrap();
+
+    // Ten seconds per swing: a reset ball needs half a second to come back this far.
+    let mut phase = wait_for_swing(&mut app, &ctx, &|phase| phase > 0.05);
+    for (tool, args) in [
+        (
+            "set_device_params",
+            json!({"raw":[{"id":"tone","value":0.75}]}),
+        ),
+        (
+            "set_device_params",
+            json!({"values":{"balls":3,"wave":"Saw"}}),
+        ),
+        ("undo", json!({})),
+        ("redo", json!({})),
+        ("set_track_volume", json!({"trackId":other,"volume":0.5})),
+        ("set_track_mute", json!({"trackId":other,"mute":true})),
+        ("undo", json!({})),
+    ] {
+        call(&mut app, &ctx, tool, args.clone());
+        let next = wait_for_swing(&mut app, &ctx, &|_| true);
+        assert!(next >= phase, "{tool} {args}: {phase} to {next}");
+        phase = next;
+    }
+
+    // The balls keep their place, so a restart sent while the edit loads still has work to do.
+    let restart = json!({"values":{"restart":true}});
+    let tone = json!({"raw":[{"id":"tone","value":0.25}]});
+    call(&mut app, &ctx, "set_device_params", tone);
+    call(&mut app, &ctx, "set_device_params", restart);
+    wait_for_swing(&mut app, &ctx, &|next| next < phase);
+
+    let swung = wait_for_swing(&mut app, &ctx, &|phase| phase > 0.05);
+    let both = json!({"values":{"restart":true,"balls":4}});
+    call(&mut app, &ctx, "set_device_params", both);
+    wait_for_swing(&mut app, &ctx, &|phase| phase < swung);
 }

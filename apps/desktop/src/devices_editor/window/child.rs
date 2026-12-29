@@ -304,8 +304,8 @@ impl Page {
         editors: Editors<'_>,
     ) {
         use crate::devices_editor::{
-            bass, consort, effect_panel, envelope, filter_graph, keys, midi_kind, midi_panel,
-            operator, pendulum, pentad, physical, synth, volt,
+            bass, consort, effect_panel, envelope, keys, midi_kind, midi_panel, operator, pendulum,
+            pentad, physical, synth, volt,
         };
 
         // Rack slots have no track device ID. Session identities start at one.
@@ -432,7 +432,9 @@ impl Page {
                             );
                         }
                     }
-                    2 => physical::show(ui, card, chain, params, &mut edits, None),
+                    physical::KIND => {
+                        physical::show(ui, card, chain, params, &mut edits, (scope, 0.));
+                    }
                     aurora::KIND => {
                         if let Some(NativePanel::Aurora(bytes)) = &self.panel {
                             editors.aurora.show(
@@ -441,7 +443,12 @@ impl Page {
                                 chain,
                                 params,
                                 &mut edits,
-                                aurora::Source::Rack(bytes, scope),
+                                aurora::Source::Rack(
+                                    bytes,
+                                    scope,
+                                    rack.and_then(|(rack, i)| rack.pitch_wheel(i))
+                                        .map(volt::wheel::Route::Rack),
+                                ),
                             );
                         }
                     }
@@ -456,12 +463,14 @@ impl Page {
                         volt::show(ui, card, chain, params, &mut edits, live, self.view);
                     }
                     bass::KIND => {
-                        let wheel = rack
-                            .and_then(|(rack, i)| rack.pitch_wheel(i))
-                            .map(volt::wheel::Route::Rack);
-                        bass::show(ui, card, chain, params, &mut edits, scope, wheel);
-                        envelope::show(ui, card, chain, params, &mut edits, scope);
-                        filter_graph::show(ui, card, chain, params, &mut edits, None);
+                        let live = volt::Live {
+                            scope,
+                            spectrum: None,
+                            pitch_wheel: rack
+                                .and_then(|(rack, i)| rack.pitch_wheel(i))
+                                .map(volt::wheel::Route::Rack),
+                        };
+                        bass::show(ui, card, chain, params, &mut edits, live);
                     }
                     8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
                     operator::KIND => {
@@ -524,7 +533,7 @@ impl Page {
                     }
                     _ => {}
                 }
-                if matches!(self.builtin, 2 | 13 | mosaic::KIND | 18) {
+                if matches!(self.builtin, 13 | mosaic::KIND | 18) {
                     envelope::show(ui, card, chain, params, &mut edits, scope);
                 }
             }
