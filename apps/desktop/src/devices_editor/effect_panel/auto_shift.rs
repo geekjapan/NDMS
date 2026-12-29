@@ -20,11 +20,14 @@ const MIX: usize = 5;
 const RANGE: usize = 6;
 const PRESERVE: usize = 7;
 const SOURCE: usize = 8;
+const FOLLOW: usize = 9;
 const HUMAN: usize = 10;
 const FINE: usize = 11;
 const FORMANT: usize = 12;
 const LOW: usize = 13;
 const HIGH: usize = 14;
+const SENSITIVITY: usize = 15;
+const SKIP: usize = 16;
 const CUSTOM: usize = 17;
 const NOTE_C: usize = 18;
 const MIDI_MODE: usize = 30;
@@ -120,8 +123,24 @@ fn scope_value(scope: &[f32], index: usize) -> Option<f32> {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let following = panel.value(FOLLOW) >= 0.5;
+    let source = following
+        .then(|| panel.session.auto_shift_scale_source(panel.card.id))
+        .flatten();
+    let followed = source.and_then(|s| s.scale);
     let key = selected(panel, KEY, 11);
-    let mask = mask(panel, key);
+    let (mut key, mut mask) = followed.map_or((key, mask(panel, key)), |s| {
+        (usize::from(s.root()), s.mask())
+    });
+    // The MIDI target mask belongs to held notes, never to the Scale editor.
+    if (following || panel.value(SOURCE) < 0.25)
+        && panel.value(SOURCE) < 0.75
+        && let Some(live) = scope_value(panel.scope, 26).filter(|n| (1.0..=4095.0).contains(n))
+        && let Some(root) = scope_value(panel.scope, 27).filter(|n| (0.0..=11.0).contains(n))
+    {
+        key = root as usize;
+        mask = live as u16;
+    }
     let compact = panel.value(VIEW) >= 0.5;
     if ui.selectable_label(compact, "Compact").clicked() {
         panel.set(VIEW, if compact { 0.0 } else { 1.0 });
@@ -138,8 +157,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     };
     match tab {
         1 => {
-            scale_controls(ui, panel, key, mask);
-            histogram(ui, panel, key, mask);
+            scale_controls(ui, panel, key, mask, source);
+            ui.add_enabled_ui(followed.is_none(), |ui| histogram(ui, panel, key, mask));
             panel.dials(ui, &[Dial::new(FINE, "Fine"), Dial::new(RANGE, "Range")]);
         }
         2 => {
@@ -156,8 +175,20 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             trace(ui, panel, active_mask, false);
             if !compact {
                 voice_presets(ui, panel);
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(LOW, "Low"),
+                        Dial::new(HIGH, "High"),
+                        Dial::new(SENSITIVITY, "Sensitivity"),
+                    ],
+                );
+                let mut skip = panel.value(SKIP) >= 0.5;
+                if ui.checkbox(&mut skip, "Skip sibilants").changed() {
+                    panel.set(SKIP, f64::from(skip));
+                }
             } else {
-                scale_controls(ui, panel, key, mask);
+                scale_controls(ui, panel, key, mask, source);
             }
             let dials = [
                 Dial::new(AMOUNT, "Amount"),
@@ -193,6 +224,7 @@ fn choose(
 ) -> Option<usize> {
     let mut picked = None;
     ComboBox::from_id_salt(id)
+        .height(350.)
         .selected_text(title)
         .width(ui.available_width().min(116.0))
         .show_ui(ui, |ui| {
@@ -288,44 +320,70 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
     }
 }
 
-fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
-    let custom = panel.value(CUSTOM) >= 0.5;
-    let active = if custom {
-        PRESETS
-            .iter()
-            .chain(&MODES)
-            .position(|&(_, preset)| rotate(preset, key as i32) == mask)
-    } else {
-        Some(selected(panel, SCALE, 4))
-    };
+fn scale_controls(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    key: usize,
+    mask: u16,
+    source: Option<ndms_engine::ScaleSource>,
+) {
     ui.horizontal_wrapped(|ui| {
-        if let Some(next) = choose(ui, "auto-shift-key", NOTES[key], NOTES, Some(key)) {
-            if custom && next != key {
-                set_custom(panel, rotate(mask, next as i32 - key as i32));
-            }
-            panel.set(KEY, next as f64 / 11.0);
-            if selected(panel, SOURCE, 2) == 0 {
-                panel.set(SOURCE, 0.5);
-            }
+        let mut follow = panel.value(FOLLOW) >= 0.5;
+        if ui.checkbox(&mut follow, "Follow Scale").on_hover_text("Use the first Scale on this track, the MIDI source, or another track. Turn off to edit the key and notes.").changed() {
+            panel.set(FOLLOW, f64::from(follow));
         }
+        if follow {
+            let title = match source {
+                None => "No Scale device".to_owned(),
+                Some(s) if s.scale.is_none() => "Empty Scale".to_owned(),
+                Some(s) => super::super::track_name(&panel.session.document().manifest()["tracks"][s.track], s.track),
+            };
+            ui.add(egui::Label::new(title).truncate());
+        }
+    });
+    let custom = panel.value(CUSTOM) >= 0.5;
+    let active = PRESETS
+        .iter()
+        .chain(&MODES)
+        .position(|&(_, preset)| rotate(preset, key as i32) == mask);
+    ui.add_enabled_ui(source.and_then(|s| s.scale).is_none(), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(next) = choose(ui, "auto-shift-key", NOTES[key], NOTES, Some(key)) {
+                if custom && next != key {
+                    set_custom(panel, rotate(mask, next as i32 - key as i32));
+                }
+                panel.set(KEY, next as f64 / 11.0);
+                if selected(panel, SOURCE, 2) == 0 {
+                    panel.set(SOURCE, 0.5);
+                }
+            }
 
-        let scales = PRESETS.iter().chain(&MODES).map(|&(name, _)| name);
-        if let Some(i) = choose(
-            ui,
-            "auto-shift-scale",
-            active
-                .and_then(|i| scales.clone().nth(i))
-                .unwrap_or("Custom"),
-            scales,
-            active,
-        ) {
-            if let Some(&(_, preset)) = i.checked_sub(PRESETS.len()).and_then(|i| MODES.get(i)) {
-                set_custom(panel, rotate(preset, key as i32));
-            } else {
-                panel.set(SCALE, i as f64 / 4.0);
-                panel.set(CUSTOM, 0.0);
+            let scales = PRESETS
+                .iter()
+                .chain(&MODES)
+                .map(|&(name, _)| name)
+                .chain(["Custom"]);
+            if let Some(i) = choose(
+                ui,
+                "auto-shift-scale",
+                active
+                    .and_then(|i| scales.clone().nth(i))
+                    .unwrap_or("Custom"),
+                scales,
+                active,
+            ) {
+                if i == PRESETS.len() + MODES.len() {
+                    set_custom(panel, mask);
+                } else if let Some(&(_, preset)) =
+                    i.checked_sub(PRESETS.len()).and_then(|i| MODES.get(i))
+                {
+                    set_custom(panel, rotate(preset, key as i32));
+                } else {
+                    panel.set(SCALE, i as f64 / 4.0);
+                    panel.set(CUSTOM, 0.0);
+                }
             }
-        }
+        });
     });
     let source = selected(panel, SOURCE, 2);
     ui.horizontal_wrapped(|ui| {
@@ -338,6 +396,33 @@ fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
 }
 
 fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
+    if let Some(track) = panel
+        .session
+        .audio_device_slot(panel.card.id)
+        .and_then(|(index, _)| panel.session.track_id(index))
+    {
+        let label = ui.label("MIDI from");
+        if let Some(command) = super::super::sidechain::effect(
+            ui,
+            panel.session,
+            track,
+            panel.card.id,
+            panel.card.slot,
+            panel.card.value,
+            (label.id, "No source"),
+        ) {
+            if matches!(
+                command,
+                ndms_session::Command::SetDeviceSidechain {
+                    source: Some(_),
+                    ..
+                }
+            ) {
+                panel.set(SOURCE, 1.);
+            }
+            panel.commands.push(command);
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         let enabled = selected(panel, SOURCE, 2) == 2;
         if ui

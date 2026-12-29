@@ -437,7 +437,9 @@ pub(super) fn parameters(
                         f64::from(p.default),
                     ),
                     (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
-                    (4, 5..=8 | 11 | 15) | (15, 5) => Control::Toggle,
+                    (4, 5..=8 | 11 | 15) | (10, 7 | 9 | 16..=29 | 31 | 32 | 35) | (15, 5) => {
+                        Control::Toggle
+                    }
                     (4, 9) => Control::Choice(&["L/R", "M/S"]),
                     (4, 10) => Control::Choice(&["6 dB/oct", "12 dB/oct", "24 dB/oct"]),
                     (4, 12) => Control::Choice(&["Input", "Target"]),
