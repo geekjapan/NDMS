@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod activity_log;
 mod analysis;
 mod arrangement;
 mod browser;
@@ -706,6 +707,7 @@ struct Desktop {
     palette_sound: Option<palette::PendingSound>,
     /// What's New or About in a window of its own.
     help_window: Option<workspace_ui::help::Dialog>,
+    log_seen: activity_log::Seen,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -748,6 +750,9 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         let quit = mac_quit::QuitMenu::install(ctx)?;
         let state_root = state_root.or_else(|| eframe::storage_dir(APP_ID));
+        if let Some(root) = &state_root {
+            activity_log::start(root);
+        }
         let mut app = Self::initialize_preferences(
             ctx,
             state_root.as_deref(),
@@ -757,6 +762,10 @@ impl Desktop {
         app.settings
             .apply_startup_language_override(std::env::var_os("NOTA_UI_LANGUAGE").as_deref());
         app.settings.initialize_graphics(graphics, driver);
+        activity_log::info(&format!(
+            "Interface language · {}",
+            app.settings.current.translation().code()
+        ));
         app.midi_monitor = midi_monitor::Monitor::load(storage, state_root.as_deref());
         browser::kit_samples::start(ctx, state_root.as_deref());
         app.startup = Some(startup::Launch::start(ctx, recent, path, state_root)?);
@@ -946,6 +955,7 @@ impl Desktop {
             palette_kit: None,
             palette_sound: None,
             help_window: None,
+            log_seen: Default::default(),
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -1012,7 +1022,12 @@ impl Desktop {
         busy
     }
 
-    fn error(&mut self, task: &str, error: impl std::fmt::Display) {
+    fn error(&mut self, task: &'static str, error: impl std::fmt::Display) {
+        activity_log::error(task);
+        self.show_error(task, error);
+    }
+
+    fn show_error(&mut self, task: &str, error: impl std::fmt::Display) {
         self.notice = Some(Notice {
             message: format!("{task}. {error}"),
             error: true,
@@ -1846,7 +1861,8 @@ impl Desktop {
                 complete
             }
             Err(error) => {
-                self.error(
+                activity_log::error("Could not switch the editing session to the saved copy");
+                self.show_error(
                     &format!(
                         "Copy saved at {}. Could not switch the editing session to it",
                         path.display()
@@ -5495,6 +5511,7 @@ impl Desktop {
             }
         }
         self.keep_scene_clock(ctx);
+        self.log_changes();
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
         }

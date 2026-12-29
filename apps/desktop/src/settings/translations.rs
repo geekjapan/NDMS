@@ -159,7 +159,7 @@ impl Translation {
         }
     }
 
-    fn code(&self) -> &str {
+    pub(crate) fn code(&self) -> &str {
         match &self.pack {
             Some(pack) => &pack.0.code,
             None if self.builtin == Language::Japanese => "ja",

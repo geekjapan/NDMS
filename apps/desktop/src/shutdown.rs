@@ -62,17 +62,7 @@ impl Failures {
 
     fn append(root: &Path, file: &mut Option<File>, entry: &str) -> io::Result<()> {
         if file.is_none() {
-            let logs = root.join(crate::settings::storage::LOGS);
-            if !root.symlink_metadata()?.is_dir() {
-                return Err(io::ErrorKind::NotADirectory.into());
-            }
-            match std::fs::create_dir(&logs) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-                _ if !logs.symlink_metadata()?.is_dir() => {
-                    return Err(io::ErrorKind::NotADirectory.into());
-                }
-                _ => {}
-            }
+            let logs = crate::activity_log::folder(root)?;
             let log = tempfile::Builder::new()
                 .prefix("shutdown-")
                 .suffix(".log")
@@ -184,7 +174,7 @@ impl Desktop {
     pub(super) fn autosave_result(
         &mut self,
         result: Result<bool, ndms_history::HistoryError>,
-        task: &str,
+        task: &'static str,
     ) {
         match result {
             Ok(_) => self.shutdown.resolved("autosave"),

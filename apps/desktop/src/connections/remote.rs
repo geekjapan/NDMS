@@ -545,6 +545,10 @@ impl RemotePanel {
         panel
     }
 
+    pub(crate) fn listening_port(&self) -> Option<u16> {
+        self.hub.address().map(|address| address.port())
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.hub.address().is_some()
     }

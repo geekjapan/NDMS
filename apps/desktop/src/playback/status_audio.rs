@@ -51,10 +51,10 @@ impl DropoutCounter {
 
 #[derive(Default)]
 pub(crate) struct AudioStatus {
-    rate: Option<u32>,
+    pub(crate) rate: Option<u32>,
     callback_frames: Option<u32>,
-    requested_frames: Option<u32>,
-    dropouts: u64,
+    pub(crate) requested_frames: Option<u32>,
+    pub(crate) dropouts: u64,
     owner: BufferOwner,
     can_change: bool,
 }

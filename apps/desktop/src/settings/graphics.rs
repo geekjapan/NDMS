@@ -341,6 +341,27 @@ impl Startup {
         }
     }
 
+    /// GraphicsStartup.cs 120-130.
+    fn log(&self) {
+        use crate::activity_log::{info, warn};
+        match self.mode {
+            Mode::Safe => info("Graphics · CPU drawing (safe graphics mode)"),
+            Mode::Saved if self.saved == Options::default() => info("Graphics · Automatic"),
+            Mode::Saved => info(&format!(
+                "Graphics · rendering {:?}, card {:?}, presentation {:?}",
+                self.saved.rendering, self.saved.card, self.saved.presentation
+            )),
+            Mode::Interrupted => {
+                warn("Graphics · Automatic: the previous start never drew a frame")
+            }
+            Mode::Recovered => warn("Graphics · Automatic: the saved method could not start"),
+            Mode::Deferred => warn("Graphics · Automatic: the start could not be tracked"),
+            Mode::SoftwareFallback => {
+                warn("Graphics · CPU drawing: the default method could not start")
+            }
+        }
+    }
+
     fn uses_cpu(&self) -> bool {
         self.effective().rendering == Rendering::Software
     }
@@ -706,6 +727,7 @@ impl Graphics {
                 driver.renderer, driver.vendor, driver.version
             );
         }
+        startup.log();
         let saved = startup.saved;
         self.startup = startup;
         saved
