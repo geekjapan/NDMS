@@ -1158,7 +1158,8 @@ impl HostedProcessor {
                 unavailable: u64::from(self.dropped_events || !host.endpoint.is_ready()),
                 underruns: host.endpoint.underruns(),
                 late_blocks: host.endpoint.late_blocks(),
-                minimum_pipeline_frames: u64::from(host.endpoint.pipeline_latency_frames()),
+                // The device compares this limit with the entire hardware callback.
+                minimum_pipeline_frames: u64::from(host.endpoint.max_callback_frames()),
             },
             Host::Pending(_) => HostedTelemetry {
                 inserts: 1,

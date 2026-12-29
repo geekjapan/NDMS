@@ -143,51 +143,46 @@ pub struct PluginEffect {
     sequence: u64,
     id: PluginId,
     sample_rate: u32,
-    dry: Box<[(u64, AudioBlock)]>,
-    dry_cursor: usize,
-    warm_tiles: usize,
+    max_callback_frames: u32,
+    dry: Option<(u64, AudioBlock)>,
     underruns: u64,
     late_blocks: u64,
 }
 
 impl PluginEffect {
-    /// Wait for the wet results of all pending whole tiles without consuming them.
+    /// Wait for the last submitted tile without consuming it.
     /// Call only between simulated callbacks, after fully submitting the last tile.
     #[doc(hidden)]
     pub fn wait_for_pending_wet(&mut self, deadline: Instant) -> Result<(), String> {
         let revision = self.status.revision.load(Ordering::Acquire);
         let continuity = self.status.continuity.load(Ordering::Relaxed);
-        let first = self.sequence.wrapping_sub(self.warm_tiles as u64);
+        if self.dry.is_none() {
+            return Ok(());
+        }
+        let expected = self.sequence.wrapping_sub(1);
         loop {
             if revision == 0 || self.status.revision.load(Ordering::Acquire) != revision {
                 return Err(format!(
-                    "{:?} worker unavailable or changed revision while waiting for wet tiles {first}..{} (revision {revision}, continuity {continuity})",
-                    self.id, self.sequence
+                    "{:?} worker unavailable or changed revision while waiting for wet tile {expected}",
+                    self.id
                 ));
             }
-            let mut next = first;
             let queued = self.output.slots();
             let chunk = self.output.read_chunk(queued).expect("single consumer");
             let (head, tail) = chunk.as_slices();
             for block in head.iter().chain(tail) {
-                if next == self.sequence {
-                    break;
-                }
                 if block.revision != revision || block.continuity != continuity {
                     continue;
                 }
-                let age = next.wrapping_sub(block.sequence);
+                let age = expected.wrapping_sub(block.sequence);
                 if age == 0 {
-                    next = next.wrapping_add(1);
+                    return Ok(());
                 } else if age > u64::MAX / 2 {
                     return Err(format!(
-                        "{:?} missing wet tile {next}, followed by queued tile {} (revision {revision}, continuity {continuity})",
+                        "{:?} missing wet tile {expected}, followed by queued tile {} (revision {revision}, continuity {continuity})",
                         self.id, block.sequence
                     ));
                 }
-            }
-            if next == self.sequence {
-                return Ok(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
@@ -195,11 +190,8 @@ impl PluginEffect {
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "{:?} timed out waiting for wet tile {next} through {} (revision {revision}, continuity {continuity}, queued {queued}, underruns {}, late {})",
-                    self.id,
-                    self.sequence.wrapping_sub(1),
-                    self.underruns,
-                    self.late_blocks
+                    "{:?} timed out waiting for wet tile {expected} (revision {revision}, continuity {continuity}, queued {queued}, underruns {}, late {})",
+                    self.id, self.underruns, self.late_blocks
                 ));
             }
         }
@@ -214,20 +206,15 @@ impl PluginEffect {
 
     /// Call once at the beginning of each 64-frame tile, before submitting the tile.
     pub fn take_previous_block(&mut self) -> AudioBlock {
-        self.take_previous_wet().unwrap_or_else(|| {
-            if self.warm_tiles == self.dry.len() {
-                self.dry[self.dry_cursor].1
-            } else {
-                SILENCE
-            }
-        })
+        self.take_previous_wet()
+            .unwrap_or_else(|| self.dry.as_ref().map_or(SILENCE, |(_, audio)| *audio))
     }
 
     /// Takes the delayed wet tile, if ready, for callers with a separately aligned dry path.
     pub fn take_previous_wet(&mut self) -> Option<AudioBlock> {
         let revision = self.status.revision.load(Ordering::Acquire);
         let continuity = self.status.continuity.load(Ordering::Relaxed);
-        let expected = self.sequence.wrapping_sub(self.dry.len() as u64);
+        let expected = self.sequence.wrapping_sub(1);
         let mut wet = None;
         // Observe at most the queue length at entry even if the worker is adding replies.
         for _ in 0..self.output.slots() {
@@ -250,8 +237,7 @@ impl PluginEffect {
             self.late_blocks = self.late_blocks.saturating_add(1);
         }
         if revision != 0
-            && self.warm_tiles == self.dry.len()
-            && revision == self.dry[self.dry_cursor].0
+            && self.dry.as_ref().is_some_and(|(sent, _)| *sent == revision)
             && wet.is_none()
         {
             self.underruns = self.underruns.saturating_add(1);
@@ -306,9 +292,7 @@ impl PluginEffect {
         if !queued && revision != 0 && (!midi.is_empty() || !parameters.is_empty()) {
             self.status.continuity.fetch_add(1, Ordering::Release);
         }
-        self.dry[self.dry_cursor] = (revision, *input);
-        self.dry_cursor = (self.dry_cursor + 1) % self.dry.len();
-        self.warm_tiles = (self.warm_tiles + 1).min(self.dry.len());
+        self.dry = Some((revision, *input));
         self.sequence = self.sequence.wrapping_add(1);
         queued
     }
@@ -316,7 +300,7 @@ impl PluginEffect {
     /// Discards the old timeline's delayed audio and schedules a native reset before the next tile.
     pub fn reset_audio(&mut self) {
         self.status.continuity.fetch_add(1, Ordering::Release);
-        self.warm_tiles = 0;
+        self.dry = None;
     }
 
     pub fn plugin_id(&self) -> PluginId {
@@ -343,8 +327,13 @@ impl PluginEffect {
         self.status.latency_frames.load(Ordering::Relaxed)
     }
 
+    /// Negotiated device capacity for oversize detection, independent of audio latency.
+    pub fn max_callback_frames(&self) -> u32 {
+        self.max_callback_frames
+    }
+
     pub fn pipeline_latency_frames(&self) -> u32 {
-        (self.dry.len() * BLOCK_FRAMES) as u32
+        BLOCK_FRAMES as u32
     }
 
     pub fn latency_frames(&self) -> u32 {
@@ -370,7 +359,7 @@ pub fn start_playback(
     start_playback_for_callback(config, BLOCK_FRAMES)
 }
 
-/// The pipeline holds one maximum device callback, rounded up to whole 64-frame tiles.
+/// Size the worker queues for the device. Each processor delays audio by one tile.
 pub fn start_playback_for_callback(
     config: PlaybackConfig,
     max_callback_frames: usize,
@@ -423,8 +412,7 @@ fn start_worker(
             "invalid maximum device callback size",
         ));
     }
-    let delay_tiles = max_callback_frames.div_ceil(BLOCK_FRAMES);
-    let audio_capacity = 2 * delay_tiles + 4;
+    let audio_capacity = 2 * max_callback_frames.div_ceil(BLOCK_FRAMES) + 4;
     if let Some(state) = &config.initial_state {
         state.validate_for(config.id)?;
     }
@@ -471,9 +459,8 @@ fn start_worker(
         sequence: 0,
         id,
         sample_rate,
-        dry: vec![(0, SILENCE); delay_tiles].into_boxed_slice(),
-        dry_cursor: 0,
-        warm_tiles: 0,
+        max_callback_frames: max_callback_frames as u32,
+        dry: None,
         underruns: 0,
         late_blocks: 0,
     };
@@ -649,9 +636,8 @@ mod tests {
             sequence: 0,
             id: PluginId::AppleLowPass,
             sample_rate: 48_000,
-            dry: Box::new([(0, silence)]),
-            dry_cursor: 0,
-            warm_tiles: 0,
+            max_callback_frames: 64,
+            dry: None,
             underruns: 0,
             late_blocks: 0,
         };
@@ -698,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_sized_warmup_keeps_future_tiles_available() {
+    fn large_callbacks_still_consume_each_tile_one_block_later() {
         let (input, _render_input) = RingBuffer::new(12);
         let (mut render_output, output) = RingBuffer::new(12);
         let status = Arc::new(PlaybackStatus {
@@ -714,14 +700,13 @@ mod tests {
             sequence: 0,
             id: PluginId::AppleLowPass,
             sample_rate: 48_000,
-            dry: Box::new([(0, SILENCE); 8]),
-            dry_cursor: 0,
-            warm_tiles: 0,
+            max_callback_frames: 512,
+            dry: None,
             underruns: 0,
             late_blocks: 0,
         };
+        assert_eq!(effect.take_previous_wet(), None);
         for sequence in 0..8 {
-            assert_eq!(effect.take_previous_wet(), None);
             effect.submit_block(&SILENCE);
             if sequence == 7 {
                 for (revision, continuity) in [(0, 0), (1, 1)] {
@@ -752,17 +737,15 @@ mod tests {
                     })
                     .is_ok()
             );
-        }
-        effect.wait_for_pending_wet(Instant::now()).unwrap();
-        for sequence in 0..8 {
+            effect.wait_for_pending_wet(Instant::now()).unwrap();
             assert_eq!(
                 effect.take_previous_wet(),
                 Some([[sequence as f32, 0.0]; BLOCK_FRAMES])
             );
-            effect.submit_block(&SILENCE);
         }
-        assert_eq!(effect.pipeline_latency_frames(), 512);
-        assert_eq!(effect.latency_frames(), 529);
+        effect.submit_block(&SILENCE);
+        assert_eq!(effect.pipeline_latency_frames(), 64);
+        assert_eq!(effect.latency_frames(), 81);
         assert_eq!(effect.underruns(), 0);
         assert_eq!(effect.late_blocks(), 0);
         assert!(
