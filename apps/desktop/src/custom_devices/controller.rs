@@ -39,6 +39,8 @@ struct Readback {
     stamp: Stamp,
     playing: bool,
     telemetry: Weak<CustomTelemetry>,
+    // Old graphs may retain the telemetry of a revoked grant.
+    lease: Weak<()>,
 }
 
 fn readback_id(id: Target) -> Id {
@@ -52,7 +54,10 @@ impl Target {
         stamp: Stamp,
     ) -> Option<(Arc<CustomTelemetry>, bool)> {
         let source = ctx.data(|data| data.get_temp::<Readback>(readback_id(self)))?;
-        if source.pass != ctx.cumulative_pass_nr() || source.stamp != stamp {
+        if source.pass != ctx.cumulative_pass_nr()
+            || source.stamp != stamp
+            || source.lease.strong_count() == 0
+        {
             return None;
         }
         Some((source.telemetry.upgrade()?, source.playing))
@@ -172,22 +177,22 @@ impl Review {
 }
 
 impl Approvals {
-    // An open card can follow playback even if its source inspector is closed.
+    // An open card can follow playback, or say why the device stopped, even if
+    // its source inspector is closed.
     pub(crate) fn publish_readbacks(&self, ctx: &Context, playing: bool) {
         let pass = ctx.cumulative_pass_nr();
         ctx.data_mut(|data| {
             for grant in self.active.values() {
-                if matches!(grant.review.target, Target::Rack { .. }) || playing {
-                    data.insert_temp(
-                        readback_id(grant.review.target),
-                        Readback {
-                            pass,
-                            playing,
-                            stamp: grant.source_stamp,
-                            telemetry: Arc::downgrade(&grant.telemetry),
-                        },
-                    );
-                }
+                data.insert_temp(
+                    readback_id(grant.review.target),
+                    Readback {
+                        pass,
+                        playing,
+                        stamp: grant.source_stamp,
+                        telemetry: Arc::downgrade(&grant.telemetry),
+                        lease: Arc::downgrade(&grant.source_lease),
+                    },
+                );
             }
         });
     }
