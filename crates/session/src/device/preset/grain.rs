@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod strikes;
+mod textures;
 mod tones;
 
 use std::{
@@ -43,6 +44,13 @@ pub enum GrainSource {
     Bell,
     MusicBox,
     Chimes,
+    Metal,
+    Drone,
+    Ocean,
+    Rain,
+    Radio,
+    Drums,
+    Arp,
     Bits,
 }
 
@@ -73,6 +81,13 @@ impl GrainSource {
             Self::Bell => ("bell", "Church Bell", 60, 6.0, strikes::bell),
             Self::MusicBox => ("music-box", "Music Box Tune", 72, 6.0, strikes::music_box),
             Self::Chimes => ("chimes", "Wind Chimes", 84, 6.0, strikes::chimes),
+            Self::Metal => ("metal", "Bowed Metal", 48, 6.0, textures::metal),
+            Self::Drone => ("drone", "Dark Drone", 36, 8.0, textures::drone),
+            Self::Ocean => ("ocean", "Ocean Air", 60, 8.0, textures::ocean),
+            Self::Rain => ("rain", "Rain & Crackle", 60, 6.0, textures::rain),
+            Self::Radio => ("radio", "Shortwave", 60, 6.0, textures::radio),
+            Self::Drums => ("drums", "Break Loop", 60, 4.0, textures::drums),
+            Self::Arp => ("arp", "Synth Arp", 48, 4.0, textures::arp),
             Self::Bits => ("bits", "Digital Bits", 60, 4.0, bits),
         }
     }

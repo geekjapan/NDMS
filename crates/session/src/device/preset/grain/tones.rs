@@ -47,9 +47,9 @@ pub(super) fn glass_pad(frames: &mut [Frame], rng: &mut Rng) {
 }
 
 #[derive(Default)]
-struct Formants([Svf; 3]);
+pub(super) struct Formants([Svf; 3]);
 impl Formants {
-    fn run(&mut self, x: f64, v: f64) -> f64 {
+    pub(super) fn run(&mut self, x: f64, v: f64) -> f64 {
         const VOWELS: [[f64; 3]; 5] = [
             [800.0, 1150.0, 2900.0],
             [400.0, 2000.0, 2700.0],

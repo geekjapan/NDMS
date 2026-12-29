@@ -155,7 +155,7 @@ fn every_source_renders_distinct_bounded_pcm_and_switches_in_place() {
             source.name()
         );
     }
-    assert_eq!(seen.len(), 22);
+    assert_eq!(seen.len(), 29);
 }
 
 #[test]
