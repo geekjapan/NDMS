@@ -2921,6 +2921,7 @@ for (const tab of document.querySelectorAll('#tabs button')) {
     if (!live()) return;
     model.screenPicked = true;
     keepPhone({ screen: tab.dataset.screen });
+    openTransport(false);
     selectScreen(tab.dataset.screen);
   });
 }

@@ -451,12 +451,16 @@ const cases = {
     await page.locator('#tracks').selectOption('9');
     await page.getByText('Voice is an audio track', { exact: true }).waitFor();
     await page.locator('#transport-tools').waitFor();
+    // app.svelte.ts 337. Another screen puts the transport away.
+    await screen(page, 'Mixer');
+    assert.equal(await page.locator('#transport-tools').isVisible(), false);
+    assert.equal(await page.locator('#tempo').getAttribute('aria-expanded'), 'false');
+    await screen(page, 'Keys');
     await button(page, 'Choose another track').click();
     await page.locator('#tracks:focus').waitFor();
     await page.locator('#tracks').selectOption('8');
     await page.locator('.note').first().waitFor();
     // Stepping onto it from Macros stays on Macros.
-    await page.locator('#tempo').click();
     await screen(page, 'Macros');
     host.you = 9;
     host.project();
