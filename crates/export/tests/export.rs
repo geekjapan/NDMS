@@ -1606,9 +1606,10 @@ fn return_solo_keeps_the_post_fader_key_for_the_master_but_stems_mute_other_trac
     let master = Audio::read(&mix).unwrap().frames;
     let playback = Renderer::prepare(&doc, RATE)
         .unwrap()
-        .render(FRAMES, 53)
+        .render(master.len(), 53)
         .unwrap();
     assert!(isolated[1024][0] > 0.02);
+    assert!(playback.frames[1024][0] > 0.0);
     assert!(playback.frames[1024][0] < isolated[1024][0] / 10.0);
     assert_eq!(master[1024], playback.frames[1024]);
     assert!(master == playback.frames);

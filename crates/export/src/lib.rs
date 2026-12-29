@@ -196,7 +196,7 @@ pub fn export_mix_with_progress<R: ExportRenderer>(
 ) -> Result<ExportReport, ExportError> {
     let parent = publish::destination_parent(destination, cancel)?;
     progress(ExportProgress::Preparing);
-    let mut render = Offline::for_mix(doc, options, cancel, &mut prepare)?;
+    let mut render = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
     let mut stage = NamedTempFile::new_in(parent)?;
     let gain = if options.normalize {
         render.normalized(stage.as_file_mut(), parent, &mut progress)?
@@ -263,7 +263,7 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
         }
     };
     progress(ExportProgress::Preparing);
-    let mut mix = Offline::for_mix(doc, options, cancel, &mut prepare)?;
+    let mut mix = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
     let stem_options = ExportOptions {
         range: Some(mix.range.clone()),
         one_bar_tail: false,
@@ -311,7 +311,7 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
         }
         let mut file = File::create_new(stage.path().join(&name))?;
         progress(ExportProgress::Preparing);
-        let mut render = Offline::for_mix(&isolated, &stem_options, cancel, &mut prepare)?;
+        let mut render = Offline::with_renderer(&isolated, &stem_options, cancel, &mut prepare)?;
         let number = files.len() + 1;
         render.encode(&mut file, gain, |completed, total| {
             progress(ExportProgress::Stem {
@@ -351,17 +351,6 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
         gain,
         files,
     })
-}
-
-fn uses_main_routing(track: &Value) -> bool {
-    let bus = matches!(track["type"].as_i64(), Some(2 | 3));
-    !track["mainOutput"].is_null()
-        || bus
-            && track["sends"].as_array().is_some_and(|sends| {
-                sends
-                    .iter()
-                    .any(|gain| gain.as_f64().is_some_and(|g| g != 0.0))
-            })
 }
 
 fn ancestors(tracks: &[Value], index: usize) -> impl Iterator<Item = usize> + '_ {
@@ -426,38 +415,6 @@ impl<'a> Offline<'a, Renderer> {
 }
 
 impl<'a, R: ExportRenderer> Offline<'a, R> {
-    fn for_mix(
-        doc: &ProjectDocument,
-        options: &'a ExportOptions,
-        cancel: &'a AtomicBool,
-        prepare: &mut impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
-    ) -> Result<Self, ExportError> {
-        let tracks = doc.manifest()["tracks"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        // Nota's legacy mixer gates leaves by their own or their group's Solo.
-        // Only the explicit Main graph propagates a return's Solo to its senders.
-        let solo_return = tracks.iter().any(|t| t["type"] == 2 && t["solo"] == true);
-        if !solo_return || tracks.iter().any(uses_main_routing) {
-            return Self::with_renderer(doc, options, cancel, prepare);
-        }
-        let mut manifest = doc.manifest().clone();
-        for (i, track) in tracks.iter().enumerate() {
-            if matches!(track["type"].as_i64().unwrap_or(0), 0 | 1)
-                && track["solo"] != true
-                && !ancestors(tracks, i).any(|parent| tracks[parent]["solo"] == true)
-            {
-                manifest["tracks"][i]["mute"] = json!(true);
-            }
-        }
-        Self::with_renderer(
-            &doc.with_session_manifest(manifest)?,
-            options,
-            cancel,
-            prepare,
-        )
-    }
-
     fn with_renderer(
         doc: &ProjectDocument,
         options: &'a ExportOptions,

@@ -481,7 +481,7 @@ struct Connections {
 }
 
 impl Connections {
-    fn new(strips: &[Strip]) -> Result<Self, MixerError> {
+    fn new(strips: &[Strip], main_routing: bool) -> Result<Self, MixerError> {
         let count = strips.len();
         let master = count - 1;
         let mut returns = [None; SENDS];
@@ -535,10 +535,12 @@ impl Connections {
             })
             .collect();
 
-        for &source in order.iter().rev() {
-            own_solo[source] |= targets[source]
-                .iter()
-                .any(|&target| target != master && own_solo[target]);
+        if main_routing && any_solo {
+            for &source in order.iter().rev() {
+                own_solo[source] |= targets[source]
+                    .iter()
+                    .any(|&target| target != master && own_solo[target]);
+            }
         }
         let mut solo = own_solo.clone();
         for &source in &order {
@@ -608,10 +610,11 @@ impl Graph {
     ) -> Result<Self, MixerError> {
         let Manifest {
             mut strips,
+            main_routing,
             law,
             cue_gain,
         } = Manifest::read(doc, per_insert)?;
-        let mut connections = Connections::new(&strips)?;
+        let mut connections = Connections::new(&strips, main_routing)?;
         let master_index = strips.len() - 1;
         let mut builder = Builder {
             stages: Vec::with_capacity(

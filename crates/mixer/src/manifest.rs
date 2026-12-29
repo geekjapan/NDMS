@@ -61,6 +61,7 @@ pub(crate) struct Insert {
 
 pub(crate) struct Manifest {
     pub strips: Vec<Strip>,
+    pub main_routing: bool,
     pub law: PanLaw,
     pub cue_gain: f32,
 }
@@ -70,13 +71,13 @@ impl Manifest {
         let tracks = list(doc, "tracks")?;
         let track_count = tracks.len();
         let mut strips = Vec::with_capacity(track_count + 1);
+        let mut main_routing = false;
         for (index, node) in tracks.iter().enumerate() {
-            strips.push(Strip::read(
-                NodeId::Track(index),
-                node,
-                track_count,
-                inserts,
-            )?);
+            let strip = Strip::read(NodeId::Track(index), node, track_count, inserts)?;
+            main_routing |= !node["mainOutput"].is_null()
+                || matches!(strip.kind, Kind::Group | Kind::Return)
+                    && strip.sends.iter().any(|&gain| gain != 0.0);
+            strips.push(strip);
         }
         let mut master = Strip::read(NodeId::Master, &doc["master"], track_count, inserts)?;
         master.volume.base = number(&doc["transport"], "masterVolume", 1.0)?;
@@ -90,6 +91,7 @@ impl Manifest {
         };
         Ok(Self {
             strips,
+            main_routing,
             law,
             cue_gain: number(&doc["mixer"], "cueVolume", 1.0)?.clamp(0.0, 2.0),
         })
