@@ -1055,4 +1055,70 @@ mod tests {
             Some(Action::Recording(RecordingAction::RecordSlot { track: id, scene: 2 })) if id == track
         ));
     }
+    #[test]
+    fn f1037_gate_and_repeat_follow_midi_press_release_and_reopened_assignments() {
+        let ctx = Context::default();
+        let mut session = session();
+        let track = session.track_id(0).unwrap();
+        let mut controller = Controller::default();
+        controller.preferences.source = Some(Port {
+            id: 1,
+            name: "Synthetic MIDI".into(),
+        });
+        controller.test = Some(TestPort::default());
+        controller.sync_project(Some(&session));
+        for (scene, packet) in [(0, [0x91, 62, 65]), (1, [0xb1, 39, 100])] {
+            let target = LaunchTarget::Slot { track, scene };
+            controller.learn_target(LearnTarget::Session(Learn {
+                stamp: session.stamp(),
+                target,
+            }));
+            let (commands, edges) = midi(&mut controller, &ctx, &session, &[packet], true, None);
+            assert!(edges.is_empty());
+            assert_eq!(commands.len(), 1);
+            session.apply_manual(session.stamp(), &commands).unwrap();
+            session.undo(session.stamp()).unwrap();
+            assert!(!session.launch_mappings().any(|(t, _)| t == target));
+            session.redo(session.stamp()).unwrap();
+            assert!(session.launch_mappings().any(|(t, _)| t == target));
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("slots.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let track = reopened.track_id(0).unwrap();
+        controller.sync_project(Some(&reopened));
+        let (commands, edges) = midi(
+            &mut controller,
+            &ctx,
+            &reopened,
+            &[
+                [0x91, 62, 65],
+                [0x91, 62, 77],
+                [0x81, 62, 0],
+                [0x91, 62, 0],
+                [0xb1, 39, 100],
+                [0xb1, 39, 120],
+                [0xb1, 39, 32],
+                [0xb1, 39, 0],
+            ],
+            true,
+            None,
+        );
+        assert!(commands.is_empty());
+        assert_eq!(edges.len(), 4);
+        for (scene, pair) in edges.chunks_exact(2).enumerate() {
+            let expected = if scene == 0 {
+                (65.0_f64 / 127. * 65535.).round() as u16
+            } else {
+                u16::MAX
+            };
+            assert!(matches!(launch_action(&reopened,pair[0],false,None),
+                Some(Action::Studio(StudioPlayback::LaunchSlotWithVelocity {track:t,scene:s,velocity}))
+                    if t==track && s==scene && velocity==expected));
+            assert!(matches!(launch_action(&reopened,pair[1],false,None),
+                Some(Action::Studio(StudioPlayback::ReleaseSlot {track:t,scene:s}))
+                    if t==track && s==scene));
+        }
+    }
 }
