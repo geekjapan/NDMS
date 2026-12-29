@@ -52,6 +52,7 @@ pub(super) struct Compressor {
     detectors: [Detector; 2],
     makeup: Ramp,
     mix: Ramp,
+    ramp_frames: usize,
     quiet: usize,
     pristine: bool,
     telemetry: Option<Box<Telemetry>>,
@@ -66,6 +67,7 @@ impl Compressor {
             detectors: [Detector::default(); 2],
             makeup: Ramp::default(),
             mix: Ramp::default(),
+            ramp_frames: 0,
             quiet: 0,
             pristine: true,
             telemetry: None,
@@ -118,10 +120,15 @@ impl Processor for Compressor {
         ))
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
+        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
         let [
             thresh,
             ratio,
@@ -182,10 +189,10 @@ impl Processor for Compressor {
         if self.pristine {
             // Zero input leaves pristine detectors and a zero-filled delay unchanged.
             self.delay.write_silence(frames.len());
-            self.makeup.begin(makeup, frames.len());
-            self.mix.begin(mix * 0.01, frames.len());
-            self.makeup.tick_to_end();
-            self.mix.tick_to_end();
+            self.makeup.begin(makeup, ramp);
+            self.mix.begin(mix * 0.01, ramp);
+            self.makeup.advance(frames.len());
+            self.mix.advance(frames.len());
             if let Some(telemetry) = &mut self.telemetry {
                 telemetry.begin(frames.len());
                 telemetry.pristine_silence(frames.len());
@@ -235,8 +242,8 @@ impl Processor for Compressor {
         };
         let hp_filter = (hp > 20.5).then(|| filter(hp));
         let lp_filter = (lp < 19999.0).then(|| filter(lp));
-        self.makeup.begin(makeup, frames.len());
-        self.mix.begin(mix * 0.01, frames.len());
+        self.makeup.begin(makeup, ramp);
+        self.mix.begin(mix * 0.01, ramp);
 
         let mut block_reduction = 0.0f32;
         for (i, frame) in frames.iter_mut().enumerate() {

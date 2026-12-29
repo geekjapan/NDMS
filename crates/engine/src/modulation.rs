@@ -104,6 +104,8 @@ pub(crate) struct Modulation {
     ports: Vec<Port>,
     values: Vec<f32>,
     timing: Timing,
+    /// Frames left in the control interval, before and after the current span.
+    interval: Option<(usize, usize)>,
     beat: f64,
     seconds: f64,
     pub(crate) level: Vec<Option<f32>>,
@@ -329,11 +331,17 @@ impl Modulation {
             ports,
             values,
             timing: Timing::default(),
+            interval: None,
             level,
             midi,
             beat: 0.0,
             seconds: 0.0,
         }))
+    }
+
+    /// Frames left in the current CV control interval, when the graph has links.
+    pub(crate) fn interval_left(&self) -> Option<usize> {
+        self.interval.map(|(left, _)| left)
     }
 
     pub(crate) fn chase(&mut self) {
@@ -368,6 +376,11 @@ impl Modulation {
         let seconds = frame as f64 / rate;
         let (frames, tick, control_beat, control_sec, update_frames) = if self.program.has_links() {
             let span = self.timing.segment(limit, false, beat, seconds);
+            let left = match self.interval {
+                Some((_, left)) if !span.tick => left,
+                _ => CONTROL_FRAMES,
+            };
+            self.interval = Some((left, left - span.frames));
             (
                 span.frames,
                 span.tick,

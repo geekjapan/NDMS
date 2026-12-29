@@ -963,3 +963,281 @@ fn same_revision_audio_approval_preserves_playhead_and_fades_from_dry() {
     assert_eq!(wet, dry);
     assert_eq!(telemetry.fault().0, 3);
 }
+
+const RAMP_FRAMES: usize = 4096;
+const EDIT: usize = 743;
+
+fn at(frame: f64) -> f64 {
+    frame / 24_000.0
+}
+
+fn stepped(target: Value, frame: usize, [before, after]: [f64; 2]) -> Value {
+    let beat = at(frame as f64);
+    let mut lane = target;
+    lane["points"] = json!([
+        {"beat":0, "value":before}, {"beat":beat, "value":before}, {"beat":beat, "value":after}
+    ]);
+    lane
+}
+
+fn noise() -> Vec<Frame> {
+    let sample = |i: usize, step, range| ((i * step % range) as f32 - range as f32 / 2.0) / 256.0;
+    (0..RAMP_FRAMES)
+        .map(|i| [sample(i, 17, 113), sample(i, 13, 97)])
+        .collect()
+}
+
+/// Process one device in the calls that Nota makes, which end at each of `cuts`.
+fn native_calls(
+    device: &Value,
+    input: &[Frame],
+    cuts: &[usize],
+    mut edit: impl FnMut(&mut ndms_effects::Effect, usize),
+) -> Vec<Frame> {
+    let mut effect = ndms_effects::Effect::prepare(device, RATE, input.len()).unwrap();
+    let mut output = input.to_vec();
+    let mut cuts = cuts.to_vec();
+    cuts.extend([0, input.len()]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    for call in cuts.windows(2) {
+        edit(&mut effect, call[0]);
+        let context = ndms_effects::ProcessContext {
+            bpm: 120.0,
+            start_frame: call[0] as u64,
+            beats_per_bar: 4.0,
+            beat: at(call[0] as f64),
+            playing: true,
+            sidechain: None,
+        };
+        effect.process(&mut output[call[0]..call[1]], context);
+    }
+    output
+}
+
+fn callbacks(frames: usize) -> impl Iterator<Item = usize> {
+    (0..RAMP_FRAMES).step_by(frames)
+}
+
+/// Render device callbacks in shorter spans. Returns the first track and the main output.
+fn render_calls(doc: &ProjectDocument, callback: usize, span: usize) -> [Vec<Frame>; 2] {
+    let mut renderer = Renderer::prepare(doc, RATE).unwrap();
+    let mut main = vec![[0.0; 2]; RAMP_FRAMES];
+    let mut track = main.clone();
+    HEAP_OPS.set(Some(0));
+    for (main, track) in main.chunks_mut(callback).zip(track.chunks_mut(callback)) {
+        renderer.begin_device_output_callback(main.len());
+        for (main, track) in main.chunks_mut(span).zip(track.chunks_mut(span)) {
+            renderer.process_track_tap(main, 0, track).unwrap();
+        }
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    [track, main]
+}
+
+fn assert_frames(actual: &[Frame], expected: &[Frame], label: &str) {
+    let first = actual.iter().zip(expected).position(|(a, b)| a != b);
+    assert_eq!(first, None, "{label}: first different frame");
+}
+
+fn ramped_song(track: Value, master: Value) -> (TempDir, ProjectDocument) {
+    let mut tracks = vec![
+        json!({"volume":1, "pan":0, "audioClips":[{"sample":"samples/noise.wav","startBeat":0}]}),
+    ];
+    tracks[0]
+        .as_object_mut()
+        .unwrap()
+        .extend(track.as_object().unwrap().clone());
+    bundle(
+        json!({"formatVersion":39, "mixer":{"panLaw":"balance"}, "tracks":tracks, "master":master}),
+        &[("noise.wav", &noise())],
+    )
+}
+
+/// The clip as it reaches the first insert on its track and on Master.
+fn dry_clip() -> [Vec<Frame>; 2] {
+    let (_dir, doc) = ramped_song(json!({}), json!({}));
+    render_calls(&doc, 256, 256)
+}
+
+#[test]
+fn gain_steps_ramp_to_the_end_of_the_native_call_at_every_block_size() {
+    // (kind, parameter, values) for each device whose gains ramp once per call.
+    let devices: [(u32, u32, [f64; 2]); 9] = [
+        (1, 4, [0.0, 12.0]),
+        (1, 6, [100.0, 0.0]),
+        (6, 6, [2.0, 8.0]),
+        (6, 7, [0.125, 0.875]),
+        (8, 9, [0.3, 0.8]),
+        (12, 9, [0.3, 0.8]),
+        (14, 1, [-6.0, 6.0]),
+        (17, 3, [0.3, 0.7]),
+        (17, 13, [0.2, 0.9]),
+    ];
+    let inputs = dry_clip();
+    for (kind, parameter, values) in devices {
+        let mut device = json!({"builtinKind":kind});
+        if kind == 1 {
+            device["params"] = json!([-40, 6]);
+        }
+        let lane = stepped(
+            json!({"target":2, "deviceIndex":0, "paramIndex":parameter}),
+            EDIT,
+            values,
+        );
+        let strip = json!({"devices":[device], "automation":[lane]});
+        let (_track, on_track) = ramped_song(strip.clone(), json!({}));
+        let (_master, on_master) = ramped_song(json!({}), strip);
+        let latency = Renderer::prepare(&on_track, RATE).unwrap().main_latency();
+        let mut short = None;
+        for block in [63, 128, 256, 257, 512, 1024, 4096] {
+            let cuts: Vec<_> = callbacks(block).chain([EDIT]).collect();
+            let mut expected = inputs.each_ref().map(|input| {
+                native_calls(&device, input, &cuts, |effect, frame| {
+                    effect.set_parameter(parameter, values[usize::from(frame >= EDIT)] as f32);
+                })
+            });
+            // The main output is limited to full scale.
+            for sample in expected[1].iter_mut().flatten() {
+                *sample = sample.clamp(-1.0, 1.0);
+            }
+            for (place, doc) in [&on_track, &on_master].into_iter().enumerate() {
+                let label = format!("{kind}/{parameter}, place {place}, block {block}");
+                let streamed = render_calls(doc, block, 128);
+                assert_frames(&streamed[place], &expected[place], &label);
+                let mut renderer = Renderer::prepare(doc, RATE).unwrap();
+                let offline = renderer.render(RAMP_FRAMES, block).unwrap().frames;
+                assert_frames(&offline, &streamed[1], &label);
+            }
+            let [expected, _] = expected;
+            if block == 256 {
+                short = Some(expected);
+            } else if block == RAMP_FRAMES {
+                let short = short.as_ref().unwrap();
+                assert!(
+                    (EDIT..999 + latency).any(|i| (expected[i][0] - short[i][0]).abs() > 1e-3),
+                    "{kind}/{parameter}: the block size has no audible effect"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gain_ramps_end_only_where_nota_divides_the_device_call() {
+    let [input, master_input] = dry_clip();
+    let device = json!({"builtinKind":6});
+    let output = stepped(
+        json!({"target":2, "deviceIndex":0, "paramIndex":6}),
+        EDIT,
+        [2.0, 8.0],
+    );
+    let expected = |input: &[Frame], cuts: &[usize]| {
+        native_calls(&device, input, cuts, |effect, frame| {
+            effect.set_parameter(6, if frame >= EDIT { 8.0 } else { 2.0 });
+        })
+    };
+    let whole = expected(&input, &[EDIT]);
+    let strip = json!({"devices":[device], "automation":[output]});
+    let render = |doc: &ProjectDocument| {
+        let [track, _] = render_calls(doc, RAMP_FRAMES, 128);
+        track
+    };
+
+    // A tempo change ends a track call, but Master gets the whole callback.
+    let cut = EDIT + 100;
+    let tempo = json!({"target":6, "deviceIndex":-1, "paramIndex":-1, "points":[
+        {"beat":0, "value":120}, {"beat":at(cut as f64 - 0.5), "value":120},
+        {"beat":at(cut as f64 - 0.5), "value":90}
+    ]});
+    let (_dir, doc) = ramped_song(strip.clone(), json!({"automation":[tempo]}));
+    let divided = expected(&input, &[EDIT, cut]);
+    assert_frames(&render(&doc), &divided, "tempo change on a track");
+    assert_ne!(divided, whole);
+    let mut master = strip.clone();
+    master["automation"].as_array_mut().unwrap().push(tempo);
+    let (_dir, doc) = ramped_song(json!({}), master);
+    let [_, main] = render_calls(&doc, RAMP_FRAMES, 128);
+    assert_frames(
+        &main,
+        &expected(&master_input, &[EDIT]),
+        "tempo change on Master",
+    );
+
+    // A meter marker divides neither.
+    let (_dir, doc) = ramped_song(strip.clone(), json!({}));
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] = json!({"bpm":960, "meterMarkers":[
+        {"bar":0, "numerator":1, "denominator":16}, {"bar":1, "numerator":3, "denominator":4}
+    ]});
+    let beat = EDIT as f64 / 3000.0;
+    for point in &mut manifest["tracks"][0]["automation"][0]["points"]
+        .as_array_mut()
+        .unwrap()[1..]
+    {
+        point["beat"] = json!(beat);
+    }
+    let metered = doc.with_manifest(manifest).unwrap();
+    assert_frames(&render(&metered), &whole, "meter change");
+
+    // Another sloped lane on the same device divides the call on the 64-frame song grid.
+    let slope = json!({"target":2, "deviceIndex":0, "paramIndex":0, "points":[
+        {"beat":0, "value":2}, {"beat":at(6400.0), "value":2.4}
+    ]});
+    let mut sloped = strip.clone();
+    sloped["automation"].as_array_mut().unwrap().push(slope);
+    let (_dir, doc) = ramped_song(sloped, json!({}));
+    let grid: Vec<_> = callbacks(64).chain([EDIT]).collect();
+    assert_frames(&render(&doc), &expected(&input, &grid), "sloped neighbour");
+
+    // CV divides every track call into 64-frame control intervals.
+    let mut linked = strip.clone();
+    linked["modulators"] = json!([{"id":1, "kind":4, "depth":0.0}]);
+    linked["cvLinks"] = json!([{"source":1, "device":0, "param":0, "base":2.0}]);
+    let (_dir, doc) = ramped_song(linked, json!({}));
+    assert_frames(&render(&doc), &expected(&input, &grid), "CV control");
+
+    // The loop seam ends the call after the last frame of the region.
+    let (_dir, doc) = ramped_song(strip, json!({}));
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] = json!({"loopOn":true, "loopStart":0.0, "loopEnd":at(cut as f64)});
+    let looped = doc.with_manifest(manifest).unwrap();
+    assert_frames(&render(&looped)[..cut], &divided[..cut], "loop seam");
+}
+
+#[test]
+fn rack_gain_ramps_ignore_automation_on_sibling_devices() {
+    let amp = || ndms_racks::Child {
+        kind: 6,
+        params: ndms_effects::builtin_parameters(6)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect(),
+        ..ndms_racks::Child::default()
+    };
+    let child = |slot: usize, parameter: usize| json!({"target":2, "deviceIndex":0, "chain":0, "slot":slot, "paramIndex":parameter});
+    let mut sibling = child(1, 0);
+    sibling["points"] = json!([{"beat":0, "value":2}, {"beat":at(6400.0), "value":2.4}]);
+    let (dir, doc) = ramped_song(
+        json!({
+            "devices":[{"builtinKind":5, "state":"plugin-states/rack.bin"}],
+            "automation":[stepped(child(0, 6), EDIT, [2.0, 8.0]), sibling],
+        }),
+        json!({}),
+    );
+    write_rack(&dir, vec![amp(), amp()]);
+
+    let [input, _] = dry_clip();
+    let device = json!({"builtinKind":6});
+    for block in [128, 512, 4096] {
+        let cuts: Vec<_> = callbacks(block).chain([EDIT]).collect();
+        let first = native_calls(&device, &input, &cuts, |effect, frame| {
+            effect.set_parameter(6, if frame >= EDIT { 8.0 } else { 2.0 });
+        });
+        let grid: Vec<_> = callbacks(block).chain(callbacks(64)).collect();
+        let expected = native_calls(&device, &first, &grid, |_, _| {});
+        let [track, _] = render_calls(&doc, block, 128);
+        assert_frames(&track, &expected, &format!("rack at {block}"));
+    }
+}

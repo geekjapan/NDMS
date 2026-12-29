@@ -139,14 +139,18 @@ struct Ramp {
 }
 
 impl Ramp {
+    /// `frames` may outlast this call; the next call then continues the same ramp.
     fn begin(&mut self, target: f32, frames: usize) {
+        if self.remaining != 0 && target == self.target {
+            return;
+        }
         let value = *self.value.get_or_insert(target);
         self.target = target;
         let delta = target - value;
         self.remaining = if delta.abs() <= 1e-6 * target.abs().max(1.0) {
             0
         } else {
-            frames.min(256)
+            frames.min(crate::RAMP_FRAMES)
         };
         self.increment = if self.remaining != 0 {
             delta / self.remaining as f32
@@ -155,9 +159,10 @@ impl Ramp {
         };
     }
 
-    fn tick_to_end(&mut self) {
-        self.remaining = 0;
-        self.value = Some(self.target);
+    fn advance(&mut self, frames: usize) {
+        for _ in 0..frames.min(self.remaining) {
+            self.tick();
+        }
     }
 
     fn tick(&mut self) -> f32 {

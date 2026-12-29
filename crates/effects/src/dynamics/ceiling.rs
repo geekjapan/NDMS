@@ -91,6 +91,7 @@ pub(super) struct Ceiling {
     block_reduction: f32,
     delay: Delay,
     ramp: Ramp,
+    ramp_frames: usize,
     highpass: [[f32; 2]; 4],
     coeffs: TruePeakCoeffs,
     true_peaks: [TruePeak; 2],
@@ -115,6 +116,7 @@ impl Ceiling {
             block_reduction: 0.0,
             delay: Delay::new(capacity),
             ramp: Ramp::default(),
+            ramp_frames: 0,
             highpass: [[0.0; 2]; 4],
             coeffs: true_peak_coeffs(),
             true_peaks: [TruePeak::default(); 2],
@@ -134,10 +136,15 @@ impl Processor for Ceiling {
         self.quiet.elapsed(0)
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
+        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
         let [
             ceiling,
             gain,
@@ -180,7 +187,7 @@ impl Processor for Ceiling {
         let silent = crate::quiet_audio(frames)
             && key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
         let key_gain = key.map_or(1.0, |key| db_gain(key.gain_db));
-        self.ramp.begin(db_gain(gain), frames.len());
+        self.ramp.begin(db_gain(gain), ramp);
         let required = |peak: f32| if peak > ceiling { ceiling / peak } else { 1.0 };
 
         self.block_reduction = 0.0;

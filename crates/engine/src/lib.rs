@@ -262,6 +262,8 @@ pub struct HardwareMonitorRoute {
 pub struct Renderer {
     sample_rate: f64,
     position: u64,
+    /// Frames of the host callback not yet rendered, when it arrives in shorter spans.
+    callback_left: usize,
     preview_frame: Option<u64>,
     #[cfg(any(
         unix,
@@ -875,6 +877,8 @@ impl Renderer {
         if let Some(waves) = &mut self.insert_waves {
             waves.span(output.len(), self.sample_rate);
         }
+        let callback = std::mem::take(&mut self.callback_left).max(output.len());
+        self.callback_left = callback - output.len();
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
             midi.begin_live_block(self.position, preview, &self.tracks);
@@ -903,6 +907,7 @@ impl Renderer {
             && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
             && (preview || (self.metronome.is_none() && !self.loop_armed && !player))
         {
+            self.begin_segment(callback, callback);
             self.render_span(output, cue, (tap, meter), preview, monitor);
             if let Some(activity) = &self.routing_activity {
                 activity.block().finish(output);
@@ -915,18 +920,18 @@ impl Renderer {
         self.mixer.begin_callback(output.len());
         let mut cursor = 0;
         while cursor < output.len() {
-            let remaining = (output.len() - cursor).min(MIX_FRAMES);
-            let mut frames = if !preview
+            let mut segment = callback - cursor;
+            if !preview
                 && let Some(window) = &self.loop_window
                 && self.loop_armed
             {
-                remaining.min(
+                segment = segment.min(
                     (window.end_frame(self.tempo.sample_phase()) - self.position)
                         .min(usize::MAX as u64) as usize,
-                )
-            } else {
-                remaining
-            };
+                );
+            }
+            let mut frames = segment.min(output.len() - cursor).min(MIX_FRAMES);
+            let mut control = segment;
             if let Some(modulation) = &mut self.modulation {
                 frames = modulation.begin(
                     self.position,
@@ -936,6 +941,7 @@ impl Renderer {
                     &mut self.effects,
                     &mut self.tracks,
                 );
+                control = control.min(modulation.interval_left().unwrap_or(usize::MAX));
             }
             if !preview
                 && !self.faulted()
@@ -950,6 +956,7 @@ impl Renderer {
                 }
             }
             let end = cursor + frames;
+            self.begin_segment(segment, control);
             self.render_span(
                 &mut output[cursor..end],
                 cue.as_deref_mut().map(|cue| &mut cue[cursor..end]),
@@ -987,6 +994,16 @@ impl Renderer {
         }
         if let Some(stereo) = &self.stereo {
             stereo.observe_internal_master(output, self.sample_rate);
+        }
+    }
+
+    fn begin_segment(&mut self, frames: usize, control: usize) {
+        self.effects.begin_segment(self.position, frames, control);
+        let end = self.effects.track_segment_end();
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(instrument) = track {
+                instrument.segment_end = end;
+            }
         }
     }
 
@@ -1508,8 +1525,9 @@ impl Renderer {
         self.mixer.begin_master_pan_callback(frames);
     }
 
-    /// Keep one pan-law ramp and one worker budget across device conversion spans.
+    /// Keep pan-law and insert gain ramps and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
+        self.callback_left = frames;
         self.begin_master_pan_callback(frames);
         if let Some(waves) = &mut self.insert_waves {
             waves.begin(frames, self.sample_rate);
@@ -2462,6 +2480,7 @@ impl Renderer {
             return self.check_fault();
         }
         let underruns = self.streaming_stats().rt_underruns;
+        self.callback_left = self.callback_left.max(output.len());
         while !output.is_empty() {
             let mut frames = output.len().min(MIX_FRAMES);
             if self.loop_armed

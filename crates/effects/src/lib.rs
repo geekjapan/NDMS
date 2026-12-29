@@ -196,6 +196,16 @@ pub enum MidiKey {
     Trigger(bool),
 }
 
+/// The longest block gain ramp.
+pub const RAMP_FRAMES: usize = 256;
+
+fn take_ramp_frames(ramp: &mut usize, call: usize) -> usize {
+    match std::mem::take(ramp) {
+        0 => call,
+        frames => frames,
+    }
+}
+
 pub trait Processor: Send + std::any::Any {
     /// Finish deferred changes or shorten the span to the next handoff.
     /// Offline only. May block and allocate.
@@ -203,6 +213,11 @@ pub trait Processor: Send + std::any::Any {
 
     /// Advance only the display when offline rendering skips a silent strip.
     fn advance_offline_history(&mut self, _frames: usize) {}
+
+    /// Set where Nota would end the device call that starts with the next `process`.
+    /// Its block gain ramps depend on that length, so a caller that divides calls
+    /// differently reports it here. Without this, a ramp ends with the call.
+    fn set_ramp_frames(&mut self, _frames: usize) {}
 
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
@@ -665,6 +680,12 @@ impl Effect {
     pub fn set_midi_key(&mut self, key: MidiKey) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_midi_key(key);
+        }
+    }
+
+    pub fn set_ramp_frames(&mut self, frames: usize) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_ramp_frames(frames);
         }
     }
 
