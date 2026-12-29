@@ -78,7 +78,7 @@ impl LoopedTempo {
 
     /// The tempo that the song plays on a frame.
     pub fn bpm(&self, frame: u64) -> f64 {
-        self.map.bpm_at(self.position(frame).1)
+        self.map.clock_bpm(self.position(frame).1)
     }
 
     pub fn frame(&self, beat: f64) -> u64 {
@@ -178,5 +178,33 @@ mod tests {
             }
             assert_eq!(tempo.laps(from..900_000), [(from..900_000, from)]);
         }
+    }
+
+    /// Transport.h 111 and Transport.cpp 17 divide by the tempo of the clock's table, which
+    /// differs from the lane's value along a curve.
+    #[test]
+    fn the_tempo_on_a_curve_is_the_one_that_the_clock_plays() {
+        let points = [(0.0, 120.0), (8.0, 60.0)].map(|(beat, bpm)| TempoPoint {
+            beat,
+            bpm,
+            curve: 0.5,
+        });
+        let map = TempoMap::from_points(&points).unwrap();
+        let from = map.beat_to_frame(4.0, RATE);
+        let tempo = LoopedTempo::new(map.clone(), RATE, Some([4.0, 8.0]), from);
+        let lap = map.sample_at(8.0, RATE) - map.sample_at(4.0, RATE);
+        let mut differs = false;
+        for beat in [4.3, 5.1, 6.6, 7.9] {
+            let frame = (map.sample_at(beat, RATE) + 3.0 * lap).round() as u64;
+            // The nearest frame may lie half a frame away from the beat.
+            assert!((tempo.beat(frame) - beat - 12.0).abs() < 1e-4, "{beat}");
+            assert_eq!(tempo.frame(beat + 12.0), frame, "{beat}");
+            assert!(
+                (tempo.bpm(frame) - map.clock_bpm(beat)).abs() < 1e-9,
+                "{beat}"
+            );
+            differs |= (map.clock_bpm(beat) - map.bpm_at(beat)).abs() > 1e-6;
+        }
+        assert!(differs, "the curve has to tell the two tempos apart");
     }
 }

@@ -159,13 +159,6 @@ impl DeviceState<'_> {
         supplied.copy_from_slice(self.params);
         Ok(defaults)
     }
-
-    pub fn reject_bytes(&self) -> Result<(), EffectError> {
-        if self.bytes.is_some_and(|bytes| !bytes.is_empty()) {
-            return Err(EffectError::Unsupported("binary device state".into()));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Error)]
@@ -219,6 +212,17 @@ fn take_ramp_frames(ramp: &mut usize, call: usize) -> usize {
         0 => call,
         frames => frames,
     }
+}
+
+/// Hand the meter that readers of `next` already follow to the processor that plays on.
+pub(crate) fn swap_meter<'a, P: Processor, M>(
+    next: &mut P,
+    previous: &'a mut dyn Processor,
+    meter: impl Fn(&mut P) -> &mut M,
+) -> Option<&'a mut P> {
+    let previous = (previous as &mut dyn std::any::Any).downcast_mut::<P>()?;
+    std::mem::swap(meter(next), meter(previous));
+    Some(previous)
 }
 
 pub trait Processor: Send + std::any::Any {
@@ -301,6 +305,7 @@ pub trait Processor: Send + std::any::Any {
     fn enable_scope_sampling(&mut self) {}
 
     /// Exchange independently prepared observation state without touching DSP history.
+    /// An effect that keeps the default restarts when a rack around it is replaced.
     fn swap_prepared_observation(&mut self, _previous: &mut dyn Processor) -> bool {
         false
     }
@@ -441,6 +446,19 @@ pub fn builtin_is_supported(kind: u32) -> bool {
     builtin_id(kind).and_then(factory).is_some()
 }
 
+/// Whether a built-in effect takes anything from its saved state. Nota drops the state of every
+/// other effect without a check (Device.h:92-93 at ea4778c2). A project may still hold one.
+pub fn builtin_reads_state(kind: u32) -> bool {
+    builtin_id(kind).is_some_and(reads_state)
+}
+
+fn reads_state(id: &str) -> bool {
+    matches!(
+        id,
+        "eq" | "dynamic-eq" | "strata" | "chamber" | "effect-rack" | "custom"
+    )
+}
+
 /// Whether a built-in insert accepts this raw control with its saved parameters.
 pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
     authored_builtin_parameters(device).is_some_and(|(kind, params)| {
@@ -452,7 +470,6 @@ pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
 
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     if !device["pluginId"].is_null()
-        || !device["state"].is_null()
         || device
             .get("bypassed")
             .is_some_and(|flag| !flag.is_boolean())
@@ -669,7 +686,10 @@ impl Effect {
                 "sample rate above 384 kHz exceeds prepared buffer limits".into(),
             ));
         }
-        if let Some(reference) = device.get("state").filter(|state| !state.is_null()) {
+        let bytes = bytes.filter(|_| reads_state(id));
+        if reads_state(id)
+            && let Some(reference) = device.get("state").filter(|state| !state.is_null())
+        {
             if reference.as_str().is_none_or(str::is_empty) {
                 return Err(EffectError::Invalid(
                     "state must be a nonempty file reference".into(),
@@ -892,8 +912,21 @@ impl Effect {
 
     /// Enables the existing realtime-safe device actions before graph publication.
     pub fn enable_actions(&mut self) -> Option<ActionSender> {
+        self.queue_actions(action::effect_filter)
+    }
+
+    /// Like `enable_actions`, with every card action. A queued insert stays off the worker
+    /// lanes, so track inserts take their remaining actions as graph commands instead.
+    pub fn enable_nested_actions(&mut self) -> Option<ActionSender> {
+        self.queue_actions(action::nested_filter)
+    }
+
+    fn queue_actions(
+        &mut self,
+        filter: fn(&str) -> Option<action::ActionFilter>,
+    ) -> Option<ActionSender> {
         self.processor.as_ref()?;
-        let filter = action::effect_filter(self.id?)?;
+        let filter = filter(self.id?)?;
         let queue = self.actions.get_or_insert_with(|| ActionQueue::new(filter));
         Some(queue.sender().clone())
     }
@@ -918,11 +951,6 @@ impl Effect {
         if self.id != previous.id
             || self.latency_frames() != previous.latency_frames()
             || self.observation.is_some() && previous.observation.is_none()
-            || self
-                .observation
-                .iter()
-                .chain(&previous.observation)
-                .any(observation::Observation::tracks_processor)
         {
             return;
         }
@@ -930,6 +958,23 @@ impl Effect {
             actions.drain(|action| {
                 processor.device_action(action.id, action.index, action.value);
             });
+        }
+        if self
+            .observation
+            .iter()
+            .chain(&previous.observation)
+            .any(observation::Observation::tracks_processor)
+        {
+            let (Some(next), Some(old), Some(_)) = (
+                &mut self.processor,
+                &mut previous.processor,
+                &self.observation,
+            ) else {
+                return;
+            };
+            if !next.swap_prepared_observation(old.as_mut()) {
+                return;
+            }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
     }

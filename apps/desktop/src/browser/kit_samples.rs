@@ -11,7 +11,7 @@ use ndms_session::{AudioImportTarget, PreparedSampleTarget, Stamp};
 
 use super::{Entry, Files, Mode, Row};
 
-const ROOT: &str = "Nota Kits";
+pub(super) const ROOT: &str = "Nota Kits";
 
 pub(crate) fn start(ctx: &egui::Context, state: Option<&Path>) {
     let Some(state) = state.map(Path::to_owned) else {

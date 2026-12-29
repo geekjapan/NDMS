@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::transport::placement::split_fade_beats;
 use crate::{NotaEngine, NotaResult, access, change, state::Engine};
 
-use super::arrangement::{clip_end, overwrite, place_clip, slice_clip};
+use super::arrangement::{clip_end, heard_clip, overwrite, place_clip, slice_clip};
 use super::{AUDIO, ClipAddress, INVALID, field, items, kind, valid_slice};
 
 const EPS: f64 = 1e-6;
@@ -260,6 +260,7 @@ pub unsafe extern "C" fn nota_clips_duplicate_range(
                 let mut slices = Vec::new();
                 let mut span_changed = false;
                 for clip in clips {
+                    let clip = &*heard_clip(e, kind, clip)?;
                     let from = field(clip, "startBeat", 0.0).max(start);
                     let to = clip_end(e, kind, clip).ok_or(INVALID)?.min(end);
                     if to <= from + EPS {

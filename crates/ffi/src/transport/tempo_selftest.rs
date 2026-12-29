@@ -247,8 +247,9 @@ fn check_renderer_clock(handle: *mut NotaEngine) -> bool {
         let Ok(mut renderer) = Renderer::prepare(&document, RATE) else {
             return false;
         };
+        // EngineAutomationClipMaster.cpp:182 compares both with clockBpm.
         let value = renderer.session_bpm();
-        if (value - engine.tempo_at(renderer.session_beat())).abs() > 1e-9 {
+        if (value - engine.tempo().clock_bpm(renderer.session_beat())).abs() > 1e-9 {
             return false;
         }
         let mut block = [[0.0; 2]; 480];
@@ -256,7 +257,8 @@ fn check_renderer_clock(handle: *mut NotaEngine) -> bool {
             renderer.process(&mut block);
         }
         let mid = renderer.session_bpm();
-        (mid - engine.tempo_at(renderer.session_beat())).abs() < 1e-9 && (mid - value).abs() > 1.0
+        (mid - engine.tempo().clock_bpm(renderer.session_beat())).abs() < 1e-9
+            && (mid - value).abs() > 1.0
     })
 }
 

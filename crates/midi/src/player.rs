@@ -658,7 +658,7 @@ impl MidiPlayer {
 
     pub fn bpm(&self) -> f64 {
         self.scene_bpm
-            .unwrap_or_else(|| self.tempo.bpm_at(self.beat()))
+            .unwrap_or_else(|| self.tempo.clock_bpm(self.beat()))
     }
 
     pub fn scene_bpm_override(&self) -> Option<f64> {
