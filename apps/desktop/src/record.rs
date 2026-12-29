@@ -41,6 +41,8 @@ use crate::{Action, Desktop, Workspace, files};
 mod loop_mode_tests;
 #[cfg(test)]
 mod retry_shortcut_tests;
+#[cfg(test)]
+mod transport_tests;
 
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 

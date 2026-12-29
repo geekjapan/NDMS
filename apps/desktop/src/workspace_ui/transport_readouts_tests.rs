@@ -826,3 +826,47 @@ fn f1022_standalone_auto_rec_stays_visible_and_enabled_across_playback_restarts(
     assert!(ui.session().tempo_automated());
     assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(5.0), 140.0);
 }
+
+#[test]
+fn f1022_count_in_cancel_releases_record_before_the_take_finishes() {
+    use egui::accesskit::Toggled;
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+        }))
+        .unwrap();
+    let mut ui = Harness::new(document);
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+    ui.app.recording.set_test_count_in(1);
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    ui.app.playback.connect_recording_test_clock(session);
+    let before = session.stamp();
+    ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+    let initial = ui.frame(vec![]);
+    let recording = ui.click(bounds(node(&initial, "Record").1).center());
+    assert_eq!(node(&recording, "Record").1.toggled(), Some(Toggled::True));
+    assert!(ui.app.playback.slot_count_pending());
+    let pan =
+        || Action::ControllerCommands(vec![ndms_session::Command::SetMasterPan { pan: 0.25 }]);
+    ui.app.dispatch(pan(), &ui.ctx);
+    ui.app.dispatch(Action::PlayPause, &ui.ctx);
+    let stopped = ui.frame(vec![]);
+    assert_eq!(node(&stopped, "Record").1.toggled(), Some(Toggled::False));
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while ui.app.recording.capturing() {
+        ui.app.recording_tick(&ui.ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(ui.session().stamp(), before);
+    assert!(!ui.session().can_undo());
+    assert!(!ui.app.playback.slot_count_pending());
+    ui.app.playback.playing = true;
+    let playing = ui.frame(vec![]);
+    node(&playing, "Resume");
+    ui.app.dispatch(pan(), &ui.ctx);
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    assert!(ui.session().document().manifest()["master"]["automation"].is_null());
+}
