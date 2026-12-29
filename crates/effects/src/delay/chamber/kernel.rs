@@ -10,7 +10,7 @@ use num_complex::Complex32 as Bin;
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_1_SQRT_2;
 
-use super::super::Ring;
+const FIR_TAPS: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(super) struct Path {
@@ -25,8 +25,7 @@ pub(super) struct Kernel {
     pub remaining: usize,
     mono: bool,
     paths: Vec<Path>,
-    head: Vec<Vec<f32>>,
-    history: [Ring; 2],
+    head: Option<Box<Fir>>,
     stages: Vec<Stage>,
 }
 
@@ -41,23 +40,20 @@ impl Kernel {
         let length = impulse.first().map_or(0, Vec::len);
         let mut stages = Vec::with_capacity(2);
         let head = if zero_latency {
-            let short = length.min(64);
+            let short = length.min(FIR_TAPS);
             let split = length.min(big);
             if split > short {
-                stages.push(Stage::new(64, impulse, short, split, mono));
+                stages.push(Stage::new(FIR_TAPS, impulse, short, split, mono));
             }
             if length > big {
                 stages.push(Stage::new(big, impulse, big, length, mono));
             }
-            impulse
-                .iter()
-                .map(|samples| samples[..short].to_vec())
-                .collect()
+            (short != 0).then(|| Box::new(Fir::new(impulse, short)))
         } else {
             if length > 0 {
                 stages.push(Stage::new(big, impulse, 0, length, mono));
             }
-            Vec::new()
+            None
         };
         Self {
             latency: if zero_latency || length == 0 { 0 } else { big },
@@ -66,14 +62,16 @@ impl Kernel {
             mono,
             paths,
             head,
-            history: std::array::from_fn(|_| Ring::new(64)),
             stages,
         }
     }
 
     pub fn reset(&mut self) {
         self.remaining = 0;
-        self.history.iter_mut().for_each(Ring::clear);
+        if let Some(head) = &mut self.head {
+            head.history = [[0.0; 2 * FIR_TAPS]; 2];
+            head.write = 0;
+        }
         self.stages.iter_mut().for_each(Stage::reset);
     }
 
@@ -81,7 +79,7 @@ impl Kernel {
     /// become valid after a partial block and one complete block of the largest stage.
     pub fn transplant(&mut self, old: &mut Self) -> Option<usize> {
         if self.mono != old.mono
-            || self.head.first().map(Vec::len) != old.head.first().map(Vec::len)
+            || self.head.as_ref().map(|h| h.len) != old.head.as_ref().map(|h| h.len)
             || !self
                 .stages
                 .iter()
@@ -90,9 +88,9 @@ impl Kernel {
         {
             return None;
         }
-        for (ring, previous) in self.history.iter_mut().zip(&old.history) {
-            ring.data.copy_from_slice(&previous.data);
-            ring.write = previous.write;
+        if let (Some(head), Some(previous)) = (&mut self.head, &old.head) {
+            head.history = previous.history;
+            head.write = previous.write;
         }
         for (stage, previous) in self.stages.iter_mut().zip(&mut old.stages) {
             stage.fill = previous.fill;
@@ -153,22 +151,68 @@ impl Kernel {
                 self.length + self.latency + self.stages.last().map_or(0, |stage| stage.hop);
         }
         self.remaining = self.remaining.saturating_sub(1);
-        let mut output = [0.0; 2];
-        if !self.head.is_empty() {
-            self.history[0].push(input[0]);
-            self.history[1].push(input[1]);
-            for path in &self.paths {
-                let mut sum = 0.0;
-                for (i, &tap) in self.head[path.impulse].iter().enumerate() {
-                    sum = tap.mul_add(self.history[path.input].tap(i as isize), sum);
-                }
-                output[path.output] += sum;
-            }
-        }
+        let mut output = self
+            .head
+            .as_mut()
+            .map_or([0.0; 2], |head| head.tick(input, &self.paths));
         for (index, stage) in self.stages.iter_mut().enumerate() {
             let next = stage.tick(input, &self.paths, shared.map(|k| &k.stages[index]));
             output[0] += next[0];
             output[1] += next[1];
+        }
+        output
+    }
+}
+
+struct Fir {
+    taps: Vec<[f32; FIR_TAPS]>,
+    len: usize,
+    history: [[f32; 2 * FIR_TAPS]; 2],
+    write: usize,
+}
+
+impl Fir {
+    fn new(impulse: &[Vec<f32>], len: usize) -> Self {
+        let taps = impulse
+            .iter()
+            .map(|samples| {
+                let mut reversed = [0.0; FIR_TAPS];
+                reversed[FIR_TAPS - len..].copy_from_slice(&samples[..len]);
+                reversed[FIR_TAPS - len..].reverse();
+                reversed
+            })
+            .collect();
+        Self {
+            taps,
+            len,
+            history: [[0.0; 2 * FIR_TAPS]; 2],
+            write: 0,
+        }
+    }
+
+    fn tick(&mut self, input: Frame, paths: &[Path]) -> Frame {
+        for (ring, value) in self.history.iter_mut().zip(input) {
+            ring[self.write] = value;
+            ring[self.write + FIR_TAPS] = value;
+        }
+        self.write = (self.write + 1) % FIR_TAPS;
+        let mut output = [0.0; 2];
+        for path in paths {
+            let window = &self.history[path.input][self.write..self.write + FIR_TAPS];
+            let taps = &self.taps[path.impulse];
+            let mut sum = [0.0; 8];
+            for (x, h) in window
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(taps.as_chunks::<8>().0)
+            {
+                for j in 0..8 {
+                    sum[j] += x[j] * h[j];
+                }
+            }
+            let [a, b, c, d, e, f, g, h] = sum;
+            output[path.output] += ((a + e) + (b + f)) + ((c + g) + (d + h));
         }
         output
     }
