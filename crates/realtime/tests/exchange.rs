@@ -1534,6 +1534,44 @@ fn full_queues_preserve_transport_and_allow_retry() {
 }
 
 #[test]
+fn listener_preview_requires_the_current_idle_graph_and_preserves_a_held_slot() {
+    let (mut control, mut audio) = connect(session_renderer(), FIRST);
+    let mut frames = [[0.; 2]; 512];
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut frames);
+    assert!(control.snapshot().session_slots_active);
+    assert_eq!(
+        control.publish_listener_preview(revision(1), session_renderer(), false),
+        Err(PublishError::Stale)
+    );
+    control
+        .publish_listener_preview(FIRST, session_renderer(), false)
+        .unwrap();
+    assert_eq!(
+        control.publish_listener_preview(FIRST, session_renderer(), false),
+        Err(PublishError::Stale)
+    );
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    let continued = control.snapshot();
+    assert_eq!(continued.stamp, FIRST);
+    assert_eq!(continued.position, 1024);
+    assert!(continued.session_slots_active && continued.peak[0] > 1e-3);
+    let _capture = control
+        .start_bus_capture(FIRST, NodeId::Master, 4096)
+        .unwrap();
+    assert_eq!(
+        control.publish_listener_preview(FIRST, session_renderer(), true),
+        Err(PublishError::Recording)
+    );
+    control.publish(revision(1), session_renderer()).unwrap();
+    assert_eq!(
+        control.publish_listener_preview(FIRST, session_renderer(), false),
+        Err(PublishError::Stale)
+    );
+}
+
+#[test]
 fn generation_switch_rewinds_and_rejects_stale_graphs() {
     let (mut control, mut audio) = connect(silent(), revision(8));
     let mut block = [[0.0; 2]; 64];

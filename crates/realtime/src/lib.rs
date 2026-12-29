@@ -903,6 +903,28 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Beat)
     }
 
+    /// Replace a listener's temporary mix or transport on the current revision.
+    /// The caller keeps track order, devices and media unchanged. A changed loop
+    /// needs a seek at the current beat to arm the replacement window.
+    pub fn publish_listener_preview(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        transport_changed: bool,
+    ) -> Result<(), PublishError> {
+        self.finish_hosted_attach();
+        self.check_current_graph(stamp)?;
+        if self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        let position = if transport_changed {
+            GraphPosition::Beat
+        } else {
+            GraphPosition::Routing
+        };
+        self.queue_graph(stamp, renderer, position, None)
+    }
+
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
     pub fn publish_strata_tempo(
         &mut self,
@@ -1025,7 +1047,7 @@ impl Control {
         stamp: GraphStamp,
     ) -> Result<HostedAttachRequest, PublishError> {
         self.finish_hosted_attach();
-        self.check_hosted_attach(stamp)?;
+        self.check_current_graph(stamp)?;
         let identity = Arc::new(());
         self.hosted_attach = Some(identity.clone());
         Ok(HostedAttachRequest {
@@ -1048,7 +1070,7 @@ impl Control {
             return Err(PublishError::Stale);
         }
         self.hosted_attach = None;
-        self.check_hosted_attach(request.stamp)?;
+        self.check_current_graph(request.stamp)?;
         let receipt = HostedAttachReceipt {
             claim: Arc::new(AttachClaim {
                 outcome: AtomicU8::new(ATTACH_PENDING),
@@ -1095,7 +1117,7 @@ impl Control {
                 .is_some_and(|(_, outcome)| outcome.is_none())
     }
 
-    fn check_hosted_attach(&self, stamp: GraphStamp) -> Result<(), PublishError> {
+    fn check_current_graph(&self, stamp: GraphStamp) -> Result<(), PublishError> {
         if !self.shared.accepting_graphs.load(Acquire) {
             return Err(PublishError::Closed);
         }
