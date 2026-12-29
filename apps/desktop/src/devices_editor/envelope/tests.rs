@@ -645,3 +645,163 @@ fn f1121_segment_bar_spans_the_stages_and_lights_the_held_zone() {
     }
     assert!(hover.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text().ends_with('%') && !t.galley.text().contains('·'))));
 }
+
+fn playable_session(kind: i32) -> ProjectSession {
+    use ndms_project::PreparedAudio;
+    use ndms_session::{PreparedSampleTarget, SampleInstrumentKind};
+    let mut song = session(kind as u32);
+    let track = song.track_id(0).unwrap();
+    if matches!(kind, 1 | 17) {
+        let audio = ndms_media::Audio {
+            sample_rate: 48000,
+            frames: (0..4800)
+                .map(|i| [((i % 64) as f32 - 32.) * 0.01; 2])
+                .collect(),
+        };
+        let sample = PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap();
+        if kind == 1 {
+            song.assign_prepared_sample(
+                song.stamp(),
+                PreparedSampleTarget::Instrument {
+                    track,
+                    kind: SampleInstrumentKind::Sampler,
+                },
+                sample,
+                60,
+                "Sample 1",
+            )
+            .unwrap();
+        } else {
+            let (preview, _) = song
+                .preview_mosaic_program(
+                    song.stamp(),
+                    Some(track),
+                    "Pulse",
+                    "mosaic 1\nfile bundleSample:0\ngroup\nzone f=0 root=60 klo=0 khi=127\n",
+                    vec![sample],
+                    &[],
+                )
+                .unwrap();
+            song.commit_preview(preview).unwrap();
+        }
+    }
+    let device = song.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut commands = Vec::new();
+    for spec in specs(kind, 0) {
+        let bank = if kind == 18 { "lo.a." } else { "" };
+        let index = parameter_index(kind, &format!("{bank}{}{}", spec.prefix, spec.ids[0]));
+        commands.push(Command::SetDeviceParameter {
+            device,
+            index,
+            value: 0.5,
+        });
+    }
+    if kind == 2 {
+        commands.push(Command::SetDeviceParameter {
+            device,
+            index: parameter_index(2, "noisevol"),
+            value: 0.75,
+        });
+    }
+    song.apply(song.stamp(), &commands).unwrap();
+    song
+}
+
+#[test]
+fn f1121_live_cards_follow_rendered_notes_then_stop_and_reopen_idle() {
+    use crate::devices_editor::{
+        DeviceEditor,
+        tests::{frame_with_events_at_height, test_context, text_position},
+    };
+    use ndms_engine::{LiveMidiEvent, Renderer};
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    for kind in [2, 9, 14, 5, 6, 7, 13, 15, 18, 1, 17] {
+        let song = playable_session(kind);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.nota");
+        ndms_storage::save_as(song.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let ctx = test_context();
+        for session in [&song, &reopened] {
+            let track = session.track_id(0).unwrap();
+            let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+            let stamp = session.stamp();
+            let mut renderer = Renderer::prepare(session.document(), 48000).unwrap();
+            let mut editor = DeviceEditor {
+                selected: Some(device),
+                device_meters: crate::playback::DeviceMeters::observe(
+                    &mut renderer,
+                    ndms_realtime::GraphStamp {
+                        generation: stamp.generation,
+                        revision: stamp.revision,
+                    },
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let mut draw = |events| {
+                let (out, commands) =
+                    frame_with_events_at_height(&ctx, &mut editor, session, track, events, 3000.);
+                assert!(commands.is_empty(), "{kind} {commands:?}");
+                out
+            };
+            let initial = draw(vec![]);
+            if matches!(kind, 1 | 5 | 6) {
+                let pos = text_position(&initial.shapes, "Env");
+                draw(vec![
+                    Event::PointerMoved(pos),
+                    primary(pos, true),
+                    primary(pos, false),
+                ]);
+            }
+            let idle = draw(vec![]);
+            text_position(&idle.shapes, "Exp");
+            assert!(circles(&idle, 3.2).is_empty(), "idle {kind}");
+            renderer
+                .queue_live_midi(&[LiveMidiEvent::new(MidiEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::NoteOn {
+                        note_id: 1,
+                        pitch: 60,
+                        velocity: 0.85,
+                    },
+                })])
+                .unwrap();
+            let mut output = [[0.; 2]; 128];
+            let mut last = Vec::<Pos2>::new();
+            for block in 0..=1 {
+                renderer.process_live_preview(&mut output, None);
+                let live = draw(vec![]);
+                let dots = circles(&live, 3.2);
+                assert_eq!(
+                    dots.len(),
+                    specs(kind, 0).len(),
+                    "kind {kind} block {block}"
+                );
+                assert!(
+                    live.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                        <= std::time::Duration::from_millis(32)
+                );
+                if block == 1 {
+                    assert!(
+                        output.iter().flatten().any(|v| v.abs() > 1e-7),
+                        "silent {kind}"
+                    );
+                    assert!(
+                        dots.iter()
+                            .zip(&last)
+                            .all(|(now, old)| now.x > old.x && now.y < old.y),
+                        "{kind} {last:?} → {dots:?}"
+                    );
+                }
+                last = dots;
+            }
+            renderer.stop_with_session_changes(0, |_| {});
+            assert!(circles(&draw(vec![]), 3.2).is_empty(), "stopped {kind}");
+            assert_eq!(session.stamp(), stamp);
+        }
+    }
+}
