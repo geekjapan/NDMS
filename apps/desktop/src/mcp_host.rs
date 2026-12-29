@@ -296,7 +296,7 @@ impl Grants {
         playback: &Playback,
         recording: &crate::record::RecordingState,
         session: &ProjectSession,
-        history_enabled: bool,
+        history: history::Saves,
     ) -> io::Result<()> {
         server.set_session_runtime(if self.session {
             playback.session_view(session).map(|mut view| {
@@ -360,7 +360,7 @@ impl Grants {
         server.set_recorder_requests_enabled(self.allow_recorder);
         server.set_factory_kit_requests_enabled(self.factory_kits.enabled());
         server.set_loop_record_mode_view(recording.loop_record_replace());
-        self.history.sync(server, session, history_enabled)
+        self.history.sync(server, session, history)
     }
 
     pub(super) fn export_parent(&self, request: &HostRequest) -> Option<&Path> {
@@ -616,7 +616,10 @@ impl Desktop {
             &self.playback,
             &self.recording,
             session,
-            self.settings.current.record_version_history,
+            history::Saves {
+                record: self.settings.current.record_version_history,
+                in_place: history::saves_in_place(workspace),
+            },
         )?;
         self.mcp.host.appearance.sync(server, &mut self.settings);
         self.mcp.host.preview.sync(

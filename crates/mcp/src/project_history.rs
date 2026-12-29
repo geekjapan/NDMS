@@ -137,6 +137,8 @@ pub struct ProjectHistoryView {
     pub stamp: Stamp,
     pub saved: bool,
     pub history_enabled: bool,
+    /// The owner can let a save replace the open project's files.
+    pub saves_in_place: bool,
     pub allow_requests: bool,
     pub allow_annotation: bool,
     pub versions: Arc<[ProjectVersion]>,
@@ -146,7 +148,10 @@ impl ProjectHistoryView {
     pub(crate) fn enabled(&self, name: &str) -> bool {
         match name {
             "list_versions" => true,
-            "save_version" => self.allow_requests && self.saved && self.history_enabled,
+            // Without version recording Nota saves the project alone (HistoryTools.cs:59).
+            "save_version" => {
+                self.allow_requests && self.saved && (self.history_enabled || self.saves_in_place)
+            }
             "switch_version" => self.allow_requests && self.versions.iter().any(|v| v.can_open),
             "annotate_version" => {
                 self.allow_requests && self.allow_annotation && !self.versions.is_empty()
@@ -226,11 +231,12 @@ fn safe_text(value: &str) -> bool {
 
 impl HostRequest {
     /// Finish the owner-reviewed action before changing any publication or retiring its transport.
-    /// Only this operation can return a receipt with a new project stamp.
+    /// Only this operation can return a receipt with a new project stamp. A save that recorded
+    /// no version has none to return.
     pub fn apply_project_history(
         self,
         stamp: Stamp,
-        apply: impl FnOnce() -> Result<(ProjectVersion, Stamp), HostRequestError>,
+        apply: impl FnOnce() -> Result<(Option<ProjectVersion>, Stamp), HostRequestError>,
     ) {
         if stamp != self.expected_stamp() || self.is_cancelled() {
             self.finish(Err(HostRequestError::Disconnected), stamp);
@@ -242,12 +248,16 @@ impl HostRequest {
         };
         let (result, resulting_stamp) = match apply() {
             Ok((version, resulting_stamp)) => {
-                let valid = match action {
-                    ProjectHistoryAction::Save { .. } => version.current,
-                    ProjectHistoryAction::Switch { version_id, .. } => {
+                let valid = match (action, &version) {
+                    (ProjectHistoryAction::Save { .. }, None) => true,
+                    (_, None) => false,
+                    (ProjectHistoryAction::Save { .. }, Some(version)) => version.current,
+                    (ProjectHistoryAction::Switch { version_id, .. }, Some(version)) => {
                         version.current && &version.id == version_id
                     }
-                    ProjectHistoryAction::Annotate { version_id, .. } => &version.id == version_id,
+                    (ProjectHistoryAction::Annotate { version_id, .. }, Some(version)) => {
+                        &version.id == version_id
+                    }
                 };
                 let result = if valid {
                     Ok(json!(version))
@@ -298,6 +308,7 @@ mod tests {
             },
             saved: true,
             history_enabled: true,
+            saves_in_place: false,
             allow_requests: true,
             allow_annotation: false,
             versions: vec![version].into(),

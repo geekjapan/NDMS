@@ -34,6 +34,25 @@ struct Source {
     versions: Arc<[ProjectVersion]>,
 }
 
+/// How the owner's saves treat the project.
+#[derive(Clone, Copy)]
+pub(super) struct Saves {
+    /// A save records a version.
+    pub(super) record: bool,
+    /// A save can replace the project's own files.
+    pub(super) in_place: bool,
+}
+
+pub(super) fn saves_in_place(workspace: &crate::Workspace) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return workspace.working_copy.is_some();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = workspace;
+        false
+    }
+}
+
 enum Destination {
     Annotation,
     Copy(PathBuf),
@@ -63,7 +82,7 @@ impl Reviews {
         &mut self,
         server: &mut McpServer,
         session: &ProjectSession,
-        history_enabled: bool,
+        saves: Saves,
     ) -> io::Result<()> {
         if !self.share || !server.has_toolset("project") {
             self.source = None;
@@ -111,7 +130,8 @@ impl Reviews {
             .map(|source| ProjectHistoryView {
                 stamp,
                 saved: !root.as_os_str().is_empty(),
-                history_enabled,
+                history_enabled: saves.record,
+                saves_in_place: saves.in_place,
                 allow_requests: self.allow_requests,
                 allow_annotation: cfg!(any(target_os = "macos", target_os = "linux")),
                 versions: source.versions.clone(),
@@ -254,9 +274,10 @@ impl Desktop {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return false;
         }
-        if matches!(action, ProjectHistoryAction::Save { .. })
-            && !self.settings.current.record_version_history
-        {
+        // Without version recording a save only updates the open project.
+        let unrecorded = matches!(action, ProjectHistoryAction::Save { .. })
+            && !self.settings.current.record_version_history;
+        if unrecorded && !saves_in_place(workspace) {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return false;
         }
@@ -301,7 +322,11 @@ impl Desktop {
             ui.label(workspace.title());
             match action {
                 ProjectHistoryAction::Save { note } => {
-                    ui.label("Save a version of the open project.");
+                    ui.label(if unrecorded {
+                        "Save the open project. Version recording is off."
+                    } else {
+                        "Save a version of the open project."
+                    });
                     if let Some(note) = note {
                         ui.label(note);
                     }
@@ -353,7 +378,7 @@ impl Desktop {
                     "The version history or a copy beside this project keeps its previous files.",
                 );
             }
-            if !matches!(action, ProjectHistoryAction::Annotate { .. }) {
+            if !unrecorded && !matches!(action, ProjectHistoryAction::Annotate { .. }) {
                 ui.small("Choose destination… opens a new copy and continues editing there.");
             }
             ui.horizontal_wrapped(|ui| {
@@ -366,7 +391,7 @@ impl Desktop {
                 {
                     return Some(Choice::InPlace);
                 }
-                ui.button(confirmation).clicked().then_some(Choice::Confirm)
+                (!unrecorded && ui.button(confirmation).clicked()).then_some(Choice::Confirm)
             })
             .inner
         });
@@ -484,11 +509,12 @@ impl Desktop {
                 let receipt = version_summary(path, &updated, &version_id)?;
                 self.invalidate_history_views();
                 self.status("Updated version annotation");
-                return Ok((receipt, stamp));
+                return Ok((Some(receipt), stamp));
             }
 
             let save = matches!(action, ProjectHistoryAction::Save { .. });
-            if save && !self.settings.current.record_version_history {
+            let record = self.settings.current.record_version_history;
+            if save && !record && matches!(destination, Destination::Copy(_)) {
                 return Err(HostRequestError::Unavailable);
             }
             if (workspace.session.is_dirty() || self.scripts.unsaved_drafts())
@@ -537,6 +563,9 @@ impl Desktop {
                         copy.make_private().map_err(|_| HostRequestError::Failed)?;
                     }
                     match action {
+                        ProjectHistoryAction::Save { .. } if !record => {
+                            copy.save_with_recording(workspace.session.document(), false)
+                        }
                         ProjectHistoryAction::Save { note: None } => {
                             copy.save(workspace.session.document())
                         }
@@ -552,10 +581,14 @@ impl Desktop {
                 }
             }
             .map_err(|_| HostRequestError::Failed)?;
-            let index = ndms_history::read_history(document.root())
-                .map_err(|_| HostRequestError::Failed)?;
-            let id = index.head.as_deref().ok_or(HostRequestError::Failed)?;
-            let receipt = version_summary(document.root(), &index, id)?;
+            let receipt = if save && !record {
+                None
+            } else {
+                let index = ndms_history::read_history(document.root())
+                    .map_err(|_| HostRequestError::Failed)?;
+                let id = index.head.as_deref().ok_or(HostRequestError::Failed)?;
+                Some(version_summary(document.root(), &index, id)?)
+            };
             retired = self.mcp.server.take();
             if save {
                 if !self.adopt_saved_copy(ctx, document, backup.as_deref()) {
