@@ -1866,3 +1866,103 @@ fn queued_articulation_requires_the_same_live_owner_selection_and_permission() {
     session.undo(stamp).unwrap();
     assert!(!session.can_undo());
 }
+
+#[test]
+fn f0772_two_controllers_stream_all_phases_only_while_permitted() {
+    use ndms_remote::PhoneControls;
+    use ndms_session::LaunchSource::Phone;
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    present_controls(&hub, &session);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        xy: true,
+        performance_only: true,
+        ..Default::default()
+    });
+    let mut a = Socket::open(addr);
+    let mut b = Socket::open(addr);
+    let id = a.pair(&hub)["id"].as_str().unwrap().to_owned();
+    let other = b.pair(&hub)["id"].as_str().unwrap().to_owned();
+    assert!(hub.set_access(&id, Access::Control));
+    hub.set_phone_controls(PhoneControls {
+        writing: true,
+        pending: None,
+        names: [
+            ((8, None), "Master".into()),
+            ((20, None), "Legacy".into()),
+            ((20, Some(track)), "Pan".into()),
+            ((31, None), "Gain".into()),
+        ]
+        .into(),
+    });
+    a.send(json!({"t":"sub","s":"XY"}));
+    b.send(json!({"t":"sub","s":"Macros","i":0}));
+    a.received();
+    b.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let xy = a.until(|v| v["t"] == "xy");
+    assert_eq!(xy["x"]["map"], "Pan");
+    assert_eq!(xy["y"]["tilt"], "Gain");
+    assert_eq!(xy["auto"], true);
+    b.send(json!({"t":"mac","i":7,"ph":1,"v":0.25}));
+    b.until(|v| v["t"] == "toast");
+    assert!(hub.set_access(&other, Access::Control));
+    hub.tick(&mut session, &mut transport, |_| {});
+    b.until(|v| v["t"] == "mac" && v["k"][7]["map"] == "Master" && v["auto"] == true);
+    b.send(json!({"t":"mac","i":7,"pg":1,"ph":1,"v":0.1}));
+    b.send(json!({"t":"mac","i":7,"ph":0,"v":0.1}));
+    for (ph, v) in [(1, 0.25), (0, 0.75), (2, 0.5)] {
+        a.send(json!({"t":"xy","ph":ph,"s":"tilt","v":v,"v2":0.8}));
+        b.send(json!({"t":"mac","i":7,"pg":0,"ph":ph,"v":v}));
+    }
+    a.received();
+    b.received();
+    let mut xy = Vec::new();
+    let mut knobs = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| {
+        let HostAction::PhoneControls {
+            moves,
+            learning: false,
+        } = event.action
+        else {
+            panic!("{event:?}")
+        };
+        assert!(moves.iter().all(|m| m.default.is_none()));
+        if moves.len() == 2 {
+            assert_eq!(
+                moves[0].source,
+                Phone {
+                    number: 20,
+                    scope: Some(track)
+                }
+            );
+            assert_eq!(
+                moves[1].source,
+                Phone {
+                    number: 31,
+                    scope: None
+                }
+            );
+            xy.push(moves[0].value);
+        } else {
+            assert_eq!(
+                moves[0].source,
+                Phone {
+                    number: 8,
+                    scope: None
+                }
+            );
+            knobs.push(moves[0].value);
+        }
+    });
+    assert_eq!(xy, [0.25, 0.75, 0.5]);
+    assert_eq!(knobs, xy);
+    a.send(json!({"t":"xy","ph":1,"v":0.6,"v2":0.2}));
+    a.received();
+    assert!(hub.set_access(&id, Access::PlayNotes));
+    hub.tick(&mut session, &mut transport, |e| panic!("{e:?}"));
+    assert!(!session.can_undo());
+}

@@ -695,11 +695,23 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                 }),
         );
         let mut macro_frame = None;
+        let phone = core
+            .phone
+            .as_ref()
+            .filter(|_| device.access == Access::Control);
+        if core.phone.is_some() {
+            let pending = phone.and_then(|p| p.pending.as_ref());
+            packets.push(json!({"t":"learn","on":pending.is_some(),"pend":pending}));
+        }
         if core.controls.stamp == Some(stamp) {
             match peer.selection.screen.as_str() {
                 "Macros" => {
                     let paged = peer.selection.macro_pages != 0;
-                    packets.push(peer.control_cursor.macros(&core.controls, track, paged));
+                    let mut packet = peer.control_cursor.macros(&core.controls, track, paged);
+                    if let Some(phone) = phone {
+                        phone.decorate(&mut packet, track);
+                    }
+                    packets.push(packet);
                     if paged {
                         macro_frame = Some(peer.control_cursor.display(
                             &core.controls,
@@ -710,7 +722,13 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                         ));
                     }
                 }
-                "XY" => packets.push(crate::controls::xy(&core.controls, track)),
+                "XY" => {
+                    let mut packet = crate::controls::xy(&core.controls, track);
+                    if let Some(phone) = phone {
+                        phone.decorate(&mut packet, track);
+                    }
+                    packets.push(packet);
+                }
                 _ => {}
             }
         }

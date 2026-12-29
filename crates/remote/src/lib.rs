@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, watch};
 pub use articulations::ArticulationSelection;
 pub use controls::{
     ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
-    DisplayReadback, TrackControls,
+    DisplayReadback, PhoneControls, PhoneMove, TrackControls,
 };
 pub use focus::{ControllerFocus, KnobTarget};
 pub use listener_policy::PrivateNetwork;
@@ -70,6 +70,10 @@ pub struct RemoteEvent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostAction {
+    PhoneControls {
+        moves: Vec<PhoneMove>,
+        learning: bool,
+    },
     Play,
     Stop,
     Seek {
@@ -227,6 +231,7 @@ struct Core {
     session_previews: Option<previews::Previews>,
     track_colors: Option<(Stamp, BTreeMap<TrackId, String>)>,
     controls: controls::Catalog,
+    phone: Option<PhoneControls>,
     focus: Option<(Stamp, ControllerFocus)>,
     articulations: articulations::State,
     selected_track: Option<TrackId>,
@@ -344,6 +349,7 @@ impl RemoteHub {
                 session_previews: None,
                 track_colors: None,
                 controls: controls::Catalog::default(),
+                phone: None,
                 focus: None,
                 articulations: articulations::State::default(),
                 selected_track: None,
@@ -572,6 +578,28 @@ impl RemoteHub {
 
     pub fn set_input_clock(&self, clock: fn() -> u64) {
         lock(&self.core).input_clock = Some(clock);
+    }
+
+    /// Route validated gestures to the host's MIDI Learn and automation writer.
+    pub fn set_phone_controls(&self, controls: PhoneControls) {
+        let mut core = lock(&self.core);
+        if core
+            .phone
+            .as_ref()
+            .is_some_and(|old| old.writing != controls.writing || old.pending != controls.pending)
+        {
+            // Never turn a queued write into a manual edit after stop or cancellation.
+            core.queue.retain(|item| {
+                !matches!(
+                    item.action,
+                    QueuedAction::Command(Action::Mac { .. } | Action::Xy { .. })
+                )
+            });
+            for peer in core.connections.values_mut() {
+                peer.control_gesture = None;
+            }
+        }
+        core.phone = Some(controls);
     }
 
     pub fn set_host_capabilities(&self, capabilities: HostCapabilities) {
@@ -850,29 +878,45 @@ impl Peer {
     fn control(
         &mut self,
         session: &mut ProjectSession,
-        track: TrackId,
+        phone: Option<&PhoneControls>,
+        (track, kind): (TrackId, controls::GestureKind),
         phase: u8,
-        kind: controls::GestureKind,
         bindings: [Option<ControlBinding>; 2],
         values: [f64; 2],
-    ) {
+    ) -> Option<HostAction> {
+        let stamp = session.stamp();
         if phase == 1 {
             self.control_gesture = Some(controls::Gesture::new(
-                session.stamp(),
+                stamp,
                 track,
                 kind,
-                bindings,
+                bindings.clone(),
                 values[0],
             ));
-        } else if phase == 0
-            && let Some(gesture) = &mut self.control_gesture
+        } else if !self
+            .control_gesture
+            .as_mut()?
+            .update(stamp, track, kind, &bindings, values[0])
         {
-            gesture.update(session.stamp(), track, kind, &bindings, values[0]);
-        } else if phase == 2
-            && let Some(gesture) = self.control_gesture.take()
-        {
-            gesture.finish(session, track, kind, &bindings, values);
+            self.control_gesture = None;
+            return None;
         }
+        if phase == 2 {
+            let gesture = self.control_gesture.take()?;
+            if phone.is_none() {
+                gesture.finish(session, track, kind, &bindings, values);
+                return None;
+            }
+        }
+        let phone = phone?;
+        let learning = phone.pending.is_some();
+        if (learning && phase != 1) || (!learning && !phone.writing && phase != 2) {
+            return None;
+        }
+        Some(HostAction::PhoneControls {
+            moves: phone.moves(track, kind, bindings, values),
+            learning,
+        })
     }
 
     fn release_pedals(
@@ -1033,7 +1077,9 @@ impl Core {
                         peer.send(json!({"t":"toast","msg":"This phone may play notes only."}));
                         return true;
                     }
-                    if self.capabilities.performance_only && !request.action.performance() {
+                    if self.capabilities.performance_only
+                        && !request.action.performance(self.phone.as_ref())
+                    {
                         return true;
                     }
                     if self.suspended {
@@ -1258,7 +1304,8 @@ impl Core {
                 let panic = matches!(queued.action, QueuedAction::Command(Action::Panic));
                 match queued.action {
                     QueuedAction::Command(ref action)
-                        if (self.capabilities.performance_only && !action.performance())
+                        if (self.capabilities.performance_only
+                            && !action.performance(self.phone.as_ref()))
                             || (closed
                                 && (*peer.closed.borrow() != Some("bye")
                                     || !action.note_input())) => {}
@@ -1703,26 +1750,25 @@ impl Core {
                         return None;
                     }
                     let track = track?;
-                    let (_, pair) = self.controls.on_track(Some(track))?.xy.as_ref()?;
-                    let bindings = [
-                        (i != 2).then(|| pair[0].binding.clone()),
-                        (i != 1).then(|| pair[1].binding.clone()),
-                    ];
+                    let pair = self.controls.on_track(Some(track))?.xy.as_ref();
+                    let bindings = std::array::from_fn(|index| {
+                        let (_, pair) = pair?;
+                        (i == 0 || i == index as u8 + 1).then(|| pair[index].binding.clone())
+                    });
                     // The pinned phone starts tilt with a move packet instead of a down packet.
                     let phase = if tilt && ph == 0 && peer.control_gesture.is_none() {
                         1
                     } else {
                         ph
                     };
-                    peer.control(
+                    return peer.control(
                         session,
-                        track,
+                        self.phone.as_ref(),
+                        (track, controls::GestureKind::Xy { axis: i, tilt }),
                         phase,
-                        controls::GestureKind::Xy { axis: i, tilt },
                         bindings,
                         [v, v2],
                     );
-                    return None;
                 }
                 let source = if tilt { s } else { "pad".into() };
                 return Some(HostAction::Xy {
@@ -1751,24 +1797,25 @@ impl Core {
                         return None;
                     }
                     let surface = self.controls.on_track(Some(track))?;
-                    let Some(knob) = peer.control_cursor.knob(
-                        surface,
-                        i,
-                        (di, pg),
-                        peer.selection.macro_pages != 0,
-                    ) else {
+                    let paged = peer.selection.macro_pages != 0;
+                    if !peer.control_cursor.matches_page(surface, (di, pg), paged) {
                         peer.control_gesture = None;
                         return None;
-                    };
-                    peer.control(
+                    }
+                    let binding = peer
+                        .control_cursor
+                        .valid(surface)
+                        .page(surface)
+                        .and_then(|page| page.knobs.get(usize::from(i)))
+                        .map(|knob| knob.binding.clone());
+                    return peer.control(
                         session,
-                        track,
+                        self.phone.as_ref(),
+                        (track, controls::GestureKind::Macro(i)),
                         ph,
-                        controls::GestureKind::Macro(i),
-                        [Some(knob.binding.clone()), None],
+                        [binding, None],
                         [v, 0.0],
                     );
-                    return None;
                 }
                 if ph == 1 && id.is_none_or(|id| id == track) {
                     peer.macro_gesture = Some(MacroGesture {

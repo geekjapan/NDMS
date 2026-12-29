@@ -238,8 +238,11 @@ impl Action {
         )
     }
 
-    pub(crate) fn performance(&self) -> bool {
-        self.note_input() || matches!(self, Self::Sub { .. } | Self::Cc { .. })
+    pub(crate) fn performance(&self, phone: Option<&crate::PhoneControls>) -> bool {
+        self.note_input()
+            || matches!(self, Self::Sub { .. } | Self::Cc { .. })
+            || (phone.is_some_and(|p| p.writing)
+                && matches!(self, Self::Xy { .. } | Self::Mac { .. }))
     }
 
     pub(crate) fn needs_current_layout(&self) -> bool {
