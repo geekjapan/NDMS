@@ -2,12 +2,15 @@
 
 //! Musical positions are quarter-note beats. Transport segments keep the song's
 //! position separate from the uninterrupted frame count of the output stream.
+//! An [`Exchange`] carries what is playing from the render thread to a display.
 
+mod exchange;
 mod meter;
 mod playback;
 mod tempo;
 mod tempo_mapping;
 
+pub use exchange::Exchange;
 pub use meter::{ClickAccent, GridLine, MeterMap, MeterMarker, MeterRegion};
 pub use playback::{BeatEvent, EventSchedule, PlaybackState, RenderSegment, Transport};
 pub use tempo::{TapTempo, TempoMap, TempoPoint};
