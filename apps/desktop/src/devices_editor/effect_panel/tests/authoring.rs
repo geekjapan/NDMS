@@ -195,15 +195,50 @@ fn auto_filter_wave_sync_division_retrigger_and_stereo_use_the_lfo() {
     ui.tab("LFO");
     ui.click("Sync", 19, 1.);
     ui.click("1/16", 10, 5. / 7.);
+    editor::text_position(&ui.frame(vec![]).0.shapes, "1/16 at 120 BPM · 8.00 Hz");
     ui.click("Retrig", 25, 1.);
     ui.click("Stereo", 20, 0.5);
     ui.apply(ui.press("Stereo 90°", PointerButton::Secondary), 20, 0.75);
     ui.type_value("0°", "90°", 24, 0.25);
     ui.type_value("0%", "75%", 9, 0.75);
+    ui.click("Both", 21, 1.);
+    editor::text_position(&ui.frame(vec![]).0.shapes, "Resonance 10% ±38%");
+    ui.click("Cutoff", 21, 0.);
     ui.verify_audio_edit(|ui| ui.click("Saw", 11, 0.5));
     ui.click("S&H", 11, 1.);
     ui.verify_audio_edit(|ui| ui.click("LFO on", 16, 0.));
     ui.click("Free", 19, 0.);
+}
+
+#[test]
+fn filter_reports_pitch_and_range_only_for_enabled_modulation() {
+    let mut ui = Editor::new(7);
+    ui.type_value("1012 Hz", "440 Hz", 0, (440f64 / 30.).ln() / 600f64.ln());
+    ui.tab("LFO");
+    ui.type_value("0%", "25%", 9, 0.25);
+    ui.tab("Filter");
+    let output = ui.frame(vec![]).0;
+    editor::text_position(&output.shapes, "440 Hz · A4 +0 ¢");
+    editor::text_position(&output.shapes, "Range 220–880 Hz");
+    ui.tab("LFO");
+    ui.click("LFO on", 16, 0.);
+    ui.tab("Filter");
+    assert!(editor::find_text_position(&ui.frame(vec![]).0.shapes, "Range 220–880 Hz").is_none());
+}
+
+#[test]
+fn prism_overview_rows_select_their_detail_and_show_both_ratios() {
+    let mut ui = Editor::new(21);
+    ui.click("Low below", 18, 1.);
+    ui.tab("Low · 2.00:1 / 1.40:1");
+    ui.tab("Band detail");
+    editor::text_position(&ui.frame(vec![]).0.shapes, "Low · Above");
+    ui.type_value("1.40:1", "1:2", 20, 0.25);
+    ui.tab("Bands");
+    editor::text_position(&ui.frame(vec![]).0.shapes, "Low · 2.00:1 / ↑ 2.00:1");
+    ui.tab("High above dB");
+    ui.tab("Band detail");
+    editor::text_position(&ui.frame(vec![]).0.shapes, "High · Above");
 }
 
 #[test]

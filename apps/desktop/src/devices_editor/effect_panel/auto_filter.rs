@@ -290,6 +290,47 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, controls: &Controls
             Dial::new(4, "Morph"),
         ],
     );
+    let cutoff = panel
+        .scope
+        .first()
+        .filter(|_| panel.lfo.is_some())
+        .map_or_else(|| panel.value(0), |&value| f64::from(value));
+    let current = hz(cutoff);
+    let midi = 69. + 12. * (current / 440.).log2();
+    let note = crate::editor::note_name(midi.round() as u8);
+    let cents = ((midi - midi.round()) * 100.).round() as i32;
+    ui.label(format!("{current:.0} Hz · {note} {cents:+} ¢"));
+    range_label(ui, panel);
+}
+
+fn range_label(ui: &mut Ui, panel: &Panel<'_>) {
+    if let Some((lo, hi)) = cutoff_range(panel, panel.value(0)) {
+        ui.label(format!("Range {lo:.0}–{hi:.0} Hz"));
+    }
+}
+
+fn cutoff_range(panel: &Panel<'_>, cutoff: f64) -> Option<(f64, f64)> {
+    if (panel.value(TARGET) * 2.).round() == 1. {
+        return None;
+    }
+    let env = if panel.value(15) >= 0.5 {
+        (panel.value(ENV_AMOUNT) - 0.5) * 2.
+    } else {
+        0.
+    };
+    let lfo = if panel.value(16) >= 0.5 {
+        panel.value(LFO_AMOUNT)
+    } else {
+        0.
+    };
+    if env.abs() <= 0.004 && lfo <= 0.004 {
+        return None;
+    }
+    let fc = hz(cutoff);
+    Some((
+        (fc * (env.min(0.) * 6. - lfo * 4.).exp2()).max(30.),
+        (fc * (env.max(0.) * 6. + lfo * 4.).exp2()).min(18_000.),
+    ))
 }
 
 fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
@@ -324,20 +365,9 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         }
         p.hline(rect.x_range(), y(0.0), Stroke::new(1.0, GRID));
 
-        if (panel.value(TARGET) * 2.0).round() != 1.0 {
-            let env = if panel.value(15) >= 0.5 {
-                (panel.value(ENV_AMOUNT) - 0.5) * 12.0
-            } else {
-                0.0
-            };
-            let lfo = if panel.value(16) >= 0.5 {
-                panel.value(LFO_AMOUNT) * 4.0
-            } else {
-                0.0
-            };
-            let fc = hz(base.cutoff);
-            let lo = x(norm(fc * (env.min(0.0) - lfo).exp2()));
-            let hi = x(norm(fc * (env.max(0.0) + lfo).exp2()));
+        if let Some((low, high)) = cutoff_range(panel, base.cutoff) {
+            let lo = x(norm(low));
+            let hi = x(norm(high));
             if hi - lo > 1.0 {
                 let range = Rect::from_x_y_ranges(lo..=hi, rect.y_range());
                 p.rect_filled(range, 0, AMBER.gamma_multiply(0.10));
@@ -506,12 +536,31 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
                 .collect();
             p.add(Shape::line(points, Stroke::new(1.4, color)));
         };
-        trace(
-            &env[HISTORY - visible..],
-            |v| (20.0 * v.max(1e-6).log10() + 48.0) / 48.0,
-            MUTED,
-        );
-        trace(&cutoff[HISTORY - visible..], |v| v, SOLO);
+        let env = &env[HISTORY - visible..];
+        let cutoff = &cutoff[HISTORY - visible..];
+        trace(env, |v| (20.0 * v.max(1e-6).log10() + 48.0) / 48.0, MUTED);
+        trace(cutoff, |v| v, SOLO);
+        // Count onsets in the visible window separately from the engine's total.
+        let mut events = 0;
+        let mut armed = true;
+        for &level in env {
+            if armed && level >= 0.063 {
+                events += 1;
+                armed = false;
+            } else if level < 0.0315 {
+                armed = true;
+            }
+        }
+        let unit = if events == 1 { "event" } else { "events" };
+        ui.label(format!("{events} {unit} · −24 dBFS"));
+        if (panel.value(TARGET) * 2.).round() != 1. {
+            let peak = cutoff.iter().copied().fold(0., f32::max);
+            ui.label(format!(
+                "Cutoff {:.0} → {:.0} Hz",
+                hz(panel.value(0)),
+                hz(peak.into())
+            ));
+        }
     } else {
         ui.label("No live envelope");
     }
@@ -630,7 +679,8 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
         .map_or_else(|| panel.preview_bpm(), f64::from);
     let rate = panel.value(10);
-    let division = [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625][(rate * 7.0).round() as usize];
+    let step = (rate * 7.0).round() as usize;
+    let division = [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625][step];
     let hz = if synced {
         bpm / (60.0 * division)
     } else {
@@ -673,13 +723,27 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         [(LFO_AMOUNT, rect.center()), (LFO_OFFSET, rect.center())],
         Some(0),
     );
+    if synced {
+        ui.label(format!(
+            "{} at {bpm:.0} BPM · {hz:.2} Hz",
+            LFO_DIVISIONS[step]
+        ));
+    } else {
+        ui.label(format!("{hz:.2} Hz · Period {:.1} ms", 1000. / hz));
+    }
     ui.label(format!(
-        "{:.2} Hz · {:.2} s · ±{:.0}% · Phase {:.0}°",
-        hz,
-        cycles / hz,
-        amount * 100.0,
-        offset * 360.0
+        "±{:.0}% · Phase {:.0}°",
+        amount * 100.,
+        offset * 360.
     ));
+    range_label(ui, panel);
+    if panel.value(16) >= 0.5 && amount > 0.004 && panel.value(TARGET) >= 0.25 {
+        ui.label(format!(
+            "Resonance {:.0}% ±{:.0}%",
+            panel.value(1) * 100.,
+            amount * 50.
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use super::compact::{Controls, PERCENT, Scale, number_row};
 use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::devices_editor::parameters::graph_entry::option_clicked;
+use crate::devices_editor::parameters::units::Quantity;
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE};
 
 const NAMES: [&str; 3] = ["Low", "Mid", "High"];
@@ -168,33 +169,55 @@ fn settings(
             let name = NAMES[band];
             let base = base(band);
             ui.separator();
-            number_row(ui, |ui| {
-                controls.number(
-                    ui,
-                    panel,
-                    base,
-                    (&format!("{name} above dB"), "db"),
-                    Scale::Linear(60., -60.),
-                    1,
-                );
-                controls.number(
-                    ui,
-                    panel,
-                    base + 6,
-                    (&format!("{name} below dB"), "db"),
-                    Scale::Linear(80., -80.),
-                    1,
-                );
-                controls.number(
-                    ui,
-                    panel,
-                    base + 4,
-                    (&format!("{name} gain dB"), "db"),
-                    Scale::Linear(48., -24.),
-                    1,
-                );
-                controls.toggle(ui, panel, base + 5, &format!("{name} below"));
+            let above = Quantity::AboveRatio.format(panel.value(base + 1));
+            let below = if panel.value(base + 5) >= 0.5 {
+                Quantity::BelowRatio.format(panel.value(base + 7))
+            } else {
+                "off".to_owned()
+            };
+            let row = ui.scope(|ui| {
+                if ui
+                    .selectable_label(
+                        band == bands.selected,
+                        format!("{name} · {above} / {below}"),
+                    )
+                    .on_hover_text("Above / below threshold ratios")
+                    .clicked()
+                {
+                    bands.selected = band;
+                }
+                number_row(ui, |ui| {
+                    controls.number(
+                        ui,
+                        panel,
+                        base,
+                        (&format!("{name} above dB"), "db"),
+                        Scale::Linear(60., -60.),
+                        1,
+                    );
+                    controls.number(
+                        ui,
+                        panel,
+                        base + 6,
+                        (&format!("{name} below dB"), "db"),
+                        Scale::Linear(80., -80.),
+                        1,
+                    );
+                    controls.number(
+                        ui,
+                        panel,
+                        base + 4,
+                        (&format!("{name} gain dB"), "db"),
+                        Scale::Linear(48., -24.),
+                        1,
+                    );
+                    controls.toggle(ui, panel, base + 5, &format!("{name} below"));
+                });
             });
+            if row.response.contains_pointer() && ui.input(|input| input.pointer.primary_pressed())
+            {
+                bands.selected = band;
+            }
         }
     } else if tab == 1 {
         let band = bands.selected;
