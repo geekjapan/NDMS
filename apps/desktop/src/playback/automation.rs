@@ -874,7 +874,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let cancel = AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let render = |session: &ProjectSession| {
             let plan = playback.hosted_plan(session).unwrap();
             let mut offline = plan

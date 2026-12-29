@@ -29,7 +29,6 @@ open	Add block
 open	Add controller lane
 open	Add samples and include files…
 open	Add unmapped rows
-open	Added
 open	After approval, new Mosaic presets are written outside project undo. Existing presets are kept.
 open	All MIDI channels
 open	All messages and tools to send
@@ -807,7 +806,6 @@ open	Turn off Remote
 open	Turn on monitoring for an available audio input on a track.
 open	Unbind
 open	Undo will also revert earlier changes in this request.
-open	Updating this project keeps its previous files in a backup beside it.
 open	Use Up and Down to select a take, or Enter to open the list.
 open	Use a sample workspace by default. Requests may use the current Appearance look.
 open	Use control
@@ -1300,7 +1298,6 @@ raw	Folder
 raw	Follow
 raw	Follow A
 raw	Follow B
-raw	Follow Scale
 raw	Follow after (beats)
 raw	Follow paused
 raw	Follow selector
@@ -1782,7 +1779,6 @@ raw	Preparing Rhythm preview…
 raw	Preparing recording…
 raw	Preparing the armed track…
 raw	Preparing the reviewed replacement for playback…
-raw	Preserve formants
 raw	Preset bank:program or name (optional)
 raw	Preset · {name}
 raw	Preset · {preset}
@@ -2076,7 +2072,6 @@ raw	Sidechain source
 raw	Signal
 raw	Signal history window
 raw	Skip
-raw	Skip sibilants
 raw	Skipped {} armed tracks unavailable on this device.
 raw	Skipped {} armed tracks with switched-off inputs.
 raw	Skipped {} invalid or duplicate entries.

@@ -126,6 +126,30 @@ pub(super) fn io_row(ui: &mut Ui, track: &Track, routing: &Value, song: &Song) {
         .on_hover_text(text);
 }
 
+/// The height of [`output_row`] and the space below it.
+pub(super) const OUTPUT_ROW: f32 = 20.;
+
+/// Where Main plays, on the master strip.
+pub(super) fn output_row(ui: &mut Ui, output: crate::playback::MainOutput) {
+    use crate::playback::MainOutput;
+
+    let label = output.label();
+    let text = match output {
+        MainOutput::FellBack(_) => secondary(&label).color(color(WARNING)),
+        _ => secondary(&label),
+    };
+    let translation = crate::settings::Translation::shared(ui.ctx());
+    let hint = match output {
+        MainOutput::FellBack(_) => translation.format(
+            "Output {0} on this device. Main plays on its first pair.",
+            &[&label],
+        ),
+        _ => translation.format("Sum bus {0}", &[&label]),
+    };
+    ui.add(egui::Label::new(text).truncate())
+        .on_hover_text(hint);
+}
+
 pub(super) fn send_bars(
     ui: &mut Ui,
     track: &Track,

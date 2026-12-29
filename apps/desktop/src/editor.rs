@@ -36,6 +36,7 @@ use std::collections::BTreeSet;
 use clip_set::{ClipSet, MultiClip};
 use fold::{FoldPads, PitchRows, black_key};
 pub(crate) use lanes::controller::Preferences as ControllerLanePreferences;
+pub(crate) use lanes::range_move::TempoRange;
 pub(crate) use lanes::rows::{ArrangementLanes, LaneKind};
 use side_panel::Section;
 pub(crate) use side_panel::{Preferences as ClipPanelPreferences, Side as ClipPanelSide};

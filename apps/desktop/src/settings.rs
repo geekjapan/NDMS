@@ -1292,6 +1292,19 @@ impl Language {
             "MIDI Learn" => "MIDI学習",
             "MIDI Learn {0}" => "{0} を MIDI 学習",
             "Learn {0}" => "{0} を学習",
+            "Add an audio effect" => "オーディオエフェクトを追加",
+            "Add an audio effect: search the browser" => {
+                "オーディオエフェクトを追加: ブラウザーで検索"
+            }
+            "Remove device" => "デバイスを削除",
+            "Remove {0}" => "{0} を削除",
+            "Output {0} on this device. Main plays on its first pair." => {
+                "このデバイスでは出力 {0}。メインは最初のペアで鳴ります。"
+            }
+            "Sum bus {0}" => "合計バス {0}",
+            "The version history or a copy beside this project keeps its previous files." => {
+                "以前のファイルは、バージョン履歴か、プロジェクトの隣のコピーに残ります。"
+            }
             "No track" => "トラックなし",
             "No device" => "デバイスなし",
             "Show device" => "デバイスを表示",
@@ -2254,9 +2267,34 @@ impl Language {
             "Version" => "版",
             "Current version" => "現在の版",
             "Switch to this version…" => "この版に切り替える…",
-            "Switch this working copy to the selected version? The previous copy will be kept beside it." => {
-                "作業コピーを選んだ版に切り替えますか？ 切り替え前のコピーも同じ場所に残ります。"
+            "Switch this project to the selected version? What the version history does not hold stays in a copy beside it." => {
+                "このプロジェクトを選んだ版に切り替えますか？ 版履歴に残っていない内容は、同じ場所のコピーに残します。"
             }
+            "Switched to" => "切り替えました:",
+            "the version" => "版",
+            "the version of" => "版",
+            "First save" => "最初の保存",
+            "Added" => "追加",
+            "Edited" => "編集",
+            "New audio" => "新しい音声素材",
+            "Devices on" => "デバイスの変更",
+            "Mix of" => "ミックスの変更",
+            "Sections" => "セクション",
+            "Freeze" => "フリーズ",
+            "Modular layout" => "モジュラー配置",
+            "Saved by a newer Nota." => "より新しい Nota で保存された版です。",
+            "Copies beside the project" => "プロジェクトの隣にあるコピー",
+            "Remove a replaced project or an earlier copy yourself when you no longer need it. NDMS never does." => {
+                "置き換えたプロジェクトと以前のコピーは、NDMS が自動で消すことはありません。不要になったらご自身で削除してください。"
+            }
+            "Before a save" => "保存前の状態",
+            "Replaced project" => "置き換えたプロジェクト",
+            "Earlier copy or unfinished save" => "以前のコピー、または完了しなかった保存",
+            "Replace this project?" => "このプロジェクトを置き換えますか？",
+            "Another project is here. It will stay complete in a copy beside the new one." => {
+                "ここには別のプロジェクトがあります。元の内容は、新しいプロジェクトの隣にコピーとしてすべて残ります。"
+            }
+            "The replaced project is in" => "置き換えたプロジェクトの保存先:",
             "Switch version" => "切り替える",
             "Previous copy saved at" => "切り替え前のコピーの保存先",
             "Could not switch versions" => "版を切り替えられませんでした",
