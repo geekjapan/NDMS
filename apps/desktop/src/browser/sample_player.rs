@@ -747,25 +747,9 @@ mod tests {
                 "0.99 s · 44.1k · 64-bit float · M",
             ),
         ] {
-            let width = depth / 8;
-            let bytes = u32::from(width) * 44_099;
-            let mut wav = b"RIFF".to_vec();
-            wav.extend((36 + bytes + bytes % 2).to_le_bytes());
-            wav.extend(b"WAVEfmt \x10\0\0\0");
-            wav.extend(tag.to_le_bytes());
-            wav.extend(1_u16.to_le_bytes());
-            wav.extend(44_100_u32.to_le_bytes());
-            wav.extend((44_100 * u32::from(width)).to_le_bytes());
-            wav.extend(width.to_le_bytes());
-            wav.extend(depth.to_le_bytes());
-            wav.extend(b"data");
-            wav.extend(bytes.to_le_bytes());
-            wav.resize(44 + bytes as usize - impulse.len(), silence);
-            wav.extend(impulse);
-            if bytes % 2 == 1 {
-                wav.push(0);
-            }
-            std::fs::write(&path, wav).unwrap();
+            let mut data = vec![silence; impulse.len() * 44_098];
+            data.extend(impulse);
+            crate::browser::tests::write_test_wav(&path, 44_100, 1, tag, depth, &data);
             show(expected);
             let mut preview = ndms_import::Preview::open(&path).unwrap();
             assert_eq!(preview.metadata().frames, Some(44_099));

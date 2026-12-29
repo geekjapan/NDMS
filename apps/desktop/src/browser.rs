@@ -4806,8 +4806,63 @@ mod tests {
         }
     }
 
+    pub(super) fn write_test_wav(
+        path: &Path,
+        rate: u32,
+        channels: u16,
+        tag: u16,
+        depth: u16,
+        data: &[u8],
+    ) {
+        let align = channels * (depth / 8);
+        let bytes = u32::try_from(data.len()).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes + bytes % 2).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0");
+        wav.extend(tag.to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(align)).to_le_bytes());
+        wav.extend(align.to_le_bytes());
+        wav.extend(depth.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        wav.extend(data);
+        if bytes % 2 == 1 {
+            wav.push(0);
+        }
+        fs::write(path, wav).unwrap();
+    }
+
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
+        check_local_drop(|audio, path| audio.write_wav(path).unwrap());
+    }
+
+    #[test]
+    fn a_local_drop_keeps_pcm8_and_float64_samples_through_history_and_save() {
+        check_local_drop(|audio, path| {
+            write_test_wav(
+                path,
+                audio.sample_rate,
+                2,
+                1,
+                8,
+                &[160, 96, 112, 144, 136, 120],
+            );
+        });
+        check_local_drop(|audio, path| {
+            let bytes: Vec<_> = audio
+                .frames
+                .iter()
+                .flatten()
+                .flat_map(|&sample| f64::from(sample).to_le_bytes())
+                .collect();
+            write_test_wav(path, audio.sample_rate, 2, 3, 64, &bytes);
+        });
+    }
+
+    fn check_local_drop(write: impl FnOnce(&Audio, &Path)) {
         let temp = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = library.path().canonicalize().unwrap();
@@ -4817,7 +4872,8 @@ mod tests {
             sample_rate: 48_000,
             frames: vec![[0.25, -0.25], [-0.125, 0.125], [0.0625, -0.0625]],
         };
-        audio.write_wav(&source).unwrap();
+        write(&audio, &source);
+        let original = fs::read(&source).unwrap();
         let ctx = Context::default();
         theme::install_offscreen(&ctx, false);
         let mut desktop = crate::Desktop::empty(None, Vec::new());
@@ -4942,6 +4998,7 @@ mod tests {
                 .contains("changed before import")
         );
         assert_eq!(session.stamp(), current);
+        assert_eq!(fs::read(&source).unwrap(), original);
         fs::remove_file(&source).unwrap();
         let sample = reopened
             .resolve_sample(clip["sample"].as_str().unwrap())
@@ -4960,12 +5017,15 @@ mod tests {
             restarted.preferences.recent[0].file_name().unwrap(),
             "パルス.wav"
         );
+        let imported = session.document().manifest().clone();
         session.undo(current).unwrap();
         assert!(
             session.document().manifest()["tracks"][1]["audioClips"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
         );
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &imported);
     }
 
     #[test]
