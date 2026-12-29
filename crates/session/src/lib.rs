@@ -822,11 +822,7 @@ impl ProjectSession {
 
     /// Read the eight labels of a native EQ-8 or Dynamic EQ-8.
     pub fn eq_band_labels(&self, device: DeviceId) -> Result<[String; 8], SessionError> {
-        let position = self
-            .current
-            .ids
-            .device_position(device)
-            .ok_or(SessionError::UnknownDevice(device))?;
+        let position = device::Location::resolve(&self.current.ids, device)?;
         device::eq::labels(self.document(), position)
     }
 

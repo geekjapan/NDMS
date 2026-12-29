@@ -191,11 +191,11 @@ fn builtin_kind(value: &Value, kind: DeviceKind) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
-fn resolve<'a>(address: DeviceRef, session: &'a ProjectSession) -> Result<Resolved<'a>, String> {
-    let track = session
-        .track_index(address.track)
-        .ok_or("Unknown device.track")?;
-    let node = &session.document().manifest()["tracks"][track][chain(address.chain)];
+fn resolve<'a>(args: &Value, session: &'a ProjectSession) -> Result<Resolved<'a>, String> {
+    let address: DeviceRef = serde_json::from_value(args["device"].clone())
+        .map_err(|_| "device requires track, chain and an optional index or rack")?;
+    let owner = device_owner(session, session.document(), address.track)?;
+    let node = &owner[chain(address.chain)];
     let index = if address.chain == DeviceKind::Instrument {
         0
     } else {
@@ -219,15 +219,6 @@ fn resolve<'a>(address: DeviceRef, session: &'a ProjectSession) -> Result<Resolv
         node,
         kind,
     })
-}
-
-fn from_args(args: &Value, session: &ProjectSession) -> Result<DeviceRef, String> {
-    let address: DeviceRef = serde_json::from_value(args["device"].clone())
-        .map_err(|_| "device requires track, chain and an optional index or rack")?;
-    if session.track_index(address.track).is_none() {
-        return Err("Unknown device.track".into());
-    }
-    Ok(address)
 }
 
 impl Resolved<'_> {
@@ -794,7 +785,7 @@ pub(super) fn query(
             if !args["group"].is_null() {
                 return Err("Parameter groups are unavailable for built-in devices".into());
             }
-            let resolved = resolve(from_args(args, session)?, session)?;
+            let resolved = resolve(args, session)?;
             let (mut identity, parameters, notes) = if let Some(address) = resolved.address.rack {
                 let rack = session.rack_state(resolved.id).map_err(session_error)?;
                 let child = rack_child(&rack, address)?;
@@ -845,7 +836,7 @@ pub(super) fn query(
         }
         "get_device_state" => {
             let raw = args["raw"] == true;
-            let resolved = resolve(from_args(args, session)?, session)?;
+            let resolved = resolve(args, session)?;
             let text_ids = text::parse(&args["text"])?;
             if !text_ids.is_empty()
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
@@ -974,7 +965,7 @@ pub(crate) fn edit_parameters(
     host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let target = resolve(from_args(args, session)?, session)?;
+    let target = resolve(args, session)?;
     if !eq8::supports(&target) && (!args["part"].is_null() || !args["partIndex"].is_null()) {
         return Err("This device interface requires raw parameter edits".into());
     }
@@ -1020,9 +1011,6 @@ pub(crate) fn edit_parameters(
         })
         .collect::<Vec<_>>()
     };
-    let track = session
-        .track_index(target.address.track)
-        .ok_or("Unknown device.track")?;
     let preview = session.preview(stamp, &commands).map_err(session_error)?;
     if let Some(address) = target.address.rack {
         let rack = preview.rack_state(target.id).map_err(session_error)?;
@@ -1039,7 +1027,8 @@ pub(crate) fn edit_parameters(
         return Ok(state);
     }
     let document = preview.document();
-    let chain = &document.manifest()["tracks"][track][chain(target.address.chain)];
+    let owner = device_owner(session, document, target.address.track)?;
+    let chain = &owner[chain(target.address.chain)];
     let node = if target.address.chain == DeviceKind::Instrument {
         chain
     } else {

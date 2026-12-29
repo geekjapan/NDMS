@@ -710,17 +710,37 @@ mod tests {
 
     #[test]
     fn f1022_device_edits_record_atomically_without_overwriting_a_latch() {
-        use ndms_session::{AutomationTarget, DeviceKind};
+        record_device_edits(false);
+    }
+
+    #[test]
+    fn f2211_master_edits_record_atomically_without_overwriting_a_latch() {
+        record_device_edits(true);
+    }
+
+    fn record_device_edits(master: bool) {
+        use ndms_session::{AutomationTarget, DeviceKind, TrackId};
 
         let document = ProjectDocument::new();
         let mut manifest = document.manifest().clone();
-        manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":4},{"builtinKind":0}]}]);
+        let row = json!({"type":0,"devices":[{"builtinKind":4},{"builtinKind":0}]});
+        let path = if master {
+            manifest["master"] = row;
+            "/master/automation"
+        } else {
+            manifest["tracks"] = json!([row]);
+            "/tracks/0/automation"
+        };
         let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
         let before = session.stamp();
         let original = session.document().manifest().clone();
-        let track = session.track_id(0).unwrap();
-        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-        let gain = AutomationTarget::Device { device, param: 0 };
+        let track = session.track_id(0).unwrap_or(TrackId::MASTER);
+        let gain = if master {
+            AutomationTarget::MasterDevice { index: 0, param: 0 }
+        } else {
+            let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            AutomationTarget::Device { device, param: 0 }
+        };
         let catalogs = LocalCatalogs::default();
         let toolsets = Toolsets::parse("devices").unwrap();
         let call = |session: &mut ProjectSession, index, raw, recording: bool, owned| {
@@ -795,8 +815,13 @@ mod tests {
         assert_eq!(readback["parameters"][0]["value"], -6.0);
         assert_eq!(readback["parameters"][1]["value"], 0.5);
         assert_eq!(reply["result"]["_meta"][STAMP_KEY], json!(session.stamp()));
-        let track_state = &session.document().manifest()["tracks"][0];
-        let lanes = track_state["automation"].as_array().unwrap();
+        let lanes = session
+            .document()
+            .manifest()
+            .pointer(path)
+            .unwrap()
+            .as_array()
+            .unwrap();
         assert_eq!(lanes.len(), 2);
         assert_eq!(lanes[0]["points"][1], json!({"beat":7.0,"value":0.5}));
         assert_eq!(lanes[1]["points"][1], json!({"beat":7.0,"value":-6.0}));
@@ -810,8 +835,8 @@ mod tests {
             serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(ordinary, readback);
         assert_eq!(
-            session.document().manifest()["tracks"][0]["automation"],
-            original["tracks"][0]["automation"]
+            session.document().manifest().pointer(path),
+            original.pointer(path)
         );
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &original);
