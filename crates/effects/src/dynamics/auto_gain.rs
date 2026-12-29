@@ -564,9 +564,11 @@ impl Processor for AutoGain {
     }
 }
 
+// Lens.cpp::kFilter keeps both stages and their histories in double
+// precision. Auto Gain uses the same coefficients rounded to f32.
 pub(crate) struct WindowLoudness {
-    weight: Weighting,
-    coeff: [Biquad; 2],
+    weight: [[[f64; 2]; 2]; 2],
+    coeff: [Biquad<f64>; 2],
     energies: [f64; 50],
     block: usize,
     count: usize,
@@ -578,8 +580,8 @@ pub(crate) struct WindowLoudness {
 impl WindowLoudness {
     pub(crate) fn new(rate: f64) -> Self {
         Self {
-            weight: Weighting::default(),
-            coeff: k_weighting(rate),
+            weight: Default::default(),
+            coeff: k_weighting_f64(rate),
             energies: [0.0; 50],
             block: (rate * 0.008).round().max(64.0) as usize,
             count: 0,
@@ -590,12 +592,21 @@ impl WindowLoudness {
     }
 
     pub(crate) fn observe(&mut self, frame: Frame) {
-        self.energy += self.weight.energy(self.coeff, frame);
+        let mut energy = 0.0;
+        for (stages, sample) in self.weight.iter_mut().zip(frame) {
+            let mut value = f64::from(sample);
+            for (state, coeff) in stages.iter_mut().zip(self.coeff) {
+                value = coeff.tick(state, value);
+            }
+            let filtered = f64::from(value as f32);
+            energy += filtered * filtered;
+        }
+        self.energy += energy;
         self.count += 1;
         if self.count >= self.block {
             let avg = self.energy / (2 * self.count) as f64;
-            self.sum = (self.sum + avg - self.energies[self.cursor]).max(0.0);
             self.energies[self.cursor] = avg;
+            self.sum = self.energies.iter().sum();
             self.cursor = (self.cursor + 1) % self.energies.len();
             self.count = 0;
             self.energy = 0.0;
@@ -621,6 +632,13 @@ fn lufs(energy: f64) -> f32 {
 }
 
 fn k_weighting(rate: f64) -> [Biquad; 2] {
+    k_weighting_f64(rate).map(|c| Biquad {
+        b: c.b.map(|x| x as f32),
+        a: c.a.map(|x| x as f32),
+    })
+}
+
+fn k_weighting_f64(rate: f64) -> [Biquad<f64>; 2] {
     let k = (PI * 1_681.974_450_955_533_f64.min(rate * 0.49) / rate).tan();
     let q = 0.707_175_236_955_419_6;
     let vh = 10.0_f64.powf(3.999_843_853_973_347 / 20.0);
@@ -632,15 +650,15 @@ fn k_weighting(rate: f64) -> [Biquad; 2] {
             2.0 * (k * k - vh),
             vh - vb * k / q + k * k,
         ]
-        .map(|x| (x / a0) as f32),
-        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| (x / a0) as f32),
+        .map(|x| x / a0),
+        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| x / a0),
     };
     let k = (PI * 38.135_470_876_024_44_f64.min(rate * 0.49) / rate).tan();
     let q = 0.500_327_037_323_877_3;
     let a0 = 1.0 + k / q + k * k;
     let highpass = Biquad {
-        b: [1.0, -2.0, 1.0].map(|x| (x / a0) as f32),
-        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| (x / a0) as f32),
+        b: [1.0, -2.0, 1.0].map(|x| x / a0),
+        a: [2.0 * (k * k - 1.0), 1.0 - k / q + k * k].map(|x| x / a0),
     };
     [shelf, highpass]
 }

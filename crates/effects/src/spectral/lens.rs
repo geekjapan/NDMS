@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota Lens. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use rustfft::{FftPlanner, num_complex::Complex32};
+use num_complex::Complex32;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
 use std::time::Instant;
 
-use super::parameter_index;
+use super::{packed_fft::PackedFft, parameter_index};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use crate::{dynamics::WindowLoudness, observation::WaveWriter};
 
@@ -169,7 +169,8 @@ struct Trace {
 }
 
 struct Spectrum {
-    planner: FftPlanner<f32>,
+    planner: Option<PackedFft>,
+    time: Vec<f32>,
     fft: Vec<Complex32>,
     average: Vec<f32>,
     power: Vec<f32>,
@@ -186,7 +187,8 @@ struct Spectrum {
 impl Default for Spectrum {
     fn default() -> Self {
         Self {
-            planner: FftPlanner::new(),
+            planner: None,
+            time: Vec::new(),
             fft: Vec::new(),
             average: Vec::new(),
             power: Vec::new(),
@@ -229,8 +231,10 @@ impl Spectrum {
         self.last = Some((now, head));
         let size = [512, 2048, 4096, 16384][(parameter(4) * 3.0).round() as usize];
         let bins = size / 2;
-        if self.fft.len() != size {
-            self.fft.resize(size, Complex32::default());
+        if self.time.len() != size {
+            self.planner = Some(PackedFft::new(size));
+            self.time.resize(size, 0.);
+            self.fft.resize(bins, Complex32::default());
             self.average.clear();
             self.average.resize(bins, -200.0);
             self.power.resize(bins, 0.0);
@@ -242,7 +246,7 @@ impl Spectrum {
         let mut sum = 0.0;
         let mut energy = 0.0_f64;
         let mut crest = 0.0_f32;
-        for (index, output) in self.fft.iter_mut().enumerate() {
+        for (index, output) in self.time.iter_mut().enumerate() {
             let phase = std::f64::consts::TAU * index as f64 / (size - 1) as f64;
             let weight = match kind {
                 1 => {
@@ -261,24 +265,28 @@ impl Spectrum {
             let value = select(source, 0, at, mid_side, mode);
             energy += f64::from(value).powi(2);
             crest = crest.max(value.abs());
-            *output = Complex32::new(value * weight as f32, 0.0);
+            *output = value * weight as f32;
         }
         self.metrics[2] = lens_db((energy / size as f64).sqrt());
         self.metrics[3] = lens_db(f64::from(crest));
         let mut loudest = (-400.0_f64, 0.0_f64);
-        self.planner.plan_fft_forward(size).process(&mut self.fft);
+        self.planner
+            .as_mut()
+            .expect("FFT sized with window")
+            .forward(&self.time, &mut self.fft);
         let reference = (0.5 * sum).max(1e-12);
         let alpha = 1.0 / (1.0 + f64::from(parameter(6)) * 15.0).round();
         for index in 1..bins {
-            let db = (20.0
+            let db = 20.0
                 * (f64::from(self.fft[index].norm()) / reference)
                     .max(1e-10)
-                    .log10()) as f32;
+                    .log10();
             let average = &mut self.average[index];
             *average = if *average < -190.0 {
-                db
+                db as f32
             } else {
-                *average + alpha as f32 * (db - *average)
+                let prev = f64::from(*average);
+                (prev + alpha * (db - prev)) as f32
             };
             self.bins[index] = *average;
         }
@@ -286,7 +294,7 @@ impl Spectrum {
         let smooth = (parameter(7) * 6.0).round() as usize;
         if smooth > 0 {
             for (power, db) in self.power.iter_mut().zip(&self.bins) {
-                *power = 10.0_f32.powf(db * 0.1);
+                *power = 10.0_f64.powf(f64::from(*db) * 0.1) as f32;
             }
             for (index, db) in self.bins.iter_mut().enumerate() {
                 let width = 1 + (smooth as f64 * (0.2 + 2.0 * index as f64 / bins as f64)) as usize;
@@ -574,7 +582,7 @@ impl Readback {
         let fft = trace
             .spectrum
             .last
-            .map_or(0.0, |_| trace.spectrum.fft.len() as f64);
+            .map_or(0.0, |_| trace.spectrum.time.len() as f64);
         let window = (0.00016 * 1000.0_f64.powf(f64::from(parameter(15))) * self.rate)
             .round()
             .clamp(16.0, 16384.0);

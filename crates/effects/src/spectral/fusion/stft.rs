@@ -22,8 +22,7 @@ use super::Contour;
 
 mod envelope;
 mod envelope_glide;
-mod fft;
-use fft::PackedFft;
+use crate::spectral::packed_fft::PackedFft;
 mod lattice;
 mod partials;
 mod resonate;

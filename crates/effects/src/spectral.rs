@@ -6,6 +6,7 @@
 pub(crate) mod accelerate;
 mod fusion;
 mod lens;
+mod packed_fft;
 mod prism;
 mod shifter;
 pub use shifter::{ShifterReadback, shifter_lfo_preview};

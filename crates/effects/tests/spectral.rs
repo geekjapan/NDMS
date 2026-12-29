@@ -752,7 +752,7 @@ fn strata_observer_rejects_active_takes_and_aligns_wrapped_partial_overdubs() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-fn render_portable_fusion(fx: &mut Effect, blocks: usize) -> Vec<[f32; 2]> {
+fn render_portable_spectral_pair(fx: &mut Effect, blocks: usize) -> Vec<[f32; 2]> {
     let mut frames = Vec::new();
     for block in 0..blocks {
         let mut a = [[0.; 2]; 128];
@@ -793,7 +793,7 @@ fn render_portable_fusion(fx: &mut Effect, blocks: usize) -> Vec<[f32; 2]> {
 fn fusion_spectral_pcm_and_peaks_match_native_after_48_hops() {
     let mut fx = Effect::prepare(&json!({"builtinKind":29}), 48000, 128).unwrap();
     let observer = fx.enable_observation().unwrap();
-    let frames = render_portable_fusion(&mut fx, 192);
+    let frames = render_portable_spectral_pair(&mut fx, 192);
     for (frame, reference) in [
         (2047, [-0.0023008517, -0.0791016]),
         (4096, [0.18819283, -0.032896023]),
@@ -827,7 +827,38 @@ fn fusion_directional_bias_matches_native_off_centre() {
         fx.set_parameter(index, value);
     }
     assert_eq!(
-        render_portable_fusion(&mut fx, 64)[5995],
+        render_portable_spectral_pair(&mut fx, 64)[5995],
         [0.145_529_6, -0.125_192_1]
     );
+}
+
+// Lens.cpp:201-213, 413-441, 471-533. Both K-weighting stages retain
+// double precision, and the analyzer uses the packed portable RealFft.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn lens_peak_and_momentary_loudness_match_portable_native() {
+    let mut lens = Effect::prepare(&json!({"builtinKind":22}), 48_000, 128).unwrap();
+    let observer = lens.enable_observation().unwrap();
+    for block in 0..96 {
+        let mut signal = std::array::from_fn::<_, 128, _>(|k| {
+            [0.5 * (std::f32::consts::TAU * k as f32 / 128.).sin(); 2]
+        });
+        lens.process(
+            &mut signal,
+            ProcessContext {
+                start_frame: block * 128,
+                ..context()
+            },
+        );
+    }
+    let mut scope = [0.; 22];
+    assert_eq!(observer.read_desktop_scope(&mut scope), 22);
+    assert_eq!(scope[6], -11.737_308);
+    let mut lens = Effect::prepare(&json!({"builtinKind":22}), 48_000, 128).unwrap();
+    lens.set_parameter(4, 1.);
+    let observer = lens.enable_observation().unwrap();
+    render_portable_spectral_pair(&mut lens, 192);
+    assert_eq!(observer.read_desktop_scope(&mut scope), 22);
+    assert_eq!(scope[14], 16_384.);
+    assert_eq!(scope[1], -27.528_744);
 }

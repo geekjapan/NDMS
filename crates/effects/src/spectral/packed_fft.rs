@@ -2,7 +2,7 @@
 // Packed FFT layout adapted from Nota RealFft and Signalsmith Linear's Accelerate backend.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::Complex;
+use num_complex::Complex32 as Complex;
 use std::f64::consts::TAU;
 
 #[cfg(target_os = "macos")]

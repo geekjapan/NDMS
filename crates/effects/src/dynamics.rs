@@ -240,13 +240,16 @@ impl PeakWindow {
 }
 
 #[derive(Clone, Copy)]
-struct Biquad {
-    b: [f32; 3],
-    a: [f32; 2],
+struct Biquad<T = f32> {
+    b: [T; 3],
+    a: [T; 2],
 }
 
-impl Biquad {
-    fn tick(self, state: &mut [f32; 2], x: f32) -> f32 {
+impl<T> Biquad<T>
+where
+    T: Copy + std::ops::Mul<Output = T> + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
+{
+    fn tick(self, state: &mut [T; 2], x: T) -> T {
         let y = self.b[0] * x + state[0];
         state[0] = self.b[1] * x - self.a[0] * y + state[1];
         state[1] = self.b[2] * x - self.a[1] * y;
