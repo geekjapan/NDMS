@@ -16,13 +16,21 @@ struct Menu {
     name: String,
     controls: Vec<(Address, Option<Target>, bool)>,
     changed: Vec<Target>,
+    layout: Option<Arc<pages::Layout>>,
+    focus: Option<(ndms_session::DeviceId, usize)>,
+    available: [bool; 8],
 }
 
 #[derive(Clone)]
 struct Edit {
     menu: Arc<Menu>,
-    target: Target,
-    change: Change,
+    action: Action,
+}
+
+#[derive(Clone)]
+enum Action {
+    Assignment(Target, Change),
+    Page(pages::Edit),
 }
 
 impl Controller {
@@ -53,12 +61,16 @@ impl Controller {
                             .any(|(_, mapping)| mapping.source == source)
                 })
         };
+        let mut available = [false; 8];
         let controls = self
             .profile
             .controller_assignments(session, claimed)
-            .map(|(address, default)| {
+            .map(|(address, default, knob)| {
                 if let Some(target) = self.song.pin(&self.profile, address) {
                     return (address, Some(target), true);
+                }
+                if let Some(slot) = knob.and_then(|k| available.get_mut(k)) {
+                    *slot = true;
                 }
                 let role = default.filter(|key| {
                     !self.song.blocks_role(*key, |track, parameter| {
@@ -91,6 +103,17 @@ impl Controller {
             profile: profile.id.clone(),
             name: profile.name.clone(),
             controls,
+            available,
+            layout: (!self.pages.blocked
+                && self.remote_pages.is_none()
+                && available.contains(&true))
+            .then(|| self.pages.layout.clone()),
+            focus: match self.device_knobs.first() {
+                Some(surface::DeviceKnob::Local { device, .. }) if self.needs_device_knobs() => {
+                    Some((*device, self.profile.surface_page))
+                }
+                _ => None,
+            },
             changed: self
                 .song
                 .changes
@@ -119,7 +142,7 @@ impl Controller {
         ctx: &Context,
         session: Option<&ProjectSession>,
         enabled: bool,
-    ) {
+    ) -> bool {
         let edit = ctx.data_mut(|data| {
             data.remove_temp::<Option<Edit>>(egui::Id::new(MENU))
                 .flatten()
@@ -132,29 +155,28 @@ impl Controller {
                 .as_ref()
                 == Some(&edit.menu)
         {
-            self.song_mapping_edit = Some((
-                edit.menu.stamp,
-                Command::SetControllerOverride {
-                    target: edit.target,
-                    change: edit.change,
-                },
-            ));
+            match edit.action {
+                Action::Assignment(target, change) => {
+                    self.song_mapping_edit = Some((
+                        edit.menu.stamp,
+                        Command::SetControllerOverride { target, change },
+                    ))
+                }
+                Action::Page(edit) => {
+                    self.apply_page(edit);
+                    return true;
+                }
+            }
         }
+        false
     }
 }
 
 pub(in crate::midi_monitor) fn controller_menu(
     ui: &mut Ui,
-    stamp: Stamp,
-    parameter: AutomationTarget,
+    control: &crate::control_automation::Control<'_>,
 ) {
-    let target = match parameter {
-        AutomationTarget::Volume { track } => Target::Gain(track),
-        AutomationTarget::Pan { track } => Target::Pan(track),
-        AutomationTarget::MasterVolume => Target::Master,
-        AutomationTarget::Send { track, bus } => Target::Send(track, bus),
-        _ => return,
-    };
+    let stamp = control.session.stamp();
     let id = egui::Id::new(MENU);
     let Some(menu) = ui
         .data(|data| data.get_temp::<Option<Arc<Menu>>>(id))
@@ -163,10 +185,49 @@ pub(in crate::midi_monitor) fn controller_menu(
     else {
         return;
     };
-    ui.separator();
-    let mut change = None;
-    ui.menu_button("Controller", |ui| {
-        ui.weak(&menu.name);
+    let mut show = |contents: &mut dyn FnMut(&mut Ui) -> Option<Action>| {
+        ui.separator();
+        let selected = ui
+            .menu_button("Controller", |ui| {
+                ui.weak(&menu.name);
+                let action = contents(ui);
+                if action.is_some() {
+                    ui.close();
+                }
+                action
+            })
+            .inner
+            .flatten();
+        if let Some(action) = selected {
+            ui.data_mut(|data| {
+                data.insert_temp(
+                    id,
+                    Some(Edit {
+                        menu: menu.clone(),
+                        action,
+                    }),
+                )
+            });
+            ui.close();
+        }
+    };
+    let target = match control.target {
+        AutomationTarget::Volume { track } => Target::Gain(track),
+        AutomationTarget::Pan { track } => Target::Pan(track),
+        AutomationTarget::MasterVolume => Target::Master,
+        AutomationTarget::Send { track, bus } => Target::Send(track, bus),
+        AutomationTarget::Device { .. } => {
+            if let Some(layout) = &menu.layout
+                && let Some(parameter) = pages::Parameter::new(control, layout, menu.focus)
+            {
+                show(&mut |ui| parameter.menu(ui, menu.available).map(Action::Page));
+            }
+            return;
+        }
+        _ => return,
+    };
+    show(&mut |ui| {
+        let mut change = None;
         let mut bound = false;
         for &(address, current, pinned) in &menu.controls {
             if current == Some(target) {
@@ -205,21 +266,6 @@ pub(in crate::midi_monitor) fn controller_menu(
         if menu.changed.contains(&target) && ui.button("Back to default").clicked() {
             change = Some(Change::Reset);
         }
-        if change.is_some() {
-            ui.close();
-        }
+        change.map(|value| Action::Assignment(target, value))
     });
-    if let Some(change) = change {
-        ui.data_mut(|data| {
-            data.insert_temp(
-                id,
-                Some(Edit {
-                    menu,
-                    target,
-                    change,
-                }),
-            )
-        });
-        ui.close();
-    }
 }

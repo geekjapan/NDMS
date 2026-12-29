@@ -25,7 +25,10 @@ impl Menu {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
-        let track = self.session.track_id(0).unwrap();
+        let track = match self.target {
+            AutomationTarget::Pan { track } | AutomationTarget::Volume { track } => track,
+            _ => self.session.track_id(0).unwrap(),
+        };
         self.c.sync_project(Some(&self.session));
         self.ctx.run(
             egui::RawInput {
@@ -43,7 +46,13 @@ impl Menu {
                     control_automation::Control {
                         session: &self.session,
                         track: Some(track),
-                        key: AutomationLaneKey(0, -1, -1),
+                        key: match self.target {
+                            AutomationTarget::Device { param, .. } => {
+                                AutomationLaneKey(2, 0, param as i64)
+                            }
+                            AutomationTarget::Pan { .. } => AutomationLaneKey(1, -1, -1),
+                            _ => AutomationLaneKey(0, -1, -1),
+                        },
                         target: self.target,
                         reset: Command::SetVolume { track, value: 1. },
                     }
@@ -282,4 +291,175 @@ fn f1009_controller_menu_leaves_active_learning_and_existing_bindings_alone() {
     );
     assert_eq!(m.c.preferences.bindings.len(), 1);
     assert_eq!(m.session.song_midi_mappings().count(), 1);
+}
+
+impl Menu {
+    fn utility(session: ProjectSession) -> Self {
+        let track = session.track_id(0).unwrap();
+        let device = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        let mut c = controller();
+        c.sync_project(Some(&session));
+        let knobs =
+            crate::devices_editor::DeviceEditor::default().hardware_knobs(&session, track, None);
+        c.set_device_knobs(knobs);
+        Self {
+            ctx: context(),
+            c,
+            session,
+            target: AutomationTarget::Device { device, param: 0 },
+        }
+    }
+}
+
+#[test]
+fn f1009_device_menu_moves_gain_unbinds_without_shifting_and_resets_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Pages.nota");
+    let mut m = Menu::utility(utility_project(&bundle));
+    let menu = m.assignments(false);
+    node(&menu, "Knob 1");
+    let knobs = m.choose(&menu, "Bind to");
+    m.choose(&knobs, "Knob 2 — Balance");
+    assert!(m.take(true).is_empty());
+    m.c.project_saved(&m.session);
+    let saved = std::fs::read(bundle.join("devicepages.json")).unwrap();
+    let pages: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let slots = &pages["types"]["builtin:fx:utility"][0]["params"];
+    assert!(slots[0].is_null());
+    assert_eq!(slots[1], "Gain");
+    assert_eq!(slots[2], "Width");
+    let mut m = Menu::utility(ProjectSession::new(
+        ndms_project::ProjectDocument::open(&bundle).unwrap(),
+    ));
+    assert!(poll(&mut m.c, &m.session, &[[0xb0, 96, 127]]).is_empty());
+    let moved = poll(&mut m.c, &m.session, &[[0xb0, 97, 127]]);
+    assert!(
+        matches!(&*moved, [Command::SetDeviceParameter { index: 0, .. }]),
+        "{moved:?}"
+    );
+    m.session.apply_manual(m.session.stamp(), &moved).unwrap();
+    m.session.undo(m.session.stamp()).unwrap();
+    m.session.redo(m.session.stamp()).unwrap();
+    let menu = m.assignments(true);
+    node(&menu, "Knob 2");
+    m.choose(&menu, "Unbind");
+    assert!(m.take(true).is_empty());
+    assert!(poll(&mut m.c, &m.session, &[[0xb0, 97, 0]]).is_empty());
+    assert!(matches!(
+        &*poll(&mut m.c, &m.session, &[[0xb0, 98, 0]]),
+        [Command::SetDeviceParameter { index: 2, .. }]
+    ));
+    let menu = m.assignments(false);
+    node(&menu, "Not bound");
+    m.choose(&menu, "Reset pages");
+    assert!(m.take(true).is_empty());
+    assert!(matches!(
+        &*poll(&mut m.c, &m.session, &[[0xb0, 96, 0]]),
+        [Command::SetDeviceParameter { index: 0, .. }]
+    ));
+    m.c.project_saved(&m.session);
+    assert!(!bundle.join("devicepages.json").exists());
+}
+
+fn utility_project(bundle: &std::path::Path) -> ProjectSession {
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"name":"Channel","devices":[{"builtinKind":4,"params":[0.,0.,1.]}]}]
+        }))
+        .unwrap();
+    ProjectSession::new(ndms_storage::save_as(&doc, bundle).unwrap())
+}
+
+#[test]
+fn f1009_device_menu_keeps_local_pages_separate_and_preserves_unknown_or_changed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Test.nota");
+    let path = bundle.join("devicepages.json");
+    let mut m = Menu::utility(utility_project(&bundle));
+    let menu = m.assignments(false);
+    m.choose(&menu, "Unbind");
+    assert!(m.take(true).is_empty());
+    let mut storage = Storage::default();
+    m.c.save(&mut storage);
+    let other = dir.path().join("Other.nota");
+    let mut local = Menu::utility(utility_project(&other));
+    local.c.pages.load(Some(&storage));
+    assert!(poll(&mut local.c, &local.session, &[[0xb0, 96, 127]]).is_empty());
+    let source = json!({"format":1,"types":{"builtin:fx:utility":[{"name":"First","params":["Gain"]},{"name":"Second","params":[null,"Width"]}],"plugin:untouched":[{"params":[null,"id:30"]}]}});
+    std::fs::write(&path, source.to_string()).unwrap();
+    m.c.project_saved(&m.session);
+    assert!(
+        m.c.error
+            .as_ref()
+            .is_some_and(|s| s.contains("changed on disk"))
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source.to_string());
+    let mut project = Menu::utility(ProjectSession::new(
+        ndms_project::ProjectDocument::open(&bundle).unwrap(),
+    ));
+    project.c.pages.load(Some(&storage));
+    let turn = |m: &mut Menu| poll(&mut m.c, &m.session, &[[0xb0, 96, 127]]);
+    assert!(matches!(
+        &*turn(&mut project),
+        [Command::SetDeviceParameter { index: 0, .. }]
+    ));
+    project.c.step_knob_page(1);
+    let menu = project.assignments(true);
+    node(&menu, "Not bound");
+    let knobs = project.choose(&menu, "Bind to");
+    project.choose(&knobs, "Knob 1");
+    assert!(project.take(true).is_empty());
+    project.c.project_saved(&project.session);
+    let copy: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        copy["types"]["plugin:untouched"],
+        source["types"]["plugin:untouched"]
+    );
+    let pages = &copy["types"]["builtin:fx:utility"];
+    assert!(pages[0]["params"][0].is_null());
+    assert_eq!(pages[1]["params"][0], "Gain");
+    assert_eq!(pages[1]["params"][1], "Width");
+    assert_eq!(pages[1]["name"], "Second");
+    for file in [
+        r#"{"format":2,"types":{}}"#,
+        r#"{"format":1,"unknown":true,"types":{}}"#,
+        "invalid",
+    ] {
+        std::fs::write(&path, file).unwrap();
+        let mut blocked = Menu::utility(ProjectSession::new(
+            ndms_project::ProjectDocument::open(&bundle).unwrap(),
+        ));
+        let menu = blocked.open(false);
+        node(&menu, "Show automation");
+        assert!(!has_label(&menu, "Controller"));
+        blocked.c.project_saved(&blocked.session);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+    }
+}
+
+#[test]
+fn f1009_controller_menu_follows_mode_and_bank_and_drops_a_stale_choice() {
+    use crate::midi_monitor::profiles::Mode;
+    let mut m = Menu::new();
+    let track = m.session.track_id(4).unwrap();
+    m.target = AutomationTarget::Pan { track };
+    m.c.sync_project(Some(&m.session));
+    m.c.profile.set_mode(Mode::Pan);
+    m.c.profile.follow_track(11);
+    let menu = m.assignments(true);
+    node(&menu, "CC 96 · Ch 1");
+    assert_eq!(
+        poll(&mut m.c, &m.session, &[[0xb0, 96, 127]]),
+        [Command::SetPan { track, value: 1. }]
+    );
+    m.choose(&menu, "Unbind");
+    m.c.profile.set_mode(Mode::Volume);
+    assert!(m.take(true).is_empty());
+    assert_eq!(
+        poll(&mut m.c, &m.session, &[[0xb0, 96, 127]]),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
 }

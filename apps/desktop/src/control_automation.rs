@@ -120,7 +120,7 @@ impl Control<'_> {
             response,
             Menu {
                 stamp,
-                target: Some(self.target),
+                control: Some(&self),
                 overridden: resume.is_some(),
                 automated: delete.is_some(),
                 resettable: !matches!(entry, Some(ValueEntry::Graph(_))),
@@ -210,7 +210,7 @@ pub(crate) fn menu(
         response,
         Menu {
             stamp,
-            target: None,
+            control: None,
             overridden,
             automated,
             resettable,
@@ -219,9 +219,9 @@ pub(crate) fn menu(
     )
 }
 
-struct Menu {
+struct Menu<'a> {
     stamp: Stamp,
-    target: Option<AutomationTarget>,
+    control: Option<&'a Control<'a>>,
     overridden: bool,
     automated: bool,
     resettable: bool,
@@ -232,11 +232,11 @@ fn menu_inner(
     response: &Response,
     Menu {
         stamp,
-        target,
+        control,
         overridden,
         automated,
         resettable,
-    }: Menu,
+    }: Menu<'_>,
     entry: Option<ValueEntry<'_>>,
 ) -> Option<Choice> {
     let marker = response.rect.right_top() + vec2(-3.0, 3.0);
@@ -301,8 +301,8 @@ fn menu_inner(
             {
                 selected = Some(Choice::Delete);
             }
-            if let Some(target) = target {
-                crate::midi_monitor::controller_menu(ui, stamp, target);
+            if let Some(control) = control {
+                crate::midi_monitor::controller_menu(ui, control);
             }
             if selected.is_some() {
                 ui.close();

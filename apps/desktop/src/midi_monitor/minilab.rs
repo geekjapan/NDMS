@@ -143,7 +143,7 @@ impl Readback<'_> {
                 let knob = self
                     .knobs
                     .iter()
-                    .find(|knob| knob.key() == key && knob.name() == name)?;
+                    .find(|knob| knob.key() == Some(key) && knob.name() == name)?;
                 let latched = key.automation().and_then(|address| self.latched(address));
                 (name, "", knob.normalized_at(latched)?)
             }

@@ -448,7 +448,7 @@ impl Runtime {
         &'a self,
         session: &'a ProjectSession,
         claimed: impl Fn(Control) -> bool + 'a,
-    ) -> impl Iterator<Item = (Address, Option<Target>)> + 'a {
+    ) -> impl Iterator<Item = (Address, Option<Target>, Option<usize>)> + 'a {
         let bank = self.bank_origin(session);
         self.active
             .iter()
@@ -458,7 +458,14 @@ impl Runtime {
                 address => address.has_claimed_component(&claimed),
             })
             .map(move |(address, declaration)| {
-                (address, self.role_target(session, bank, declaration.role))
+                (
+                    address,
+                    self.role_target(session, bank, declaration.role),
+                    match declaration.role {
+                        Role::Knob(index) => Some(index),
+                        _ => None,
+                    },
+                )
             })
     }
 
