@@ -166,7 +166,10 @@ impl Gamepads {
         }
         let column_width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
         if self.devices.is_empty() {
-            ui.label(text("No gamepad connected."));
+            ui.colored_label(
+                crate::theme::role("TextMuted"),
+                text("No gamepad connected."),
+            );
         } else {
             Grid::new("gamepad-devices")
                 .max_col_width(column_width)
@@ -181,10 +184,11 @@ impl Gamepads {
                             if at.elapsed() < Duration::from_millis(450) {
                                 ui.colored_label(crate::theme::role("Accent"), label);
                             } else {
-                                ui.label(label);
+                                // PreferencesWindow.cs:836
+                                ui.colored_label(crate::theme::role("TextSecondary"), label);
                             }
                         } else {
-                            ui.label("—");
+                            ui.colored_label(crate::theme::role("TextTertiary"), "—");
                         }
                         ui.end_row();
                     }

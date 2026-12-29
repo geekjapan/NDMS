@@ -305,14 +305,9 @@ impl Downloads {
             .open(open)
             .show(ctx, |ui| {
                 if let Some(notice) = &self.notice {
-                    match notice {
-                        Ok(text) => {
-                            ui.label(text);
-                        }
-                        Err(text) => {
-                            ui.colored_label(crate::theme::role("Danger"), text);
-                        }
-                    }
+                    // PreferencesWindow.Store.cs:351
+                    let (Ok(text) | Err(text)) = notice;
+                    ui.colored_label(crate::theme::role("TextSecondary"), text);
                 }
                 if let Some(worker) = &self.active {
                     if let Some(progress) =

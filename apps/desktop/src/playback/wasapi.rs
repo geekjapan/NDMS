@@ -27,7 +27,8 @@ pub(super) fn select_mode(ui: &mut Ui, mode: &mut OutputMode) {
         };
     }
     if exclusive {
-        ui.label(RichText::new(EXCLUSIVE_IMPACT).color(role("Warning")));
+        // PreferencesWindow.cs:402,1552
+        ui.label(RichText::new(EXCLUSIVE_IMPACT).color(role("TextTertiary")));
     }
 }
 
