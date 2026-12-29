@@ -10,10 +10,7 @@ mod tests;
 use eframe::egui::{self, Color32, ComboBox, Ui};
 use ndms_engine::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 use ndms_midi_effects::{MidiEffectKind, SCALE_MASKS, parameter_values};
-use ndms_session::{
-    Command,
-    preset::{self, PresetTarget},
-};
+use ndms_session::Command;
 
 use super::{Card, Chain, kind, midi_kind, window::controls};
 
@@ -76,10 +73,12 @@ pub(super) fn show(
     };
     let index = view_index(kind);
     let mini = modular_small.unwrap_or(values[index] >= 0.5);
-    if !mini && crate::midi_monitor::card_learn::header(ui, chain.track, card.id, card.value) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id)
+        && crate::midi_monitor::card_learn::header(ui, chain.track, card.id, card.value, mini)
+    {
         return;
     }
-    let live = live.filter(|_| !card.value["bypassed"].as_bool().unwrap_or(false));
+    let live = live.filter(|_| kind == MidiEffectKind::Chord || card.value["bypassed"] != true);
     let mut scope = [0.0; MIDI_SCOPE_CAPACITY];
     let count = live.map_or(0, |observer| observer.scope(&mut scope));
     let mut panel = Panel {
@@ -95,32 +94,7 @@ pub(super) fn show(
         if let Some(next) = controls::size(ui, chain.language, mini) {
             panel.set(index, f32::from(next));
         }
-        let tag = preset::state(chain.session, chain.track, card.stage, card.slot);
-        let caption = if tag.name.is_empty() {
-            "Init".into()
-        } else if tag.modified {
-            format!("{} *", tag.name)
-        } else {
-            tag.name
-        };
-        if let Some(factory) = controls::picker(
-            ui,
-            chain.language,
-            card.stage,
-            kind as i32,
-            &tag.id,
-            &caption,
-        ) && let Some(patch) = factory.patch(true)
-        {
-            commands.push(Command::ApplyDevicePreset {
-                target: PresetTarget::InPlace {
-                    track: chain.track,
-                    index: card.slot,
-                },
-                patch,
-                tag: Some((factory.id.clone(), factory.name().to_owned())),
-            });
-        }
+        commands.extend(controls::track_preset(ui, card, chain));
     }
     ui.scope(|ui| {
         ui.set_max_width(

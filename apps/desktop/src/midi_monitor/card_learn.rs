@@ -2,18 +2,20 @@
 // Shared MIDI Learn switch adapted from Nota MidiCardHeader.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use std::{collections::BTreeMap, sync::Arc};
+
 use eframe::egui::{self, Context, Id, Ui};
 use ndms_session::{DeviceId, DeviceKind, Stamp, TrackId};
 use serde_json::Value;
 
 const LEARN: &str = "midi-card-learn";
 
-#[derive(Clone, Copy)]
 pub(super) struct State {
     pub stamp: Stamp,
     pub connection: u64,
     pub armed: bool,
     pub pending: Option<(DeviceId, usize)>,
+    pub mapped: BTreeMap<(DeviceId, usize), String>,
     pub error: Option<&'static str>,
 }
 
@@ -21,29 +23,42 @@ pub(super) struct State {
 pub(super) enum Intent {
     Toggle,
     Pick(TrackId, DeviceId, usize),
+    Cancel,
 }
 
 pub(super) fn prepare(ctx: &Context, state: Option<State>) {
-    ctx.data_mut(|data| data.insert_temp(Id::new(LEARN), state));
+    ctx.data_mut(|data| data.insert_temp(Id::new(LEARN), state.map(Arc::new)));
 }
 
-pub(super) fn take(ctx: &Context) -> Option<(State, Intent)> {
-    ctx.data_mut(|data| {
+pub(super) fn take(ctx: &Context) -> Option<(Arc<State>, Intent)> {
+    let (state, intent) = ctx.data_mut(|data| {
         let id = Id::new(LEARN);
+        let state = data.remove_temp::<Option<Arc<State>>>(id).flatten();
         let intent = data.get_temp(id);
-        data.remove::<(State, Intent)>(id);
-        intent
+        data.remove::<(Arc<State>, Intent)>(id);
+        (state, intent)
+    });
+    intent.or_else(|| {
+        let state = state.filter(|state| state.armed && state.pending.is_some())?;
+        let clicked = ctx.input(|input| {
+            input.pointer.primary_clicked()
+                || input.events.iter().any(|event| {
+                    matches!(event, egui::Event::AccessKitActionRequest(request)
+                        if request.action == egui::accesskit::Action::Click)
+                })
+        });
+        clicked.then_some((state, Intent::Cancel))
     })
 }
 
-fn state(ui: &Ui) -> Option<State> {
-    ui.data(|data| data.get_temp::<Option<State>>(Id::new(LEARN)))
+fn state(ui: &Ui) -> Option<Arc<State>> {
+    ui.data(|data| data.get_temp::<Option<Arc<State>>>(Id::new(LEARN)))
         .flatten()
 }
 
 pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
     let state = state(ui);
-    let armed = state.is_some_and(|s| s.armed);
+    let armed = state.as_ref().is_some_and(|s| s.armed);
     let response = ui
         .add_enabled(
             transport || state.is_some(),
@@ -62,17 +77,29 @@ pub(crate) fn button(ui: &mut Ui, label: &str, transport: bool) -> bool {
     response.clicked()
 }
 
-pub(crate) fn header(ui: &mut Ui, track: TrackId, device: DeviceId, node: &Value) -> bool {
-    button(ui, "MIDI Learn", false);
+pub(crate) fn header(
+    ui: &mut Ui,
+    track: TrackId,
+    device: DeviceId,
+    node: &Value,
+    mini: bool,
+) -> bool {
+    if !mini {
+        button(ui, "MIDI Learn", false);
+    }
     let Some(state) = state(ui).filter(|state| state.armed) else {
         return false;
     };
     let pending = state.pending.filter(|(id, _)| *id == device);
-    ui.small(if pending.is_some() {
-        "Move a control or press a button."
+    let mut intent = None;
+    if pending.is_some() {
+        ui.small("Move a control or press a button.");
+        if ui.small_button("Cancel").clicked() {
+            intent = Some(Intent::Cancel);
+        }
     } else {
-        "Select a parameter to learn."
-    });
+        ui.small("Select a parameter to learn.");
+    }
     if let Some(error) = state.error {
         ui.label(error);
     }
@@ -84,19 +111,22 @@ pub(crate) fn header(ui: &mut Ui, track: TrackId, device: DeviceId, node: &Value
                 crate::devices_editor::learnable_effect_parameters(DeviceKind::Midi, node)
             {
                 let picked = pending == Some((device, index));
-                if ui
-                    .add(egui::Button::selectable(picked, name).truncate())
-                    .clicked()
-                {
-                    ui.data_mut(|data| {
-                        data.insert_temp(
-                            Id::new(LEARN),
-                            (state, Intent::Pick(track, device, index)),
-                        )
-                    });
-                    ui.ctx().request_repaint();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(egui::Button::selectable(picked, name).truncate())
+                        .clicked()
+                    {
+                        intent = Some(Intent::Pick(track, device, index));
+                    }
+                    if let Some(source) = state.mapped.get(&(device, index)) {
+                        ui.small(source);
+                    }
+                });
             }
         });
+    if let Some(intent) = intent {
+        ui.data_mut(|data| data.insert_temp(Id::new(LEARN), (state, intent)));
+        ui.ctx().request_repaint();
+    }
     true
 }

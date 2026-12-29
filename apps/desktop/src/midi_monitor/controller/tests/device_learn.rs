@@ -181,6 +181,7 @@ fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
                         track,
                         device,
                         &document(&session)["tracks"][0]["midiEffects"][0],
+                        false,
                     );
                     card_learn::button(ui, "Transport Learn", true);
                 });
@@ -219,6 +220,36 @@ fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
     };
     click(&mut monitor, "MIDI Learn");
     monitor.revoke_remote_learn();
+    click(&mut monitor, "Transpose");
+    let blank = egui::pos2(580.0, 420.0);
+    frame(
+        &mut monitor,
+        vec![
+            egui::Event::PointerMoved(blank),
+            egui::Event::PointerButton {
+                pos: blank,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: blank,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        poll(
+            &mut monitor.controller,
+            &session,
+            Some(track),
+            &[[0xb0, 31, 0], [0xb0, 31, 127]],
+            true
+        )
+        .is_empty()
+    );
     click(&mut monitor, "Transpose");
     click(&mut monitor, "Transport Learn");
     assert!(
@@ -276,6 +307,189 @@ fn f1037_midi_card_learn_cancels_and_reopens_a_local_binding() {
     assert_eq!(transpose(&reopened), transpose(&session));
     reopened.redo(reopened.stamp()).unwrap();
     assert_eq!(transpose(&reopened), 24.0);
+}
+
+#[test]
+fn midi_card_learn_selects_one_device_cancels_and_shows_only_its_own_assignments() {
+    use egui::accesskit::{Action, ActionRequest};
+    let mut compact = ndms_midi_effects::parameter_values(&json!({"kind": 1})).unwrap();
+    compact[24] = 1.0;
+    let session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "tracks": [{
+                    "type": 1, "name": "Keys",
+                    "midiEffects": [{"kind": 2}, {"kind": 1, "params": compact}]
+                }]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let scale = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let chord = session.device_id(track, DeviceKind::Midi, 1).unwrap();
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut editor = crate::devices_editor::DeviceEditor::default();
+    let mut monitor = crate::midi_monitor::Monitor::default();
+    monitor.controller.test = Some(TestPort::default());
+    monitor.controller.preferences.source = Some(source());
+    let mut frame = |monitor: &mut crate::midi_monitor::Monitor, events| {
+        monitor.prepare_hosted_card(&ctx, Some(&session));
+        editor.refresh(&session, Some(track));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(248., 1800.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut edits = Vec::new();
+                    editor.show(ui, &session, Some(track), &mut edits);
+                    assert!(edits.is_empty(), "Learning should not edit the sound");
+                });
+            },
+        );
+        assert!(
+            monitor
+                .controller
+                .poll(
+                    &ctx,
+                    Some(&session),
+                    Some(track),
+                    true,
+                    &mut |_, _, _, _| {}
+                )
+                .is_empty()
+        );
+        output.platform_output.accesskit_update.unwrap()
+    };
+    let mut click = |monitor: &mut crate::midi_monitor::Monitor, label: &str| {
+        let tree = frame(monitor, vec![]);
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(Action::Click))
+            .unwrap_or_else(|| panic!("Missing button {label}"))
+            .0;
+        frame(
+            monitor,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target,
+                data: None,
+            })],
+        );
+        frame(monitor, vec![])
+    };
+    let send = |monitor: &mut crate::midi_monitor::Monitor, cc, value| {
+        poll(
+            &mut monitor.controller,
+            &session,
+            Some(track),
+            &[[0xb0, cc, value]],
+            true,
+        )
+    };
+    let visible = |tree: &egui::accesskit::TreeUpdate, label: &str| {
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.label().or(n.value()) == Some(label))
+    };
+
+    click(&mut monitor, "Scale");
+    click(&mut monitor, "MIDI Learn");
+    let pending = click(&mut monitor, "Transpose");
+    assert!(visible(&pending, "Move a control or press a button."));
+    let other = click(&mut monitor, "Chord");
+    assert!(!visible(&other, "Move a control or press a button."));
+    assert!(visible(&other, "Select a parameter to learn."));
+    assert!(send(&mut monitor, 31, 0).is_empty());
+    assert!(send(&mut monitor, 31, 127).is_empty());
+    click(&mut monitor, "Strum");
+    assert!(send(&mut monitor, 32, 0).is_empty());
+    assert!(matches!(&send(&mut monitor, 32, 127)[..],
+        [Command::SetDeviceParameter {device, index: 6, value: 100.0}] if *device == chord));
+    let scale_card = click(&mut monitor, "Scale");
+    assert!(!visible(&scale_card, "CC 32 · Ch 1"));
+    click(&mut monitor, "Transpose");
+    click(&mut monitor, "Cancel");
+    assert!(send(&mut monitor, 33, 0).is_empty());
+    assert!(send(&mut monitor, 33, 127).is_empty());
+    let other = click(&mut monitor, "Chord");
+    assert!(visible(&other, "CC 32 · Ch 1"));
+    click(&mut monitor, "Scale");
+    click(&mut monitor, "Transpose");
+    assert!(send(&mut monitor, 34, 0).is_empty());
+    click(&mut monitor, "Transpose");
+    assert!(send(&mut monitor, 35, 0).is_empty());
+    click(&mut monitor, "MIDI Learn");
+    assert!(send(&mut monitor, 34, 127).is_empty());
+    assert!(matches!(&send(&mut monitor, 35, 127)[..],
+        [Command::SetDeviceParameter {device, index: 2, value: 24.0}] if *device == scale));
+    assert!(matches!(&send(&mut monitor, 32, 0)[..],
+        [Command::SetDeviceParameter {device, index: 6, value: 0.0}] if *device == chord));
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn midi_card_learn_keeps_a_saved_assignment_when_replacement_needs_a_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = project(&temp.path().join("conflict.nota"), &[], UID);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let mut controller = Controller::default();
+    learn(
+        &mut controller,
+        &session,
+        "1 Scale · Transpose",
+        [0xb0, 30, 0],
+    );
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Changed".into(),
+            }],
+        )
+        .unwrap();
+    controller.sync_project(Some(&session));
+    controller.arm(Some(LearnOrigin::Local));
+    let target = device::Target::for_midi(&session, track, device, 2).unwrap();
+    controller.learn_target(LearnTarget::Device(target));
+    assert!(
+        poll(
+            &mut controller,
+            &session,
+            Some(track),
+            &[[0xb0, 31, 0]],
+            true
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        controller.learn_error,
+        Some("Save the project before replacing a saved mapping.")
+    );
+    assert!(
+        poll(
+            &mut controller,
+            &session,
+            Some(track),
+            &[[0xb0, 31, 127]],
+            true
+        )
+        .is_empty()
+    );
+    assert!(
+        matches!(&poll(&mut controller, &session, Some(track), &[[0xb0, 30, 127]], true)[..],
+        [Command::SetDeviceParameter {device: id, index: 2, value: 24.0}] if *id == device)
+    );
 }
 
 #[test]

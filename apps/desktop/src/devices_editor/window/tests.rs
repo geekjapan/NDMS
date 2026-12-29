@@ -1289,13 +1289,12 @@ fn compact_header_and_footer_fit_with_a_long_chain_name() {
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let right = ui.max_rect().right();
-                let chosen = super::controls::picker(
+                let chosen = super::controls::child_preset(
                     ui,
                     Language::English,
                     DeviceKind::Instrument,
                     0,
-                    "synth/Warm Pad",
-                    "Warm Pad",
+                    Some("synth/Warm Pad"),
                 );
                 assert!(chosen.is_none());
                 super::controls::footer(ui, Language::English, location, Some(2), "Subtractive");

@@ -416,8 +416,10 @@ fn random_preview(ui: &Ui, panel: &Panel<'_>, bpm: f32) -> Vec<[f32; 8]> {
 }
 
 pub(super) fn chord(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
-    let live = panel.scope.len() >= 4 && panel.scope[1] > 0.0;
-    let root = if live { panel.scope[0] as i32 } else { 48 };
+    let last_root = panel.scope.len() >= 4 && panel.scope[0] >= 0.0;
+    let root = if last_root { panel.scope[0] as i32 } else { 48 };
+    let bypassed = panel.card.value["bypassed"] == true;
+    let live = last_root && panel.scope[1] > 0.0 && !bypassed;
     let mut notes = Vec::new();
     if live {
         let n = ((panel.scope.len() - 4) / 2).min(panel.scope[3] as usize);
@@ -430,7 +432,7 @@ pub(super) fn chord(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
         let spread = ((panel.p(8) / 100.0 * 3.0).floor() as usize).min(2);
         let fold = if panel.on(23) { 1453 } else { 2741 };
         for (i, slot) in (0..6).filter(|slot| panel.on(16 + slot)).enumerate() {
-            let mut pitch = root + panel.i(slot);
+            let mut pitch = root + panel.i(slot).clamp(-24, 24);
             if panel.on(9) && fold & (1 << (pitch - panel.i(22)).rem_euclid(12)) == 0 {
                 pitch -= 1;
             }
@@ -444,7 +446,7 @@ pub(super) fn chord(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
         notes.sort_by_key(|&(pitch, _)| pitch);
         let phase = (ui.input(|input| input.time) as f32 % (240.0 / bpm)) * 1000.0;
         for (i, (_, sounding)) in notes.iter_mut().enumerate() {
-            *sounding = phase >= i as f32 * panel.p(6);
+            *sounding = bypassed || phase >= i as f32 * panel.p(6);
         }
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(33));

@@ -651,6 +651,10 @@ pub(super) fn apply(
         }
     }
     if let Some((id, name)) = tag {
+        if id.is_empty() && name.is_empty() {
+            object(get_mut(edit, pos)?, "device")?.remove(TAG);
+            return Ok(());
+        }
         let loaded = current_values(&edit.document, get(edit, pos), kind, builtin)?;
         object(get_mut(edit, pos)?, "device")?.insert(
             TAG.into(),

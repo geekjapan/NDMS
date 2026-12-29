@@ -132,6 +132,76 @@ fn six_midi_panels_switch_size_and_show_graphs_in_a_narrow_dock() {
 }
 
 #[test]
+fn compact_chord_steps_through_init_without_resetting_size_or_bypass() {
+    let effect = MidiEffectKind::Chord;
+    let ctx = test_context();
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let press = |session: &mut ProjectSession, label| {
+        let (shapes, _) = frame(&ctx, session, effect, None, vec![]);
+        let pos = text_position(&shapes, label);
+        let (_, commands) = frame(&ctx, session, effect, None, click(pos));
+        assert_eq!(commands.len(), 1, "{label}");
+        session.apply(session.stamp(), &commands).unwrap();
+    };
+    press(&mut session, "S");
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
+    let initial = session.document().manifest()["tracks"][0]["midiEffects"][0].clone();
+    press(&mut session, "›");
+    let tagged = session.document().manifest().clone();
+    assert_eq!(
+        tagged["tracks"][0]["midiEffects"][0]["preset"]["name"],
+        "Major Triad"
+    );
+    press(&mut session, "‹");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiEffects"][0],
+        initial
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(*session.document().manifest(), tagged);
+    session.redo(session.stamp()).unwrap();
+    press(&mut session, "‹");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiEffects"][0]["preset"]["name"],
+        "Soft Fifth + Oct"
+    );
+    press(&mut session, "›");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiEffects"][0],
+        initial
+    );
+}
+
+#[test]
+fn scale_steps_past_its_own_init_then_clears_the_tag_on_return() {
+    let effect = MidiEffectKind::Scale;
+    let ctx = test_context();
+    let mut session = project(effect);
+    for (button, name) in [("›", Some("C Major")), ("‹", None)] {
+        let (shapes, _) = frame(&ctx, &session, effect, None, vec![]);
+        let pos = text_position(&shapes, button);
+        let (_, commands) = frame(&ctx, &session, effect, None, click(pos));
+        session.apply(session.stamp(), &commands).unwrap();
+        let node = &session.document().manifest()["tracks"][0]["midiEffects"][0];
+        assert_eq!(node["preset"]["name"].as_str(), name);
+        assert_eq!(
+            parameter_values(node).unwrap()[1],
+            if name.is_some() { 0.0 } else { 1.0 }
+        );
+    }
+}
+
+#[test]
 fn length_gate_preview_rerolls_at_the_bar_and_highlights_only_while_sounding() {
     let effect = MidiEffectKind::NoteLength;
     let ctx = test_context();
@@ -274,6 +344,43 @@ fn arp_pointer_stroke_writes_one_undoable_lane_edit() {
     );
     session.undo(session.stamp()).unwrap();
     assert!(values(&session)[13..29].iter().all(|&value| value == 0.8));
+}
+
+#[test]
+fn chord_previews_the_last_input_after_release_and_revoices_it_on_edit() {
+    use crate::playback::DeviceMeters;
+    use ndms_engine::Renderer;
+    use ndms_realtime::GraphStamp;
+
+    let effect = MidiEffectKind::Chord;
+    let session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let meters = DeviceMeters::observe(
+        &mut renderer,
+        GraphStamp {
+            generation: session.stamp().generation,
+            revision: session.stamp().revision,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let observer = meters.midi_effect(&session, track, 0).unwrap();
+    let ctx = test_context();
+    let draw = |events| frame(&ctx, &session, effect, Some(observer), events);
+    text_position(&draw(vec![]).0, "Result preview · C3  C3 E3 G3 B3");
+    renderer.process(&mut [[0.0; 2]; 256]);
+    text_position(&draw(vec![]).0, "Result held · C♯4  C♯4 F4 G♯4 C5");
+    for _ in 0..200 {
+        renderer.process(&mut [[0.0; 2]; 256]);
+    }
+    let (released, commands) = draw(vec![]);
+    assert!(commands.is_empty());
+    text_position(&released, "Result preview · C♯4  C♯4 F4 G♯4 C5");
+    let (edited, _) = draw(click(text_position(&released, "5th")));
+    text_position(&edited, "Result preview · C♯4  C♯4 G♯4");
+    let (other, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&other, "Result preview · C3  C3 E3 G3 B3");
 }
 
 #[test]

@@ -133,6 +133,48 @@ fn select_grain_preset(host: Option<i32>) {
 }
 
 #[test]
+fn grain_track_init_resets_controls_but_keeps_the_saved_sample() {
+    let mut test = grain_window(None);
+    assert!(test.click_text("Init").is_empty());
+    let actions = test.click_text("Warm Ensemble");
+    test.dispatch(actions);
+    test.until_visible("Dock device editor");
+    let before = test.session().document().manifest().clone();
+    let sample = &before["tracks"][2]["instrument"]["sampler"];
+    assert_eq!(
+        GrainSource::from_sampler(sample),
+        Some(GrainSource::SawEnsemble)
+    );
+    assert!(test.click_text("Warm Ensemble").is_empty());
+    let reset = test.click_text("Init");
+    assert_eq!(reset.len(), 1);
+    test.dispatch(reset);
+    let doc = test.session().document();
+    let instrument = &doc.manifest()["tracks"][2]["instrument"];
+    assert_eq!(instrument["sampler"], *sample);
+    assert!(instrument.get("preset").is_none());
+    assert_eq!(
+        ndms_instruments::read_parameter_values(doc, instrument).unwrap(),
+        ndms_instruments::parameter_values(10, None).unwrap()
+    );
+    let audio = play(doc);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("grain-init.nota");
+    ndms_storage::save_as(doc, &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let saved = &reopened.manifest()["tracks"][2]["instrument"]["sampler"];
+    assert!(saved["sample"].as_str().unwrap().starts_with("samples/"));
+    for key in ["rootNote", "ndmsPreparedSample", "ndmsGrainSource"] {
+        assert_eq!(saved[key], sample[key]);
+    }
+    assert_eq!(play(&reopened), audio);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(*test.session().document().manifest(), before);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(play(test.session().document()), audio);
+}
+
+#[test]
 fn grain_track_window_recalls_source_and_controls_together() {
     select_grain_preset(None);
 }

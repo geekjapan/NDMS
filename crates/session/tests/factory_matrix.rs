@@ -276,6 +276,54 @@ fn expected_value(row: &CatalogRow, control: &Control, before: f32) -> f32 {
 }
 
 #[test]
+fn explicit_init_clears_only_the_preset_tag_through_history_and_reopen() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 0, "devices": [{"builtinKind": 4, "bypassed": true}]}]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let preset = factory_catalog()
+        .iter()
+        .find(|p| p.id == "util/Init")
+        .unwrap();
+    let apply = |tag| Command::ApplyDevicePreset {
+        target: PresetTarget::InPlace { track, index: 0 },
+        patch: preset.patch(true).unwrap(),
+        tag,
+    };
+    for (id, name) in [("", "User preset"), ("legacy", "")] {
+        session
+            .apply(session.stamp(), &[apply(Some((id.into(), name.into())))])
+            .unwrap();
+        session.apply(session.stamp(), &[apply(None)]).unwrap();
+        let tag = &device(session.document(), preset)["preset"];
+        assert_eq!(tag["id"], id);
+        assert_eq!(tag["name"], name);
+    }
+    let tagged = device(session.document(), preset).clone();
+    let mut reset = tagged.clone();
+    reset.as_object_mut().unwrap().remove("preset");
+    session
+        .apply(session.stamp(), &[apply(Some(Default::default()))])
+        .unwrap();
+    assert_eq!(device(session.document(), preset), &reset);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(device(session.document(), preset), &tagged);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(device(session.document(), preset), &reset);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("init.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    assert_eq!(
+        device(&ProjectDocument::open(&path).unwrap(), preset),
+        &reset
+    );
+}
+
+#[test]
 #[ignore = "opens and renders every preset bundle"]
 fn shipped_parameter_presets_recall_in_session_and_survive_edits_and_reopen() {
     verify_recall(shipped_rows());
