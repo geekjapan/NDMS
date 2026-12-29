@@ -489,20 +489,27 @@ pub(super) fn show(
         let mut panel = |ui: &mut Ui, envelope: Envelope| {
             ui.push_id((selection, envelope.spec.title), |ui| {
                 let ctx = ui.ctx().clone();
-                draw(ui, envelope, span, stamp, scope, |slot, value, released| {
-                    let index = envelope.indices[slot];
-                    let edit = Command::SetDeviceParameter {
-                        device: card.id,
-                        index,
-                        value,
-                    };
-                    if ndms_instruments::named_automation_parameter(kind, index).is_some() {
-                        crate::record::parameters::touch(&ctx, stamp, edit.clone(), released);
-                    }
-                    if released && envelope.values[slot] != value {
-                        commands.push(edit);
-                    }
-                });
+                draw(
+                    ui,
+                    envelope,
+                    span,
+                    (card.id, stamp),
+                    scope,
+                    |slot, value, released| {
+                        let index = envelope.indices[slot];
+                        let edit = Command::SetDeviceParameter {
+                            device: card.id,
+                            index,
+                            value,
+                        };
+                        if ndms_instruments::named_automation_parameter(kind, index).is_some() {
+                            crate::record::parameters::touch(&ctx, stamp, edit.clone(), released);
+                        }
+                        if released && envelope.values[slot] != value {
+                            commands.push(edit);
+                        }
+                    },
+                );
             });
         };
         if kind == 6 && envelopes.len() == 2 && ui.available_width() >= 340.0 {
@@ -519,11 +526,15 @@ pub(super) fn show(
     });
 }
 
+fn stage_slots(slot: usize) -> &'static [usize] {
+    [&[0][..], &[1, 2], &[2], &[3]][slot]
+}
+
 fn draw(
     ui: &mut Ui,
     envelope: Envelope,
     span: f64,
-    stamp: Stamp,
+    (device, stamp): (ndms_session::DeviceId, Stamp),
     scope: &[f32],
     mut edit: impl FnMut(usize, f64, bool),
 ) {
@@ -545,15 +556,26 @@ fn draw(
         .filter(|drag| drag.stamp == stamp);
     let pointer = response.interact_pointer_pos();
     let mut preview = envelope;
+    let count = if envelope.release_locked || envelope.fixed_release {
+        3
+    } else {
+        4
+    };
+    let hit = pointer
+        .and_then(|p| plot.field_at(p))
+        .filter(|&slot| slot < count);
     if escape || graph_entry::option_clicked(ui, &response) {
         drag = None;
     } else if response.double_clicked_by(egui::PointerButton::Primary) {
-        if let Some(handle) = pointer.and_then(|pos| plot.hit(envelope, pos)) {
-            for &slot in handle.slots() {
-                preview.values[slot] = envelope.defaults[slot];
-                if preview.values[slot] != envelope.values[slot] {
-                    edit(slot, preview.values[slot], true);
-                }
+        let slots = pointer
+            .and_then(|pos| plot.hit(envelope, pos))
+            .map(Handle::slots)
+            .or_else(|| hit.map(stage_slots))
+            .unwrap_or_default();
+        for &slot in slots {
+            preview.values[slot] = envelope.defaults[slot];
+            if preview.values[slot] != envelope.values[slot] {
+                edit(slot, preview.values[slot], true);
             }
         }
     } else {
@@ -606,24 +628,23 @@ fn draw(
             _ => time_text(envelope.seconds(slot)),
         },
     });
-    let count = if envelope.release_locked || envelope.fixed_release {
-        3
-    } else {
-        4
-    };
-    let hit = pointer
-        .and_then(|p| plot.field_at(p))
-        .filter(|&slot| slot < count);
     graph_entry::show(
         ui,
         &response,
-        stamp,
+        (device, stamp),
         rect,
         &fields[..count],
         hit,
         |slot, change| {
             let value = match change {
-                Edit::Reset => Some(envelope.defaults[slot]),
+                Edit::Reset => {
+                    for &index in stage_slots(slot) {
+                        if envelope.defaults[index] != envelope.values[index] {
+                            edit(index, envelope.defaults[index], true);
+                        }
+                    }
+                    return false;
+                }
                 Edit::Type(text) => envelope.parse(slot, text),
             };
             if let Some(value) = value

@@ -65,7 +65,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     };
     let original = panel.value(AMOUNT).clamp(0.0, 1.0);
     let mut amount = original;
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         amount = panel.edit(
             g,
             AMOUNT,
@@ -96,6 +96,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     } else {
         ui.label("Transfer unavailable");
     }
+    panel.pad_fields(ui, &plot, [AMOUNT]);
 }
 
 fn choice(value: f64, last: usize) -> usize {

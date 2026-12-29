@@ -275,13 +275,30 @@ impl Controls {
             egui::lerp(min..=max, raw)
         };
         ui.horizontal(|ui| {
-            let (commit, response, touch) = crate::mixer::number_response_with_touch(
+            let scope = crate::devices_editor::parameters::focus::Scope::new(
+                ui,
+                panel.card.id,
+                panel.stamp,
+            );
+            let nav = scope.before_number(ui, ui.id().with(("shutter-number", index)));
+            let before = panel.commands.len();
+            let unit = if logarithmic && matches!(index, HP | LP) {
+                "hz"
+            } else if logarithmic {
+                "ms"
+            } else if title.ends_with('%') {
+                "%"
+            } else {
+                "db"
+            };
+            let (commit, response, touch) = crate::mixer::number_response_with_unit(
                 ui,
                 original,
                 min..=max,
                 (max - min) / 250.0,
                 decimals,
                 title,
+                Some(unit),
             );
             let label = ui.add(egui::Label::new(title).truncate());
             let response = response.labelled_by(label.id);
@@ -297,6 +314,9 @@ impl Controls {
             if let Some(value) = commit {
                 panel.set(index, normal(value));
             }
+            scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
+                format!("{original:.decimals$}")
+            });
         });
     }
 

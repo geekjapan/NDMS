@@ -42,6 +42,11 @@ pub(crate) struct Control<'a> {
     pub reset: Command,
 }
 
+enum ValueEntry<'a> {
+    Field(Id),
+    Graph(&'a mut dyn FnMut(&mut Ui)),
+}
+
 impl Control<'_> {
     pub(crate) fn show(self, ui: &Ui, response: &Response) {
         self.show_inner(ui, response, None, None);
@@ -51,11 +56,27 @@ impl Control<'_> {
         self.show_inner(ui, response, Some(name), None);
     }
 
-    pub(crate) fn show_with_entry(self, ui: &Ui, response: &Response, field: Id) {
-        self.show_inner(ui, response, None, Some(field));
+    pub(crate) fn named_graph(
+        self,
+        ui: &Ui,
+        response: &Response,
+        name: &str,
+        edit: &mut dyn FnMut(&mut Ui),
+    ) {
+        self.show_inner(ui, response, Some(name), Some(ValueEntry::Graph(edit)));
     }
 
-    fn show_inner(self, ui: &Ui, response: &Response, name: Option<&str>, entry: Option<Id>) {
+    pub(crate) fn show_with_entry(self, ui: &Ui, response: &Response, field: Id) {
+        self.show_inner(ui, response, None, Some(ValueEntry::Field(field)));
+    }
+
+    fn show_inner(
+        self,
+        ui: &Ui,
+        response: &Response,
+        name: Option<&str>,
+        entry: Option<ValueEntry<'_>>,
+    ) {
         let manifest = self.session.document().manifest();
         let (resume, delete) = if self.target == AutomationTarget::MasterVolume {
             (
@@ -100,7 +121,7 @@ impl Control<'_> {
             stamp,
             resume.is_some(),
             delete.is_some(),
-            true,
+            !matches!(entry, Some(ValueEntry::Graph(_))),
             entry,
         ) {
             let request = match action {
@@ -191,7 +212,7 @@ fn menu_inner(
     overridden: bool,
     automated: bool,
     resettable: bool,
-    entry: Option<Id>,
+    entry: Option<ValueEntry<'_>>,
 ) -> Option<Choice> {
     let marker = response.rect.right_top() + vec2(-3.0, 3.0);
     if overridden {
@@ -231,11 +252,13 @@ fn menu_inner(
     popup
         .show(|ui| {
             let mut selected = None;
-            if let Some(id) = entry
-                && ui.button("Type value…").clicked()
-            {
-                ui.memory_mut(|memory| memory.request_focus(id));
-                ui.close();
+            match entry {
+                Some(ValueEntry::Field(id)) if ui.button("Type value…").clicked() => {
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                    ui.close();
+                }
+                Some(ValueEntry::Graph(edit)) => edit(ui),
+                _ => {}
             }
             if ui.button("Show automation").clicked() {
                 selected = Some(Choice::Show);

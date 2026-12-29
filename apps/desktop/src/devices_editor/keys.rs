@@ -7,7 +7,10 @@ use eframe::egui::{
 };
 use ndms_session::{Command, Stamp};
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    parameters::{Parameter, graph_entry, units::Quantity},
+};
 use crate::{mixer, theme};
 
 pub(super) const KIND: i32 = 16;
@@ -116,18 +119,6 @@ pub(super) fn show(
         let plot = bounds.shrink(PADDING);
         let response =
             response.on_hover_text("Drag horizontally for symmetry and vertically for distance");
-        super::parameters::cv_control_region(
-            ui,
-            &response,
-            sym,
-            Rect::from_min_max(plot.min, egui::pos2(plot.center().x, plot.bottom())),
-        );
-        super::parameters::cv_control_region(
-            ui,
-            &response,
-            dist,
-            Rect::from_min_max(egui::pos2(plot.center().x, plot.top()), plot.max),
-        );
         let id = ui.id().with("pickup-drag");
         let frame = ui.ctx().cumulative_frame_nr();
         let primary = PointerButton::Primary;
@@ -149,6 +140,8 @@ pub(super) fn show(
         let drag = ui.data(|data| data.get_temp::<Drag>(id));
         let active = available
             && !cancelled
+            && !graph_entry::option_clicked(ui, &response)
+            && !response.double_clicked_by(primary)
             && (held || released)
             && (pressed
                 || drag.is_some_and(|drag| {
@@ -163,16 +156,11 @@ pub(super) fn show(
                 fraction(point.x, plot.left(), plot.width()),
                 fraction(point.y, plot.top(), plot.height()),
             ];
-            for (index, value) in [sym, dist].into_iter().zip(next) {
-                super::parameters::record_touch(ui, card, chain, index, Some((value, released)));
-            }
-            if released {
-                for ((index, current), value) in
-                    [(sym, symmetry), (dist, distance)].into_iter().zip(next)
-                {
-                    if (current - value).abs() > f64::from(f32::EPSILON) {
-                        edit(index, value);
-                    }
+            let axes = [(sym, symmetry), (dist, distance)];
+            let changes = graph_entry::pad_drag(ui, &response, (card, chain), axes, next, released);
+            for ((index, _), change) in axes.into_iter().zip(changes) {
+                if let Some(value) = change {
+                    edit(index, value);
                 }
             }
             values = next;
@@ -195,6 +183,26 @@ pub(super) fn show(
             let pickup = Pickup::new(model, values);
             let harmonics = (!compact).then(|| pickup.harmonics());
             draw_curve(ui, bounds, plot, pickup, harmonics, active);
+            graph_entry::instrument_pad(
+                ui,
+                &response,
+                plot,
+                (card, chain),
+                registration.parameters,
+                [
+                    (
+                        "Pickup symmetry",
+                        (sym, symmetry),
+                        Quantity::Linear(-100., 100., "%", 0),
+                    ),
+                    (
+                        "Pickup distance",
+                        (dist, distance),
+                        Quantity::Linear(0., 100., "%", 0),
+                    ),
+                ],
+                &mut edit,
+            );
             let [symmetry, distance] = values;
             ui.label(theme::secondary(format!(
                 "Sym {:+.0}% · Dist {:.0}%",

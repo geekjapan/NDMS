@@ -506,3 +506,51 @@ fn compact_utility_keeps_fractional_width_until_a_rounded_value_is_entered() {
         assert_eq!(song.document().manifest(), &original);
     }
 }
+
+#[test]
+fn f2014_compact_filter_tabs_between_the_graph_and_readouts() {
+    use egui::{Key, Modifiers, PointerButton};
+    let ctx = editor::test_context();
+    let mut song = panel::session(7);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device,
+            index: 26,
+            value: 1.,
+        }],
+    )
+    .unwrap();
+    let center = panel::plot(&panel::frame(&ctx, &song, vec![]).0).center();
+    panel::frame(
+        &ctx,
+        &song,
+        panel::click(center, PointerButton::Primary, Modifiers::ALT),
+    );
+    for _ in 0..2 {
+        panel::frame(&ctx, &song, vec![]);
+        assert!(
+            panel::frame(&ctx, &song, panel::key(Key::Tab, Modifiers::NONE))
+                .1
+                .is_empty()
+        );
+    }
+    for (text, index, expected) in [
+        ("900 Hz", 0, 30f64.log(600.)),
+        ("30%", 1, 0.30),
+        ("21%", 13, 0.21),
+    ] {
+        panel::frame(&ctx, &song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "{text}");
+        panel::frame(&ctx, &song, vec![Event::Text(text.into())]);
+        let edits = panel::frame(&ctx, &song, panel::key(Key::Tab, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index:i,value,..}] if *i==index && (*value-expected).abs()<1e-6),
+            "{text} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+}

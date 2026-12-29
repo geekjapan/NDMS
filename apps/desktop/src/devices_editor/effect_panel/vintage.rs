@@ -11,6 +11,7 @@ use super::{
 };
 use crate::theme::{AMBER, MUTED, SOLO};
 
+use crate::devices_editor::parameters::units::WOW_SYNC_NAMES;
 const DRIVE: usize = 1;
 const WOW: usize = 3;
 const FLUTTER: usize = 4;
@@ -67,7 +68,7 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     };
     let mut drive = panel.value(DRIVE);
-    if let Some(gesture) = plot.gesture {
+    if let Some(gesture) = plot.drag(ui) {
         drive = panel.edit(gesture, DRIVE, drive + drag_delta(plot.rect, gesture).1);
     }
     let preview = (panel.scope.is_empty() || plot.gesture.is_some())
@@ -162,6 +163,7 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.label("Transfer curve unavailable");
     }
     ui.label(format!("Drive {:.0}%", drive * 100.0));
+    panel.pad_fields(ui, &plot, [DRIVE]);
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -221,7 +223,7 @@ fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
     };
     let (mut amount, mut speed, mut flutter) =
         (panel.value(depth), panel.value(rate), panel.value(FLUTTER));
-    if let Some(gesture) = plot.gesture {
+    if let Some(gesture) = plot.drag(ui) {
         let (dx, dy) = drag_delta(plot.rect, gesture);
         let next = panel.edit(gesture, depth, amount + dy);
         speed = panel.edit(gesture, rate, speed + dx);
@@ -297,6 +299,7 @@ fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
     if view == WearView::Both {
         ui.label(format!("Flutter {:.0}%", flutter * 100.0));
     }
+    panel.pad_fields(ui, &plot, [depth, rate]);
 }
 
 fn history(scope: &[f32]) -> Option<(&[f32], &[f32], f32)> {
@@ -324,8 +327,7 @@ fn wear_rate(scope: &[f32], sync: bool, view: WearView, normalized: f64, preview
     {
         format!("{hz:.2} Hz")
     } else if !flutter && sync {
-        ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"][(normalized * 5.0).round() as usize]
-            .to_string()
+        WOW_SYNC_NAMES[(normalized * 5.0).round() as usize].to_string()
     } else {
         let (lo, ratio) = if flutter {
             (2.0, 10.0_f64)
@@ -384,7 +386,7 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     };
     let mut drive = panel.value(DRIVE);
-    if let Some(gesture) = plot.gesture {
+    if let Some(gesture) = plot.drag(ui) {
         drive = panel.edit(gesture, DRIVE, drive + drag_delta(plot.rect, gesture).1);
     }
     let preview = (panel.scope.is_empty() || plot.gesture.is_some())
@@ -417,6 +419,7 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.label("Harmonics unavailable");
     }
     ui.label(format!("Drive {:.0}%", drive * 100.0));
+    panel.pad_fields(ui, &plot, [DRIVE]);
 }
 
 #[cfg(test)]

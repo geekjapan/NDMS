@@ -1,35 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{self, Id, Key, Modifiers, Response, Ui};
+use eframe::egui::{self, Key, Response, Ui};
 use ndms_session::Stamp;
 
 use super::{graph_entry, units::Quantity};
 use crate::mixer;
 
-pub(in crate::devices_editor) struct Numbers {
-    id: Id,
-    stamp: Option<Stamp>,
-    order: Vec<usize>,
-    focus: Option<usize>,
-}
-
-impl Numbers {
-    pub(in crate::devices_editor) fn new(ui: &Ui, stamp: Option<Stamp>, order: Vec<usize>) -> Self {
-        // Sibling wrapped rows share ui.id(), but each has its own Tab order.
-        let id = ui.id().with(("effect-numbers", &order));
-        let frame = ui.ctx().cumulative_frame_nr();
-        let focus = ui
-            .data_mut(|d| d.remove_temp::<(Option<Stamp>, u64, usize)>(id))
-            .filter(|(owner, at, _)| *owner == stamp && frame.saturating_sub(*at) <= 1)
-            .map(|(_, _, index)| index);
-        Self {
-            id,
-            stamp,
-            order,
-            focus,
-        }
-    }
-
+impl super::focus::Scope {
     pub(in crate::devices_editor) fn field(
         &self,
         ui: &mut Ui,
@@ -46,8 +23,8 @@ impl Numbers {
                 let owner = id.with("edit-owner");
                 let preview = id.with("drag");
                 let stale = ui
-                    .data(|d| d.get_temp::<Stamp>(owner))
-                    .is_some_and(|s| Some(s) != self.stamp);
+                    .data(|d| d.get_temp::<(Stamp, Quantity)>(owner))
+                    .is_some_and(|(s, scale)| Some(s) != self.stamp || scale != quantity);
                 let cancel = stale || ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
                 if cancel {
                     ui.memory_mut(|m| m.surrender_focus(id));
@@ -56,22 +33,15 @@ impl Numbers {
                         d.remove::<f64>(preview);
                     });
                 }
-                if self.focus == Some(index) {
+                let focus = self.focus(ui, ui.id()).is_some();
+                if focus {
                     ui.memory_mut(|m| {
                         m.request_focus(id);
                         m.move_focus(egui::FocusDirection::None);
                     });
                 }
                 let step = if !cancel && ui.memory(|m| m.had_focus_last_frame(id)) {
-                    ui.input_mut(|input| {
-                        if input.consume_key(Modifiers::SHIFT, Key::Tab) {
-                            Some(-1)
-                        } else if input.consume_key(Modifiers::NONE, Key::Tab) {
-                            Some(1)
-                        } else {
-                            None
-                        }
-                    })
+                    ui.input_mut(super::focus::direction)
                 } else {
                     None
                 };
@@ -100,7 +70,8 @@ impl Numbers {
                             (text != initial).then(|| quantity.parse(text)).flatten()
                         }),
                 );
-                if self.focus == Some(index) {
+                self.register(ui, ui.id(), response.rect, 1);
+                if focus {
                     response.scroll_to_me(None);
                 }
                 if response.has_focus() {
@@ -129,10 +100,10 @@ impl Numbers {
                     if let Some(stamp) = self.stamp
                         && !cancel
                     {
-                        ui.data_mut(|d| d.insert_temp(owner, stamp));
+                        ui.data_mut(|d| d.insert_temp(owner, (stamp, quantity)));
                     }
                 } else {
-                    ui.data_mut(|d| d.remove::<Stamp>(owner));
+                    ui.data_mut(|d| d.remove::<(Stamp, Quantity)>(owner));
                 }
                 if cancel {
                     return (None, response, None);
@@ -153,18 +124,8 @@ impl Numbers {
                     commit = Some(default);
                 }
                 let commit = commit.filter(|v| *v as f32 != original as f32);
-                if let Some(step) = step
-                    && let Some(pos) = self.order.iter().position(|&p| p == index)
-                {
-                    let target = self.order
-                        [(pos as isize + step).rem_euclid(self.order.len() as isize) as usize];
-                    let stamp = self.stamp.map(|s| Stamp {
-                        revision: s.revision.saturating_add(u64::from(commit.is_some())),
-                        ..s
-                    });
-                    let frame = ui.ctx().cumulative_frame_nr();
-                    ui.data_mut(|d| d.insert_temp(self.id, (stamp, frame, target)));
-                    ui.ctx().request_repaint();
+                if let Some(step) = step {
+                    self.step(ui, ui.id(), 0, step, commit.is_some());
                 }
                 (
                     commit,

@@ -4,11 +4,15 @@
 use eframe::egui::{self, Align2, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 use ndms_session::Stamp;
 
-use super::super::{
-    Card, Chain,
-    parameters::{instrument_number, record_touch},
+use crate::{
+    devices_editor::{
+        Card, Chain,
+        parameters::{
+            focus::Scope, graph_entry, instrument_control, record_touch, units::Quantity,
+        },
+    },
+    theme,
 };
-use crate::theme;
 
 const HEIGHT: f32 = 132.0;
 const INSET: f32 = 7.0;
@@ -23,17 +27,20 @@ pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
-    indices: [usize; 2],
-    origin: [f64; 2],
-    defaults: [f64; 2],
+    definitions: &[ndms_instruments::Parameter],
+    axes: [(usize, f64); 2],
     effective: Option<[f32; 2]>,
-) -> [f64; 2] {
+) -> [Option<f64>; 2] {
     let stamp = chain.session.stamp();
+    let origin = axes.map(|(_, value)| value);
+    let defaults = axes.map(|(i, _)| f64::from(definitions[i].default));
     let (bounds, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), HEIGHT),
         Sense::click_and_drag(),
     );
-    let response = response.on_hover_text("Drag to blend the four timbres. Double-click to reset.");
+    let response = response.on_hover_text(
+        "Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.",
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Other, response.enabled(), "Vector pad")
     });
@@ -60,26 +67,19 @@ pub(super) fn show(
     let active = visible
         && response.enabled()
         && !cancelled
+        && !graph_entry::option_clicked(ui, &response)
+        && !response.double_clicked_by(primary)
         && (held || released)
         && (pressed
             || previous.is_some_and(|g| g.stamp == stamp && frame.saturating_sub(g.frame) <= 1));
-    let mut next = origin;
+    let mut next = [None; 2];
     let mut display = origin;
     if active && let Some(at) = response.interact_pointer_pos() {
-        display = if response.double_clicked_by(primary) {
-            defaults
-        } else {
-            [
-                f64::from(((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0)),
-                f64::from(((at.y - plot.top()) / plot.height()).clamp(0.0, 1.0)),
-            ]
-        };
-        for (index, value) in indices.into_iter().zip(display) {
-            record_touch(ui, card, chain, index, Some((value, released)));
-        }
-        if released {
-            next = display;
-        }
+        display = [
+            f64::from(((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0)),
+            f64::from(((at.y - plot.top()) / plot.height()).clamp(0.0, 1.0)),
+        ];
+        next = graph_entry::pad_drag(ui, &response, (card, chain), axes, display, released);
     }
     ui.data_mut(|data| {
         if active && held && !released {
@@ -93,20 +93,39 @@ pub(super) fn show(
         draw(ui, bounds, plot, display, effective, active);
     }
 
-    ui.push_id(stamp.revision, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (axis, label) in ["Vector X", "Vector Y"].into_iter().enumerate() {
-                ui.label(theme::secondary(label));
-                if let Some(value) =
-                    instrument_number(ui, card, chain, indices[axis], display[axis], label)
-                {
-                    next[axis] = value;
-                }
+    let unit = Quantity::Linear(0., 100., "%", 1);
+    let labels = ["Vector X", "Vector Y"];
+    graph_entry::instrument_pad(
+        ui,
+        &response,
+        plot,
+        (card, chain),
+        definitions,
+        [(labels[0], axes[0], unit), (labels[1], axes[1], unit)],
+        |index, value| {
+            next[usize::from(index == axes[1].0)] = Some(value);
+        },
+    );
+    let scope = Scope::new(ui, card.id, stamp);
+    ui.horizontal_wrapped(|ui| {
+        for (axis, label) in labels.into_iter().enumerate() {
+            let index = axes[axis].0;
+            ui.label(theme::secondary(label));
+            let (commit, field, touch) =
+                scope.field(ui, index, label, unit, display[axis], defaults[axis]);
+            instrument_control(ui, &field, card, chain, index);
+            record_touch(ui, card, chain, index, touch);
+            if let Some(value) = commit
+                && value as f32 != origin[axis] as f32
+            {
+                next[axis] = Some(value);
             }
-            if ui.button("Reset vector").clicked() {
-                next = defaults;
-            }
-        });
+        }
+        if ui.button("Reset vector").clicked() {
+            next = std::array::from_fn(|i| {
+                (defaults[i] as f32 != origin[i] as f32).then_some(defaults[i])
+            });
+        }
     });
     next
 }

@@ -226,7 +226,7 @@ impl Editor {
                 if selection.groups {
                     ui.push_id(stamp.revision, |ui| {
                         groups::show(ui, layout, &mut selection.group, target, commands);
-                        groups::performance(ui, params, target, commands);
+                        groups::performance(ui, params, target, stamp, commands);
                     });
                     ui.data_mut(|data| data.insert_temp(id, selection));
                     return;

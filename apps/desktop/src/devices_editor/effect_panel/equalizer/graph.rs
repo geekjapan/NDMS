@@ -161,6 +161,78 @@ pub(super) fn show(
             INK,
         );
     }
+    band_fields(ui, panel, layout, &plot, axis, bands, hover);
+}
+
+fn band_fields(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    layout: Layout,
+    plot: &super::super::Plot,
+    axis: Axis,
+    bands: &[Band; 8],
+    hover: Option<Pos2>,
+) {
+    use crate::devices_editor::parameters::{
+        graph_entry::{self, Edit, Field},
+        units::Quantity,
+    };
+    let hit_band = hover.and_then(|p| {
+        nearest(
+            p,
+            bands
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.on)
+                .map(|(i, b)| (i, b.node(axis))),
+        )
+    });
+    let mut fields = Vec::with_capacity(24);
+    let mut values = Vec::with_capacity(24);
+    let mut hit = None;
+    for (b, band) in bands.iter().enumerate().filter(|(_, b)| b.on) {
+        if Some(b) == hit_band {
+            hit = Some(fields.len());
+        }
+        let base = b * layout.stride;
+        let mut push = |index: usize, quantity: Quantity| {
+            values.push((index, quantity));
+            fields.push(Field {
+                label: panel.info[index].name,
+                center: band.node(axis),
+                initial: quantity.format(panel.value(index)),
+            });
+        };
+        push(base + 2, Quantity::Native("Hz", 0));
+        if band.has_gain() {
+            push(base + 3, Quantity::Native("dB", 1));
+        }
+        push(base + 4, Quantity::Native("", 2));
+    }
+    let stamp = panel.stamp;
+    let changed = graph_entry::show(
+        ui,
+        &plot.response,
+        (panel.card.id, stamp),
+        plot.rect,
+        &fields,
+        hit,
+        |slot, edit| {
+            let (index, quantity) = values[slot];
+            let before = panel.commands.len();
+            let value = match edit {
+                Edit::Type(text) => quantity.parse(text),
+                Edit::Reset => Some(f64::from(panel.info[index].default)),
+            };
+            if let Some(value) = value {
+                panel.set(index, value);
+            }
+            panel.commands.len() != before
+        },
+    );
+    if let Some(owner) = changed {
+        plot.carry_new_press(ui, stamp, owner);
+    }
 }
 
 fn interact(
@@ -241,7 +313,7 @@ fn interact(
     }
     let mut marquee = None;
     if let Some((grab, mut g)) = drag
-        .zip(plot.gesture)
+        .zip(plot.drag(ui))
         .filter(|(grab, g)| grab.start == g.start)
     {
         g.reset = false;

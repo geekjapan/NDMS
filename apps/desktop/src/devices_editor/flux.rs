@@ -39,11 +39,7 @@ pub(super) fn show(
     };
     let parameter = |id| {
         let index = registration.parameters.iter().position(|p| p.id == id)?;
-        Some((
-            index,
-            params.get(index)?.value(),
-            f64::from(registration.parameters[index].default),
-        ))
+        Some((index, params.get(index)?.value()))
     };
     let (Some(x), Some(y)) = (parameter("vecx"), parameter("vecy")) else {
         return;
@@ -61,27 +57,24 @@ pub(super) fn show(
             value,
         })
     };
-    let origin = [x.1, y.1];
-    let defaults = [x.2, y.2];
     let next = vector::show(
         ui,
         card,
         chain,
-        [x.0, y.0],
-        origin,
-        defaults,
+        registration.parameters,
+        [x, y],
         live.map(|snapshot| snapshot.vector),
     );
-    for ((index, before), after) in [(x.0, x.1), (y.0, y.1)].into_iter().zip(next) {
-        if before as f32 != after as f32 {
-            edit(index, after);
+    for ((index, _), change) in [x, y].into_iter().zip(next) {
+        if let Some(value) = change {
+            edit(index, value);
         }
     }
 
     react::show(ui, card, chain, live);
 
     let number = |ui: &mut Ui, id, label, edit: &mut dyn FnMut(usize, f64)| {
-        if let Some((index, original, _)) = parameter(id) {
+        if let Some((index, original)) = parameter(id) {
             ui.horizontal_wrapped(|ui| {
                 if let Some(value) =
                     super::parameters::instrument_number(ui, card, chain, index, original, label)
@@ -93,7 +86,7 @@ pub(super) fn show(
         }
     };
     let choice = |ui: &mut Ui, id, label, options: &[&str], edit: &mut dyn FnMut(usize, f64)| {
-        if let Some((index, value, _)) = parameter(id) {
+        if let Some((index, value)) = parameter(id) {
             let last = (options.len() - 1) as f64;
             let current = (value * last).round() as usize;
             let mut selected = current;

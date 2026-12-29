@@ -396,6 +396,7 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
     };
     let rect = plot.rect.shrink2(egui::vec2(7.0, 16.0));
     let [low, high] = graph::edit_cuts(
+        ui,
         panel,
         &plot,
         rect,
@@ -459,6 +460,11 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.weak("Echo spectrum");
         }
     });
+    let fields = [(16, point(low.1)), (17, point(high.1))];
+    let hit = ui
+        .input(|i| i.pointer.interact_pos())
+        .map(|p| usize::from((p.x - fields[1].1.x).abs() < (p.x - fields[0].1.x).abs()));
+    panel.graph_fields(ui, &plot, fields, hit);
 }
 
 #[cfg(test)]

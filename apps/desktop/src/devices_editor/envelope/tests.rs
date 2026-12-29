@@ -130,10 +130,10 @@ fn f2014_envelope_accepts_sustain_db_and_skips_locked_release() {
         let (id, text, expected) = if kind == 0 {
             ("sustain", "−6 dB", 10f64.powf(-6. / 20.))
         } else {
-            // Tab from sustain must skip the release shared with decay.
+            // The next envelope follows sustain when release shares decay.
             assert!(render(key(Key::Tab, Modifiers::NONE)).1.is_empty());
             render(vec![]);
-            ("fattack", "100 ms", 0.5)
+            ("aattack", "100 ms", 0.5)
         };
         render(vec![Event::Text(text.into())]);
         let edits = render(key(Key::Enter, Modifiers::NONE)).1;
@@ -493,4 +493,43 @@ fn volt_bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
         assert!(circles(&draw(), 3.2).is_empty());
         assert!(output.last().unwrap().iter().all(|sample| *sample == 0.0));
     }
+}
+
+#[test]
+fn f2014_envelope_resets_a_whole_decay_segment_in_one_edit() {
+    let ctx = crate::devices_editor::tests::test_context();
+    let mut song = session(6);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let edits = [("decay", 0.8), ("sustain", 0.2)].map(|(id, value)| Command::SetDeviceParameter {
+        device,
+        index: parameter_index(6, id),
+        value,
+    });
+    song.apply(song.stamp(), &edits).unwrap();
+    let modified = song.document().manifest().clone();
+    let nodes = circles(&frame(&ctx, &song, vec![], &[]).0, 3.5);
+    let at = nodes[0].lerp(nodes[1], 0.3);
+    let click = || {
+        vec![
+            Event::PointerMoved(at),
+            primary(at, true),
+            primary(at, false),
+        ]
+    };
+    assert!(frame(&ctx, &song, click(), &[]).1.is_empty());
+    let edits = frame(&ctx, &song, click(), &[]).1;
+    assert_eq!(edits.len(), 2);
+    song.apply(song.stamp(), &edits).unwrap();
+    let read = |doc: &ProjectDocument| {
+        ndms_instruments::read_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+            .unwrap()
+    };
+    assert_eq!(read(song.document()), read(session(6).document()));
+    let reset = song.document().manifest().clone();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), modified);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(*song.document().manifest(), reset);
 }

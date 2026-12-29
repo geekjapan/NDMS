@@ -8,19 +8,80 @@ pub(in crate::devices_editor) const BEATS: [&str; 13] = [
     "1/32", "1/16T", "1/16", "1/8T", "3/32", "1/8", "1/4", "3/8", "1/2", "5/8", "3/4", "7/8", "1/1",
 ];
 
-#[derive(Clone, Copy)]
+pub(in crate::devices_editor) const WOW_SYNC_NAMES: [&str; 6] =
+    ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"];
+pub(in crate::devices_editor) const CRUSH_DEFAULT_RATE: f64 = 44_100.0;
+
+pub(in crate::devices_editor) fn crush_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate * 0.48 > 500. {
+        rate
+    } else {
+        CRUSH_DEFAULT_RATE
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::devices_editor) enum Quantity {
+    Native(&'static str, usize),
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
     Square(f64, &'static str),
     SignedHz,
-    Division,
+    GateFloor,
+    VelocityCurve,
+    AboveRatio,
+    BelowRatio,
+    Choices(&'static [&'static str]),
+    Sixteenths { wrap: bool },
 }
 
 impl Quantity {
     pub(in crate::devices_editor) fn effect(kind: i32, index: usize, rate: f64) -> Option<Self> {
         use Quantity::*;
         Some(match (kind, index) {
+            (2, 0) => Log(0.2, 12., "s", 2),
+            (2, 2) => Linear(0., 200., "ms", 1),
+            (2, 5) | (26, 1) => Log(20., 1000., "Hz", 0),
+            (2, 6) => Log(1000., 20000., "Hz", 0),
+            (3, 16) => Log(20., 2000., "Hz", 0),
+            (3, 17) => Log(200., 20000., "Hz", 0),
+            (26, 2) => Log(2000., 20000., "Hz", 0),
+            (20, 7 | 8) => Linear(0., 100., "%", 1),
+            (20, 16) => Log(0.2, 20., "s", 2),
+            (20, 19) => Log(500., 18000., "Hz", 0),
+            (20, 32) => Log(20., 2000., "Hz", 0),
+            (20, 33 | 34) => Linear(-18., 18., "dB", 1),
+            (20, 35) => Log(1000., 20000., "Hz", 0),
+            (21, 3 | 4) => Log(20., 20000., "Hz", 0),
+            (21, 13 | 26 | 39) => Linear(-60., 0., "dB", 1),
+            (21, 14 | 27 | 40) => AboveRatio,
+            (21, 19 | 32 | 45) => Linear(-80., 0., "dB", 1),
+            (21, 20 | 33 | 46) => BelowRatio,
+            (17, 0) => Linear(0., 30., "dB", 1),
+            (19, 0) => Linear(-70., 0., "dB", 1),
+            (19, 1) => Linear(0., 24., "dB", 1),
+            (19, 2) => Log(0.01, 100., "ms", 2),
+            (19, 3) => Log(0.1, 500., "ms", 2),
+            (19, 4) => Log(1., 2000., "ms", 1),
+            (19, 5) => GateFloor,
+            (19, 8) => Log(20., 2000., "Hz", 0),
+            (19, 9) => Log(200., 20000., "Hz", 0),
+            (7, 0) => Log(30., 18_000., "Hz", 0),
+            (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
+            (7, 5) => Linear(-100., 100., "%", 0),
+            (7, 6) => Log(0.1, 500., "ms", 1),
+            (7, 7) => Log(1., 2000., "ms", 1),
+            (7, 24) => Linear(0., 360., "°", 0),
+            (8, 1 | 3 | 4) | (9, 1) | (25, 6) | (29, 2 | 3) => Linear(0., 100., "%", 0),
+            (8, 16) => Log(0.1, 4., "Hz", 2),
+            (8, 17) => Log(2., 20., "Hz", 2),
+            (9, 4) => Linear(0., 360., "°", 0),
+            (11, 1 | 5) => Sixteenths { wrap: index == 1 },
+            (11, 11) => Log(50., 18000., "Hz", 0),
+            (11, 12) => Linear(0.5, 3.5, "oct", 1),
+            (23, 1) => Log(0.1, 8., "ms", 2),
+            (24, 1) => Log(50., 5000., "Hz", 0),
+            (23 | 24, 3) => Linear(-95., 95., "%", 1),
             (10, 2 | 5 | 10 | 15) | (12, 3..=5 | 7) | (30, 23 | 32) => Linear(0., 100., "%", 0),
             (10, 3) => Log(2., 300., "ms", 1),
             (10, 4) => Linear(-12., 12., "st", 0),
@@ -30,7 +91,7 @@ impl Quantity {
             (10, 33) => Log(5., 800., "ms", 1),
             (10, 34) => Linear(0., 6., "st", 1),
             (12, 0) => Linear(1., 24., "bit", 1),
-            (12, 1) => Log(500., rate * 0.48, "Hz", 0),
+            (12, 1) => Log(500., crush_rate(rate) * 0.48, "Hz", 0),
             (12, 6) => Log(200., 20_000., "Hz", 0),
             (12, 9) | (18, 3) => Linear(-12., 12., "dB", 1),
             (12, 10) => Linear(-12., 24., "dB", 1),
@@ -44,7 +105,7 @@ impl Quantity {
             (30, 4) => Linear(-10., 10., "Hz", 2),
             (30, 6) => Linear(10., 110., "ms", 1),
             (30, 9) => Log(1., 2000., "ms", 1),
-            (30, 10 | 16) => Division,
+            (30, 10 | 16) => Choices(&BEATS),
             (30, 11) => Linear(0., 98., "%", 0),
             (30, 12) => Log(100., 22_000., "Hz", 0),
             (30, 15) => Log(0.01, 40., "Hz", 2),
@@ -63,18 +124,53 @@ impl Quantity {
     }
 
     pub(in crate::devices_editor) fn format(self, raw: f64) -> String {
-        let raw = raw.clamp(0., 1.);
+        let raw = if matches!(self, Self::Native(..)) {
+            raw
+        } else {
+            raw.clamp(0., 1.)
+        };
         let (value, unit, places) = match self {
+            Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
+            Self::Native(u, p) => (raw, u, p),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
+            Self::AboveRatio if raw >= 0.999 => return "∞ : 1".into(),
+            Self::AboveRatio => return format!("{:.2} : 1", 1. / (1. - raw)),
+            Self::BelowRatio => {
+                return format!(
+                    "{}{:.2} : 1",
+                    if raw < 0.5 { "↑ " } else { "" },
+                    16f64.powf((raw - 0.5).abs())
+                );
+            }
+            Self::VelocityCurve => {
+                let amount = ((raw - 0.5) * 200.).round_ties_even() as i32;
+                return match amount.cmp(&0) {
+                    std::cmp::Ordering::Equal => "0 linear".to_owned(),
+                    std::cmp::Ordering::Greater => format!("+{amount} hard"),
+                    std::cmp::Ordering::Less => format!("{amount} soft"),
+                };
+            }
+            Self::GateFloor if raw <= 0.001 => return "−∞ dB".to_owned(),
+            Self::GateFloor => (raw * 70. - 70., "dB", 1),
             Self::SignedHz => {
                 let signed = raw * 2. - 1.;
                 (10_000. * signed * signed.abs(), "Hz", 2)
             }
-            Self::Division => return BEATS[(12. * raw).round() as usize].to_owned(),
+            Self::Choices(items) => {
+                return items[((items.len() - 1) as f64 * raw).round() as usize].to_owned();
+            }
+            Self::Sixteenths { wrap } => {
+                let n = (16. * raw).round() as usize;
+                return format!("{}/16", if wrap { n % 16 } else { n });
+            }
         };
-        let space = if matches!(unit, "%" | "°") { "" } else { " " };
+        let space = if matches!(unit, "" | "%" | "°") {
+            ""
+        } else {
+            " "
+        };
         let places = if matches!(unit, "st" | "Hz") && value.fract().abs() < 1e-5 {
             0
         } else {
@@ -85,13 +181,65 @@ impl Quantity {
 
     pub(in crate::devices_editor) fn parse(self, text: &str) -> Option<f64> {
         let unit = match self {
-            Self::Linear(_, _, u, _) | Self::Log(_, _, u, _) | Self::Square(_, u) => u,
+            Self::Native(u, _)
+            | Self::Linear(_, _, u, _)
+            | Self::Log(_, _, u, _)
+            | Self::Square(_, u) => u,
+            Self::AboveRatio | Self::BelowRatio => {
+                let text = text.split_whitespace().collect::<String>();
+                if matches!(self, Self::AboveRatio) && matches!(text.as_str(), "∞:1" | "∞") {
+                    return Some(1.);
+                }
+                let up = text.starts_with('↑');
+                let ratio = parse_parameter_quantity(text.trim_start_matches('↑'), "ratio")?;
+                if ratio <= 0. {
+                    return None;
+                }
+                let raw = match self {
+                    Self::AboveRatio if up => return None,
+                    Self::AboveRatio => 1. - 1. / ratio,
+                    _ => 0.5 + if up { -ratio.log(16.) } else { ratio.log(16.) },
+                };
+                return Some(raw.clamp(0., 1.));
+            }
+            Self::VelocityCurve => {
+                let text = text.trim().to_ascii_lowercase();
+                let number = text
+                    .strip_suffix("soft")
+                    .or_else(|| text.strip_suffix("hard"))
+                    .or_else(|| text.strip_suffix("linear"))
+                    .unwrap_or(&text);
+                let value = parse_parameter_quantity(number, "")?.round_ties_even();
+                if (text.ends_with("soft") && value >= 0.)
+                    || (text.ends_with("hard") && value <= 0.)
+                    || (text.ends_with("linear") && value != 0.)
+                {
+                    return None;
+                }
+                return Some((0.5 + value / 200.).clamp(0., 1.));
+            }
+            Self::GateFloor => {
+                if matches!(
+                    text.trim()
+                        .to_lowercase()
+                        .replace(' ', "")
+                        .replace('−', "-")
+                        .as_str(),
+                    "-∞db" | "-∞"
+                ) {
+                    return Some(0.);
+                }
+                "dB"
+            }
             Self::SignedHz => "Hz",
-            Self::Division => {
-                return BEATS
+            Self::Sixteenths { .. } => {
+                return Some((parse_parameter_quantity(text, "/16")?.round() / 16.).clamp(0., 1.));
+            }
+            Self::Choices(items) => {
+                return items
                     .iter()
                     .position(|b| b.eq_ignore_ascii_case(text.trim()))
-                    .map(|i| i as f64 / 12.0);
+                    .map(|i| i as f64 / (items.len() - 1) as f64);
             }
         };
         let text = text
@@ -102,19 +250,31 @@ impl Quantity {
             .replace('¢', "ct");
         let value = parse_parameter_quantity(&text, &unit.to_ascii_lowercase())?;
         let raw = match self {
+            Self::GateFloor => (value + 70.) / 70.,
+            Self::Native(..) => return Some(value),
             Self::Linear(lo, hi, "st", 0) => (value.round() - lo) / (hi - lo),
             Self::Linear(lo, hi, _, _) => (value - lo) / (hi - lo),
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::Division => unreachable!(),
+            Self::VelocityCurve
+            | Self::AboveRatio
+            | Self::BelowRatio
+            | Self::Choices(_)
+            | Self::Sixteenths { .. } => {
+                unreachable!()
+            }
         };
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }
 
     pub(in crate::devices_editor) fn snap(self, value: f64) -> f64 {
         match self {
-            Self::Division => (value * 12.).round() / 12.,
+            Self::Choices(items) => {
+                let n = (items.len() - 1) as f64;
+                (value * n).round() / n
+            }
+            Self::Sixteenths { .. } => (value * 16.).round() / 16.,
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),
             _ => value,
         }

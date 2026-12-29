@@ -6,7 +6,7 @@ use eframe::egui::{self, Align2, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui}
 
 use super::{
     ATTACK, FLOOR, HOLD, HP, LP, MODE, Panel, RELEASE, RETRIGGER, RETURN, SCOPE_LEN, SHAPE,
-    THRESHOLD, exp, record_touch, threshold_db,
+    THRESHOLD, exp, threshold_db,
 };
 use crate::theme::{GRID, INK, MUTED, SOLO};
 
@@ -120,20 +120,6 @@ fn dash(p: &Painter, rect: Rect, y: f32, color: egui::Color32, size: f32) {
     ));
 }
 
-fn graph_edit(
-    ui: &Ui,
-    panel: &mut Panel<'_>,
-    gesture: super::super::Gesture,
-    index: usize,
-    value: f64,
-) -> f64 {
-    let preview = panel.edit(gesture, index, value);
-    if preview != panel.value(index) {
-        record_touch(ui, panel, index, preview, gesture.commit);
-    }
-    preview
-}
-
 pub(super) fn signal(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     let Some(plot) = panel.plot(ui, height, "Signal · drag Threshold or Return") else {
         return;
@@ -143,16 +129,16 @@ pub(super) fn signal(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     let mut threshold = threshold_db(panel.value(THRESHOLD));
     let mut return_db = panel.value(RETURN) * 24.0;
     let mut active = None;
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let from_threshold = (g.start.y - y(threshold)).abs();
         let from_return = (g.start.y - y(threshold - return_db)).abs();
         let db = f64::from((g.at.y - rect.top()) / rect.height()) * DB_FLOOR;
         if from_return <= 6.0 && from_return + 1.0 < from_threshold {
             active = Some(RETURN);
-            return_db = graph_edit(ui, panel, g, RETURN, (threshold - db) / 24.0) * 24.0;
+            return_db = panel.edit(g, RETURN, (threshold - db) / 24.0) * 24.0;
         } else {
             active = Some(THRESHOLD);
-            threshold = threshold_db(graph_edit(ui, panel, g, THRESHOLD, (db + 70.0) / 70.0));
+            threshold = threshold_db(panel.edit(g, THRESHOLD, (db + 70.0) / 70.0));
         }
     }
 
@@ -211,6 +197,21 @@ pub(super) fn signal(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         plot.rect,
         Align2::RIGHT_BOTTOM,
         if frozen.is_some() { "frozen" } else { "now" },
+    );
+    let close = y(threshold - return_db);
+    let open = y(threshold);
+    let hit = plot.response.interact_pointer_pos().map(|p| {
+        let d = (p.y - close).abs();
+        usize::from(d <= 6. && d + 1. < (p.y - open).abs())
+    });
+    panel.graph_fields(
+        ui,
+        &plot,
+        [
+            (THRESHOLD, egui::pos2(rect.center().x, open)),
+            (RETURN, egui::pos2(rect.center().x, close)),
+        ],
+        hit,
     );
 }
 
@@ -347,6 +348,19 @@ impl Envelope {
     }
 }
 
+fn envelope_hit(at: Pos2, nodes: [Pos2; 4]) -> Option<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, point)| {
+            let distance = (point.x - at.x).abs() + 0.5 * (point.y - at.y).abs();
+            (distance < 14.).then_some((i, distance))
+        })
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+        .or_else(|| ((nodes[3].y - at.y).abs() <= 6.).then_some(3))
+}
+
 pub(super) fn envelope(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(ui, HEIGHT, "Envelope · drag Attack, Hold, Release or Floor")
     else {
@@ -355,18 +369,8 @@ pub(super) fn envelope(ui: &mut Ui, panel: &mut Panel<'_>) {
     let rect = plot_rect(plot.rect);
     let mut envelope = Envelope::read(panel);
     let mut active = None;
-    if let Some(g) = plot.gesture {
-        let nodes = envelope.nodes(rect);
-        let nearest = nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, point)| {
-                let distance = (point.x - g.start.x).abs() + 0.5 * (point.y - g.start.y).abs();
-                (distance < 14.0).then_some((i, distance))
-            })
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(i, _)| i)
-            .or_else(|| ((nodes[3].y - g.start.y).abs() <= 6.0).then_some(3));
+    if let Some(g) = plot.drag(ui) {
+        let nearest = envelope_hit(g.start, envelope.nodes(rect));
         if let Some(i) = nearest {
             active = Some(i);
             let index = ENVELOPE_HANDLES[i];
@@ -375,7 +379,7 @@ pub(super) fn envelope(ui: &mut Ui, panel: &mut Panel<'_>) {
             } else {
                 f64::from((g.at.x - g.start.x) / rect.width().max(60.0) * 0.8)
             };
-            let value = graph_edit(ui, panel, g, index, panel.value(index) + delta);
+            let value = panel.edit(g, index, panel.value(index) + delta);
             match index {
                 ATTACK => envelope.times[0] = exp(value, 0.01, 100.0),
                 HOLD => envelope.times[1] = exp(value, 0.1, 500.0),
@@ -431,6 +435,17 @@ pub(super) fn envelope(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.label(format!("{openings:.0} openings/bar"));
         }
     });
+    let nodes = envelope.nodes(rect);
+    let hit = plot
+        .response
+        .interact_pointer_pos()
+        .and_then(|p| envelope_hit(p, nodes));
+    panel.graph_fields(
+        ui,
+        &plot,
+        std::array::from_fn::<_, 4, _>(|i| (ENVELOPE_HANDLES[i], nodes[i])),
+        hit,
+    );
 }
 
 fn filter_db(freq: f64, hp: f64, lp: f64, sample_rate: f64) -> f64 {
@@ -452,19 +467,15 @@ pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
     let mut lp = exp(panel.value(LP), 200.0, 20000.0);
     let enabled = panel.value(super::FILTER) >= 0.5;
     let mut active = None;
-    if enabled && let Some(g) = plot.gesture {
+    if enabled && let Some(g) = plot.drag(ui) {
         let hz = super::super::frequency(f64::from((g.at.x - rect.left()) / rect.width()));
         if (g.start.x - x(hp)).abs() <= (g.start.x - x(lp)).abs() {
             active = Some(HP);
-            hp = exp(
-                graph_edit(ui, panel, g, HP, (hz / 20.0).log10() / 2.0),
-                20.0,
-                2000.0,
-            );
+            hp = exp(panel.edit(g, HP, (hz / 20.0).log10() / 2.0), 20.0, 2000.0);
         } else {
             active = Some(LP);
             lp = exp(
-                graph_edit(ui, panel, g, LP, (hz / 200.0).log10() / 2.0),
+                panel.edit(g, LP, (hz / 200.0).log10() / 2.0),
                 200.0,
                 20_000.0,
             );
@@ -535,5 +546,20 @@ pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
             },
             db(scope[3]),
         ));
+    }
+    if enabled {
+        let hit = plot
+            .response
+            .interact_pointer_pos()
+            .map(|p| usize::from((p.x - x(lp)).abs() < (p.x - x(hp)).abs()));
+        panel.graph_fields(
+            ui,
+            &plot,
+            [
+                (HP, egui::pos2(x(hp), rect.center().y)),
+                (LP, egui::pos2(x(lp), rect.center().y)),
+            ],
+            hit,
+        );
     }
 }

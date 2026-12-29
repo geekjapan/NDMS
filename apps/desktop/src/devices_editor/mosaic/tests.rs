@@ -1427,3 +1427,63 @@ fn voices_rail_changes_playback_without_editing_the_selected_zone() {
     assert_eq!(parameters(&reopened), parameters(&h.session));
     assert_eq!(rendered_pcm(reopened.document()), muted);
 }
+
+#[test]
+fn f2014_mosaic_types_release_and_velocity_curves_without_moving_zones() {
+    use crate::devices_editor::effect_panel::tests::{click, key};
+    use egui::{Key, Modifiers, PointerButton};
+    let mut h = Harness::new();
+    let original = h.session.document().manifest().clone();
+    let zones = h.zones();
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "Groups"));
+    for (slot, text, expected) in [(0, "-9 dB", 0.375), (1, "+50 hard", 0.75)] {
+        let at = h
+            .render()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 34. && r.fill == theme::color(theme::WELL) => {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .nth(slot)
+            .unwrap();
+        assert!(
+            h.frame(click(at, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+        h.frame(vec![]);
+        assert!(h.ctx.wants_keyboard_input());
+        h.frame(vec![Event::Text(text.into())]);
+        let edits = h.frame(key(Key::Enter, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..],[Command::SetDeviceParameter{value,..}] if (*value-expected).abs()<1e-6),
+            "{edits:?}"
+        );
+        h.session.apply_manual(h.session.stamp(), &edits).unwrap();
+    }
+    let after = h.session.document().manifest().clone();
+    assert_eq!(h.zones(), zones);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("typed.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    // Saving embeds the imported sample. Compare the decoded state and audio.
+    let values = |doc: &ProjectDocument| {
+        ndms_instruments::read_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+            .unwrap()
+    };
+    assert_eq!(values(&reopened), values(h.session.document()));
+    assert_eq!(rendered_pcm(&reopened), rendered_pcm(h.session.document()));
+    for _ in 0..2 {
+        h.session.undo(h.session.stamp()).unwrap();
+    }
+    assert_eq!(h.session.document().manifest(), &original);
+    for _ in 0..2 {
+        h.session.redo(h.session.stamp()).unwrap();
+    }
+    assert_eq!(h.session.document().manifest(), &after);
+}

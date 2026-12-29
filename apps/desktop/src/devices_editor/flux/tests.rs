@@ -311,3 +311,47 @@ fn vector_pad_records_both_axes_during_the_drag_and_undo_removes_the_take() {
     session.undo(session.stamp()).unwrap();
     assert!(session.document().manifest()["tracks"][0]["automation"].is_null());
 }
+
+#[test]
+fn f2014_flux_vector_types_xy_and_resets_in_one_step() {
+    use crate::devices_editor::effect_panel::tests::{click, key};
+    use egui::{Key, PointerButton};
+    let mut h = Harness::new();
+    let initial = h.vector();
+    let at = pad(&h.frame(vec![]).0).center();
+    assert!(
+        h.frame(click(at, PointerButton::Primary, Modifiers::ALT))
+            .1
+            .is_empty()
+    );
+    for (text, index, expected, end) in [("86%", 0, 0.86, Key::Tab), ("13%", 1, 0.13, Key::Enter)] {
+        h.frame(vec![]);
+        assert!(h.ctx.wants_keyboard_input());
+        h.frame(vec![Event::Text(text.into())]);
+        let edits = h.frame(key(end, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..],[Command::SetDeviceParameter{index:i,value,..}] if *i==index && (*value-expected).abs()<1e-6),
+            "{edits:?}"
+        );
+        h.apply(&edits);
+    }
+    assert_eq!(h.vector(), [0.86, 0.13]);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("typed.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["instrument"],
+        h.session.document().manifest()["tracks"][0]["instrument"]
+    );
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.vector(), [0.86, initial[1]]);
+    h.session.redo(h.session.stamp()).unwrap();
+    let reset = editor::text_position(&h.frame(vec![]).0.shapes, "Reset vector");
+    let edits = h.click(reset).1;
+    assert_eq!(edits.len(), 2);
+    h.apply(&edits);
+    assert_eq!(h.vector(), initial);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.vector(), [0.86, 0.13]);
+}

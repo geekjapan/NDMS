@@ -13,10 +13,11 @@ use serde_json::Value;
 use super::{Card, Chain, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
+pub(super) mod focus;
 pub(super) mod graph_entry;
 pub(super) mod numbers;
 pub(super) mod units;
-use numbers::Numbers;
+use focus::Scope;
 use units::Quantity;
 
 type CvControl = (usize, egui::Rect);
@@ -128,7 +129,7 @@ impl Parameter {
         &self,
         ui: &mut Ui,
         automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
-        numbers: &Numbers,
+        numbers: &Scope,
         changed: impl FnOnce(usize, f64),
     ) {
         let label = if self.unit.is_empty() {
@@ -259,18 +260,12 @@ pub(super) fn parameter_groups(
     automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
     mut changed: impl FnMut(usize, f64),
 ) {
+    let numbers = automation.map_or_else(
+        || Scope::local(ui),
+        |(card, chain, _)| Scope::new(ui, card.id, chain.session.stamp()),
+    );
     for (group, items) in params.chunks(12).enumerate() {
         let mut draw = |ui: &mut Ui| {
-            let order = items
-                .iter()
-                .filter(|p| matches!(p.control, Control::Physical(..)))
-                .map(|p| p.index)
-                .collect();
-            let numbers = Numbers::new(
-                ui,
-                automation.map(|(_, chain, _)| chain.session.stamp()),
-                order,
-            );
             for param in items {
                 param.show(ui, automation, &numbers, &mut changed);
             }
@@ -311,21 +306,24 @@ pub(super) fn instrument_control(
         return;
     }
     cv_control(ui, response, index);
-    let Some(kind) = super::instrument_control_kind(card.value) else {
-        return;
-    };
-    let Some(name) = ndms_instruments::named_automation_parameter(kind, index) else {
-        return;
-    };
-    let Some(default) = ndms_instruments::REGISTRATIONS
+    if let Some((control, name)) = instrument_automation(card, chain, index) {
+        control.named(ui, response, name);
+    }
+}
+
+fn instrument_automation<'a>(
+    card: Card<'_>,
+    chain: Chain<'a>,
+    index: usize,
+) -> Option<(crate::control_automation::Control<'a>, &'static str)> {
+    let kind = super::instrument_control_kind(card.value)?;
+    let name = ndms_instruments::named_automation_parameter(kind, index)?;
+    let default = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|entry| entry.kind == kind)
         .and_then(|entry| entry.parameters.get(index))
-        .map(|parameter| f64::from(parameter.default))
-    else {
-        return;
-    };
-    crate::control_automation::Control {
+        .map(|parameter| f64::from(parameter.default))?;
+    let control = crate::control_automation::Control {
         session: chain.session,
         track: Some(chain.track),
         key: AutomationLaneKey(2, -1, index as i64),
@@ -338,8 +336,8 @@ pub(super) fn instrument_control(
             index,
             value: default,
         },
-    }
-    .named(ui, response, name);
+    };
+    Some((control, name))
 }
 
 pub(super) fn show_control_automation(
@@ -434,6 +432,10 @@ pub(super) fn parameters(
                     _ => "",
                 },
                 control: match (kind, index) {
+                    (8, 16) if params[18].as_f64().is_some_and(|v| v >= 0.5) => Control::Physical(
+                        Quantity::Choices(&units::WOW_SYNC_NAMES),
+                        f64::from(p.default),
+                    ),
                     (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
                     (4, 5..=8 | 11 | 15) | (15, 5) => Control::Toggle,
                     (4, 9) => Control::Choice(&["L/R", "M/S"]),
@@ -443,7 +445,7 @@ pub(super) fn parameters(
                     (12, 8 | 11 | 12) | (18, 2 | 7) | (30, 5 | 7 | 8 | 14 | 20 | 25 | 30 | 33) => {
                         Control::Toggle
                     }
-                    _ => Quantity::effect(kind, index, 48_000.0)
+                    _ => Quantity::effect(kind, index, units::CRUSH_DEFAULT_RATE)
                         .map_or(Control::Number { integral: false }, |unit| {
                             Control::Physical(unit, f64::from(p.default))
                         }),

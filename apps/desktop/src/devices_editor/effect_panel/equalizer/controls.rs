@@ -319,6 +319,10 @@ fn number(
     format: (usize, &str),
     speed: f64,
 ) {
+    let before = panel.commands.len();
+    let scope =
+        crate::devices_editor::parameters::focus::Scope::new(ui, panel.card.id, panel.stamp);
+    let nav = scope.before_number(ui, ui.id().with(("eq-number", index)));
     let id = ui.id().with(("eq-number-preview", index));
     let info = &panel.info[index];
     let stored = ui.data(|data| data.get_temp::<(Stamp, f64)>(id));
@@ -332,9 +336,30 @@ fn number(
         .fixed_decimals(format.0)
         .prefix(format!("{name} "))
         .suffix(format.1)
+        .custom_parser(|s| {
+            (s != format!("{:.*}", format.0, value))
+                .then(|| {
+                    crate::mixer::parse_parameter_quantity(s, &format.1.trim().to_ascii_lowercase())
+                })
+                .flatten()
+        })
         .update_while_editing(false);
     let response = ui.add(drag);
     cv_control(ui, &response, index);
+    if !stale
+        && let Some((value, released)) = crate::mixer::pointer_touch(ui, &response, preview, value)
+    {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            panel.stamp,
+            ndms_session::Command::SetDeviceParameter {
+                device: panel.card.id,
+                index,
+                value,
+            },
+            released,
+        );
+    }
     if stale {
         response.surrender_focus();
         if !response.is_pointer_button_down_on() {
@@ -351,4 +376,7 @@ fn number(
             panel.set(index, preview);
         }
     }
+    scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
+        format!("{:.*}", format.0, value)
+    });
 }

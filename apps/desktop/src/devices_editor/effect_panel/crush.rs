@@ -128,7 +128,7 @@ fn quantiser(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     } as f32;
     wave(ui, plot.rect.shrink(4.0), &settings, 100.0, 0.8, levels);
     let center = plot.rect.center();
-    panel.graph_fields(ui, &plot, [(BITS, center), (RATE, center)], Some(0));
+    panel.handle_fields(ui, &plot, [(BITS, center), (RATE, center)], Some(0), 2);
     ui.label(format!(
         "{:.1} bit · {:.0} Hz · {:.1} samples/hold",
         settings.bits,
@@ -405,12 +405,12 @@ mod tests {
                 graph.center().y,
             )
         };
-        let nyquist = 0.5 * 500.0 * 46.08_f64.powf(0.35);
+        let nyquist = 0.5 * 500.0 * 42.336_f64.powf(0.35);
         let edits = drag(&ctx, &song, at(nyquist), at(2_000.0));
         assert!(
             matches!(&edits[..], [
             Command::SetDeviceParameter { index: RATE, value, .. }
-        ] if (*value - 8.0_f64.ln() / 46.08_f64.ln()).abs() < 1e-5),
+        ] if (*value - 8.0_f64.ln() / 42.336_f64.ln()).abs() < 1e-5),
             "{edits:?}"
         );
         let filter = 200.0 * 100.0_f64.powf(0.85);

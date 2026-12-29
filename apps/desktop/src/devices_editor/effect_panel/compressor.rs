@@ -72,7 +72,7 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
     let rect = plot.rect.shrink(4.0);
     let mut threshold = panel.value(0);
     let mut ratio = panel.value(1);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let delta = g.at - g.start;
         threshold = panel.edit(g, 0, threshold + 60.0 * f64::from(delta.x / rect.width()));
         ratio = panel.edit(g, 1, ratio * (-f64::from(delta.y) / 40.0).exp2());
@@ -115,6 +115,7 @@ fn curve(ui: &mut Ui, panel: &mut Panel<'_>) {
     ui.label(format!(
         "{threshold:.1} dB · {ratio:.1}∶1 · knee {knee:.1} dB"
     ));
+    panel.pad_fields(ui, &plot, [0, 1]);
 }
 
 fn gain_history(ui: &mut Ui, history: &[f32], height: f32) {
@@ -199,13 +200,13 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
     let y = |db: f64| egui::lerp(rect.y_range(), (-db / 90.0).clamp(0.0, 1.0) as f32);
     let mut cutoffs = [panel.value(13), panel.value(14)];
     let mut q = panel.value(18);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let near =
             usize::from((g.start.x - x(cutoffs[1])).abs() < (g.start.x - x(cutoffs[0])).abs());
         let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
         cutoffs[near] = panel.edit(g, 13 + near, hz);
         let dy = g.start.y - g.at.y;
-        if !g.reset && dy.abs() > 3.0 {
+        if g.reset || dy.abs() > 3.0 {
             q = panel.edit(g, 18, q * (f64::from(dy) / 50.0).exp2());
         }
     }
@@ -249,6 +250,21 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
         p.circle_filled(egui::pos2(x(cutoff), y(-9.0)), 4.0, AMBER);
     }
     ui.label(format!("HP {hp:.0} · LP {lp:.0} Hz · Q {q:.2}"));
+    let [low, high] = cutoffs.map(|freq| egui::pos2(x(freq), y(-9.)));
+    let hit = ui.input(|i| i.pointer.interact_pos()).map(|p| {
+        if (p.x - high.x).abs() < (p.x - low.x).abs() {
+            2
+        } else {
+            0
+        }
+    });
+    panel.handle_fields(
+        ui,
+        &plot,
+        [(13, low), (18, low), (14, high), (18, high)],
+        hit,
+        2,
+    );
 }
 
 #[test]

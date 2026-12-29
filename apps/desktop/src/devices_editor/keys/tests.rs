@@ -330,3 +330,37 @@ fn only_tremolo_expands_between_the_fixed_fx_sections() {
     assert!((large.1 - small.1 - 220.0).abs() < 1.0);
     assert!((large.2 - small.2 - 220.0).abs() < 1.0);
 }
+
+#[test]
+fn f2014_pickup_types_signed_symmetry_and_distance() {
+    use crate::devices_editor::effect_panel::tests::{click, key};
+    let mut ui = Harness::new("keys/Bark Lead");
+    let at = bounds(&ui.frame(vec![]).0, HEIGHT).center();
+    let before = values(&ui.session);
+    assert!(
+        ui.frame(click(at, PointerButton::Primary, Modifiers::ALT))
+            .1
+            .is_empty()
+    );
+    for (id, text, value, end) in [
+        ("sym", "−50%", 0.25, egui::Key::Tab),
+        ("dist", "63%", 0.63, egui::Key::Enter),
+    ] {
+        ui.frame(vec![]);
+        assert!(ui.ctx.wants_keyboard_input());
+        ui.frame(vec![Event::Text(text.into())]);
+        let edits = ui.frame(key(end, Modifiers::NONE)).1;
+        assert_eq!(edits.len(), 1);
+        ui.apply(&edits);
+        assert!((values(&ui.session)[index(id)] - value).abs() < 1e-6);
+    }
+    let edited = values(&ui.session);
+    for _ in 0..2 {
+        ui.session.undo(ui.session.stamp()).unwrap();
+    }
+    assert_eq!(values(&ui.session), before);
+    for _ in 0..2 {
+        ui.session.redo(ui.session.stamp()).unwrap();
+    }
+    assert_eq!(values(&ui.session), edited);
+}
