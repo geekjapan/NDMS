@@ -2581,6 +2581,11 @@ impl Desktop {
             self.revision_changed(ctx);
         }
         let can_play = self.play_ready();
+        if let Some(workspace) = &mut self.workspace {
+            // A script run takes this with its project snapshot and renders at it.
+            let rate = self.playback.active_render_sample_rate();
+            workspace.session.set_render_sample_rate(rate);
+        }
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
         };

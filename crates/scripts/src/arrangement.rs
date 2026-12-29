@@ -913,7 +913,12 @@ impl Arrangement {
         if end > MAX_BEAT {
             return Err("consolidation range exceeds the beat limit");
         }
+        enum Planned {
+            Midi(consolidation::Plan),
+            Audio(Vec<Clip>),
+        }
         let mut plans = Vec::new();
+        let mut renders_audio = false;
         let clip_count: usize = self.tracks.values().map(|track| track.clips.len()).sum();
         let mut resulting_count = clip_count;
         for track_id in track_ids
@@ -921,11 +926,20 @@ impl Arrangement {
             .copied()
             .collect::<std::collections::BTreeSet<_>>()
         {
-            let track = self.tracks.get(&track_id).ok_or("unknown trackId")?;
-            if !track.instrument {
-                return Err("script consolidation requires instrument tracks");
-            }
+            // Nota skips ids of anything but instrument and audio tracks (ClipRangeOps.cpp:679-685).
+            let Some(track) = self.tracks.get(&track_id).filter(|track| track.launchable) else {
+                continue;
+            };
             track.require_all_clips()?;
+            if !track.instrument {
+                if let Some(clips) = self.consolidated_audio(track, [start, end])? {
+                    resulting_count =
+                        resulting_count - (track.clip_count - track.midi_count) + clips.len();
+                    renders_audio = true;
+                    plans.push((track_id, Planned::Audio(clips)));
+                }
+                continue;
+            }
             let Some(plan) = consolidation::plan(&track.clips[..track.midi_count], start, end)?
             else {
                 continue;
@@ -937,7 +951,7 @@ impl Arrangement {
                     .iter()
                     .map(|(_, pieces)| pieces.len())
                     .sum::<usize>();
-            plans.push((track_id, plan));
+            plans.push((track_id, Planned::Midi(plan)));
         }
 
         if resulting_count > clip_count.max(MAX_CLIPS) {
@@ -946,12 +960,21 @@ impl Arrangement {
         let mut placed = Vec::with_capacity(plans.len());
         for (track_id, plan) in plans {
             let track = self.tracks.get_mut(&track_id).expect("planned clip track");
-            for (index, pieces) in plan.replacements.into_iter().rev() {
-                track.midi_count = track.midi_count - 1 + pieces.len();
-                track.clip_count = track.clip_count - 1 + pieces.len();
-                track.clips.splice(index..=index, pieces);
-            }
-            let clip_index = track.insert_midi(plan.merged)?;
+            let clip_index = match plan {
+                Planned::Midi(plan) => {
+                    for (index, pieces) in plan.replacements.into_iter().rev() {
+                        track.midi_count = track.midi_count - 1 + pieces.len();
+                        track.clip_count = track.clip_count - 1 + pieces.len();
+                        track.clips.splice(index..=index, pieces);
+                    }
+                    track.insert_midi(plan.merged)?
+                }
+                Planned::Audio(clips) => {
+                    track.clips.splice(track.midi_count.., clips);
+                    track.clip_count = track.clips.len();
+                    track.clip_count - 1
+                }
+            };
             placed.push((
                 track.order,
                 json!({"trackId": track_id, "clipIndex": clip_index}),
@@ -961,9 +984,10 @@ impl Arrangement {
             return Ok(EditResult::Unchanged(json!([])));
         }
         placed.sort_by_key(|(order, _)| *order);
-        Ok(EditResult::Value(Value::Array(
-            placed.into_iter().map(|(_, item)| item).collect(),
-        )))
+        Ok(EditResult::Consolidated {
+            placed: placed.into_iter().map(|(_, item)| item).collect(),
+            renders_audio,
+        })
     }
 
     fn edit_arrangement_notes(
@@ -1049,6 +1073,10 @@ pub(crate) enum EditResult {
     )]
     ClipMoved(ClipMove),
     ArrangementClipCopy(f64),
+    Consolidated {
+        placed: Value,
+        renders_audio: bool,
+    },
     CaptureScene {
         at: usize,
         active: BTreeMap<u32, usize>,
@@ -1062,6 +1090,7 @@ impl EditResult {
             Self::Value(value) => (true, Some(value)),
             Self::Unchanged(value) => (false, Some(value)),
             Self::ArrangementClipCopy(_) => (true, Some(json!(true))),
+            Self::Consolidated { placed, .. } => (true, Some(placed)),
             Self::CaptureScene { at, .. } => (true, Some(json!(at))),
         }
     }

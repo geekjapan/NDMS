@@ -503,12 +503,10 @@ fn unsupported_and_stale_clip_edits_leave_project_untouched() {
         "nota.set_session_slot_length({trackId,scene:0,lengthBeats:1e9})",
         "nota.consolidate_clips({trackIds:[trackId],startBeat:1,endBeat:3})",
         "nota.consolidate_clips({trackIds:[trackId],startBeat:5,endBeat:7})",
-        "nota.consolidate_clips({trackIds:[audioId],startBeat:0,endBeat:4})",
     ] {
         let source = format!(
             r#"tool({{run(){{
-            const [track,audio] = nota.get_overview().tracks;
-            const trackId=track.id, audioId=audio.id;
+            const trackId=nota.get_overview().tracks[0].id;
             nota.add_session_midi_clip({{trackId,scene:1}});
             try {{ {refusal}; }} catch (_) {{}}
         }}}})"#

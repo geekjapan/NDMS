@@ -1282,6 +1282,7 @@ impl ScriptHost {
         let mut mosaic_destination = None;
         let mut multisample_presets = None;
         let mut sample_frames = 0;
+        let mut renders_audio = false;
         let direct_change = matches!(run.request.mode, RunMode::Run)
             && matches!(
                 output.declaration.as_ref().map(|tool| tool.can),
@@ -1819,6 +1820,13 @@ impl ScriptHost {
                             })
                         }
                         arrangement::EditResult::CaptureScene { at, active } => {
+                        arrangement::EditResult::Consolidated {
+                            renders_audio: renders,
+                            ..
+                        } => {
+                            renders_audio |= renders;
+                            None
+                        }
                             let active = active
                                 .into_iter()
                                 .map(|(track, scene)| {
@@ -1838,17 +1846,27 @@ impl ScriptHost {
                 } else {
                     None
                 };
-                commands.push(match staged_command {
+                let mut command = match staged_command {
                     Some(command) => command,
                     None => edit.command(&ids)?,
-                });
+                };
+                if let Command::ConsolidateClips { sample_rate, .. } = &mut command
+                    && let Some(source) = &run.command_source
+                {
+                    *sample_rate = source.render_sample_rate();
+                }
+                commands.push(command);
             }
             if commands.len() > MAX_EDITS {
                 return Err(ScriptError::Input("too many staged commands"));
             }
         }
         // Verifying backing WAVs and serializing rack state must stay off the UI thread.
-        let prepared = if staged_kit_pads == 0 && sample_frames == 0 && !loaded_mosaic_preset {
+        let prepared = if staged_kit_pads == 0
+            && sample_frames == 0
+            && !loaded_mosaic_preset
+            && !renders_audio
+        {
             None
         } else {
             check()?;

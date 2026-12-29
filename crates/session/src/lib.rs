@@ -118,6 +118,7 @@ pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
 pub use ndms_plugins::PluginId;
 pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
+pub use ndms_transport::TempoMap;
 pub use program_authoring::{ScriptAsset, ScriptAssetKind, custom_rack_slots};
 pub use properties::Section;
 pub use rack_edit::hosted::{
@@ -304,6 +305,7 @@ pub struct ProjectSession {
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
+    render_sample_rate: Option<u32>,
     kept_device_automation_at: Option<Stamp>,
     device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
@@ -613,6 +615,7 @@ impl ProjectSession {
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
             last_controller_edit: None,
+            render_sample_rate: None,
             kept_device_automation_at: None,
             device_transfer_at: None,
             velocity_wheel: None,
@@ -1067,9 +1070,15 @@ impl ProjectSession {
             stamp: self.stamp,
             manual_automation: self.manual_automation.clone(),
         }
+            render_sample_rate: self.render_sample_rate,
     }
 
     /// Capture a stamp-bound snapshot to render the consolidation on a worker.
+    /// The rate of the running audio device, at which a worker renders new audio.
+    pub fn set_render_sample_rate(&mut self, rate: Option<u32>) {
+        self.render_sample_rate = rate;
+    }
+
     pub fn prepare_consolidation(
         &self,
         tracks: Vec<TrackId>,
@@ -1462,9 +1471,14 @@ pub struct CommandSnapshot {
     stamp: Stamp,
     manual_automation: std::collections::HashSet<ManualTarget>,
 }
+    render_sample_rate: Option<u32>,
 
 impl CommandSnapshot {
     pub fn preview(self, commands: &[Command]) -> Result<EditPreview, SessionError> {
+    pub fn render_sample_rate(&self) -> u32 {
+        self.render_sample_rate.unwrap_or(48_000)
+    }
+
         self.current
             .preview_commands(self.stamp, commands, &self.manual_automation)
     }

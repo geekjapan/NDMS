@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, ProjectSession, SessionAudioDuration};
+use ndms_session::{Command, ProjectSession, SessionAudioDuration, TempoMap};
 use serde_json::{Value, json};
 
 use super::{Arrangement, Clip, ClipTrack, MAX_CONTROLLER_POINTS, MAX_NOTES, items};
@@ -40,9 +40,69 @@ fn projection(fields: Value) -> Option<ProjectSession> {
 }
 
 impl Arrangement {
-    fn clock(&self) -> Option<ProjectSession> {
+    fn tempo(&self) -> Option<TempoMap> {
         let lanes = self.tempo_lanes.as_ref()?;
-        projection(json!({"transport":{"bpm":self.bpm?},"master":{"automation":lanes}}))
+        projection(json!({"transport":{"bpm":self.bpm?},"master":{"automation":lanes}}))?
+            .playback_tempo()
+            .ok()
+    }
+
+    /// The clips of an audio track after the owner renders `bounds` into one clip, which is
+    /// the last one, or None when the range holds no clip (ClipRangeOps.cpp:603-705).
+    pub(super) fn consolidated_audio(
+        &self,
+        track: &ClipTrack,
+        bounds: [f64; 2],
+    ) -> Result<Option<Vec<Clip>>, &'static str> {
+        const UNKNOWN: &str = "audio consolidation needs clip lengths that this snapshot lacks";
+        let tempo = self.tempo();
+        let seconds = |from: f64, to: f64| {
+            let tempo = tempo.as_ref()?;
+            Some(tempo.seconds_at(to) - tempo.seconds_at(from))
+        };
+        let mut sources = Vec::new();
+        let mut clips = Vec::new();
+        for clip in &track.clips[track.midi_count..] {
+            let end = if clip.start_beat >= bounds[1] - EDGE && !clip.keeps_timing {
+                None
+            } else {
+                let end = clip.end(clip.start_beat, tempo.as_ref()).ok_or(UNKNOWN)?;
+                (end > bounds[0] + EDGE).then_some(end)
+            };
+            let Some(end) = end else {
+                clips.push(clip.clone());
+                continue;
+            };
+            clips.extend(carve(clip, end, bounds, seconds).ok_or(UNKNOWN)?);
+            sources.push(clip);
+        }
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        sources.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+        // One warped source makes the result follow the tempo.
+        let mut warped = false;
+        for source in sources.iter().filter(|source| source.active) {
+            let duration = source.audio_duration.ok_or(UNKNOWN)?;
+            warped |= matches!(duration, SessionAudioDuration::Beats(_));
+        }
+        let length = bounds[1] - bounds[0];
+        let mut merged = Clip::midi(bounds[0], length);
+        merged.is_midi = false;
+        merged.length_beats = warped.then_some(length);
+        merged.audio_duration = Some(if warped {
+            SessionAudioDuration::Beats(length)
+        } else {
+            SessionAudioDuration::Seconds(seconds(bounds[0], bounds[1]).ok_or(UNKNOWN)?)
+        });
+        // The owner renders the sample, so a slot cannot copy this clip yet.
+        merged.slot_fields = None;
+        merged.notes = None;
+        merged.controllers = None;
+        let name = sources.iter().find(|source| !source.name.is_empty());
+        merged.name = name.map(|source| source.name.clone()).unwrap_or_default();
+        clips.push(merged);
+        Ok(Some(clips))
     }
 
     /// The owner computes the source region. The snapshot keeps the span for later moves.
@@ -53,7 +113,7 @@ impl Arrangement {
         start: f64,
         length: f64,
     ) -> Result<(), &'static str> {
-        let tempo = self.clock().and_then(|clock| clock.playback_tempo().ok());
+        let tempo = self.tempo();
         let clip = self.clip_mut(track_id, index)?;
         let delta = start - clip.start_beat;
         if let Some(region) = &mut clip.loop_region {
@@ -82,25 +142,8 @@ impl Arrangement {
         index: usize,
         start: f64,
     ) -> Result<ClipMove, &'static str> {
-        let tempo = self.clock().and_then(|clock| clock.playback_tempo().ok());
-        let ends = |clip: &Clip, start: f64| {
-            let length = if clip.is_midi {
-                clip.length_beats?
-            } else if let Some(region) = clip.loop_region {
-                region.duration.or(clip.length_beats)?
-            } else if clip.keeps_timing {
-                return None;
-            } else {
-                match clip.audio_duration? {
-                    SessionAudioDuration::Beats(beats) => beats,
-                    SessionAudioDuration::Seconds(seconds) => {
-                        let tempo = tempo.as_ref()?;
-                        tempo.beat_at_seconds(tempo.seconds_at(start) + seconds) - start
-                    }
-                }
-            };
-            length.is_finite().then_some(start + length)
-        };
+        let tempo = self.tempo();
+        let ends = |clip: &Clip, start: f64| clip.end(start, tempo.as_ref());
         let track = self.tracks.get_mut(&track_id).ok_or("unknown trackId")?;
         track.require_known_clips()?;
         let clip = track
@@ -155,6 +198,28 @@ impl Arrangement {
             track.midi_count = count;
         }
         Ok(moved)
+    }
+}
+
+impl Clip {
+    /// Where the clip ends when it starts at `start`, or None when the snapshot cannot tell.
+    fn end(&self, start: f64, tempo: Option<&TempoMap>) -> Option<f64> {
+        let length = if self.is_midi {
+            self.length_beats?
+        } else if let Some(region) = self.loop_region {
+            region.duration.or(self.length_beats)?
+        } else if self.keeps_timing {
+            return None;
+        } else {
+            match self.audio_duration? {
+                SessionAudioDuration::Beats(beats) => beats,
+                SessionAudioDuration::Seconds(seconds) => {
+                    let tempo = tempo?;
+                    tempo.beat_at_seconds(tempo.seconds_at(start) + seconds) - start
+                }
+            }
+        };
+        length.is_finite().then_some(start + length)
     }
 }
 

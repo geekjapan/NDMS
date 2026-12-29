@@ -2948,7 +2948,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     if name == "consolidate_clips" {
         tool["description"] =
-            "Consolidate MIDI clips, including loops and controller curves, within a beat range. Keep the parts outside it."
+            "Consolidate the MIDI and audio clips of each track within a beat range into one clip per track. Keep the parts outside it. Audio tracks need a local tool run, which renders the new recording."
                 .into();
     }
     if name == "get_rhythm" {
