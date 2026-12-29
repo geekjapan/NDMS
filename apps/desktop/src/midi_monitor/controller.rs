@@ -482,6 +482,18 @@ impl Controller {
                     Some(LearnTarget::Device(target)) => target.midi_parameter(),
                     _ => None,
                 },
+                mapped: self
+                    .preferences
+                    .bindings
+                    .iter()
+                    .filter(|binding| {
+                        self.learn_armed.is_some()
+                            && binding.visible(self.preferences.source.as_ref(), Some(session))
+                    })
+                    .filter_map(|binding| {
+                        Some((binding.midi_parameter()?, binding.source_label()?))
+                    })
+                    .collect(),
                 error: self.learn_error,
             });
         card_learn::prepare(ctx, state);
@@ -502,7 +514,19 @@ impl Controller {
             self.arm(None);
         } else if enabled && !self.profile_learning() && self.learn_input_available() {
             match intent {
-                card_learn::Intent::Toggle => self.arm(Some(LearnOrigin::Local)),
+                card_learn::Intent::Toggle => {
+                    self.pending = None;
+                    self.learn_error = None;
+                    self.arm(Some(LearnOrigin::Local));
+                }
+                card_learn::Intent::Cancel if state.armed => {
+                    if let Some(LearnTarget::Device(target)) = &self.pending
+                        && state.pending.is_some()
+                        && state.pending == target.midi_parameter()
+                    {
+                        self.pending = None;
+                    }
+                }
                 card_learn::Intent::Pick(track, device, index) if state.armed => {
                     if let Some(target) = device::Target::for_midi(session, track, device, index) {
                         self.learn_target(LearnTarget::Device(target));

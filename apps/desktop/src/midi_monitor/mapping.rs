@@ -438,6 +438,16 @@ impl MappingRange {
 }
 
 impl Binding {
+    pub(super) fn midi_parameter(&self) -> Option<(DeviceId, usize)> {
+        match &self.scope {
+            Scope::Device {
+                target: Some(target),
+                ..
+            } => target.midi_parameter(),
+            _ => None,
+        }
+    }
+
     fn source(&self) -> Option<Source<'_>> {
         match (&self.port, self.control, self.gamepad) {
             (Some(port), Some(control), None) if control.is_valid() => {
