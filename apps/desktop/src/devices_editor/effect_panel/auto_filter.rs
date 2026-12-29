@@ -402,6 +402,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
             resonance: panel.value(1),
         };
         let rect = plot.rect.shrink(4.0);
+        let held = plot.drag(ui).is_some();
         if let Some(g) = plot.drag(ui) {
             let delta = g.at - g.start;
             base.cutoff = panel.edit(g, 0, base.cutoff + f64::from(delta.x / rect.width()));
@@ -500,9 +501,14 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         p.vline(
             handle.x,
             rect.y_range(),
-            Stroke::new(1.0, role("Accent").gamma_multiply_u8(0x55)),
+            Stroke::new(
+                1.0,
+                role("Accent").gamma_multiply_u8(if held { 0x90 } else { 0x55 }),
+            ),
         );
-        p.circle_filled(handle, 4.0, role("AccentBright"));
+        let ring = role("AccentBright");
+        let fill = if held { ring } else { role("BgSunken") };
+        p.circle(handle, 4.0, fill, Stroke::new(1.5, ring));
 
         if let Some(hover) = ui
             .input(|i| i.pointer.hover_pos())
