@@ -173,9 +173,57 @@ impl Drop for Worker {
     }
 }
 
+const INDEX_BATCH: usize = 128;
+type Entries = BTreeMap<PathBuf, Indexed>;
+
+struct Ranking {
+    path: PathBuf,
+    cancel: Arc<Cancellation>,
+    receive: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+impl Drop for Ranking {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn rank(entries: &Entries, path: &Path, cancel: &Cancellation) -> Option<Vec<PathBuf>> {
+    let id = path.to_str()?;
+    let reference = entries.get(path)?;
+    let kind = |kind| match kind {
+        SampleKind::Loop => ndms_analysis::SampleKind::Loop,
+        SampleKind::OneShot => ndms_analysis::SampleKind::OneShot,
+        SampleKind::Unknown => ndms_analysis::SampleKind::Unknown,
+    };
+    let candidates = entries
+        .iter()
+        .take_while(|_| !cancel.is_cancelled())
+        .filter_map(|(p, item)| {
+            Some(Candidate {
+                id: p.to_str()?,
+                kind: kind(item.facts.kind),
+                timbre: item.timbre,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut job = Job {
+        cancellation: cancel,
+        progress: &mut |_| {},
+    };
+    let anchor = Candidate {
+        id,
+        kind: kind(reference.facts.kind),
+        timbre: reference.timbre,
+    };
+    let matches = ndms_analysis::rank_similar(anchor, &candidates, 50, &mut job).ok()?;
+    Some(matches.into_iter().map(|m| PathBuf::from(m.id)).collect())
+}
+
 #[derive(Default)]
 pub(super) struct Index {
-    entries: BTreeMap<PathBuf, Indexed>,
+    entries: Arc<Entries>,
+    ranking: Option<Ranking>,
     worker: Option<Worker>,
     refresh: Option<Vec<PathBuf>>,
     priority: Vec<PathBuf>,
@@ -205,13 +253,29 @@ impl Index {
     pub(super) fn reset(&mut self, roots: Vec<PathBuf>) {
         self.worker = None;
         self.refresh = Some(roots);
-        self.entries.clear();
+        self.entries = Arc::default();
+        self.ranking = None;
         self.similar = None;
         self.error = None;
         self.skipped = 0;
     }
 
     pub(super) fn pump(&mut self, ctx: &Context, library: &[Entry], state: Option<&Path>) {
+        if let Some(pending) = &self.ranking {
+            match pending.receive.try_recv() {
+                Ok(rows) => {
+                    self.similar = Some((pending.path.clone(), rows));
+                    self.ranking = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(30))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ranking = None;
+                    self.error = Some("Similar sound search stopped.");
+                }
+            }
+        }
         if let Some(roots) = self.refresh.take() {
             let mut paths: Vec<_> = library
                 .iter()
@@ -224,7 +288,7 @@ impl Index {
                 self.priority.clear();
             }
             let cache = state.map(|root| root.join("sample-index-v1.json"));
-            let (send, receive) = mpsc::sync_channel(128);
+            let (send, receive) = mpsc::sync_channel(INDEX_BATCH);
             let cancel = Arc::new(Cancellation::default());
             let token = cancel.clone();
             let (request, requested) = mpsc::channel();
@@ -248,11 +312,8 @@ impl Index {
             let Some(worker) = &self.worker else { return };
             match worker.receive.try_recv() {
                 Ok(Update::File(path, Some(item))) => {
-                    let anchor = self
-                        .similar
-                        .as_ref()
-                        .is_some_and(|(anchor, _)| *anchor == path);
-                    self.entries.insert(path, item);
+                    let anchor = self.ranking.is_none() && self.similar_anchor() == Some(&path);
+                    Arc::make_mut(&mut self.entries).insert(path, item);
                     if anchor && let Some((path, _)) = self.similar.take() {
                         self.find_similar(path);
                     }
@@ -260,8 +321,9 @@ impl Index {
                 Ok(Update::File(_, None)) => self.skipped += 1,
                 Ok(Update::Finished(saved)) => {
                     self.worker = None;
-                    if let Some((path, _)) = self.similar.take() {
+                    if let Some(path) = self.similar_anchor().map(Path::to_owned) {
                         self.find_similar(path);
+                        ctx.request_repaint();
                     }
                     if !saved {
                         self.error = Some("Sample index could not be saved.");
@@ -283,7 +345,12 @@ impl Index {
         if let Some(error) = self.error {
             ui.label(theme::secondary(error).color(theme::WARNING));
         }
-        if let Some((path, rows)) = &self.similar
+        if let Some(pending) = &self.ranking {
+            ui.label(theme::secondary(format!(
+                "Finding sounds similar to {}…",
+                super::navigation::name(&pending.path)
+            )));
+        } else if let Some((path, rows)) = &self.similar
             && rows.is_empty()
         {
             if self.analysing() {
@@ -314,15 +381,17 @@ impl Index {
     }
 
     pub(super) fn analysing(&self) -> bool {
-        self.worker.is_some() || self.refresh.is_some()
+        self.worker.is_some() || self.refresh.is_some() || self.ranking.is_some()
     }
 
     pub(super) fn clear_filters(&mut self) {
         self.filter = Filter::default();
+        self.ranking = None;
         self.similar = None;
     }
 
     pub(super) fn reveal(&mut self, file: Option<&Path>) {
+        self.ranking = None;
         self.similar = None;
         if file.is_some_and(|file| !self.accepts(file)) {
             self.filter = Filter::default();
@@ -341,7 +410,10 @@ impl Index {
     }
 
     pub(super) fn similar_anchor(&self) -> Option<&Path> {
-        self.similar.as_ref().map(|(path, _)| path.as_path())
+        self.ranking
+            .as_ref()
+            .map(|pending| pending.path.as_path())
+            .or_else(|| self.similar.as_ref().map(|(path, _)| path.as_path()))
     }
 
     pub(super) fn similar(&self) -> Option<&[PathBuf]> {
@@ -349,7 +421,8 @@ impl Index {
     }
 
     pub(super) fn find_similar(&mut self, path: PathBuf) {
-        let Some(reference) = self.entries.get(&path) else {
+        self.ranking = None;
+        if !self.entries.contains_key(&path) {
             if let Some(worker) = &self.worker {
                 let _ = worker.request.send(path.clone());
             } else if self.refresh.is_some() {
@@ -357,38 +430,35 @@ impl Index {
             }
             self.similar = Some((path, vec![]));
             return;
-        };
-        let Some(id) = path.to_str() else { return };
-        let kind = |kind| match kind {
-            SampleKind::Loop => ndms_analysis::SampleKind::Loop,
-            SampleKind::OneShot => ndms_analysis::SampleKind::OneShot,
-            SampleKind::Unknown => ndms_analysis::SampleKind::Unknown,
-        };
-        let candidates = self
-            .entries
-            .iter()
-            .filter_map(|(p, item)| {
-                Some(Candidate {
-                    id: p.to_str()?,
-                    kind: kind(item.facts.kind),
-                    timbre: item.timbre,
+        }
+        // A small in-memory library fits in a single index update. Larger searches
+        // sort on a snapshot and keep the previous result until the new one arrives.
+        if self.entries.len() <= INDEX_BATCH {
+            if let Some(rows) = rank(&self.entries, &path, &Cancellation::default()) {
+                self.similar = Some((path, rows));
+            }
+            return;
+        }
+        let entries = self.entries.clone();
+        let anchor = path.clone();
+        let cancel = Arc::new(Cancellation::default());
+        let token = cancel.clone();
+        let (send, receive) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("sample-similarity".into())
+            .spawn(move || {
+                if let Some(rows) = rank(&entries, &anchor, &token) {
+                    let _ = send.send(rows);
+                }
+            }) {
+            Ok(_) => {
+                self.ranking = Some(Ranking {
+                    path,
+                    cancel,
+                    receive,
                 })
-            })
-            .collect::<Vec<_>>();
-        let mut job = Job {
-            cancellation: &Cancellation::default(),
-            progress: &mut |_| {},
-        };
-        let anchor = Candidate {
-            id,
-            kind: kind(reference.facts.kind),
-            timbre: reference.timbre,
-        };
-        if let Ok(matches) = ndms_analysis::rank_similar(anchor, &candidates, 50, &mut job) {
-            self.similar = Some((
-                path,
-                matches.into_iter().map(|m| PathBuf::from(m.id)).collect(),
-            ));
+            }
+            Err(_) => self.error = Some("Could not start similar sound search."),
         }
     }
 
@@ -400,11 +470,12 @@ impl Index {
     ) -> bool {
         let before = self.filter;
         let mut changed = false;
-        if let Some((path, _)) = &self.similar
+        if let Some(path) = self.similar_anchor()
             && ui
                 .small_button(format!("Similar to {}  ×", super::navigation::name(path)))
                 .clicked()
         {
+            self.ranking = None;
             self.similar = None;
             changed = true;
         }
@@ -734,6 +805,55 @@ mod tests {
         assert!(browser.query.is_empty());
         assert!(!browser.index.filtered());
         assert!(browser.files_have_focus(&ctx));
+    }
+
+    #[test]
+    fn f1791_large_similar_search_keeps_the_last_request_and_can_be_cleared() {
+        let ctx = Context::default();
+        let mut entries = BTreeMap::new();
+        for kind in ["Hit", "Loop"] {
+            let facts = SampleFacts::classify(
+                Path::new(&format!("{kind}.wav")),
+                4.,
+                120.,
+                1.,
+                (-1, -1, 0.),
+            );
+            for n in 0..5_000 {
+                let path = PathBuf::from(format!("{kind}_{n}.wav"));
+                let timbre = Timbre::from_values([n as f32 / 5_000.; 16]).unwrap();
+                entries.insert(path, Indexed { facts, timbre });
+            }
+        }
+        let mut index = Index {
+            entries: entries.into(),
+            ..Default::default()
+        };
+        let hit = PathBuf::from("Hit_4.wav");
+        let loop_path = PathBuf::from("Loop_9.wav");
+        index.find_similar(hit.clone());
+        index.find_similar(loop_path.clone());
+        assert!(index.analysing());
+        let limit = Instant::now() + Duration::from_secs(5);
+        while index.analysing() {
+            index.pump(&ctx, &[], None);
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(index.similar_anchor(), Some(loop_path.as_path()));
+        let results = index.similar().unwrap();
+        assert_eq!(results.len(), 50);
+        assert!(
+            results
+                .iter()
+                .all(|p| p != &loop_path && p.to_str().unwrap().starts_with("Loop_"))
+        );
+        index.find_similar(hit);
+        assert_eq!(index.similar().unwrap().len(), 50);
+        index.clear_filters();
+        index.pump(&ctx, &[], None);
+        assert!(!index.analysing() && !index.filtered());
+        assert!(index.similar_anchor().is_none());
     }
 
     #[test]

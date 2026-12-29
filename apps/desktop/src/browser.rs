@@ -1951,6 +1951,7 @@ impl BrowserState {
                 self.index.reset(self.roots().cloned().collect());
             }
             self.index.find_similar(path);
+            ui.ctx().request_repaint();
             self.files.scroll_to_top = true;
             self.query.clear();
         }
