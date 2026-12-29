@@ -505,6 +505,8 @@ struct RollingTake {
     timing: Arc<RollingTiming>,
     bus_routes: Vec<ndms_recording::AudioInput>,
     pending_loop_mode: Option<(u64, bool)>,
+    /// The callback has reported playback, so a later silence means the transport stopped.
+    heard: bool,
 }
 
 impl Drop for RollingTake {
@@ -974,6 +976,7 @@ impl Capture {
                     timing,
                     bus_routes: Vec::new(),
                     pending_loop_mode: None,
+                    heard: false,
                 }),
             )
         } else {
@@ -2120,10 +2123,15 @@ impl Capture {
 
     pub(super) fn poll_rolling(&mut self, playback: &mut Playback) {
         self.accept_rolling_boundary();
-        let Some(rolling) = &self.rolling else { return };
+        let Some(rolling) = &mut self.rolling else {
+            return;
+        };
+        let playing = playback.arrangement_rolling_playing(&rolling.timing.plan);
+        rolling.heard |= playing == Some(true);
         if self.stop.is_none()
             && (rolling.timing.plan.clock.rolling_cancelled()
-                || !playback.arrangement_rolling_playing(&rolling.timing.plan))
+                || playing.is_none()
+                || playing == Some(false) && rolling.heard)
         {
             self.report.problem.get_or_insert_with(|| {
                 "Arrangement playback changed during recording. Recorded data was retained.".into()

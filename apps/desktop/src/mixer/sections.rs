@@ -77,7 +77,7 @@ impl Sections {
                 ui.painter().rect_stroke(
                     toggle.rect,
                     3.,
-                    Stroke::new(1., AMBER),
+                    Stroke::new(1., color(AMBER)),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -143,8 +143,11 @@ pub(super) fn send_bars(
             let Some(target) = returns[bus].filter(|target| target.id != track.id) else {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.spacing().slider_width, 12.), Sense::hover());
-                ui.painter()
-                    .hline(rect.x_range(), rect.center().y, Stroke::new(2., LINE));
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.center().y,
+                    Stroke::new(2., color(LINE)),
+                );
                 continue;
             };
             let gain = routing["sends"][bus].as_f64().unwrap_or(0.);

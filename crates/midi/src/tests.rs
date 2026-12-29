@@ -258,7 +258,9 @@ fn loop_wrap_does_not_run_the_indexed_controller_reset_pass() {
             .iter()
             .filter_map(|e| control_value(e.kind))
             .collect();
-        assert_eq!(controls, [(64, 0)]);
+        // RenderMidiAndSynth.cpp skips clipCtlEndResets while seamOffs_ is set, and the
+        // RenderBlockLoop.cpp wrap leaves the instrument's held controllers alone.
+        assert!(controls.is_empty(), "{controls:?}");
     }
 }
 

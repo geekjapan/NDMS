@@ -1077,7 +1077,7 @@ fn envelope_draw_and_line_are_staged_until_release_and_cancel_on_revision_change
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::Path(path)
-                if path.stroke.color == egui::epaint::ColorMode::Solid(AMBER)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(themed(AMBER))
                     && path.points.len() == 2 =>
             {
                 Some([path.points[0], path.points[1]])
@@ -1609,7 +1609,7 @@ fn envelope_path(output: &FullOutput) -> &[Pos2] {
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::Path(path)
-                if path.stroke.color == egui::epaint::ColorMode::Solid(AMBER)
+                if path.stroke.color == egui::epaint::ColorMode::Solid(themed(AMBER))
                     && path.points.len() >= 2 =>
             {
                 Some(path.points.as_slice())
@@ -1670,7 +1670,7 @@ fn envelope_menu_transforms_and_inserts_shapes_as_separate_undo_steps() {
     assert!(commands.is_empty());
     assert!(view.editor.clip_envelope_preview(session.stamp()).is_none());
     assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(SUBTLE)
+        &shape.shape, Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(themed(SUBTLE))
             && path.points.len() > 100
     )), "shape preview draws before inserting");
     assert_eq!(authored(&session), reversed);
@@ -2557,7 +2557,7 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
                 assert!((beat - expected).abs() < 1e-6, "{beat} vs {expected}");
                 assert!(seeking.shapes.iter().any(|shape| {
                     matches!(&shape.shape, Shape::LineSegment { points: [a,b], stroke }
-                        if stroke.color == SUBTLE && a.x == b.x && (a.x-ruler.x).abs() < 0.5
+                        if stroke.color == color(SUBTLE) && a.x == b.x && (a.x-ruler.x).abs() < 0.5
                         && a.y.min(b.y) <= rect.top()+1. && a.y.max(b.y) >= rect.bottom()-1.)
                 }));
                 let (_, edits) = view.draw(&session, index, beat, vec![button(ruler, false)]);
@@ -2635,7 +2635,7 @@ fn loop_playhead_folds_back_to_material_and_split_uses_the_ruler_in_play_order()
             let x = rect.left() + rect.width() * 1.25 / 4.;
             assert!(line(&output, pos2(x, 0.)));
             assert!(output.shapes.iter().any(
-                |s| matches!(&s.shape,Shape::Circle(c) if c.fill==AMBER && (c.center.x-x).abs()<0.6)
+                |s| matches!(&s.shape,Shape::Circle(c) if c.fill==themed(AMBER) && (c.center.x-x).abs()<0.6)
             ));
             let point = rect.left_center().lerp(rect.right_center(), 0.5);
             let (_, commands) = view.draw(
@@ -2774,11 +2774,10 @@ fn envelope_refits_after_reverse_until_the_user_zooms_manually() {
     let rect = wave_rect(&output);
     let point_at = |output: &FullOutput, x: f32| {
         assert!(
-            output
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill==AMBER &&
-            (c.center.x - rect.left() - x * rect.width()).abs() < 0.75)),
+            output.shapes.iter().any(
+                |s| matches!(&s.shape, Shape::Circle(c) if c.fill==themed(AMBER) &&
+            (c.center.x - rect.left() - x * rect.width()).abs() < 0.75)
+            ),
             "point missing at {x}"
         );
     };

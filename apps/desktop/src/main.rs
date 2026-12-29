@@ -3331,7 +3331,10 @@ impl Desktop {
                 if self.export_ready()
                     && let Some(workspace) = &self.workspace
                 {
-                    self.modal = Some(Modal::Export(workspace_ui::ExportForm::new(workspace)));
+                    self.modal = Some(Modal::Export(workspace_ui::ExportForm::open(
+                        workspace,
+                        &self.playback,
+                    )));
                 }
             }
             Action::PasteBounced(stamp, location) => self.paste_bounced(ctx, stamp, location),

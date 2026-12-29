@@ -632,6 +632,9 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
         let row = lane(&frame, name);
         assert_eq!(row.height(), height);
         assert!(toggle.top() >= row.top() && toggle.bottom() <= row.bottom() - 6.);
+        if name == "Bus" {
+            assert!(!widget(&frame, "Collapse Bus in Arrangement").intersects(toggle));
+        }
         click(&mut ui, toggle.center(), Modifiers::NONE);
         let shown = ui.frame(vec![]);
         assert_eq!(widget(&shown, &format!("{name} automation · Pan")), row);

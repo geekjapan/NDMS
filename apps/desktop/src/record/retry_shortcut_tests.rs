@@ -246,6 +246,47 @@ fn f0876_explicit_performance_retry_skips_armed_hardware_without_an_input_grant(
     retry_performance(true);
 }
 
+#[test]
+fn f1055_session_launch_take_starts_before_the_callback_reports_playback() {
+    use std::time::Instant;
+    let ctx = Context::default();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    let project = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "sceneCount":2, "tracks":[{"type":0}]}))
+        .unwrap();
+    app.workspace = Some(Workspace::new(project, &ctx, false));
+    app.recording.settings.session_slots = true;
+    app.recording.recovery_root = Some(scratch.path().to_owned());
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut following = 0;
+    while following < 20 {
+        app.recording_tick(&ctx);
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            panic!("take ended early: {:?}", app.recording.message);
+        };
+        assert!(!capture.stopping(), "{:?}", app.recording.message);
+        following += usize::from(!capture.rolling_waiting());
+        assert!(Instant::now() < deadline, "software clock stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        assert!(Instant::now() < deadline, "take did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !app.workspace.as_ref().unwrap().session.can_undo(),
+        "a silent Session has nothing to land"
+    );
+}
+
 fn retry_performance(explicit: bool) {
     use crate::studio::StudioPlayback;
     use std::time::Instant;

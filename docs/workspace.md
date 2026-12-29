@@ -212,7 +212,9 @@ MCP の設定で、共有する情報を選びます。チェックを入れる�
 | --- | --- | --- |
 | Share live track and master levels | 再生中のトラックとマスターのピーク、実効値 | `get_track_meter`、`get_master_meter` |
 | Share selected audio input channels | Recording で選んだ入力のチャンネル番号と名前 | `list_audio_inputs` |
-| Share output rate, dropouts and DSP load | 出力レート、音切れの回数、計測できる場合の DSP 負荷 | `get_engine_info`、`get_cpu_load` |
+| Share output rate, dropouts, DSP load, and MIDI effect and instrument activity | 出力レート、音切れの回数、計測できる場合の DSP 負荷 | `get_engine_info`、`get_cpu_load` |
+
+MIDI エフェクトと Keys の発音状況は、接続した MCP クライアントが `get_device_state` で読みます。スクリプトには渡りません。
 
 スクリプトが読むのは実行開始時の値です。共有を取り消すか MCP を停止すると、実行中のスクリプトがその値を使って提案した変更は、まだ曲に反映されていなければ破棄されます。入力の名前にも個人情報が含まれることがあります。共有前に表示を確認してください。
 

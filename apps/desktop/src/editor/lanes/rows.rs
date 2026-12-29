@@ -74,8 +74,16 @@ struct DeviceControls {
 
 #[derive(Clone)]
 struct Control {
+    /// Where a rack child sits, shown before its name in the picker only.
+    place: String,
     name: String,
     lane: AutomationLane,
+}
+
+impl Control {
+    fn label(&self) -> String {
+        format!("{}{}", self.place, self.name)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +373,7 @@ impl<'a> Owner<'a> {
             _ => return None,
         };
         Some(Control {
+            place: String::new(),
             name,
             lane: AutomationLane {
                 target,
@@ -429,6 +438,7 @@ impl<'a> Owner<'a> {
                 Some((
                     key.into(),
                     Control {
+                        place: String::new(),
                         name,
                         lane: AutomationLane {
                             target,
@@ -492,6 +502,7 @@ impl<'a> Owner<'a> {
                 choices.push((
                     custom_devices::rack_key(host, control).into(),
                     Control {
+                        place: String::new(),
                         name: format!("{} · {}", effect.label, parameter.name),
                         lane: AutomationLane {
                             target: AutomationTarget::RackCustom { rack, control },
@@ -547,8 +558,8 @@ impl<'a> Owner<'a> {
         }
         for (index, lane) in array(&self.node["automation"]).iter().enumerate() {
             if let Some(entry) = row.rack_lanes(self).get(&index) {
-                let selected =
-                    matches!(row.destination, Some(Destination::Rack(key)) if key == entry.key);
+                let selected = matches!(row.destination, Some(Destination::Rack(key)) if key == entry.key)
+                    || key.is_some() && self.lane_key(lane) == key;
                 let response = ui
                     .push_id(("rack", index), |ui| {
                         ui.selectable_label(selected, format!("• {}", entry.title))
@@ -583,9 +594,9 @@ impl<'a> Owner<'a> {
             } else {
                 row.resolve(self, id).map(|control| {
                     id.device().map_or_else(
-                        || control.name.clone(),
+                        || control.label(),
                         |(kind, index, _)| {
-                            format!("{} · {}", device_title(kind, index), control.name)
+                            format!("{} · {}", device_title(kind, index), control.label())
                         },
                     )
                 })
@@ -678,7 +689,7 @@ impl<'a> Owner<'a> {
                                 ui.weak("No editable parameters");
                             }
                             for (id, control) in controls {
-                                option(ui, *id, control.name.clone(), false);
+                                option(ui, *id, control.label(), false);
                             }
                         });
                 });
@@ -687,7 +698,7 @@ impl<'a> Owner<'a> {
         if let Some(key) = picked_rack {
             row.clear_drag();
             row.edit.automation_range = None;
-            row.destination = Some(Destination::Rack(key));
+            row.show_rack(self, key);
             return Some(LaneKind::Parameter);
         }
         let id = picked?;
@@ -796,9 +807,8 @@ impl Row {
             if array(&lane["points"]).is_empty() {
                 continue;
             }
-            if let Some(entry) = self.rack_lanes(owner).get(&index) {
-                self.destination = Some(Destination::Rack(entry.key));
-                return None;
+            if let Some(key) = self.rack_lanes(owner).get(&index).map(|entry| entry.key) {
+                return self.show_rack(owner, key);
             }
             if let Some(key) = owner.lane_key(lane)
                 && owner.points(key).is_some()

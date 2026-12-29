@@ -885,15 +885,12 @@ impl Desktop {
                         .iter()
                         .any(|track| track["armed"] == true)
             });
-        let follow_session = session_clock.is_some();
+        // A performance take opens a Session pass even while no slot can sound yet.
+        // EngineRecording.cpp starts one without asking for a Session clock.
+        let follow_session = performance_only || session_clock.is_some();
         if performance_only {
             if !self.playback.playing {
                 return Err("Start playback before recording Session launches.".into());
-            }
-            if !follow_session {
-                return Err(
-                    "Wait for the Session playback clock before recording launches.".into(),
-                );
             }
             // Leave room for the pass boundary and every slot already playing at that sample.
             for _ in 0..1024 {

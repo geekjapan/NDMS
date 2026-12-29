@@ -4100,7 +4100,7 @@ fn draw_time_grid(
         painter.vline(
             grid.x(beat - origin),
             grid.canvas.y_range(),
-            Stroke::new(2.0, themed(GRID)),
+            Stroke::new(2.0, role_color("BorderStrong", themed(SUBTLE))),
         );
     }
     if show_time {

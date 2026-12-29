@@ -4,7 +4,7 @@
 
 use eframe::egui::{Align2, Painter, Rangef, Rect, Stroke, pos2};
 
-use crate::theme::{MUTED, SUBTLE, numeric};
+use crate::theme::{MUTED, SUBTLE, color, numeric};
 
 pub(crate) fn time_text(seconds: f64, decimals: usize) -> String {
     let scale = 10_u64.pow(decimals as u32);
@@ -63,14 +63,14 @@ pub(crate) fn paint(
         painter.vline(
             x,
             Rangef::new(rect.bottom() - 6.0, rect.bottom()),
-            Stroke::new(1.0, SUBTLE),
+            Stroke::new(1.0, color(SUBTLE)),
         );
         let label = painter.text(
             pos2(x + 4.0, rect.top() + 1.0),
             Align2::LEFT_TOP,
             time_text(seconds, decimals),
             numeric(10.0),
-            MUTED,
+            color(MUTED),
         );
         label_right = label.right() + 8.0;
     }

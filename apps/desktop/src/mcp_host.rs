@@ -31,6 +31,15 @@ mod device_reading_tests;
 mod export_tests;
 mod factory_kit;
 pub(crate) mod history;
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, target_pointer_width = "64")
+    )
+))]
+mod instrument_activity_tests;
 #[cfg(test)]
 mod master;
 mod midi;
@@ -226,7 +235,7 @@ impl Grants {
         if server.has_toolset("settings") {
             ui.checkbox(
                 &mut self.diagnostics,
-                "Share output rate, dropouts, DSP load and MIDI effect activity",
+                "Share output rate, dropouts, DSP load, and MIDI effect and instrument activity",
             );
             ui.small("Approved local scripts can also read output rate, dropouts and DSP load.");
             self.appearance.controls(ui, server);
@@ -302,6 +311,12 @@ impl Grants {
         if self.diagnostics
             && let Some(meters) = playback.device_meters(session)
         {
+            if playback.transport_applied() {
+                let meters = meters.clone();
+                server.set_instrument_reader(stamp, playback.playing, move |session, track| {
+                    meters.instrument_scope(session, track).cloned()
+                });
+            }
             server.set_midi_effect_reader(stamp, move |session, track, slot| {
                 meters.midi_effect(session, track, slot).cloned()
             });

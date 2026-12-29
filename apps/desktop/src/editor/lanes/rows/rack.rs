@@ -114,6 +114,20 @@ impl Row {
         })
     }
 
+    /// Show a saved rack lane. A child that takes nested edits opens for editing, as
+    /// CommitAutoImpl writes nested points back; the others stay read-only.
+    pub(super) fn show_rack(&mut self, owner: &Owner<'_>, rack: Key) -> Option<LaneKey> {
+        let key = array(&owner.node["automation"])
+            .get(rack.index)
+            .and_then(|lane| owner.lane_key(lane))
+            .filter(|&key| owner.points(key).is_some());
+        let control = key.and_then(|key| self.resolve(owner, key));
+        self.destination = Some(control.as_ref().map_or(Destination::Rack(rack), |control| {
+            Destination::Parameter(control.lane.target)
+        }));
+        key.filter(|_| control.is_some())
+    }
+
     pub(super) fn rack(&self, owner: &Owner<'_>) -> Option<&Lane> {
         let Destination::Rack(key) = self.destination.as_ref()? else {
             return None;

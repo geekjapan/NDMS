@@ -172,4 +172,25 @@ fn f1018_rack_picker_keeps_midi_instrument_and_nested_drum_destinations_distinct
         name = next;
     }
     assert!(!ui.session().can_undo());
+
+    // Nota's CommitAutoImpl writes the points of a picked nested lane back to that lane.
+    let before = ui.session().document().manifest()["tracks"][0]["automation"].clone();
+    open_picker(&mut ui, "Keys automation · Cutoff");
+    let frame = ui.frame(vec![], Modifiers::NONE);
+    let entry = rect(&frame, "Instrument Rack / Scale · Transpose, automated");
+    ui.click(entry.center(), PointerButton::Primary);
+    let row = rect(
+        &ui.frame(vec![], Modifiers::NONE),
+        "Keys automation · Transpose",
+    );
+    ui.double_click(at(row, 3., 0.25));
+    let mut edited = ui.session().document().manifest()["tracks"][0]["automation"].clone();
+    assert_eq!(edited[2]["points"].as_array().unwrap().len(), 2);
+    edited[2]["points"] = before[2]["points"].clone();
+    assert_eq!(edited, before);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(
+        ui.session().document().manifest()["tracks"][0]["automation"],
+        before
+    );
 }

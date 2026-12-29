@@ -225,7 +225,7 @@ impl MappingState {
         let x = scale.x(drag.beat);
         if canvas.x_range().contains(x) {
             let painter = ui.painter().with_clip_rect(canvas);
-            painter.vline(x, canvas.y_range(), Stroke::new(1.0, AMBER));
+            painter.vline(x, canvas.y_range(), Stroke::new(1.0, themed(AMBER)));
             painter.text(
                 pos2((x + 4.0).min(canvas.right() - 172.0), canvas.top() + 4.0),
                 Align2::LEFT_TOP,
@@ -234,7 +234,7 @@ impl MappingState {
                     drag.preview.seconds, drag.preview.bpm_before, drag.preview.bpm_after
                 ),
                 numeric(11.0),
-                AMBER,
+                themed(AMBER),
             );
         }
     }

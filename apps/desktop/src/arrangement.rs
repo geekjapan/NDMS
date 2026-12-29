@@ -2622,7 +2622,11 @@ impl Arrangement {
         };
         if show_key {
             let offset = if compact {
-                vec2(6., title_center - 10.)
+                // The fold mark leads a group's title row, so its key sits after the mark.
+                vec2(
+                    if track.kind == "Group" { 28. } else { 6. },
+                    title_center - 10.,
+                )
             } else {
                 vec2(7., 36.)
             };
@@ -2679,7 +2683,9 @@ impl Arrangement {
                 themed(SUBTLE),
             );
         }
-        let title_x = if track.kind == "Group" || compact && show_key {
+        let title_x = if track.kind == "Group" && compact && show_key {
+            51.0
+        } else if track.kind == "Group" || compact && show_key {
             29.0
         } else if short_title {
             6.0

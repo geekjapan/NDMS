@@ -1433,7 +1433,7 @@ impl BrowserState {
                                 ui.painter().vline(
                                     x,
                                     response.rect.y_range().shrink(2.0),
-                                    Stroke::new(2.0, theme::AMBER),
+                                    Stroke::new(2.0, theme::color(theme::AMBER)),
                                 );
                             }
                             if response.clicked() {
@@ -5370,7 +5370,7 @@ mod tests {
             .iter()
             .find_map(|paint| match &paint.shape {
                 egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == theme::AMBER
+                    if stroke.color == theme::color(theme::AMBER)
                         && points[0].x == points[1].x
                         && (points[0].y..=points[1].y).contains(&lane.y) =>
                 {

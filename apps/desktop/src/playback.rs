@@ -467,6 +467,15 @@ impl DeviceMeters {
         self.midi_effects.get(&(session.track_index(track)?, slot))
     }
 
+    pub(crate) fn instrument_scope(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::InstrumentScope> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.instrument_scope(index)
+    }
+
     pub(crate) fn grain<'a>(
         &self,
         session: &ProjectSession,

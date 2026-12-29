@@ -99,7 +99,7 @@ impl AudioTools {
                     ui.painter().circle_filled(
                         response.rect.right_top() + vec2(-3., 3.),
                         2.,
-                        SUBTLE,
+                        themed(SUBTLE),
                     );
                 }
                 if !self.adsr() && (response.clicked() || response.secondary_clicked()) {

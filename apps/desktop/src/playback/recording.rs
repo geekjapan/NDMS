@@ -235,9 +235,11 @@ impl Playback {
         retake_beat: Option<f64>,
     ) -> Result<ArrangementRolling, String> {
         let stamp = super::stamp(session);
+        // Play may not have reached a callback yet. The armed take waits for that callback.
+        let rolling = self.playing && !self.slot_count_pending();
         let snapshot = self
             .arrangement_count_in_snapshot(stamp)
-            .filter(|snapshot| self.playing && snapshot.playing)
+            .filter(|_| rolling)
             .ok_or("Wait for the current Arrangement playback before recording.")?;
         let rate = snapshot
             .device_rate()
@@ -282,9 +284,13 @@ impl Playback {
         Ok(tap)
     }
 
-    pub(crate) fn arrangement_rolling_playing(&mut self, plan: &ArrangementRolling) -> bool {
-        self.arrangement_count_in_snapshot(plan.stamp)
-            .is_some_and(|snapshot| self.playing && snapshot.playing)
+    /// Whether the callback reports playback, or `None` once this take's transport is gone.
+    pub(crate) fn arrangement_rolling_playing(
+        &mut self,
+        plan: &ArrangementRolling,
+    ) -> Option<bool> {
+        let snapshot = self.arrangement_count_in_snapshot(plan.stamp)?;
+        self.playing.then_some(snapshot.playing)
     }
 
     pub(crate) fn finish_arrangement_rolling(&mut self) {
