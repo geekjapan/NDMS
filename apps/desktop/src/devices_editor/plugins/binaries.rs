@@ -310,7 +310,39 @@ impl BinaryInspector {
             self.can_choose() && self.candidate.is_none(),
             egui::Button::new(tr("Search saved folders and rescan approved plug-ins")),
         );
-        ui.weak(tr("Approved rescans use the saved scan folders."));
+        ui.weak(tr(
+            "Rescan retries failed scans of approved binaries. New or changed files require review.",
+        ));
+        if !self.approved.is_empty() || !self.retries.is_empty() {
+            ui.collapsing(tr("Binaries included in rescan"), |ui| {
+                let mut jobs = self.inventory_jobs();
+                jobs.sort_by(|a, b| a.approval.source_path().cmp(b.approval.source_path()));
+                egui::ScrollArea::vertical()
+                    .id_salt("rescan-scope")
+                    .max_height(130.)
+                    .show_rows(ui, ui.spacing().interact_size.y, jobs.len(), |ui, rows| {
+                        for job in &jobs[rows] {
+                            let status = match job.classes {
+                                Classes::Retry(_) => tr("Retry failed scan"),
+                                Classes::Refresh(_) => tr("Refresh"),
+                            };
+                            let scope = if job.from_settings {
+                                tr("Saved folders only")
+                            } else {
+                                tr("Manually selected")
+                            };
+                            let path = job.approval.source_path();
+                            let name = path.file_name().unwrap().to_string_lossy();
+                            let format = crate::settings::plugin_scan::label(job.approval.format());
+                            ui.add(
+                                egui::Label::new(format!("{name} · {format} · {scope} · {status}"))
+                                    .truncate(),
+                            )
+                            .on_hover_text(path.display().to_string());
+                        }
+                    });
+            });
+        }
         if start.clicked() {
             let jobs = self.inventory_jobs();
             self.inventory_report = None;

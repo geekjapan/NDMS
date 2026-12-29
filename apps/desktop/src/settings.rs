@@ -1086,9 +1086,14 @@ impl Language {
             "Find plug-in candidates" => "プラグインの候補を探す",
             "Cancel folder search" => "フォルダー検索をキャンセル",
             "The folder search was cancelled." => "フォルダー検索をキャンセルしました。",
-            "Approved rescans use the saved scan folders." => {
-                "承認済みプラグインの再スキャンには保存済みの検索フォルダーを使います。"
+            "Rescan retries failed scans of approved binaries. New or changed files require review." => {
+                "再スキャンでは、承認後に検査が失敗した機器も再試行します。新規・変更済みの機器は確認が必要です。"
             }
+            "Binaries included in rescan" => "再スキャンの対象",
+            "Retry failed scan" => "失敗した検査を再試行",
+            "Saved folders only" => "保存済みのフォルダー内のみ",
+            "Manually selected" => "個別に選択",
+            "All formats" => "すべての形式",
             "Search saved folders and rescan approved plug-ins" => {
                 "保存済みフォルダーを検索して承認済みプラグインを再スキャン"
             }
@@ -1100,6 +1105,7 @@ impl Language {
             "The approved plug-in scan finished." => "承認済みプラグインのスキャンが完了しました。",
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
+            "Refresh" => "再検査",
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",

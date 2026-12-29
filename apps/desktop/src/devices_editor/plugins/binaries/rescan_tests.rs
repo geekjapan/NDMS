@@ -235,6 +235,14 @@ fn synthetic(root: &Path) -> PathBuf {
 #[test]
 #[ignore = "requires a sibling NDMS scanner and the self-built VST2 fixture"]
 fn f2076_settings_retry_first_failure_then_restore_only_history_after_restart() {
+    const RESTART: &str = "NDMS_TEST_RESTART_CATALOG";
+    if let Some(path) = std::env::var_os(RESTART) {
+        let mut restarted = Screen::open(Path::new(&path));
+        restarted.wait_for("NDMS Gain · VST2 · NDMS · Effect · Review required");
+        assert!(restarted.live().is_empty());
+        assert!(restarted.app.pending_binary.is_none());
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let file = synthetic(root.path());
     let mut screen = Screen::open(root.path());
@@ -254,6 +262,8 @@ fn f2076_settings_retry_first_failure_then_restore_only_history_after_restart() 
     screen
         .wait_for("Could not scan Synthetic.so. The scanner could not read the selected plug-in.");
     assert!(screen.live().is_empty());
+    screen.click("Binaries included in rescan");
+    screen.wait_for("Synthetic.so · VST2 · Saved folders only · Retry failed scan");
     screen.click(FIND);
     let skipped = screen.wait_for("Previous failures skipped. Rescan to retry. 1");
     assert!(!skipped.nodes.iter().any(|(_, n)| n.label() == Some(REVIEW)));
@@ -268,6 +278,17 @@ fn f2076_settings_retry_first_failure_then_restore_only_history_after_restart() 
     );
     drop(screen);
 
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--ignored",
+        ])
+        .env(RESTART, root.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}");
     let mut restarted = Screen::open(root.path());
     restarted.wait_for("NDMS Gain · VST2 · NDMS · Effect · Review required");
     assert!(restarted.live().is_empty());
@@ -358,9 +379,10 @@ fn f1684_compare_prior_and_live_formats_then_reopen_a_hidden_device_with_its_sta
 
     let mut screen = Screen::open(root.path());
     screen.wait_for("NDMS Gain · VST2 · NDMS · Effect · Review required");
-    screen.click("VST3");
     screen.click(FIND);
-    screen.click("Review binary · Synthetic.vst3");
+    screen.click("All formats");
+    screen.wait_for("Review binary · Synthetic.so · VST2");
+    screen.click("Review binary · Synthetic.vst3 · VST3");
     screen.click("Approve and scan");
     screen.wait_for("NDMS Gain · VST3 · NDMS · Effect");
     screen.wait_for("Approved this session 1 · Previous scans 1");
