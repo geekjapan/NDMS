@@ -51,6 +51,7 @@ const GROUPS: &[&str] = &[
     "scripting",
 ];
 const MAX_EDITS: usize = 256;
+const MAX_NOTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Toolsets(u16);
@@ -215,7 +216,7 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
             }
             schema
         }
-        "notes" => json!({"type": "array", "maxItems": MAX_EDITS, "items": {
+        "notes" => json!({"type": "array", "maxItems": MAX_NOTES, "items": {
             "type": "object", "properties": {"pitch": {"type": "integer", "minimum": 0, "maximum": 127},
                 "start": {"type": "number"}, "length": {"type": "number"}, "velocity": {"type": "number"},
                 "articulation": {"type": "integer", "minimum": 0,"default":0}},
@@ -329,8 +330,11 @@ impl Tool {
                 "rhythm_steps" | "midi_inputs" => {
                     value.as_array().is_some_and(|steps| steps.len() <= 16)
                 }
-                "array" | "raw" | "points" | "controller_points" | "sections" | "notes"
-                | "edits" | "track_ids" | "group_track_ids" | "download_ids" => value
+                "notes" => value
+                    .as_array()
+                    .is_some_and(|notes| notes.len() <= MAX_NOTES),
+                "array" | "raw" | "points" | "controller_points" | "sections" | "edits"
+                | "track_ids" | "group_track_ids" | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "preview_surfaces" => value.as_array().is_some_and(|names| {
@@ -1577,7 +1581,7 @@ struct NoteInput {
 }
 
 fn parse_notes(value: &Value) -> serde_json::Result<Vec<SessionNote>> {
-    let notes: Vec<NoteInput> = serde_json::from_value(value.clone())?;
+    let notes = Vec::<NoteInput>::deserialize(value)?;
     Ok(notes
         .into_iter()
         .map(|note| SessionNote {
