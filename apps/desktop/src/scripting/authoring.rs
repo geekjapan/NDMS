@@ -76,6 +76,7 @@ impl McpDraft {
 pub(super) struct Draft {
     asset: ScriptAsset,
     reviewed: Option<ScriptAsset>,
+    save_graph_edits: bool,
     check: Option<check::Check>,
     mcp_review: Option<McpReview>,
     original: Option<BundleScript>,
@@ -140,6 +141,7 @@ impl Draft {
                 description: None,
             },
             reviewed: None,
+            save_graph_edits: true,
             check: None,
             mcp_review: None,
             original: None,
@@ -178,6 +180,7 @@ impl Draft {
                 description: entry["description"].as_str().map(str::to_owned),
             },
             reviewed: None,
+            save_graph_edits: true,
             check: None,
             mcp_review: None,
             original: Some(original),
@@ -331,10 +334,25 @@ impl Draft {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.patch_graph.raw, false, "Patch graph");
                 ui.selectable_value(&mut self.patch_graph.raw, true, "JSON source");
+                if mcp_review.is_none() && !self.patch_graph.raw && self.reviewed.is_some() {
+                    ui.checkbox(&mut self.save_graph_edits, "Save each graph edit")
+                        .on_hover_text("Save valid graph changes, Undo and Redo in this project. Each change ends approval.");
+                }
             });
             if !self.patch_graph.raw {
                 self.patch_graph
                     .show(ui, &mut asset.source, &asset.name, session, tools);
+                // Only the owner's explicit Save and continue starts this session.
+                // A raw edit or a failed save drops the reviewed snapshot.
+                if mcp_review.is_none()
+                    && self.save_graph_edits
+                    && self
+                        .reviewed
+                        .as_ref()
+                        .is_some_and(|saved| saved.source != asset.source)
+                {
+                    intent = Some(Intent::ContinueDraft);
+                }
             }
         }
         let hint = if asset.kind == ScriptAssetKind::ToolPatch {
@@ -362,7 +380,11 @@ impl Draft {
             if mcp_review.is_none()
                 && ui
                     .add(theme::primary_button("Save and continue"))
-                    .on_hover_text("Ctrl+S to save and review. Ctrl+Enter runs approved source.")
+                    .on_hover_text(if asset.kind == ScriptAssetKind::ToolPatch {
+                        "Save to the project and keep editing. Subsequent graph edits save automatically until switched off."
+                    } else {
+                        "Ctrl+S to save and review. Ctrl+Enter runs approved source."
+                    })
                     .clicked()
             {
                 intent = Some(Intent::ContinueDraft);

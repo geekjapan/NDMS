@@ -1319,3 +1319,67 @@ fn f2344_failed_run_reveals_the_box_and_preserves_the_json() {
     );
     assert!(app.panel.review.is_none());
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2344_continue_saves_each_visual_change_and_history_without_approving_it() {
+    let mut app = Headless::new();
+    app.click("New tool patch");
+    app.click("Add block");
+    assert!(entries(app.session.document()).is_empty());
+    app.click("Save and continue");
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    let original = review_session_script(&app.session, 0).unwrap();
+    let host = app.panel.review.as_ref().unwrap().approval.clone().unwrap();
+    assert!(host.is_approved(original.fingerprint()));
+    let card = "block1\nevent.run";
+    let p = app.center(card);
+    app.drag(p, p + egui::vec2(21., 7.));
+    assert_eq!(app.patch()["layout"]["block1"], json!([21, 7]));
+    let edited = review_session_script(&app.session, 0).unwrap();
+    assert_eq!(
+        edited.source(),
+        app.panel.draft.as_ref().unwrap().asset.source
+    );
+    assert!(!host.is_approved(original.fingerprint()));
+    assert!(!app.sees("Run script"));
+    app.click("Undo patch edit");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        original.source()
+    );
+    app.click("Redo patch edit");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        edited.source()
+    );
+    let before = app.session.stamp();
+    app.click("Zoom out");
+    app.click("Fit all");
+    app.click("Show as script");
+    assert!(app.sees("run(args)"));
+    assert_eq!(app.session.stamp(), before);
+    app.click("Save each graph edit");
+    app.click("Undo patch edit");
+    assert_eq!(app.session.stamp(), before);
+    assert_eq!(
+        app.panel.draft.as_ref().unwrap().asset.source,
+        original.source()
+    );
+    app.click("Cancel");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        edited.source()
+    );
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        original.source()
+    );
+    app.session.redo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        edited.source()
+    );
+}
