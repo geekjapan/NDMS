@@ -271,6 +271,90 @@ fn mcp_plugins_state_is_a_bounded_replay_of_the_same_approved_device() {
     assert_eq!(restored.as_bytes(), original);
 }
 
+/// PluginTools.cs:177-187 exchanges a state of any size.
+#[test]
+fn f2252_large_plugin_states_round_trip_only_while_the_owner_shares_them() {
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertHostedPlugin {
+                track,
+                index: 1,
+                plugin_id: EFFECT,
+            }],
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let states: Vec<Vec<u8>> = (0..20)
+        .map(|i| {
+            (0..if i == 0 { 5_000_000 } else { 40_000 })
+                .map(|n: u32| (n * 31 >> 3) as u8 ^ i)
+                .collect()
+        })
+        .collect();
+    let saved = |session: &ProjectSession| {
+        let (_, node) = session.hosted_device(track, device, EFFECT).unwrap();
+        ndms_session::read_hosted_plugin_state(
+            session.document(),
+            EFFECT,
+            node["state"].as_str().unwrap(),
+        )
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+    };
+    let mut server = McpServer::start(0).unwrap();
+    server.set_plugin_catalog(session.stamp().generation, Some(catalog(1)), permissions());
+    let address = json!({"trackId":track,"deviceIndex":1});
+    let mut shared = Vec::new();
+    for state in &states {
+        session
+            .set_plugin_state(session.stamp(), device, state)
+            .unwrap();
+        owner(&mut server, &mut session, |client| {
+            let reply = client.tool("get_plugin_state", address.clone(), None);
+            shared.push(result(&reply).as_str().unwrap().to_owned());
+        });
+    }
+    let restore = |state: &str| {
+        let mut args = address.clone();
+        args["base64State"] = json!(state);
+        args
+    };
+    // The first state is neither the current one nor among the last sixteen.
+    owner(&mut server, &mut session, |client| {
+        assert!(result(&client.tool("set_plugin_state", restore(&shared[0]), None)).is_null());
+        let mut altered = shared[0].clone();
+        altered.replace_range(..1, if altered.starts_with('A') { "B" } else { "A" });
+        let reply = client.tool("set_plugin_state", restore(&altered), None);
+        assert_eq!(reply["result"]["isError"], true);
+        // Other tools keep the smaller request limit.
+        let mut other = restore(&shared[0]);
+        other["name"] = json!("Fixture");
+        let body = json!({"jsonrpc":"2.0","id":17,"method":"tools/call",
+            "params":{"name":"rename_track","arguments":other}});
+        let host = client.0.to_string();
+        assert_eq!(client.send(&host, "", "/", &body.to_string()).0, 413);
+    });
+    assert_eq!(saved(&session), states[0]);
+    server.set_plugin_catalog(
+        session.stamp().generation,
+        Some(catalog(1)),
+        PluginPermissions {
+            saved_state: false,
+            ..permissions()
+        },
+    );
+    owner(&mut server, &mut session, |client| {
+        let body = json!({"jsonrpc":"2.0","id":17,"method":"tools/call",
+            "params":{"name":"set_plugin_state","arguments":restore(&shared[0][..300_000])}});
+        let host = client.0.to_string();
+        assert_eq!(client.send(&host, "", "/", &body.to_string()).0, 413);
+    });
+}
+
 #[test]
 fn mcp_plugins_editor_calls_wait_for_the_owner_and_require_an_approved_target() {
     let mut session = session();

@@ -844,14 +844,6 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
             RackKind::Audio,
             false,
             Child {
-                payload: Payload::Bytes(vec![0; 32 * 1024 + 1]),
-                ..hosted.clone()
-            },
-        ),
-        (
-            RackKind::Audio,
-            false,
-            Child {
                 kind: 28,
                 ..Child::default()
             },
@@ -869,14 +861,6 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
             true,
             Child {
                 plugin_id: "au:aufx:lpas:appl".into(),
-                ..hosted.clone()
-            },
-        ),
-        (
-            RackKind::Drum,
-            true,
-            Child {
-                payload: Payload::Bytes(vec![0; 32 * 1024 + 1]),
                 ..hosted
             },
         ),

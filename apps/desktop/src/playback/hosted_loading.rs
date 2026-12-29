@@ -1694,7 +1694,7 @@ pub(super) mod tests {
         assert!(!cancellations[1].load(Ordering::Acquire));
         assert!(!cancellations[2].load(Ordering::Acquire));
 
-        // The oversized synthetic state makes playback preparation fail before launching any worker.
+        // The synthetic file is no plug-in, so a worker could only report that it failed.
         playback.hosted_load_action(&ctx, &session, current, track, devices[0], Action::Retry);
         assert!(matches!(
             playback.hosted_loads.statuses(&session)[&(track, devices[0])],

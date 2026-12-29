@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ndms_session::{FactoryMosaicPreset, PreparedFactoryMosaicPreset, ProjectSession, Stamp};
 use serde_json::{Value, json};
 
@@ -66,6 +67,11 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    /// The reply to this call may be as large as one saved plug-in state.
+    pub fn reads_plugin_state(&self) -> bool {
+        matches!(&self.target, Target::Builtin(tool) if tool.name == "get_plugin_state")
+    }
+
     /// The factory Mosaic sound that this call applies, if its samples have to be rendered.
     pub fn factory_mosaic(&self) -> Option<&'static FactoryMosaicPreset> {
         let Target::Builtin(tool) = &self.target else {
@@ -813,26 +819,22 @@ pub(crate) fn content_response(
 }
 
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or_default();
-        let c = chunk.get(2).copied().unwrap_or_default();
-        result.push(DIGITS[(a >> 2) as usize] as char);
-        result.push(DIGITS[((a & 3) << 4 | b >> 4) as usize] as char);
-        result.push(if chunk.len() > 1 {
-            DIGITS[((b & 15) << 2 | c >> 6) as usize] as char
-        } else {
-            '='
-        });
-        result.push(if chunk.len() > 2 {
-            DIGITS[(c & 63) as usize] as char
-        } else {
-            '='
-        });
+    STANDARD.encode(bytes)
+}
+
+/// Whether an oversized body calls the one tool that takes a large argument.
+pub(crate) fn restores_plugin_state(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
     }
-    result
+    #[derive(serde::Deserialize)]
+    struct Params<'a> {
+        name: &'a str,
+    }
+    serde_json::from_slice::<Request<'_>>(body)
+        .is_ok_and(|request| request.params.name == "set_plugin_state")
 }
 
 #[cfg(test)]

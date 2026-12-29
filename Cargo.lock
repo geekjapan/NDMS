@@ -3406,6 +3406,7 @@ dependencies = [
 name = "ndms-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3425,6 +3426,7 @@ dependencies = [
  "ndms-transport",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
 ]
@@ -3497,6 +3499,7 @@ dependencies = [
 name = "ndms-plugins"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "getrandom 0.4.4",
  "libc",
  "rtrb",

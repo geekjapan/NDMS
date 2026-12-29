@@ -24,7 +24,7 @@ impl TryFrom<PluginFile> for PortablePlugin {
     type Error = &'static str;
 
     fn try_from(file: PluginFile) -> Result<Self, Self::Error> {
-        if file.state_base64.len() > (32 * 1024usize).div_ceil(3) * 4 {
+        if file.state_base64.len() > PluginState::MAX_BYTES.div_ceil(3) * 4 {
             return Err("Plug-in preset exceeds the state size limit");
         }
         let bytes = STANDARD
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn f1706_invalid_preset_state_and_embedded_paths_are_rejected_at_read() {
         let mut plugin = serde_json::json!({"id":PluginId::Vst2(123),"name":"Gain"});
-        for invalid in ["".into(), "@".into(), STANDARD.encode(vec![0; 32769])] {
+        for invalid in ["".into(), "@".into()] {
             plugin["stateBase64"] = Value::String(invalid);
             assert!(serde_json::from_value::<PortablePlugin>(plugin.clone()).is_err());
         }

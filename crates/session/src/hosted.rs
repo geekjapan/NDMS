@@ -12,6 +12,9 @@ use crate::{DeviceId, DeviceKind, HostedEffect, SessionError, TrackId, identity:
 
 mod vst3_recovery;
 
+/// The largest plug-in state that NDMS sends to a plug-in.
+pub(crate) const STATE_LIMIT: usize = PluginState::MAX_BYTES;
+
 pub(crate) fn id(node: &Value) -> Result<Option<PluginId>, SessionError> {
     match node.get("pluginId").filter(|value| !value.is_null()) {
         None => Ok(None),
@@ -213,13 +216,13 @@ pub fn read_hosted_plugin_state(
     let path = document.resolve_bundle_file(reference)?;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
-        .take(32 * 1024 + 1)
+        .take(STATE_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(PluginState::from_bytes(plugin, bytes)?)
 }
 
 pub(crate) fn validate_state(plugin: PluginId, bytes: &[u8]) -> Result<(), SessionError> {
-    if bytes.len() > 32 * 1024
+    if bytes.len() > STATE_LIMIT
         || (plugin.audio_unit_codes().is_some()
             && (bytes.len() < 40 || !bytes.starts_with(b"bplist00")))
     {

@@ -216,6 +216,9 @@ impl LiveReadPublication {
             return Err(denied.into());
         }
         let bytes = crate::plugin_tools::saved_bytes(session, plugin, node)?;
+        if bytes.len() > crate::plugin_tools::MAX_SCRIPT_STATE {
+            return Err("This plug-in state is too large for a local script".into());
+        }
         Ok(crate::ScriptPluginState {
             lease: self.lease.clone(),
             device,

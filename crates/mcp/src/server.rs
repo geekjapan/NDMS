@@ -63,6 +63,8 @@ impl AnalysisStart {
 
 const MAX_BODY: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+/// A plug-in state that the owner lets clients restore may fill one request of the original.
+const MAX_STATE_BODY: usize = crate::plugin_tools::MAX_STATE_TEXT + 4096;
 const QUEUE_CAPACITY: usize = 8;
 
 type Reply = Response<Full<Bytes>>;
@@ -2027,12 +2029,16 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         return empty(StatusCode::NOT_ACCEPTABLE);
     }
     let observed = *state.stamp.lock().expect("MCP stamp lock");
-    let body = match timeout(
-        DEADLINE,
-        Limited::new(request.into_body(), MAX_BODY).collect(),
-    )
-    .await
-    {
+    let limit = {
+        let catalogs = state.catalogs.lock().expect("MCP catalog lock");
+        let plugins = catalogs.host.plugins.as_ref();
+        if plugins.is_some_and(|plugins| plugins.enabled("set_plugin_state")) {
+            MAX_STATE_BODY
+        } else {
+            MAX_BODY
+        }
+    };
+    let body = match timeout(DEADLINE, Limited::new(request.into_body(), limit).collect()).await {
         Ok(Ok(body)) => body.to_bytes(),
         Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
             return empty(StatusCode::PAYLOAD_TOO_LARGE);
@@ -2040,6 +2046,9 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
         Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
     };
+    if body.len() > MAX_BODY && !protocol::restores_plugin_state(&body) {
+        return empty(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     let catalogs = state.catalogs.lock().expect("MCP catalog lock").clone();
     let dispatch = {
         let publications = state.publications.lock().expect("MCP publications lock");
@@ -2051,6 +2060,7 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
             &catalogs,
         )
     };
+    let mut max_response = MAX_RESPONSE;
     let outcome = match dispatch {
         protocol::Dispatch::Notify => return empty(StatusCode::ACCEPTED),
         protocol::Dispatch::Reply(value) => value,
@@ -2114,11 +2124,14 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
                     return empty(StatusCode::INTERNAL_SERVER_ERROR);
                 }
             }
+            if call.reads_plugin_state() {
+                max_response = MAX_STATE_BODY;
+            }
             queue_call(state, call, observed, catalogs.host.version).await
         }
     };
     let payload = outcome.to_string();
-    if payload.len() > MAX_RESPONSE {
+    if payload.len() > max_response {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let (mime, payload) = if sse {
