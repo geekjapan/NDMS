@@ -175,3 +175,84 @@ fn eleven_routes_match_nota_through_mono_glide_and_release() {
         }
     }
 }
+
+#[test]
+fn operator_scope_reports_pre_volume_harmonics_and_four_independent_envelopes() {
+    let mut synth = prepare(9, &fm_patch(0), 39, RATE).unwrap();
+    synth.set_automated_parameter(37, 0.);
+    let scope = synth.observe_synth_scope().expect("Operator scope");
+    let mut values = [0.; 40];
+    let idle = [4., 0., 4., 0., 4., 0., 4., 0.];
+    assert_eq!(scope.read(&mut values), 40);
+    assert_eq!(&values[32..], &idle);
+    let mut pcm = [[0.; 2]; 1024];
+    no_allocations(|| {
+        synth.process(&mut pcm, &[note(0, 69, 127)]);
+        assert_eq!(scope.read(&mut values), 40);
+    });
+    assert_eq!(pcm, [[0.; 2]; 1024]);
+    // OperatorSynth::scopeRead, ea4778c2.
+    for (index, expected) in [(0, 0.153522), (10, 1.), (14, 0.655148), (31, 0.361802)] {
+        assert!((values[index] - expected).abs() < 2e-5, "{values:?}");
+    }
+    for (actual, expected) in values[32..]
+        .iter()
+        .zip([1., 0.825869, 1., 0.725966, 1., 0.253156, 0., 0.510657])
+    {
+        assert!((actual - expected).abs() < 2e-5, "{values:?}");
+    }
+    synth.process(&mut pcm[..32], &[note(0, 69, 0)]);
+    assert_eq!(scope.read(&mut values), 40);
+    assert!(
+        values[32..]
+            .chunks_exact(2)
+            .all(|op| op[0] == 3. && op[1] > 0.)
+    );
+    no_allocations(|| synth.reset());
+    scope.read(&mut values);
+    assert_eq!(&values[32..], &idle);
+    assert_eq!(values[..32], [0.; 32]);
+}
+
+#[test]
+fn wheel_targets_the_current_graph_and_scope_follows_live_edits() {
+    let state = include_bytes!("../src/operator/reference/operator0.bin");
+    let make = || prepare(9, state, 39, RATE).unwrap();
+    let mut old = make();
+    let mut current = make();
+    let mut reference = make();
+    let scope = current.observe_synth_scope().unwrap();
+    let wheel = current.enable_pitch_wheel().unwrap();
+    let mut readout = [0.; 42];
+    let mut actual = [[0.; 2]; 512];
+    let mut expected = actual;
+    let on = [note(0, 69, 127)];
+    old.process(&mut actual, &on);
+    reference.process(&mut expected, &on);
+    assert!(current.continue_parameter_from(&mut old, 44, 1.));
+    reference.set_automated_parameter(44, 1.);
+    reference.set_automated_parameter(43, 0.75);
+    wheel.set(12288);
+    no_allocations(|| current.process(&mut actual, &[]));
+    reference.process(&mut expected, &[]);
+    assert_eq!(actual, expected);
+    assert_eq!(scope.read(&mut readout), 42);
+    assert_eq!(readout[40..], [0.75, 0.]);
+    assert_eq!(readout[38], 1.);
+    assert!(readout[..32].contains(&1.));
+    wheel.release();
+    let cc = [event(
+        0,
+        MidiEventKind::ControlChange {
+            controller: 1,
+            value: 127,
+        },
+    )];
+    current.process(&mut actual, &cc);
+    reference.set_automated_parameter(43, 0.5);
+    reference.set_automated_parameter(45, 1.);
+    reference.process(&mut expected, &[]);
+    assert_eq!(actual, expected);
+    scope.read(&mut readout);
+    assert_eq!(readout[40..], [0.5, 1.]);
+}

@@ -29,6 +29,7 @@ pub(crate) enum SynthScope {
     Sampler([f32; 10]),
     EnvelopePair([f32; 4]),
     Bass([f32; 6]),
+    Operator(f64),
     Twin([f32; TWIN_SCOPE_VALUES]),
     Consort {
         values: [f32; 29],
@@ -57,6 +58,12 @@ impl SynthScope {
         let mut consort;
         let synth;
         let samples: &[f32] = match self {
+            Self::Operator(_) => {
+                if let Some(readback) = &state.operator {
+                    device.publish_operator_scope(readback);
+                }
+                return;
+            }
             Self::Twin(values) => {
                 let peak = left.max(right);
                 for (i, (slot, value)) in state.values.iter().zip(values).enumerate() {
@@ -183,6 +190,7 @@ impl SnapshotScope {
 }
 
 struct ScopeState {
+    operator: Option<Box<crate::operator::Readback>>,
     cpu: Option<(usize, CpuReadback)>,
     length: usize,
     values: [AtomicU32; TWIN_SCOPE_VALUES],
@@ -202,6 +210,9 @@ impl InstrumentScope {
     }
 
     pub fn read(&self, output: &mut [f32]) -> usize {
+        if let Some(readback) = &self.0.operator {
+            return readback.read(output);
+        }
         if let Some(snapshot) = &self.0.snapshot {
             return snapshot.read(output);
         }
@@ -240,9 +251,14 @@ impl ScopeTiming {
             SynthScope::Sampler(values) => (values.len(), None),
             SynthScope::EnvelopePair(values) => (values.len(), None),
             SynthScope::Bass(values) => (values.len(), None),
+            SynthScope::Operator(_) => (0, None),
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };
         let readback = InstrumentScope(Arc::new(ScopeState {
+            operator: match scope {
+                SynthScope::Operator(rate) => Some(Box::new(crate::operator::Readback::new(rate))),
+                _ => None,
+            },
             cpu: cpu.map(|(index, _)| (index, CpuReadback::default())),
             length,
             values: std::array::from_fn(|_| AtomicU32::new(0)),

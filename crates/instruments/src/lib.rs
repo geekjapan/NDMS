@@ -290,6 +290,7 @@ pub(crate) trait VoiceEngine: Send {
     fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
+    fn publish_operator_scope(&self, _: &operator::Readback) {}
     fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
         [0.0; PENDULUM_SCOPE_VALUES]
     }

@@ -15,6 +15,9 @@ use crate::dsp::{
 };
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
+mod scope;
+pub(crate) use scope::Readback;
+
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
     kind: 9,
@@ -172,6 +175,8 @@ struct Voice {
 
 pub(crate) struct Operator {
     voices: [Voice; 12],
+    last_voice: usize,
+    tap: scope::Tap,
     pedal: Sustain,
     operators: [Oscillator; 4],
     route: [usize; 4],
@@ -183,6 +188,7 @@ pub(crate) struct Operator {
     key_level: f64,
     mono: bool,
     manual_bend: f32,
+    pitch_preview: Option<f32>,
     bend_range: f32,
     mod_wheel: f32,
     initial_mod_wheel: f32,
@@ -232,6 +238,8 @@ impl Operator {
         let bend_range = (1.0 + f64::from(p[44]) * 11.0).round() as f32;
         Ok(Self {
             voices: [Voice::default(); 12],
+            last_voice: 0,
+            tap: scope::Tap::new(),
             pedal: Sustain::default(),
             operators,
             route,
@@ -243,6 +251,7 @@ impl Operator {
             key_level: p[41].into(),
             mono: p[42] >= 0.5,
             manual_bend: p[43],
+            pitch_preview: None,
             bend_range,
             mod_wheel: p[45],
             initial_mod_wheel: p[45],
@@ -282,6 +291,7 @@ impl Operator {
                 })
         };
         let offsets = self.expression_offsets();
+        self.last_voice = index;
         let voice = &mut self.voices[index];
         let legato =
             self.mono && self.glide < 1.0 && voice.active && voice.env[0].stage != Stage::Off;
@@ -338,6 +348,22 @@ impl Operator {
 }
 
 impl VoiceEngine for Operator {
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        Some(crate::SynthScope::Operator(self.sample_rate))
+    }
+
+    fn publish_operator_scope(&self, readback: &Readback) {
+        readback.publish(self);
+    }
+
+    fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
+        Some(&mut self.pitch_preview)
+    }
+
+    fn active_voices(&self) -> Option<usize> {
+        Some(self.voices.iter().filter(|voice| voice.active).count())
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let v = f64::from(value);
         match index {
@@ -451,7 +477,8 @@ impl VoiceEngine for Operator {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         let offsets = self.expression_offsets();
-        let semitones = (f64::from(self.manual_bend) - 0.5) * 2. * f64::from(self.bend_range);
+        let wheel = self.pitch_preview.unwrap_or(self.manual_bend);
+        let semitones = (f64::from(wheel) - 0.5) * 2. * f64::from(self.bend_range);
         let manual_bend = (semitones / 12.0).exp2();
         let inv_rate = self.sample_rate.recip();
         let smoothing = 1.0 - (-1.0 / (0.005 * self.sample_rate)).exp();
@@ -478,7 +505,8 @@ impl VoiceEngine for Operator {
                 voice.filter_coefficients = Some([goal, self.filter_k]);
             }
         }
-        for frame in output {
+        let mut f0 = 0.;
+        for (i, frame) in output.iter_mut().enumerate() {
             let mut mono = 0.0;
             for (index, voice) in self.voices.iter_mut().enumerate() {
                 if !voice.active {
@@ -524,6 +552,9 @@ impl VoiceEngine for Operator {
                     voice.active = false;
                     continue;
                 }
+                if f0 == 0. {
+                    f0 = hz;
+                }
                 let sample = carrier * self.carrier_gain;
                 let a1 = 1.0 / (1.0 + *g * (*g + *k));
                 let [one, two] = voice.filter;
@@ -539,13 +570,27 @@ impl VoiceEngine for Operator {
                     * (1.0 - self.velocity_level * (1.0 - voice.velocity))
                     * (1.0 + 0.5 * pressure)) as f32;
             }
+            if i % 4 == 0 {
+                self.tap.push(mono);
+            }
             let sample = mono * self.volume * 0.4;
             frame[0] += sample;
             frame[1] += sample;
         }
+        self.tap.finish(f0);
+        let voice = &mut self.voices[self.last_voice];
+        self.tap.envelopes = array::from_fn(|op| {
+            if voice.active {
+                voice.env[op].trace(self.operators[op].env.sustain)
+            } else {
+                [4., 0.]
+            }
+        });
     }
 
     fn reset(&mut self) {
+        self.tap.reset();
+        self.pitch_preview = None;
         self.voices = [Voice::default(); 12];
         self.pedal = Sustain::default();
         self.global = [0.0; 3];
