@@ -12,6 +12,7 @@ mod japanese_fonts;
 pub(crate) mod menu;
 pub(crate) mod palette;
 mod preview;
+mod tokens;
 pub(crate) mod track_palette;
 mod typography;
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub(crate) use builtin::{
     contrast_ink, device_card_text, invalid_custom_accent, solid_clips, waveform_style,
 };
 pub(crate) use preview::{CardPreview, RadiusStep, SkinPreview, radius, role_color, templates};
+pub(crate) use tokens::{ink, ink_on, role};
 
 pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
 pub const CANVAS: Color32 = Color32::from_rgb(24, 26, 29);
@@ -297,6 +299,7 @@ pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: A
     let light = palette.is_some_and(Palette::is_light);
     builtin::wear(classic, appearance, palette);
     preview::set_builtin_roles(palette, classic, appearance.accent == Accent::Orange);
+    tokens::wear_palette(palette, classic);
     typography::wear(ctx, typography::Typography::stock(classic));
     ctx.set_theme(if light {
         egui::Theme::Light

@@ -176,6 +176,25 @@ fn supported_names() -> impl Iterator<Item = (String, Color32)> {
         )
 }
 
+/// The stock constant that names a token in `color`.
+pub(super) fn stock_role(name: &str) -> Option<Color32> {
+    let track = || {
+        let number: usize = name.strip_prefix("Track")?.parse().ok()?;
+        TRACKS.get(number.checked_sub(1)?).copied()
+    };
+    ROLES
+        .iter()
+        .find_map(|&(role, stock)| (role == name).then_some(stock))
+        .or_else(track)
+}
+
+/// A token that a look without a palette paints in its own stock colour.
+pub(super) fn look_role(name: &str, classic: bool) -> Option<Color32> {
+    paint_roles(classic)
+        .into_iter()
+        .find_map(|(role, color)| (role == name).then_some(color))
+}
+
 fn stock_file(look: AppearanceLook) -> ThemeDraft {
     let classic = look == AppearanceLook::Classic;
     let palette = if classic {
@@ -222,6 +241,7 @@ pub(crate) struct SkinPreview {
     previous_preference: egui::ThemePreference,
     previous_typography: Typography,
     previous_patch: Option<PalettePatch>,
+    _tokens: super::tokens::Skin,
     context: egui::Context,
 }
 
@@ -352,6 +372,7 @@ impl SkinPreview {
             previous_preference,
             previous_typography,
             previous_patch,
+            _tokens: super::tokens::Skin::wear(&theme.data()["colors"], light),
             context: ctx.clone(),
         }
     }
@@ -450,7 +471,7 @@ fn palette_patch(
     })
 }
 
-fn file_color(colors: &Value, role: &str) -> Option<Color32> {
+pub(super) fn file_color(colors: &Value, role: &str) -> Option<Color32> {
     let hex = colors[role].as_str()?.strip_prefix('#')?;
     let shade = u32::from_str_radix(hex, 16).ok()?;
     let alpha = if hex.len() == 8 {
