@@ -342,14 +342,7 @@ impl Arrangement {
         };
         let mut scope = linked_targets(session, song, track, index, self.picked_alone);
         for &(id, alone) in &self.additional {
-            if let Some((track, index)) = song.tracks.iter().find_map(|track| {
-                track
-                    .clips
-                    .iter()
-                    .enumerate()
-                    .find(|(index, _)| clip_id(session, track, *index) == Some(id))
-                    .map(|(index, _)| (track, index))
-            }) {
+            if let Some((track, index)) = find_clip(session, song, id) {
                 for candidate in linked_targets(session, song, track, index, alone) {
                     if let Some(existing) =
                         scope.iter_mut().find(|target| target.id == candidate.id)
@@ -430,19 +423,14 @@ impl Arrangement {
         self.additional
             .iter()
             .filter_map(|&(id, _)| {
-                song.tracks.iter().find_map(|track| {
-                    track.clips.iter().enumerate().find_map(|(index, clip)| {
-                        (matches!(clip.content, ClipContent::Midi(_))
-                            && clip_id(session, track, index) == Some(id))
-                        .then_some((
-                            id,
-                            Selection {
-                                track: track.id,
-                                clip: Some(index),
-                            },
-                        ))
-                    })
-                })
+                let (track, index) = find_clip(session, song, id)?;
+                matches!(track.clips[index].content, ClipContent::Midi(_)).then_some((
+                    id,
+                    Selection {
+                        track: track.id,
+                        clip: Some(index),
+                    },
+                ))
             })
             .collect()
     }
@@ -845,9 +833,7 @@ impl Arrangement {
         if let Some((previous, id)) = self.reveal_moved_clip.take()
             && previous.generation == session.stamp().generation
             && previous.revision + 1 == session.stamp().revision
-            && let Some(track) = song.tracks.iter().find(|track| {
-                (0..track.clips.len()).any(|index| clip_id(session, track, index) == Some(id))
-            })
+            && let Some((track, _)) = find_clip(session, song, id)
         {
             self.reveal_track(track.id);
         }
@@ -878,33 +864,29 @@ impl Arrangement {
                 });
             }
         }
+        if let Some(id) = self.selected_clip
+            && let Some((track, index)) = find_clip(session, song, id)
+        {
+            self.selection = Some(Selection {
+                track: track.id,
+                clip: Some(index),
+            });
+            self.removed_track_selection = None;
+            return;
+        }
         if let Some(selection) = self.selection {
             self.removed_track_selection = None;
             if song.track(selection.track).is_none() {
                 self.select(selection.track);
                 self.selection = None;
                 self.removed_track_selection = Some(selection.track);
+            } else if self.selected_clip.is_some() {
+                self.select(selection.track);
             }
         } else if let Some(track) = self.removed_track_selection
             && song.track(track).is_some()
         {
             self.select(track);
-        }
-        let Some(id) = self.selected_clip else {
-            return;
-        };
-        let found = song.tracks.iter().find_map(|track| {
-            track.clips.iter().enumerate().find_map(|(index, _)| {
-                (clip_id(session, track, index) == Some(id)).then_some(Selection {
-                    track: track.id,
-                    clip: Some(index),
-                })
-            })
-        });
-        if let Some(selection) = found {
-            self.selection = Some(selection);
-        } else if let Some(selection) = self.selection {
-            self.select(selection.track);
         }
     }
 
@@ -3908,6 +3890,18 @@ fn clip_location(track: &Track, index: usize) -> Option<(ClipKind, usize)> {
         ClipContent::Audio { .. } => Some((ClipKind::Audio, index)),
         ClipContent::Midi(_) => Some((ClipKind::Midi, index - first_midi)),
     }
+}
+
+fn find_clip<'a>(
+    session: &ProjectSession,
+    song: &'a Song,
+    id: ClipId,
+) -> Option<(&'a Track, usize)> {
+    song.tracks.iter().find_map(|track| {
+        let index =
+            (0..track.clips.len()).find(|&index| clip_id(session, track, index) == Some(id))?;
+        Some((track, index))
+    })
 }
 
 pub(crate) fn clip_id(session: &ProjectSession, track: &Track, index: usize) -> Option<ClipId> {
