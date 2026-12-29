@@ -2446,6 +2446,7 @@ impl Desktop {
                         beat: self.playback.beat,
                         master: self.playback.mixer_master_controls(&workspace.session),
                         cue: self.playback.cue_monitor(&workspace.session),
+                        main: self.playback.main_output(),
                     }),
                     mixer::CueOutput::read(&self.playback),
                 );
@@ -2549,6 +2550,7 @@ impl Desktop {
                                 beat: self.playback.beat,
                                 master: self.playback.mixer_master_controls(&workspace.session),
                                 cue: self.playback.cue_monitor(&workspace.session),
+                                main: self.playback.main_output(),
                             }),
                             mixer::CueOutput::read(&self.playback),
                         ),

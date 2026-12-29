@@ -231,6 +231,7 @@ pub(crate) struct Readback<'a> {
     pub beat: f64,
     pub master: Option<[f32; 2]>,
     pub cue: crate::playback::CueMonitor,
+    pub main: crate::playback::MainOutput,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,6 +284,10 @@ pub(crate) fn show_with_stereo(
     let cue_monitor = readback
         .as_ref()
         .map(|readback| readback.cue)
+        .unwrap_or_default();
+    let main_output = readback
+        .as_ref()
+        .map(|readback| readback.main)
         .unwrap_or_default();
     let folded = readback.map_or(&empty, |readback| readback.folded_groups);
     let mut outline = crate::arrangement::Outline::new(session, song);
@@ -342,6 +347,9 @@ pub(crate) fn show_with_stereo(
     let room = ui.available_height() - footer;
     let track_height = (room - margin).max(previous.core.max(STRIP_MIN));
     let shown = sections.fit(layout, strip_height - bands_height);
+    // The master fader is as tall as a track's whole strip, so its extra row needs its own room.
+    let main_output =
+        (shown.io && track_height >= previous.core + sections::OUTPUT_ROW).then_some(main_output);
     let curves = track_faders::curves(ui, session);
     let track_values = |track: &Track, index: usize| {
         curves.get(index).map_or_else(
@@ -463,6 +471,7 @@ pub(crate) fn show_with_stereo(
             output_layout,
             session,
             master_position,
+            main_output,
             meters.1,
             playing,
             input,
@@ -1407,6 +1416,7 @@ fn master(
     layout: StripLayout,
     session: &ProjectSession,
     [pan, volume]: [f64; 2],
+    output: Option<crate::playback::MainOutput>,
     reading: Option<MixerLevel>,
     playing: bool,
     input: &mut MixerInput,
@@ -1415,6 +1425,7 @@ fn master(
     use ndms_session::{AutomationLaneKey, AutomationTarget};
 
     let stamp = session.stamp();
+    let mut optional = 0.;
     let strip = ui.vertical(|ui| {
         let (width, meter_left, rail_width, rail_stride) = match layout {
             StripLayout::Full => (98.0, 20.0, 15.0, 20.0),
@@ -1422,6 +1433,11 @@ fn master(
         };
         ui.set_width(width);
         ui.label(strong("Master", 13.0));
+        let top = ui.cursor().top();
+        if let Some(output) = output {
+            sections::output_row(ui, output);
+        }
+        optional = ui.cursor().top() - top;
         if let Some(pan) = master_pan(ui, layout, session, pan) {
             input.commands.push(Command::SetMasterPan { pan });
         }
@@ -1511,7 +1527,9 @@ fn master(
                 .color(color(if playing { GREEN } else { MUTED })),
         );
     });
-    input.strips.core = input.strips.core.max(strip.response.rect.height().ceil());
+    let height = strip.response.rect.height();
+    input.strips.core = input.strips.core.max((height - optional).ceil());
+    input.strips.full = input.strips.full.max(height.ceil());
     device_drop::drop_on(
         ui,
         strip.response.rect,
@@ -1832,6 +1850,7 @@ mod tests {
                         | crate::Action::OpenMixerDevices(..)
                         | crate::Action::ReenableAutomation
                         | crate::Action::ControlAutomation(..)
+                        | crate::Action::Seek(_)
                         | crate::Action::Undo
                         | crate::Action::Redo
                 ));

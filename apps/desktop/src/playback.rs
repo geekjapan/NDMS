@@ -21,7 +21,7 @@ pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
-pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_label};
+pub(crate) use output_routing::{ClickOutput, CueMonitor, MainOutput, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
 pub(crate) mod piano_preview;
