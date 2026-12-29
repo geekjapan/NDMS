@@ -89,12 +89,8 @@ impl Twin {
         }
         self.set_layout(layout);
         for part in 0..2 {
-            let mode = steps(
-                self.parts[part].patch.fixed[PartParam::VoiceMode as usize],
-                3.,
-            );
             // The interval's update takes the new mode over. Until then keys go up as before.
-            if mode != self.parts[part].controls.mode {
+            if self.parts[part].voice_mode() != self.parts[part].controls.mode {
                 self.release_part(part);
             }
         }

@@ -782,18 +782,24 @@ fn structural_changes_release_all_old_slots_even_above_the_new_cap() {
                 "{id}"
             );
             synth.process(&mut block, &[]);
-            assert_eq!(synth.active_voices(), Some(0), "{id}");
+            // Key 69 still waits for its stolen voice, so it is no old slot: the pinned Twin
+            // plays it until its key goes up (Twin.cpp:357-366, TwinVoices.cpp:234-241,414-420
+            // at ea4778c2). A mono mode would never end it.
+            let waiting = usize::from(id != "lo.voicemode");
+            assert_eq!(synth.active_voices(), Some(waiting), "{id}");
             synth.process(&mut block, &[on(0, 71)]);
             let count = match id {
                 "mode" => 2,
                 "lo.voicemode" => 12,
                 _ => 1,
             };
-            assert_eq!(synth.active_voices(), Some(count), "{id}");
+            assert_eq!(synth.active_voices(), Some(count + waiting), "{id}");
             automate(&mut synth, id, value + 0.01);
             synth.process(&mut block, &[]);
-            assert_eq!(synth.active_voices(), Some(count), "{id}");
+            assert_eq!(synth.active_voices(), Some(count + waiting), "{id}");
             synth.process(&mut block, &[off(0, 71)]);
+            assert_eq!(synth.active_voices(), Some(waiting), "{id}");
+            synth.process(&mut block, &[off(0, 69)]);
             assert_eq!(synth.active_voices(), Some(0), "{id}");
         });
     }
@@ -827,6 +833,36 @@ fn mode_change_is_local_and_voice_shares_recover_after_a_cap_increase() {
         synth.process(&mut block, &[off(0, 48), off(0, 49)]);
         assert_eq!(synth.active_voices(), Some(0));
     });
+}
+
+/// A stolen voice fades for 4 ms before its new note starts. A new cap or share meanwhile
+/// releases what sounds and lets that note start, and its key still ends it (Twin.cpp:357-366,
+/// TwinVoices.cpp:234-241,408-421 at ea4778c2). In the mono modes no key would, so it goes.
+#[test]
+fn a_note_waiting_for_a_stolen_voice_outlives_a_new_voice_cap() {
+    let state = layout_state(&[
+        ("mode", 1.),
+        ("share", 0.),
+        ("lo.a.aenvr", 0.),
+        ("up.a.aenvr", 0.),
+    ]);
+    let mut block = [[0.; 2]; 1024];
+    for (edit, value, sounding) in [
+        ("voices", 0., Some(1)),
+        ("share", 1., Some(1)),
+        ("lo.voicemode", 1., Some(0)),
+    ] {
+        let mut synth = new(Some(&state), 48000).unwrap();
+        allocator::assert_no_heap(|| {
+            // Lower has two voices below the split key, so the third note steals one.
+            synth.process(&mut block[..64], &[on(0, 40), on(0, 43), on(32, 47)]);
+            automate(&mut synth, edit, value);
+            synth.process(&mut block, &[]);
+            assert_eq!(synth.active_voices(), sounding, "{edit}");
+            synth.process(&mut block, &[off(0, 47)]);
+            assert_eq!(synth.active_voices(), Some(0), "{edit}");
+        });
+    }
 }
 
 // Last stereo frame of each 512-frame interval from Nota ea4778c2 at 48 kHz.

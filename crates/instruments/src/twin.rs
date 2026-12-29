@@ -543,8 +543,13 @@ impl Part {
     fn arrange(&mut self) {
         if std::mem::take(&mut self.keys_leaving) {
             self.held = Held::default();
-            self.controls.mode = steps(self.patch.fixed[PartParam::VoiceMode as usize], 3.0);
+            self.controls.mode = self.voice_mode();
         }
+    }
+
+    /// The voice mode now set. The part takes it over once it is rearranged.
+    fn voice_mode(&self) -> usize {
+        steps(self.patch.fixed[PartParam::VoiceMode as usize], 3.0)
     }
 
     fn reset(&mut self, part: usize) {
@@ -774,12 +779,14 @@ impl Twin {
     }
 
     /// Lets the part's notes go at the next control interval (`Twin::updateControl`). A note
-    /// that starts before then belongs to the new arrangement and stays. A note still waiting
-    /// for its voice goes at once: in Mono or Unison no key would end it.
+    /// that starts before then belongs to the new arrangement and stays, and so does a note
+    /// still waiting for its voice. In the mono modes no key would end that one, and Single has
+    /// no Upper part (Twin.cpp:367-374), so there it goes.
     fn release_part(&mut self, part: usize) {
         self.parts[part].keys_leaving = true;
+        let stays = self.parts[part].voice_mode() == 0 && (part == 0 || self.layout.mode != 0);
         for voice in &mut self.voices {
-            if voice.pending.is_some_and(|note| note.part == part) {
+            if !stays && voice.pending.is_some_and(|note| note.part == part) {
                 voice.pending = None;
             }
             voice.leaving |= voice.gate && voice.part == part;
@@ -986,7 +993,8 @@ impl Twin {
             let held = self.parts[part].held.remove(key);
             let ctl = self.parts[part].controls;
             if ctl.mode == 0 {
-                for voice in &mut self.voices[slice] {
+                // A note that waited through a new share can sound outside the part's slice.
+                for voice in self.voices.iter_mut().filter(|voice| voice.part == part) {
                     if voice.gate && !voice.sequence && voice.note == key {
                         voice.release(velocity);
                     }
