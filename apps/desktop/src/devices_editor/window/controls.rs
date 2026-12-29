@@ -178,6 +178,18 @@ fn picker(
     .inner
 }
 
+/// What the two size buttons and the gap before them take up in the current style.
+pub(in crate::devices_editor) fn size_width(ui: &Ui) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = |text: &str| {
+        let ink = egui::Color32::PLACEHOLDER;
+        let galley = ui.painter().layout_no_wrap(text.into(), font.clone(), ink);
+        galley.size().x
+    };
+    let spacing = ui.spacing();
+    text("S") + text("L") + 4.0 * spacing.button_padding.x + 2.0 * spacing.item_spacing.x
+}
+
 pub(in crate::devices_editor) fn size(ui: &mut Ui, language: Language, mini: bool) -> Option<bool> {
     let mut selected = mini;
     ui.horizontal(|ui| {

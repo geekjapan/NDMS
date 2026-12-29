@@ -281,7 +281,8 @@ pub(in crate::devices_editor) fn pad_drag(
     let recording = crate::record::parameters::graph_recording(ui.ctx(), stamp);
     let commits = std::array::from_fn(|i| {
         let (index, current) = axes[i];
-        let changed = (current - values[i]).abs() > f64::from(f32::EPSILON);
+        // A pointer at the same height reads a few millionths apart, by where the pad sits.
+        let changed = (current - values[i]).abs() > 1e-6;
         moved[i] |= changed;
         if dragging && moved[i] {
             super::record_touch(ui, card, chain, index, Some((values[i], released)));

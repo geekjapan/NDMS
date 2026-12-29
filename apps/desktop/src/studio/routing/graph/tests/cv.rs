@@ -811,7 +811,8 @@ fn modular_cv_drops_on_volt_and_velocity_controls_and_changes_rendered_audio() {
     for (device, control, kind, slot, parameter, track_device) in [
         (
             "Volt",
-            "Cutoff",
+            // VoltSynth.cpp:172-184
+            "Filter 1 Freq",
             1,
             -1,
             16,

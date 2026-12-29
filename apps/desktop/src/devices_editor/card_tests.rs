@@ -107,7 +107,8 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         // value: PhysicalSynth.cpp:94, WavetableParams.cpp:215, BassSynth.cpp:98, Knob.cs:141-143.
         (DeviceKind::Instrument, 2) => Some(("Noise Env", "noiseenv", 0.0, 1.0)),
         (DeviceKind::Instrument, 5) => Some(("Sub Level", "sublevel", 0.0, 1.0)),
-        (DeviceKind::Instrument, 6) => Some(("Mod wheel", "modwheel", 0.0, 1.0)),
+        // VoltSynth.cpp:182 names it.
+        (DeviceKind::Instrument, 6) => Some(("Mod Wheel", "modwheel", 0.0, 1.0)),
         (DeviceKind::Instrument, 7) => Some(("Bend Range", "bendrange", 0.0, 1.0)),
         (DeviceKind::Instrument, 8) => Some(("Rate (%)", "rate", -100.0, 100.0)),
         (DeviceKind::Instrument, 10) => Some(("Size", "grainsize", 4.0, 400.0)),

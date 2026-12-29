@@ -1370,7 +1370,8 @@ impl DeviceEditor {
                     .or(volt_view.filter(|_| !in_window))
                 {
                     ui.horizontal(|ui| {
-                        let title = title(ui, (ui.available_width() - 58.0).max(0.0));
+                        let buttons = window::controls::size_width(ui);
+                        let title = title(ui, (ui.available_width() - buttons).max(0.0));
                         if let Some(next) = window::controls::size(ui, chain.language, small) {
                             commands.push(Command::SetDeviceParameter {
                                 device: card.id,

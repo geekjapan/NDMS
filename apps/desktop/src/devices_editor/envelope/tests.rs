@@ -438,10 +438,11 @@ fn volt_bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
         };
         // The common time scale clamps these contours' span to 50 ms.
         assert!(0.040 + minimum_decay + 0.004 < 0.050);
-        let (plot_width, origins) = if kind == 6 {
-            (212.0, [16.0, 252.0])
-        } else {
+        // BassInstrumentCard.cs:472-473 puts its pair side by side, as Volt does.
+        let (plot_width, origins) = if kind == 13 {
             (448.0, [16.0; 2])
+        } else {
+            (212.0, [16.0, 252.0])
         };
         let pixels_per_second = plot_width * 0.82 / 0.050;
         for ((attack_node, time), x) in attacks.into_iter().zip([0.020, 0.040]).zip(origins) {
