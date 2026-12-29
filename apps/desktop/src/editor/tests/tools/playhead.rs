@@ -513,3 +513,18 @@ fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
         expected["tracks"]
     );
 }
+
+#[test]
+fn f2154_join_must_not_drop_distinct_note_extensions() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        *notes = json!([
+            {"pitch":60, "start":0.5, "length":1.0, "velocity":0.8, "extension":{"tag":5}},
+            {"pitch":60, "start":1.5, "length":1.0, "velocity":0.8, "extension":{"tag":7}}
+        ]);
+    });
+    roll.focus_grid();
+    roll.key(Key::A, Modifiers::COMMAND, true);
+    assert_eq!(roll.editor.selected_notes.len(), 2);
+    let edits = roll.transport_frame(1., vec![press(Key::N)]).1;
+    assert!(edits.is_empty(), "{edits:?}");
+}
