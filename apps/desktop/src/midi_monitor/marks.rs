@@ -314,6 +314,7 @@ pub(crate) fn control(ui: &Ui, response: &Response, target: AutomationTarget) {
         },
         _ => return,
     };
+    super::card_learn::control(ui, response, target);
     mark(ui, response, |known| known == target);
 }
 

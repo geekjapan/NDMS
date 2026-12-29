@@ -430,6 +430,11 @@ impl Song {
         Ok(command)
     }
 
+    /// Everything that a mapping of the song moves.
+    pub(super) fn targets(&self) -> impl Iterator<Item = &LearnTarget> {
+        self.routes.values().flatten().map(|(target, _)| target)
+    }
+
     fn has_transport(&self) -> bool {
         self.changes.iter().any(|(t, c)| {
             matches!(c, Change::Pin { .. }) && TRANSPORT.iter().any(|entry| entry.0 == *t)

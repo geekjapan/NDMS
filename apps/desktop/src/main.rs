@@ -5417,6 +5417,12 @@ impl Desktop {
                         .midi_event(ctx, selected, note, channel, number, value)
                 },
             );
+            if self.midi_monitor.take_reveal_mappings() {
+                self.browser.reveal_manual_tab("ui:browser.tab.midi-map");
+                self.browser_visible = true;
+                self.clip_maximized = false;
+                ctx.request_repaint();
+            }
             let profile_action = self.midi_monitor.take_profile_action();
             for launch in launches {
                 self.controller_launch(ctx, launch);

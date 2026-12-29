@@ -120,6 +120,13 @@ impl Monitor {
             })
     }
 
+    pub(crate) fn take_reveal_mappings(&mut self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        return std::mem::take(&mut self.controller.reveal_mappings);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        false
+    }
+
     pub(crate) fn end_automation_pass(&mut self) {
         // A delayed pre-stop CC must not become a second, manual edit after Stop.
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

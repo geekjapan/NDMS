@@ -508,6 +508,18 @@ impl Binding {
         }
     }
 
+    /// The control on screen that this mapping moves.
+    pub(super) fn control(&self) -> Option<profiles::Target> {
+        match &self.scope {
+            Scope::Fixed { id: Some(id), .. } => Some(profiles::Target::Track(*id, self.parameter)),
+            Scope::Device {
+                target: Some(target),
+                ..
+            } => target.control(),
+            _ => None,
+        }
+    }
+
     pub fn source_label(&self) -> Option<String> {
         match self.source()? {
             Source::Midi(_, control) => Some(control.label()),
@@ -1284,6 +1296,29 @@ impl LearnTarget {
             }
             _ => return None,
         })
+    }
+
+    /// The control on screen that this target is.
+    pub(super) fn control(&self) -> Option<profiles::Target> {
+        match self {
+            Self::Fixed(track, parameter) => Some(profiles::Target::Track(*track, *parameter)),
+            Self::Master => Some(profiles::Target::Master),
+            Self::Device(target) => target.control(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn from_control(target: profiles::Target, session: &ProjectSession) -> Option<Self> {
+        match target {
+            profiles::Target::Track(track, parameter) => Some(Self::Fixed(track, parameter)),
+            profiles::Target::Master => Some(Self::Master),
+            profiles::Target::Device { id, index } => {
+                device::Target::for_control(session, id, index).map(Self::Device)
+            }
+            profiles::Target::Send(..)
+            | profiles::Target::Macro { .. }
+            | profiles::Target::Hosted(_) => None,
+        }
     }
 
     pub(super) fn song_label(&self, session: &ProjectSession) -> String {

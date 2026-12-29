@@ -93,6 +93,8 @@ pub(super) struct Controller {
     pub(super) test: Option<TestPort>,
     pub(super) listening_paused: bool,
     pub(super) learn_armed: Option<LearnOrigin>,
+    /// MIDI Learn has just started here, so the list of mappings comes into view.
+    pub(super) reveal_mappings: bool,
     pub(super) script_learn: Option<ScriptLearn>,
     pub(super) profile_revision: u64,
     pub(super) connection_revision: u64,
@@ -516,6 +518,20 @@ impl Controller {
                 } else {
                     BTreeMap::new()
                 },
+                picked: self.pending.as_ref().and_then(LearnTarget::control),
+                assigned: if self.learn_armed.is_some() {
+                    self.preferences
+                        .bindings
+                        .iter()
+                        .filter(|binding| {
+                            binding.visible(self.preferences.source.as_ref(), Some(session))
+                        })
+                        .filter_map(super::mapping::Binding::control)
+                        .chain(self.song.targets().filter_map(LearnTarget::control))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 error: self.learn_error,
             });
         card_learn::prepare(ctx, state);
@@ -540,13 +556,17 @@ impl Controller {
                     self.pending = None;
                     self.learn_error = None;
                     self.arm(Some(LearnOrigin::Local));
+                    self.reveal_mappings = true;
                 }
                 card_learn::Intent::Cancel if state.armed => {
-                    if let Some(LearnTarget::Device(target)) = &self.pending
-                        && state.pending.is_some()
-                        && state.pending == target.midi_parameter()
-                    {
+                    let pending = self.pending.as_ref().and_then(LearnTarget::control);
+                    if pending.is_some() && pending == state.picked {
                         self.pending = None;
+                    }
+                }
+                card_learn::Intent::PickControl(target) if state.armed => {
+                    if let Some(target) = LearnTarget::from_control(target, session) {
+                        self.learn_target(target);
                     }
                 }
                 card_learn::Intent::Pick(track, device, index) if state.armed => {

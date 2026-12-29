@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Shared MIDI Learn switch adapted from Nota MidiCardHeader.cs.
+// Shared MIDI Learn switch adapted from Nota MidiCardHeader.cs. The outlines around the
+// controls follow MidiLearnOverlay.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use eframe::egui::{self, Context, Id, Ui};
+use eframe::egui::{self, Context, Id, Response, Sense, Stroke, StrokeKind, Ui};
 use ndms_session::{DeviceId, DeviceKind, Stamp, TrackId};
 use serde_json::Value;
+
+use super::profiles::Target;
+use crate::theme::{AMBER, GREEN, RadiusStep, color, radius, role_color};
 
 const LEARN: &str = "midi-card-learn";
 
@@ -16,6 +20,9 @@ pub(super) struct State {
     pub armed: bool,
     pub pending: Option<(DeviceId, usize)>,
     pub mapped: BTreeMap<(DeviceId, usize), String>,
+    /// The outlined control that waits for a message, and the ones that have a mapping.
+    pub picked: Option<Target>,
+    pub assigned: Vec<Target>,
     pub error: Option<&'static str>,
 }
 
@@ -23,6 +30,7 @@ pub(super) struct State {
 pub(super) enum Intent {
     Toggle,
     Pick(TrackId, DeviceId, usize),
+    PickControl(Target),
     Cancel,
 }
 
@@ -39,7 +47,8 @@ pub(super) fn take(ctx: &Context) -> Option<(Arc<State>, Intent)> {
         (state, intent)
     });
     intent.or_else(|| {
-        let state = state.filter(|state| state.armed && state.pending.is_some())?;
+        let state = state
+            .filter(|state| state.armed && (state.pending.is_some() || state.picked.is_some()))?;
         let clicked = ctx.input(|input| {
             input.pointer.primary_clicked()
                 || input.events.iter().any(|event| {
@@ -54,6 +63,49 @@ pub(super) fn take(ctx: &Context) -> Option<(Arc<State>, Intent)> {
 fn state(ui: &Ui) -> Option<Arc<State>> {
     ui.data(|data| data.get_temp::<Option<Arc<State>>>(Id::new(LEARN)))
         .flatten()
+}
+
+/// While MIDI Learn is on, outline a control that it can map. A click then picks the control
+/// instead of moving it.
+pub(super) fn control(ui: &Ui, response: &Response, target: Target) {
+    if !learnable(target) {
+        return;
+    }
+    let Some(state) = state(ui).filter(|state| state.armed) else {
+        return;
+    };
+    let rect = response.rect.expand(2.0);
+    let glass = ui.interact(rect, response.id.with(LEARN), Sense::click_and_drag());
+    let accent = role_color("Accent", color(AMBER));
+    let (outline, wash, width) = if state.picked == Some(target) {
+        (accent, 0x4D, 2.5)
+    } else if state.assigned.contains(&target) {
+        (role_color("Success", color(GREEN)), 0x2E, 1.5)
+    } else {
+        (accent, 0x26, 1.5)
+    };
+    ui.painter().rect(
+        rect,
+        f32::from(radius(RadiusStep::ValueBar, 3)),
+        outline.gamma_multiply_u8(wash),
+        Stroke::new(width, outline),
+        StrokeKind::Inside,
+    );
+    // A press of any length picks it, and so does one that then moves.
+    if glass.clicked() || glass.drag_stopped() {
+        ui.data_mut(|data| {
+            data.insert_temp(Id::new(LEARN), (state, Intent::PickControl(target)));
+        });
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Sends, rack macros and hosted parameters have no direct mapping yet.
+fn learnable(target: Target) -> bool {
+    matches!(
+        target,
+        Target::Track(..) | Target::Master | Target::Device { .. }
+    )
 }
 
 pub(crate) fn toggle(ctx: &Context) {

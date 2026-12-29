@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{TrackLocation, tracks};
 use crate::devices_editor::{device_name, learnable_effect_parameters, stage_values};
-use crate::midi_monitor::hosted;
+use crate::midi_monitor::{hosted, profiles::Target as Control};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::midi_monitor) struct Target {
@@ -142,6 +142,20 @@ impl Target {
 
     pub fn midi_parameter(self) -> Option<(DeviceId, usize)> {
         (self.stage == DeviceKind::Midi && self.child.is_none()).then_some((self.id, self.index))
+    }
+
+    /// A parameter that a card draws for a device outside any rack.
+    pub fn for_control(session: &ProjectSession, id: DeviceId, index: usize) -> Option<Self> {
+        let target = Self::from_song(session, id, index, None, None)?;
+        target.parameter(session)?;
+        Some(target)
+    }
+
+    pub fn control(self) -> Option<Control> {
+        (self.child.is_none() && !self.is_hosted()).then_some(Control::Device {
+            id: self.id,
+            index: self.index,
+        })
     }
 
     pub fn for_hosted(session: &ProjectSession, address: hosted::Address) -> Option<Self> {
