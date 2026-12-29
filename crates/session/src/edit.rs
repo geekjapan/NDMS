@@ -1671,6 +1671,9 @@ impl<'a> Candidate<'a> {
             }
         }
         for peer in peers {
+            if let NoteEdit::BendRoute { index, route } = edit {
+                lilt::check_destination(&self.tracks()[peer.track], self.clip(peer), index, route)?;
+            }
             let change = edit.apply(list(self.clip_mut(peer)?, "notes")?)?;
             match change {
                 NoteIdentityChange::Append(count) => self

@@ -7,7 +7,8 @@ use ndms_engine::BendRoute;
 use serde_json::{Value, json};
 
 use super::{
-    Candidate, NoteEdit, note_length, object, pitch_expression::ManualVibrato, validate_expression,
+    Candidate, NoteEdit, items, note_length, object, pitch_expression::ManualVibrato,
+    validate_expression,
 };
 use crate::{ClipId, ExpressionDimension, NoteId, NoteLiltEdit, ProjectSession, SessionError};
 
@@ -87,6 +88,59 @@ impl ProjectSession {
             .or_else(|| Settings::read(&mpe["liltSettings"]).map(|settings| settings.route))?;
         BendRoute::from_packed(code)
     }
+}
+
+pub(super) fn check_destination(
+    track: &Value,
+    clip: &Value,
+    index: usize,
+    route: BendRoute,
+) -> Result<(), SessionError> {
+    let notes = items(&clip["notes"]);
+    let note = &notes[index];
+    let channel = route.channel();
+    if channel == 0 || Settings::read(&note["mpe"]["liltSettings"]).is_none_or(|s| s.bypassed) {
+        return Ok(());
+    }
+    let controller = route.controller().map_or(128, u16::from);
+    if items(&track["automation"]).iter().any(|lane| {
+        lane["target"] == 7
+            && lane["paramIndex"] == controller
+            && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
+            && lane["chain"].is_null()
+            && lane["slot"].is_null()
+            && !items(&lane["points"]).is_empty()
+    }) || items(&clip["controllers"]).iter().any(|lane| {
+        lane["ctl"] == controller
+            && lane["channel"].as_u64().unwrap_or(0) <= 1
+            && !items(&lane["beats"]).is_empty()
+            && !items(&lane["values"]).is_empty()
+    }) {
+        return Err(SessionError::InvalidEdit(
+            "LILT bend conflicts with controller automation",
+        ));
+    }
+    let start = note["start"].as_f64().unwrap_or_default();
+    let end = start + note_length(note)?;
+    for (i, other) in notes.iter().enumerate() {
+        if index == i || other["muted"] == true {
+            continue;
+        }
+        let onset = other["start"].as_f64().unwrap_or_default();
+        if onset >= end || onset + other["length"].as_f64().unwrap_or_default() <= start {
+            continue;
+        }
+        let other_channel = Settings::read(&other["mpe"]["liltSettings"])
+            .filter(|state| !state.bypassed)
+            .and_then(|state| BendRoute::from_packed(state.route))
+            .map_or(1, BendRoute::channel);
+        if channel == other_channel || (channel > 1 && other_channel == 0) {
+            return Err(SessionError::InvalidEdit(
+                "LILT bend conflicts with an overlapping note",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn set_route(note: &mut Value, route: BendRoute) -> Result<(), SessionError> {

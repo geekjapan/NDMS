@@ -840,11 +840,45 @@ fn bend_output_edits_the_linked_routes_without_rebaking_the_take() {
     ] {
         assert!(roll.control(label).1.is_empty());
     }
+    for (label, value) in [
+        ("Channel", 3.0),
+        ("Bend range (±st)", 12.0),
+        ("Controller", 2.0),
+    ] {
+        use eframe::egui::accesskit::ActionData;
+        let tree = roll
+            .frame(vec![])
+            .0
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.numeric_value().is_some())
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {label} {:?}",
+                    tree.nodes
+                        .iter()
+                        .filter(|(_, n)| n.numeric_value().is_some())
+                        .map(|(_, n)| (n.label(), n.value(), n.numeric_value()))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .0;
+        let (_, changes) = roll.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target,
+            action: Action::SetValue,
+            data: Some(ActionData::NumericValue(value)),
+        })]);
+        assert!(changes.is_empty());
+    }
     let commands = roll.control("Apply bend output").1;
     assert_eq!(commands.len(), 1);
     roll.apply(&commands);
     let changed = roll.session.document().manifest().clone();
-    let route = 1 | (2 << 5) | (12 << 12);
+    let route = 3 | (12 << 5) | (3 << 12);
     for index in [0, 1] {
         let old = &before["tracks"][0]["midiClips"][index]["notes"][0];
         let mut expected = old.clone();

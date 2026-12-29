@@ -956,3 +956,52 @@ fn session_bend_output_preserves_extension_data_and_rejects_unsafe_targets_atomi
     session.redo(session.stamp()).unwrap();
     assert_eq!(manifest(&session), &after);
 }
+
+#[test]
+fn lilt_bend_output_avoids_channel_and_automation_conflicts() {
+    use ndms_engine::BendRoute;
+    let mpe = json!({"liltSettings": [
+        0, 5, 1, 11, 2, 12, 3, 13, 4, 14, 5, 5.5, 6, 35, 7, 0.7, 8, 0.2, 9, 0.15, 10, 0.35,
+        11, 0.25, 12, 0.75, 13, 1, 14, 0.15, 15, 1536, 16, 0, 17, 0
+    ], "bendRoute":[0,1536], "bend":[0,0.25]});
+    let mut session = fixture(json!([{
+        "type":1, "automation":[{"target":7,"paramIndex":11,"points":[{"beat":0,"value":0.5}]}],
+        "sessionSlots":[{"scene":0,"lengthBeats":1,
+            "controllers":[{"ctl":128,"beats":[0],"values":[0.25]}],
+            "notes":[
+                {"pitch":60,"length":0.25,"mpe":mpe},
+                {"pitch":61,"length":0.125},
+                {"pitch":62,"length":0.25,"muted":true,"mpe":mpe},
+                {"pitch":63,"start":0.25,"length":0.25,"mpe":mpe}
+            ]
+        }]
+    }]));
+    let before = manifest(&session).clone();
+    let track = session.track_id(0).unwrap();
+    let clip = session.session_clip_id(track, 0).unwrap();
+    let note = session.note_id(clip, 0).unwrap();
+    let edit = |channel, cc| Command::EditSessionClip {
+        track,
+        scene: 0,
+        clip,
+        edits: vec![Command::SetNoteBendRoute {
+            note,
+            route: BendRoute::new(channel, 12, cc).unwrap(),
+        }],
+    };
+    for command in [edit(1, Some(2)), edit(3, None), edit(3, Some(11))] {
+        assert!(session.apply(session.stamp(), &[command]).is_err());
+    }
+    assert_eq!(manifest(&session), &before);
+    assert!(!session.can_undo());
+    apply(&mut session, &[edit(3, Some(2))]);
+    assert_eq!(
+        session.note_bend_route(note),
+        BendRoute::new(3, 12, Some(2))
+    );
+    apply(&mut session, &[edit(0, Some(11))]);
+    assert_eq!(
+        session.note_bend_route(note),
+        BendRoute::new(0, 12, Some(11))
+    );
+}
