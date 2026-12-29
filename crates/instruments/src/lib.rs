@@ -13,6 +13,7 @@ mod keys;
 mod monolith;
 mod mosaic;
 mod operator;
+pub use operator::RATIOS as OPERATOR_RATIOS;
 mod pedals;
 mod pendulum;
 mod pentad;

@@ -10,6 +10,7 @@ pub(in crate::devices_editor) const BEATS: [&str; 13] = [
 
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) enum Quantity {
+    Operator(super::super::operator::units::Scale),
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
     Square(f64, &'static str),
@@ -65,6 +66,7 @@ impl Quantity {
     pub(in crate::devices_editor) fn format(self, raw: f64) -> String {
         let raw = raw.clamp(0., 1.);
         let (value, unit, places) = match self {
+            Self::Operator(scale) => return scale.format(raw),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
@@ -85,6 +87,7 @@ impl Quantity {
 
     pub(in crate::devices_editor) fn parse(self, text: &str) -> Option<f64> {
         let unit = match self {
+            Self::Operator(scale) => return scale.parse(text),
             Self::Linear(_, _, u, _) | Self::Log(_, _, u, _) | Self::Square(_, u) => u,
             Self::SignedHz => "Hz",
             Self::Division => {
@@ -107,13 +110,14 @@ impl Quantity {
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::Division => unreachable!(),
+            Self::Division | Self::Operator(_) => unreachable!(),
         };
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }
 
     pub(in crate::devices_editor) fn snap(self, value: f64) -> f64 {
         match self {
+            Self::Operator(scale) => scale.snap(value),
             Self::Division => (value * 12.).round() / 12.,
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),
             _ => value,

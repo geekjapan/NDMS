@@ -10,6 +10,9 @@ use crate::theme;
 
 #[cfg(test)]
 mod tests;
+pub(super) mod units;
+
+pub(super) const KIND: i32 = 9;
 
 const OUT: usize = 4;
 const NAMES: [&str; OUT] = ["A", "B", "C", "D"];

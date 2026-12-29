@@ -346,3 +346,62 @@ fn implicit_synth_exposes_the_same_lanes_as_an_explicit_synth() {
     assert_eq!(controls(json!({})), explicit);
     assert!(controls(json!({"pluginId":"external"})).is_empty());
 }
+
+#[test]
+fn operator_physical_units_cover_the_persisted_layout_and_round_like_the_engine() {
+    let session = project();
+    let synth = &session.document().manifest()["tracks"][0]["instrument"];
+    let native = Ok(values(&session));
+    let fields = parameters(DeviceKind::Instrument, synth, Some(&native)).unwrap();
+    assert_eq!(fields.len(), 64);
+    let scale = |id: &str| {
+        let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
+        units::definition(index, 5.).1
+    };
+    for (i, value) in values(&session).into_iter().enumerate() {
+        let (name, unit) = units::definition(i, 2.);
+        assert_eq!(fields[i].name(), name);
+        let text = unit.format(value.into());
+        assert!(unit.parse(&text).is_some(), "{name} {text}");
+        for invalid in ["NaN", "∞", "1/0", "2 watts"] {
+            assert_eq!(unit.parse(invalid), None, "{name} {invalid}");
+        }
+    }
+    for op in ["a", "b", "c", "d"] {
+        let field = |suffix| scale(&format!("{op}{suffix}"));
+        for (i, ratio) in [
+            0.5, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 16.,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let raw = i as f64 / 15.;
+            assert_eq!(field("coarse").format(raw), format!("×{ratio}"));
+            assert_eq!(field("coarse").parse(&format!("{ratio}")), Some(raw));
+        }
+        assert_eq!(field("coarse").parse("×15"), None);
+        assert_eq!(field("semi").format(0.3125), "−5");
+        assert_eq!(field("semi").format(0.6875), "+5");
+        assert_eq!(field("semi").parse("−7 st"), Some(0.5 - 7. / 24.));
+        assert_eq!(field("fine").format(1.), "+48 c");
+        assert_eq!(field("fine").parse("−24 ¢"), Some(0.25));
+        assert_eq!(field("level").format(0.), "−∞ dB");
+        assert_eq!(field("sus").format(0.5), "−6.0 dB");
+        assert_eq!(field("level").parse("-20 dB"), Some(0.1));
+        assert_eq!(field("wave").parse("Saw"), Some(2. / 3.));
+        assert_eq!(field("atk").format(0.), "1 ms");
+        assert_eq!(field("dec").format(1.), "6.00 s");
+        assert_eq!(field("rel").parse("8000 ms"), Some(1.));
+        assert_eq!(field("dcurve").parse("−50%"), Some(0.25));
+        assert_eq!(field("rcurve").format(1.), "+100%");
+        assert_eq!(field("envexp").format(1.), "Exp");
+    }
+    assert_eq!(scale("filtype").parse("bp"), Some(1.));
+    assert_eq!(scale("filfreq").parse("18 kHz"), Some(1.));
+    assert_eq!(scale("filfreq").format(0.), "60 Hz");
+    assert_eq!(scale("fmdepth").format(1.), "200%");
+    assert_eq!(scale("bend").parse("−2.5 st"), Some(0.25));
+    assert_eq!(scale("bendrange").parse("±5 st"), Some(4. / 11.));
+    assert_eq!(scale("glide").format(0.), "off");
+    assert_eq!(scale("glide").parse("1.2 s"), Some(1.));
+}

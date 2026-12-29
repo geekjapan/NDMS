@@ -511,15 +511,27 @@ pub(super) fn parameters(
                 .iter()
                 .zip(values.iter())
                 .enumerate()
-                .map(|(index, (p, value))| Parameter {
-                    index,
-                    name: p.id.into(),
-                    value: f64::from(*value),
-                    low: 0.0,
-                    high: 1.0,
-                    unit: "normalized",
-                    control: Control::Number { integral: false },
-                    snapshot: p.id != "view",
+                .map(|(index, (p, value))| {
+                    let mut param = Parameter {
+                        index,
+                        name: p.id.into(),
+                        value: f64::from(*value),
+                        low: 0.0,
+                        high: 1.0,
+                        unit: "normalized",
+                        control: Control::Number { integral: false },
+                        snapshot: p.id != "view",
+                    };
+                    if kind == super::operator::KIND {
+                        use super::operator::units::{bend_range, definition};
+                        let range = values.get(44).map_or(2., |&v| bend_range(f64::from(v)));
+                        let (name, scale) = definition(index, range);
+                        param.name = name;
+                        param.unit = "";
+                        param.control =
+                            Control::Physical(Quantity::Operator(scale), f64::from(p.default));
+                    }
+                    param
                 })
                 .collect()
         }
