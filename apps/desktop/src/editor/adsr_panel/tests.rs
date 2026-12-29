@@ -23,7 +23,7 @@ struct View {
 }
 
 impl View {
-    fn new(adsr: Value) -> Self {
+    fn new(adsr: serde_json::Value) -> Self {
         let document = ProjectDocument::new();
         let mut manifest = document.manifest().clone();
         manifest["tracks"] = json!([{"type": 0, "audioClips": [

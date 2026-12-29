@@ -3367,7 +3367,7 @@ impl Editor {
             (Section::EnvelopeCleanUp, 6.0),
         ];
         let show_point_sections = self.audio_tools.envelope();
-        let clock = target.song.tempo.clock_bpm(self.playhead);
+        let clock_bpm = target.song.tempo.clock_bpm(self.playhead);
         let adsr_length = if retained.is_some() {
             material.shape_length
         } else {
@@ -3408,7 +3408,7 @@ impl Editor {
                         adsr_control(
                             ui,
                             target,
-                            (adsr_length, clock),
+                            (adsr_length, clock_bpm),
                             out,
                             true,
                             &mut value_preview,
@@ -3437,7 +3437,7 @@ impl Editor {
             inline_adsr = adsr_control(
                 ui,
                 target,
-                (adsr_length, clock),
+                (adsr_length, clock_bpm),
                 out,
                 false,
                 &mut value_preview,
