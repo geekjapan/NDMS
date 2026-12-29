@@ -2907,6 +2907,9 @@ impl Editor {
                             .and_then(|entry| entry["name"].as_str())
                             .unwrap_or("Missing articulation")
                     };
+                    if multi || ui.available_size_before_wrap().x < ui.spacing().combo_width {
+                        ui.end_row();
+                    }
                     egui::ComboBox::from_id_salt("articulation")
                         .selected_text(label)
                         .show_ui(ui, |ui| self.articulation_choices(ui, clips, target, out));
