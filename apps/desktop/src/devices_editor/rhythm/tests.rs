@@ -11,6 +11,7 @@ use serde_json::json;
 use super::super::{Chain, find_card, parameters, tests};
 use super::{KIND, QUIET, Row, STEP_HEIGHT, VELOCITY_HEIGHT, show};
 
+mod card;
 mod samples;
 
 struct Panel {

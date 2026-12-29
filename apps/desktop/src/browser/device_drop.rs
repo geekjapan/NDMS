@@ -10,7 +10,7 @@ use ndms_racks::RackKind;
 use ndms_session::preset::{FactoryPreset, PresetPatch, PresetTarget};
 use ndms_session::{
     Command, DeviceId, DeviceKind, FactoryKitRecipe, PreparedFactoryKit,
-    PreparedFactoryMosaicPreset, ProjectSession, RackEdit, Stamp, TrackId, TrackKind,
+    PreparedFactoryMosaicPreset, ProjectSession, RackEdit, RhythmEdit, Stamp, TrackId, TrackKind,
 };
 use serde_json::Value;
 
@@ -45,6 +45,17 @@ impl Source {
             stamp,
             source: self,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_payload(self, ctx: &Context, stamp: Stamp) {
+        egui::DragAndDrop::set_payload(
+            ctx,
+            Drag {
+                stamp,
+                source: self,
+            },
+        );
     }
 
     pub(crate) fn queue(self, ctx: &Context, stamp: Stamp, target: Target) {
@@ -83,6 +94,15 @@ impl Source {
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
         }
+    }
+
+    fn voice_effect(&self) -> Option<u32> {
+        let Self::Builtin(DeviceKind::Audio, kind) = self else {
+            return None;
+        };
+        u32::try_from(*kind)
+            .ok()
+            .filter(|kind| ndms_effects::builtin_is_supported(*kind))
     }
 
     fn is_preset(&self) -> bool {
@@ -177,6 +197,10 @@ pub(crate) enum Target {
         track: TrackId,
         rack: RackTarget,
     },
+    RhythmVoice {
+        track: TrackId,
+        voice: u8,
+    },
     Master,
     NewAudioTrack,
     NewTrack {
@@ -258,6 +282,14 @@ impl Target {
             Self::Rack { track, rack } => {
                 (track == TrackId::MASTER || unfrozen_track_node(session, track).is_some())
                     && rack.accepts(source)
+            }
+            // RackCardView.cs DropEffectOnChain with RhythmVoiceAccess, whose HostsPlugins is off.
+            Self::RhythmVoice { track, voice } => {
+                source.voice_effect().is_some()
+                    && unfrozen_track_node(session, track).is_some()
+                    && session
+                        .rhythm_voice_fx(track, voice)
+                        .is_ok_and(|effects| effects.len() < 8)
             }
             Self::Master => {
                 stage == DeviceKind::Audio
@@ -462,6 +494,13 @@ impl Request {
             Target::Rack { rack, .. } => {
                 self.place_in_rack(session, rack, &mut commands, &mut confirmation)?;
             }
+            Target::RhythmVoice { track, voice } => commands.push(Command::EditRhythm {
+                track,
+                edit: RhythmEdit::AddVoiceFx {
+                    voice,
+                    kind: self.source.voice_effect().expect("accepted voice effect"),
+                },
+            }),
             Target::Track {
                 track, placement, ..
             } => {
