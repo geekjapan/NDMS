@@ -39,6 +39,7 @@ mod mosaic;
 pub(crate) use mosaic::take_audition as take_mosaic_audition;
 mod operator;
 mod pendulum;
+mod pentad;
 mod physical;
 #[cfg(any(
     target_os = "macos",
