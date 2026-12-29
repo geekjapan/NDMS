@@ -640,6 +640,139 @@ fn mixed_batch_and_send_use_the_track_preview_and_separate_undo_steps() {
 }
 
 #[test]
+fn f2032_the_preview_names_each_clip_insert_and_song_change() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":1,"name":"Keys","instrument":{"kind":6},
+                "devices":[{"builtinKind":4},{"builtinKind":4}],
+                "midiClips":[{"startBeat":0,"lengthBeats":4,"notes":[]}]},
+                {"type":0,"name":"Voice"}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let track = f.session.track_id(0).unwrap();
+    let original = f.session.document().manifest().clone();
+    let lines = |frame: egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for (query, name, args, expected) in [
+        (
+            "move the clip to beat 8",
+            "move_clip",
+            json!({"trackId":track,"clipIndex":0,"newStartBeat":8}),
+            "Track 1 (\"Keys\") MIDI clip 1 · beats 0 to 4 → beats 8 to 12",
+        ),
+        (
+            "add an audio effect device",
+            "add_device",
+            json!({"trackId":track,"kind":4}),
+            "Track 1 (\"Keys\") new audio effect · Utility",
+        ),
+        (
+            "set the track color",
+            "set_track_color",
+            json!({"trackId":track,"colorIndex":3}),
+            "Track 1 (\"Keys\") color · none → 3",
+        ),
+        (
+            "set the time signature to 3/4",
+            "set_time_signature",
+            json!({"numerator":3,"denominator":4}),
+            "Time signature · 4/4 → 3/4",
+        ),
+        (
+            "set the project key to Am",
+            "set_project_key",
+            json!({"key":"Am"}),
+            "Project key · none → Am",
+        ),
+    ] {
+        assert!(
+            f.offer(query).tools.iter().any(|tool| tool.name == name),
+            "{name}"
+        );
+        f.propose(query, name, args);
+        f.wait_for("Apply as one edit");
+        let shown = lines(f.frame(vec![]));
+        assert!(
+            shown.iter().any(|line| line.contains(expected)),
+            "{name}: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|line| line.contains("also change")),
+            "{name}: {shown:?}"
+        );
+        assert_eq!(f.session.document().manifest(), &original, "{name}");
+        f.click("Apply as one edit");
+        f.settle();
+        assert_ne!(f.session.document().manifest(), &original, "{name}");
+        f.session.undo(f.session.stamp()).unwrap();
+        assert_eq!(f.session.document().manifest(), &original, "{name}");
+    }
+
+    // An insert can be switched only while it is the target device.
+    let bypass = json!({"trackId":track,"deviceIndex":1,"bypassed":true});
+    let offered = |f: &Fixture| {
+        f.offer("bypass the device effect")
+            .tools
+            .iter()
+            .any(|tool| tool.name == "set_device_bypass")
+    };
+    assert!(!offered(&f));
+    f.click("Target device");
+    f.click("Audio 2 · Utility");
+    assert!(offered(&f));
+    f.propose("bypass the device effect", "set_device_bypass", bypass);
+    f.wait_for("Apply as one edit");
+    let shown = lines(f.frame(vec![]));
+    let expected = "Track 1 (\"Keys\") audio effect 2 (Utility) · on → bypassed";
+    assert!(
+        shown.iter().any(|line| line.contains(expected)),
+        "{shown:?}"
+    );
+    f.click("Apply as one edit");
+    f.settle();
+    let devices = &f.session.document().manifest()["tracks"][0]["devices"];
+    assert_eq!(devices[1]["bypassed"], true);
+    assert_ne!(devices[0]["bypassed"], true);
+}
+
+#[test]
+fn f2032_the_preview_names_changes_outside_the_target() {
+    let before = json!({"transport":{"bpm":120},"sceneCount":1,"tracks":[
+        {"name":"A","volume":1.0,"devices":[{"builtinKind":4,"params":[0.0]}],
+         "audioClips":[{"startBeat":0,"lengthBeats":4,"gain":1.0}]},
+        {"name":"B","volume":1.0,"midiClips":[{"startBeat":0,"lengthBeats":4}]}
+    ]});
+    let mut after = before.clone();
+    after["sceneCount"] = json!(2);
+    after["transport"]["metronome"] = json!(true);
+    after["tracks"][0]["armed"] = json!(true);
+    after["tracks"][0]["devices"][0]["params"] = json!([1.0]);
+    after["tracks"][0]["audioClips"][0]["gain"] = json!(0.5);
+    after["tracks"][1]["midiClips"] = json!([]);
+    assert_eq!(
+        super::super::model_summary(&before, &after, Some(0), &[]),
+        [
+            "Track 1 (\"A\") audio effect 1 (Utility) · settings change",
+            "Track 1 (\"A\") audio clip 1 · content changes",
+            "Project also changes · metronome, sceneCount",
+            "Track 1 (\"A\") also changes · armed",
+            "Track 2 (\"B\") also changes · midiClips",
+        ]
+    );
+    assert!(super::super::model_summary(&before, &before, Some(0), &[]).is_empty());
+}
+
+#[test]
 fn chosen_insert_is_previewed_and_read_back_after_approval_without_changing_its_neighbor() {
     let doc = ProjectDocument::new()
         .with_manifest(json!({

@@ -1254,19 +1254,9 @@ pub(crate) fn edit(
             }
         }
         "add_audio_track" | "add_group_track" | "add_return_track" => {
-            let (kind, title) = match name {
-                "add_group_track" => (TrackKind::Group, "Group"),
-                "add_return_track" => (TrackKind::Return, "Return"),
-                _ => (TrackKind::Audio, ""),
-            };
+            let command = assistant::creation(name, args, session)?;
             let position = items(&session.document().manifest()["tracks"]).len();
-            apply(
-                session,
-                &[Command::CreateTrack {
-                    kind,
-                    name: title.into(),
-                }],
-            )?;
+            apply(session, &[command])?;
             Ok(json!(session.track_id(position)))
         }
         "add_instrument_track" => {
@@ -1478,16 +1468,7 @@ pub(crate) fn edit(
         | "duplicate_rack_chain"
         | "move_rack_chain_midi_fx" => device::edit(name, args, session, expected),
         "set_project_key" => {
-            let key = args["key"]
-                .as_str()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| {
-                    ndms_project::ProjectKey::parse(value)
-                        .ok_or("Invalid musical key. Try Am, C or F# minor.")
-                })
-                .transpose()?;
-            apply(session, &[Command::SetProjectKey { key }])?;
+            apply(session, &[project_key(args)?])?;
             Ok(json!(
                 session.document().project_key().map(|key| key.short())
             ))
@@ -1523,6 +1504,19 @@ pub(crate) fn edit(
             Ok(Value::Null)
         }
     }
+}
+
+fn project_key(args: &Value) -> Result<Command, String> {
+    let key = args["key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            ndms_project::ProjectKey::parse(value)
+                .ok_or("Invalid musical key. Try Am, C or F# minor.")
+        })
+        .transpose()?;
+    Ok(Command::SetProjectKey { key })
 }
 
 fn project_command(name: &str, args: &Value) -> Result<Command, String> {

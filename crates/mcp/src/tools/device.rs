@@ -1380,6 +1380,17 @@ pub(super) fn edit(
     if name == "set_instrument_sidechain" {
         return instrument_sidechain_edit(args, session, stamp);
     }
+    let (commands, result) = commands(name, args, session)?;
+    session.apply(stamp, &commands).map_err(session_error)?;
+    Ok(result)
+}
+
+/// The commands behind an edit of a device chain, with what the tool returns for them.
+pub(super) fn commands(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+) -> Result<(Vec<Command>, Value), String> {
     let track = super::track_id(args)?;
     if track == TrackId::MASTER
         && !matches!(
@@ -1409,7 +1420,7 @@ pub(super) fn edit(
         }
         Ok(id)
     };
-    let (commands, result) = match name {
+    Ok(match name {
         "add_device" | "add_midi_fx" | "set_track_instrument" => {
             let builtin_kind = args["kind"]
                 .as_i64()
@@ -1502,9 +1513,7 @@ pub(super) fn edit(
             )
         }
         _ => return Err("Unsupported device edit".into()),
-    };
-    session.apply(stamp, &commands).map_err(session_error)?;
-    Ok(result)
+    })
 }
 
 fn sidechain_device<'a>(

@@ -100,6 +100,13 @@ pub fn propose_act(
             | Command::SetNotePitch { .. }
             | Command::SetNoteVelocity { .. }
             | Command::SetNoteLength { .. }
+            | Command::SetArrangementClipPlacement { .. }
+            | Command::InsertDevice { .. }
+            | Command::SetDeviceBypass { .. }
+            | Command::SetTrackColor { .. }
+            | Command::SetTimeSignature { .. }
+            | Command::SetLoop { .. }
+            | Command::SetProjectKey { .. }
             | Command::SetClipGain { .. }
             | Command::SetClipReversed { .. }
             | Command::SetClipActive { .. } => (),
