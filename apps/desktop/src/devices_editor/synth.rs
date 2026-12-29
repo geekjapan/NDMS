@@ -317,17 +317,14 @@ fn oscillator(ui: &mut Ui, wave: usize, pulse_width: f64, unison: usize, cents: 
     painter.rect_filled(
         bounds,
         theme::radius(theme::RadiusStep::Field, 3),
-        theme::WELL,
+        theme::role("BgSunken"),
     );
     let plot = bounds.shrink(7.0);
-    painter.hline(
-        plot.x_range(),
-        plot.center().y,
-        Stroke::new(1.0, theme::GRID),
-    );
+    let grid = Stroke::new(1.0, theme::role("VizGrid"));
+    painter.hline(plot.x_range(), plot.center().y, grid);
     for step in 1..4 {
         let x = egui::lerp(plot.x_range(), step as f32 / 4.0);
-        painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::GRID));
+        painter.vline(x, plot.y_range(), grid);
     }
     let curve = |ratio: f64, stroke| {
         painter.add(Shape::line(
@@ -356,16 +353,17 @@ fn oscillator(ui: &mut Ui, wave: usize, pulse_width: f64, unison: usize, cents: 
             stroke,
         ));
     };
+    // SynthViz.cs:42-44,304
     if unison > 1 && cents != 0.0 {
         for voice in 0..unison {
             let offset = 2.0 * voice as f64 / (unison - 1) as f64 - 1.0;
             if offset != 0.0 {
                 curve(
                     (cents * offset / 1200.0).exp2(),
-                    Stroke::new(1.0, theme::MUTED.gamma_multiply(0.55)),
+                    Stroke::new(1.0, theme::role("VizInk").gamma_multiply_u8(0x40)),
                 );
             }
         }
     }
-    curve(1.0, Stroke::new(1.5, theme::AMBER));
+    curve(1.0, Stroke::new(1.5, theme::role("VizInk")));
 }

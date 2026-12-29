@@ -296,8 +296,9 @@ fn f1916_synth_oscillator_wears_field_radius_and_restores_its_bounds() {
             .0
             .into_iter()
             .find_map(|shape| match shape.shape {
+                // NotaGraph.cs:36
                 egui::Shape::Rect(rect)
-                    if rect.rect.height() == 104.0 && rect.fill == theme::WELL =>
+                    if rect.rect.height() == 104.0 && rect.fill == theme::role("BgSunken") =>
                 {
                     Some((rect.rect, rect.corner_radius))
                 }
