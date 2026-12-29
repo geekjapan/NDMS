@@ -1197,6 +1197,105 @@ fn bounce_captures_pre_fader_and_freeze_preserves_playback_and_edit_state() {
 }
 
 #[test]
+fn stems_unmute_each_target_clear_other_solos_and_leave_the_master_alone() {
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 2, FRAMES, |track, frame| {
+        if frame == 2100 {
+            let x = if track == 0 { 0.25 } else { -0.25 };
+            [x, -x]
+        } else {
+            [0.0; 2]
+        }
+    });
+    let cancel = AtomicBool::new(false);
+    for (case, mute, solo) in [
+        ("opposite", false, false),
+        ("muted", true, false),
+        ("solo", true, true),
+    ] {
+        let mut manifest = doc.manifest().clone();
+        for track in manifest["tracks"].as_array_mut().unwrap() {
+            track["pan"] = json!(0);
+            track["sends"] = json!([0.5]);
+        }
+        manifest["tracks"][0]["mute"] = json!(mute);
+        manifest["tracks"][1]["solo"] = json!(solo);
+        manifest["tracks"][1]["muteBeforeSolo"] = json!(solo);
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type":2, "returnIndex":0, "volume":0.5
+        }));
+        let doc = doc.with_manifest(manifest).unwrap();
+        let original = doc.manifest().clone();
+        let options = ExportOptions {
+            normalize: true,
+            ..Default::default()
+        };
+        let mix = root.path().join(format!("{case}.wav"));
+        let master = export_mix(&doc, &mix, &options, &cancel).unwrap();
+        let report = export_stems(&doc, &root.path().join(case), &options, &cancel).unwrap();
+        assert_eq!(doc.manifest(), &original);
+        assert_eq!(report.gain, master.gain);
+        assert_eq!(report.files.len(), 2);
+        let a = Audio::read(&report.files[0]).unwrap().frames;
+        let b = Audio::read(&report.files[1]).unwrap().frames;
+        let master = Audio::read(&mix).unwrap().frames;
+        assert!(
+            a[2100][0] > 0.1 && b[2100][0] < -0.1,
+            "{case}: {:?} {:?}",
+            a[2100],
+            b[2100]
+        );
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.map(|v| -v), *y, "{case} frame {i}");
+            assert_eq!(
+                master[i],
+                if mute { *y } else { [0.0; 2] },
+                "{case} frame {i}"
+            );
+        }
+        if !mute {
+            assert_eq!(report.gain, 1.0);
+        }
+    }
+}
+
+#[test]
+fn nota_stems_include_group_but_mute_both_parent_and_child_in_separate_passes() {
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 2, FRAMES);
+    let mut manifest = doc.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks[0]["id"] = json!(46);
+    tracks[0]["groupId"] = json!(2);
+    tracks[1]["id"] = json!(51);
+    tracks[1]["sends"] = json!([0.5]);
+    tracks.push(json!({"id":67, "type":3, "solo":true}));
+    tracks.push(json!({"id":21, "type":2, "returnIndex":0, "volume":0.5}));
+    let doc = doc.with_manifest(manifest).unwrap();
+    let options = ExportOptions::default();
+    let cancel = AtomicBool::new(false);
+    let mix = root.path().join("master.wav");
+    export_mix(&doc, &mix, &options, &cancel).unwrap();
+    let master = Audio::read(&mix).unwrap().frames;
+    assert!(master[2048][0] > 0.1);
+    assert_eq!(master[2051], [0.0; 2]);
+    let folder = root.path().join("stems");
+    let stems = export_stems(&doc, &folder, &options, &cancel).unwrap();
+    assert_eq!(
+        stems.files,
+        ["01 Audio 46.wav", "02 Audio 51.wav", "03 Audio 67.wav"].map(|name| folder.join(name))
+    );
+    for index in [0, 2] {
+        let frames = Audio::read(&stems.files[index]).unwrap().frames;
+        assert_eq!(frames.len(), FRAMES);
+        assert!(frames.iter().all(|f| *f == [0.0; 2]));
+    }
+    let frames = Audio::read(&stems.files[1]).unwrap().frames;
+    assert_eq!(frames[2048], [0.0; 2]);
+    assert!(frames[2051][0] > 0.1);
+}
+
+#[test]
 fn stems_preserve_group_and_return_paths() {
     let root = TempDir::new().unwrap();
     let doc = impulses(root.path(), 4, FRAMES);
@@ -1211,16 +1310,20 @@ fn stems_preserve_group_and_return_paths() {
     let doc = doc.with_manifest(manifest).unwrap();
 
     let cancel = AtomicBool::new(false);
-    let options = ExportOptions::default();
+    let options = ExportOptions {
+        stem_routing: ndms_export::StemRouting::GroupMix,
+        ..Default::default()
+    };
     let mix_path = root.path().join("mix.wav");
     export_mix(&doc, &mix_path, &options, &cancel).unwrap();
     let stem_root = root.path().join("stems");
     let report = export_stems(&doc, &stem_root, &options, &cancel).unwrap();
-    assert_eq!(report.files.len(), 4);
+    assert_eq!(report.files.len(), 5);
     let mix = Audio::read(&mix_path).unwrap();
     let mut sum = vec![[0.0; 2]; mix.frames.len()];
-    for path in report.files {
-        let stem = Audio::read(&path).unwrap();
+    assert_eq!(Audio::read(&report.files[4]).unwrap().frames, mix.frames);
+    for path in &report.files[..4] {
+        let stem = Audio::read(path).unwrap();
         assert_eq!(stem.frames.len(), sum.len());
         for (sum, value) in sum
             .as_flattened_mut()

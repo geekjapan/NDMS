@@ -54,6 +54,14 @@ impl ExportFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StemRouting {
+    /// Nota 0.64.1 mutes every other non-return track, including group buses.
+    Nota,
+    /// Keep the path through parent buses open and print groups with their members.
+    GroupMix,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
     pub format: ExportFormat,
@@ -61,6 +69,7 @@ pub struct ExportOptions {
     /// Half-open range in frames at the export rate. Defaults to the full arrangement.
     pub range: Option<Range<u64>>,
     pub one_bar_tail: bool,
+    pub stem_routing: StemRouting,
     pub normalize: bool,
     pub dither: bool,
     pub mp3_bitrate_kbps: u16,
@@ -74,6 +83,7 @@ impl Default for ExportOptions {
             sample_rate: 48_000,
             range: None,
             one_bar_tail: false,
+            stem_routing: StemRouting::Nota,
             normalize: false,
             dither: false,
             mp3_bitrate_kbps: 320,
@@ -202,7 +212,7 @@ pub fn export_mix_with_progress<R: ExportRenderer>(
     })
 }
 
-/// Each source is rendered through the same group, return and master path as the mix.
+/// Render each non-return track with the selected group routing and the original returns.
 /// The complete stem set is published to a new directory in one operation.
 pub fn export_stems(
     doc: &ProjectDocument,
@@ -249,12 +259,10 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     let stems: Vec<_> = tracks
         .iter()
         .enumerate()
-        .filter(|(_, track)| matches!(track["type"].as_i64().unwrap_or(0), 0 | 1))
+        .filter(|(_, track)| track["type"] != 2)
         .collect();
     if stems.is_empty() {
-        return Err(ExportError::Invalid(
-            "there are no audio or instrument tracks",
-        ));
+        return Err(ExportError::Invalid("there are no non-return tracks"));
     }
     let gain = if options.normalize {
         mix.scan(|completed, total| progress(ExportProgress::MeasuringPeak { completed, total }))?
@@ -269,14 +277,7 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     let mut files = Vec::with_capacity(count);
     for (index, track) in stems {
         check_cancel(cancel)?;
-        let mut manifest = doc.manifest().clone();
-        let tracks = manifest["tracks"].as_array_mut().expect("validated tracks");
-        for (track_index, track) in tracks.iter_mut().enumerate() {
-            if index != track_index && matches!(track["type"].as_i64().unwrap_or(0), 0 | 1) {
-                clear_track_sources(track);
-            }
-        }
-        let isolated = doc.with_manifest(manifest)?;
+        let isolated = stem_snapshot(doc, index, files.is_empty(), options.stem_routing)?;
         let name = format!(
             "{:02} {} {}.{}",
             files.len() + 1,
@@ -315,12 +316,46 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     })
 }
 
-fn clear_track_sources(track: &mut Value) {
-    for key in ["audioClips", "midiClips", "takes", "sessionSlots"] {
-        if track.get(key).is_some() {
-            track[key] = json!([]);
+fn ancestors(tracks: &[Value], index: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(index), |&i| {
+        usize::try_from(tracks.get(i)?["groupId"].as_u64()?).ok()
+    })
+    .skip(1)
+    .take(tracks.len())
+}
+
+fn stem_snapshot(
+    doc: &ProjectDocument,
+    target: usize,
+    first: bool,
+    routing: StemRouting,
+) -> Result<ProjectDocument, ExportError> {
+    let mut manifest = doc.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().expect("validated tracks");
+    let original = doc.manifest()["tracks"]
+        .as_array()
+        .expect("validated tracks");
+    for (i, track) in tracks.iter_mut().enumerate() {
+        if track["type"] == 2 {
+            continue;
         }
+        // SetMute(true) clears Solo. Only the first target has never been muted
+        // by a previous pass. Keep clips intact for MIDI routing and pre-fader keys.
+        if !first || i != target || track["solo"] != true {
+            track["solo"] = json!(false);
+            track["muteBeforeSolo"] = json!(false);
+        }
+        let muted = if i == target {
+            false
+        } else if routing == StemRouting::GroupMix {
+            !ancestors(original, target).any(|parent| parent == i)
+                && (track["mute"] == true || !ancestors(original, i).any(|parent| parent == target))
+        } else {
+            true
+        };
+        track["mute"] = json!(muted);
     }
+    Ok(doc.with_session_manifest(manifest)?)
 }
 
 struct Offline<'a, R> {
