@@ -4421,17 +4421,32 @@ impl Desktop {
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);
         }
-        if let Some((track, index, clip)) = self.browser.take_imported_clip()
+        if let Some(landed) = self.browser.take_imported_clip()
             && let Some(workspace) = &mut self.workspace
-            && workspace
-                .session
-                .clip_id(track, ndms_session::ClipKind::Audio, index)
-                == Some(clip)
         {
-            workspace
-                .arrangement
-                .select_placed(std::iter::once((track, index, clip)), false);
-            workspace.arrangement.reveal_track(track);
+            match landed {
+                browser::ImportedClip::Arrangement(track, index, clip)
+                    if workspace
+                        .session
+                        .clip_id(track, ndms_session::ClipKind::Audio, index)
+                        == Some(clip) =>
+                {
+                    workspace
+                        .arrangement
+                        .select_placed(std::iter::once((track, index, clip)), false);
+                    workspace.arrangement.reveal_track(track);
+                }
+                browser::ImportedClip::Session(track, scene, clip)
+                    if workspace.session.session_clip_id(track, scene) == Some(clip) =>
+                {
+                    workspace.arrangement.select_added_track(track);
+                    self.studio.set_session_selection(
+                        &workspace.session,
+                        studio::SessionSelection::Slot { track, scene },
+                    );
+                }
+                _ => {}
+            }
         }
         if let Some(track) = self.browser.take_factory_kit_track()
             && let Some(workspace) = &mut self.workspace

@@ -127,6 +127,11 @@ impl ClipSampleDrop {
     }
 }
 
+pub(crate) enum ImportedClip {
+    Arrangement(TrackId, usize, ClipId),
+    Session(TrackId, usize, ClipId),
+}
+
 pub(crate) enum AudioDrop {
     Clip(ClipSample),
     Factory(kit_samples::Drag),
@@ -358,7 +363,7 @@ pub(crate) struct BrowserState {
     requests: Vec<Request>,
     midi_open: Option<PathBuf>,
     pending: Option<Pending>,
-    imported_clip: Option<(TrackId, usize, ClipId)>,
+    imported_clip: Option<ImportedClip>,
     committed_audio_imports: Vec<CommittedAudioImport>,
     import_graph_notice: Option<ImportGraphNotice>,
     relink: Option<RelinkJob>,
@@ -850,7 +855,7 @@ impl BrowserState {
         ctx.request_repaint();
     }
 
-    pub(crate) fn take_imported_clip(&mut self) -> Option<(TrackId, usize, ClipId)> {
+    pub(crate) fn take_imported_clip(&mut self) -> Option<ImportedClip> {
         self.imported_clip.take()
     }
 
@@ -3131,17 +3136,19 @@ impl BrowserState {
                         self.preferences.recent.truncate(20);
                         self.dirty = true;
                     }
-                    if !matches!(
-                        pending.destination.target,
-                        AudioImportTarget::Session { .. }
-                    ) && let Some(index) = session.track_index(track)
+                    if let AudioImportTarget::Session { scene, .. } = pending.destination.target {
+                        self.imported_clip = session
+                            .session_clip_id(track, scene)
+                            .map(|clip| ImportedClip::Session(track, scene, clip));
+                    } else if let Some(index) = session.track_index(track)
                         && let Some(clips) =
                             session.document().manifest()["tracks"][index]["audioClips"].as_array()
                         && let Some(data) = clips.last()
                         && let Some(clip) =
                             session.clip_id(track, ndms_session::ClipKind::Audio, clips.len() - 1)
                     {
-                        self.imported_clip = Some((track, clips.len() - 1, clip));
+                        self.imported_clip =
+                            Some(ImportedClip::Arrangement(track, clips.len() - 1, clip));
                         if data["warpEnabled"] == 1
                             || data["pitchSemitones"]
                                 .as_i64()

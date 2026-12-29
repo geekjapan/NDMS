@@ -72,65 +72,71 @@ fn kinds(session: &ProjectSession, track: usize) -> Vec<i64> {
 
 #[test]
 fn f1799_audio_file_drag_selects_the_destination_after_session_commit() {
-    let ctx = context();
-    let mut app = desktop(
-        &ctx,
-        json!({
-            "formatVersion":39, "tracks":[{"type":0,"name":"First"},{"type":0,"name":"Second"}]
-        }),
-        Tab::Files,
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let file = root.join("Shot.wav");
-    ndms_media::Audio {
-        sample_rate: 48_000,
-        frames: vec![[0.25; 2]; 48_000],
-    }
-    .write_wav(&file)
-    .unwrap();
-    app.browser.preferences.roots.push(root);
-    app.browser.library.push(Entry::new(file, String::new()));
-    app.browser.preferences.sample_player.auto = false;
-    app.view = View::Session;
-    let first = session(&app).track_id(0).unwrap();
-    let second = session(&app).track_id(1).unwrap();
-    app.dispatch(Action::SelectTrack(first), &ctx);
-    let before = session(&app).document().manifest().clone();
-    let frame = desktop_draw(&ctx, &mut app, vec![]);
-    let source = text_position(&frame, "Shot.wav").unwrap();
-    let edit = bounds(&frame, "Edit slot on Second in scene 2");
-    let at = edit.left_center() - vec2(18., 0.);
-    drop(&ctx, &mut app, source, at);
-    app.poll_panels(&ctx);
-    assert!(app.browser.importing_audio());
-    assert_eq!(
-        app.workspace.as_ref().unwrap().selected_track(),
-        Some(first)
-    );
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    while app.browser.importing_audio() {
-        assert!(std::time::Instant::now() < until);
+    for on_edit in [false, true] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({
+                "formatVersion":39, "tracks":[{"type":0,"name":"First"},{"type":0,"name":"Second"}]
+            }),
+            Tab::Files,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("Shot.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 48_000],
+        }
+        .write_wav(&file)
+        .unwrap();
+        app.browser.preferences.roots.push(root);
+        app.browser.library.push(Entry::new(file, String::new()));
+        app.browser.preferences.sample_player.auto = false;
+        app.view = View::Session;
+        let first = session(&app).track_id(0).unwrap();
+        let second = session(&app).track_id(1).unwrap();
+        app.dispatch(Action::SelectTrack(first), &ctx);
+        let before = session(&app).document().manifest().clone();
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let source = text_position(&frame, "Shot.wav").unwrap();
+        let edit = bounds(&frame, "Edit slot on Second in scene 2");
+        let at = if on_edit {
+            edit.center()
+        } else {
+            edit.left_center() - vec2(18., 0.)
+        };
+        drop(&ctx, &mut app, source, at);
         app.poll_panels(&ctx);
-        std::thread::sleep(Duration::from_millis(1));
+        assert!(app.browser.importing_audio());
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(first)
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while app.browser.importing_audio() {
+            assert!(std::time::Instant::now() < until);
+            app.poll_panels(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = session(&app).document().manifest().clone();
+        assert_eq!(after["tracks"][1]["sessionSlots"][0]["scene"], 1);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(second)
+        );
+        assert_eq!(
+            app.studio.session_selection(session(&app)),
+            Some(SessionSelection::Slot {
+                track: second,
+                scene: 1
+            })
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
     }
-    let after = session(&app).document().manifest().clone();
-    assert_eq!(after["tracks"][1]["sessionSlots"][0]["scene"], 1);
-    assert_eq!(
-        app.workspace.as_ref().unwrap().selected_track(),
-        Some(second)
-    );
-    assert_eq!(
-        app.studio.session_selection(session(&app)),
-        Some(SessionSelection::Slot {
-            track: second,
-            scene: 1
-        })
-    );
-    app.dispatch(Action::Undo, &ctx);
-    assert_eq!(session(&app).document().manifest(), &before);
-    app.dispatch(Action::Redo, &ctx);
-    assert_eq!(session(&app).document().manifest(), &after);
 }
 
 #[test]
