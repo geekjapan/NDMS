@@ -631,7 +631,15 @@ impl Clip {
                 curve.emit(&controller.points, controller.switch(), false, |value| {
                     dest.event(controller.channel, controller.kind(value))
                 })?;
-                if controller.switch() || controller.number == 128 {
+                // Explicit channel lanes beyond channel one are an NDMS extension.
+                if !session && controller.channel == 0 {
+                    let end = clock.sample(self.start + self.length, 0.0);
+                    if sink.window.contains(&(end as u64))
+                        && let Some(event) = controller.end_reset(dest, self.length)
+                    {
+                        sink.put_at_sample(end, event)?;
+                    }
+                } else if controller.switch() || controller.number == 128 {
                     let before_end = controller.points.partition_point(|point| {
                         clock.frame(occurrence.origin + point.beat, 0.0) < end
                     });
