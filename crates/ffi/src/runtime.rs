@@ -804,6 +804,9 @@ impl Runtime {
         let (mut renderer, provider) = graph.prepare(&config)?;
         let hosted = renderer_has_hosted(&renderer);
         renderer.bind_sleep_inhibition(Arc::clone(&self.sleep_inhibited));
+        if matches!(clock, GraphClock::Beat) {
+            renderer.release_tempo();
+        }
         let external =
             self.external_midi
                 .prepare(graph.document.manifest(), graph.track_ids, &mut renderer);
@@ -846,9 +849,7 @@ impl Runtime {
         readback.hybrid = hybrid;
         // The last published graph is the one that the callback hands over from.
         let map = match (&readback.source, &self.readback.source) {
-            (Some(next), Some(previous))
-                if matches!(clock, GraphClock::Edit | GraphClock::ModulatorAdded) =>
-            {
+            (Some(next), Some(previous)) if !matches!(clock, GraphClock::Frame) => {
                 Some(next.after(previous))
             }
             _ => None,
@@ -858,7 +859,7 @@ impl Runtime {
         }
         let control = output.control();
         match (clock, map) {
-            (GraphClock::Beat, _) => control.publish_preserving_beat(stamp, renderer),
+            (GraphClock::Beat, None) => control.publish_preserving_beat(stamp, renderer),
             (_, Some(map)) => control.publish_edit(stamp, renderer, map),
             (_, None) => control.publish(stamp, renderer),
         }

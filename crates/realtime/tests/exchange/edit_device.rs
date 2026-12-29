@@ -512,9 +512,9 @@ fn scene_edits_leave_the_launched_slots_playing() {
     assert!(peak(&deleted[2][AFTER - BLOCK..]) < 1e-4);
 }
 
+/// A flat tempo moves the beat and sends no release (core/Transport.h 47-59).
 #[test]
-fn an_edit_that_moves_the_tempo_continues_nothing() {
-    // The beat under the playhead is another one, so the two schedules do not line up.
+fn a_held_chord_plays_on_through_an_edit_of_the_tempo() {
     let song = |bpm| {
         let mut manifest = with_tracks(json!([held(json!({"kind":0}))]))
             .manifest()
@@ -524,11 +524,7 @@ fn an_edit_that_moves_the_tempo_continues_nothing() {
     };
     let (old, next) = (song(120), song(90));
     let actual = play_through(&[&old, &next]);
-    let (mut control, mut audio) = connect(Renderer::prepare(&old, RATE).unwrap(), FIRST);
-    control.play();
-    render(&mut audio, EDIT_AT);
-    (control.publish(revision(1), Renderer::prepare(&next, RATE).unwrap())).unwrap();
-    assert_same(&actual[1], &render(&mut audio, EDIT_AT), "tempo");
+    assert_same(&actual[1], &render_plain(&old)[EDIT_AT..], "tempo");
 }
 
 /// Nota does not chase the held notes (render/RenderBlockLoop.cpp 477-499).

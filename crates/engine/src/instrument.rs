@@ -6,8 +6,8 @@ use std::{num::NonZeroUsize, ops::Range};
 
 use ndms_clip::Clip;
 use ndms_midi::{
-    MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource,
-    SessionClock, SessionMeter,
+    Handover, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline, SessionAudioSegment,
+    SessionAudioSource, SessionClock, SessionMeter,
 };
 use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_mixer::Automation;
@@ -630,8 +630,7 @@ impl MidiRender {
         &mut self,
         timeline: &mut MidiTimeline,
         player: &mut MidiPlayer,
-        frame: u64,
-        phase: f64,
+        handover: Handover,
         (track_after, starts): (impl Fn(usize) -> Option<usize>, impl Fn(usize) -> bool),
     ) -> bool {
         if self.seam != Seam::None && self.mode != Schedule::Session {
@@ -644,8 +643,8 @@ impl MidiRender {
                 timeline,
                 &mut self.player,
                 &self.timeline,
-                frame..frame.saturating_add(MIX_FRAMES as u64),
-                phase,
+                handover,
+                MIX_FRAMES as u64,
                 (track_after, starts),
             )
     }
@@ -684,16 +683,21 @@ impl MidiRender {
         &mut self,
         previous: &mut Self,
         map: &crate::GraphMap,
-        frame: u64,
-        phase: f64,
+        handover: Handover,
     ) -> bool {
         let tracks = map.tracks();
+        let (frame, phase) = handover.after;
         match previous.mode {
             // At a seam, the new pass has not started and the old one still owes its releases.
             Schedule::Session | Schedule::Chase if previous.seam != Seam::None => {
-                return previous.keep_seam_releases() && self.continue_player(previous, map);
+                return previous.keep_seam_releases()
+                    && self.continue_player(previous, map, handover);
             }
-            Schedule::Session => return self.continue_player(previous, map),
+            Schedule::Session => {
+                return (!handover.retimed
+                    || self.release_jumped_notes(previous, tracks, handover))
+                    && self.continue_player(previous, map, handover);
+            }
             // No block was rendered since the seek, so nothing sounds yet.
             Schedule::Chase if !previous.player.has_articulation_holds() => {
                 self.player.seek_with_phase(frame, phase);
@@ -704,11 +708,10 @@ impl MidiRender {
                 if !previous.reconcile_arrangement(
                     &mut self.timeline,
                     &mut self.player,
-                    frame,
-                    phase,
+                    handover,
                     (
                         |track| map.notes_after(track),
-                        |track| map.starts_notes(track),
+                        |track| !handover.retimed && map.starts_notes(track),
                     ),
                 ) {
                     return false;
@@ -723,6 +726,24 @@ impl MidiRender {
         true
     }
 
+    /// End the notes of the Arrangement whose release a new tempo jumps over.
+    fn release_jumped_notes(
+        &mut self,
+        previous: &mut Self,
+        tracks: &crate::TrackMap,
+        handover: Handover,
+    ) -> bool {
+        let releases = &mut previous.preview_releases;
+        previous.player.release_jumped_notes(
+            &previous.timeline,
+            &mut self.player,
+            &self.timeline,
+            handover,
+            |track| tracks.next(track),
+            |event| push_bounded(releases, event),
+        )
+    }
+
     /// Start the sounding notes of a running Session track again.
     pub(crate) fn chase_session_track(&mut self, track: usize) {
         if self.mode == Schedule::Session {
@@ -735,10 +756,10 @@ impl MidiRender {
         &mut self,
         previous: &Self,
         (track, from): (usize, usize),
-        kept: bool,
+        (kept, last): (bool, Option<f64>),
         frame: u64,
     ) {
-        let before = kept.then_some((&previous.timeline, from));
+        let before = kept.then_some((&previous.timeline, from, last));
         let running = self.uses_player();
         self.player
             .restate_controllers(&self.timeline, track, before, (frame, running));
@@ -822,8 +843,7 @@ impl MidiRender {
             && self.reconcile_arrangement(
                 &mut prepared.timeline,
                 &mut prepared.player,
-                frame,
-                phase,
+                Handover::at(frame, phase),
                 (Some, |_| true),
             );
         if !keep_voices && prepared.preview && self.live.has_pressed_keys() {
@@ -1389,7 +1409,12 @@ impl MidiRender {
     }
 
     /// Take over the running player with its clock, slots, launches and held switches.
-    fn continue_player(&mut self, previous: &mut Self, map: &crate::GraphMap) -> bool {
+    fn continue_player(
+        &mut self,
+        previous: &mut Self,
+        map: &crate::GraphMap,
+        handover: Handover,
+    ) -> bool {
         let tracks = map.tracks();
         if !previous.player.rebind_session_tracks(
             &previous.timeline,
@@ -1401,6 +1426,9 @@ impl MidiRender {
             return false;
         }
         std::mem::swap(&mut self.player, &mut previous.player);
+        if handover.retimed {
+            self.player.retime(&mut previous.player, handover.after);
+        }
         self.take_releases(previous, tracks);
         self.mode = previous.mode;
         self.dispatched_stops = previous.dispatched_stops;

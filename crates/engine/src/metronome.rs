@@ -122,6 +122,12 @@ impl Metronome {
         self.voice = previous.voice.clone();
     }
 
+    /// A flat tempo can put the playhead into another pulse, which then sounds at once
+    /// (render/RenderSessionAndMonitor.cpp 576-592).
+    pub(crate) fn continue_pulse_from(&mut self, previous: &Self) {
+        self.last = previous.last;
+    }
+
     pub(crate) fn seek(&mut self, beat: f64, session_meter: Option<SessionMeter>) {
         self.voice = ClickVoice::default();
         self.reset_pulse(beat, session_meter);

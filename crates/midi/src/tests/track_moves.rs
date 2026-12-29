@@ -185,7 +185,8 @@ fn a_note_edit_on_another_track_keeps_held_switches_and_notes() {
     let mut same = song(3, 24);
     let mut player = same.new_player();
     let mut reconcile = |next: &mut MidiTimeline, player: &mut MidiPlayer| {
-        player.reconcile_arrangement(next, &mut previous, &old, 100..612, 0.0, (Some, |_| true))
+        let handover = crate::Handover::at(100, 0.0);
+        player.reconcile_arrangement(next, &mut previous, &old, handover, 512, (Some, |_| true))
     };
     assert!(reconcile(&mut same, &mut player));
     assert_eq!(player.note_edit_events(1, 100).count(), 0);

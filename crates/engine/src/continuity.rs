@@ -8,6 +8,7 @@
 //! so the control thread matches both graphs by ID and the audio thread moves the state.
 
 use ndms_effects::EffectEdit;
+use ndms_midi::Handover;
 use ndms_mixer::{EffectId, NodeId};
 use ndms_project::ProjectDocument;
 use ndms_racks::{
@@ -15,7 +16,7 @@ use ndms_racks::{
     grouping::{Family, same_devices},
     match_rows,
 };
-use ndms_transport::{MeterMarker, TempoMap};
+use ndms_transport::MeterMarker;
 use serde_json::Value;
 
 use crate::{RackAddress, Renderer, TrackMap, TrackSource, rack::load as load_rack};
@@ -71,8 +72,6 @@ pub struct GraphMap {
     regrouped: Box<[Regroup]>,
     /// The new row of each Session scene.
     scenes: Box<[Option<usize>]>,
-    /// The schedules of two tempo maps do not line up at a frame.
-    same_tempo: bool,
     /// A scene and a hand edit set the same signature, and the last one counts
     /// (session/EngineSessionScenes.cpp 379 and core/EngineTransport.cpp 184).
     same_signature: bool,
@@ -342,7 +341,6 @@ impl GraphMap {
             effects,
             regrouped: regrouped.into(),
             scenes: scene_rows(previous, next, &tracks),
-            same_tempo: same_tempo(previous.document, next.document),
             same_signature: base_signature(previous.document) == base_signature(next.document),
             tracks,
         }
@@ -471,11 +469,6 @@ impl GraphMap {
 
 fn base_signature(document: &ProjectDocument) -> MeterMarker {
     MeterMarker::base(document.manifest())
-}
-
-fn same_tempo(old: &ProjectDocument, next: &ProjectDocument) -> bool {
-    let tempo = |document: &ProjectDocument| TempoMap::from_manifest(document.manifest()).ok();
-    tempo(old).is_some_and(|map| tempo(next) == Some(map))
 }
 
 /// Match the scenes, which have no ID, by what they hold on the tracks that both graphs have.
@@ -802,42 +795,65 @@ impl Renderer {
     /// previous graph is retired. No worker may hold one of its jobs. It only swaps and looks
     /// up. It does not allocate, free or lock.
     ///
+    /// A new tempo keeps the sample of the playhead (core/Transport.h 47-59), or its beat when a
+    /// held tempo leads (core/Transport.cpp 28-46). The notes play on over a flat tempo. A changed
+    /// Tempo lane ends them and starts those under a rolling playhead
+    /// (render/RenderBlockLoop.cpp 396-499). Effects are not told in either case.
+    ///
     /// Returns false without changing either graph when nothing can continue. The caller then
     /// seeks this graph to the playhead.
     pub fn continue_from(&mut self, previous: &mut Self, map: &GraphMap) -> bool {
-        self.continue_from_with(previous, map, |_| {})
+        self.continue_from_with(previous, map, true, |_| {})
     }
 
-    /// Also report the tracks whose instrument still holds the notes that are played live.
+    /// Say whether the transport rolls over the edit. Also report the tracks whose instrument
+    /// still holds the notes that are played live.
     pub fn continue_from_with(
         &mut self,
         previous: &mut Self,
         map: &GraphMap,
+        playing: bool,
         retained: impl FnMut(usize),
     ) -> bool {
         if self.sample_rate != previous.sample_rate
-            || !map.same_tempo
             || map.tracks.next_len() != self.tracks.len()
             || map.tracks.previous_len() != previous.tracks.len()
         {
             return false;
         }
-        let (frame, phase) = (previous.position, previous.tempo.sample_phase());
+        let last_beat = previous.session_beat();
+        let mut handover = Handover::at(previous.position, previous.tempo.sample_phase());
+        let retimed = !self.tempo.same_tempo(&previous.tempo);
+        if retimed {
+            handover.retimed = true;
+            handover.after = self.tempo_position(previous);
+        }
+        let (frame, phase) = handover.after;
+        let lane = self.tempo.has_tempo_lane() || previous.tempo.has_tempo_lane();
+        let mut restarts = playing && retimed && lane;
         if let Some(next) = &mut self.midi {
             if let Some(old) = &mut previous.midi {
                 let scene = old.player.scene_meter().filter(|_| map.same_signature);
-                if !next.continue_edit(old, map, frame, phase) {
-                    return false;
+                if !next.continue_edit(old, map, handover) {
+                    if !retimed {
+                        return false;
+                    }
+                    restarts = true;
                 }
                 next.player.set_scene_meter(scene);
             } else {
                 next.seek(frame, phase, crate::Jump::INSTALL);
             }
         }
-        self.continue_position_from(previous, frame);
+        self.continue_position_from(previous, handover.after);
+        let wraps = playing && retimed && self.passed_loop(previous);
+        restarts |= wraps;
         self.loop_fade.continue_from(&previous.loop_fade);
         if let (Some(next), Some(old)) = (&mut self.metronome, &previous.metronome) {
             next.continue_from(old);
+            if playing && retimed && !restarts {
+                next.continue_pulse_from(old);
+            }
         }
         self.continue_live_preview_with(previous, |track| map.tracks.next(track));
 
@@ -862,7 +878,22 @@ impl Renderer {
                 }
             });
         }
-        self.continue_tracks_from(previous, map, frame, retained);
+        let last_beat = retimed.then_some(last_beat);
+        self.continue_tracks_from(previous, map, (frame, last_beat), retained);
+        if let Some(last_beat) = last_beat {
+            self.time_jump(self.session_beat() - last_beat);
+            for track in &mut self.tracks {
+                if let TrackSource::Instrument(source) = track {
+                    source.chain.continue_at(frame);
+                }
+            }
+        }
+        if restarts {
+            self.jump(handover.after, crate::Jump::Rolling, |_| {});
+        }
+        if wraps {
+            self.wrap_to_loop_start();
+        }
         true
     }
 
@@ -870,7 +901,7 @@ impl Renderer {
         &mut self,
         previous: &mut Self,
         map: &GraphMap,
-        frame: u64,
+        (frame, last_beat): (u64, Option<f64>),
         mut retained: impl FnMut(usize),
     ) {
         for track in 0..self.tracks.len() {
@@ -931,7 +962,7 @@ impl Renderer {
                 if kept && chain.is_none() {
                     midi.chase_session_track(track);
                 }
-                midi.restate_controllers(old, (track, from), kept && !moved, frame);
+                midi.restate_controllers(old, (track, from), (kept && !moved, last_beat), frame);
                 let kept = kept && !moved && chain.is_some();
                 midi.continue_notes(old, (track, from), kept);
                 if kept {

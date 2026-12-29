@@ -1070,8 +1070,18 @@ impl Control {
         renderer: Renderer,
         map: GraphMap,
     ) -> Result<(), PublishError> {
-        self.edit = Some(map);
-        let result = self.publish_graph(stamp, renderer, GraphPosition::Edit);
+        self.publish_mapped(stamp, renderer, GraphPosition::Edit, Some(map))
+    }
+
+    fn publish_mapped(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        position: GraphPosition,
+        map: Option<GraphMap>,
+    ) -> Result<(), PublishError> {
+        self.edit = map;
+        let result = self.publish_graph(stamp, renderer, position);
         self.edit = None;
         result
     }
@@ -1096,8 +1106,7 @@ impl Control {
     }
 
     /// Replace a listener's temporary mix or transport on the current revision. `map` starts
-    /// from the graph published before it. Without a map the transport changed: the caller keeps
-    /// track order, devices and media, and the graph seeks at the current beat to arm its loop.
+    /// from the graph published before it. Without a map, only the Session goes on.
     pub fn publish_listener_preview(
         &mut self,
         stamp: GraphStamp,
@@ -1130,38 +1139,43 @@ impl Control {
     }
 
     /// A kept listener changes the revision. Its transport changes leave the
-    /// launched slots intact, unlike an arbitrary project edit at the same beat.
+    /// launched slots intact, unlike an arbitrary project edit at the same beat. Everything else
+    /// goes on along `map`, which starts from the graph published before it.
     pub fn publish_listener_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
+        map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
         if self.recording_blocks_hosted_attach() || self.count_in_pending() {
             return Err(PublishError::Recording);
         }
-        self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
+        self.publish_mapped(stamp, renderer, GraphPosition::ListenerTempo, map)
     }
 
     /// Install a tempo-only edit under the running take. Its bus and Session pass continue on the
-    /// next graph from the same rendered sample. The count-in must have finished.
+    /// next graph from the same rendered sample. The count-in must have finished. Everything else
+    /// goes on along `map`, which starts from the graph published before it.
     pub fn publish_take_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
+        map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
         if self.count_in_pending() {
             return Err(PublishError::Recording);
         }
-        self.publish_graph(stamp, renderer, GraphPosition::TakeTempo)
+        self.publish_mapped(stamp, renderer, GraphPosition::TakeTempo, map)
     }
 
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
+    /// Everything else goes on along `map`, which starts from the graph published before it.
     pub fn publish_strata_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
-        source: GraphStamp,
-        effect: ndms_engine::EffectId,
+        (source, effect): (GraphStamp, ndms_engine::EffectId),
+        map: Option<GraphMap>,
     ) -> Result<(), PublishError> {
         if source != self.intent.stamp
             || source != self.snapshot().stamp
@@ -1171,14 +1185,11 @@ impl Control {
         {
             return Err(PublishError::Stale);
         }
-        self.publish_graph(
-            stamp,
-            renderer,
-            GraphPosition::StrataTempo {
-                source_renderer: self.intent.render_stamp(),
-                effect,
-            },
-        )
+        let position = GraphPosition::StrataTempo {
+            source_renderer: self.intent.render_stamp(),
+            effect,
+        };
+        self.publish_mapped(stamp, renderer, position, map)
     }
 
     /// Advance one presentation-only revision without touching devices or their queues.
@@ -1654,6 +1665,16 @@ impl Control {
         self.intent.count_in_enabled
             && self.shared.accepting_graphs.load(Acquire)
             && self.count_in.pending(self.intent.count_in_version)
+    }
+
+    /// End every voice where the playhead stands, after the release of a key was lost.
+    pub fn release_voices(&mut self) {
+        let position = self.snapshot().position;
+        if self.intent.playing {
+            self.seek(position);
+        } else {
+            self.stop_at(position);
+        }
     }
 
     /// Stop and rewind at the next block boundary, even when the graph queue is full.
@@ -2491,6 +2512,7 @@ impl AudioEndpoint {
                 Ok(true)
             };
             let cold_tempo = can_defer
+                && graph.edit.is_none()
                 && (matches!(
                     graph.position,
                     GraphPosition::ListenerTempo | GraphPosition::TakeTempo
@@ -2634,6 +2656,28 @@ impl AudioEndpoint {
             }
             let continued_sound = if same_generation {
                 match graph.position {
+                    _ if graph.edit.is_some() => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            let continued = graph.edit.as_ref().is_some_and(|map| {
+                                let previous = &mut current.renderer;
+                                (graph.renderer).continue_from_with(
+                                    previous,
+                                    map,
+                                    self.playing,
+                                    |_| {},
+                                )
+                            });
+                            if !continued {
+                                graph.renderer.seek_for_graph_install(position);
+                                return;
+                            }
+                            graph.continued_from =
+                                current.continued_from.or(Some(current.render_stamp));
+                            if self.playing {
+                                graph.renderer.continue_pan_law_from(&current.renderer);
+                            }
+                        }),
+                    )),
                     GraphPosition::Tempo
                     | GraphPosition::ListenerTempo
                     | GraphPosition::TakeTempo => Some(std::panic::catch_unwind(
@@ -2667,27 +2711,11 @@ impl AudioEndpoint {
                             }
                         },
                     ))),
-                    GraphPosition::Edit => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            let continued = graph.edit.as_ref().is_some_and(|map| {
-                                graph.renderer.continue_from(&mut current.renderer, map)
-                            });
-                            if !continued {
-                                graph.renderer.seek_for_graph_install(position);
-                                return;
-                            }
-                            graph.continued_from =
-                                current.continued_from.or(Some(current.render_stamp));
-                            if self.playing {
-                                graph.renderer.continue_pan_law_from(&current.renderer);
-                            }
-                        }),
-                    )),
-                    GraphPosition::Sample | GraphPosition::Beat => Some(std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
+                    GraphPosition::Edit | GraphPosition::Sample | GraphPosition::Beat => Some(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
-                        }),
-                    )),
+                        })),
+                    ),
                 }
             } else {
                 None

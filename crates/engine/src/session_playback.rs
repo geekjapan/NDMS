@@ -747,8 +747,8 @@ impl Renderer {
     }
 
     /// Place a freshly prepared graph at the playhead without resetting its devices.
-    pub(crate) fn continue_position_from(&mut self, previous: &Self, frame: u64) {
-        self.set_sample_phase(previous.tempo.sample_phase());
+    pub(crate) fn continue_position_from(&mut self, previous: &Self, (frame, phase): (u64, f64)) {
+        self.set_sample_phase(phase);
         self.position = frame;
         self.arrangement_running = previous.arrangement_running;
         self.locate_playhead(frame);

@@ -3105,9 +3105,15 @@ impl Engine {
                     renderer: mut previous,
                     source: old,
                     writes_tempo,
-                }) if previous.position() == renderer.position() => {
+                }) if previous.position() == renderer.position()
+                    || (previous.session_beat() - renderer.session_beat()).abs() < 1e-6 =>
+                {
+                    if previous.position() != renderer.position() {
+                        renderer.release_tempo();
+                    }
                     let retained = |track| retained_tracks.push(track);
-                    if !renderer.continue_from_with(&mut previous, &source.after(&old), retained) {
+                    let map = source.after(&old);
+                    if !renderer.continue_from_with(&mut previous, &map, self.playing, retained) {
                         renderer.seek_with_phase(self.frame(), self.position.phase(), false);
                         if writes_tempo
                             && (&old.tracks, &old.master) == (&source.tracks, &source.master)

@@ -20,8 +20,8 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
 pub use player::{
-    MidiPlayer, RecordingBoundary, SceneClockChange, SessionAudioSegment, SessionAudioSource,
-    SessionClock, SessionMeter, SlotCapture, SlotChange,
+    Handover, MidiPlayer, RecordingBoundary, SceneClockChange, SessionAudioSegment,
+    SessionAudioSource, SessionClock, SessionMeter, SlotCapture, SlotChange,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

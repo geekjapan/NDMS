@@ -3500,11 +3500,7 @@ impl Playback {
                     };
                     let result = if let GraphDestination::Listener { .. } = destination {
                         control
-                            .publish_listener_preview(
-                                target,
-                                renderer,
-                                map.filter(|_| change != GraphChange::Tempo),
-                            )
+                            .publish_listener_preview(target, renderer, map)
                             .map(|()| None)
                     } else if let Some(request) = hosted_attach {
                         // A presentation advance invalidates the previous one-use request.
@@ -3542,14 +3538,19 @@ impl Playback {
                             GraphChange::CustomAudioApproval | GraphChange::CustomReplacement => {
                                 unreachable!("custom audio changes require an attach request")
                             }
-                            GraphChange::Tempo => control.publish_tempo(target, renderer),
+                            GraphChange::Tempo => match map {
+                                Some(map) => control.publish_edit(target, renderer, map),
+                                None => control.publish_tempo(target, renderer),
+                            },
                             GraphChange::ListenerTempo => {
-                                control.publish_listener_tempo(target, renderer)
+                                control.publish_listener_tempo(target, renderer, map)
                             }
-                            GraphChange::TakeTempo => control.publish_take_tempo(target, renderer),
+                            GraphChange::TakeTempo => {
+                                control.publish_take_tempo(target, renderer, map)
+                            }
                             GraphChange::StrataTempo { source, effect } => {
                                 control
-                                    .publish_strata_tempo(prepared, renderer, source, effect)
+                                    .publish_strata_tempo(prepared, renderer, (source, effect), map)
                                     .and_then(|()| {
                                         // Later revisions changed presentation only.
                                         for prior in prepared.revision..target.revision {

@@ -24,12 +24,17 @@ fn at(bpm: u32) -> Song {
     }
 }
 
+/// Every song here has the same tracks.
+fn map() -> GraphMap {
+    GraphMap::in_place(&at(120).document(), &at(120).document())
+}
+
 impl Song {
-    fn renderer(&self) -> Renderer {
+    fn document(&self) -> ProjectDocument {
         let (on, start, end) = self
             .looped
             .map_or((false, 0, 0), |(start, end)| (true, start, end));
-        let document = ProjectDocument::new()
+        ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion": 39,
                 "sceneCount": 2,
@@ -50,8 +55,11 @@ impl Song {
                     ]
                 }]
             }))
-            .unwrap();
-        let mut renderer = Renderer::prepare(&document, RATE).unwrap();
+            .unwrap()
+    }
+
+    fn renderer(&self) -> Renderer {
+        let mut renderer = Renderer::prepare(&self.document(), RATE).unwrap();
         renderer.hold_tempo(self.held);
         renderer
     }
@@ -80,10 +88,23 @@ fn assert_playhead(control: &Control, position: u64, beat: f64) {
 
 type Publish = fn(&mut Control, GraphStamp, Renderer) -> Result<(), PublishError>;
 
-const PATHS: [(&str, Publish); 3] = [
+const PATHS: [(&str, Publish); 6] = [
     ("tempo", Control::publish_tempo),
-    ("slots", Control::publish_listener_tempo),
-    ("take", Control::publish_take_tempo),
+    ("slots", |control, stamp, next| {
+        control.publish_listener_tempo(stamp, next, None)
+    }),
+    ("take", |control, stamp, next| {
+        control.publish_take_tempo(stamp, next, None)
+    }),
+    ("mapped edit", |control, stamp, next| {
+        control.publish_edit(stamp, next, map())
+    }),
+    ("mapped slots", |control, stamp, next| {
+        control.publish_listener_tempo(stamp, next, Some(map()))
+    }),
+    ("mapped take", |control, stamp, next| {
+        control.publish_take_tempo(stamp, next, Some(map()))
+    }),
 ];
 
 #[test]
@@ -201,98 +222,104 @@ fn a_stopped_playhead_keeps_its_sample_past_a_shorter_loop() {
 
 #[test]
 fn a_playing_slot_keeps_its_own_beats_while_the_playhead_beat_moves() {
-    let (mut control, mut audio) = connect(at(120).renderer(), FIRST);
-    control.play();
-    control.queue_slot(FIRST, 0, 0).unwrap();
-    roll(&mut audio, 3 * HALF_BEAT);
-    assert_playhead(&control, 36_000, 1.5);
-    let mut slot = 1.5;
-    let mut stamp = FIRST;
-    for (index, (bpm, beat)) in [(150, 1.875), (60, 0.75), (120, 1.5)]
-        .into_iter()
-        .enumerate()
-    {
-        stamp = revision(index as u64 + 1);
-        control
-            .publish_listener_tempo(stamp, at(bpm).renderer())
-            .unwrap();
+    for mapped in [false, true] {
+        let (mut control, mut audio) = connect(at(120).renderer(), FIRST);
+        control.play();
+        control.queue_slot(FIRST, 0, 0).unwrap();
+        roll(&mut audio, 3 * HALF_BEAT);
+        assert_playhead(&control, 36_000, 1.5);
+        let mut slot = 1.5;
+        let mut stamp = FIRST;
+        for (index, (bpm, beat)) in [(150, 1.875), (60, 0.75), (120, 1.5)]
+            .into_iter()
+            .enumerate()
+        {
+            stamp = revision(index as u64 + 1);
+            control
+                .publish_listener_tempo(stamp, at(bpm).renderer(), mapped.then(map))
+                .unwrap();
+            audio.process(&mut []);
+            while control.poll_session_receipt().is_some() {}
+            assert_playhead(&control, 36_000, beat);
+            let read = control.read_slot(stamp, 0).unwrap();
+            audio.process(&mut []);
+            let receipt = control.poll_session_receipt().unwrap();
+            assert_eq!(receipt.id, read);
+            assert_eq!(
+                receipt.outcome,
+                SessionOutcome::SlotState {
+                    track: 0,
+                    pending: None,
+                    active: Some(0),
+                    position_millibeats: Some((slot * 1000.0_f64).round() as u64),
+                    frame: 36_000,
+                }
+            );
+        }
+        // The slot goes on at the new speed.
+        roll(&mut audio, HALF_BEAT);
+        slot += 0.5;
+        control.read_slot(stamp, 0).unwrap();
         audio.process(&mut []);
-        while control.poll_session_receipt().is_some() {}
-        assert_playhead(&control, 36_000, beat);
-        let read = control.read_slot(stamp, 0).unwrap();
-        audio.process(&mut []);
-        let receipt = control.poll_session_receipt().unwrap();
-        assert_eq!(receipt.id, read);
-        assert_eq!(
-            receipt.outcome,
-            SessionOutcome::SlotState {
-                track: 0,
-                pending: None,
-                active: Some(0),
-                position_millibeats: Some((slot * 1000.0_f64).round() as u64),
-                frame: 36_000,
-            }
-        );
+        assert!(matches!(
+            control.poll_session_receipt().unwrap().outcome,
+            SessionOutcome::SlotState { position_millibeats: Some(millibeats), .. }
+                if millibeats == (slot * 1000.0_f64).round() as u64
+        ));
     }
-    // The slot goes on at the new speed.
-    roll(&mut audio, HALF_BEAT);
-    slot += 0.5;
-    control.read_slot(stamp, 0).unwrap();
-    audio.process(&mut []);
-    assert!(matches!(
-        control.poll_session_receipt().unwrap().outcome,
-        SessionOutcome::SlotState { position_millibeats: Some(millibeats), .. }
-            if millibeats == (slot * 1000.0_f64).round() as u64
-    ));
 }
 
 #[test]
 fn a_waiting_launch_takes_the_next_boundary_after_the_tempo_changed() {
-    let bars = |bpm| Song {
-        quantum: 4.0,
-        ..at(bpm)
-    };
-    let (mut control, mut audio) = connect(bars(120).renderer(), FIRST);
-    control.play();
-    roll(&mut audio, HALF_BEAT);
-    control.queue_slot(FIRST, 0, 0).unwrap();
-    roll(&mut audio, 60_000);
-    assert_playhead(&control, 72_000, 3.0);
-    // Beat 3 becomes 3.75, so beat 4 is 4,800 frames away.
-    control
-        .publish_listener_tempo(revision(1), bars(150).renderer())
-        .unwrap();
-    roll(&mut audio, 4_800);
-    assert!(!control.snapshot().session_slots_active || control.snapshot().peak == [0.; 2]);
-    roll(&mut audio, 4_800);
-    assert!(control.snapshot().session_slots_active);
-    while control.poll_session_receipt().is_some() {}
-    control.read_slot(revision(1), 0).unwrap();
-    audio.process(&mut []);
-    assert_eq!(
-        control.poll_session_receipt().unwrap().outcome,
-        SessionOutcome::SlotState {
-            track: 0,
-            pending: None,
-            active: Some(0),
-            position_millibeats: Some(250),
-            frame: 81_600,
-        }
-    );
+    for mapped in [false, true] {
+        let bars = |bpm| Song {
+            quantum: 4.0,
+            ..at(bpm)
+        };
+        let (mut control, mut audio) = connect(bars(120).renderer(), FIRST);
+        control.play();
+        roll(&mut audio, HALF_BEAT);
+        control.queue_slot(FIRST, 0, 0).unwrap();
+        roll(&mut audio, 60_000);
+        assert_playhead(&control, 72_000, 3.0);
+        // Beat 3 becomes 3.75, so beat 4 is 4,800 frames away.
+        control
+            .publish_listener_tempo(revision(1), bars(150).renderer(), mapped.then(map))
+            .unwrap();
+        roll(&mut audio, 4_800);
+        assert!(!control.snapshot().session_slots_active || control.snapshot().peak == [0.; 2]);
+        roll(&mut audio, 4_800);
+        assert!(control.snapshot().session_slots_active);
+        while control.poll_session_receipt().is_some() {}
+        control.read_slot(revision(1), 0).unwrap();
+        audio.process(&mut []);
+        assert_eq!(
+            control.poll_session_receipt().unwrap().outcome,
+            SessionOutcome::SlotState {
+                track: 0,
+                pending: None,
+                active: Some(0),
+                position_millibeats: Some(250),
+                frame: 81_600,
+            }
+        );
+    }
 }
 
 #[test]
 fn a_project_tempo_replaces_the_tempo_a_scene_set() {
-    let (mut control, mut audio) = connect(at(120).renderer(), FIRST);
-    control.play();
-    control.queue_scene(FIRST, 1).unwrap();
-    roll(&mut audio, HALF_BEAT);
-    assert_eq!(control.snapshot().session_bpm, 90.0);
-    control
-        .publish_listener_tempo(revision(1), at(150).renderer())
-        .unwrap();
-    roll(&mut audio, 480);
-    assert_eq!(control.snapshot().session_bpm, 150.0);
-    assert_playhead(&control, 12_480, 12_480.0 / 19_200.0);
-    assert!(control.snapshot().session_slots_active);
+    for mapped in [false, true] {
+        let (mut control, mut audio) = connect(at(120).renderer(), FIRST);
+        control.play();
+        control.queue_scene(FIRST, 1).unwrap();
+        roll(&mut audio, HALF_BEAT);
+        assert_eq!(control.snapshot().session_bpm, 90.0);
+        control
+            .publish_listener_tempo(revision(1), at(150).renderer(), mapped.then(map))
+            .unwrap();
+        roll(&mut audio, 480);
+        assert_eq!(control.snapshot().session_bpm, 150.0);
+        assert_playhead(&control, 12_480, 12_480.0 / 19_200.0);
+        assert!(control.snapshot().session_slots_active);
+    }
 }

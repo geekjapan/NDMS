@@ -262,6 +262,14 @@ fn builtin_actions_clear_the_delay_history_at_the_acknowledged_boundary() {
 
 #[test]
 fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_audio() {
+    for mapped in [false, true] {
+        strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_audio_on(mapped);
+    }
+}
+
+fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_audio_on(
+    mapped: bool,
+) {
     let mut state = Vec::new();
     for header in [1_i32, RATE as i32, 128, 1, 1, 0, 0, 0] {
         state.extend(header.to_le_bytes());
@@ -270,16 +278,16 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
         state.extend(sample.to_le_bytes());
     }
     let (project, path) = ProjectDocument::new().with_plugin_state(&state).unwrap();
-    let prepare = |bpm, rate| {
-        let doc = project
+    let song = |bpm| {
+        project
             .with_manifest(json!({
                 "formatVersion":39,
                 "transport":{"bpm":bpm},
                 "tracks":[{"type":0,"devices":[{"builtinKind":15,"state":path}]}]
             }))
-            .unwrap();
-        Renderer::prepare(&doc, rate).unwrap()
+            .unwrap()
     };
+    let prepare = |bpm, rate| Renderer::prepare(&song(bpm), rate).unwrap();
     let effect = EffectId {
         node: NodeId::Track(0),
         slot: Some(0),
@@ -311,7 +319,7 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
     assert_eq!(scope[2], 31.0 / 128.0);
 
     assert_eq!(
-        control.publish_strata_tempo(revision(2), prepare(150, RATE), FIRST, effect),
+        control.publish_strata_tempo(revision(2), prepare(150, RATE), (FIRST, effect), None),
         Err(PublishError::Stale)
     );
     let wrong_effect = EffectId {
@@ -319,17 +327,18 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
         ..effect
     };
     assert_eq!(
-        control.publish_strata_tempo(revision(1), prepare(150, RATE), FIRST, wrong_effect),
+        control.publish_strata_tempo(revision(1), prepare(150, RATE), (FIRST, wrong_effect), None),
         Err(PublishError::Stale)
     );
     assert_eq!(
-        control.publish_strata_tempo(revision(1), prepare(150, RATE * 2), FIRST, effect),
+        control.publish_strata_tempo(revision(1), prepare(150, RATE * 2), (FIRST, effect), None),
         Err(PublishError::SampleRateMismatch)
     );
     let before = control.snapshot().session_beat;
     control.publish_applied_revision(revision(1)).unwrap();
+    let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
     control
-        .publish_strata_tempo(revision(2), prepare(150, RATE), revision(1), effect)
+        .publish_strata_tempo(revision(2), prepare(150, RATE), (revision(1), effect), map)
         .unwrap();
     control.publish_applied_revision(revision(3)).unwrap();
     let mut next = [[0.0; 2]; 17];
@@ -348,6 +357,12 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
 
 #[test]
 fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop() {
+    for mapped in [false, true] {
+        a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop_on(mapped);
+    }
+}
+
+fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop_on(mapped: bool) {
     let mut state = Vec::new();
     for header in [1_i32, RATE as i32, 128, 1, 1, 0, 0, 0] {
         state.extend(header.to_le_bytes());
@@ -356,14 +371,15 @@ fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop() {
         state.extend(sample.to_le_bytes());
     }
     let (project, path) = ProjectDocument::new().with_plugin_state(&state).unwrap();
-    let prepare = |bpm| {
+    let song = |bpm| {
         let manifest = json!({
             "formatVersion":39,
             "transport":{"bpm":bpm},
             "tracks":[{"type":0,"devices":[{"builtinKind":15,"state":path}]}]
         });
-        Renderer::prepare(&project.with_manifest(manifest).unwrap(), RATE).unwrap()
+        project.with_manifest(manifest).unwrap()
     };
+    let prepare = |bpm| Renderer::prepare(&song(bpm), RATE).unwrap();
     let effect = EffectId {
         node: NodeId::Track(0),
         slot: Some(0),
@@ -400,8 +416,9 @@ fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop() {
     assert!((held / own - 10.0_f32.powf(-0.3)).abs() < 1e-5);
 
     control.publish_applied_revision(revision(1)).unwrap();
+    let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
     control
-        .publish_strata_tempo(revision(2), prepare(150), revision(1), effect)
+        .publish_strata_tempo(revision(2), prepare(150), (revision(1), effect), map)
         .unwrap();
     assert_eq!(block(), own);
     assert!(control.preview_effect_parameters(revision(2), &[touch(-6.0)]));
@@ -412,6 +429,12 @@ fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop() {
 
 #[test]
 fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample() {
+    for mapped in [false, true] {
+        strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample_on(mapped);
+    }
+}
+
+fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample_on(mapped: bool) {
     use ndms_project::PreparedAudio;
     use std::sync::Arc;
 
@@ -446,15 +469,17 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample()
     manifest["tracks"][2]["sessionSlots"] = json!([
         {"scene": 0, "lengthBeats": 1, "loop": true, "audio": clip}
     ]);
-    let prepare = |mut manifest: serde_json::Value, bpm| {
+    let song = |bpm| {
+        let mut manifest = manifest.clone();
         manifest["transport"]["bpm"] = json!(bpm);
-        Renderer::prepare(&project.with_manifest(manifest).unwrap(), RATE).unwrap()
+        project.with_manifest(manifest).unwrap()
     };
+    let prepare = |bpm| Renderer::prepare(&song(bpm), RATE).unwrap();
     let effects = [0, 1].map(|track| EffectId {
         node: NodeId::Track(track),
         slot: Some(0),
     });
-    let mut initial = prepare(manifest.clone(), 120);
+    let mut initial = prepare(120);
     let observers = initial.observe_effects();
     let (mut control, mut audio) = connect(initial, FIRST);
     control.play();
@@ -498,8 +523,9 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample()
     assert!((expected[0] - 0.3125 * pan).abs() < 1e-6);
     assert!((expected[1] - 0.5 * pan).abs() < 1e-6);
 
+    let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
     control
-        .publish_strata_tempo(revision(1), prepare(manifest, 150), FIRST, effects[0])
+        .publish_strata_tempo(revision(1), prepare(150), (FIRST, effects[0]), map)
         .unwrap();
     let mut next = [[0.0; 2]; 17];
     assert_eq!(memory_operations(|| audio.process(&mut next)), (0, 0));
@@ -539,6 +565,12 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample()
 
 #[test]
 fn strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible() {
+    for mapped in [false, true] {
+        strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible_on(mapped);
+    }
+}
+
+fn strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible_on(mapped: bool) {
     use ndms_engine::StreamingPolicy;
     use std::fs;
     use std::path::PathBuf;
@@ -563,24 +595,24 @@ fn strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible() {
     let doc = ProjectDocument::new()
         .with_sample_file(&fixture.0, &path)
         .unwrap();
-    let prepare = |bpm| {
-        let doc = doc
-            .with_manifest(json!({
-                "formatVersion": 39,
-                "transport": {"bpm": bpm},
-                "sceneCount": 1,
-                "session": {"launchQuant": 0},
-                "tracks": [
-                    {"type": 0, "volume": 1, "sessionSlots": [{
-                        "scene": 0, "lengthBeats": 8.0, "loop": false,
-                        "audio": {"sample": path, "lengthFrames": pcm.frames.len()}
-                    }]},
-                    {"type": 0, "devices": [{"builtinKind": 15}]}
-                ]
-            }))
-            .unwrap();
-        Renderer::prepare_with_streaming(&doc, RATE, StreamingPolicy::Disk).unwrap()
+    let song = |bpm| {
+        doc.with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": bpm},
+            "sceneCount": 1,
+            "session": {"launchQuant": 0},
+            "tracks": [
+                {"type": 0, "volume": 1, "sessionSlots": [{
+                    "scene": 0, "lengthBeats": 8.0, "loop": false,
+                    "audio": {"sample": path, "lengthFrames": pcm.frames.len()}
+                }]},
+                {"type": 0, "devices": [{"builtinKind": 15}]}
+            ]
+        }))
+        .unwrap()
     };
+    let prepare =
+        |bpm| Renderer::prepare_with_streaming(&song(bpm), RATE, StreamingPolicy::Disk).unwrap();
 
     let effect = EffectId {
         node: NodeId::Track(1),
@@ -594,8 +626,9 @@ fn strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible() {
     let streaming = new.streaming_observer();
     let (mut control, mut audio) = connect(old, FIRST);
     control.play();
+    let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
     control
-        .publish_strata_tempo(revision(1), new, FIRST, effect)
+        .publish_strata_tempo(revision(1), new, (FIRST, effect), map)
         .unwrap();
 
     for _ in 0..64 {

@@ -62,6 +62,8 @@ mod take_tempo;
 
 #[path = "exchange/tempo_position.rs"]
 mod tempo_position;
+#[path = "exchange/tempo_tails.rs"]
+mod tempo_tails;
 
 #[path = "exchange/workgroup.rs"]
 mod workgroup;
@@ -1606,7 +1608,7 @@ fn listener_tempo_preview_keeps_launched_slots_at_their_current_beat() {
                 .unwrap();
         } else {
             control
-                .publish_listener_tempo(stamp, session_renderer_at(bpm))
+                .publish_listener_tempo(stamp, session_renderer_at(bpm), None)
                 .unwrap();
         }
         assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));

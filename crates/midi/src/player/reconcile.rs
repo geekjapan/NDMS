@@ -10,6 +10,28 @@ use crate::{
 
 use super::MidiPlayer;
 
+/// Where one schedule takes over from another between two samples.
+#[derive(Clone, Copy, Debug)]
+pub struct Handover {
+    /// The first frame that the old schedule did not play, and its phase.
+    pub before: (u64, f64),
+    /// The same place on the new schedule.
+    pub after: (u64, f64),
+    /// The tempo changed under the playhead.
+    pub retimed: bool,
+}
+
+impl Handover {
+    /// Both schedules place their notes at the same frames.
+    pub fn at(frame: u64, phase: f64) -> Self {
+        Self {
+            before: (frame, phase),
+            after: (frame, phase),
+            retimed: false,
+        }
+    }
+}
+
 // A balanced interval tree in onset order. Each midpoint also indexes the
 // latest release in its subtree, so an edit skips completed parts of the song.
 struct Span {
@@ -276,6 +298,8 @@ struct Attack {
 #[derive(Clone, Copy)]
 pub(super) struct Held {
     key: Attack,
+    /// Where the curves of the note stand.
+    expression: [Option<u32>; 3],
     route: Option<BendRoute>,
     id: u64,
     off: f64,
@@ -359,8 +383,15 @@ impl MidiTimeline {
                 return false;
             }
             let route = self.bend_routes[note.id as usize];
+            let expression = clip.expression_at(
+                note,
+                note_id as u32,
+                &Clock::new(&self.tempo, self.sample_rate),
+                frame + phase,
+            );
             out.push(Held {
                 route,
+                expression,
                 key: Attack {
                     track: on.event.track,
                     onset: (clip.onset_beat(note, note_id as u32) * ONSET_STEPS_PER_BEAT).round()
@@ -370,12 +401,7 @@ impl MidiTimeline {
                     pitch,
                     routed: route.is_some(),
                     velocity: velocity.to_bits(),
-                    expression: clip.expression_at(
-                        note,
-                        note_id as u32,
-                        &Clock::new(&self.tempo, self.sample_rate),
-                        frame + phase,
-                    ),
+                    expression,
                 },
                 id: note_id,
                 off,
@@ -418,20 +444,26 @@ impl MidiPlayer {
     /// Compute frame-zero edges against the last rendered notes. More than one
     /// edit (including preview rollback) may arrive before the next sample.
     /// `track_after` finds a track of the old timeline in the new one. A track that does not
-    /// pass `starts` keeps silent until its next onset.
+    /// pass `starts` keeps silent until its next onset. `block` is the longest first block.
+    ///
+    /// A new tempo keeps the notes that sound in both places. Their curves move on. Nota starts no
+    /// note that the playhead jumps into, and forgets the release of one that it jumps out of
+    /// (render/RenderMidiAndSynth.cpp 140-155). That one would sound until the transport stops,
+    /// so it is released here.
     pub fn reconcile_arrangement(
         &mut self,
         timeline: &mut MidiTimeline,
         previous: &mut Self,
         old: &MidiTimeline,
-        window: std::ops::Range<u64>,
-        phase: f64,
+        handover: Handover,
+        block: u64,
         (track_after, starts): (impl Fn(usize) -> Option<usize>, impl Fn(usize) -> bool),
     ) -> bool {
-        let frame = window.start;
+        let (last, old_phase) = handover.before;
+        let (frame, phase) = handover.after;
         self.clear_note_edit();
-        if previous.pending_edit != Some(frame) {
-            if !old.held_before(frame, phase, &mut previous.held) {
+        if previous.pending_edit != Some(last) {
+            if !old.held_before(last, old_phase, &mut previous.held) {
                 return false;
             }
             for held in &mut previous.held {
@@ -448,10 +480,19 @@ impl MidiPlayer {
                 }
                 None => false,
             });
-        previous.held.sort_unstable_by(Held::order);
         if !timeline.held_before(frame, phase, &mut self.held) {
             return false;
         }
+        for held in previous.held.iter_mut().chain(&mut self.held) {
+            // The curves of one note differ at two places in the song.
+            held.key.expression = if handover.retimed {
+                [None; 3]
+            } else {
+                held.expression
+            };
+        }
+        previous.held.sort_unstable_by(Held::order);
+        self.held.sort_unstable_by(Held::order);
         // Reserve room for ordinary playback in the first block as well as
         // attacks, chased expression and releases at the edit boundary.
         let first = timeline
@@ -459,7 +500,7 @@ impl MidiPlayer {
             .partition_point(|event| event.frame < frame.saturating_sub(1));
         let end = timeline
             .arrangement
-            .partition_point(|event| event.frame <= window.end);
+            .partition_point(|event| event.frame <= frame.saturating_add(block));
         let available = MAX_BLOCK_EVENTS.saturating_sub(end - first);
         let count = self.held.len();
         if 2 * count
@@ -475,7 +516,7 @@ impl MidiPlayer {
         let mut before = previous.held.iter().copied().peekable();
         let mut after = self.held.iter().copied().peekable();
         while before.peek().is_some() || after.peek().is_some() {
-            let mut previous_route = None;
+            let mut sounding = None;
             let (held, down) = match (before.peek(), after.peek()) {
                 (Some(a), Some(b)) if a.key == b.key => {
                     if a.id != b.id {
@@ -483,10 +524,10 @@ impl MidiPlayer {
                     }
                     let old = before.next().unwrap();
                     let new = after.next().unwrap();
-                    if old.route == new.route {
+                    if old.route == new.route && old.expression == new.expression {
                         continue;
                     }
-                    previous_route = old.route;
+                    sounding = Some(old);
                     (new, true)
                 }
                 (Some(a), Some(b)) if a.key < b.key => (before.next().unwrap(), false),
@@ -494,21 +535,23 @@ impl MidiPlayer {
                 _ => (after.next().unwrap(), true),
             };
             let sounds = !down
-                || starts(held.key.track) && snap_sample(held.off - phase) >= frame as f64 + 1.0;
+                || (starts(held.key.track) || handover.retimed && sounding.is_some())
+                    && snap_sample(held.off - phase) >= frame as f64 + 1.0;
             if sounds {
-                let mut expressions = if down { held.key.expression } else { [None; 3] };
-                if let Some(route) = previous_route {
+                let mut expressions = if down { held.expression } else { [None; 3] };
+                if let Some(old) = &sounding {
                     // Re-send even a constant bend on output edits. Slide resumes
                     // when a mapped bend stops occupying CC74.
-                    expressions[1] = None;
-                    if route.controller() != Some(74)
-                        || held.route.and_then(BendRoute::controller) == Some(74)
-                    {
-                        expressions[2] = None;
+                    let bend = |held: &Held| held.route.and_then(BendRoute::controller);
+                    let slides = bend(old) == Some(74) && bend(&held) != Some(74);
+                    let resend = [old.route != held.route, false, slides];
+                    for (dimension, resend) in resend.into_iter().enumerate() {
+                        if !resend && old.expression[dimension] == held.expression[dimension] {
+                            expressions[dimension] = None;
+                        }
                     }
                 }
-                let needed =
-                    usize::from(previous_route.is_none()) + expressions.iter().flatten().count();
+                let needed = usize::from(sounding.is_none()) + expressions.iter().flatten().count();
                 if self.changes_at_edit.len() + needed > available {
                     timeline.edit.voices.clear();
                     timeline.edit.sources.clear();
@@ -516,7 +559,7 @@ impl MidiPlayer {
                     return false;
                 }
                 let edge = held.edge(down);
-                if previous_route.is_none() {
+                if sounding.is_none() {
                     self.changes_at_edit.push((held.order, edge));
                 }
                 for (dimension, value) in [
@@ -540,7 +583,8 @@ impl MidiPlayer {
                 }
             }
         }
-        if !self.reconcile_switches(timeline, previous, old, frame, available, &track_after) {
+        let at = (last, frame);
+        if !self.reconcile_switches(timeline, previous, old, at, available, &track_after) {
             timeline.edit.voices.clear();
             timeline.edit.sources.clear();
             self.clear_note_edit();
@@ -559,6 +603,46 @@ impl MidiPlayer {
         true
     }
 
+    /// Report the releases that a new tempo jumps over on the tracks that play the Arrangement
+    /// beside a Session slot. Returns false when too many notes sound to compare them.
+    pub fn release_jumped_notes(
+        &mut self,
+        old: &MidiTimeline,
+        prepared: &mut Self,
+        timeline: &MidiTimeline,
+        handover: Handover,
+        track_after: impl Fn(usize) -> Option<usize>,
+        mut release: impl FnMut(MidiEvent) -> bool,
+    ) -> bool {
+        let ((last, old_phase), (frame, phase)) = (handover.before, handover.after);
+        if !old.held_before(last, old_phase, &mut self.held)
+            || !timeline.held_before(frame, phase, &mut prepared.held)
+        {
+            return false;
+        }
+        for held in self.held.iter_mut().chain(&mut prepared.held) {
+            held.key.expression = [None; 3];
+        }
+        prepared.held.sort_unstable_by(Held::order);
+        for index in 0..self.held.len() {
+            let held = self.held[index];
+            let Some(track) = track_after(held.key.track) else {
+                continue;
+            };
+            let key = Attack { track, ..held.key };
+            if self.arrangement_source(held.key.track)
+                && prepared
+                    .held
+                    .binary_search_by(|next| next.key.cmp(&key))
+                    .is_err()
+                && !release(old.playback_event(held.edge(false)))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Nota computes the switches of each block from the clips, so an edit sends none before the
     /// next note (render/RenderMidiAndSynth.cpp 1229-1248). A held key that the new schedule does
     /// not let go would sound until the transport stops, so it is let go here.
@@ -567,7 +651,7 @@ impl MidiPlayer {
         timeline: &mut MidiTimeline,
         previous: &Self,
         old: &MidiTimeline,
-        frame: u64,
+        (last, frame): (u64, u64),
         available: usize,
         track_after: &impl Fn(usize) -> Option<usize>,
     ) -> bool {
@@ -577,9 +661,9 @@ impl MidiPlayer {
         // The first blocks after a seek hold the keys in the player.
         let running = previous.articulation.has_holds();
         let held = previous.articulation.held_keys().filter(|_| running);
-        let scheduled = old.articulation_chase.seam(frame).filter(|_| !running);
+        let scheduled = old.articulation_chase.seam(last).filter(|_| !running);
         // An earlier edit at this frame may not have let its keys go yet.
-        let pending = previous.pending_edit == Some(frame);
+        let pending = previous.pending_edit == Some(last);
         let released = (previous.changes_at_edit.iter())
             .map(|(_, event)| *event)
             .filter(|_| pending);
@@ -620,13 +704,14 @@ impl MidiPlayer {
 
     /// Send the controller lanes of a track whose value changed in the edit, and all of them to
     /// an instrument that has not heard them (render/RenderMidiAndSynth.cpp 716-727).
-    /// `before` is the same track in the graph of the voices that play on. `running` tells
+    /// `before` is the same track in the graph of the voices that play on, and the beat where a
+    /// graph with another tempo stopped. `running` tells
     /// whether this player makes the schedule. Call `finish_controllers` after the last track.
     pub fn restate_controllers(
         &mut self,
         timeline: &MidiTimeline,
         track: usize,
-        before: Option<(&MidiTimeline, usize)>,
+        before: Option<(&MidiTimeline, usize, Option<f64>)>,
         (frame, running): (u64, bool),
     ) {
         let beat = if running {
@@ -638,10 +723,10 @@ impl MidiPlayer {
         let row = &timeline.tracks[track];
         for lane in &row.controllers {
             let value = lane.value(beat);
-            let heard = before.is_some_and(|(old, from)| {
+            let heard = before.is_some_and(|(old, from, last)| {
                 old.tracks[from].controllers.iter().any(|old| {
                     (old.number, old.channel) == (lane.number, lane.channel)
-                        && old.value(beat) == value
+                        && old.value(last.unwrap_or(beat)) == value
                 })
             });
             if heard {

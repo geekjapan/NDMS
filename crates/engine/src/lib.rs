@@ -1089,7 +1089,7 @@ impl Renderer {
             self.time_jump(start_beat - old_beat);
             for track in &mut self.tracks {
                 if let TrackSource::Instrument(source) = track {
-                    source.chain.loop_to(start);
+                    source.chain.continue_at(start);
                     source.instrument.loop_to(start_beat);
                 }
             }
@@ -2079,7 +2079,8 @@ impl Renderer {
         }
     }
 
-    /// Say that this graph's Tempo lane takes over from a tempo that was held until now.
+    /// Keep the beat of the outgoing playhead on this graph's tempo, as when its Tempo lane takes
+    /// over from a tempo that was held until now.
     pub fn release_tempo(&mut self) {
         self.tempo_lead = TempoLead::Released;
     }
@@ -2108,13 +2109,14 @@ impl Renderer {
     /// seam goes on.
     pub fn wrap_passed_loop(&mut self, previous: &Self) {
         self.loop_fade.continue_from(&previous.loop_fade);
-        if previous.loop_armed
-            && !self.loop_armed
-            && let (Some(window), Some(old)) = (&self.loop_window, &previous.loop_window)
-            && window.beats == old.beats
-        {
+        if self.passed_loop(previous) {
             self.wrap_to_loop_start();
         }
+    }
+
+    fn passed_loop(&self, previous: &Self) -> bool {
+        let beats = |graph: &Self| graph.loop_window.as_ref().map(|window| window.beats);
+        previous.loop_armed && !self.loop_armed && beats(self) == beats(previous)
     }
 
     /// Request the active Session pages on the replacement's clock without waiting for disk.
@@ -2150,14 +2152,21 @@ impl Renderer {
         if frames == 0 {
             return Ok(false);
         }
-        let phase = previous.tempo.sample_phase();
-        let origin = previous.position as f64 + phase;
+        let retimed = !self.tempo.same_tempo(&previous.tempo);
+        let (position, phase, window) = if retimed {
+            let (position, phase) = self.tempo_position(previous);
+            (position, phase, &self.loop_window)
+        } else {
+            let phase = previous.tempo.sample_phase();
+            (previous.position, phase, &previous.loop_window)
+        };
+        let origin = position as f64 + phase;
         let mut head = frames;
         let mut wrapped = None;
         if previous.loop_armed
-            && let Some(window) = &previous.loop_window
+            && let Some(window) = window
         {
-            let until_wrap = window.end_frame(phase).saturating_sub(previous.position);
+            let until_wrap = window.end_frame(phase).saturating_sub(position);
             head = (head as u64).min(until_wrap) as usize;
             if head < frames {
                 let start = window.frames.start;
@@ -2171,7 +2180,8 @@ impl Renderer {
         let mut ready = true;
         for clip in self.arrangement_audio_clips() {
             for (origin, span) in std::iter::once((origin, head)).chain(wrapped) {
-                if let Some((pages, window)) = clip.stream_window_at(origin, span)
+                if span != 0
+                    && let Some((pages, window)) = clip.stream_window_at(origin, span)
                     && !(window.first..=window.last).all(|page| pages.resident(page))
                 {
                     if wrapped.is_some() {
@@ -2189,7 +2199,15 @@ impl Renderer {
         {
             ready &= self.session_stream_pages_ready(frames, |track| {
                 let from = map.map_or(Some(track), |map| map.tracks().previous(track))?;
-                let (scene, frame) = old.player.active_audio_slot_frame(&old.timeline, from)?;
+                let (scene, frame) = match &self.midi {
+                    Some(next) if retimed => old.player.active_audio_slot_at_tempo(
+                        &old.timeline,
+                        &next.player,
+                        (position, phase),
+                        from,
+                    ),
+                    _ => old.player.active_audio_slot_frame(&old.timeline, from),
+                }?;
                 Some((
                     map.map_or(Some(scene), |map| map.scene_after(scene))?,
                     frame,

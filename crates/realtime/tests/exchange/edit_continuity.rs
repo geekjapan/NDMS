@@ -17,11 +17,11 @@ use super::*;
 
 const BLOCK: usize = 128;
 /// The edit lands in the middle of every held note, on a callback boundary.
-const EDIT_AT: usize = 400 * BLOCK;
+pub(super) const EDIT_AT: usize = 400 * BLOCK;
 const AFTER: usize = 400 * BLOCK;
 
 /// One synthetic song. `source.wav` stands for the shared audio file.
-struct Song {
+pub(super) struct Song {
     base: ProjectDocument,
     sample: String,
     drum: String,
@@ -31,7 +31,7 @@ struct Song {
 }
 
 impl Song {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut pcm = silent().render(262_144, 128).unwrap();
         for (i, frame) in pcm.frames.iter_mut().enumerate() {
             let burst = f32::from(u8::from(i % 8_000 < 4_000));
@@ -131,7 +131,7 @@ impl Song {
     }
 
     /// Every state that must outlive an unrelated edit, each on a song of its own.
-    fn states(&self) -> Vec<(&'static str, ProjectDocument)> {
+    pub(super) fn states(&self) -> Vec<(&'static str, ProjectDocument)> {
         let held = |name: &str| {
             json!({"type":1,"name":name,"volume":0.5,"instrument":{"kind":0},
                 "midiClips":[{"startBeat":0.0,"lengthBeats":16.0,
@@ -449,13 +449,13 @@ fn names(tracks: &[Value]) -> Vec<String> {
         .collect()
 }
 
-struct Ids {
+pub(super) struct Ids {
     tracks: Vec<StripIds>,
     master: Vec<u64>,
 }
 
 impl Ids {
-    fn of<'a>(&'a self, document: &'a ProjectDocument) -> GraphIdentity<'a> {
+    pub(super) fn of<'a>(&'a self, document: &'a ProjectDocument) -> GraphIdentity<'a> {
         GraphIdentity {
             document,
             tracks: &self.tracks,
@@ -465,7 +465,7 @@ impl Ids {
 }
 
 /// These songs store no IDs. A track is known by its name, and a device by its track and kind.
-fn ids(document: &ProjectDocument) -> Ids {
+pub(super) fn ids(document: &ProjectDocument) -> Ids {
     let id = |parts: &[&str]| {
         let mut hash = std::hash::DefaultHasher::new();
         parts.hash(&mut hash);
@@ -493,7 +493,7 @@ fn ids(document: &ProjectDocument) -> Ids {
     }
 }
 
-fn render(audio: &mut ndms_realtime::AudioEndpoint, frames: usize) -> Vec<[f32; 2]> {
+pub(super) fn render(audio: &mut ndms_realtime::AudioEndpoint, frames: usize) -> Vec<[f32; 2]> {
     let mut pcm = vec![[0.0; 2]; frames];
     for block in pcm.chunks_mut(BLOCK) {
         audio.process(block);
@@ -511,7 +511,7 @@ pub(super) fn launch(control: &mut ndms_realtime::Control, document: &ProjectDoc
     }
 }
 
-fn first_difference(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> Option<usize> {
+pub(super) fn first_difference(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> Option<usize> {
     actual.iter().zip(expected).position(|(a, b)| a != b)
 }
 

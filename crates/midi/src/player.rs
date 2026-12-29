@@ -4,6 +4,7 @@
 
 mod reconcile;
 pub(crate) use reconcile::EditIndex;
+pub use reconcile::Handover;
 
 use ndms_transport::TempoMap;
 
@@ -393,22 +394,34 @@ impl MidiPlayer {
         replacement: &mut Self,
         (frame, phase): (u64, f64),
     ) -> bool {
-        let before = self.beat();
         if !self.rebind_session(old, next, replacement) {
             return false;
         }
-        std::mem::swap(&mut self.tempo, &mut replacement.tempo);
+        if self.retime(replacement, (frame, phase)) {
+            // The old pass of the Arrangement ends, and the notes at the new beat start.
+            self.arrangement_seam = true;
+        }
+        true
+    }
+
+    /// Go on from `(frame, phase)` at the tempo that `prepared` holds. The notes of the
+    /// Arrangement neither start nor end here. Returns whether the playhead's beat moved.
+    pub fn retime(&mut self, prepared: &mut Self, (frame, phase): (u64, f64)) -> bool {
+        let before = self.beat();
+        std::mem::swap(&mut self.tempo, &mut prepared.tempo);
         self.position = frame;
         self.sample_phase = phase;
-        if self.scene_bpm.is_some() && self.tempo == replacement.tempo {
+        if self.scene_bpm.is_some() && self.tempo == prepared.tempo {
             self.anchor_beat = before;
             self.anchor_sample = frame as f64 + phase;
         } else {
             self.set_arrangement_position(frame, phase);
         }
         self.indexed_seam = None;
-        self.follow_playhead(before);
-        true
+        let seam = self.arrangement_seam;
+        let moved = self.follow_playhead(before);
+        self.arrangement_seam = seam;
+        moved
     }
 
     /// Reissue the current source's notes and controllers on the next render.

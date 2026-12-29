@@ -1046,8 +1046,8 @@ impl TrackMidi {
         }
     }
 
-    /// The song looped to `start`, with nothing cut off. Custom effects count frames, not beats.
-    pub(crate) fn loop_to(&mut self, start: u64) {
+    /// The song goes on at `start`, with nothing cut off. Custom effects count frames, not beats.
+    pub(crate) fn continue_at(&mut self, start: u64) {
         for stage in &mut self.stages {
             if let MidiStage::Custom(_, custom) = stage {
                 custom.continue_midi_at(start);
