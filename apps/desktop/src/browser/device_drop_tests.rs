@@ -817,3 +817,155 @@ fn f0463_device_header_drag_pointer_loss_preserves_only_completed_drops() {
         }
     }
 }
+
+#[test]
+fn f0463_master_headers_move_copy_reorder_and_restore_master_in_the_dock() {
+    use egui::Modifiers;
+    let ctx = context();
+    let (mut app, source, target) = track_transfer_desktop(&ctx, View::Arrangement, None);
+    let before = session(&app).document().manifest().clone();
+    let utility = session(&app)
+        .device_id(source, DeviceKind::Audio, 1)
+        .unwrap();
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let master = text_position(&frame, "Master").unwrap();
+    transfer_drag(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Synth").unwrap(),
+        master,
+        false,
+    );
+    assert_eq!(session(&app).document().manifest(), &before);
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    transfer_drag(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Utility").unwrap(),
+        master,
+        false,
+    );
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    assert_eq!(session(&app).master_audio_device_id(0), Some(utility));
+    let first = session(&app).document().manifest().clone();
+    assert_eq!(first["master"]["automation"][0]["deviceIndex"], 0);
+    assert_eq!(
+        first["master"]["automation"][0]["points"],
+        before["tracks"][0]["automation"][2]["points"]
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    assert_eq!(session(&app).document().manifest(), &first);
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let from = text_position(&frame, "Utility").unwrap();
+    let to = bounds(&frame, "Destination arrangement lane").center();
+    transfer_drag(&ctx, &mut app, from, to, true);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(target)
+    );
+    assert_ne!(
+        session(&app)
+            .device_id(target, DeviceKind::Audio, 1)
+            .unwrap(),
+        utility
+    );
+    let copied = session(&app).document().manifest().clone();
+    assert_eq!(copied["master"], first["master"]);
+    assert_eq!(
+        copied["tracks"][1]["devices"][1],
+        first["master"]["devices"][0]
+    );
+    assert!(copied["tracks"][1]["automation"].is_null());
+    app.devices_detail_visible = false;
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    transfer_drag(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Delay").unwrap(),
+        text_position(&frame, "Master").unwrap(),
+        true,
+    );
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    let before_reorder = session(&app).document().manifest().clone();
+    assert_eq!(before_reorder["tracks"], copied["tracks"]);
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let first_card = bounds(&frame, "Utility");
+    transfer_drag(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Delay").unwrap(),
+        first_card.center_top() + vec2(0., 3.),
+        false,
+    );
+    assert_eq!(session(&app).master_audio_device_id(1), Some(utility));
+    assert_eq!(
+        session(&app).document().manifest()["master"]["automation"][0]["deviceIndex"],
+        1
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before_reorder);
+    let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    transfer_drag(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Utility").unwrap(),
+        bounds(&frame, "Source arrangement lane").center(),
+        false,
+    );
+    assert_eq!(
+        session(&app).device_id(source, DeviceKind::Audio, 1),
+        Some(utility)
+    );
+    assert_eq!(
+        session(&app).document().manifest()["tracks"][0]["automation"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        &before["tracks"][0]["automation"][2]
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before_reorder);
+}
+
+#[test]
+fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_inspector() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":0,"name":"Audio"}]}),
+        Tab::AudioEffects,
+    );
+    app.show_inspector = true;
+    app.inspector = crate::Inspector::Devices;
+    app.devices_detail_visible = false;
+    let track = session(&app).track_id(0).unwrap();
+    app.dispatch(Action::SelectTrack(track), &ctx);
+    let frame = search(&ctx, &mut app, "Master Til");
+    drop(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Master Tilt").unwrap(),
+        text_position(&frame, "Master").unwrap(),
+    );
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    assert_eq!(
+        session(&app).document().manifest()["master"]["devices"][0]["preset"]["id"],
+        "eq/Master Tilt"
+    );
+    app.browser_visible = false;
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    assert!(text_position(&frame, "EQ").is_some());
+    let audio = bounds(&frame, "Audio arrangement lane").center();
+    desktop_draw(&ctx, &mut app, pointer(audio, PRIMARY, true));
+    let frame = desktop_draw(&ctx, &mut app, pointer(audio, PRIMARY, false));
+    let master = text_position(&frame, "Master").unwrap();
+    desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, true));
+    desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, false));
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    assert!(text_position(&frame, "EQ").is_some());
+}

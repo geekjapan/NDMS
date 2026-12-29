@@ -3898,9 +3898,14 @@ impl Desktop {
                         })
                         && let Some(workspace) = &mut self.workspace
                     {
-                        workspace.arrangement.select(*track);
                         self.device_editor.close_window();
-                        self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
+                        if *track == TrackId::MASTER {
+                            workspace.arrangement.select_master();
+                            self.show_devices_detail();
+                        } else {
+                            workspace.arrangement.select(*track);
+                            self.show_selection_detail(arrangement::SelectionDetail::Open, ctx);
+                        }
                     }
                 }
             }

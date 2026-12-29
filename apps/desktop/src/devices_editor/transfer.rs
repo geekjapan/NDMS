@@ -94,9 +94,18 @@ impl DeviceDrag {
     fn accepts(&self, session: &ProjectSession, target: TrackId) -> bool {
         self.stamp == session.stamp()
             && self.track != target
-            && unfrozen_track_node(session, self.track).is_some()
-            && unfrozen_track_node(session, target)
-                .is_some_and(|node| !self.needs_instrument_track || node["type"] == 1)
+            && transfer_node(session, self.track).is_some()
+            && transfer_node(session, target).is_some_and(|node| {
+                !self.needs_instrument_track || target != TrackId::MASTER && node["type"] == 1
+            })
+    }
+}
+
+fn transfer_node(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    if track == TrackId::MASTER {
+        Some(&session.document().manifest()["master"])
+    } else {
+        unfrozen_track_node(session, track)
     }
 }
 
@@ -215,17 +224,16 @@ impl DeviceEditor {
             return Ok(Vec::new());
         }
         let source = drop.source();
-        let (Some(source_index), Some(target_index)) =
-            (session.track_index(source), session.track_index(drop.track))
-        else {
+        let (Some(node), Some(target)) = (
+            transfer_node(session, source),
+            transfer_node(session, drop.track),
+        ) else {
             return Err("The device transfer track no longer exists.".into());
         };
         if !drop.drag.accepts(session, drop.track) {
             return Err("The device transfer is no longer available.".into());
         }
 
-        let tracks = &session.document().manifest()["tracks"];
-        let node = &tracks[source_index];
         let selected: Vec<_> = drop
             .drag
             .members
@@ -256,15 +264,16 @@ impl DeviceEditor {
             return Ok(Vec::new());
         }
 
-        if selected
-            .iter()
-            .any(|member| effect_uses_sidechain(node, member.stage, member.slot, target_index))
+        if let Some(target_index) = session.track_index(drop.track)
+            && selected
+                .iter()
+                .any(|member| effect_uses_sidechain(node, member.stage, member.slot, target_index))
         {
             return Err("The transfer would disconnect a sidechain.".into());
         }
-        let commands =
-            effect_transfer_commands(&selected, &tracks[target_index], drop.track, drop.copy);
-        Ok(commands)
+        Ok(effect_transfer_commands(
+            &selected, target, drop.track, drop.copy,
+        ))
     }
 
     pub(super) fn cancel_instrument_transfer(&mut self) {
