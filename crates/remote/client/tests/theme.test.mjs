@@ -131,3 +131,13 @@ test('A paired phone applies all user corners and locally available typeface cho
   assert.deepEqual(corners(phoneTheme), ['9px', '7px', '6px', '5px', '4px', '3px', '2px']);
   assert.equal(phoneTheme.fill('--skin-font'), 'Geist');
 });
+
+test('Follow phone uses the active skin when the host omits the matching scheme', () => {
+  const saved = new Map();
+  const theme = phone(saved, false);
+  theme.bind();
+  theme.prefer('phone');
+  theme.receive({ on: 'only', th: { only: { dark: true, c: { BgApp: '#201720' } } } });
+  assert.deepEqual(theme.appearance(), ['dark', '#201720']);
+  assert.deepEqual(phone(saved, false).appearance(), ['dark', '#201720']);
+});

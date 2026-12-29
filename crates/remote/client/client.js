@@ -17,6 +17,7 @@ const padRates = [['1/4', 1], ['1/4T', 1.5], ['1/8', 2], ['1/8T', 3],
 const major = [0, 2, 4, 5, 7, 9, 11];
 const minor = [0, 2, 3, 5, 7, 8, 10];
 const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+const pairingKey = 'ndms-remote-pairing';
 const keysPrefsStorage = 'ndms-remote-keys';
 const padPrefsStorage = 'ndms-remote-pads';
 const macroFollowStorage = 'ndms-remote-macro-follow';
@@ -220,10 +221,10 @@ function savePairing(value) {
   }
 }
 
-function forgetPairing() {
+function forgetPairing({ keepTheme = false } = {}) {
   model.token = '';
   savePairing('');
-  remoteTheme.forget();
+  if (!keepTheme) remoteTheme.forget();
 }
 
 function forgetProject() {
@@ -2518,7 +2519,7 @@ byId('pair-form').addEventListener('submit', event => {
   const code = field.value.trim();
   field.value = '';
   if (/^[0-9]{4}$/.test(code)) {
-    forgetPairing();
+    forgetPairing({ keepTheme: true });
     forgetProject();
     model.code = code;
     connect();
@@ -2682,7 +2683,7 @@ const fragment = new URLSearchParams(location.hash.slice(1));
 const code = fragment.get('p');
 if (code !== null) {
   history.replaceState(null, '', location.pathname + location.search);
-  forgetPairing();
+  forgetPairing({ keepTheme: true });
   if (/^[0-9]{4}$/.test(code)) model.code = code;
 } else {
   try {
