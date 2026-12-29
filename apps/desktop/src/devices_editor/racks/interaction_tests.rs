@@ -9,6 +9,7 @@ use ndms_engine::Renderer;
 use ndms_session::TrackKind;
 
 mod macros;
+mod rows;
 
 fn click(
     ctx: &egui::Context,

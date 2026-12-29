@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::time::Duration;
-
 use eframe::egui::{self, Button, Id, Ui};
-use ndms_engine::RackAddress;
 use ndms_racks::{RackKind, RackReadback};
 use ndms_session::{DeviceId, FactoryKitDestination, ProjectSession, RackEdit, Stamp, TrackId};
 
@@ -106,13 +103,7 @@ pub(in crate::devices_editor::racks) fn show(
     dock: Option<DockControls>,
     open: &mut Option<ChildOpen>,
 ) {
-    let address = outer_chain.map_or(RackAddress::Instrument, RackAddress::Drum);
-    let readback = edit
-        .meters
-        .and_then(|meters| meters.rack(edit.session, edit.track, address));
-    if readback.is_some() {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-    }
+    let readback = edit.readback(ui);
     let state_id =
         ui.make_persistent_id(("drum-rack", edit.stamp.generation, edit.rack, outer_chain));
     let mut selection = ui

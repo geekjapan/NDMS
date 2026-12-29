@@ -385,7 +385,7 @@ impl RackDetails {
                     name,
                     audible: !chain.mute && (!any_solo || chain.solo),
                     devices,
-                    controls: ChainControls::from_state(chain),
+                    controls: ChainControls::from_state(rack, chain),
                     drum_wave: chain
                         .sampler
                         .as_ref()
@@ -415,46 +415,57 @@ impl RackDetails {
             authoring::drum::show(ui, self, edit, outer_chain, dock, open);
             return;
         }
+        let readback = edit.readback(ui);
         self.controls.show(ui, &self.chains, edit);
         if self.chains.is_empty() {
             ui.label(theme::secondary("No chains."));
         }
         for (index, chain) in self.chains.iter().enumerate() {
-            let header = egui::CollapsingHeader::new(collapse_title(ui, chain.title()))
-                .id_salt(index)
-                .show(ui, |ui| {
-                    if edit.mapping.is_some() {
-                        self.controls.map_mix(ui, index, &chain.controls, edit);
-                    } else {
-                        chain.controls.show(
-                            ui,
-                            self.controls.kind,
-                            &chain.name,
-                            index,
-                            &self.chains,
-                            edit,
-                        );
-                    }
-                    self.show_children(ui, index, edit, outer_chain, dock, open);
-                });
-            child_interaction::chain_row(
-                ui,
-                &header.header_response,
-                self.controls.kind,
-                chain,
-                index,
-                edit,
+            let level = readback
+                .and_then(|data| data.chain_level(index))
+                .unwrap_or(0.);
+            let id = ui.make_persistent_id(("rack-chain", edit.device(), index));
+            let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                false,
             );
+            let mut clicked = false;
+            let mut header = state.show_header(ui, |ui| {
+                let title = chain.row(ui, index, level, edit);
+                clicked = title.clicked();
+                title
+            });
+            if clicked {
+                header.toggle();
+            }
+            let (toggle, row, _) = header.body(|ui| {
+                if edit.mapping.is_some() {
+                    self.controls.map_mix(ui, index, &chain.controls, edit);
+                } else {
+                    chain.controls.show(
+                        ui,
+                        self.controls.kind,
+                        &chain.name,
+                        index,
+                        &self.chains,
+                        edit,
+                    );
+                }
+                self.show_children(ui, index, edit, outer_chain, dock, open);
+            });
+            let title = row.inner.union(toggle).with_new_rect(row.response.rect);
+            child_interaction::chain_row(ui, &title, self.controls.kind, chain, index, edit);
             edit.browser_drop(
                 ui,
-                header.header_response.rect,
+                title.rect,
                 self.controls.kind,
                 crate::browser::device_drop::RackPlacement::Chain(index),
             );
             if self.controls.kind == RackKind::Instrument && chain.controls.instrument == 1 {
                 crate::browser::ClipSample::drop_on(
                     ui,
-                    header.header_response.rect,
+                    title.rect,
                     ndms_session::PreparedSampleTarget::RackChain {
                         rack: edit.device(),
                         chain: index,
@@ -462,6 +473,7 @@ impl RackDetails {
                 );
             }
         }
+        self.controls.show_status(ui, readback);
     }
     fn show_children(
         &self,
