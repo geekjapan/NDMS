@@ -503,6 +503,80 @@ fn factory(id: &str) -> Option<Factory> {
     })
 }
 
+/// How the device of a new graph takes over from the same device in the graph before.
+/// Build it on the control thread.
+#[derive(Clone, Debug)]
+pub enum EffectEdit {
+    /// The running device plays on with these controls set, as in Nota's
+    /// devices/EngineDeviceParams.cpp 116, `deviceSetParam`.
+    Controls(Box<[(u32, f32)]>),
+    /// The new device carries on the audio of the running one.
+    Morph,
+}
+
+impl Default for EffectEdit {
+    fn default() -> Self {
+        Self::Controls(Box::default())
+    }
+}
+
+/// The value of a control that an old song did not save.
+pub fn missing_parameter(kind: u32, index: usize, default: f32) -> f32 {
+    if (kind, index) == (16, 10) {
+        0.0
+    } else {
+        default
+    }
+}
+
+impl EffectEdit {
+    /// Compare the saved controls of one built-in device. Returns None when the new device has
+    /// to start again, because a control that sets it up or its binary state changed.
+    pub fn between(
+        kind: u32,
+        old: impl Fn(usize) -> Option<f32>,
+        next: impl Fn(usize) -> Option<f32>,
+        same_state: bool,
+    ) -> Option<Self> {
+        let parameters = builtin_parameters(kind)?;
+        let value = |row: &dyn Fn(usize) -> Option<f32>, index: usize| {
+            row(index).unwrap_or_else(|| missing_parameter(kind, index, parameters[index].default))
+        };
+        let changed: Vec<_> = (0..parameters.len())
+            .filter(|&index| value(&old, index) != value(&next, index))
+            .collect();
+        if changed.is_empty() && same_state {
+            return Some(Self::default());
+        }
+        if matches!(builtin_id(kind), Some("chamber" | "fusion")) {
+            return Some(Self::Morph);
+        }
+        let live = |index| {
+            builtin_parameter_mappable_with(kind, index, &old)
+                && builtin_parameter_mappable_with(kind, index, &next)
+        };
+        (same_state && changed.iter().all(|&index| live(index))).then(|| {
+            Self::Controls(
+                (changed.into_iter())
+                    .map(|index| (index as u32, value(&next, index)))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn controls(&self) -> &[(u32, f32)] {
+        match self {
+            Self::Controls(controls) => controls,
+            Self::Morph => &[],
+        }
+    }
+
+    /// Whether the device sounds different from before, so that an idle tail has to wake.
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Controls(controls) if controls.is_empty())
+    }
+}
+
 pub struct Effect {
     id: Option<&'static str>,
     processor: Option<Box<dyn Processor>>,
@@ -813,6 +887,28 @@ impl Effect {
         std::mem::swap(&mut self.processor, &mut previous.processor);
     }
 
+    /// Take over the state of the same device after an edit. Call it on the audio thread.
+    /// Returns false when this device starts again.
+    pub fn continue_edit_from(&mut self, previous: &mut Self, edit: &EffectEdit) -> bool {
+        match edit {
+            EffectEdit::Morph => self.continue_morph_from(previous),
+            EffectEdit::Controls(controls) => {
+                if self.id != previous.id
+                    || self.sample_rate != previous.sample_rate
+                    || self.processor.is_none()
+                    || previous.processor.is_none()
+                {
+                    return false;
+                }
+                for &(index, value) in controls {
+                    previous.set_parameter(index, value);
+                }
+                self.continue_with_prepared_observation_from(previous);
+                true
+            }
+        }
+    }
+
     /// Continue DSP while keeping the replacement's pre-published observation when possible.
     pub fn continue_with_prepared_observation_from(&mut self, previous: &mut Self) {
         if self.id != previous.id || self.sample_rate != previous.sample_rate {
@@ -822,6 +918,7 @@ impl Effect {
             return;
         };
         if let Some(observation) = &self.observation
+            && (previous.observation.is_some() || observation.tracks_processor())
             && !next.swap_prepared_observation(old.as_mut())
         {
             observation.disconnect();
@@ -833,6 +930,14 @@ impl Effect {
             });
         }
         std::mem::swap(next, old);
+    }
+
+    /// This running device replaced a prepared one. Keep its own reader, and send the readers
+    /// of the prepared device to it.
+    pub fn adopt_observer_from(&mut self, prepared: &Self) {
+        if let Some(observation) = &prepared.observation {
+            observation.disconnect();
+        }
     }
 
     /// Attach an observer on the control thread before this effect runs.

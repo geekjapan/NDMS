@@ -278,7 +278,7 @@ pub struct Renderer {
     hosted_clock: Option<Arc<hosted::HostedClock>>,
     #[cfg(unix)]
     audio_units: Vec<ndms_plugins::AudioUnitTarget>,
-    bypass_fade_track: Option<usize>,
+    bypass_fade_pending: bool,
     duration: u64,
     external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,
     tracks: Vec<TrackSource>,
@@ -900,11 +900,12 @@ impl Renderer {
         }
         self.custom_fault = false;
         self.effects.set_render_mode(preview_position, offline);
-        if !output.is_empty()
-            && let Some(track) = self.bypass_fade_track.take()
-            && let TrackSource::Instrument(source) = &mut self.tracks[track]
-        {
-            source.begin_bypass_fade(output.len());
+        if !output.is_empty() && std::mem::take(&mut self.bypass_fade_pending) {
+            for track in &mut self.tracks {
+                if let TrackSource::Instrument(source) = track {
+                    source.begin_bypass_fade(output.len());
+                }
+            }
         }
         if let Some(activity) = &mut self.routing_activity {
             activity.begin(output.len(), self.sample_rate);
@@ -1668,7 +1669,7 @@ impl Renderer {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
         self.mixer.reset();
-        self.bypass_fade_track = None;
+        self.bypass_fade_pending = false;
         if keep_effects {
             self.effects.midi_keys.reset();
         } else {
@@ -1900,7 +1901,7 @@ impl Renderer {
                 continued_sampler = next.continue_sampler_from(old);
             } else if next.bypassed && !old.bypassed {
                 next.fade_from(old);
-                self.bypass_fade_track = Some(track);
+                self.bypass_fade_pending = true;
             }
             if !changed && !continued_sampler {
                 return;
