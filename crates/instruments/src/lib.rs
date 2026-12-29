@@ -54,7 +54,7 @@ pub use mosaic::{
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
-    PendulumWall,
+    PendulumSwing, PendulumWall,
 };
 
 use std::fs::File;

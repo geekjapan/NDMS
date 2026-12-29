@@ -21,7 +21,7 @@ mod observation;
 use observation::{BarSteps, Clock, Generated, HISTORY};
 pub use observation::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
-    PendulumWall,
+    PendulumSwing, PendulumWall,
 };
 
 const BALLS: usize = 6;
@@ -697,7 +697,7 @@ impl VoiceEngine for Pendulum {
 
 fn initial_balls() -> [Ball; BALLS] {
     std::array::from_fn(|i| Ball {
-        phase: i as f64 / BALLS as f64,
+        phase: observation::start_phase(i),
         last_degree: None,
         pitch: None,
         frames_since_note: usize::MAX,

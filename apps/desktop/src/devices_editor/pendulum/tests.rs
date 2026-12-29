@@ -36,13 +36,16 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
-        editor::frame_with_events(
+        // The balls swing above the controls even at rest, so the strip is as tall as the card.
+        let (output, commands) = editor::frame_with_events_at_height(
             &self.ctx,
             &mut self.editor,
             &self.session,
             self.track,
             events,
-        )
+            1000.0,
+        );
+        (output.shapes, commands)
     }
 
     fn click(&mut self, pos: Pos2) -> Vec<Command> {
@@ -458,6 +461,50 @@ fn pendulum_balls_name_their_swing_and_light_the_note_just_played() {
         &output.shapes,
         "Ball 1 · 1/8 · A3 · +0% rate · 0% phase · Stationary",
     );
+}
+
+/// Without an engine the card swings its balls from the parameters
+/// (PendulumInstrumentCard.cs:112-151).
+#[test]
+fn pendulum_swings_before_the_engine_runs() {
+    let mut ui = Harness::new();
+    ui.press("Pendulum");
+    let phases = |ui: &mut Harness| {
+        let shapes = ui.frame(vec![]).0;
+        for text in [
+            "Hold a chord to generate notes",
+            "low to high is pitch · hold a chord",
+        ] {
+            editor::text_position(&shapes, text);
+        }
+        shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("Ball ") => {
+                    let text = text.galley.text();
+                    text.contains("% phase").then(|| text.to_owned())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = phases(&mut ui);
+    assert_eq!(first.len(), ball_count(ui.values()[0]));
+    assert!(
+        first.iter().all(|ball| ball.contains(" · — · ")),
+        "{first:?}"
+    );
+    for _ in 0..10 {
+        ui.frame(vec![]);
+    }
+    let later = phases(&mut ui);
+    assert!(
+        first.iter().zip(&later).all(|(a, b)| a != b),
+        "{first:?} {later:?}"
+    );
+    ui.press("Voice");
+    let shapes = ui.frame(vec![]).0;
+    editor::text_position(&shapes, "Last note · —     Active voices · 0");
 }
 
 // PendulumInstrumentCard.cs:538-545 and PendulumModel.cs:71.

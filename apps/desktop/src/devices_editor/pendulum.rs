@@ -14,7 +14,9 @@ use ndms_instruments::units::{
     },
     selection,
 };
-use ndms_instruments::{PENDULUM_RESET_PHASE, PendulumBar, PendulumSnapshot, PendulumWall};
+use ndms_instruments::{
+    PENDULUM_RESET_PHASE, PendulumBar, PendulumSnapshot, PendulumSwing, PendulumWall,
+};
 use ndms_session::Command;
 
 use super::{
@@ -67,27 +69,24 @@ pub(super) fn show(
             commands,
         };
         ui.weak(controls.summary(tab));
-        if let Some(live) = &live {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
-            let mut chord: Vec<_> = live.held[..live.held_count]
-                .iter()
-                .copied()
-                .map(crate::editor::note_name)
-                .collect();
-            if controls.value(7) >= 0.5 {
-                chord.reverse();
-            }
-            ui.add(
-                egui::Label::new(if chord.is_empty() {
-                    "Hold a chord to generate notes".to_owned()
-                } else {
-                    format!("Held chord · {}", chord.join("  "))
-                })
-                .wrap(),
-            );
-        } else {
-            ui.label("Live ball and note readouts appear when the instrument is running");
+        let live = &live.unwrap_or_else(|| controls.swing(ui));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        let mut chord: Vec<_> = live.held[..live.held_count]
+            .iter()
+            .copied()
+            .map(crate::editor::note_name)
+            .collect();
+        if controls.value(7) >= 0.5 {
+            chord.reverse();
         }
+        ui.add(
+            egui::Label::new(if chord.is_empty() {
+                "Hold a chord to generate notes".to_owned()
+            } else {
+                format!("Held chord · {}", chord.join("  "))
+            })
+            .wrap(),
+        );
         match tab {
             Tab::Balls => {
                 let synced = controls.choice(ui, 2, "Clock", &["Free", "Sync"]) != 0;
@@ -98,25 +97,23 @@ pub(super) fn show(
                 }
                 controls.number(ui, 1, "Rate (%)", -100.0, 100.0);
                 controls.choice(ui, 5, "Motion", MOTIONS);
-                if let Some(live) = &live {
-                    let cycle = if synced {
-                        let division = selection(controls.value(3) as f32, DIVISIONS.len());
-                        DIVISIONS[division].to_owned()
-                    } else {
-                        format!("{:.1} s", FREE_SECONDS.display(controls.value(4)))
-                    };
-                    lanes(ui, live, &cycle);
-                    ui.weak(match live.held_count {
-                        0 => "low to high is pitch · hold a chord".to_owned(),
-                        1 => "low to high is pitch · 1 note held".to_owned(),
-                        held => format!("low to high is pitch · {held} notes held"),
-                    });
-                    if let Some(bar) = &live.bar {
-                        let descending = controls.value(7) >= 0.5;
-                        let quantize =
-                            QUANTIZATIONS[selection(controls.value(6) as f32, QUANTIZATIONS.len())];
-                        note_strip(ui, bar, quantize, descending);
-                    }
+                let cycle = if synced {
+                    let division = selection(controls.value(3) as f32, DIVISIONS.len());
+                    DIVISIONS[division].to_owned()
+                } else {
+                    format!("{:.1} s", FREE_SECONDS.display(controls.value(4)))
+                };
+                lanes(ui, live, &cycle);
+                ui.weak(match live.held_count {
+                    0 => "low to high is pitch · hold a chord".to_owned(),
+                    1 => "low to high is pitch · 1 note held".to_owned(),
+                    held => format!("low to high is pitch · {held} notes held"),
+                });
+                if let Some(bar) = &live.bar {
+                    let descending = controls.value(7) >= 0.5;
+                    let quantize =
+                        QUANTIZATIONS[selection(controls.value(6) as f32, QUANTIZATIONS.len())];
+                    note_strip(ui, bar, quantize, descending);
                 }
                 ui.separator();
                 let count = ball_count(controls.value(0) as f32);
@@ -155,9 +152,7 @@ pub(super) fn show(
                 });
             }
             Tab::Voice => {
-                if let Some(live) = &live {
-                    voices(ui, live);
-                }
+                voices(ui, live);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Wave");
                     let selected = selection(controls.value(15) as f32, WAVES.len());
@@ -236,6 +231,27 @@ struct Controls<'a, 'b> {
 impl Controls<'_, '_> {
     fn value(&self, index: usize) -> f64 {
         self.params[index].value().clamp(0.0, 1.0)
+    }
+
+    /// The balls while nobody renders them (PendulumInstrumentCard.cs:118-151).
+    fn swing(&self, ui: &Ui) -> PendulumSnapshot {
+        let id = ui.id().with("swing");
+        let now = ui.input(|input| input.time);
+        let (mut swing, then) = ui
+            .data(|data| data.get_temp::<(PendulumSwing, f64)>(id))
+            .unwrap_or((PendulumSwing::default(), now));
+        let bpm = self
+            .chain
+            .session
+            .playback_tempo()
+            .map_or(120.0, |tempo| tempo.bpm_at(0.0));
+        let snapshot = swing.advance(
+            |index| self.value(index) as f32,
+            bpm,
+            (now - then).clamp(0.0, 0.1),
+        );
+        ui.data_mut(|data| data.insert_temp(id, (swing, now)));
+        snapshot
     }
 
     /// The patch in a line, as the tab strip has it (PendulumInstrumentCard.cs:538-545).
