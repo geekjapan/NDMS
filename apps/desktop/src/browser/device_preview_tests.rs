@@ -729,3 +729,122 @@ fn f1817_space_after_pointer_selection_only_toggles_the_preview() {
         assert!(!session.is_dirty() && session.can_undo() && session.can_redo());
     }
 }
+
+#[test]
+fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
+    let mut reference = ProjectSession::new(ProjectDocument::new());
+    reference
+        .prepare_factory_kit(
+            reference.stamp(),
+            ndms_session::FactoryKitDestination::NewRhythm,
+        )
+        .unwrap()
+        .prepare("kompakt", || false)
+        .unwrap()
+        .commit(&mut reference)
+        .unwrap();
+    let expected = reference
+        .rhythm_state(reference.track_id(0).unwrap())
+        .unwrap();
+    let voice_pcm = |doc: &ProjectDocument, index: usize, voice| {
+        ndms_instruments::render_rhythm_voice(doc, &doc.manifest()["tracks"][index], voice, 0.8)
+            .unwrap()
+            .frames
+    };
+    for alt in [false, true] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Instruments);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::ReplaceBuiltinInstrument { track, kind: 6 },
+                    Command::CreateMidiClip {
+                        track,
+                        start_beat: 3.,
+                        length_beats: 2.,
+                    },
+                    Command::InsertDevice {
+                        track,
+                        kind: ndms_session::DeviceKind::Audio,
+                        builtin_kind: 1,
+                        index: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        session.mark_saved();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        app.workspace.as_mut().unwrap().refresh();
+        app.browser.preferences.preset_preview.auto = true;
+        let output = search_devices(&ctx, &mut app, "Rhyth");
+        let pos = text_position(&output, "Rhythm").unwrap();
+        row_click(&ctx, &mut app, pos, false);
+        let preview = prepared_audio(&ctx, &mut app);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        row_click(&ctx, &mut app, pos, alt);
+        assert_stopped(&ctx, &mut app);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.workspace.as_ref().unwrap().session.stamp() == stamp {
+            let output = desktop_draw(&ctx, &mut app, vec![]);
+            if control(&output, "Replace", accesskit::Action::Click).is_some() {
+                assert!(!alt);
+                assert_eq!(
+                    app.workspace
+                        .as_ref()
+                        .unwrap()
+                        .session
+                        .document()
+                        .manifest(),
+                    &before
+                );
+                desktop_draw(&ctx, &mut app, vec![click(&output, "Replace")]);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Rhythm did not load: {:?}",
+                app.notice.as_ref().map(|n| &n.message)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let workspace = app.workspace.as_mut().unwrap();
+        let index = usize::from(alt);
+        let selected = workspace.selected_track().unwrap();
+        let session = &mut workspace.session;
+        assert_eq!(session.track_id(index), Some(selected));
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = session.document().manifest().clone();
+        let row = &after["tracks"][index];
+        if alt {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert_eq!(row["midiClips"][0]["lengthBeats"], 4.);
+        } else {
+            assert!(session.track_id(1).is_none());
+            assert_eq!(row["midiClips"], before["tracks"][0]["midiClips"]);
+            assert_eq!(row["devices"], before["tracks"][0]["devices"]);
+        }
+        let state = session.rhythm_state(selected).unwrap();
+        assert_eq!(state.factory_kit_id.as_deref(), Some("kompakt"));
+        assert_eq!(state.sample_sources, [true; 8]);
+        assert_eq!(state, expected);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.is_dirty());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let folder = tempfile::tempdir().unwrap();
+        let saved = folder.path().join("Kit.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        for voice in 0..8 {
+            let pcm = voice_pcm(reference.document(), 0, voice);
+            assert!(pcm.iter().flatten().any(|sample| sample.abs() > 0.001));
+            assert!(voice_pcm(&reopened, index, voice) == pcm, "voice {voice}");
+        }
+        key_click(&ctx, &mut app, "Preview Kompakt · Rhythm");
+        assert!(prepared_audio(&ctx, &mut app) == preview);
+    }
+}
