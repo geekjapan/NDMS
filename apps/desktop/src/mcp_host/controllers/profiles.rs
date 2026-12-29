@@ -78,12 +78,27 @@ fn mcp_switches_virtual_protocols_and_routes_each_fader_to_its_own_bank() {
     assert_eq!(rows[1]["portUid"], other);
     assert_eq!(rows[1]["protocol"], "hui");
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    let sent = |app: &mut Desktop, name| {
+        call(app, &ctx, "controller_sent", json!({"portName":name}))
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mcu = sent(&mut app, "A");
+    assert!(mcu.contains("F0 00 00 66 14 00 F7"));
+    assert!(!mcu.contains("F0 00 00 66 14 12"));
+    let hui = sent(&mut app, "B HUI");
+    assert!(hui.contains("90 00 00"));
+    assert!(!hui.contains("F0 00 00 66 05"));
+    assert_eq!(sent(&mut app, "A"), "");
 
     inject(&mut app, "A", "90 31 7F 80 31 00 E0 7F 7F");
     assert_eq!(volumes(&app), json!([0.75, 1.5]));
     assert_eq!(list(&mut app)[0]["bankOrigin"], 1);
+    assert!(sent(&mut app, "A").contains("E0 7F 7F"));
     inject(&mut app, "B HUI", "B0 00 00 B0 20 00");
     assert_eq!(volumes(&app), json!([0.0, 1.5]));
+    assert!(sent(&mut app, "B HUI").contains("B0 00 00 B0 20 00"));
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(volumes(&app), json!([0.75, 1.5]));
     app.dispatch(Action::Redo, &ctx);

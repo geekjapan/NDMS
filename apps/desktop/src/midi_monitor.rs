@@ -848,7 +848,14 @@ impl crate::Desktop {
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            self.midi_monitor
+                .simulated
+                .values_mut()
+                .filter(|controller| controller.profile.protocol().is_some()),
+        ) {
             let knobs = self
                 .workspace
                 .as_ref()

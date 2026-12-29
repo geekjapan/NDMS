@@ -735,8 +735,7 @@ impl Controller {
     }
 
     pub(super) fn surface_feedback_enabled(&self) -> bool {
-        self.input.is_some()
-            && self.feedback.is_some()
+        (self.test.is_some() || (self.input.is_some() && self.feedback.is_some()))
             && !self.listening_paused
             && self.profile.protocol().is_some()
     }
@@ -746,11 +745,27 @@ impl Controller {
     }
 
     fn surface_feedback_at(&mut self, readback: Option<surface::Readback<'_>>, now: Instant) {
-        if !self.surface_feedback_enabled() || readback.is_none() {
+        let Some(readback) = readback.filter(|_| self.surface_feedback_enabled()) else {
             self.release_surface();
             return;
+        };
+        if let Some(test) = &mut self.test {
+            test.surface.tick_at(
+                &self.surface,
+                &self.profile,
+                &self.surface_track_order,
+                readback,
+                now,
+                |bytes| {
+                    if surface::virtual_port_reply(bytes) {
+                        append_reply(&mut test.reply, bytes);
+                    }
+                    true
+                },
+            );
+            return;
         }
-        let (Some(feedback), Some(readback)) = (&mut self.feedback, readback) else {
+        let Some(feedback) = &mut self.feedback else {
             return;
         };
         let mut result = None;
@@ -791,6 +806,13 @@ impl Controller {
     }
 
     fn release_surface(&mut self) {
+        if let Some(test) = &mut self.test {
+            test.surface.release(|bytes| {
+                if surface::virtual_port_reply(bytes) {
+                    append_reply(&mut test.reply, bytes);
+                }
+            });
+        }
         if let Some(feedback) = &mut self.feedback {
             feedback.release_surface();
         }
@@ -1340,7 +1362,7 @@ impl Controller {
         };
         if let Some(test) = &mut self.test {
             let result = test.launchkey.sync(source.is_some_and(active), |bytes| {
-                append_reply(&mut test.reply, bytes);
+                append_reply(&mut test.reply, &bytes);
                 Ok::<(), std::convert::Infallible>(())
             });
             match result {
@@ -1716,11 +1738,12 @@ impl Controller {
                     let signal = if let Some(protocol) = protocol {
                         let (decoded, mapped) = self.surface.decode(protocol, packet);
                         if decoded == Some(surface::Input::Alive) {
-                            if self.input.is_some()
-                                && !self.listening_paused
-                                && let Some(feedback) = &mut self.feedback
-                            {
-                                feedback.surface.receive_liveness();
+                            if !self.listening_paused {
+                                if let Some(test) = &mut self.test {
+                                    test.surface.receive_liveness();
+                                } else if let Some(feedback) = &mut self.feedback {
+                                    feedback.surface.receive_liveness();
+                                }
                             }
                             continue;
                         }
@@ -2179,7 +2202,7 @@ impl Controller {
                 test.sent
                     .send(values, |packet| {
                         let [_, status, control, value] = packet.words()[0].to_be_bytes();
-                        append_reply(&mut test.reply, [status, control, value]);
+                        append_reply(&mut test.reply, &[status, control, value]);
                         Ok(())
                     })
                     .err()
@@ -2222,15 +2245,15 @@ pub(super) struct TestPort {
     #[cfg(test)]
     pub timestamp: Option<u64>,
     pub reply: Vec<u8>,
+    surface: surface::Feedback,
     sent: SentFeedback,
     launchkey: LaunchkeyMode,
 }
 
-fn append_reply(reply: &mut Vec<u8>, bytes: [u8; 3]) {
-    if reply.len() >= 3 * 256 {
-        reply.drain(..3);
+fn append_reply(reply: &mut Vec<u8>, bytes: &[u8]) {
+    if reply.len() + bytes.len() <= 3 * 256 {
+        reply.extend_from_slice(bytes);
     }
-    reply.extend(bytes);
 }
 
 struct Feedback {
