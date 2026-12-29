@@ -1222,7 +1222,9 @@ impl BrowserState {
     ) -> Vec<Command> {
         let session = target.session;
         self.sync_preset_preview_generation(session.stamp().generation);
-        self.confirm_removal(ui.ctx());
+        if !self.folders.in_settings {
+            self.confirm_removal(ui.ctx());
+        }
         self.devices.drop_empty_category(&target);
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
@@ -1414,6 +1416,7 @@ impl BrowserState {
         self.tool_bounds = matches!(self.tab, Tab::Map | Tab::History)
             .then(|| scope.response.rect.intersect(ui.clip_rect()));
         if matches!(self.tab, Tab::Files | Tab::Settings)
+            && !self.folders.in_settings
             && ui.input(|input| {
                 input
                     .pointer
@@ -2798,7 +2801,7 @@ impl BrowserState {
 
     fn show_settings(&mut self, ui: &mut Ui) {
         let tr = &Translation::shared(ui.ctx());
-        self.show_folder_settings(ui);
+        self.show_folder_settings(ui, false);
         ui.separator();
         let mut waveform = self.preferences.show_waveform != Some(false);
         if ui
@@ -3282,28 +3285,11 @@ impl BrowserState {
                         .pick_file();
                     picked.map_or(Ok(()), |path| self.start_relink(session, path))
                 }
-                Request::ChooseFolder => {
-                    let mut dialog = crate::chooser::FileDialog::new()
-                        .set_title(tr.text("Choose a sample folder to add and index"));
-                    if let Some(folder) = self.sample_picker_directory() {
-                        dialog = dialog.set_directory(folder);
-                    }
-                    dialog
-                        .pick_folder()
-                        .map_or(Ok(()), |folder| self.open_picked_folder(ctx, &folder))
-                }
-                Request::ChooseProjectsFolder => {
-                    let mut dialog = crate::chooser::FileDialog::new()
-                        .set_title(tr.text("Choose a projects folder"));
-                    if let Some(folder) = self.project_picker_directory() {
-                        dialog = dialog.set_directory(folder);
-                    }
-                    dialog
-                        .pick_folder()
-                        .map_or(Ok(()), |folder| self.set_projects_folder(&folder))
-                }
-                Request::UseDefaultSamplesFolder => self.use_default_samples_folder(ctx),
-                Request::UseDefaultProjectsFolder => self.use_default_projects_folder(),
+                request @ (Request::ChooseFolder
+                | Request::ChooseProjectsFolder
+                | Request::UseDefaultSamplesFolder
+                | Request::UseDefaultProjectsFolder
+                | Request::Folder(_)) => self.folder_request(ctx, request),
                 Request::StopAudition => {
                     self.stop_audition();
                     self.notice = None;
@@ -3417,7 +3403,6 @@ impl BrowserState {
                     }
                     Ok(())
                 }
-                Request::Folder(action) => self.folder_action(ctx, action),
                 Request::RevealFile(path) => {
                     if let Some(folder) = kit_samples::published_folder(&path) {
                         crate::file_reveal::reveal_folder(folder)
@@ -3625,19 +3610,24 @@ impl BrowserState {
         if self.pending.is_some() || self.relink.is_some() {
             ctx.request_repaint_after(Duration::from_millis(25));
         }
-        if self.dirty {
-            self.dirty = false;
-            if self.settings_error.is_none()
-                && let Some(path) = self.settings_path()
-                && let Err(error) = self.preferences.save(&path)
-            {
-                self.notice = Some(Err(error.clone()));
-                if !changed {
-                    return Err(error);
-                }
-            }
+        if let Err(error) = self.save_changes()
+            && !changed
+        {
+            return Err(error);
         }
         Ok(changed)
+    }
+
+    fn save_changes(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.dirty)
+            && self.settings_error.is_none()
+            && let Some(path) = self.settings_path()
+            && let Err(error) = self.preferences.save(&path)
+        {
+            self.notice = Some(Err(error.clone()));
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn start_relink(&mut self, session: &ProjectSession, path: PathBuf) -> Result<(), String> {

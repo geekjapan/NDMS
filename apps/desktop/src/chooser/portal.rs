@@ -30,7 +30,7 @@ fn settings<'a>(
         }
     } else {
         options.insert("directory", Value::from(mode == Mode::Folder));
-        options.insert("multiple", Value::from(mode == Mode::Many));
+        options.insert("multiple", Value::from(dialog.many(mode)));
     }
     if let Some(dir) = dialog.directory.as_ref().filter(|path| path.is_absolute()) {
         let mut bytes = dir.as_os_str().as_bytes().to_vec();
@@ -63,7 +63,7 @@ fn settings<'a>(
 
 // None means that the portal failed. Cancel is a completed, empty selection.
 fn selection(
-    mode: Mode,
+    many: bool,
     status: u32,
     mut data: HashMap<String, OwnedValue>,
 ) -> Option<Vec<PathBuf>> {
@@ -73,7 +73,7 @@ fn selection(
         _ => return None,
     }
     let uris = Vec::<String>::try_from(data.remove("uris")?).ok()?;
-    if uris.is_empty() || (mode != Mode::Many && uris.len() != 1) {
+    if uris.is_empty() || (!many && uris.len() != 1) {
         return None;
     }
     uris.into_iter()
@@ -219,7 +219,7 @@ pub(super) async fn choose(
         return None;
     };
     let (status, data) = response.body().deserialize().ok()?;
-    let paths = selection(mode, status, data)?;
+    let paths = selection(dialog.many(mode), status, data)?;
     focus.finish(paths, active())
 }
 
@@ -268,26 +268,26 @@ mod tests {
 
     #[test]
     fn cancellation_is_final_and_failure_requests_the_builtin_chooser() {
-        assert_eq!(selection(Mode::Open, 1, HashMap::new()), Some(vec![]));
-        assert_eq!(selection(Mode::Open, 2, HashMap::new()), None);
-        assert_eq!(selection(Mode::Open, 0, HashMap::new()), None);
-        assert_eq!(selection(Mode::Open, 0, results(&[])), None);
+        assert_eq!(selection(false, 1, HashMap::new()), Some(vec![]));
+        assert_eq!(selection(false, 2, HashMap::new()), None);
+        assert_eq!(selection(false, 0, HashMap::new()), None);
+        assert_eq!(selection(false, 0, results(&[])), None);
     }
 
     #[test]
     fn accepts_complete_local_byte_paths_only() {
         let uris = ["file:///tmp/a%20b", "file:///tmp/c%FF"];
-        let paths = selection(Mode::Many, 0, results(&uris)).unwrap();
+        let paths = selection(true, 0, results(&uris)).unwrap();
         assert_eq!(paths[0], PathBuf::from("/tmp/a b"));
         assert_eq!(paths[1].as_os_str().as_bytes(), b"/tmp/c\xff");
-        assert_eq!(selection(Mode::Open, 0, results(&uris)), None);
+        assert_eq!(selection(false, 0, results(&uris)), None);
         for bad in [
             "https://example.invalid/a",
             "file://server/tmp/a",
             "file:///tmp/%00",
             "file:///tmp/a?b",
         ] {
-            assert_eq!(selection(Mode::Many, 0, results(&[uris[0], bad])), None);
+            assert_eq!(selection(true, 0, results(&[uris[0], bad])), None);
         }
     }
 
@@ -310,5 +310,13 @@ mod tests {
         let folders = settings(&dialog, Mode::Folder, "token");
         assert_eq!(folders["directory"], Value::from(true));
         assert!(!folders.contains_key("filters"));
+        assert_eq!(folders["multiple"], Value::from(false));
+        let several = Options {
+            folders: true,
+            ..Default::default()
+        };
+        let folders = settings(&several, Mode::Folder, "token");
+        assert_eq!(folders["directory"], Value::from(true));
+        assert_eq!(folders["multiple"], Value::from(true));
     }
 }

@@ -1120,3 +1120,129 @@ fn f1781_pasted_file_previews_and_imports_without_granting_its_folder() {
     assert_eq!(reopened.state.files.location.as_ref(), Some(&home));
     assert!(!reopened.state.in_approved_folder(&wave));
 }
+
+/// PreferencesWindow.cs 880-937, PreferencesWindow.SampleFolders.cs 27-140 and
+/// SampleFolderUi.cs 33-67.
+#[test]
+fn f2085_settings_edit_the_library_folders_without_a_project() {
+    let library = Library::new();
+    let [drums, keys, songs] = ["Drums", "Keys", "Songs"].map(|name| folder(&library.root, name));
+    let inner = folder(&drums, "Inner");
+    let mut browser = library.open(Tab::Files);
+    browser.state.set_folders_in_settings(true);
+    let show = |browser: &mut Browser, mut input: RawInput| {
+        input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 800.0)));
+        let state = &mut browser.state;
+        browser.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| state.show_library_folders(ui));
+        })
+    };
+    let still = |browser: &mut Browser| {
+        show(browser, RawInput::default());
+        show(browser, RawInput::default())
+    };
+    let act = |browser: &mut Browser, label: &str, occurrence: usize| {
+        let frame = still(browser);
+        let events = vec![Browser::click_event(&frame, label, occurrence)];
+        show(
+            browser,
+            RawInput {
+                events,
+                ..RawInput::default()
+            },
+        );
+    };
+
+    // The folder dialog returns several folders. They are added and the browser stays put.
+    let picked = vec![drums.clone(), keys.clone()];
+    let ctx = browser.ctx.clone();
+    browser.state.add_picked_folders(&ctx, picked).unwrap();
+    let frame = still(&mut browser);
+    assert_eq!(browser.state.preferences.roots, [&*drums, &*keys]);
+    assert!(has_label(&frame, "Drums") && has_label(&frame, "Keys"));
+    assert!(browser.state.preferences.browse_folder.is_none());
+
+    // A folder can be dropped on the list. One that overlaps is refused with a reason.
+    show(
+        &mut browser,
+        RawInput {
+            events: vec![Event::PointerMoved(pos2(200.0, 60.0))],
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(inner),
+                ..Default::default()
+            }],
+            ..RawInput::default()
+        },
+    );
+    let refusal = "This folder is inside the sample folder Drums.";
+    assert!(has_label(&still(&mut browser), refusal));
+    assert_eq!(browser.state.preferences.roots.len(), 2);
+
+    act(&mut browser, "Set as default", 0);
+    assert_eq!(browser.state.sample_pack_folder(), Some(&keys));
+    assert!(!has_label(&still(&mut browser), refusal));
+    act(&mut browser, "Rename", 1);
+    assert!(browser.state.tab == Tab::Files, "the name is typed here");
+    still(&mut browser);
+    show(
+        &mut browser,
+        RawInput {
+            events: vec![Event::Text("Grand".into())],
+            ..RawInput::default()
+        },
+    );
+    act(&mut browser, "Save name", 0);
+    assert!(has_label(&still(&mut browser), "Grand"));
+
+    // The default folder goes only after a question, which the browser behind does not repeat.
+    let question = "Remove the default sample folder?";
+    act(&mut browser, "Remove from browser", 1);
+    assert!(!has_label(&browser.render(RawInput::default()), question));
+    let frame = still(&mut browser);
+    assert!(has_label(&frame, question));
+    assert_eq!(browser.state.preferences.roots.len(), 2);
+    let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+    let count = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Remove from browser"))
+        .count();
+    assert_eq!(count, 3, "one for each row and one in the question");
+    let events = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("Remove from browser"))
+        .min_by(|(_, a), (_, b)| {
+            let far = |node: &accesskit::Node| (node.bounds().unwrap().y0 - 400.0).abs();
+            far(a).total_cmp(&far(b))
+        })
+        .map(|(target, _)| {
+            Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: *target,
+                data: None,
+            })
+        });
+    show(
+        &mut browser,
+        RawInput {
+            events: events.into_iter().collect(),
+            ..RawInput::default()
+        },
+    );
+    still(&mut browser);
+    assert_eq!(browser.state.preferences.roots, [&*drums]);
+
+    let frame = still(&mut browser);
+    assert!(has_label(&frame, "default"));
+    assert!(has_label(&frame, &library.projects.display().to_string()));
+    browser.state.set_projects_folder(&songs).unwrap();
+    let frame = still(&mut browser);
+    assert!(has_label(&frame, "custom"));
+    assert!(has_label(&frame, &songs.display().to_string()));
+
+    // Each change was saved without a project and without a button.
+    let saved = library.open(Tab::Files).state.preferences;
+    assert_eq!(saved.roots, [drums]);
+    assert_eq!(saved.projects_folder, Some(songs));
+}

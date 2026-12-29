@@ -46,6 +46,8 @@ pub(crate) use recent_projects::RecentProjects;
 mod right_dock;
 pub(crate) use right_dock::review_custom_source;
 #[cfg(test)]
+mod settings_pages_tests;
+#[cfg(test)]
 mod tap_tempo_tests;
 pub(crate) mod time_ruler;
 #[cfg(all(
@@ -755,8 +757,6 @@ impl Desktop {
     fn top(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
-        egui::TopBottomPanel::top("project-bar")
-            .exact_height(60.0)
         if let Some(workspace) = &self.workspace
             && !self.show_welcome
             && ctx.input(|input| input.viewport().fullscreen == Some(true))
@@ -783,6 +783,8 @@ impl Desktop {
             }
             return;
         }
+        egui::TopBottomPanel::top("project-bar")
+            .exact_height(60.0)
             .frame(panel(
                 worn_surface(PANEL, self.settings.preview().classic),
                 16,
@@ -3505,6 +3507,8 @@ impl Desktop {
         can_switch: bool,
         actions: &mut Vec<Action>,
     ) {
+        self.browser
+            .set_folders_in_settings(self.settings.showing_library());
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         if !self.settings.is_open() {
             return;
@@ -3570,6 +3574,12 @@ impl Desktop {
                     mcp_kept.is_some(),
                     draft.ui_language(),
                     actions,
+                ),
+                ConnectionPage::Folders => self.browser.show_library_folders(ui),
+                ConnectionPage::Assistant => self.assistant.show_model_settings(
+                    ui,
+                    self.recording.capturing(),
+                    draft.ui_language(),
                 ),
                 ConnectionPage::Downloads => {
                     open_downloads = self.downloads.show_settings_page(

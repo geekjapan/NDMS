@@ -2283,9 +2283,7 @@ impl Language {
             "Piano roll, arrangement, Session and the detail panel" => {
                 "ピアノロール、アレンジ、セッション、詳細パネル"
             }
-            "Project version history and where files are kept" => {
-                "プロジェクトの版履歴とファイルの保存先"
-            }
+            "Content folders and version history" => "コンテンツのフォルダーと版履歴",
             "Where NDMS keeps its files" => "NDMS のファイルの保存先",
             "No folder is available, so nothing is kept between launches." => {
                 "使えるフォルダーがないため、次の起動まで何も残りません。"
@@ -2312,6 +2310,11 @@ impl Language {
             "Remote control" => "リモート操作",
             "Remote" => "リモート",
             "AI control (MCP)" => "AI 操作 (MCP)",
+            "Assistant model" => "アシスタントのモデル",
+            "A language model behind the Assistant panel" => "アシスタントパネルで使う言語モデル",
+            "The Assistant answers by quoting the manual. Connect a model server — Ollama, LM Studio or any OpenAI-compatible one — to get written answers." => {
+                "アシスタントはマニュアルを引用して答えます。文章で答えさせるには、Ollama、LM Studio などの OpenAI 互換サーバーに接続してください。"
+            }
             "Copy MCP client JSON" => "MCP クライアント設定 JSON をコピー",
             "Start the server to copy the automatically selected port." => {
                 "自動選択されたポートをコピーするにはサーバーを起動してください。"
@@ -3349,7 +3352,10 @@ pub(crate) enum ConnectionPage {
     Gamepads,
     Remote,
     Mcp,
+    Assistant,
     Downloads,
+    /// The sample folders and the projects folder, on the Library page.
+    Folders,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -3385,6 +3391,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
         &[
             Page::Connection(ConnectionPage::Remote),
             Page::Connection(ConnectionPage::Mcp),
+            Page::Connection(ConnectionPage::Assistant),
         ],
     ),
     ("Plug-ins", &[Page::Plugins]),
@@ -3398,9 +3405,9 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
             Page::Language,
             Page::Editing,
             Page::Library,
-            Page::Updates,
-            Page::Connections,
             Page::Shortcuts,
+            Page::Connections,
+            Page::Updates,
         ],
     ),
 ];
@@ -3417,11 +3424,9 @@ impl Page {
                 "Piano roll, arrangement, Session and the detail panel",
                 '✏',
             ),
-            Self::Library => (
-                "Library",
-                "Project version history and where files are kept",
-                '☰',
-            ),
+            Self::Library | Self::Connection(ConnectionPage::Folders) => {
+                ("Library", "Content folders and version history", '☰')
+            }
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
@@ -3447,6 +3452,11 @@ impl Page {
             Self::Connection(ConnectionPage::Mcp) => {
                 ("AI control (MCP)", "Let an AI assistant work in NDMS", '⚡')
             }
+            Self::Connection(ConnectionPage::Assistant) => (
+                "Assistant model",
+                "A language model behind the Assistant panel",
+                '💬',
+            ),
             Self::Connection(ConnectionPage::Downloads) => (
                 "Downloads",
                 "Plug-ins, sample packs, themes and skills",
@@ -3609,6 +3619,8 @@ impl Page {
                 );
             }
             Page::Library => {
+                connection_panel(ConnectionPage::Folders, ui, draft);
+                ui.separator();
                 settings_switch(
                     ui,
                     &mut draft.record_version_history,
@@ -4328,6 +4340,10 @@ impl Settings {
             )
     }
 
+    pub(crate) fn showing_library(&self) -> bool {
+        self.is_open() && self.page == Page::Library
+    }
+
     pub(crate) fn showing_shortcuts(&self) -> bool {
         self.is_open() && self.page == Page::Shortcuts
     }
@@ -4927,6 +4943,8 @@ mod tests {
                 "Remote control",
                 "Remote",
                 "AI control (MCP)",
+                // PreferencesWindow.cs:86.
+                "Assistant model",
                 "Plug-ins",
                 "Plug-ins",
                 // Nota.App/PreferencesWindow.cs:91-94 puts Downloads between these groups.
@@ -4939,9 +4957,10 @@ mod tests {
                 "Language",
                 "Editing",
                 "Library",
-                "Updates",
-                "Connections",
+                // PreferencesWindow.cs:104-106.
                 "Shortcuts",
+                "Connections",
+                "Updates",
             ],
         );
     }
@@ -4996,18 +5015,19 @@ mod tests {
             .iter()
             .map(|(_, pages)| pages.len())
             .sum();
-        let mut visited_connections = false;
+        // PreferencesWindow.cs:103-106 lists Library, Shortcuts, Connections and Updates.
+        let mut visited_library = false;
         for _ in 0..=pages {
             if update.focus == shortcut {
                 break;
             }
             update = frame(&mut settings, Some(Key::Tab));
-            visited_connections |= update
+            visited_library |= update
                 .nodes
                 .iter()
-                .any(|(id, node)| *id == update.focus && node.label() == Some("接続"));
+                .any(|(id, node)| *id == update.focus && node.label() == Some("ライブラリ"));
         }
-        assert!(visited_connections);
+        assert!(visited_library);
         assert_eq!(update.focus, shortcut);
         let focused = frame(&mut settings, None);
         let bounds = |id| {

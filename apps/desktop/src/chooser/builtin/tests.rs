@@ -113,6 +113,7 @@ fn dialog(directory: &Path, filename: &str, extensions: &[&str]) -> FileDialog {
             extensions.iter().map(|ext| (*ext).into()).collect(),
         )],
         create_directories: true,
+        folders: false,
     }
 }
 
@@ -173,6 +174,26 @@ fn double_click_opens_bundle_and_parent_navigation_chooses_current_folder() {
         screen.click("Choose folder"),
         Some(vec![root.path().to_path_buf()])
     );
+}
+
+/// PreferencesWindow.SampleFolders.cs 101-108 and BrowserView.Files.cs 309-319.
+#[test]
+fn f2085_several_folders_can_be_chosen_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let folders = ["drums", "keys", "loops"].map(|name| root.path().join(name));
+    for folder in &folders {
+        fs::create_dir(folder).unwrap();
+    }
+    let mut options = dialog(root.path(), "", &[]);
+    options.folders = true;
+    let mut screen = Screen::new(Chooser::new(options, Mode::Folder));
+    assert_eq!(screen.click("drums/"), None);
+    assert_eq!(screen.click("keys/"), None);
+    assert_eq!(screen.click("loops/"), None);
+    // A second click takes one out again.
+    assert_eq!(screen.click("keys/"), None);
+    let [drums, _, loops] = folders;
+    assert_eq!(screen.click("Choose folder"), Some(vec![drums, loops]));
 }
 
 #[cfg(unix)]

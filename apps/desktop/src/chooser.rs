@@ -43,6 +43,14 @@ struct Options {
     file_name: String,
     filters: Vec<(String, Vec<String>)>,
     create_directories: bool,
+    /// Several folders at once. Mode::Many does the same for files.
+    folders: bool,
+}
+
+impl Options {
+    fn many(&self, mode: Mode) -> bool {
+        mode == Mode::Many || mode == Mode::Folder && self.folders
+    }
 }
 
 pub(crate) struct Picker<const ASYNC: bool>(Options);
@@ -103,6 +111,11 @@ impl FileDialog {
 
     pub(crate) fn pick_folder(self) -> Option<PathBuf> {
         block_on(self.select(Mode::Folder))?.pop()
+    }
+
+    pub(crate) fn pick_folders(mut self) -> Option<Vec<PathBuf>> {
+        self.0.folders = true;
+        block_on(self.select(Mode::Folder))
     }
 
     pub(crate) fn save_file(self) -> Option<PathBuf> {

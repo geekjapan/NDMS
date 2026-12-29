@@ -387,9 +387,16 @@ preferences.ai_control_mcp	AI control (MCP)
 preferences.appearance	Appearance
 preferences.appearance_subtitle	Theme, scale, text and waveforms
 preferences.arrangement	Arrangement
+preferences.assistant.search_only_note	The Assistant answers by quoting the manual. Connect a model server — Ollama, LM Studio or any OpenAI-compatible one — to get written answers.
+preferences.assistant.subtitle	A language model behind the Assistant panel
+preferences.assistant.title	Assistant model
 preferences.assistant.tools_yes	Tools
 preferences.audio_engine_subtitle	Audio playback from disk or memory
 preferences.command_palette	Command palette
+preferences.content_folders	Content folders
+preferences.content_folders_and_version_history	Content folders and version history
+preferences.custom	custom
+preferences.default	default
 preferences.default_instrument_none	None (empty)
 preferences.default_new_instrument	Default instrument on new track
 preferences.default_new_instrument_hint	What a new instrument track starts with: Nota Volt ready to play, or an empty slot waiting for an instrument.
@@ -444,6 +451,7 @@ preferences.remote	Remote
 preferences.remote_control	Remote control
 preferences.restore_defaults	Restore defaults
 preferences.sample_rate	Sample rate
+preferences.sample_folders_caption	The browser's Files tab shows every folder here. Downloaded sample packs go into the default folder. Removing a folder only takes it out of the browser — nothing on disk changes.
 preferences.scenes_across	Scenes across
 preferences.scenes_down	Scenes down
 preferences.session	Session

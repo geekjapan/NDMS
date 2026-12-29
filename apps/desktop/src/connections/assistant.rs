@@ -140,6 +140,15 @@ impl AssistantPanel {
         }
     }
 
+    pub(crate) fn show_model_settings(
+        &mut self,
+        ui: &mut Ui,
+        recording: bool,
+        language: crate::settings::Language,
+    ) {
+        self.local.page(ui, recording, language);
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,

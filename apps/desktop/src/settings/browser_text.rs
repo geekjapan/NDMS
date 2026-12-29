@@ -11,6 +11,12 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Presets" => "プリセット",
         "Packs" => "パック",
         "Projects" => "プロジェクト",
+        "Content folders" => "コンテンツのフォルダー",
+        "custom" => "指定",
+        "default" => "既定",
+        "The browser's Files tab shows every folder here. Downloaded sample packs go into the default folder. Removing a folder only takes it out of the browser — nothing on disk changes." => {
+            "ブラウザーの「ファイル」タブには、ここにあるすべてのフォルダーが表示されます。ダウンロードしたサンプルパックは既定のフォルダーに入ります。フォルダーを外してもブラウザーから消えるだけで、ディスク上のファイルは変わりません。"
+        }
         "Map" => "マップ",
         "History" => "履歴",
         "Track inspector" => "トラックインスペクター",
@@ -431,12 +437,12 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
             "戻すときは、先にシステムのごみ箱、次にプロジェクトのごみ箱から戻してください。システムのごみ箱を空にすると、このプロジェクトは完全に削除されることがあります。"
         }
         "Tags" => "タグ",
+        "New tag" => "新しいタグ",
         "New tag…" => "新しいタグ…",
         "Favorites" => "お気に入り",
         "More tag filters" => "その他のタグ",
         "Delete tag…" => "タグを削除…",
         "Delete this tag and clear its assignments?" => {
-        "New tag" => "新しいタグ",
             "このタグを削除し、割り当ても解除しますか？"
         }
         "Delete tag" => "タグを削除",
