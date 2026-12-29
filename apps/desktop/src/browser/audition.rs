@@ -38,7 +38,7 @@ pub(super) struct DevicePreview {
 
 #[derive(Clone, PartialEq)]
 enum Subject {
-    Notes(PresetPatch, Input),
+    Notes(PresetPatch, Input, Option<&'static str>),
     Effect(PresetPatch),
     Kit { id: String, rhythm: bool },
 }
@@ -72,7 +72,7 @@ impl Plan {
         ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
             .on_hover_text(title);
         let mut detail = match &self.preview.subject {
-            Subject::Notes(_, input) => input.label().to_owned(),
+            Subject::Notes(_, input, _) => input.label().to_owned(),
             Subject::Kit { id, .. } => {
                 let groove = Input::Groove.label();
                 match kit_by_id(id) {
@@ -108,7 +108,7 @@ impl Plan {
                 let input = self.demo.render(self.sample, cancelled)?;
                 render_audio_effect(patch, input, cancelled)
             }
-            Subject::Notes(patch, input) => render_excerpt(patch, input, cancelled),
+            Subject::Notes(patch, input, mosaic) => render_excerpt(patch, input, mosaic, cancelled),
             Subject::Kit { id, rhythm } => render(kit_excerpt(&id, rhythm, cancelled)?, cancelled),
         }
     }
@@ -145,8 +145,16 @@ impl DevicePreview {
         Self::from_patch(name, "", patch)
     }
 
-    fn factory(preset: &ndms_session::preset::FactoryPreset, patch: PresetPatch) -> Self {
-        Self::from_patch(preset.name(), &preset.category, patch)
+    fn factory(preset: &'static ndms_session::preset::FactoryPreset, patch: PresetPatch) -> Self {
+        let mut preview = Self::from_patch(preset.name(), &preset.category, patch);
+        if preset.kind == DeviceKind::Instrument
+            && preset.builtin_kind == 17
+            && preset.name() != "Init"
+            && let Subject::Notes(_, _, source) = &mut preview.subject
+        {
+            *source = Some(preset.name());
+        }
+        preview
     }
 
     fn from_patch(name: &str, category: &str, patch: PresetPatch) -> Self {
@@ -154,7 +162,7 @@ impl DevicePreview {
             Subject::Effect(patch)
         } else {
             let input = Input::select(&patch, category, name);
-            Subject::Notes(patch, input)
+            Subject::Notes(patch, input, None)
         };
         Self {
             name: name.into(),
@@ -186,7 +194,7 @@ impl DevicePreview {
         let device = match &self.subject {
             Subject::Kit { rhythm: true, .. } => "Rhythm",
             Subject::Kit { rhythm: false, .. } => "Drum Rack",
-            Subject::Notes(patch, _) | Subject::Effect(patch) => {
+            Subject::Notes(patch, ..) | Subject::Effect(patch) => {
                 match (patch.kind, patch.builtin_kind) {
                     (DeviceKind::Instrument, 0) => "Synth",
                     (DeviceKind::Instrument, 7) => "Bass",
@@ -464,6 +472,7 @@ impl Audition {
 fn render_excerpt(
     patch: PresetPatch,
     input: Input,
+    mosaic: Option<&str>,
     cancelled: &AtomicBool,
 ) -> Result<Audio, String> {
     let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
@@ -477,7 +486,7 @@ fn render_excerpt(
             .and_then(|(_, value)| *value)
             .is_some_and(|value| value > 0.5);
     let mut audio = render(
-        preset_notes(patch, input.notes(), 120.0, cancelled)?,
+        preset_notes(patch, input.notes(), 120.0, mosaic, cancelled)?,
         cancelled,
     )?;
     if holds {
@@ -615,7 +624,7 @@ fn checked_preview_frames(frames: Vec<[f32; 2]>) -> Result<Audio, String> {
 #[cfg(test)]
 fn preset_excerpt(patch: PresetPatch) -> Result<Excerpt, String> {
     let input = Input::select(&patch, "", "");
-    preset_notes(patch, input.notes(), 120.0, &AtomicBool::new(false))
+    preset_notes(patch, input.notes(), 120.0, None, &AtomicBool::new(false))
 }
 
 fn preset_phrase(
@@ -628,13 +637,14 @@ fn preset_phrase(
         .iter()
         .map(|&(pitch, start, length)| input::note(pitch, start, length, 0.7))
         .collect();
-    preset_notes(patch, notes, bpm, cancelled)
+    preset_notes(patch, notes, bpm, None, cancelled)
 }
 
 fn preset_notes(
     patch: PresetPatch,
     notes: Vec<ndms_session::SessionNote>,
     bpm: f64,
+    mosaic: Option<&str>,
     cancelled: &AtomicBool,
 ) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
@@ -667,7 +677,7 @@ fn preset_notes(
                 index: 0,
             }],
         )?;
-        prepare_instrument_source(&mut session, track, builtin_kind, cancelled)?;
+        prepare_instrument_source(&mut session, track, builtin_kind, mosaic, cancelled)?;
         session.apply(
             session.stamp(),
             &[
@@ -701,6 +711,7 @@ fn prepare_instrument_source(
     session: &mut ProjectSession,
     track: TrackId,
     builtin_kind: i32,
+    mosaic: Option<&str>,
     cancelled: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cancelled.load(Relaxed) {
@@ -734,12 +745,11 @@ fn prepare_instrument_source(
             )?;
         }
         17 => {
-            let felt_piano = factory_mosaic_presets()
+            let sound = factory_mosaic_presets()
                 .iter()
-                .find(|preset| preset.name == "Felt Piano")
+                .find(|preset| preset.name == mosaic.unwrap_or("Felt Piano"))
                 .ok_or("The stock Mosaic preview source is unavailable.")?;
-            let preset =
-                PreparedFactoryMosaicPreset::prepare(felt_piano, || cancelled.load(Relaxed))?;
+            let preset = PreparedFactoryMosaicPreset::prepare(sound, || cancelled.load(Relaxed))?;
             session.apply(
                 session.stamp(),
                 &[Command::LoadFactoryMosaicPreset {
@@ -941,7 +951,7 @@ mod tests {
 
     fn patch(preview: DevicePreview) -> PresetPatch {
         match preview.subject {
-            Subject::Notes(patch, _) | Subject::Effect(patch) => patch,
+            Subject::Notes(patch, ..) | Subject::Effect(patch) => patch,
             Subject::Kit { .. } => unreachable!(),
         }
     }
@@ -1338,8 +1348,7 @@ mod tests {
     #[test]
     fn factory_grain_and_mosaic_rows_render_their_source() {
         let render = |id| {
-            let preset = ndms_session::preset::factory_catalog()
-                .iter()
+            let preset = ndms_session::preset::browser_factory_catalog()
                 .find(|preset| preset.id == id)
                 .unwrap();
             let preview = rows::Item::Factory(preset).preview(&[]).unwrap();
@@ -1364,12 +1373,19 @@ mod tests {
                 .any(|(cloud, dry)| (cloud[0] - dry[0]).abs() > 0.01)
         );
         render("mosaic/Init");
+        let pad = render("mosaic/Warm Pad Filtered");
+        let bells = render("mosaic/Music Box");
+        assert!(
+            pad.iter()
+                .zip(bells)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.001)
+        );
     }
 
     #[test]
     fn arpeggiator_renders_a_bounded_audible_excerpt() {
         let patch = patch(DevicePreview::builtin("Arp", DeviceKind::Midi, 0).unwrap());
-        let pcm = render_excerpt(patch, Input::Held, &AtomicBool::new(false)).unwrap();
+        let pcm = render_excerpt(patch, Input::Held, None, &AtomicBool::new(false)).unwrap();
         assert_eq!(pcm.frames.len() as f64 / f64::from(pcm.sample_rate), 2.0);
         assert!(
             pcm.frames

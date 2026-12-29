@@ -979,12 +979,26 @@ impl State {
                                     device_terms,
                                     destination.is_ok()
                                         || !target.blocked
+                                            && stage == DeviceKind::Instrument
+                                            && matches!(row.source, Source::Builtin(17))
+                                        || !target.blocked
                                             && target.master_selected
                                             && stage == DeviceKind::Audio,
                                     (!target.blocked).then_some(target.session.stamp()),
                                     preview_rows,
                                     |ui, preset| {
-                                        if !target.blocked
+                                        if stage == DeviceKind::Instrument
+                                            && preset.builtin_kind == 17
+                                        {
+                                            let alt = ui.input(|i| i.modifiers.alt);
+                                            device_drop::Source::Factory(preset).queue(
+                                                ui.ctx(),
+                                                target.session.stamp(),
+                                                device_drop::Target::instrument_activation(
+                                                    target, alt,
+                                                ),
+                                            );
+                                        } else if !target.blocked
                                             && target.master_selected
                                             && stage == DeviceKind::Audio
                                         {
