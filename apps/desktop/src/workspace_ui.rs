@@ -248,18 +248,25 @@ impl Desktop {
         }
     }
 
+    /// Escape ends a guide before the window with the keyboard reacts to it.
+    fn end_guide_on_escape(&mut self, ctx: &Context) {
+        if self.assistant.manual_anchor().is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.assistant.end_manual_walk();
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
         detached_keys::set_palette_keys(ctx, &self.settings.current);
         crate::settings::editor_keys::install(ctx, &self.settings.current);
         documentation::set_language(ctx, &self.settings.preview().translation());
-        let anchor = self.assistant.manual_anchor();
-        if !self.assistant_visible()
-            || anchor.is_some()
-                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
-        {
+        if !self.assistant_visible() {
             self.assistant.end_manual_walk();
         }
+        self.end_guide_on_escape(ctx);
         ctx.data_mut(|data| {
             let id = egui::Id::new("manual-anchor");
             if let Some(anchor) = self.assistant.manual_highlight() {
@@ -328,6 +335,10 @@ impl Desktop {
             dock::fit_main_window(ctx, mixer_requested, detail_docked);
             let mixer_docked = mixer_requested
                 && Self::mixer_fits(ctx, detail_docked, ctx.available_rect().height());
+            if maximized {
+                // The filled editor keeps the Assistant beside it, so it claims its side first.
+                self.right_dock(ctx, actions);
+            }
             if maximized || full_width_docks && detail_docked {
                 self.detail_dock(ctx, actions, mixer_docked);
             }
@@ -335,7 +346,9 @@ impl Desktop {
                 self.mixer_dock(ctx, actions);
                 mixer_visible = true;
             }
-            self.right_dock(ctx, actions);
+            if !maximized {
+                self.right_dock(ctx, actions);
+            }
             if self.browser_visible && !maximized {
                 let interactive = self.browser_project_controls_available();
                 self.browser.set_known_projects(
@@ -1019,6 +1032,7 @@ impl Desktop {
         ]
         .map(|shortcut| self.settings.current.label(ctx, shortcut));
         let mut modular_palette = None;
+        let mut view_area = Rect::NOTHING;
         egui::CentralPanel::default()
             .frame(panel(
                 worn_surface(CANVAS, self.settings.preview().classic),
@@ -1036,7 +1050,7 @@ impl Desktop {
                         crate::connections::assistant_manual::outline(
                             ui,
                             &arrangement_tab,
-                            "ui:arrangement",
+                            "ui:view.arrangement",
                         );
                         let session_tab =
                             ui.selectable_value(&mut self.view, View::Session, tr("Session"));
@@ -1051,16 +1065,17 @@ impl Desktop {
                         crate::connections::assistant_manual::outline(
                             ui,
                             &session_tab,
-                            "ui:session",
+                            "ui:view.session",
                         );
                         crate::connections::assistant_manual::outline(
                             ui,
                             &modular_tab,
-                            "ui:modular",
+                            "ui:view.modular",
                         );
                         self.browser.set_modular_context(self.view == View::Modular);
                     });
                 });
+                view_area = ui.available_rect_before_wrap();
                 if self.view != View::Arrangement {
                     let input = if self.view == View::Session {
                         let mut runtime = self.playback.studio_runtime(
@@ -1440,6 +1455,11 @@ impl Desktop {
                     });
                 }
             });
+        crate::connections::assistant_manual::outline_panel(
+            ctx,
+            view_area,
+            right_dock::view_anchor(self.view),
+        );
         if let Some(target) = modular_palette
             && self.detached_palette_available()
         {
@@ -2063,6 +2083,9 @@ impl Desktop {
         let floating = class == ViewportClass::Immediate
             && !ctx.input(|input| input.viewport().close_requested());
         let ime = floating && detached_keys::ime_for_frame(ctx);
+        if floating && !ime {
+            self.end_guide_on_escape(ctx);
+        }
         let toggle_palette = floating && self.detached_palette_shortcut(ctx, ime);
         let preview = self.settings.preview();
         let clip_panel_side = preview.dock_placement.clip_panel;
@@ -2361,6 +2384,11 @@ impl Desktop {
                 {
                     ctx.request_discard("fit the mixer to the measured controls");
                 }
+                crate::connections::assistant_manual::outline_rect(
+                    panel,
+                    panel.max_rect(),
+                    "ui:mixer",
+                );
                 edge.show(panel, area, height, tr("Reset mixer height"));
             });
     }
@@ -2383,6 +2411,9 @@ impl Desktop {
                 let floating = class == ViewportClass::Immediate
                     && !ctx.input(|input| input.viewport().close_requested());
                 let ime = floating && detached_keys::ime_for_frame(ctx);
+                if floating && !ime {
+                    self.end_guide_on_escape(ctx);
+                }
                 let toggle_palette = floating && self.detached_palette_shortcut(ctx, ime);
                 let shortcuts =
                     (floating && !ime && !toggle_palette && self.detached_keys_available())
@@ -2444,6 +2475,11 @@ impl Desktop {
                         ),
                         workspace.session.stamp(),
                         actions,
+                    );
+                    crate::connections::assistant_manual::outline_rect(
+                        ui,
+                        ui.max_rect(),
+                        "ui:mixer",
                     );
                 };
                 if class == ViewportClass::Embedded {

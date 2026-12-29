@@ -51,7 +51,7 @@ impl Part {
             Remote => "ui:transport.remote",
             Automation => "ui:transport.automation",
             TimeSignature => "ui:transport.time-signature",
-            Mixer => "ui:mixer",
+            Mixer => "ui:transport.mixer",
             _ => return None,
         })
     }
@@ -421,7 +421,18 @@ impl Bar<'_> {
         .inner
     }
 
+    fn mixer_visible(&self) -> bool {
+        self.app.show_mixer && (self.app.detached || !self.app.clip_maximized && self.mixer_fits)
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, fit: Fit, actions: &mut Vec<Action>) {
+        if !self.mixer_visible() {
+            crate::connections::assistant_manual::redirect(
+                ui.ctx(),
+                "ui:mixer",
+                "ui:transport.mixer",
+            );
+        }
         let rect = ui.available_rect_before_wrap();
         let row_height = if fit.rows[1].is_empty() {
             fit.height()
@@ -804,10 +815,9 @@ impl Bar<'_> {
                 }
             }
             Mixer => {
-                let mut mixer_visible = self.app.show_mixer
-                    && (self.app.detached || !self.app.clip_maximized && self.mixer_fits);
+                let mut mixer_visible = self.mixer_visible();
                 let toggle = ui.checkbox(&mut mixer_visible, tr("Mixer"));
-                crate::connections::assistant_manual::outline(ui, &toggle, "ui:mixer");
+                crate::connections::assistant_manual::outline(ui, &toggle, "ui:transport.mixer");
                 if toggle.changed() {
                     self.app.show_mixer = mixer_visible;
                     if !self.app.detached && mixer_visible {

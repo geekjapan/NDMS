@@ -638,6 +638,12 @@ impl Editor {
                 chain_ui.set_clip_rect(chain.intersect(ui.clip_rect()));
                 show_chain(&mut chain_ui, track, &mut commands);
             }
+            if track.is_some() {
+                for anchor in ["ui:clip-editor", "ui:pattern-editor", "ui:audio-editor"] {
+                    crate::connections::assistant_manual::outline_rect(ui, clip, anchor);
+                }
+            }
+            crate::connections::assistant_manual::outline_rect(ui, bounds, "ui:detail");
             ui.advance_cursor_after_rect(bounds);
             self.publish_adsr_preview(ui.ctx());
         };

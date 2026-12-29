@@ -36,6 +36,7 @@ pub(crate) struct AssistantPanel {
     search_results: Option<Vec<ManualHit>>,
     manual_reader: manual::Reader,
     manual_guidance: Option<&'static str>,
+    manual_key: String,
     semantic: Option<semantic::Worker>,
     auto_search_paused: bool,
     installed_search: Option<std::path::PathBuf>,

@@ -158,6 +158,27 @@ fn show_saved_review(
     ui.separator();
 }
 
+pub(super) fn view_anchor(view: View) -> &'static str {
+    match view {
+        View::Arrangement => "ui:arrangement",
+        View::Session => "ui:session",
+        View::Modular => "ui:modular",
+    }
+}
+
+/// The key that runs a guide step's command now, or nothing when it has none.
+fn anchor_key(ctx: &Context, prefs: &crate::settings::Preferences, anchor: &str) -> String {
+    let command = match anchor.strip_prefix("cmd:") {
+        Some("view.palette") => Some(Shortcut::CommandPalette),
+        Some(id) => crate::palette::commands::CATALOG
+            .iter()
+            .find(|item| item.3 == id)
+            .map(|item| item.0),
+        None => None,
+    };
+    command.map_or_else(String::new, |command| prefs.label(ctx, command))
+}
+
 impl Desktop {
     pub(crate) fn assistant_visible(&self) -> bool {
         self.settings.current.dock_sizes.assistant_shown
@@ -201,15 +222,15 @@ impl Desktop {
         } else {
             match anchor {
                 "ui:view.arrangement" | "ui:arrangement" | "cmd:view.arrangement" => {
-                    self.view = crate::View::Arrangement;
+                    self.show_workspace_view(View::Arrangement, ctx);
                     None
                 }
                 "ui:view.session" | "ui:session" | "cmd:view.session" => {
-                    self.view = crate::View::Session;
+                    self.show_workspace_view(View::Session, ctx);
                     None
                 }
                 "ui:view.modular" | "ui:modular" | "cmd:view.modular" => {
-                    self.view = crate::View::Modular;
+                    self.show_workspace_view(View::Modular, ctx);
                     None
                 }
                 "ui:transport.mixer" | "ui:mixer" | "cmd:view.mixer" => {
@@ -228,7 +249,7 @@ impl Desktop {
                 }
                 anchor if self.browser.reveal_manual_tab(anchor) => {
                     if anchor == "ui:browser.tab.modular" {
-                        self.view = crate::View::Modular;
+                        self.show_workspace_view(View::Modular, ctx);
                     }
                     self.browser_visible = true;
                     None
@@ -241,7 +262,12 @@ impl Desktop {
                 | "ui:status.version"
                 | "ui:assistant.clear" => None,
                 a if a.starts_with("ui:transport.") => None,
-                "ui:detail" if self.detail_docked() => None,
+                "ui:detail"
+                    if self.detail_docked()
+                        || self.workspace.as_ref().unwrap().editor.is_floating() =>
+                {
+                    None
+                }
                 "ui:detail"
                 | "ui:detail.devices"
                 | "ui:detail.freeze"
@@ -275,6 +301,7 @@ impl Desktop {
                 | "ui:detail.devices"
                 | "ui:detail.freeze"
                 | "ui:detail.live-freeze" => {
+                    fallback = Some(view_anchor(self.view));
                     Some("First, select the track in the project and open the Devices tab.")
                 }
                 "ui:clip-editor" | "ui:pattern-editor" | "ui:audio-editor" => {
@@ -299,11 +326,7 @@ impl Desktop {
                         ws.editor.select_detail_tab(anchor == "ui:pattern-editor");
                         None
                     } else {
-                        fallback = Some(if self.view == View::Session {
-                            "ui:session"
-                        } else {
-                            "ui:arrangement"
-                        });
+                        fallback = Some(view_anchor(self.view));
                         Some(if anchor == "ui:audio-editor" {
                             "First, select an audio clip and open it in the Clip editor."
                         } else {
@@ -363,7 +386,7 @@ impl Desktop {
                             Some("Add the device named in this step to the selected track first.")
                         }
                     } else {
-                        fallback = Some("ui:arrangement");
+                        fallback = Some(view_anchor(self.view));
                         Some("First, select a track.")
                     }
                 }
@@ -373,17 +396,50 @@ impl Desktop {
             }
         };
         self.assistant.set_manual_guidance(guidance, fallback);
+        self.bring_guide_target_forward(ctx);
         ctx.request_repaint();
+    }
+
+    fn bring_guide_target_forward(&mut self, ctx: &Context) {
+        let floating = self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.editor.is_floating());
+        let window = match self.assistant.manual_highlight() {
+            Some("ui:mixer") if self.detached => MIXER_WINDOW_ID,
+            Some("ui:mixer" | "ui:arrangement" | "ui:session" | "ui:modular") => {
+                self.clip_maximized = false;
+                return;
+            }
+            Some(anchor) if anchor.starts_with("ui:browser") => {
+                self.clip_maximized = false;
+                return;
+            }
+            Some("ui:clip-editor" | "ui:pattern-editor" | "ui:audio-editor") if floating => {
+                CLIP_WINDOW_ID
+            }
+            Some(anchor)
+                if floating
+                    && (anchor.starts_with("ui:detail") || anchor.starts_with("ui:device.")) =>
+            {
+                CLIP_WINDOW_ID
+            }
+            _ => return,
+        };
+        ctx.send_viewport_cmd_to(
+            ViewportId::from_hash_of(window),
+            egui::ViewportCommand::Focus,
+        );
     }
 
     pub(super) fn right_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let recorder_allowed = self.script_recorder_interaction_available();
         let workspace = self.workspace.as_ref().filter(|_| !self.show_welcome);
-        let scripts = self.scripts_visible && workspace.is_some();
+        // A filled editor folds the main view away. Scripts run only beside it.
+        let scripts = self.scripts_visible && workspace.is_some() && !self.clip_maximized;
         let assistant = self.assistant_visible();
         let area = ctx.available_rect();
-        if self.clip_maximized
-            || self.modal.is_some()
+        if self.modal.is_some()
             || self.operation_modal_active()
             || self.exit_approved
             || area.height() <= SPLITTER_HEIGHT
@@ -518,6 +574,13 @@ impl Desktop {
                                 selected_tool = self.scripts.assistant_tools(ui, &ws.session);
                             }
                             self.assistant.set_manual_language(&translation);
+                            self.assistant.set_manual_key(
+                                self.assistant
+                                    .manual_anchor()
+                                    .map_or_else(String::new, |a| {
+                                        anchor_key(ui.ctx(), &self.settings.current, a)
+                                    }),
+                            );
                             if let Some(action) = self.assistant.show(
                                 ui,
                                 workspace.map(|workspace| &workspace.session),

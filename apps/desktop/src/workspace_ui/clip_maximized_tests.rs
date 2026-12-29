@@ -402,3 +402,48 @@ fn f2154_cycle_detail_follows_panel_focus_and_preserves_the_clip() {
         Some(0)
     );
 }
+
+#[test]
+fn f2008_assistant_stays_beside_the_filled_editor_and_guides_restore_what_they_need() {
+    let mut h = Harness::new();
+    h.size = vec2(1500., 1000.);
+    h.app.scripts_visible = true;
+    h.frame(vec![]);
+    let before = h.app.workspace.as_ref().unwrap().session.stamp();
+    let full = h.shortcut();
+    assert!(node(&full, RESTORE).is_some());
+    h.app.dispatch(Action::ToggleAssistant, &h.ctx);
+    h.frame(vec![]);
+    let tree = h.frame(vec![]);
+    let close = bounds(&tree, "Close Assistant");
+    assert!(close.left() > bounds(&tree, "Open clips").right());
+    assert!(
+        node(&tree, "Close Scripts").is_none(),
+        "scripts stay suspended"
+    );
+    for label in SPLIT_CONTROLS {
+        assert!(node(&tree, label).is_none(), "{label}");
+    }
+
+    let guide = |h: &mut Harness, topic: &str| {
+        let action = h.app.assistant.start_manual_topic(topic);
+        h.app.dispatch(Action::Assistant(action), &h.ctx);
+        h.frame(vec![]);
+        h.frame(vec![])
+    };
+    let tree = guide(&mut h, "nota-manual:en/editing/piano-roll#clip-boundaries");
+    assert!(h.app.clip_maximized);
+    assert!(node(&tree, "Step 1 of 1").is_some() || node(&tree, "Done").is_some());
+    let tree = guide(&mut h, "nota-manual:en/views/mixer#compact-strips");
+    assert!(!h.app.clip_maximized);
+    assert!(node(&tree, "Hide mixer").is_some());
+    h.click(&tree, "Done");
+    h.shortcut();
+    assert!(h.app.clip_maximized);
+    let tree = guide(&mut h, "nota-manual:en/ai/separate-stems");
+    assert!(!h.app.clip_maximized);
+    assert!(node(&tree, "Arrangement").is_some());
+    let ws = h.app.workspace.as_ref().unwrap();
+    assert_eq!(ws.session.stamp(), before);
+    assert_eq!(ws.arrangement.selection.unwrap().clip, Some(0));
+}

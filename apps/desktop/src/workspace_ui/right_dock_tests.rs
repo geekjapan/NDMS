@@ -794,11 +794,11 @@ fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
             .any(|(_, node)| node.value() == Some("Step 1 of 3"))
     );
     let arrangement = bounds(&nodes, "Arrangement");
-    assert!(frame.shapes.iter().any(|shape| matches!(
-        &shape.shape,
-        egui::Shape::Rect(rect) if rect.stroke.color == crate::theme::AMBER
-            && rect.stroke.width == 2.0 && rect.rect.contains(arrangement.center())
-    )));
+    assert!(
+        crate::connections::assistant_manual::outlines(&frame.shapes)
+            .iter()
+            .any(|rect| rect.top() >= arrangement.bottom() && rect.height() > 300.0)
+    );
     view.activate("Next");
     let nodes = view.frame(vec![]);
     assert!(
@@ -854,18 +854,7 @@ impl Offscreen {
             .filter_map(|(_, n)| n.bounds())
             .map(|b| pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
             .collect::<Vec<_>>();
-        let outlines = frame
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect)
-                    if rect.stroke.color == crate::theme::AMBER && rect.stroke.width == 2. =>
-                {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let outlines = crate::connections::assistant_manual::outlines(&frame.shapes);
         assert!(
             targets
                 .iter()
@@ -984,4 +973,102 @@ fn f2024_device_clip_and_freeze_guides_share_the_selection_and_never_edit() {
             .is_none()
     );
     assert!(!ws.session.can_undo());
+}
+
+impl Offscreen {
+    fn outlines(&mut self) -> Vec<Rect> {
+        crate::connections::assistant_manual::outlines(&self.frame_output(vec![]).shapes)
+    }
+}
+
+#[test]
+fn f2024_command_steps_show_the_current_key_while_it_is_being_changed() {
+    let mut v = Offscreen::new(vec2(1280., 900.));
+    let mut bind = |v: &mut Offscreen, key: Option<Key>| {
+        let mut prefs = serde_json::to_value(&v.app.settings.current).unwrap();
+        prefs["shortcuts"]["Save"] =
+            serde_json::json!(key.map(|k| egui::KeyboardShortcut::new(Modifiers::COMMAND, k)));
+        v.app.settings.current = serde_json::from_value(prefs).unwrap();
+        v.ctx
+            .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::F8))
+    };
+    let label = bind(&mut v, Some(Key::F8));
+    v.guide("nota-manual:en/start-here/first-track#6-save");
+    let shown = |v: &mut Offscreen, text: &str| {
+        v.frame(vec![])
+            .iter()
+            .any(|(_, n)| n.value().is_some_and(|s| s.contains(text)))
+    };
+    assert!(shown(&mut v, &label));
+    assert!(shown(&mut v, "Choose File › Save."));
+    bind(&mut v, Some(Key::F9));
+    assert!(!shown(&mut v, &label));
+    assert!(shown(&mut v, &label.replace("F8", "F9")));
+    assert!(!v.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2024_view_and_mixer_steps_outline_the_whole_panel() {
+    let mut v = Offscreen::new(vec2(1500., 1000.));
+    v.app.show_mixer = false;
+    v.guide("nota-manual:en/views/mixer#compact-strips");
+    let nodes = v.frame(vec![]);
+    let hide = bounds(&nodes, "Hide mixer");
+    let outlines = v.outlines();
+    assert!(
+        outlines
+            .iter()
+            .any(|r| r.contains_rect(hide) && r.width() > 600. && r.height() > 80.),
+        "{outlines:?}"
+    );
+    v.activate("Done");
+    v.app.show_mixer = false;
+    v.guide("nota-manual:en/editing/recording#recording-into-session");
+    assert_eq!(v.app.view, View::Session);
+    let tab = bounds(&v.frame(vec![]), "Session");
+    let outlines = v.outlines();
+    assert!(
+        outlines
+            .iter()
+            .any(|r| r.top() >= tab.bottom() && r.width() > 400. && r.height() > 300.),
+        "{outlines:?}"
+    );
+}
+
+#[test]
+fn f2024_step_buttons_take_the_keyboard_so_enter_walks_to_the_end() {
+    let mut v = Offscreen::new(vec2(1280., 900.));
+    let playhead = v.app.playback.beat;
+    v.guide("nota-manual:en/start-here/first-track#3-write-a-few-notes");
+    let step = |v: &mut Offscreen, n: usize, button: &str| {
+        let update = v
+            .frame_output(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let value = format!("Step {n} of 3");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some(value.as_str())),
+            "missing {value}"
+        );
+        let focus = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == update.focus)
+            .unwrap();
+        assert_eq!(focus.1.label(), Some(button));
+    };
+    step(&mut v, 1, "Next");
+    v.frame(vec![key(Key::Enter)]);
+    step(&mut v, 2, "Next");
+    v.frame(vec![key(Key::Enter)]);
+    step(&mut v, 3, "Done");
+    v.frame(vec![key(Key::Enter)]);
+    v.frame(vec![]);
+    assert!(v.app.assistant.manual_anchor().is_none());
+    assert!(!v.app.playback.playing && v.app.playback.beat == playhead);
+    assert!(!v.app.workspace.as_ref().unwrap().session.can_undo());
 }

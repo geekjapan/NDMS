@@ -2414,3 +2414,59 @@ fn f2003_child_window_rejoins_from_its_own_key_after_composition_ends() {
     assert!(!ui.root.viewport_output.contains_key(&clip_id()));
     assert_eq!(ws.session.stamp(), before);
 }
+
+#[test]
+fn f2024_guide_outlines_detached_windows_and_escape_there_ends_only_the_guide() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.dispatch(Action::OpenAssistant, &ui.ctx);
+    ui.idle(ROOT);
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    let outlined = |ui: &DesktopWindows, id| {
+        ui.inspect(id, |out| {
+            crate::connections::assistant_manual::outlines(&out.shapes)
+        })
+        .iter()
+        .any(|r| r.width() > 300. && r.height() > 200.)
+    };
+    for (topic, id, other) in [
+        (
+            "nota-manual:en/editing/piano-roll#clip-boundaries",
+            clip_id(),
+            mixer_id(),
+        ),
+        (
+            "nota-manual:en/views/mixer#compact-strips",
+            mixer_id(),
+            clip_id(),
+        ),
+    ] {
+        let action = ui.app.assistant.start_manual_topic(topic);
+        ui.app.dispatch(Action::Assistant(action), &ui.ctx);
+        ui.idle(ROOT);
+        assert!(
+            ui.root.viewport_output[&id]
+                .commands
+                .contains(&egui::ViewportCommand::Focus),
+            "{topic} did not bring its window forward"
+        );
+        assert!(outlined(&ui, id), "{topic}");
+        assert!(!outlined(&ui, other) && !outlined(&ui, ROOT), "{topic}");
+        ui.frame(raw(id, true, vec![key(Key::Escape, Modifiers::NONE)]));
+        ui.idle(id);
+        assert!(ui.app.assistant.manual_anchor().is_none());
+        assert!(!outlined(&ui, id));
+        assert!(ui.root.viewport_output.contains_key(&mixer_id()));
+        assert!(ui.root.viewport_output.contains_key(&clip_id()));
+    }
+    let ws = ui.app.workspace.as_ref().unwrap();
+    assert!(ws.editor.is_floating());
+    assert_eq!(ws.session.stamp(), before);
+    ui.frame(raw(
+        mixer_id(),
+        true,
+        vec![key(Key::Escape, Modifiers::NONE)],
+    ));
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
+}
