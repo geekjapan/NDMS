@@ -28,7 +28,7 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const REFERENCE: &str = include_str!("translation_keys.tsv");
 const SHARED: &str = "interface-translation";
 
-/// Keys of Nota whose name spells an NDMS label.
+/// Keys of Nota that name the same text or action as an NDMS label.
 const REFERENCE_BY_NAME: &str = include_str!("translation_keys_by_name.tsv");
 
 struct Reference {
@@ -238,6 +238,16 @@ pub(super) fn running_text(label: &str) -> Option<&'static str> {
 /// `label` in the running language, else in English. Nota's `Loc.T`.
 pub(crate) fn loc(label: &'static str) -> &'static str {
     running().0.text(label)
+}
+
+/// `loc` for a text with values in it. Nota's `Loc.F`.
+pub(crate) fn loc_format(english: &'static str, args: &[&str]) -> String {
+    running().0.format(english, args)
+}
+
+/// `loc` for a text with a number of things in it. Nota's `Loc.Plural`.
+pub(crate) fn loc_count(english: &'static str, one: &'static str, n: usize) -> String {
+    running().0.count(english, one, n)
 }
 
 impl Settings {

@@ -24,7 +24,7 @@ pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
 pub(crate) use clip_keys::pressed;
-pub(crate) use translations::{Translation, loc};
+pub(crate) use translations::{Translation, loc, loc_count, loc_format};
 #[cfg(test)]
 mod user_theme_tests;
 use shortcuts::Slot;
