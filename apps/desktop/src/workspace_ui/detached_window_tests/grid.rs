@@ -409,3 +409,82 @@ fn f0268_grid_texts_follow_the_interface_language() {
         );
     }
 }
+
+#[test]
+fn f0268_grid_keys_work_in_both_windows_during_a_take() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+    let pending = ui.app.recording.test_pending_slot(stamp, track, 0);
+    assert!(ui.app.recording.capturing());
+    for host in [ROOT, clip_id()] {
+        let snap = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            [prefs.arrangement_grid.snap, prefs.clip_grid.snap]
+        };
+        let [arrangement, clip] = snap(&ui);
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+        assert_eq!(
+            snap(&ui),
+            [arrangement ^ (host == ROOT), clip ^ (host != ROOT)],
+            "{host:?}"
+        );
+        press(&mut ui, host, Key::Num1, Modifiers::COMMAND);
+        let area = if host == ROOT {
+            "Arrangement grid"
+        } else {
+            "Clip editor grid"
+        };
+        let notice = &ui.app.notice.as_ref().unwrap().message;
+        assert!(notice.starts_with(area), "{notice}");
+        // Project edits still wait for the take in the clip window.
+        press(&mut ui, host, Key::Z, Modifiers::COMMAND);
+        assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+    assert!(ui.app.recording.capturing());
+    drop(pending);
+}
+
+#[test]
+fn f1880_the_command_list_opens_from_each_window_during_a_take() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    toggle_snap_from_the_list_during_a_take(&mut ui, &[ROOT, clip_id()]);
+
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    toggle_snap_from_the_list_during_a_take(&mut ui, &[device]);
+}
+
+fn toggle_snap_from_the_list_during_a_take(ui: &mut DesktopWindows, hosts: &[ViewportId]) {
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+    let pending = ui.app.recording.test_pending_slot(stamp, track, 0);
+    for &host in hosts {
+        let snap = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            [prefs.arrangement_grid.snap, prefs.clip_grid.snap]
+        };
+        let [arrangement, clip] = snap(ui);
+        ui.frame(raw(host, true, palette_chord()));
+        ui.idle(host);
+        ui.idle(host);
+        assert!(palette_drawn(ui, host), "{host:?}");
+        ui.frame(raw(host, true, vec![Event::Text(">grid.snap".into())]));
+        press(ui, host, Key::Enter, Modifiers::NONE);
+        assert!(!palette_drawn(ui, host), "{host:?}");
+        let from_clip = host == clip_id();
+        assert_eq!(
+            snap(ui),
+            [arrangement ^ !from_clip, clip ^ from_clip],
+            "{host:?}"
+        );
+    }
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!(ui.app.recording.capturing());
+    drop(pending);
+}

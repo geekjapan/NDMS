@@ -2078,6 +2078,9 @@ impl Desktop {
             },
         );
         let active = workspace.editor.is_floating() && floating;
+        if active {
+            detached_keys::grid(ctx, window_shortcuts, &mut window_actions);
+        }
         if active && editing {
             detached_keys::edits(ctx, window_shortcuts, &mut window_actions);
         }
@@ -2519,7 +2522,10 @@ impl Desktop {
                         &mut window_actions,
                     );
                 } else if toggle.is_none() {
-                    detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    detached_keys::grid(ctx, shortcuts, &mut window_actions);
+                    if !blocked {
+                        detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    }
                     if let Some(contents) = &contents {
                         palette_action = contents.show(
                             ctx,
@@ -2536,13 +2542,15 @@ impl Desktop {
                                 true,
                             );
                         }
-                        crate::palette::UndoNotice::show(
-                            &mut self.palette_undo,
-                            ctx,
-                            &mut window_actions,
-                            workspace.session.stamp(),
-                            language,
-                        );
+                        if !blocked {
+                            crate::palette::UndoNotice::show(
+                                &mut self.palette_undo,
+                                ctx,
+                                &mut window_actions,
+                                workspace.session.stamp(),
+                                language,
+                            );
+                        }
                     }
                 }
             },
@@ -2551,7 +2559,7 @@ impl Desktop {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
         actions.extend(window_actions);
-        if target != self.device_editor.detached_target() || !palette_available || blocked {
+        if target != self.device_editor.detached_target() || !palette_available {
             if hosting {
                 self.forget_palette_host();
             }

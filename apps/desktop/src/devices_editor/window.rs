@@ -664,17 +664,19 @@ impl DeviceEditor {
                     }
                     egui::CentralPanel::default().show(ctx, &mut content);
                 }
-                if open && !dock && !blocked {
+                if open && !dock {
                     let showing_dialog =
                         self.racks.has_confirmation() || self.instrument_transfer.is_some();
-                    let rack_edits = if child_page.is_some() {
-                        &mut child_commands
-                    } else {
-                        &mut *commands
-                    };
-                    self.racks
-                        .show_confirmation(ctx, session, target.track, rack_edits);
-                    self.show_instrument_transfer(ctx, session, target.track, commands);
+                    if !blocked {
+                        let rack_edits = if child_page.is_some() {
+                            &mut child_commands
+                        } else {
+                            &mut *commands
+                        };
+                        self.racks
+                            .show_confirmation(ctx, session, target.track, rack_edits);
+                        self.show_instrument_transfer(ctx, session, target.track, commands);
+                    }
                     if class != ViewportClass::Embedded && !has_dialog && !showing_dialog {
                         shortcuts(ctx, false);
                     }
