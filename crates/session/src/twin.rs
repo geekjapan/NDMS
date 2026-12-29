@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use ndms_instruments::twin_authoring::{self as native, TwinProgram};
+use ndms_racks::{Payload, RackState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -427,6 +428,28 @@ fn read_program(
         document,
         &track["instrument"],
     )?)
+}
+
+/// The patterns of a preset go to a Twin on a rack chain too (PresetService.cs:200).
+pub(crate) fn load_rack_patterns(
+    rack: &mut RackState,
+    chain: usize,
+    patterns: &native::PresetPatterns,
+) -> Result<bool, SessionError> {
+    let child = (rack.chains.get_mut(chain))
+        .map(|chain| &mut chain.instrument)
+        .filter(|child| child.kind == native::KIND && child.plugin_id.is_empty())
+        .ok_or(SessionError::InvalidEdit(
+            "chain needs a native Twin instrument",
+        ))?;
+    let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+    let mut program = TwinProgram::read(state)?;
+    program.load_patterns(patterns)?;
+    let Some(state) = program.edited_state() else {
+        return Ok(false);
+    };
+    child.payload = Payload::Bytes(state.to_vec());
+    Ok(true)
 }
 
 pub(crate) fn apply(

@@ -33,6 +33,7 @@ pub(crate) fn parameter_values(state: Option<&[u8]>) -> Result<Vec<f32>, Instrum
     Ok(read_state(state)?.0.to_vec())
 }
 
+pub const KIND: i32 = REGISTRATION.kind;
 const PARAMETERS: &[crate::Parameter] = REGISTRATION.parameters;
 const PATTERNS: usize = 8;
 const PATTERN_HEADER: usize = 4;
@@ -237,12 +238,15 @@ impl TwinProgram {
             .filter_map(|(i, value)| value.map(|v| (i, v)))
             .collect::<Vec<_>>();
         self.write_parameters(&writes)?;
-        if let Some(patterns) = patterns {
-            self.expand_parameters()?;
-            let start = self.pattern_block()?.start;
-            let block = &patterns.bytes()[12..];
-            self.replace_bytes(start..start + block.len(), block);
-        }
+        patterns.map_or(Ok(()), |patterns| self.load_patterns(patterns))
+    }
+
+    /// Replace the pattern bank and leave the controls alone.
+    pub fn load_patterns(&mut self, patterns: &PresetPatterns) -> Result<(), InstrumentError> {
+        self.expand_parameters()?;
+        let start = self.pattern_block()?.start;
+        let block = &patterns.bytes()[12..];
+        self.replace_bytes(start..start + block.len(), block);
         Ok(())
     }
 
