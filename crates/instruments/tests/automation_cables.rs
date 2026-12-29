@@ -479,3 +479,69 @@ fn consort_swing_ends_an_expired_ratchet_on_the_same_frame() {
     assert_eq!(read[7], 1.);
     assert_eq!(read[24], -1.);
 }
+
+#[test]
+fn consort_global_delay_reads_the_focus_voice_at_each_native_span() {
+    let digital = [(50, 0.5), (61, 0.), (62, 0.5), (63, 0.), (65, 0.), (66, 1.)];
+    let mut dry = prepared(15, &digital);
+    let mut wet = prepared(15, &digital);
+    let mut live = prepared(15, &digital);
+    let scope = live.observe_synth_scope().unwrap();
+    let mut read = [0.; 29];
+    let mut a = [[0.; 2]; 1024];
+    let mut b = a;
+    let mut c = a;
+    no_allocations(|| {
+        wet.set_automated_parameter(64, 1.);
+        for synth in [&mut dry, &mut wet, &mut live] {
+            synth.process(&mut a, &[note(0, 62, 110)]);
+        }
+        live.set_automated_parameter(109, 3. / 63.);
+        live.set_automated_parameter(110, 18. / 63.);
+        live.set_automated_parameter(111, 1.);
+        for n in [64, 37, 64] {
+            scope.read(&mut read);
+            let depth = read[11];
+            dry.process(&mut a[..n], &[]);
+            wet.process(&mut b[..n], &[]);
+            live.process(&mut c[..n], &[]);
+            assert!(
+                a[..n]
+                    .iter()
+                    .zip(&b)
+                    .any(|(x, y)| (x[0] - y[0]).abs() > 0.001)
+            );
+            for i in 0..n {
+                let expected = a[i][0] + depth * (b[i][0] - a[i][0]);
+                assert!((expected - c[i][0]).abs() < 2e-6, "sample {i}");
+            }
+        }
+    });
+}
+
+#[test]
+fn consort_reentering_a_release_curve_starts_from_the_current_level() {
+    let mut synth = prepared(15, &[(53, 0.5), (149, 0.35)]);
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut read = [0.; 29];
+    let mut a = [[0.; 2]; 513];
+    synth.process(&mut a, &[note(0, 62, 127)]);
+    synth.process(&mut a[..411], &[note(0, 62, 0)]);
+    synth.set_automated_parameter(149, 0.5);
+    synth.process(&mut a[..313], &[]);
+    scope.read(&mut read);
+    let before = read[11];
+    synth.set_automated_parameter(149, 0.3);
+    synth.process(&mut a[..1], &[]);
+    scope.read(&mut read);
+    assert!(before > 0.1 && read[11] < before && before - read[11] < 0.001);
+}
+
+#[test]
+fn consort_full_release_tail_ends_at_digital_silence() {
+    let mut synth = prepared(15, &[(53, 0.)]);
+    let mut pcm = vec![[0.; 2]; synth.tail_frames() as usize + 513];
+    synth.process(&mut pcm, &[note(0, 62, 127), note(513, 62, 0)]);
+    assert!(pcm[513..540].iter().flatten().any(|s| s.abs() > 0.001));
+    assert_eq!(pcm.last(), Some(&[0.; 2]));
+}

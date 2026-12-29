@@ -14,7 +14,7 @@ use crate::dsp::{Adsr, Envelope, Stage, exp_map, exp2_fast, phase_wrap, steps};
 pub(super) struct Contour {
     linear: Adsr,
     rc: [f32; 3],
-    native: bool,
+    pub(super) native: bool,
     threshold: f32,
 }
 

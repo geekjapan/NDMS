@@ -279,9 +279,6 @@ impl Sequence {
 
     pub(super) fn service(&mut self, beat: f64, clock_length: usize) -> Option<Command> {
         const EPSILON: f64 = 1e-9;
-        if !self.running() || beat + EPSILON < self.next_time {
-            return None;
-        }
         let pair = ((beat + EPSILON) / (2.0 * self.settings.rate)).floor();
         let start = pair * 2.0 * self.settings.rate;
         let split = 2.0 * self.settings.rate * self.settings.swing;

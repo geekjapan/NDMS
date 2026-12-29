@@ -916,6 +916,13 @@ impl Consort {
             return;
         }
         let next = voice::Circuit::new(&self.params, self.circuit.sample_rate);
+        for (i, (old, new)) in self.circuit.contours.iter().zip(&next.contours).enumerate() {
+            if old.native != new.native {
+                for voice in &mut self.voices {
+                    voice.envelopes[i].restart_shape();
+                }
+            }
+        }
         if self.circuit.os != next.os {
             self.decimator = Decimator::default();
         }
@@ -1102,28 +1109,31 @@ impl Consort {
         self.transport_beat + self.transport_frames as f64 / self.samples_per_beat
     }
 
-    fn globals(&self, lfo: f32, controls: &Smoothed) -> [f32; SOURCES] {
-        let mut sources = [0.0; SOURCES];
+    fn fill_globals(&self, sources: &mut [f32; SOURCES], lfo: f32, controls: &Smoothed) {
         sources[SRC_LFO] = lfo;
         sources[SRC_WHEEL] = controls.wheel;
         sources[SRC_AFTERTOUCH] = controls.pressure;
         sources[SRC_CLOCK] = f32::from(self.sequence.clock > 0);
         sources[SRC_SEQ_GATE] = f32::from(self.sequence.gate);
-        if self.sequence.running() {
-            sources[SRC_SEQ_PITCH] = self.sequence.cv_pitch;
-        }
-        sources
+        sources[SRC_SEQ_PITCH] = if self.sequence.running() {
+            self.sequence.cv_pitch
+        } else {
+            0.
+        };
     }
 
-    fn sequence_tick(&mut self) {
-        if self.sequence.settings.mode == 0 {
-            return;
+    fn sequence_tick(&mut self) -> bool {
+        if !self.sequence.running() {
+            return false;
         }
         let beat = if self.playing {
             self.current_beat()
         } else {
             self.sequence.internal_beat
         };
+        if beat + 1e-9 < self.sequence.next_time {
+            return false;
+        }
         match self.sequence.service(beat, self.clock_length) {
             Some(sequence::Command::Play(pitch, velocity)) => {
                 if let Some(previous) = self.sequence.played.take() {
@@ -1139,6 +1149,7 @@ impl Consort {
             Some(sequence::Command::Release) => self.sequenced_note_off(),
             None => {}
         }
+        true
     }
 }
 
@@ -1343,19 +1354,26 @@ impl VoiceEngine for Consort {
         let os = self.circuit.os;
         let poly = self.params.truepoly > 0.5;
         let voices = if poly { VOICES } else { 1 };
+        let mut sources = [0.; SOURCES];
         for frames in output.chunks_mut(64) {
-            self.delay.update_bandwidth();
-            for output in frames {
-                self.sequence_tick();
+            for (offset, output) in frames.iter_mut().enumerate() {
+                let event = self.sequence_tick();
+                if offset == 0 || event {
+                    self.delay.update_bandwidth();
+                    // Native global modulation reads the focus voice before rendering
+                    // this span. Local patches still read the previous oscillator sample.
+                    if !self.patch.global.is_empty() {
+                        self.voices[self.focus].sources(
+                            &mut sources,
+                            self.patch.atten,
+                            self.noise_last,
+                        );
+                    }
+                }
                 sm.advance(&target, self.smoothing);
+                self.fill_globals(&mut sources, self.lfo.last, &sm);
                 let mut global_patch = [0.0; 4];
                 if !self.patch.global.is_empty() {
-                    let mut sources = self.globals(self.lfo.last, &sm);
-                    self.voices[self.focus].sources(
-                        &mut sources,
-                        self.patch.atten,
-                        self.noise_last,
-                    );
                     for cable in &self.patch.global {
                         let slot = if cable.destination == DST_LFO_RATE {
                             0
@@ -1369,7 +1387,7 @@ impl VoiceEngine for Consort {
                     lfo_increment * f64::from(exp2_fast(global_patch[0].clamp(-8.0, 8.0))),
                     waveform,
                 );
-                let sources = self.globals(lfo, &sm);
+                sources[SRC_LFO] = lfo;
                 self.sequence.clock = self.sequence.clock.saturating_sub(1);
                 let control = FrameControl {
                     sources,
