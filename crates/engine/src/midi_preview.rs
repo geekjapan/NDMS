@@ -370,8 +370,13 @@ impl Renderer {
             return false;
         };
         let phase = previous.tempo.sample_phase();
-        if !old.reconcile_arrangement(&mut next.timeline, &mut next.player, self.position, phase)
-            || !self.continue_routing_from(previous)
+        if !old.reconcile_arrangement(
+            &mut next.timeline,
+            &mut next.player,
+            self.position,
+            phase,
+            Some,
+        ) || !self.continue_routing_from(previous)
         {
             return false;
         }

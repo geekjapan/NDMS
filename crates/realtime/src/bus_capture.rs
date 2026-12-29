@@ -8,7 +8,7 @@ use std::sync::{
     },
 };
 
-use ndms_engine::{NodeId, Renderer, SessionObserver};
+use ndms_engine::{NodeId, Renderer, SessionObserver, TrackMap};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{GraphStamp, SessionRequestId, Shared};
@@ -302,6 +302,17 @@ impl Audio {
         head.iter().chain(tail).any(Request::blocks_graph_attach)
     }
 
+    fn retire(&mut self) -> bool {
+        if self.retired.slots() <= 1 {
+            return false;
+        }
+        self.retired
+            .write_chunk_uninit(1)
+            .expect("reserved bus retirement slot")
+            .fill_from_iter(self.active.take());
+        true
+    }
+
     pub(super) fn refresh(&mut self, stamp: GraphStamp, intent: crate::Intent, playing: bool) {
         for _ in 0..QUEUE_CAPACITY {
             if self.active.is_none() {
@@ -313,14 +324,16 @@ impl Audio {
             let valid = if let Some(rolling) = &mut active.rolling {
                 // A seek and its take can arrive after this block read intent.
                 if rolling.state == RollingState::Pending
-                    && intent.render_stamp() == active.stamp
+                    && intent.keeps_take(active.stamp)
                     && intent.seek_version < rolling.seek_version
                 {
                     return;
                 }
                 let valid = rolling.state != RollingState::Rejected
                     && stamp == active.stamp
-                    && intent.render_stamp() == active.stamp
+                    // A running take ends with its graph, not with the publication of the next.
+                    && (rolling.state == RollingState::Started
+                        || intent.keeps_take(active.stamp))
                     && intent.seek_version == rolling.seek_version
                     && playing;
                 if valid && rolling.state == RollingState::Pending {
@@ -343,13 +356,47 @@ impl Audio {
                     },
                     |writer| writer.publication.open(),
                 );
-            if open || self.retired.slots() <= 1 {
+            if open || !self.retire() {
                 return;
             }
-            self.retired
-                .write_chunk_uninit(1)
-                .expect("reserved bus retirement slot")
-                .fill_from_iter(self.active.take());
+        }
+    }
+
+    /// Continue the running take on the graph that replaces its own, on the same source track.
+    /// A take armed just before that graph was published may still be queued.
+    pub(super) fn carry(&mut self, from: GraphStamp, to: GraphStamp, tracks: Option<&TrackMap>) {
+        for _ in 0..QUEUE_CAPACITY {
+            if self.active.is_none() {
+                self.active = self.pending.pop().ok();
+            }
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            let finished = match &active.writer {
+                Some(writer) => !writer.publication.open(),
+                None => active.rolling.as_ref().is_none_or(|rolling| {
+                    matches!(
+                        rolling.state,
+                        RollingState::Started | RollingState::Rejected
+                    )
+                }),
+            };
+            if !finished || !self.retire() {
+                break;
+            }
+        }
+        let Some(active) = self.active.as_mut().filter(|active| active.stamp == from) else {
+            return;
+        };
+        active.stamp = to;
+        if let Some(tracks) = tracks
+            && let Some(writer) = &mut active.writer
+            && let NodeId::Track(track) = writer.node
+        {
+            match tracks.next(track) {
+                Some(track) => writer.node = NodeId::Track(track),
+                None => writer.publication.fail(BusCaptureFault::SourceUnavailable),
+            }
         }
     }
 

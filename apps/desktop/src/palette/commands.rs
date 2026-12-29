@@ -190,7 +190,13 @@ impl Desktop {
         if self.recording.busy()
             && !matches!(
                 id,
-                Stop | Play | PlayPause | Record | Metronome | LoopRecordMode | RetryTake
+                Stop | Play
+                    | PlayPause
+                    | Record
+                    | Metronome
+                    | LoopRecordMode
+                    | RetryTake
+                    | TapTempo
             )
         {
             return Err("Finish recording before running this command.");

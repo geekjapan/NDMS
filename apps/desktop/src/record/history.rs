@@ -66,12 +66,6 @@ impl Desktop {
                 Err(error) => self.error("Could not edit project", error),
             }
         }
-        if let (Phase::Capturing(capture), Some(workspace)) =
-            (&mut self.recording.phase, &self.workspace)
-            && workspace.session.stamp() != before
-        {
-            capture.follow_history(&workspace.session);
-        }
         true
     }
 }

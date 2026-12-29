@@ -298,10 +298,23 @@ impl Playback {
     }
 
     /// Whether the callback reports playback, or `None` once this take's transport is gone.
-    /// `take` is the project revision that the take belongs to.
-    pub(crate) fn arrangement_rolling_playing(&mut self, take: Stamp) -> Option<bool> {
-        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
+    /// `edited` is the newest revision that the take continues on, by tempo or by history.
+    pub(crate) fn arrangement_rolling_playing(
+        &mut self,
+        plan: &ArrangementRolling,
+        edited: Option<ndms_realtime::GraphStamp>,
+    ) -> Option<bool> {
+        let snapshot = match edited {
+            Some(edited) => self.take_clock(plan.stamp.revision, edited),
+            None => self.arrangement_count_in_snapshot(plan.stamp),
+        }?;
         self.playing.then_some(snapshot.playing)
+    }
+
+    /// Carry the running take through every graph published from now on, starting from the graph
+    /// of this project. `None` lets the next publication end it.
+    pub(crate) fn follow_take(&mut self, session: Option<&ndms_session::ProjectSession>) {
+        self.take_tracks = session.map(super::track_order);
     }
 
     pub(crate) fn finish_arrangement_rolling(&mut self) {
@@ -399,6 +412,24 @@ impl Playback {
     pub(crate) fn play_recording_test_clock(&mut self) {
         self.output.as_mut().unwrap().control().play();
         self.playing = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn launch_test_scene(&mut self, scene: usize) {
+        let control = self.output.as_mut().unwrap().control();
+        let stamp = control.snapshot().stamp;
+        control.queue_scene(stamp, scene).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_test_graph(&mut self) {
+        self.pending = None;
+        self.setup_failed("The test graph failed.".into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_test_snapshot(&mut self) -> ndms_realtime::Snapshot {
+        self.output.as_mut().unwrap().control().snapshot()
     }
 
     #[cfg(test)]
@@ -533,18 +564,28 @@ impl Playback {
         session: &ndms_session::ProjectSession,
         first: ndms_session::Stamp,
     ) -> Option<ndms_realtime::Snapshot> {
-        let expected = super::stamp(session);
+        // A sibling's landing changes only Session gates. Its graph may still be preparing.
+        self.take_clock(first.revision, super::stamp(session))
+            .filter(|clock| clock.session_available)
+    }
+
+    /// The clock of a take that continues from revision `first` while `expected` is prepared.
+    /// The outgoing graph keeps playing if that preparation fails.
+    pub(super) fn take_clock(
+        &mut self,
+        first: u64,
+        expected: ndms_realtime::GraphStamp,
+    ) -> Option<ndms_realtime::Snapshot> {
         let output = self.output.as_mut()?;
         let clock = output.control().snapshot();
-        // A sibling's landing changes only Session gates. Its graph may still be preparing.
-        (self.graph_target == Some(expected)
-            && clock.stamp.generation == expected.generation
-            && (first.revision..=expected.revision).contains(&clock.stamp.revision)
+        (self.graph_target.is_some_and(|target| {
+            target.generation == expected.generation && target.revision <= expected.revision
+        }) && clock.stamp.generation == expected.generation
+            && (first..=expected.revision).contains(&clock.stamp.revision)
             && !clock.closed
             && !clock.faulted
             && !clock.render_faulted
-            && !output.status().needs_reconnect
-            && clock.session_available)
+            && !output.status().needs_reconnect)
             .then_some(clock)
     }
 

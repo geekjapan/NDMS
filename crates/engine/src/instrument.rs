@@ -529,6 +529,7 @@ impl MidiRender {
         player: &mut MidiPlayer,
         frame: u64,
         phase: f64,
+        track_after: impl Fn(usize) -> Option<usize>,
     ) -> bool {
         if self.seam != Seam::None && self.mode != Schedule::Session {
             // At the landing sample, the outgoing schedule still owns every
@@ -560,6 +561,7 @@ impl MidiRender {
                 &self.timeline,
                 frame..frame.saturating_add(MIX_FRAMES as u64),
                 phase,
+                track_after,
             )
     }
 
@@ -576,6 +578,7 @@ impl MidiRender {
                 &mut prepared.player,
                 frame,
                 phase,
+                Some,
             );
         if !keep_voices && prepared.preview && self.live.has_pressed_keys() {
             return false;
@@ -1164,6 +1167,36 @@ impl MidiRender {
             return false;
         }
         std::mem::swap(&mut self.player, &mut previous.player);
+        self.mode = Schedule::Session;
+        self.dispatched_stops = previous.dispatched_stops;
+        self.seam = previous.seam;
+        true
+    }
+
+    pub(crate) fn continue_session_tracks(
+        &mut self,
+        previous: &mut Self,
+        tracks: &crate::TrackMap,
+    ) -> bool {
+        if previous.mode != Schedule::Session
+            || !previous.player.rebind_session_tracks(
+                &previous.timeline,
+                &self.timeline,
+                &mut self.player,
+                |track| tracks.previous(track),
+            )
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.player, &mut previous.player);
+        std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
+        self.preview_releases.retain_mut(|event| {
+            let next = tracks.next(event.track);
+            next.map(|track| event.track = track).is_some()
+        });
+        let last = |event: &MidiEvent| event.kind == MidiEventKind::AllNotesOff;
+        self.preview_releases
+            .sort_unstable_by_key(|event| (event.track, event.channel, last(event)));
         self.mode = Schedule::Session;
         self.dispatched_stops = previous.dispatched_stops;
         self.seam = previous.seam;

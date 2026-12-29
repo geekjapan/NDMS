@@ -807,10 +807,10 @@ impl Desktop {
         let clock = transport_readouts::Clock::read(workspace, &self.playback);
         let collapsed = self.collapsed_app_menu(ctx);
         let overrides = workspace.session.automation_override_count();
-        let blocked = self.recording.busy()
-            || self.settings.is_open()
-            || self.modal.is_some()
-            || self.pending_project_save.is_some();
+        let dialog =
+            self.settings.is_open() || self.modal.is_some() || self.pending_project_save.is_some();
+        let blocked = self.recording.busy() || dialog;
+        let tempo_blocked = blocked && (dialog || !self.take_follows_tempo());
         let detail_docked = self.detail_docked();
         let available = ctx.available_rect();
         let frame = panel(worn_surface(BASE, self.settings.preview().classic), 15, 0);
@@ -823,6 +823,7 @@ impl Desktop {
             app: self,
             clock,
             blocked,
+            tempo_blocked,
             collapsed,
             overrides,
             now,
@@ -923,7 +924,7 @@ impl Desktop {
         &self,
         ui: &mut Ui,
         clock: &transport_readouts::Clock,
-        click_disabled: bool,
+        tempo_blocked: bool,
         actions: &mut Vec<Action>,
     ) {
         let ctx = &ui.ctx().clone();
@@ -953,7 +954,7 @@ impl Desktop {
         }
         well(ui, |ui| {
             ui.label(secondary(tr("Tempo")));
-            let field = ui.add_enabled_ui(!click_disabled, |ui| {
+            let field = ui.add_enabled_ui(!tempo_blocked, |ui| {
                 transport_readouts::tempo(ui, clock.bpm, stamp, language)
             });
             crate::connections::assistant_manual::outline(

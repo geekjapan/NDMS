@@ -41,6 +41,7 @@ pub(crate) enum Event {
         bpm: f64,
         initial: bool,
     },
+    ProjectTempo(crate::ProjectTempo),
     Midi {
         frame: u64,
         pickup_frames: Option<u64>,
@@ -76,6 +77,7 @@ impl Event {
             | Self::Slot { frame, .. }
             | Self::LoopMode { frame, .. }
             | Self::Tempo { frame, .. } => frame,
+            Self::ProjectTempo(change) => change.frame,
             Self::SessionWrap(wrap) => wrap.frame,
         }
     }
@@ -106,6 +108,7 @@ enum WireEvent {
         bpm: f64,
         initial: bool,
     },
+    ProjectTempo(crate::ProjectTempo),
     Midi {
         frame: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +161,7 @@ impl TryFrom<Event> for WireEvent {
                 landing: wrap.landing,
             },
             Event::LoopMode { frame, replace } => Self::LoopMode { frame, replace },
+            Event::ProjectTempo(change) => Self::ProjectTempo(change),
             Event::Tempo {
                 frame,
                 beat,
@@ -256,6 +260,8 @@ impl TryFrom<WireEvent> for Event {
             }
             WireEvent::SessionWrap { .. } => Err(RecordingError::Data("Session loop boundary")),
             WireEvent::LoopMode { frame, replace } => Ok(Self::LoopMode { frame, replace }),
+            WireEvent::ProjectTempo(change) if change.valid() => Ok(Self::ProjectTempo(change)),
+            WireEvent::ProjectTempo(_) => Err(RecordingError::Data("project tempo event")),
             WireEvent::Tempo {
                 frame,
                 beat,
@@ -433,8 +439,11 @@ pub struct Recording {
     pub(crate) explicit_take: Option<usize>,
     stats: CaptureStats,
     interrupted: bool,
+    // The project's index of every take track, once the project was edited during the take.
+    pub(crate) tracks: Option<Vec<Option<usize>>>,
 }
 
+#[derive(Clone)]
 pub struct Take {
     pub start_frame: u64,
     pub frame_count: u64,
@@ -442,6 +451,7 @@ pub struct Take {
     pub(crate) capture_start: u64,
 }
 
+#[derive(Clone)]
 pub struct AudioTake {
     pub track: usize,
     pub path: PathBuf,
@@ -476,6 +486,78 @@ impl Recording {
         }
         self.explicit_take = Some(index);
         Ok(())
+    }
+
+    /// Land on a project whose tracks changed during the take. `tracks` holds the current
+    /// index of every track of the take, or nothing for a deleted track.
+    pub fn follow_tracks(&mut self, tracks: Vec<Option<usize>>) {
+        self.tracks = Some(tracks);
+    }
+
+    /// The same material in the project's track order, without the lanes of deleted tracks.
+    pub(crate) fn on_project_tracks(&self) -> Option<Self> {
+        let tracks = self.tracks.as_ref()?;
+        let place = |track: usize| tracks.get(track).copied().flatten();
+        let lanes = self
+            .config
+            .audio
+            .iter()
+            .map(|route| place(route.track))
+            .collect::<Vec<_>>();
+        let mut config = self.config.clone();
+        config.audio = (config.audio.into_iter().zip(&lanes))
+            .filter_map(|(route, &track)| track.map(|track| crate::AudioRoute { track, ..route }))
+            .collect();
+        config.midi = (config.midi.into_iter())
+            .filter_map(|route| place(route.track).map(|track| crate::MidiRoute { track, ..route }))
+            .collect();
+        let takes = (self.takes.iter().cloned())
+            .map(|mut take| {
+                take.audio = (take.audio.into_iter().zip(&lanes))
+                    .filter_map(|(audio, &track)| track.map(|track| AudioTake { track, ..audio }))
+                    .collect();
+                take
+            })
+            .collect();
+        let events = (self.events.iter())
+            .filter_map(|&event| match event {
+                Event::Midi {
+                    frame,
+                    pickup_frames,
+                    event,
+                } => place(event.track).map(|track| Event::Midi {
+                    frame,
+                    pickup_frames,
+                    event: MidiEvent { track, ..event },
+                }),
+                Event::Slot {
+                    frame,
+                    track,
+                    scene,
+                    capture,
+                } => place(track).map(|track| Event::Slot {
+                    frame,
+                    track,
+                    scene,
+                    capture,
+                }),
+                event => Some(event),
+            })
+            .collect();
+        Some(Self {
+            config,
+            events,
+            takes,
+            manual_bpm: self.manual_bpm,
+            parameters: None,
+            parameter_recovery_issue: None,
+            directory: self.directory.clone(),
+            assets: self.assets.clone(),
+            explicit_take: self.explicit_take,
+            stats: self.stats,
+            interrupted: self.interrupted,
+            tracks: None,
+        })
     }
 
     /// Discards the most recent pass from this candidate, retaining recovery files.
@@ -637,7 +719,10 @@ impl Spool {
                         && (event.frame() >= bounds.start
                             || matches!(
                                 event,
-                                Event::Slot { .. } | Event::Tempo { .. } | Event::SessionWrap(_)
+                                Event::Slot { .. }
+                                    | Event::Tempo { .. }
+                                    | Event::ProjectTempo(_)
+                                    | Event::SessionWrap(_)
                             ))
                 }) {
                     if !previews.is_empty()
@@ -834,7 +919,11 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         }
     }
     let end = config.end(stop.map_or(observed, |stop| stop.frame));
-    events.retain(|event| event.frame() < end);
+    // A tempo edited but not played before the stop still moves the finished take.
+    events.retain(|event| match event {
+        Event::ProjectTempo(change) => change.frame <= end,
+        event => event.frame() < end,
+    });
     if begin == end
         || config.audio.is_empty()
             && parameters
@@ -846,9 +935,10 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
                     !session_lost && manual_bpm.is_none() && !initial && *frame >= begin
                 }
                 Event::Slot { scene, .. } => scene.is_some(),
-                Event::LoopMode { .. } | Event::CountInComplete { .. } | Event::SessionWrap(_) => {
-                    false
-                }
+                Event::LoopMode { .. }
+                | Event::CountInComplete { .. }
+                | Event::ProjectTempo(_)
+                | Event::SessionWrap(_) => false,
             })
     {
         return Ok(Recording {
@@ -863,6 +953,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             explicit_take: None,
             stats,
             interrupted: partial,
+            tracks: None,
         });
     }
 
@@ -935,6 +1026,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         explicit_take: None,
         stats,
         interrupted: partial,
+        tracks: None,
     })
 }
 

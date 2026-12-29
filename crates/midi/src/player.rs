@@ -63,6 +63,15 @@ impl FollowClock {
         }
     }
 
+    /// Count the cycles that passed while the follow action was bypassed.
+    fn resume(&mut self, before: SlotRules, after: &crate::Slot, beat: f64) {
+        if before.bypass && !after.rules.bypass {
+            let interval = follow_length(after);
+            let elapsed = (beat - self.start).max(0.);
+            self.base = (elapsed / interval).floor() * interval;
+        }
+    }
+
     fn due(self, slot: &crate::Slot, enabled: bool) -> f64 {
         let rules = slot.rules;
         if enabled && !rules.bypass && (rules.follow_a != 0 || rules.follow_b != 0) {
@@ -446,6 +455,7 @@ impl MidiPlayer {
         swap(&mut clip.notes, &mut edit.notes);
         swap(&mut clip.max_shift_ms, &mut edit.max_shift_ms);
         swap(&mut clip.tail, &mut edit.tail);
+        swap(&mut row.slots[index].voices, &mut edit.voices);
         swap(&mut row.channels, &mut edit.channels);
         true
     }
@@ -542,11 +552,7 @@ impl MidiPlayer {
                     self.edited_channels[track] |= old.tracks[track].channels;
                     self.chase[track] = true;
                 }
-                if before.rules.bypass && !after.rules.bypass {
-                    let interval = follow_length(after);
-                    let elapsed = (beat - follow.start).max(0.);
-                    follow.base = (elapsed / interval).floor() * interval;
-                }
+                follow.resume(before.rules, after, beat);
                 *index = new_index;
             }
             if let Some(launch) = &mut self.launches[track] {
@@ -567,30 +573,7 @@ impl MidiPlayer {
                 }
             }
         }
-        for launch in [&mut self.pending_scene, &mut self.scene_follow]
-            .into_iter()
-            .flatten()
-        {
-            launch.scene = scene_after(launch.scene);
-        }
-        if let Some(boundary) = &mut self.pending_scene_clock {
-            boundary.launch.scene = scene_after(boundary.launch.scene);
-        }
-        if let Some(change) = &mut self.scene_clock_change {
-            change.scene = scene_after(change.scene);
-        }
-        if let Some(active) = &mut self.active_scene {
-            let previous = old.scenes[active.scene].follow;
-            active.scene = scene_after(active.scene);
-            if old.follow != next.follow
-                || old.quant != next.quant
-                || previous != next.scenes[active.scene].follow
-            {
-                self.scene_follow = active.follow(next, beat);
-            }
-        }
-        self.scene_count = next.scenes.len();
-        self.refresh_pending_scene();
+        self.rebind_scenes(old, next, beat, |scene| Some(scene_after(scene)));
         if old.sample_rate != next.sample_rate {
             // Slot starts and pending launches are in beats. Only the clock and seam use frames.
             let beat = self.beat();
@@ -605,6 +588,169 @@ impl MidiPlayer {
         }
         self.articulation
             .adopt_prepared_storage(&mut replacement.articulation);
+        self.quant = next.quant;
+        self.timeline_identity = next.identity;
+        true
+    }
+
+    fn rebind_scenes(
+        &mut self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        beat: f64,
+        scene_after: impl Fn(usize) -> Option<usize>,
+    ) {
+        fn rebind<T>(
+            request: &mut Option<T>,
+            scene: impl Fn(&mut T) -> &mut usize,
+            scene_after: impl Fn(usize) -> Option<usize>,
+        ) {
+            if let Some(value) = request {
+                let scene = scene(value);
+                match scene_after(*scene) {
+                    Some(after) => *scene = after,
+                    None => *request = None,
+                }
+            }
+        }
+        let playing = self.active_scene.map(|active| old.scenes[active.scene]);
+        rebind(
+            &mut self.pending_scene,
+            |launch| &mut launch.scene,
+            &scene_after,
+        );
+        rebind(
+            &mut self.scene_follow,
+            |launch| &mut launch.scene,
+            &scene_after,
+        );
+        rebind(
+            &mut self.pending_scene_clock,
+            |boundary| &mut boundary.launch.scene,
+            &scene_after,
+        );
+        rebind(
+            &mut self.scene_clock_change,
+            |change| &mut change.scene,
+            &scene_after,
+        );
+        rebind(
+            &mut self.active_scene,
+            |launch| &mut launch.scene,
+            &scene_after,
+        );
+        match (self.active_scene, playing) {
+            (Some(active), Some(previous))
+                if old.follow != next.follow
+                    || old.quant != next.quant
+                    || previous.follow != next.scenes[active.scene].follow =>
+            {
+                self.scene_follow = active.follow(next, beat);
+            }
+            (None, Some(_)) => self.scene_follow = None,
+            _ => {}
+        }
+        self.scene_count = next.scenes.len();
+        self.refresh_pending_scene();
+    }
+
+    /// Keep the Session running on a timeline whose tracks were added, deleted or moved, or whose
+    /// slots were edited, at the same tempo and with the same scene rows. Nota ea4778c2 keeps a
+    /// slot player with its track in every graph (EngineLifecycle.cpp:170).
+    ///
+    /// `previous_track` gives the index in `old` for a track of `next`, or `None` for a new track.
+    /// A track releases its voices and starts the current notes again if those notes or their IDs
+    /// changed. All other voices may continue. `chase_track` restarts them where they do not.
+    pub fn rebind_session_tracks(
+        &mut self,
+        old: &MidiTimeline,
+        next: &MidiTimeline,
+        replacement: &mut Self,
+        previous_track: impl Fn(usize) -> Option<usize>,
+    ) -> bool {
+        use std::mem::swap;
+
+        if self.timeline_identity != old.identity
+            || replacement.timeline_identity != next.identity
+            || self.audio_enabled != replacement.audio_enabled
+            || self.sample_rate != next.sample_rate
+        {
+            return false;
+        }
+        let beat = self.beat();
+        let idle = if self.arrangement_running {
+            Source::Arrangement
+        } else {
+            Source::Silence
+        };
+        for (track, row) in next.tracks.iter().enumerate() {
+            let Some(from) = previous_track(track) else {
+                replacement.sources[track] = idle;
+                replacement.chase[track] = true;
+                continue;
+            };
+            let before = &old.tracks[from];
+            let slot_after = |slot: usize| slot_index(row, before.slots[slot].scene);
+            let mut same_voices = true;
+            replacement.sources[track] = match self.sources[from] {
+                Source::Slot {
+                    index,
+                    start,
+                    launched,
+                    mut follow,
+                    gain,
+                } => match slot_after(index) {
+                    Some(after) => {
+                        same_voices = before.slots[index].voices == row.slots[after].voices;
+                        follow.resume(before.slots[index].rules, &row.slots[after], beat);
+                        Source::Slot {
+                            index: after,
+                            start,
+                            launched,
+                            follow,
+                            gain,
+                        }
+                    }
+                    None => {
+                        same_voices = false;
+                        idle
+                    }
+                },
+                Source::Arrangement => {
+                    same_voices = before.arrangement_voices == row.arrangement_voices;
+                    Source::Arrangement
+                }
+                Source::Silence => Source::Silence,
+            };
+            replacement.launches[track] = self.launches[from].and_then(|mut launch| {
+                if let Some(slot) = launch.slot {
+                    launch.slot = Some(slot_after(slot)?);
+                }
+                Some(launch)
+            });
+            replacement.repeats[track] = self.repeats[from].and_then(|repeat| {
+                Some(Repetition {
+                    slot: slot_after(repeat.slot)?,
+                    ..repeat
+                })
+            });
+            replacement.return_tracks[track] = self.return_tracks[from];
+            replacement.chase[track] = self.chase[from] || !same_voices;
+            replacement.edited_channels[track] =
+                self.edited_channels[from] | if same_voices { 0 } else { before.channels };
+        }
+        swap(&mut self.sources, &mut replacement.sources);
+        swap(&mut self.launches, &mut replacement.launches);
+        swap(&mut self.repeats, &mut replacement.repeats);
+        swap(&mut self.return_tracks, &mut replacement.return_tracks);
+        swap(&mut self.chase, &mut replacement.chase);
+        swap(&mut self.edited_channels, &mut replacement.edited_channels);
+        // Its capacity depends on the number of tracks.
+        swap(&mut self.changes, &mut replacement.changes);
+        self.articulation
+            .move_tracks(&mut replacement.articulation, self.position, previous_track);
+        let scenes = next.scenes.len();
+        self.rebind_scenes(old, next, beat, |scene| (scene < scenes).then_some(scene));
         self.quant = next.quant;
         self.timeline_identity = next.identity;
         true
