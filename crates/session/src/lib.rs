@@ -286,6 +286,7 @@ pub struct ProjectSession {
     piano_folds: HashMap<TrackId, bool>,
     manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
+    velocity_wheel: Option<(Stamp, Stamp)>,
 }
 
 #[derive(Clone, Debug)]
@@ -501,6 +502,7 @@ impl ProjectSession {
             piano_folds: HashMap::new(),
             manual_automation: Default::default(),
             last_controller_edit: None,
+            velocity_wheel: None,
         }
     }
 
@@ -1189,7 +1191,26 @@ impl ProjectSession {
             return Ok(self.stamp);
         }
         let preview = self.preview(expected, commands)?;
-        self.commit_preview(preview)
+        let edits = match commands {
+            [Command::EditSessionClip { edits, .. }] => edits.as_slice(),
+            edits => edits,
+        };
+        let [Command::WheelNoteVelocity { start, .. }] = edits else {
+            return self.commit_preview(preview);
+        };
+        let continuing = self.velocity_wheel == Some((*start, expected));
+        let stamp = self.commit_preview_with_history(preview, continuing)?;
+        if stamp != expected {
+            self.velocity_wheel = Some((*start, stamp));
+            if continuing
+                && let Some(History::Snapshot(before)) = self.undo.back()
+                && self.document().manifest() == before.document.manifest()
+            {
+                self.undo.pop_back();
+                self.velocity_wheel = None;
+            }
+        }
+        Ok(stamp)
     }
 
     fn materialize_note_history(&mut self) -> Result<(), SessionError> {
