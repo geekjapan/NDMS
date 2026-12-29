@@ -1498,3 +1498,65 @@ fn mosaic_locate_soundfont_requires_a_confirmed_selection_and_keeps_the_map() {
         silent
     );
 }
+
+#[test]
+fn mosaic_portable_imports_do_not_follow_moved_sources_or_replace_a_lost_copy() {
+    use std::fs;
+
+    for ext in ["sf2", "sfz"] {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let source = dir.join(format!("Test.{ext}"));
+        let wav = dir.join("selected.wav");
+        let inputs = if ext == "sf2" {
+            fs::write(&source, synthetic_sf2()).unwrap();
+            vec![source.clone()]
+        } else {
+            fs::write(&source, "<region> sample=selected.wav key=60").unwrap();
+            synthetic_wav(&wav);
+            vec![source.clone(), wav.clone()]
+        };
+        let mut h = Harness::new();
+        h.import(inputs);
+        h.wait_for("Replace program");
+        h.click_edit("Replace program");
+        let pcm = rendered_pcm(h.session.document());
+        assert!(pcm.iter().flatten().any(|s| s.abs() > 0.001));
+        let bundle = dir.join("Portable.nota");
+        ndms_storage::save_as(h.session.document(), &bundle).unwrap();
+        let moved = dir.join(format!("Moved.{ext}"));
+        fs::rename(&source, &moved).unwrap();
+        fs::write(&source, b"replacement").unwrap();
+        let reopened = ProjectDocument::open(&bundle).unwrap();
+        let sample = &reopened.manifest()["tracks"][0]["instrument"]["mosaicSamples"][0]["sample"];
+        let copy = reopened.resolve_sample(sample.as_str().unwrap()).unwrap();
+        assert_eq!(rendered_pcm(&reopened), pcm);
+        fs::remove_file(&copy).unwrap();
+
+        let doc = ProjectDocument::open(&bundle).unwrap();
+        let mut h = Harness::with_session(ProjectSession::new(doc));
+        let silent = rendered_pcm(h.session.document());
+        assert!(silent.iter().flatten().all(|&v| v == 0.));
+        let stamp = h.session.stamp();
+        h.wait_for("Sample unavailable");
+        h.import(if ext == "sf2" {
+            vec![moved]
+        } else {
+            vec![moved, wav]
+        });
+        h.wait_for("Replace program");
+        assert_eq!(h.session.stamp(), stamp);
+        assert_eq!(rendered_pcm(h.session.document()), silent);
+        h.click_edit("Replace program");
+        assert_eq!(rendered_pcm(h.session.document()), pcm);
+        h.session.undo(h.session.stamp()).unwrap();
+        assert_eq!(rendered_pcm(h.session.document()), silent);
+        h.session.redo(h.session.stamp()).unwrap();
+        let recovered = dir.join("Recovered.nota");
+        ndms_storage::save_as(h.session.document(), &recovered).unwrap();
+        assert_eq!(
+            rendered_pcm(&ProjectDocument::open(&recovered).unwrap()),
+            pcm
+        );
+    }
+}
