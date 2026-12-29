@@ -9,7 +9,7 @@ use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::{
     Card, Chain, kind,
-    parameters::{Parameter, instrument_control},
+    parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
 
@@ -116,6 +116,10 @@ fn show_inner(
             if let Some((chain, _, _)) = target {
                 instrument_control(ui, &response, card, chain, filter.cutoff.0);
             }
+            let typed = matches!(
+                registration.slug,
+                "synth" | "volt" | "aurora" | "bass" | "operator" | "mosaic"
+            );
             let capture = response.id.with("stamp");
             if (response.is_pointer_button_down_on() || response.clicked())
                 && ui.input(|input| input.pointer.primary_pressed())
@@ -128,11 +132,28 @@ fn show_inner(
             let stored = ui.data(|data| data.get_temp::<Stamp>(capture));
             let primary = egui::PointerButton::Primary;
             let committed = response.drag_stopped_by(primary) || response.clicked();
-            let active = stored == Some(stamp) && (response.dragged_by(primary) || committed);
+            let active = stored == Some(stamp)
+                && (response.dragged_by(primary) || committed)
+                && !(typed
+                    && (graph_entry::option_clicked(ui, &response)
+                        || response.double_clicked_by(primary)));
             if active && let Some(at) = response.interact_pointer_pos() {
                 let x = f64::from(((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
                 let y = f64::from(((plot.bottom() - at.y) / plot.height()).clamp(0.0, 1.0));
                 for ((index, value), next) in [(filter.cutoff, x), (filter.resonance, y)] {
+                    if typed && (response.dragged_by(primary) || response.drag_stopped_by(primary))
+                    {
+                        crate::record::parameters::touch(
+                            ui.ctx(),
+                            stamp,
+                            Command::SetDeviceParameter {
+                                device: card.id,
+                                index,
+                                value: next,
+                            },
+                            committed,
+                        );
+                    }
                     if committed && (value - next).abs() > f64::from(f32::EPSILON) {
                         commands.push(Command::SetDeviceParameter {
                             device: card.id,
@@ -152,6 +173,36 @@ fn show_inner(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             draw(ui, plot, &filter, hover, spectrum);
+            if typed {
+                let cutoff = Quantity::Log(filter.hz(0.), filter.hz(1.), "Hz", 0);
+                let reso = if registration.slug == "synth" {
+                    Quantity::Linear(0., 1., "", 2)
+                } else {
+                    Quantity::Linear(0., 100., "%", 0)
+                };
+                let changed = graph_entry::instrument_pad(
+                    ui,
+                    &response,
+                    stamp,
+                    registration.parameters,
+                    [
+                        ("Cutoff", filter.cutoff, cutoff),
+                        ("Reso", filter.resonance, reso),
+                    ],
+                    |index, value| {
+                        commands.push(Command::SetDeviceParameter {
+                            device: card.id,
+                            index,
+                            value,
+                        })
+                    },
+                );
+                if let Some(owner) = changed
+                    && response.is_pointer_button_down_on()
+                {
+                    ui.data_mut(|data| data.insert_temp(capture, owner));
+                }
+            }
         });
     });
 }

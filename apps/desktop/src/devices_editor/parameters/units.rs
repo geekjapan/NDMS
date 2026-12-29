@@ -74,7 +74,11 @@ impl Quantity {
             }
             Self::Division => return BEATS[(12. * raw).round() as usize].to_owned(),
         };
-        let space = if matches!(unit, "%" | "°") { "" } else { " " };
+        let space = if matches!(unit, "" | "%" | "°") {
+            ""
+        } else {
+            " "
+        };
         let places = if matches!(unit, "st" | "Hz") && value.fract().abs() < 1e-5 {
             0
         } else {

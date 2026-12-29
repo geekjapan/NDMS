@@ -103,7 +103,7 @@ pub(super) fn plot(output: &FullOutput) -> Rect {
         .expect("effect graph")
 }
 
-pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
+pub(in crate::devices_editor) fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
         pressed,
@@ -112,7 +112,7 @@ pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
-pub(super) fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
+pub(in crate::devices_editor) fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
     [true, false]
         .into_iter()
         .map(|pressed| Event::Key {
@@ -125,7 +125,7 @@ pub(super) fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
         .collect()
 }
 
-pub(super) fn click(
+pub(in crate::devices_editor) fn click(
     pos: egui::Pos2,
     button: egui::PointerButton,
     modifiers: egui::Modifiers,

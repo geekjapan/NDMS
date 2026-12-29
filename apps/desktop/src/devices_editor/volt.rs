@@ -235,7 +235,11 @@ impl Controls<'_> {
         let Some((index, original)) = self.parameter(id) else {
             return;
         };
-        let width = if caption.is_empty() { 38.0 } else { 46.0 };
+        let width = match scale {
+            Scale::Exponential(_, _, "Hz") => 70.,
+            _ if caption.is_empty() => 38.,
+            _ => 46.,
+        };
         cell(ui, width, |ui| {
             ui.push_id(id, |ui| {
                 let key = ui.id().with("value");

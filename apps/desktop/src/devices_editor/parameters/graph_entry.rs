@@ -201,3 +201,53 @@ pub(in crate::devices_editor) fn show(
     }
     changed.then_some(owner)
 }
+
+/// A two-axis pad has a single handle. Reset both axes, but type one at a time.
+pub(in crate::devices_editor) fn instrument_pad(
+    ui: &mut Ui,
+    response: &Response,
+    stamp: Stamp,
+    definitions: &[ndms_instruments::Parameter],
+    axes: [(&'static str, (usize, f64), super::units::Quantity); 2],
+    mut set: impl FnMut(usize, f64),
+) -> Option<Stamp> {
+    let fields = axes.map(|(label, (_, raw), unit)| Field {
+        label,
+        center: response.rect.center_top() + egui::vec2(0., 14.),
+        initial: unit.format(raw),
+    });
+    let reset = |set: &mut dyn FnMut(usize, f64)| {
+        for (_, (index, current), _) in axes {
+            let default = definitions[index].default;
+            if current as f32 != default {
+                set(index, f64::from(default));
+            }
+        }
+    };
+    if response.double_clicked_by(PointerButton::Primary) && !option_clicked(ui, response) {
+        reset(&mut set);
+    }
+    show(
+        ui,
+        response,
+        stamp,
+        response.rect,
+        &fields,
+        Some(0),
+        |slot, edit| {
+            let (_, (index, current), unit) = axes[slot];
+            match edit {
+                Edit::Reset => reset(&mut set),
+                Edit::Type(text) => {
+                    if let Some(value) = unit.parse(text)
+                        && current as f32 != value as f32
+                    {
+                        set(index, value);
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+    )
+}

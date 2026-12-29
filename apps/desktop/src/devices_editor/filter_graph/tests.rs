@@ -213,3 +213,209 @@ fn filter_graph_card_drags_cutoff_and_resonance_with_one_undo() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(*session.document().manifest(), original);
 }
+
+fn open_volt(ctx: &egui::Context, editor: &mut DeviceEditor, song: &ProjectSession) -> Rect {
+    let track = song.track_id(0).unwrap();
+    for label in [device_name("volt").as_str(), "Filter"] {
+        let shapes = editor::frame(ctx, editor, song, track, None).0;
+        let at = editor::text_position(&shapes, label);
+        editor::frame(ctx, editor, song, track, Some(at));
+    }
+    editor::frame(ctx, editor, song, track, None)
+        .0
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == WELL && (r.rect.height() - HEIGHT).abs() < 0.1 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn volt_session() -> ProjectSession {
+    let mut song = ProjectSession::new(ProjectDocument::new());
+    song.apply(song.stamp(), &[Command::CreateInstrumentTrack { kind: 6 }])
+        .unwrap();
+    song
+}
+
+#[test]
+fn f2014_filter_pad_types_each_axis_and_cancels_without_moving_the_other() {
+    use crate::devices_editor::effect_panel::tests::{click, key};
+    use egui::Key;
+    let ctx = editor::test_context();
+    let mut editor = DeviceEditor::default();
+    let mut song = volt_session();
+    let before = song.document().manifest().clone();
+    let at = open_volt(&ctx, &mut editor, &song).center();
+    let track = song.track_id(0).unwrap();
+    let mut draw = |song: &ProjectSession, events| {
+        editor::frame_with_events(&ctx, &mut editor, song, track, events)
+    };
+    let open = || click(at, PointerButton::Primary, Modifiers::ALT);
+    assert!(draw(&song, open()).1.is_empty());
+    for (index, text, expected, modifiers) in [
+        (16, "1.2 kHz", 60f64.log(900.), Modifiers::NONE),
+        (17, "73%", 0.73, Modifiers::SHIFT),
+    ] {
+        draw(&song, vec![]);
+        assert!(ctx.wants_keyboard_input());
+        assert!(draw(&song, vec![Event::Text(text.into())]).1.is_empty());
+        let edits = draw(&song, key(Key::Tab, modifiers)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index:i,value,..}] if *i==index && (*value-expected).abs()<1e-6),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    let (focused, _) = draw(&song, vec![]);
+    editor::text_position(&focused, "1.20 kHz");
+    draw(&song, vec![Event::Text("17 kHz".into())]);
+    assert!(draw(&song, key(Key::Escape, Modifiers::NONE)).1.is_empty());
+    draw(&song, vec![]);
+    assert!(!ctx.wants_keyboard_input());
+    let edited = song.document().manifest().clone();
+    for _ in 0..2 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &before);
+    for _ in 0..2 {
+        song.redo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &edited);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filter.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    let reloaded = ProjectDocument::open(&path).unwrap();
+    let values = ndms_instruments::read_parameter_values(
+        &reloaded,
+        &reloaded.manifest()["tracks"][0]["instrument"],
+    )
+    .unwrap();
+    assert!((values[16] - 60f32.log(900.)).abs() < 1e-6);
+    assert!((values[17] - 0.73).abs() < 1e-6);
+}
+
+#[test]
+fn f2014_filter_pad_records_drag_and_typed_cutoff_as_separate_undo_steps() {
+    use crate::devices_editor::effect_panel::tests::{button, click, key};
+    use crate::{Action, Desktop, Workspace};
+    let ctx = editor::test_context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(
+        volt_session().document().clone(),
+        &ctx,
+        false,
+    ));
+    let mut editor = DeviceEditor::default();
+    let song = &app.workspace.as_ref().unwrap().session;
+    let track = song.track_id(0).unwrap();
+    let before = song.document().manifest().clone();
+    let plot = open_volt(&ctx, &mut editor, song);
+    let resonance = filter("volt", 0, &[]).resonance.1 as f32;
+    let pos = |x| {
+        egui::pos2(
+            plot.left() + x * plot.width(),
+            plot.bottom() - resonance * plot.height(),
+        )
+    };
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    let mut render = |app: &mut Desktop, beat, events| {
+        app.playback.beat = beat;
+        app.publish_graph_recording(&ctx);
+        let song = &app.workspace.as_ref().unwrap().session;
+        let stamp = song.stamp();
+        let edits = editor::frame_with_events(&ctx, &mut editor, song, track, events).1;
+        app.record_parameter_drags(&ctx);
+        if !edits.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, edits), &ctx);
+        }
+        app.finish_parameter_pointer(&ctx);
+    };
+    render(
+        &mut app,
+        1.,
+        vec![Event::PointerMoved(pos(0.1)), button(pos(0.1), true)],
+    );
+    render(&mut app, 2., vec![Event::PointerMoved(pos(0.3))]);
+    render(&mut app, 3., vec![Event::PointerMoved(pos(0.6))]);
+    render(&mut app, 4., vec![button(pos(0.6), false)]);
+    let after_drag = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    let lane = &after_drag["tracks"][0]["automation"][0];
+    assert_eq!(lane["pluginParamId"], "fil1freq", "{lane}");
+    for (beat, value) in [(2., 0.3), (3., 0.6)] {
+        assert!(
+            lane["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["beat"] == beat && (p["value"].as_f64().unwrap() - value).abs() < 1e-5),
+            "{lane}"
+        );
+    }
+    render(
+        &mut app,
+        5.,
+        click(pos(0.7), PointerButton::Primary, Modifiers::ALT),
+    );
+    render(&mut app, 5., vec![]);
+    render(&mut app, 6., vec![Event::Text("600 Hz".into())]);
+    render(&mut app, 6., key(egui::Key::Enter, Modifiers::NONE));
+    let edited = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    let points = &edited["tracks"][0]["automation"][0]["points"];
+    assert!(
+        points
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["beat"] == 6.0 && (p["value"].as_f64().unwrap() - 0.5).abs() < 1e-5),
+        "{points}"
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        *app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        after_drag
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        *app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        before
+    );
+    app.dispatch(Action::Redo, &ctx);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(
+        *app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        edited
+    );
+}

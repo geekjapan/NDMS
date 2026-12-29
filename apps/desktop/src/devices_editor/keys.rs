@@ -7,7 +7,10 @@ use eframe::egui::{
 };
 use ndms_session::{Command, Stamp};
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    parameters::{Parameter, graph_entry, record_touch, units::Quantity},
+};
 use crate::{mixer, theme};
 
 pub(super) const KIND: i32 = 16;
@@ -149,6 +152,8 @@ pub(super) fn show(
         let drag = ui.data(|data| data.get_temp::<Drag>(id));
         let active = available
             && !cancelled
+            && !graph_entry::option_clicked(ui, &response)
+            && !response.double_clicked_by(primary)
             && (held || released)
             && (pressed
                 || drag.is_some_and(|drag| {
@@ -163,13 +168,14 @@ pub(super) fn show(
                 fraction(point.x, plot.left(), plot.width()),
                 fraction(point.y, plot.top(), plot.height()),
             ];
-            if released {
-                for ((index, current), value) in
-                    [(sym, symmetry), (dist, distance)].into_iter().zip(next)
-                {
-                    if (current - value).abs() > f64::from(f32::EPSILON) {
-                        edit(index, value);
-                    }
+            for ((index, current), value) in
+                [(sym, symmetry), (dist, distance)].into_iter().zip(next)
+            {
+                if response.dragged_by(primary) || response.drag_stopped_by(primary) {
+                    record_touch(ui, card, chain, index, Some((value, released)));
+                }
+                if released && (current - value).abs() > f64::from(f32::EPSILON) {
+                    edit(index, value);
                 }
             }
             values = next;
@@ -192,6 +198,25 @@ pub(super) fn show(
             let pickup = Pickup::new(model, values);
             let harmonics = (!compact).then(|| pickup.harmonics());
             draw_curve(ui, bounds, plot, pickup, harmonics, active);
+            graph_entry::instrument_pad(
+                ui,
+                &response,
+                stamp,
+                registration.parameters,
+                [
+                    (
+                        "Pickup symmetry",
+                        (sym, symmetry),
+                        Quantity::Linear(-100., 100., "%", 0),
+                    ),
+                    (
+                        "Pickup distance",
+                        (dist, distance),
+                        Quantity::Linear(0., 100., "%", 0),
+                    ),
+                ],
+                &mut edit,
+            );
             let [symmetry, distance] = values;
             ui.label(theme::secondary(format!(
                 "Sym {:+.0}% · Dist {:.0}%",

@@ -33,7 +33,7 @@ mod shifter;
 pub(super) mod shutter;
 mod strata;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod utility;
 mod valve;
 mod vintage;
