@@ -280,3 +280,68 @@ fn f2154_session_selection_yields_to_focus_outside_the_grid() {
         ))]
     ));
 }
+
+// MainWindow.Palette.cs 225-233: a track is selected where the user is, and Master shows its
+// devices. The words that find them come from PaletteProviders.cs 41-66.
+#[test]
+fn f1880_picking_a_track_keeps_the_session_view_and_master_opens_its_devices() {
+    let ctx = Context::default();
+    let mut app = grid(&ctx);
+    app.show_mixer = false;
+    app.devices_detail_visible = false;
+    let session = &app.workspace.as_ref().unwrap().session;
+    let [second, bus] = [1, 2].map(|index| session.track_id(index));
+    for (query, row, track) in [
+        ("@second", "Second   ·   Audio", second),
+        ("@aux", "Reverb   ·   Return", bus),
+        ("@bus", "Reverb   ·   Return", bus),
+        ("@send", "Reverb   ·   Return", bus),
+        ("@output", "Master   ·   Track", None),
+        ("@main", "Master   ·   Track", None),
+    ] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(query.into())]);
+        node(&nodes, row);
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(actions.len(), 1, "{query}");
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        let workspace = app.workspace.as_ref().unwrap();
+        assert_eq!(workspace.selected_track(), track, "{query}");
+        assert_eq!(workspace.arrangement.master_selected, track.is_none());
+        assert_eq!(app.devices_detail_visible, track.is_none(), "{query}");
+        assert!(app.view == View::Session, "{query}");
+        assert!(!app.show_mixer, "{query}");
+    }
+}
+
+// PaletteTargets.cs 97.
+#[test]
+fn f1880_an_empty_search_in_the_arrangement_suggests_freezing_the_track() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    let palette = app.palette.as_ref().unwrap();
+    let group = |id| {
+        let command = super::super::PaletteCommand::Standard(id);
+        let item = super::super::ResultItem::Command {
+            command,
+            name: "",
+            category: "",
+            aliases: "",
+            enabled: true,
+            disabled_reason: None,
+            shortcut: String::new(),
+        };
+        let key = item.usage_key(palette.generation);
+        palette.initial_group(&item, key.as_ref(), &Default::default())
+    };
+    use crate::settings::Shortcut::*;
+    for (index, id) in [EditDuplicate, EditSplit, Consolidate, FreezeTrack]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(group(id) == Some(super::super::search::Group::Suggested(index)));
+    }
+}

@@ -63,7 +63,7 @@ impl Palette {
         let priority = match self.suggestions {
             Session => &[LaunchScene, StopAll, InsertScene][..],
             Piano => &[RollQuantize, RollOctaveUp, RollOctaveDown][..],
-            Arrangement => &[EditDuplicate, EditSplit, Consolidate][..],
+            Arrangement => &[EditDuplicate, EditSplit, Consolidate, FreezeTrack][..],
             NoTrack => &[NewInstrument, NewAudio][..],
             _ => &[],
         };

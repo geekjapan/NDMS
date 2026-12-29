@@ -355,7 +355,17 @@ impl ResultItem<'_> {
             Self::Transform {
                 name, description, ..
             } => (name, description, "Piano roll · Transform"),
-            Self::Track { name, kind, .. } => (name, "Track", kind),
+            // Search words from PaletteProviders.cs 41-66.
+            Self::Track { id, name, kind } => {
+                let words = match *kind {
+                    _ if id.is_none() => "Track master main output",
+                    "Return" => "Track return send bus aux",
+                    "Group" => "Track group folder",
+                    "MIDI" => "Track midi instrument",
+                    _ => "Track audio",
+                };
+                (name, words, kind)
+            }
             Self::Node { kind, .. } => {
                 let (name, aliases) = MODULAR_NODES[usize::from(*kind)];
                 (name, aliases, "Modular")
@@ -939,22 +949,16 @@ impl Desktop {
             return;
         }
         if let Some(track) = track {
-            let Some(row) = workspace.song.track(track) else {
+            if workspace.song.track(track).is_none() {
                 return;
-            };
-            let is_return = row.kind == "Return";
+            }
             workspace.arrangement.select_added_track(track);
-            if self.view == crate::View::Session {
-                self.view = crate::View::Arrangement;
-            }
-            if devices {
-                self.show_devices_detail();
-            } else if is_return {
-                self.show_mixer = true;
-            }
         } else {
             workspace.arrangement.select_master();
-            self.show_mixer = true;
+        }
+        // The view stays, and Master always opens its devices (MainWindow.Palette.cs 225-233).
+        if devices || track.is_none() {
+            self.show_devices_detail();
         }
         self.palette_usage
             .record(UsageKey::Track(generation, track), true);
