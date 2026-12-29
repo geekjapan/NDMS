@@ -435,3 +435,70 @@ mod tests {
         assert_eq!(before.resized_session_slot(&session), None);
     }
 }
+
+#[test]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+fn controller_assignment_undo_redo_keep_the_live_renderer() {
+    use crate::{Action, Desktop};
+    use ndms_session::{Command, ControllerOverride, ControllerTarget};
+    use std::time::{Duration, Instant};
+    let ctx = eframe::egui::Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39, "tracks": [{"type": 0, "name": "Input"}]
+            }))
+            .unwrap(),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let tempo = session.playback_tempo().unwrap();
+    app.playback
+        .prepare_test_output(&ctx, session, Some(0.0))
+        .unwrap();
+    let tick = |app: &mut Desktop| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        app.playback.tick(
+            &ctx,
+            session,
+            &tempo,
+            128.0,
+            super::RecordingActivity::default(),
+            |_| {},
+        );
+        assert!(app.playback.error.is_none(), "{:?}", app.playback.error);
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !app
+        .playback
+        .snapshot
+        .is_some_and(|snap| snap.playing && snap.position > 0)
+    {
+        assert!(Instant::now() < deadline);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let change = Command::SetControllerOverride {
+        target: ControllerTarget::Gain(track),
+        change: ControllerOverride::Unbind,
+    };
+    for (action, expected) in [
+        (Action::ControllerCommands(vec![change]), 1),
+        (Action::Undo, 0),
+        (Action::Redo, 1),
+    ] {
+        app.dispatch(action, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.controller_overrides().len(), expected);
+        assert!(app.playback.pending.is_none());
+        assert_eq!(app.playback.graph_target, Some(super::stamp(session)));
+        tick(&mut app);
+        assert!(app.playback.playing);
+    }
+}
