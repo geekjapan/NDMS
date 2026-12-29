@@ -325,6 +325,14 @@ impl Tools {
             clips: BTreeMap::from([(clip.target.id, batch)]),
         });
     }
+    pub(super) fn exclude_replaced(&mut self, removed: &BTreeSet<NoteId>) {
+        if let Some(pending) = &mut self.pending {
+            for batch in pending.clips.values_mut() {
+                batch.old.retain(|id| !removed.contains(id));
+            }
+        }
+    }
+
     pub(super) fn committed_selection(&mut self, clips: &ClipSet<'_>) -> Option<Vec<NoteId>> {
         let pending = self.pending.take()?;
         let stamp = clips.active.target.session.stamp();

@@ -2443,3 +2443,26 @@ fn f0495_auto_expand_restores_edges_notes_and_control_messages_in_one_undo() {
         assert_eq!(roll.session.document().manifest(), &after);
     }
 }
+
+#[test]
+fn f0495_repeated_paste_keeps_the_last_copy_selected_and_undo_drops_old_overlap() {
+    let mut roll = Roll::new();
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    let before = roll.session.document().manifest().clone();
+    assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+    let mut last = roll.ids(0)[0];
+    for _ in 0..3 {
+        let edits = key(&mut roll, Key::V, Modifiers::COMMAND);
+        roll.apply(&edits);
+        assert_eq!(roll.notes(0).len(), 4);
+        assert_eq!(roll.ids(0)[3], roll.editor.note.unwrap());
+        assert_ne!(roll.ids(0)[3], last);
+        last = roll.ids(0)[3];
+    }
+    for _ in 0..3 {
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert!(roll.frame(vec![]).1.is_empty());
+    }
+    assert!(key(&mut roll, Key::Escape, Modifiers::NONE).is_empty());
+    assert_eq!(roll.session.document().manifest(), &before);
+}

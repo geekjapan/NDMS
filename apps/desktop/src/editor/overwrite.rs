@@ -226,7 +226,11 @@ impl Editor {
         commands: &mut Vec<Command>,
     ) {
         let pending = self.placement.pending.as_ref();
-        let discard=commands.iter().any(|c|matches!(c,Command::DeleteNote{note} if pending.is_some_and(|p|p.placed.contains(note))));
+        let discard = pending.is_some_and(|p| {
+            commands
+                .iter()
+                .any(|c| matches!(c,Command::DeleteNote{note} if p.placed.contains(note)))
+        });
         let move_or_create = commands.iter().any(|c| {
             matches!(
                 c,
@@ -262,6 +266,16 @@ impl Editor {
                     )
                 })
         }) {
+            // A second paste can settle the preceding one in the same transaction.
+            // The old IDs for confirming the new selection must exclude its victims.
+            if let Some(previous) = pending.filter(|p| p.stamp == stamp) {
+                let removed = previous
+                    .cuts
+                    .iter()
+                    .filter_map(|(&id, &length)| (length == 0.).then_some(id))
+                    .collect();
+                self.tools.exclude_replaced(&removed);
+            }
             commands.extend(self.settle_note_placement(stamp));
         }
         if move_or_create || (self.placement.pending.is_some() && !commands.is_empty()) {
