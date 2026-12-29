@@ -328,6 +328,174 @@ mod tests {
         }
     }
 
+    fn float_wav(channels: u16, rate: u32, samples: &[f32]) -> Vec<u8> {
+        let size = samples.len() as u32 * 4;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((size + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x03\0");
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(channels) * 4).to_le_bytes());
+        wav.extend((channels * 4).to_le_bytes());
+        wav.extend(b"\x20\0data");
+        wav.extend(size.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        wav
+    }
+
+    /// Sparse decaying noise on every channel after `lead` frames of near silence.
+    fn synthetic_ir(channels: u16, frames: usize, lead: usize, first: u16) -> Vec<f32> {
+        let count = usize::from(channels);
+        let mut samples = vec![0.0; frames * count];
+        for (index, sample) in samples.iter_mut().enumerate() {
+            let (frame, channel) = (index / count, (index % count) as u32);
+            let noise = (frame as u32)
+                .wrapping_mul(1_664_525)
+                .wrapping_add((channel + 1).wrapping_mul(1_013_904_223));
+            let value = ((noise >> 20 & 255) as f32 - 127.5) / 256.0;
+            // `first` sounds at the lead. The others follow 50 frames later.
+            let start = lead + usize::from(channel != u32::from(first)) * 50;
+            *sample = match frame.checked_sub(start) {
+                Some(0) => 0.9 / (channel + 1) as f32,
+                Some(age) => value * 0.5_f32.powf(age as f32 / 700.0),
+                None => value * 1e-4,
+            };
+        }
+        samples
+    }
+
+    /// See crates/ffi/tests/chamber/README.md.
+    #[test]
+    #[ignore = "requires the pinned Nota Chamber loader built as an oracle"]
+    fn chamber_files_match_the_pinned_loader() {
+        let oracle = std::env::var_os("NDMS_CHAMBER_ORACLE").expect("path to the oracle");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("surround.wav");
+        let refused = |samples: Vec<f32>, channels| (channels, 48_000, samples, 48_000, vec![]);
+        // Channels, file rate, samples, device rate and parameter changes.
+        type Case = (u16, u32, Vec<f32>, u32, Vec<(usize, f32)>);
+        let mut cases: Vec<Case> = vec![];
+        for channels in [1, 2, 3, 4, 5, 6, 8] {
+            for (rate, output, true_stereo) in [(48_000, 48_000, 1.0), (44_100, 96_000, 0.0)] {
+                // The last channel sounds first. Files with three or more than four lose it.
+                let samples = synthetic_ir(channels, 6_000, 300, channels - 1);
+                cases.push((channels, rate, samples, output, vec![(14, true_stereo)]));
+            }
+            let mut quiet = synthetic_ir(channels, 3_000, 3, 0);
+            quiet.truncate(quiet.len() / 2);
+            cases.push((channels, 48_000, quiet, 48_000, vec![(13, 1.0), (7, 0.1)]));
+        }
+        for channels in [3, 6] {
+            let count = usize::from(channels);
+            // Longer than twenty seconds.
+            let long = synthetic_ir(channels, 8_000 * 23, 8_000, 1);
+            cases.push((channels, 8_000, long, 48_000, vec![]));
+            // Only a channel that is not kept sounds.
+            let mut other = vec![0.0; 100 * count];
+            other[60 * count - 1] = 0.5;
+            cases.push((channels, 48_000, other, 48_000, vec![]));
+            // Exactly the -60 dB threshold is still silence.
+            let mut edge = vec![0.0; 100 * count];
+            edge[20 * count] = 1e-3;
+            edge[40 * count] = 1.0;
+            cases.push((channels, 48_000, edge, 48_000, vec![]));
+            for frames in [7, 8] {
+                cases.push(refused(vec![0.5; frames * count], channels));
+            }
+            cases.push(refused(vec![0.0; 64 * count], channels));
+            // Only the last frame sounds, so nine frames are kept.
+            let mut late = vec![0.0; 64 * count];
+            late[63 * count] = 1.0;
+            cases.push(refused(late, channels));
+        }
+        let mut worst = 0.0_f32;
+        for (channels, rate, samples, output, changes) in cases {
+            std::fs::write(&path, float_wav(channels, rate, &samples)).unwrap();
+            let mut params: Vec<f32> = ndms_effects::builtin_parameters(CHAMBER)
+                .unwrap()
+                .iter()
+                .map(|info| info.default)
+                .collect();
+            // Convolution alone, wet.
+            for (index, value) in [(1, 1.0), (3, 0.0), (0, 0.0)].into_iter().chain(changes) {
+                params[index] = value;
+            }
+            let mut command = std::process::Command::new(&oracle);
+            command
+                .arg(&path)
+                .args([output.to_string(), "16384".into()]);
+            for (index, value) in params.iter().enumerate() {
+                command.args([index.to_string(), value.to_string()]);
+            }
+            let native = command.output().unwrap();
+            assert!(native.status.success());
+            let (size, rest) = native.stdout.split_first_chunk::<4>().unwrap();
+            let (state, pcm) = rest.split_at(u32::from_le_bytes(*size) as usize);
+            let label = format!(
+                "{channels} ch, {} frames",
+                samples.len() / usize::from(channels)
+            );
+            let ours = crate::instruments::rhythm::source_chamber_ir(&path);
+            assert_eq!(ours.is_err(), state.is_empty(), "{label}");
+            let Ok(ours) = ours else { continue };
+            assert!(
+                ours == state,
+                "{label}: {} and {} bytes",
+                ours.len(),
+                state.len()
+            );
+            params[6] = 1.0;
+            let mut effect = ndms_effects::Effect::prepare_with_state(
+                &serde_json::json!({"builtinKind": CHAMBER, "params": params}),
+                Some(&ours),
+                f64::from(output),
+                128,
+            )
+            .unwrap();
+            let mut audio: Vec<[f32; 2]> = (0..16_384_u32)
+                .map(|frame| {
+                    let noise = frame.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let part = |shift: u32| ((noise >> shift & 255) as f32 - 127.5) / 256.0;
+                    if frame < 4096 {
+                        [part(16), part(24)]
+                    } else {
+                        [0.0; 2]
+                    }
+                })
+                .collect();
+            for block in audio.chunks_mut(128) {
+                effect.process(
+                    block,
+                    ndms_effects::ProcessContext {
+                        start_frame: 0,
+                        beat: 0.0,
+                        bpm: 120.0,
+                        playing: true,
+                        beats_per_bar: 4.0,
+                        sidechain: None,
+                    },
+                );
+            }
+            let native: Vec<f32> = pcm
+                .chunks_exact(4)
+                .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+                .collect();
+            assert_eq!(native.len(), audio.len() * 2);
+            let peak = native
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            let error = audio
+                .as_flattened()
+                .iter()
+                .zip(&native)
+                .fold(0.0_f32, |error, (a, b)| error.max((a - b).abs()));
+            println!("{label}, {rate} to {output} Hz: peak {peak:.4}, difference {error:.3e}");
+            assert!(peak > 0.0 && error < 1e-6, "{label}: {error}");
+            worst = worst.max(error);
+        }
+        println!("largest difference {worst:.3e}");
+    }
+
     #[test]
     fn chamber_loaders_agree_on_multichannel_files() {
         let temp = tempfile::tempdir().unwrap();
@@ -339,18 +507,7 @@ mod tests {
             for channel in 0..count - 1 {
                 samples[(40 + channel) * count + channel] = -0.5;
             }
-            let size = samples.len() as u32 * 4;
-            let mut wav = b"RIFF".to_vec();
-            wav.extend((size + 36).to_le_bytes());
-            wav.extend(b"WAVEfmt \x10\0\0\0\x03\0");
-            wav.extend(channels.to_le_bytes());
-            wav.extend(48_000_u32.to_le_bytes());
-            wav.extend((48_000 * u32::from(channels) * 4).to_le_bytes());
-            wav.extend((channels * 4).to_le_bytes());
-            wav.extend(b"\x20\0data");
-            wav.extend(size.to_le_bytes());
-            wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
-            std::fs::write(&path, wav).unwrap();
+            std::fs::write(&path, float_wav(channels, 48_000, &samples)).unwrap();
             // The device, rack and Rhythm entry points store what this returns.
             let state = crate::instruments::rhythm::source_chamber_ir(&path).unwrap();
             assert_eq!(state[28..32], (kept as u32).to_le_bytes());

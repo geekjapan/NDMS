@@ -409,9 +409,8 @@ impl AudioBlocks {
         let channels = usize::from(self.metadata.channels);
         let mut samples = vec![0.0; BLOCK_SAMPLES / channels * channels];
         let mut pairs = Vec::new();
-        let mut read: Box<dyn FnMut(u64, &mut [f32]) -> Result<usize, ImportError>> = match self
-            .source
-        {
+        type Read = Box<dyn FnMut(u64, &mut [f32]) -> Result<usize, ImportError>>;
+        let mut read: Read = match self.source {
             BlockSource::Compressed(stream) => return stream.read_samples_up_to(u64::MAX, emit),
             BlockSource::Wav(mut reader) => {
                 Box::new(move |start, out| Ok(reader.read_interleaved(start as usize, out)?))
