@@ -547,6 +547,15 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
     }
 }
 
+fn until_rolling(app: &mut Desktop, ctx: &Context, elapsed: f64) {
+    until_audio(app, ctx, |app| {
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            return false;
+        };
+        capture.arrangement_beat().is_some() && capture.elapsed() > elapsed
+    });
+}
+
 #[test]
 fn f0120_rolling_record_auto_arms_and_keeps_the_original_press_time() {
     let (ctx, mut app, _root) = fixture(json!([{"type":1,"instrument":{"kind":0}}]));
@@ -565,11 +574,7 @@ fn f0120_rolling_record_auto_arms_and_keeps_the_original_press_time() {
     frame(&mut app, &ctx, vec![]);
     until_audio(&mut app, &ctx, |app| app.recording.accepts_live_input());
     frame(&mut app, &ctx, vec![]);
-    until_audio(
-        &mut app,
-        &ctx,
-        |app| matches!(&app.recording.phase,Phase::Capturing(capture) if capture.arrangement_beat().is_some() && capture.elapsed()>0.02),
-    );
+    until_rolling(&mut app, &ctx, 0.02);
     let Phase::Capturing(capture) = &app.recording.phase else {
         panic!("missing take")
     };
@@ -637,11 +642,7 @@ fn f0691_rolling_punch_omits_pre_punch_keys_and_closes_the_replayed_note() {
     frame(&mut app, &ctx, vec![key(Key::W, true)]);
     app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
     frame(&mut app, &ctx, vec![]);
-    until_audio(
-        &mut app,
-        &ctx,
-        |app| matches!(&app.recording.phase, Phase::Capturing(capture) if capture.arrangement_beat().is_some() && capture.elapsed()>0.26),
-    );
+    until_rolling(&mut app, &ctx, 0.26);
     let Phase::Capturing(capture) = &app.recording.phase else {
         panic!("missing take")
     };
@@ -705,11 +706,7 @@ fn f0691_rolling_boundary_keeps_only_keys_still_down_when_the_callback_starts() 
         .seed_keyboard(std::iter::once((Some(press), event(60, true).kind)));
     app.recording.record_virtual_midi(change, event(60, false));
     app.recording.record_virtual_midi(change, event(64, true));
-    until_audio(
-        &mut app,
-        &ctx,
-        |app| matches!(&app.recording.phase,Phase::Capturing(capture) if capture.arrangement_beat().is_some() && capture.elapsed()>0.02),
-    );
+    until_rolling(&mut app, &ctx, 0.02);
     app.recording
         .record_virtual_midi(ndms_io::midi_host_time(), event(64, false));
     app.recording_tick(&ctx);

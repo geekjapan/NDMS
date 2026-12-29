@@ -435,6 +435,61 @@ impl Source {
         )
     }
 
+    fn fold_keys_before_start(&mut self, start: u64) {
+        if !self
+            .virtual_events
+            .iter()
+            .any(|(time, _)| matches!(time, VirtualTime::Live(at) if *at < start))
+        {
+            return;
+        }
+        let mut held = BTreeMap::new();
+        self.virtual_events.retain(|(time, event)| {
+            let pressed_while_playing = match *time {
+                VirtualTime::Live(at) if at >= start => return true,
+                VirtualTime::Live(at) => Some(at),
+                VirtualTime::Held {
+                    pressed_while_playing,
+                } => pressed_while_playing,
+            };
+            let track = event.track;
+            let channel = event.channel;
+            match event.kind {
+                MidiEventKind::NoteOn {
+                    pitch,
+                    note_id,
+                    velocity,
+                } if velocity > 0. => {
+                    held.insert(
+                        (track, channel, pitch, note_id),
+                        (
+                            VirtualTime::Held {
+                                pressed_while_playing,
+                            },
+                            *event,
+                        ),
+                    );
+                }
+                MidiEventKind::NoteOn { pitch, note_id, .. }
+                | MidiEventKind::NoteOff { pitch, note_id, .. } => {
+                    held.remove(&(track, channel, pitch, note_id));
+                }
+                MidiEventKind::AllNotesOff
+                | MidiEventKind::ControlChange {
+                    controller: 120 | 123,
+                    ..
+                } => {
+                    held.retain(|&(t, ch, _, _), _| t != track || ch != channel);
+                }
+                _ => {}
+            }
+            false
+        });
+        for press in held.into_values().rev() {
+            self.virtual_events.push_front(press);
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         status: Option<InputStatus>,
@@ -490,6 +545,9 @@ impl Source {
         let now = status
             .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
             .map_err(|error| error.to_string())?;
+        if rolling {
+            self.fold_keys_before_start(clock.host_time);
+        }
         while let Some((time, event)) = self.virtual_events.pop_front() {
             let host_time = match time {
                 VirtualTime::Live(at) => at,

@@ -247,7 +247,10 @@ impl Typing {
     }
 
     fn continued_press(&self, pitch: u8) -> bool {
-        self.keyboard_pitch_held(pitch) && !self.key_events.iter().any(|kind| matches!(kind,MidiEventKind::NoteOff {pitch:released,..} if *released==pitch))
+        self.keyboard_pitch_held(pitch)
+            && !self.key_events.iter().any(|kind| {
+                matches!(kind, MidiEventKind::NoteOff { pitch: released, .. } if *released == pitch)
+            })
     }
 
     fn shift_velocity(&mut self, delta: i8) {
