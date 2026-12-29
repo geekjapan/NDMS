@@ -65,6 +65,11 @@ fn toast(fixture: &Fixture, app: &mut Desktop, phone: &mut Phone) -> String {
 
 /// Hold one note long enough to land in the take.
 fn play_note(fixture: &Fixture, app: &mut Desktop, phone: &mut Phone) {
+    // Live notes need the audio of the last edit.
+    fixture.until(app, "the audio of this revision", |app| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.studio_ready(session)
+    });
     for (packet, pressed) in [
         (json!({"t":"on","p":60,"v":0.8}), 1 << 60),
         (json!({"t":"off","p":60}), 0),
