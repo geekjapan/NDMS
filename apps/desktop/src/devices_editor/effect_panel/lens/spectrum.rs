@@ -175,8 +175,9 @@ pub(super) fn show(ui: &mut Ui, panel: &Panel<'_>, height: f32) {
     {
         mark(&painter, rect, pos.x);
         let hz = axis.hz(x_fraction(rect, pos.x));
+        let bin = if scope[13] > 0. { hz / scope[13] } else { 0. };
         ui.label(format!(
-            "{hz:.1} Hz · {} · {:.1} dB",
+            "{hz:.1} Hz · {} · {:.1} dB · bin {bin:.1}",
             note(hz),
             sample(&curve, axis.curve(hz))
         ));

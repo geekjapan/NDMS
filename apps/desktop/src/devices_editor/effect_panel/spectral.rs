@@ -191,4 +191,55 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn f1490_f1530_lens_chooses_a_whole_key_and_fusion_can_choose_an_aux_part() {
+        use crate::devices_editor::effect_panel::{
+            color::tests::click,
+            tests::{frame_with_live, reopen},
+        };
+
+        for (kind, picker, target) in [(22, "No key", "Drums"), (29, "Pick AUX", "1 Kick")] {
+            let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[
+                        {"type":0,"name":"Host","devices":[{"builtinKind":kind,"params":[0.5]}]},
+                        {"type":1,"name":"Drums","instrument":{"kind":12}}
+                    ]
+                }))
+                .unwrap(),
+        );
+            let original = session.document().manifest().clone();
+            let ctx = test_context();
+            let render =
+                |song: &ProjectSession, events| frame_with_live(&ctx, song, events, 700., None);
+            let frame = render(&session, vec![]).0;
+            render(&session, click(text_position(&frame.shapes, picker)));
+            let menu = render(&session, vec![]).0;
+            assert_eq!(
+                find_text_position(&menu.shapes, "1 Kick").is_some(),
+                kind == 29
+            );
+            let edits = render(&session, click(text_position(&menu.shapes, target))).1;
+            assert_eq!(edits.len(), 1);
+            session.apply(session.stamp(), &edits).unwrap();
+            let saved = reopen(&session);
+            let row = &saved.document().manifest()["tracks"][0]["devices"][0];
+            assert_eq!(row["sidechainSource"], 1);
+            assert_eq!(row["sidechainPart"].as_u64(), (kind == 29).then_some(0));
+            let active = render(&saved, vec![]).0;
+            assert_eq!(
+                find_text_position(&active.shapes, "Post FX").is_some(),
+                kind == 29
+            );
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &original);
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(
+                session.document().manifest()["tracks"][0]["devices"][0],
+                *row
+            );
+        }
+    }
 }

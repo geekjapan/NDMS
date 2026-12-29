@@ -9,6 +9,7 @@ use super::{
     CURVE, Controls, Linear, Log, PERCENT, Panel, choices, mark, message, note, on, read, sample,
     text, x_at, x_fraction,
 };
+use crate::devices_editor::sidechain;
 use crate::theme::{GRID, INK, LINE, MUTED, TRACKS};
 
 const RAW_MAX: usize = 16_384;
@@ -37,8 +38,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
         }
     });
     ui.horizontal_wrapped(|ui| {
+        controls.toggle(ui, panel, 21, "Afterglow");
         if !synced {
-            controls.toggle(ui, panel, 21, "Afterglow");
             controls.toggle(ui, panel, 25, "Cursors");
         }
         choices(ui, panel, controls, 41, &["Overlay", "Stacked"]);
@@ -54,11 +55,13 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
         draw_triggered(ui, panel, id, cursors, height);
     }
     ui.horizontal_wrapped(|ui| {
-        if !synced {
+        ui.add_enabled_ui(!synced, |ui| {
             controls.number(ui, panel, 15, ("Time/Div ms", "ms"), Log(0.02, 20.), 3);
-            controls.number(ui, panel, 19, ("Trig level", ""), Linear(2., -1.), 2);
-        }
+        });
         controls.number(ui, panel, 16, ("Volt/Div", ""), Log(0.02, 2.), 2);
+        ui.add_enabled_ui(!synced, |ui| {
+            controls.number(ui, panel, 19, ("Trig level", ""), Linear(2., -1.), 2);
+        });
     });
     if cursors {
         let span = Linear(span_ms(panel), 0.);
@@ -69,17 +72,23 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
     } else {
         if let Some(track) = controls.track {
             let label = ui.label("Key source");
-            panel
-                .commands
-                .extend(crate::devices_editor::sidechain::effect(
-                    ui,
-                    panel.session,
-                    track,
-                    panel.card.id,
-                    panel.card.slot,
-                    panel.card.value,
-                    (label.id, "No key"),
-                ));
+            // Lens draws a whole track. The AUX and carrier menus also offer individual parts.
+            if let Some(change) = sidechain::picker(
+                ui,
+                panel.session,
+                track,
+                sidechain::Route::track(panel.card.value),
+                (label.id, "No key"),
+                false,
+                false,
+            ) {
+                panel
+                    .commands
+                    .push(ndms_session::Command::SetDeviceSidechain {
+                        device: panel.card.id,
+                        source: change.source,
+                    });
+            }
         }
         ui.horizontal_wrapped(|ui| {
             controls.number(ui, panel, 40, ("Key gain dB", "db"), Linear(48., -24.), 1);

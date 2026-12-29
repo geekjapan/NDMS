@@ -151,6 +151,10 @@ fn lens_switches_to_saved_spectrum_and_waterfall_at_narrow_width() {
     }
     let spectrum = frame_with_live(&ctx, &song, vec![], 175.0, live).0;
     assert!(has_text(&spectrum, "LUFS"));
+    let hover = Event::PointerMoved(plot(&spectrum).center());
+    let cursor = frame_with_live(&ctx, &song, vec![hover], 175., live).0;
+    // Log midpoint at sqrt(20 * 20000) Hz and 48 kHz / 4096 Hz per FFT bin.
+    assert!(has_text(&cursor, "632.5 Hz") && has_text(&cursor, "bin 54.0"));
     let tab = editor::text_position(&spectrum.shapes, "Waterfall");
     let (_, edits) = frame_with_live(
         &ctx,
