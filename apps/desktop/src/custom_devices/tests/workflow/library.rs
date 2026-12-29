@@ -864,6 +864,35 @@ fn f2402_system_trash_refusal_returns_the_intact_instrument_to_the_library() {
         library.export(&after, &entry).unwrap();
         assert_eq!(fs::read(&shared).unwrap(), fs::read(after).unwrap());
     }
+    // An OS helper can move the file and then fail to report success. Recovery
+    // starts in System Trash and must still restore the embedded sample.
+    library.mock_system_trash = Some(|command| {
+        let file = std::path::Path::new(command.get_args().last().unwrap());
+        assert!(file.is_absolute());
+        let trash = file.parent().unwrap();
+        assert_eq!(trash.file_name().unwrap(), ".trash");
+        let system = trash.parent().unwrap().join("mock-system-trash");
+        fs::create_dir(&system).unwrap();
+        fs::rename(file, system.join(file.file_name().unwrap())).unwrap();
+        false
+    });
+    let failure = library.move_to_system_trash(&entry).unwrap_err();
+    assert!(failure.contains("Check System Trash and Library Trash"));
+    assert!(library.entries().is_empty());
+    assert!(library.trash_page(None).unwrap().entries.is_empty());
+    let system = library.path().unwrap().join("mock-system-trash");
+    let file = fs::read_dir(system).unwrap().next().unwrap().unwrap();
+    fs::rename(
+        file.path(),
+        library.trash_path().unwrap().join(file.file_name()),
+    )
+    .unwrap();
+    let restored = library.trash_page(None).unwrap().entries.pop().unwrap();
+    library.restore_from_trash(&restored).unwrap();
+    let after = root.join("Restored.notadevice");
+    library.export(&after, &entry).unwrap();
+    assert_eq!(fs::read(&shared).unwrap(), fs::read(after).unwrap());
+
     library.move_to_trash(&entry).unwrap();
     library.mock_system_trash = Some(|_| panic!("A stale row must not reach the OS"));
     assert!(library.move_to_system_trash(&entry).is_err());

@@ -159,6 +159,19 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "outputUid" | "outputName" | "roleId" | "channel" => Leaf,
             _ => Opaque,
         },
+        "DeviceDto" | "InstrumentDto" | "MidiDeviceDto" if key == "ndmsGroupedCards" => {
+            Object("GroupedCards")
+        }
+        "GroupedCards" => match key {
+            "instrument" => Object("GroupedCard"),
+            "devices" | "midiEffects" => Array("GroupedCard"),
+            _ => Opaque,
+        },
+        "GroupedCard" => match key {
+            "kind" | "pluginId" | "pluginName" | "folded" | "params" | "bypassed" => Leaf,
+            "preset" => Object("PresetTagDto"),
+            _ => Opaque,
+        },
         "InstrumentDto" => match key {
             "kind" | "pluginId" | "state" | "preview" | "sidechainSource" | "sidechainPart"
             | "folded" | "bypassed" => Leaf,

@@ -640,6 +640,17 @@ impl Inspector {
             && (!review.sample_labels.is_empty() || review.samples.iter().any(|d| *d != [0; 32]))
         {
             ui.collapsing("Sample slots", |ui| {
+                if let Some(bytes) = review.sample_pcm_bytes {
+                    const MIB: usize = 1024 * 1024;
+                    let limit = ndms_custom::MAX_SAMPLE_PCM_BYTES;
+                    ui.label(format!("Sample PCM · {:.2} / {} MiB", bytes as f64 / MIB as f64, limit / MIB))
+                        .on_hover_text(format!(
+                            "{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.",
+                            limit.saturating_sub(bytes) / size_of::<f32>()
+                        ));
+                } else {
+                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(WARNING));
+                }
                 for (slot, fingerprint) in review.samples.iter().enumerate() {
                     let declared = review.sample_labels.get(slot);
                     if declared.is_none() && *fingerprint == [0; 32] { continue; }
@@ -858,11 +869,13 @@ fn edit_source(
                 ));
                 draft.submitted = true;
             }
+            // The replacement preview validates the draft against the current
+            // parameter slots and samples before offering approval.
             let review = matches!(kind, Kind::Audio | Kind::Instrument)
                 && ui
-                    .add_enabled(valid, egui::Button::new("Review and apply…"))
+                    .add_enabled(!reverted, egui::Button::new("Review and apply…"))
                     .on_hover_text(
-                        "Review the exact source and samples before approving them for this project. During playback, the current device must already be approved.",
+                        "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.",
                     )
                     .clicked();
             (ui.button("Discard draft").clicked(), review)

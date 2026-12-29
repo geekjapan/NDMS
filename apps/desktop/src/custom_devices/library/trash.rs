@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use super::{
     Entry, Library, LibraryDirectory, OsStr, PathBuf, access, changed, io, listing, recheck,
@@ -38,28 +38,8 @@ impl Library {
     }
 
     pub(crate) fn move_to_system_trash(&mut self, entry: &Entry) -> Result<(), String> {
-        let mut command = if cfg!(target_os = "linux") {
-            let mut gio = Command::new("/usr/bin/gio");
-            gio.args(["trash", "--"]);
-            gio
-        } else if cfg!(target_os = "macos") {
-            // Pass the local path as data, never as Finder script text.
-            let mut finder = Command::new("/usr/bin/osascript");
-            finder.args([
-                "-e",
-                r#"on run argv
-                set savedFile to POSIX file (item 1 of argv)
-                tell application "Finder" to delete savedFile
-            end run"#,
-            ]);
-            finder
-        } else {
-            return Err("Use Library Trash on this system.".into());
-        };
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let command = crate::browser::system_trash::command()
+            .map_err(|_| "Use Library Trash on this system.")?;
         self.move_to_trash_with(entry, Some(command))
     }
 

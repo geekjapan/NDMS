@@ -1240,7 +1240,7 @@ impl State {
                     let confirm = ui.button("Move to Library Trash");
                     (cancel, project_focus(ui, confirm).clicked())
                 }).inner;
-                let system = if cfg!(any(target_os = "linux", target_os = "macos")) {
+                let system = if super::system_trash::SUPPORTED {
                     ui.separator();
                     ui.label("System Trash can be emptied outside NDMS. Restore there first, then restore from Library Trash.");
                     let button = ui.button("Move to System Trash");
