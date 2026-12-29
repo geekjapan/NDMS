@@ -121,17 +121,15 @@ fn save_as_with(
                 document.root().join(CONTROLLER_OVERRIDES_SIDECAR),
             ));
         }
-        let managed_midi_map = document.midi_map_tracks_managed();
         assets::apply_script_removals(document, &stage, &mut original, &manifest)?;
         let (managed_pattern, pattern_update) = document.pattern_rows_save_plan(Some(&source))?;
         let (managed_freeze, freeze_update) = document.freeze_links_save_plan(Some(&source))?;
         preservation::validate(
             &original,
-            &manifest,
+            &source,
+            document,
             stage.path(),
             managed_pattern,
-            managed_midi_map,
-            document.controller_overrides_managed(),
             managed_freeze,
         )?;
         let uid = uid_of(source.manifest())?;

@@ -2,7 +2,7 @@
 // Device grouping wire names adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_racks::{RackKind, grouping::Family};
-use ndms_session::{DeviceKind, ProjectSession, RackEdit, Stamp};
+use ndms_session::{DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::{Value, json};
 
 use super::{index, session_error, track_id};
@@ -49,9 +49,7 @@ pub(super) fn edit(
     if name == "set_effect_rack_chain_instrument" {
         let kind = integer("instrumentKind", -1)?;
         let chain = index(args, "chain")?;
-        let Some(track) = track else {
-            return Ok(json!(false));
-        };
+        let track = track.unwrap_or(TrackId::MASTER);
         let Some(rack) = super::rack::Target::resolve(session, track, DeviceKind::Audio, args)?
         else {
             return Ok(json!(false));

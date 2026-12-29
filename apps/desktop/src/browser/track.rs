@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Button, ComboBox, Ui};
-use ndms_session::{Command, RecordInput, Stamp, TrackId};
+use ndms_session::{Command, MidiInputRouting, RecordInput, Stamp, TrackId};
 use serde_json::Value;
 
 use super::BrowserTarget;
@@ -105,6 +105,13 @@ impl State {
         egui::ScrollArea::vertical()
             .id_salt(("browser track", track))
             .show(ui, |ui| {
+                let live = crate::mixer::group_link::GroupLinks::live(ui.ctx(), stamp);
+                if let Some(links) = &live
+                    && let Some(mut armed) = links.armed(track)
+                    && ui.checkbox(&mut armed, "Arm").changed()
+                {
+                    commands.extend(links.arm_click(ui, track));
+                }
                 ui.add_enabled_ui(!target.blocked, |ui| {
                     let edit = self.name.get_or_insert_with(|| {
                         let shown = track_title(node, index);
@@ -134,15 +141,24 @@ impl State {
                     ui.horizontal_wrapped(|ui| {
                         for (field, label) in [("mute", "Mute"), ("solo", "Solo"), ("armed", "Arm")]
                         {
-                            if (field == "solo" && kind == 2) || (field == "armed" && kind > 1) {
+                            if (field == "solo" && kind == 2)
+                                || (field == "armed" && (kind > 1 || live.is_some()))
+                            {
                                 continue;
                             }
                             let mut value = node[field].as_bool().unwrap_or(false);
-                            if ui.checkbox(&mut value, label).changed() {
+                            if !ui.checkbox(&mut value, label).changed() {
+                                continue;
+                            }
+                            if field == "armed" {
+                                commands.extend(
+                                    crate::mixer::group_link::GroupLinks::read(session)
+                                        .arm_click(ui, track),
+                                );
+                            } else {
                                 commands.push(match field {
                                     "mute" => Command::SetMute { track, value },
-                                    "solo" => Command::SetSolo { track, value },
-                                    _ => Command::SetArmed { track, value },
+                                    _ => Command::SetSolo { track, value },
                                 });
                             }
                         }
@@ -418,37 +434,65 @@ fn midi_input(
             .into_iter()
             .collect()
     };
-    ui.label("MIDI from");
-    ComboBox::from_id_salt("browser MIDI input")
-        .selected_text(if sources.is_empty() {
-            "None".into()
-        } else {
-            format!("{} tracks", sources.len())
-        })
-        .show_ui(ui, |ui| {
-            for (row, source) in tracks
+    let selection = match MidiInputRouting::from_track(node) {
+        MidiInputRouting::All(mask) => {
+            format!("All inputs · {}", crate::mixer::midi_channels(mask))
+        }
+        MidiInputRouting::Ports(ports) if ports.is_empty() => "No input".into(),
+        MidiInputRouting::Ports(ports) => {
+            let names = crate::midi_monitor::ports::overview(ui.ctx());
+            ports
                 .iter()
-                .enumerate()
-                .filter(|(row, node)| *row != index && node["type"] == 1)
-            {
-                let Some(id) = target.session.track_id(row) else {
-                    continue;
-                };
-                let mut selected = sources.contains(&id);
-                if ui
-                    .checkbox(&mut selected, track_title(source, row))
-                    .changed()
+                .map(|port| {
+                    let channels = crate::mixer::midi_channels(port.channels);
+                    names.input(node, &port.uid, &format!(" · {channels}"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    ui.horizontal(|ui| {
+        if ui.small_button("Ports and channels…").clicked() {
+            crate::midi_monitor::ports::open(ui.ctx(), target.session, track, node);
+        }
+        ui.add(egui::Label::new(theme::secondary(&selection)).truncate())
+            .on_hover_text(selection);
+    });
+    ui.horizontal(|ui| {
+        ui.label("MIDI from");
+        ComboBox::from_id_salt("browser MIDI input")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(if sources.is_empty() {
+                "None".into()
+            } else {
+                format!("{} tracks", sources.len())
+            })
+            .show_ui(ui, |ui| {
+                for (row, source) in tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, node)| *row != index && node["type"] == 1)
                 {
-                    if selected {
-                        sources.push(id);
-                    } else {
-                        sources.retain(|&source| source != id);
+                    let Some(id) = target.session.track_id(row) else {
+                        continue;
+                    };
+                    let mut selected = sources.contains(&id);
+                    if ui
+                        .checkbox(&mut selected, track_title(source, row))
+                        .changed()
+                    {
+                        if selected {
+                            sources.push(id);
+                        } else {
+                            sources.retain(|&source| source != id);
+                        }
+                        commands.push(Command::SetTrackMidiSources {
+                            track,
+                            sources: sources.clone(),
+                        });
                     }
-                    commands.push(Command::SetTrackMidiSources {
-                        track,
-                        sources: sources.clone(),
-                    });
                 }
-            }
-        });
+            });
+    });
 }

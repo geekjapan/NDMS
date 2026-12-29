@@ -17,12 +17,7 @@ const SAVED_REVIEW: &str = "scripts-dock-saved-custom-review";
 struct SavedReview {
     stamp: Stamp,
     target: ReviewTarget,
-    source: Result<SavedSource, String>,
-}
-
-enum SavedSource {
-    Master(Arc<Review>),
-    Rack(String),
+    source: Result<Arc<Review>, String>,
 }
 
 pub(crate) fn review_custom_source(ctx: &Context, session: &ProjectSession, target: &ReviewTarget) {
@@ -34,12 +29,7 @@ pub(crate) fn review_custom_source(ctx: &Context, session: &ProjectSession, targ
     let review = Arc::new(SavedReview {
         stamp: session.stamp(),
         target: target.clone(),
-        source: match target.location {
-            ReviewLocation::Master(slot) => {
-                Review::read(session, custom_devices::Target::Master(slot)).map(SavedSource::Master)
-            }
-            _ => target.location.saved_source(session).map(SavedSource::Rack),
-        },
+        source: Review::read(session, target.location),
     });
     ctx.memory_mut(|memory| memory.request_focus(id.with(target.location)));
     ctx.data_mut(|data| data.insert_temp(id, review));
@@ -66,14 +56,8 @@ fn show_saved_review(
         .label(egui::RichText::new(&review.target.label).strong())
         .on_hover_text(&review.target.label);
     match &review.source {
-        Ok(source) => {
-            let mut text = match source {
-                SavedSource::Master(version) => version.source.as_str(),
-                SavedSource::Rack(text) => {
-                    ui.label("Playback approval is unavailable for this device location.");
-                    text.as_str()
-                }
-            };
+        Ok(version) => {
+            let mut text = version.source.as_str();
             egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(128.0)
@@ -93,62 +77,57 @@ fn show_saved_review(
                         response.scroll_to_me(None);
                     }
                 });
-            if let SavedSource::Master(version) = source {
-                let action = match &version.validation {
-                    Err(error) => {
-                        ui.colored_label(crate::theme::WARNING, error);
-                        None
-                    }
-                    Ok(program) => {
-                        ui.label(crate::theme::secondary(format!(
-                            "Program digest {}",
-                            program.digest
-                        )));
-                        if let Some(telemetry) = playback.custom_review_telemetry(version, stamp) {
-                            ui.label(crate::theme::secondary(format!(
-                                "Approved · DSP load {:.1}%",
-                                telemetry.load() * 100.0
-                            )));
-                            if ui
-                                .add_enabled(can_change, egui::Button::new("Revoke approval"))
-                                .clicked()
-                            {
-                                Some(custom_devices::Action::Revoke {
-                                    stamp,
-                                    device: version.target,
-                                })
-                            } else if let Some(status) = custom_devices::fault_status(telemetry) {
-                                ui.colored_label(crate::theme::WARNING, status.message);
-                                (status.can_clear
-                                    && ui
-                                        .add_enabled(
-                                            can_change,
-                                            egui::Button::new("Clear DSP fault"),
-                                        )
-                                        .clicked())
-                                .then_some(custom_devices::Action::ClearFault {
-                                    stamp,
-                                    device: version.target,
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            ui.add_enabled(can_change, egui::Button::new("Approve this version"))
-                                .on_hover_text(
-                                    "Allow this exact Master effect in the open project.",
-                                )
-                                .clicked()
-                                .then(|| custom_devices::Action::Approve {
-                                    stamp,
-                                    review: version.clone(),
-                                })
-                        }
-                    }
-                };
-                if let Some(action) = action {
-                    actions.push(Action::MasterCustomDevice(action));
+            let action = match &version.validation {
+                Err(error) => {
+                    ui.colored_label(crate::theme::WARNING, error);
+                    None
                 }
+                Ok(program) => {
+                    ui.label(crate::theme::secondary(format!(
+                        "Program digest {}",
+                        program.digest
+                    )));
+                    if let Some(telemetry) = playback.custom_review_telemetry(version, stamp) {
+                        ui.label(crate::theme::secondary(format!(
+                            "Approved · DSP load {:.1}%",
+                            telemetry.load() * 100.0
+                        )));
+                        if ui
+                            .add_enabled(can_change, egui::Button::new("Revoke approval"))
+                            .clicked()
+                        {
+                            Some(custom_devices::Action::Revoke {
+                                stamp,
+                                device: version.target,
+                            })
+                        } else if let Some(status) = custom_devices::fault_status(telemetry) {
+                            ui.colored_label(crate::theme::WARNING, status.message);
+                            (status.can_clear
+                                && ui
+                                    .add_enabled(can_change, egui::Button::new("Clear DSP fault"))
+                                    .clicked())
+                            .then_some(custom_devices::Action::ClearFault {
+                                stamp,
+                                device: version.target,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        ui.add_enabled(can_change, egui::Button::new("Approve this version"))
+                            .on_hover_text(
+                                "Allow only this effect and version in the open project.",
+                            )
+                            .clicked()
+                            .then(|| custom_devices::Action::Approve {
+                                stamp,
+                                review: version.clone(),
+                            })
+                    }
+                }
+            };
+            if let Some(action) = action {
+                actions.push(Action::MasterCustomDevice(action));
             }
         }
         Err(error) => {

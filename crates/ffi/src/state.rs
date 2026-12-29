@@ -29,7 +29,7 @@ use crate::{
     automation::write::WriteState,
     cv_identity::CvIdentities,
     freeze::{FreezeTimings, FrozenPlayback},
-    gestures::{Key as MixKey, Values as MixValues},
+    gestures::{Key as MixKey, SavedValue as MixValue, Values as MixValues},
     history::{Cancel, History},
     mixer::Meters,
     runtime::GraphClock,
@@ -2020,7 +2020,7 @@ impl Engine {
             .record_mix(snapshot, Self::merge_history, start);
     }
 
-    pub(crate) fn mix_value(&self, key: MixKey) -> Option<f64> {
+    pub(crate) fn mix_value(&self, key: MixKey) -> Option<MixValue> {
         key.read(&self.document, &self.routing_identities, |id| {
             self.track_index(id)
         })
@@ -2083,6 +2083,7 @@ impl Engine {
     }
 
     fn merge_history(first: &mut Snapshot, mut next: Snapshot) {
+        crate::gestures::retain_new_rhythm_receivers(&first.mix, &mut next.mix);
         if first.structural && next.rack_checkpoint.is_some() {
             first.rack_checkpoint = next.rack_checkpoint.take();
         }
@@ -2394,10 +2395,10 @@ impl Engine {
     pub(crate) fn mix_undo_selftest(&mut self) -> bool {
         let mut probe = Self::new();
         let master = MixKey::MasterVolume;
-        let original = probe.mix_value(master).unwrap_or(1.0);
+        let original = probe.mix_value(master).unwrap_or(MixValue::Scalar(1.0));
         let mut live = probe.snapshot();
         live.structural = false;
-        live.mix.insert(master, original);
+        live.mix.insert(master, original.clone());
         probe.history.record(live, Self::merge_history);
         let setup = probe.edit_live_manifest(|manifest| {
             manifest["transport"]["masterVolume"] = json!(0.25);
@@ -2406,7 +2407,9 @@ impl Engine {
 
         let mut dangling = probe.snapshot();
         dangling.structural = false;
-        dangling.mix.insert(MixKey::TrackVolume(i32::MAX), 1.0);
+        dangling
+            .mix
+            .insert(MixKey::TrackVolume(i32::MAX), MixValue::Scalar(1.0));
         probe.history.record(dangling, Self::merge_history);
 
         let passed = setup.is_ok()
@@ -2414,7 +2417,7 @@ impl Engine {
             && probe.mix_value(master) == Some(original)
             && probe.history.undo_target().is_none()
             && probe.redo().is_ok()
-            && probe.mix_value(master) == Some(0.25)
+            && probe.mix_value(master) == Some(MixValue::Scalar(0.25))
             && probe.redo().is_err()
             && probe.history.redo_target().is_none();
         self.history.clear();

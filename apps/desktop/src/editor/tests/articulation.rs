@@ -112,12 +112,9 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
         );
     }
     let colour_frame = frame(&session, vec![]).0;
-    assert!(
-        colour_frame
-            .shapes
-            .iter()
-            .any(|entry| matches!(&entry.shape, Shape::Circle(circle) if circle.fill == DANGER))
-    );
+    assert!(colour_frame.shapes.iter().any(
+        |entry| matches!(&entry.shape, Shape::Circle(circle) if circle.fill == themed(DANGER))
+    ));
     let notes: Vec<_> = colour_frame
         .shapes
         .iter()
@@ -169,6 +166,9 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
         &session,
         button(technique, PointerButton::Primary, false, Modifiers::NONE),
     );
+    let saved = serde_json::to_value(editor.clip_panel).unwrap();
+    let restored: ClipPanelPreferences = serde_json::from_value(saved).unwrap();
+    assert!(restored.articulation_colours);
     let before = session.stamp();
     assert_eq!(commands.len(), 2);
     session.apply(before, &commands).unwrap();

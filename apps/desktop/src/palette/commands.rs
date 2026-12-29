@@ -75,13 +75,15 @@ pub(crate) const CATALOG: &[Item] = &[
     (Open, "Open project…", "File", "file.open", "load プロジェクトを開く"),
     (Save, "Save", "File", "file.save", "store write 保存"),
     (SaveAs, "Save as…", "File", "file.saveAs", "copy rename 名前を付けて保存"),
-    (SaveVersion, "Save version as…", "File", "file.saveVersion", "snapshot history commit バージョンを保存"),
+    (SaveVersionWithNote, "Save version with note…", "File", "file.saveVersion", "snapshot history commit メモ付きで版を保存"),
+    (SaveVersion, "Save version as…", "File", "file.saveVersionAs", "snapshot history commit バージョンを保存"),
     (ImportAudio, "Import audio…", "File", "file.import", "add file wav オーディオをインポート"),
     (Export, "Export audio…", "File", "file.export", "render bounce mixdown stems 書き出し エクスポート"),
     (Quit, "Quit NDMS", "File", "file.exit", "quit close leave 終了"),
     (Undo, "Undo", "Edit", "edit.undo", "back revert 元に戻す"),
     (Redo, "Redo", "Edit", "edit.redo", "forward やり直し"),
     (Consolidate, "Consolidate clips", "Edit", "edit.consolidate", "join merge glue クリップを結合"),
+    (PasteBounced, "Paste bounced audio", "Edit", "edit.pasteBounced", "render selection print バウンスした音声を貼り付け"),
     (ShowArrangement, "Show Arrangement", "View", "view.arrangement", "timeline linear アレンジを表示"),
     (ShowSession, "Show Session", "View", "view.session", "clips grid launch セッションを表示"),
     (ShowModular, "Show Modular", "View", "view.modular", "graph patch cv モジュラーを表示"),
@@ -156,7 +158,7 @@ impl Shortcut {
 
     pub(super) fn settings_page(self) -> Option<Page> {
         Some(match self {
-            AudioSettings => Page::AudioEngine,
+            AudioSettings => Page::Connection(ConnectionPage::Audio),
             InputSettings => Page::Connection(ConnectionPage::Inputs),
             MidiSettings => Page::Midi,
             GamepadSettings => Page::Connection(ConnectionPage::Gamepads),
@@ -368,6 +370,10 @@ impl Desktop {
             Open => Action::OpenPicker,
             Save => Action::Save,
             SaveAs => Action::SaveAs { version: false },
+            SaveVersionWithNote if self.settings.current.record_version_history => {
+                Action::SaveVersionWithNote
+            }
+            SaveVersionWithNote => return Err("Enable version history first."),
             SaveVersion if self.settings.current.record_version_history => {
                 Action::SaveAs { version: true }
             }
@@ -391,6 +397,19 @@ impl Desktop {
                 Action::ConsolidateClips
             }
             Consolidate => return Err("Select clips or a range in Arrangement first."),
+            PasteBounced
+                if self.arrangement_visible()
+                    && self
+                        .freeze_availability()
+                        .blocked(crate::freeze::Edit::Freeze)
+                        .is_none()
+                    && arrangement.selection.is_some_and(|selection| {
+                        arrangement.can_paste_bounced(session, selection.track)
+                    }) =>
+            {
+                Action::PasteBounced(stamp, None)
+            }
+            PasteBounced => return Err("Select a range and a destination audio track first."),
             ShowPlayhead if self.arrangement_visible() => Action::ShowPlayhead,
             ShowPlayhead => return Err("Show Arrangement to find the playhead."),
             ShowArrangement => Action::ShowWorkspaceView(View::Arrangement),
@@ -523,6 +542,8 @@ impl Shortcut {
                     | Open
                     | Save
                     | SaveAs
+                    | SaveVersionWithNote
+                    | PasteBounced
                     | Export
                     | Quit
                     | RetryTake

@@ -430,6 +430,7 @@ impl DeviceEditor {
         let width = match view {
             Some((_, true)) => 280.0,
             Some((_, false)) => 720.0,
+            None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => 960.0,
             None => 480.0,
         };
         let title = format!("{name} · {track_name}");
@@ -457,12 +458,14 @@ impl DeviceEditor {
         let mut restore = false;
         let mut dock = false;
         let id = target.viewport();
-        ctx.show_viewport_immediate(
+        crate::window_chrome::MAIN_CHROME.secondary(
+            ctx,
             id,
             ViewportBuilder::default()
                 .with_title(&title)
                 .with_inner_size([width, 600.0])
                 .with_min_inner_size([280.0, 240.0]),
+            language,
             |ctx, class| {
                 let has_dialog =
                     self.racks.has_confirmation() || self.instrument_transfer.is_some();
@@ -485,8 +488,14 @@ impl DeviceEditor {
                             button.request_focus();
                         }
                         dock = button.clicked();
-                        ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
-                            .on_hover_text(&title);
+                        if class == ViewportClass::Embedded
+                            || crate::window_chrome::MAIN_CHROME
+                                == crate::window_chrome::Chrome::Native
+                            || ctx.input(|input| input.viewport().fullscreen == Some(true))
+                        {
+                            ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
+                                .on_hover_text(&title);
+                        }
                     });
                     if dock {
                         return;
@@ -652,36 +661,6 @@ impl DeviceEditor {
                                 if let Some(open) = open {
                                     self.open_child(ui.ctx(), card, chain, open);
                                 }
-                            } else if mode == PageMode::Gui
-                                && let Some((outer_chain, index, params)) = page.mosaic()
-                            {
-                                let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
-                                let count = self
-                                    .device_meters
-                                    .as_ref()
-                                    .and_then(|meters| {
-                                        meters.rack(
-                                            session,
-                                            chain.track,
-                                            outer_chain.map_or(
-                                                ndms_engine::RackAddress::Instrument,
-                                                ndms_engine::RackAddress::Drum,
-                                            ),
-                                        )
-                                    })
-                                    .map_or(0, |rack| rack.instrument_scope(index, &mut scope));
-                                self.mosaic.show(
-                                    ui,
-                                    session,
-                                    super::mosaic::Target::Rack {
-                                        rack: card.id,
-                                        outer_chain,
-                                        chain: index,
-                                    },
-                                    params,
-                                    edits,
-                                    &scope[..count],
-                                );
                             } else {
                                 page.show(
                                     ui,
@@ -695,8 +674,11 @@ impl DeviceEditor {
                                         }),
                                     },
                                     edits,
-                                    aurora,
-                                    &mut self.sampler,
+                                    child::Editors {
+                                        aurora,
+                                        sampler: &mut self.sampler,
+                                        mosaic: &mut self.mosaic,
+                                    },
                                 );
                             }
                         } else {

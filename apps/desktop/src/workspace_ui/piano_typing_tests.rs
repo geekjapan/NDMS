@@ -56,14 +56,18 @@ fn render(ctx: &Context, app: &mut Desktop, input: RawInput) -> FullOutput {
 }
 
 fn highlights(output: &FullOutput) -> Vec<&str> {
+    let accent = color(AMBER);
+    let black = role_color("KeyBlack", color(WELL));
     let mut keys = Vec::new();
     let mut rows = Vec::new();
     for shape in &output.shapes {
         if let Shape::Rect(rect) = &shape.shape {
-            if rect.fill == AMBER && rect.rect.width() == 43.0 {
+            if rect.fill == accent && rect.rect.width() == 43.0 {
                 keys.push(rect.rect.top());
             }
-            if rect.fill == mix(WELL, AMBER, 0.19) || rect.fill == mix(CANVAS, AMBER, 0.19) {
+            if rect.fill == mix(black, accent, 0.19)
+                || rect.fill == mix(color(CANVAS), accent, 0.19)
+            {
                 rows.push(rect.rect.top());
             }
         }
@@ -211,7 +215,6 @@ fn entering_text_clears_a_held_note_and_prevents_new_notes() {
     assert_eq!(text, "w");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn gamepads_highlight_their_exact_notes_and_release_on_disconnect_focus_loss_and_disable() {
     use ndms_io::gamepad::Sample;
@@ -239,6 +242,7 @@ fn gamepads_highlight_their_exact_notes_and_release_on_disconnect_focus_loss_and
         (app.playback.keyboard_pitches(), labels)
     };
     assert_eq!(draw(&mut app, &[sample(1, &[0])], true, vec![], 1).0, 0);
+    app.settings.current.synthetic_gamepads = true;
     app.settings.current.gamepad_enabled = true;
     draw(&mut app, &[sample(1, &[])], true, vec![], 2);
     let (pitches, highlighted) = draw(

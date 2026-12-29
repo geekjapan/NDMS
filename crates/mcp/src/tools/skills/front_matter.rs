@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{DeviceTarget, HashMap, Targets};
+use super::{DeviceTarget, HashMap, PluginTarget, Targets};
 
 #[derive(Default)]
 pub(super) struct Header<'a> {
@@ -11,6 +11,7 @@ pub(super) struct Header<'a> {
 }
 
 pub(super) fn parse(text: &str) -> Option<(Header<'_>, &str)> {
+    let text = text.trim_start_matches('\u{feff}');
     let mut lines = text.split_inclusive('\n');
     let first = lines.next()?;
     if first.trim_end() != "---" {
@@ -40,6 +41,7 @@ pub(super) fn parse(text: &str) -> Option<(Header<'_>, &str)> {
                     header.tags.push(unquote(tag.trim()));
                 }
                 "targets" => target(&mut header.targets, line)?,
+                "name" | "version" | "description" | "license" | "author" | "kind" => return None,
                 _ => {}
             }
             continue;
@@ -64,6 +66,10 @@ pub(super) fn parse(text: &str) -> Option<(Header<'_>, &str)> {
                     }
                 }
             }
+            "requires" if !unquote(value).is_empty() => {
+                map(value)?;
+            }
+            "description" | "author" if value.starts_with(['[', '{']) => return None,
             _ => {}
         }
     }
@@ -75,24 +81,57 @@ fn target<'a>(targets: &mut Targets<'a>, field: &'a str) -> Option<()> {
     match key {
         "genre" if targets.genre.is_none() => targets.genre = Some(unquote(value)),
         "device" if targets.device.is_none() => targets.device = Some(device(value)?),
+        "plugin" if targets.plugin.is_none() => targets.plugin = Some(plugin(value)?),
         _ => return None,
     }
     Some(())
 }
 
-fn device(value: &str) -> Option<DeviceTarget<'_>> {
-    let values = value.strip_prefix('{')?.strip_suffix('}')?;
+fn map(value: &str) -> Option<HashMap<&str, &str>> {
+    let values = value.strip_prefix('{')?.strip_suffix('}')?.trim();
     let mut fields = HashMap::new();
+    if values.is_empty() {
+        return Some(fields);
+    }
     for field in flow(values) {
         let (key, value) = pair(field)?;
         if fields.insert(key, unquote(value)).is_some() {
             return None;
         }
     }
+    Some(fields)
+}
+
+fn device(value: &str) -> Option<DeviceTarget<'_>> {
+    let fields = map(value)?;
     Some(DeviceTarget {
         family: fields.get("family").copied().unwrap_or("audio"),
         kind: fields.get("kind")?.parse().ok()?,
         version: fields.get("version")?.parse().ok()?,
+    })
+}
+
+fn plugin(value: &str) -> Option<PluginTarget<'_>> {
+    let fields = map(value)?;
+    let format = *fields.get("format")?;
+    let name = *fields.get("name")?;
+    let vendor_url = fields.get("vendorUrl").copied();
+    if format.is_empty() || name.is_empty() {
+        return None;
+    }
+    if let Some(url) = vendor_url
+        && !url
+            .parse::<hyper::Uri>()
+            .is_ok_and(|uri| uri.scheme_str() == Some("https") && uri.host().is_some())
+    {
+        return None;
+    }
+    Some(PluginTarget {
+        format,
+        name,
+        uid: fields.get("uid").copied(),
+        versions: fields.get("versions").copied(),
+        vendor_url,
     })
 }
 

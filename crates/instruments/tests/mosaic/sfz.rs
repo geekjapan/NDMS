@@ -46,6 +46,30 @@ fn saved_mosaic_reads_numeric_prefixes_and_defaults_without_relaxing_limits() {
 }
 
 #[test]
+fn f1273_articulations_include_inactive_regions_and_inherited_ranges() {
+    let import = convert_sfz(
+        "tone.sfz",
+        "<control> label_cc110=Take set_cc110=72\n#define $edge 64\n#include \"zones.inc\"",
+        &BTreeMap::new(),
+        |path| {
+            assert_eq!(path, "zones.inc");
+            Some(
+                "<master> locc1=25 <group> locc110=$edge <region> sample=a.wav \
+                <group> hicc110=63 <region> sample=b.wav <region> sample=c.wav"
+                    .into(),
+            )
+        },
+        |path| Some(path.into()),
+    )
+    .unwrap();
+    assert_eq!(import.summary.imported, 0);
+    assert_eq!(import.summary.cc_state[&110], 72);
+    assert_eq!(import.summary.cc_labels[&110], "Take");
+    assert_eq!(import.summary.cc_ranges[&110], [(0, 63), (64, 127)].into());
+    assert_eq!(import.summary.cc_ranges[&1], [(25, 127)].into());
+}
+
+#[test]
 fn sfz_import_maps_inherited_regions_and_reports_articulations() {
     let entry = r#"
 <control> default_path=..\Samples\ set_cc110=0 set_hdcc20=0.5 label_cc110=Brush or sticks

@@ -268,7 +268,7 @@ fn tool_preview(roll: &Roll) -> Option<Value> {
     )
 }
 
-fn set_numeric(roll: &mut Roll, display: &str, value: f64) {
+pub(super) fn set_numeric(roll: &mut Roll, display: &str, value: f64) {
     use eframe::egui::accesskit::ActionData;
 
     let tree = roll
@@ -345,6 +345,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 .selected_notes
                 .extend(&roll.session.note_ids(clip).unwrap()[..3]);
         }
+        let selected = roll.editor.selected_notes.clone();
         roll.generate(tool, transform);
         assert!(roll.control("More…").1.is_empty());
         match tool {
@@ -365,10 +366,10 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         }
         assert!(roll.control("More…").1.is_empty());
         let replace = tool_preview(&roll).unwrap_or_else(|| panic!("{tool}: no Replace preview"));
-        assert!(roll.control("New seed").1.is_empty());
+        set_numeric(&mut roll, "Seed 1", 2.0);
         let rerolled = tool_preview(&roll);
         if matches!(tool, "Rhythm" | "Seed" | "Melodic Steps" | "Randomize") {
-            assert_ne!(rerolled.as_ref(), Some(&replace), "{tool}: New seed");
+            assert_ne!(rerolled.as_ref(), Some(&replace), "{tool}: seed 2");
         } else {
             assert_eq!(
                 rerolled.as_ref(),
@@ -402,11 +403,20 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
             let replace_notes = array(&replace["tracks"][track]["midiClips"][0]["notes"]);
             let add_notes = array(&add["tracks"][track]["midiClips"][0]["notes"]);
             assert_ne!(replace_notes, original, "{tool}, track {track}: Replace");
-            assert_eq!(
-                &add_notes[..original.len()],
-                original,
-                "{tool}, track {track}: Add"
-            );
+            // Nota 0.64.1 shortens the earlier note when Add retriggers its pitch.
+            let lengths = match tool {
+                "Arpeggiate" => [0.5, 0.06, 0.2],
+                "Ornament" => [0.125, 0.03, 0.1],
+                "Quantize" => [0.6, 0.06, if track == 0 { 0.12 } else { 0.07 }],
+                _ => [0.6, 0.06, 0.2],
+            };
+            for (index, length) in lengths.into_iter().enumerate() {
+                let mut updated = add_notes[index].clone();
+                close(&updated["length"], length);
+                updated["length"] = original[index]["length"].clone();
+                assert_eq!(updated, original[index], "{tool}, track {track}: Add");
+            }
+            assert_eq!(add_notes[3], original[3]);
             assert!(
                 replace_notes.contains(&original[3]),
                 "{tool}, track {track}: unselected note"
@@ -475,6 +485,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 "{tool}: Add would duplicate existing notes"
             );
         } else {
+            assert!(roll.editor.selected_notes.is_empty());
             roll.apply(&commands);
             assert_eq!(roll.session.document().manifest(), &add, "{tool}: Add");
             roll.undo();
@@ -483,6 +494,7 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
                 &before,
                 "{tool}: undo Add"
             );
+            roll.editor.selected_notes = selected.clone();
         }
 
         assert!(roll.control("More…").1.is_empty());
@@ -491,10 +503,12 @@ fn all_clip_tools_preview_and_apply_to_the_selected_notes_in_two_clips() {
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
         let (_, commands) = roll.control("Apply");
+        assert!(roll.editor.selected_notes.is_empty());
         roll.apply(&commands);
         assert_eq!(roll.session.document().manifest(), &replace, "{tool}");
         roll.undo();
         assert_eq!(roll.session.document().manifest(), &before, "{tool}");
+        roll.editor.selected_notes = selected;
 
         assert!(roll.control("More…").1.is_empty());
         assert!(roll.control("New seed").1.is_empty());

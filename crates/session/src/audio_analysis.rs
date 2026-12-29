@@ -2,7 +2,7 @@
 // Arrangement placement adapted from Nota ClipAi.ApplyStems and AiTools at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_project::{ProjectDocument, StreamedAudio};
 use ndms_racks::{RackKind, RackState};
 use serde_json::json;
 use std::borrow::Cow;
@@ -23,7 +23,7 @@ pub struct AudioAnalysisEdit {
     preview: EditPreview,
     source: (TrackId, usize),
     receipt: AudioAnalysisReceipt,
-    stems: Option<[PreparedAudio; 4]>,
+    stems: Option<[StreamedAudio; 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -145,7 +145,7 @@ impl AudioClipAnalysis {
 
     pub fn prepare_stems(
         self,
-        stems: [PreparedAudio; 4],
+        stems: [StreamedAudio; 4],
     ) -> Result<AudioAnalysisEdit, SessionError> {
         let source = self.clip();
         let mut result = None;
@@ -165,8 +165,9 @@ impl AudioClipAnalysis {
                     .zip(&stems)
                     .enumerate()
                 {
+                    asset.check_backing()?;
                     edit.document =
-                        Cow::Owned(edit.document.with_prepared_audio_asset(asset.clone())?);
+                        Cow::Owned(edit.document.with_staged_streamed_audio(asset.clone()));
                     edit.create_track(TrackKind::Audio, name)?;
                     let track = edit.ids.0.last().expect("created stem track").id;
                     edit.insert_track_at(track, source_track + 1 + index)?;

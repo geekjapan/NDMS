@@ -51,7 +51,7 @@ mod transport_readouts_tests;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
-pub(crate) use theme_offscreen::{PreviewScene, ScriptPreviews, render_theme};
+pub(crate) use theme_offscreen::{Canvas, PreviewScene, ScriptPreviews, render_theme};
 
 const INITIAL_SCENE_ROWS: usize = 8;
 
@@ -260,7 +260,6 @@ impl Desktop {
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
-        detached_keys::set_palette_keys(ctx, &self.settings.current);
         crate::settings::editor_keys::install(ctx, &self.settings.current);
         documentation::set_language(ctx, &self.settings.preview().translation());
         if !self.assistant_visible() {
@@ -279,6 +278,7 @@ impl Desktop {
             self.clip_maximized = false;
             self.focus_clip_toggle = false;
         }
+        self.publish_recording_arms(ctx);
         self.live_midi_takes = self.workspace.as_ref().map_or_else(Vec::new, |workspace| {
             self.studio.follow_clip_revision(&workspace.session);
             self.recording.midi_takes(&workspace.session)
@@ -302,6 +302,8 @@ impl Desktop {
                 data.remove::<f64>(id);
             }
         });
+        self.device_editor
+            .prepare_twin(ctx, self.playback.beat, || self.browser.twin_part_presets());
         self.device_editor.device_meters = self
             .workspace
             .as_ref()
@@ -310,6 +312,12 @@ impl Desktop {
         if let Some(workspace) = &mut self.workspace
             && !self.show_welcome
         {
+            self.device_editor.sync_midi_outputs(
+                &workspace.session,
+                &mut self.playback,
+                self.settings.midi_inventory(),
+                self.recording.busy(),
+            );
             let progress = self
                 .playback
                 .mosaic_progress(&workspace.session)
@@ -496,6 +504,19 @@ impl Desktop {
                 self.stop_mcp();
                 self.mcp.error = Some(error.to_string());
             }
+            if let Some(source) = crate::browser::mosaic::Instrument::take(ctx)
+                && self.pending_project_save.is_none()
+                && !self.recording.busy()
+                && (!source.from_library || self.browser.in_approved_folder(&source.path))
+                && self
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|w| w.session.stamp() == source.stamp)
+            {
+                self.browser.stop_sample_player();
+                self.mosaic_import
+                    .open_local(source.stamp, source.path, source.from_library);
+            }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()
                 && !self.mosaic_import_window(ctx)
@@ -521,6 +542,13 @@ impl Desktop {
                     ws.assets.set_streaming(enabled, ws.session.document(), ctx);
                 }
             }
+        }
+        if !self.settings.showing_audio_tests()
+            || self.modal.is_some()
+            || self.operation_modal_active()
+            || self.recording.busy()
+        {
+            self.playback.stop_audio_tests();
         }
         if self.modal.is_none()
             && !self.operation_modal_active()
@@ -607,7 +635,7 @@ impl Desktop {
             Action::ImportAudio,
             actions,
         );
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             menu(
                 ui,
                 tr("Import SF2 or SFZ instrument…"),
@@ -631,6 +659,17 @@ impl Desktop {
             &self.settings.current.label(ctx, Shortcut::SaveAs),
             self.workspace.is_some() && !self.show_welcome,
             Action::SaveAs { version: false },
+            actions,
+        );
+        menu(
+            ui,
+            tr("Save version with note…"),
+            &self
+                .settings
+                .current
+                .label(ctx, Shortcut::SaveVersionWithNote),
+            self.workspace.is_some() && !self.show_welcome,
+            Action::SaveVersionWithNote,
             actions,
         );
         menu(
@@ -722,7 +761,7 @@ impl Desktop {
                                 .map_or(tr("Untitled").into(), |path| path.to_string_lossy()),
                         );
                         if self.dirty() {
-                            ui.label(RichText::new(tr("Unsaved")).size(11.0).color(AMBER));
+                            ui.label(RichText::new(tr("Unsaved")).size(11.0).color(color(AMBER)));
                         }
                     }
                     if let Some(workspace) = &self.workspace
@@ -817,8 +856,11 @@ impl Desktop {
                     });
                 });
                 let rect = ui.max_rect();
-                ui.painter()
-                    .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE));
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0, color(LINE)),
+                );
             });
     }
 
@@ -998,6 +1040,7 @@ impl Desktop {
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
+        let modular_shortcuts = self.detached_keys_available();
         let session_can_start =
             self.view == View::Session && !self.playback.playing && self.play_ready();
         let freeze_availability = self.freeze_availability();
@@ -1130,6 +1173,9 @@ impl Desktop {
                             &mixer::CueOutput::read(&self.playback),
                         )
                     } else {
+                        workspace.arrangement.track_headers =
+                            self.settings.preview().dock_placement.track_headers;
+                        workspace.arrangement.freeze_availability = freeze_availability;
                         self.studio.show_modular(
                             ui,
                             &workspace.session,
@@ -1137,6 +1183,21 @@ impl Desktop {
                             self.playback.cue_output().as_deref(),
                             language,
                             crate::studio::ModularCards {
+                                headers: Some(crate::arrangement::ModularHeaders {
+                                    arrangement: &mut workspace.arrangement,
+                                    song: &workspace.song,
+                                    menu: track_menu,
+                                    show_cue: mixer::CueOutput::read(&self.playback)
+                                        .show_track_keys(crate::song::array(
+                                            &workspace.session.document().manifest()["tracks"],
+                                        )),
+                                    processing: self
+                                        .browser
+                                        .arrangement_audio_imports(&workspace.session)
+                                        .processing_tracks,
+                                }),
+                                shortcuts: modular_shortcuts.then_some(&self.settings.current),
+                                activity: self.playback.routing_activity(&workspace.session),
                                 editor: &mut self.device_editor,
                                 editable: kit_drops_allowed,
                                 cv_readback: self
@@ -1146,6 +1207,7 @@ impl Desktop {
                         )
                     };
                     modular_palette = input.modular_palette;
+                    actions.extend(input.window_actions);
                     if kit_drops_allowed && let Some(drop) = input.kit_drop {
                         drop.enqueue(ctx, &workspace.session);
                     }
@@ -1307,7 +1369,7 @@ impl Desktop {
                                     format!("{:.0} px/beat", workspace.arrangement.pixels_per_beat),
                                     10.0,
                                 )
-                                .color(MUTED),
+                                .color(color(MUTED)),
                             );
                             if ui
                                 .add_sized([28.0, 27.0], quiet_button("−"))
@@ -1404,6 +1466,9 @@ impl Desktop {
                 if let Some(location) = input.clip_location {
                     actions.push(Action::LocateClip(stamp, location));
                 }
+                if let Some(at) = input.paste_bounced {
+                    actions.push(Action::PasteBounced(stamp, Some(at)));
+                }
                 if input.consolidate {
                     actions.push(Action::ConsolidateClips);
                 }
@@ -1411,7 +1476,7 @@ impl Desktop {
                     actions.push(Action::AnalyzeAudioClip(stamp, track, index, kind));
                 }
                 if input.setup_transcription {
-                    self.analysis.show_model_manager();
+                    self.analysis.show_transcription_setup();
                     self.analysis_visible = true;
                     ctx.request_repaint();
                 }
@@ -1989,6 +2054,8 @@ impl Desktop {
                             &workspace.song,
                             &workspace.assets,
                             (track, scene, clip, row),
+                            self.playback
+                                .pattern_slot_position(&workspace.session, track, scene),
                         )
                     })
                     .inner
@@ -2059,12 +2126,14 @@ impl Desktop {
             return;
         }
         self.read_clip_presses(ctx);
-        ctx.show_viewport_immediate(
+        crate::window_chrome::MAIN_CHROME.secondary(
+            ctx,
             ViewportId::from_hash_of(CLIP_WINDOW_ID),
             ViewportBuilder::default()
                 .with_title("NDMS Clip Editor")
                 .with_inner_size([900.0, 620.0])
                 .with_min_inner_size([390.0, 330.0]),
+            self.settings.preview().ui_language(),
             |ctx, class| self.floating_clip_editor_contents(ctx, class, actions),
         );
     }
@@ -2235,16 +2304,17 @@ impl Desktop {
     fn mixer_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
+        let detail_docked = self.detail_docked();
         let workspace = self
             .workspace
-            .as_ref()
+            .as_mut()
             .expect("a dock requires a workspace");
         let area = ctx.available_rect();
         let grip = dock::mixer_grip(ctx);
         let available = area.height() - grip as f32;
         let heights = dock::mixer_heights(ctx);
         let mut fitted = heights;
-        let main_height = if self.detail_docked() {
+        let main_height = if detail_docked {
             dock::DETAIL_MAIN_HEIGHT
         } else {
             let spacing = &ctx.style().spacing;
@@ -2355,12 +2425,13 @@ impl Desktop {
                         self.playback.playing,
                         self.playback.mixer_stereo(&workspace.session),
                         Some(mixer::Readback {
+                            folded_groups: &workspace.arrangement.folded_groups,
                             beat: self.playback.beat,
                             master: self.playback.mixer_master_controls(&workspace.session),
                         }),
                         mixer::CueOutput::read(&self.playback),
                     );
-                    take_mixer(result, workspace.session.stamp(), actions);
+                    take_mixer(result, workspace, actions);
                 };
                 if height < heights.minimum {
                     egui::ScrollArea::vertical()
@@ -2396,12 +2467,17 @@ impl Desktop {
         let heights = mixer::heights(ctx, id);
         let chrome = dock::WINDOW_HEADER + 20. + ctx.style().spacing.item_spacing.y;
         let mut window_actions = Vec::new();
-        let (close_requested, minimized) = ctx.show_viewport_immediate(
+        let (close_requested, minimized) = crate::window_chrome::MAIN_CHROME.secondary(
+            ctx,
             id,
             ViewportBuilder::default()
                 .with_title(tr("Mixer · NDMS"))
-                .with_inner_size([720.0, (heights.natural + chrome).max(460.)])
+                .with_inner_size([
+                    mixer::window_width(ctx, id),
+                    (heights.natural + chrome).max(460.),
+                ])
                 .with_min_inner_size([440.0, heights.minimum + chrome]),
+            self.settings.preview().ui_language(),
             |ctx, class| {
                 let floating = class == ViewportClass::Immediate
                     && !ctx.input(|input| input.viewport().close_requested());
@@ -2416,7 +2492,7 @@ impl Desktop {
                 let editing = !self.recording.capturing();
                 let workspace = self
                     .workspace
-                    .as_ref()
+                    .as_mut()
                     .expect("a mixer requires a workspace");
                 let selected = mixer_selection(workspace);
                 let track = workspace.selected_track();
@@ -2463,12 +2539,13 @@ impl Desktop {
                             self.playback.playing,
                             self.playback.mixer_stereo(&workspace.session),
                             Some(mixer::Readback {
+                                folded_groups: &workspace.arrangement.folded_groups,
                                 beat: self.playback.beat,
                                 master: self.playback.mixer_master_controls(&workspace.session),
                             }),
                             mixer::CueOutput::read(&self.playback),
                         ),
-                        workspace.session.stamp(),
+                        workspace,
                         actions,
                     );
                     crate::connections::assistant_manual::outline_rect(
@@ -2697,8 +2774,11 @@ impl Desktop {
             ))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                ui.painter()
-                    .vline(rect.left() - 0.5, rect.y_range(), Stroke::new(1.0, LINE));
+                ui.painter().vline(
+                    rect.left() - 0.5,
+                    rect.y_range(),
+                    Stroke::new(1.0, color(LINE)),
+                );
                 ui.label(strong(tr("Inspector"), 16.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.inspector, Inspector::Selection, tr("Selection"));
@@ -2839,6 +2919,7 @@ impl Desktop {
                     );
                     if !self.settings.is_open() {
                         self.settings.updates.notice(ui, &translation, actions);
+                        self.settings.language_notice(ui, &translation, actions);
                     }
                     if let Some(fps) = self.settings.graphics_fps_label()
                         && ui.available_width() >= 100.0
@@ -2869,7 +2950,7 @@ impl Desktop {
                         if ui
                             .add_sized(
                                 [device_width, 20.0],
-                                Button::new(RichText::new(&end).size(11.0).color(MUTED))
+                                Button::new(RichText::new(&end).size(11.0).color(color(MUTED)))
                                     .frame(false)
                                     .truncate(),
                             )
@@ -2933,16 +3014,22 @@ impl Desktop {
                             if color != DANGER && self.show_audio_import_progress(ui, width) {
                                 return;
                             }
-                            let text =
-                                egui::Label::new(RichText::new(&status).size(11.0).color(color))
-                                    .truncate();
+                            let text = egui::Label::new(
+                                RichText::new(&status)
+                                    .size(11.0)
+                                    .color(crate::theme::color(color)),
+                            )
+                            .truncate();
                             ui.add_sized([width, 20.0], text).on_hover_text(&status);
                         });
                     }
                 });
                 let rect = ui.max_rect();
-                ui.painter()
-                    .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, LINE));
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top() + 0.5,
+                    Stroke::new(1.0, color(LINE)),
+                );
             });
     }
 
@@ -3218,7 +3305,28 @@ impl Desktop {
             &tools,
             plugin_target,
             |page, ui, draft| match page {
+                page @ (ConnectionPage::Audio | ConnectionPage::Outputs) => {
+                    if let Some(action) = self.devices.audio_panel(
+                        ui,
+                        &self.playback,
+                        session.is_some(),
+                        self.recording.busy(),
+                        Some(page),
+                        draft.ui_language(),
+                    ) {
+                        actions.push(action);
+                    }
+                    self.playback
+                        .audio_tests(ui, page, self.recording.busy(), draft.ui_language());
+                }
                 ConnectionPage::Inputs => {
+                    #[cfg(all(windows, target_pointer_width = "64"))]
+                    if let Some(action) =
+                        self.devices
+                            .driver_inputs(ui, &self.playback, self.recording.busy())
+                    {
+                        actions.push(action);
+                    }
                     self.recording
                         .show_input_setup(ui, self.playback.asio_input(), draft, actions)
                 }
@@ -3271,7 +3379,7 @@ impl Desktop {
                             self.workspace.as_ref().map(|ws| ws.session.stamp()),
                         );
                     }
-                    self.analysis.mcp_sharing(ui, server);
+                    self.analysis.mcp_sharing(ui, server, &mut self.browser);
                     if server.has_toolset("instruments")
                         && let Some(workspace) = &self.workspace
                     {
@@ -3649,7 +3757,7 @@ impl Desktop {
             Modal::Changes(transition @ (Transition::Quit | Transition::RestartSettings(_))) => {
                 match self.quit_dialog(ctx, now, false) {
                     Some(QuitChoice::Save) => {
-                        self.save_project(ctx, Some(transition));
+                        self.save_project(ctx, Some(transition), None);
                     }
                     Some(QuitChoice::Discard) => self.perform(transition, ctx),
                     Some(QuitChoice::Cancel) => {}
@@ -3708,7 +3816,7 @@ impl Desktop {
                 });
                 match result.inner {
                     Some(Decision::Save) => {
-                        self.save_as(ctx, false, Some(transition));
+                        self.save_as(ctx, false, Some(transition), None);
                     }
                     Some(Decision::Discard) => self.perform(transition, ctx),
                     Some(Decision::Cancel) => {}
@@ -3834,6 +3942,59 @@ impl Desktop {
                     Some(Decision::Later) => {}
                     None if result.should_close() => {}
                     None => self.modal = Some(Modal::Recovery),
+                }
+            }
+            Modal::VersionNote {
+                stamp,
+                mut value,
+                initial_focus,
+            } => {
+                let ime = self.ime_active || self.ime_input;
+                let result = egui::Modal::new("save-version-note".into()).show(ctx, |ui| {
+                    ui.set_width(355.0);
+                    ui.label(strong(tr("Save version"), 21.0));
+                    let prompt = ui.label(secondary(tr("What changed in this version?")));
+                    let edit = text_edit(
+                        ui,
+                        egui::TextEdit::singleline(&mut value).desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(prompt.id);
+                    if initial_focus {
+                        edit.request_focus();
+                    }
+                    let enter =
+                        !ime && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button(tr("Cancel"))).clicked() {
+                            Some(false)
+                        } else if ui.add(primary_button(tr("Save"))).clicked() || enter {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) if !value.trim().is_empty() => {
+                        if self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|w| w.session.stamp() == stamp)
+                        {
+                            self.save_project(ctx, None, Some(value.trim().to_owned()));
+                        } else {
+                            self.error("Project save cancelled", "The editing session changed.");
+                        }
+                    }
+                    None if ime || !result.should_close() => {
+                        self.modal = Some(Modal::VersionNote {
+                            stamp,
+                            value,
+                            initial_focus: false,
+                        });
+                    }
+                    _ => {}
                 }
             }
             Modal::Versions(browser) => self.show_version_history(ctx, actions, browser),
@@ -3966,7 +4127,11 @@ fn mixer_selection(workspace: &Workspace) -> Option<mixer::MixerSelection> {
             .then_some(mixer::MixerSelection::Master))
 }
 
-fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mut Vec<Action>) {
+fn take_mixer(input: mixer::MixerInput, workspace: &mut Workspace, actions: &mut Vec<Action>) {
+    let stamp = workspace.session.stamp();
+    if let Some(group) = input.toggle_group {
+        workspace.arrangement.toggle_group(group);
+    }
     match input.selection {
         Some(mixer::MixerSelection::Track(track)) => actions.push(Action::SelectTrack(track)),
         Some(mixer::MixerSelection::Master) => {
@@ -4126,6 +4291,7 @@ fn menu(
         action,
         Action::OpenPicker
             | Action::Save
+            | Action::SaveVersionWithNote
             | Action::SaveAs { .. }
             | Action::Transition(Transition::New)
     ) {
@@ -4168,7 +4334,11 @@ fn tap_tempo_button(
     if let Some(rect) = drawn.rect(dots_id) {
         let lit = taps.checked_sub(1).map_or(0, |count| count % 4 + 1);
         for dot in 0..4 {
-            let color = if dot < lit { AMBER } else { SUBTLE };
+            let color = if dot < lit {
+                color(AMBER)
+            } else {
+                role_color("BorderStrong", color(SUBTLE))
+            };
             ui.painter().circle_filled(
                 pos2(rect.left() + 2.0 + dot as f32 * 6.0, rect.center().y),
                 2.0,
@@ -4823,7 +4993,7 @@ mod ime_tests;
 #[cfg(test)]
 mod project_keyboard_tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod gamepad_settings_tests;
 #[cfg(test)]
 mod piano_typing_tests;

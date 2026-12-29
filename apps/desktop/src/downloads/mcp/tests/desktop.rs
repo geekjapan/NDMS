@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Action, Inspector, Workspace};
 
+mod skills;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 fn context() -> Context {

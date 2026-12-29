@@ -6,7 +6,7 @@ use crate::Error;
 
 pub(crate) const MAX_PROGRAM_BYTES: usize = 2 << 20;
 pub(crate) const MAX_STATE_BYTES: usize = 1 << 20;
-pub(crate) const MAX_PARAMETERS: usize = 64;
+pub const MAX_PARAMETERS: usize = 64;
 pub(crate) const MAX_REGISTERS: usize = 256;
 pub(crate) const MAX_VOICES: usize = 64;
 pub(crate) const MAX_SAMPLES: usize = 8;

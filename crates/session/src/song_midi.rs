@@ -6,7 +6,7 @@ use crate::{
     ControllerTarget, DeviceId, DeviceKind, LaunchMapping, LaunchSource, ProjectSession,
     SessionError, device,
     edit::Candidate,
-    identity::DevicePosition,
+    identity::{DevicePosition, Identities},
     launch_mapping::{editable, global, row_index},
 };
 use ndms_project::ProjectDocument;
@@ -82,6 +82,22 @@ fn allowed(target: ControllerTarget) -> bool {
     )
 }
 
+fn read_control(row: &Value, ids: &Identities) -> Option<LaunchMapping> {
+    if row["SourceKind"] == 3 {
+        let number = u8::try_from(row["Number"].as_u64()?).ok()?;
+        let scope = if global(row) {
+            None
+        } else {
+            Some(ids.0.get(row_index(row, "ScopeTrackIndex")?)?.id)
+        };
+        return LaunchMapping::read_range(row, LaunchSource::Phone { number, scope });
+    }
+    if !global(row) {
+        return None;
+    }
+    LaunchMapping::read(row).filter(|m| !matches!(m.source, LaunchSource::Gamepad(_)))
+}
+
 impl ProjectSession {
     pub fn song_midi_device(&self, device: DeviceId) -> Option<(crate::TrackId, DeviceKind, i32)> {
         let pos = self.current.ids.device_position(device)?;
@@ -92,13 +108,7 @@ impl ProjectSession {
 
     pub fn song_midi_mappings(&self) -> impl Iterator<Item = SongMidiMapping> + '_ {
         self.document().midi_map_rows().iter().filter_map(|row| {
-            if !global(row) {
-                return None;
-            }
-            let mapping = LaunchMapping::read(row)?;
-            if matches!(mapping.source, LaunchSource::Gamepad(_)) {
-                return None;
-            }
+            let mapping = read_control(row, &self.current.ids)?;
             let kind = row["Kind"].as_i64()?;
             let target = if matches!(kind, 0..=2) {
                 let pos = device_position(row)?;
@@ -151,7 +161,7 @@ pub(crate) fn edit(
     mapping: Option<LaunchMapping>,
     name: &str,
 ) -> Result<(), SessionError> {
-    if mapping.is_some_and(|m| !m.valid() || matches!(m.source, LaunchSource::Gamepad(_))) {
+    if mapping.is_some_and(|m| !m.valid_control() || matches!(m.source, LaunchSource::Gamepad(_))) {
         return Err(SessionError::InvalidEdit("invalid MIDI control"));
     }
     let (kind, track, slot, param, custom, builtin) = match target {
@@ -188,13 +198,19 @@ pub(crate) fn edit(
             )
         }
     };
+    let scope = match mapping.map(|m| m.source) {
+        Some(LaunchSource::Phone {
+            scope: Some(track), ..
+        }) => candidate.track_index(track)? as i64,
+        _ => -1,
+    };
+    let ids = &candidate.ids;
     let matches = |r: &Value| {
-        global(r)
-            && r["Kind"] == kind
+        r["Kind"] == kind
             && r.get("TrackIndex").map_or(Some(-1), Value::as_i64) == Some(track)
             && r.get("DeviceIndex").map_or(Some(-1), Value::as_i64) == Some(slot)
             && r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param)
-            && r.get("SourceKind").is_none_or(|k| k == 0 || k == 1)
+            && read_control(r, ids).is_some()
     };
     let rows = editable(candidate.document.to_mut())?;
     let Some(mapping) = mapping else {
@@ -204,6 +220,9 @@ pub(crate) fn edit(
     let (source, channel, number) = mapping.wire_source();
     let mut update = json!({"Kind":kind,"TrackIndex":track,"DeviceIndex":slot,"ParamIndex":param,"SourceKind":source,
         "Channel":channel,"Number":number,"RangeMin":mapping.min,"RangeMax":mapping.max,"Invert":mapping.invert,"DisplayName":name});
+    if source == 3 {
+        update["ScopeTrackIndex"] = json!(scope);
+    }
     if let Some(binding) = custom {
         update["NdmsCustom"] = json!(binding);
         if kind == 1 {
@@ -214,9 +233,8 @@ pub(crate) fn edit(
     if let Some(code) = builtin {
         update["NdmsBuiltin"] = json!(code);
     }
-    let same_source = |row: &Value| {
-        global(row) && LaunchMapping::read(row).is_some_and(|m| m.source == mapping.source)
-    };
+    let same_source =
+        |row: &Value| read_control(row, ids).is_some_and(|m| m.source == mapping.source);
     let Some(first) = rows.iter().position(&matches) else {
         rows.push(update);
         return Ok(());
@@ -226,6 +244,7 @@ pub(crate) fn edit(
     rows.retain(|row| !matches(row) || !std::mem::replace(&mut kept, true));
     let fields = rows[first].as_object_mut().unwrap();
     fields.remove("NdmsCustom");
+    fields.remove("ScopeTrackIndex");
     fields.extend(update.as_object().unwrap().clone());
     if move_after_peers {
         let rebound = rows.remove(first);

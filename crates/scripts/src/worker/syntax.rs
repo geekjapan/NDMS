@@ -120,6 +120,7 @@ pub(super) fn diagnostic<'js>(
             line,
             column,
             message,
+            log: Vec::new(),
         }),
         None => message.into(),
     }

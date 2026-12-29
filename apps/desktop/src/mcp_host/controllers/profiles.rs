@@ -200,7 +200,12 @@ fn toggle(app: &mut Desktop, ctx: &Context, label: &str) {
                 ..Default::default()
             },
             |ctx| {
-                CentralPanel::default().show(ctx, |ui| app.mcp.host.controllers.show(ui, false));
+                CentralPanel::default().show(ctx, |ui| {
+                    app.mcp
+                        .host
+                        .controllers
+                        .show(ui, false, &app.settings.current)
+                });
             },
         )
     };
@@ -268,4 +273,187 @@ fn mcp_requires_fresh_sharing_when_the_same_input_reconnects_between_polls() {
     toggle(&mut app, &ctx, share);
     assert_eq!(list(&mut app), json!([original]));
     assert!(!http_tests::publishes(&mut app, "set_controller"));
+}
+
+#[test]
+fn f2272_owner_selects_named_inputs_independently_and_recovers_a_waiting_port() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, root.path());
+    for id in 1..=18 {
+        app.settings.current.set_performance_midi_input(id, true);
+    }
+    let inventory = || ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: (1..=18)
+            .map(|id| ndms_io::MidiPortInfo {
+                id,
+                name: if matches!(id, 1 | 2 | 17) {
+                    "Twin"
+                } else {
+                    "Unshared"
+                }
+                .into(),
+            })
+            .collect(),
+        outputs: vec![],
+        error: None,
+    };
+    let list = |app: &mut Desktop| call(app, &ctx, "list_midi_devices", json!({}));
+    let set = |app: &mut Desktop, uid: &Value, enabled: bool| {
+        http_tests::call(
+            app,
+            &ctx,
+            "set_midi_device_enabled",
+            json!({"uid":uid,"enabled":enabled}),
+            |_| {},
+        )
+    };
+    app.settings.set_midi_inventory(Ok(inventory()));
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    toggle(&mut app, &ctx, share);
+    assert_eq!(list(&mut app), json!([]));
+    for id in [1, 2, 17] {
+        toggle(
+            &mut app,
+            &ctx,
+            &format!("Share activity and listening for Twin ({id})"),
+        );
+    }
+    let devices = list(&mut app);
+    assert_eq!(devices.as_array().unwrap().len(), 3);
+    assert!(!devices.to_string().contains("Unshared"));
+    for row in devices.as_array().unwrap() {
+        assert_eq!(row["name"], "Twin");
+        assert_eq!(row["enabled"], true);
+    }
+    assert_eq!(devices[0]["overLimit"], false);
+    assert_eq!(devices[2]["overLimit"], true);
+    let first = &devices[0]["uid"];
+    let second = &devices[1]["uid"];
+    assert_ne!(first, second);
+    http_tests::assert_disabled(&set(&mut app, first, false));
+    toggle(&mut app, &ctx, "Allow MIDI Learn and controller changes");
+    http_tests::result(&set(&mut app, first, false));
+    let promoted = list(&mut app);
+    assert_eq!(promoted[0]["enabled"], false);
+    assert_eq!(promoted[1], devices[1]);
+    assert_eq!(promoted[2]["overLimit"], false);
+    assert_eq!(
+        app.settings
+            .current
+            .approved_midi_ports()
+            .collect::<Vec<_>>(),
+        (2..=17).collect::<Vec<_>>()
+    );
+    let saved = serde_json::to_value(&app.settings.current).unwrap();
+    let reopened: crate::settings::Preferences = serde_json::from_value(saved).unwrap();
+    assert!(reopened.midi_devices().is_none());
+    assert_eq!(
+        reopened.selected_midi_ports().collect::<Vec<_>>(),
+        (2..=18).collect::<Vec<_>>()
+    );
+    http_tests::result(&set(&mut app, first, true));
+    assert_eq!(list(&mut app)[0]["overLimit"], true);
+    toggle(&mut app, &ctx, "Share activity and listening for Twin (1)");
+    assert_eq!(set(&mut app, first, false)["result"]["isError"], true);
+    let mut changed = inventory();
+    changed.inputs[1].name = "Unshared replacement".into();
+    changed.inputs.push(changed.inputs[16].clone());
+    app.settings.set_midi_inventory(Ok(changed));
+    assert_eq!(list(&mut app), json!([]));
+    app.settings.set_midi_inventory(Ok(inventory()));
+    assert_eq!(list(&mut app), json!([]));
+    toggle(&mut app, &ctx, "Share activity and listening for Twin (2)");
+    assert_ne!(list(&mut app)[0]["uid"], *second);
+    app.settings
+        .set_midi_inventory(Err("Scan failed".to_owned()));
+    app.settings.set_midi_inventory(Ok(inventory()));
+    assert_eq!(list(&mut app), json!([]));
+    toggle(&mut app, &ctx, "Share activity and listening for Twin (2)");
+    assert_eq!(set(&mut app, second, false)["result"]["isError"], true);
+    app.settings.current.set_performance_midi_input(2, false);
+    assert_eq!(list(&mut app), json!([]));
+    app.settings.current.set_performance_midi_input(2, true);
+    assert_eq!(list(&mut app), json!([]));
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    app.stop_mcp();
+}
+
+#[test]
+fn f2272_disjoint_activity_expires_on_revoke_and_native_disconnect() {
+    use ndms_io::{MidiEvent, MidiInputPoll};
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, root.path());
+    for id in [21, 22] {
+        app.settings.current.set_performance_midi_input(id, true);
+    }
+    app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: [21, 22]
+            .into_iter()
+            .map(|id| ndms_io::MidiPortInfo {
+                id,
+                name: "Pad".into(),
+            })
+            .collect(),
+        outputs: vec![],
+        error: None,
+    }));
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    let list = |app: &mut Desktop| call(app, &ctx, "list_midi_devices", json!({}));
+    let activity = |app: &mut Desktop| call(app, &ctx, "get_midi_activity", json!({}));
+    let send = |app: &Desktop, id, word| {
+        app.mcp.host.controllers.performance.inject(
+            id,
+            MidiInputPoll::Event(MidiEvent::new(ndms_io::midi_host_time(), &[word]).unwrap()),
+        );
+    };
+    toggle(&mut app, &ctx, share);
+    toggle(&mut app, &ctx, "Allow MIDI Learn and controller changes");
+    toggle(&mut app, &ctx, "Share activity and listening for Pad (21)");
+    toggle(&mut app, &ctx, "Share activity and listening for Pad (22)");
+    let devices = list(&mut app);
+    let a = &devices[0]["uid"];
+    let b = &devices[1]["uid"];
+    send(&app, 21, 0x20b0_0a7f);
+    send(&app, 21, 0x20b0_0a43);
+    send(&app, 22, 0x20b0_0a0b);
+    assert_eq!(
+        activity(&mut app),
+        json!([
+            {"uid":a,"kind":"CC","channel":0,"number":10,"lastValue":67,"count":2},
+            {"uid":b,"kind":"CC","channel":0,"number":10,"lastValue":11,"count":1}
+        ])
+    );
+    call(&mut app, &ctx, "clear_midi_activity", json!({}));
+    assert_eq!(activity(&mut app), json!([]));
+    send(&app, 21, 0x2091_3c6f);
+    send(&app, 22, 0x2091_3c49);
+    toggle(&mut app, &ctx, "Share activity and listening for Pad (21)");
+    assert_eq!(
+        activity(&mut app),
+        json!([
+            {"uid":b,"kind":"Note","channel":1,"number":60,"lastValue":73,"count":1}
+        ])
+    );
+    app.mcp
+        .host
+        .controllers
+        .performance
+        .inject(22, MidiInputPoll::Disconnected);
+    assert_eq!(list(&mut app), json!([]));
+    assert_eq!(activity(&mut app), json!([]));
+    toggle(&mut app, &ctx, "Share activity and listening for Pad (22)");
+    assert_ne!(list(&mut app)[0]["uid"], *b);
+    assert_eq!(activity(&mut app), json!([]));
+    send(&app, 22, 0x2091_3c02);
+    toggle(&mut app, &ctx, share);
+    toggle(&mut app, &ctx, share);
+    assert_eq!(activity(&mut app), json!([]));
+    assert_eq!(list(&mut app), json!([]));
+    app.stop_mcp();
 }

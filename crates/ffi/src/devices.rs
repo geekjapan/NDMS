@@ -750,11 +750,10 @@ pub extern "C" fn nota_track_instrument_kind(handle: *const NotaEngine, track: i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_track_instrument_supports_mpe(handle: *const NotaEngine, track: i32) -> i32 {
-    with_device(handle, track, -1, 0, |row| {
-        i32::from(matches!(
-            row["kind"].as_i64(),
-            Some(0 | 1 | 2 | 5 | 6 | 9 | 14 | 16 | 17 | 18 | 19 | 20)
-        ))
+    access(handle, 0, 0, |engine| {
+        i32::from(engine.track_index(track).is_some_and(|index| {
+            ndms_session::rack_layout::instrument_supports_mpe(engine.document(), index)
+        }))
     })
 }
 
@@ -772,4 +771,32 @@ pub extern "C" fn nota_instrument_param_default(
             .and_then(|entry| entry.parameters.get(parameter as usize))
             .map_or(0.0, |parameter| parameter.default)
     })
+}
+
+#[test]
+fn f0820_mpe_follows_the_instruments_in_each_rack_chain() {
+    use crate::{
+        nota_engine_create, nota_engine_destroy,
+        rack::{
+            nota_engine_add_instrument_rack_track, nota_rack_add_chain, nota_rack_remove_chain,
+        },
+        rack_dev::nota_rackdev_add_chain,
+    };
+
+    let engine = nota_engine_create();
+    let track = nota_engine_add_instrument_rack_track(engine);
+    assert!(track > 0);
+    let supports = || nota_track_instrument_supports_mpe(engine, track);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rack_add_chain(engine, track, 7), 0);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rack_add_chain(engine, track, 0), 1);
+    assert_eq!(supports(), 1);
+    assert_eq!(nota_rack_remove_chain(engine, track, 1), 1);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rack_add_chain(engine, track, 4), 1);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rackdev_add_chain(engine, track, -100_001, 1), 0);
+    assert_eq!(supports(), 1);
+    nota_engine_destroy(engine);
 }

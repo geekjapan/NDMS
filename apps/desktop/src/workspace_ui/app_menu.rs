@@ -580,6 +580,7 @@ impl Desktop {
                     for id in [EditSplit, Consolidate, EditDuplicateTime, EditInsertSilence] {
                         self.command_menu(ui, id, None, actions);
                     }
+                    self.command_menu(ui, PasteBounced, None, actions);
                     self.command_menu(
                         ui,
                         Shortcut::LockEnvelopes,

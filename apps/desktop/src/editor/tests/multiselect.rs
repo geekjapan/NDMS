@@ -131,7 +131,7 @@ fn shift_toggle_additive_marquee_and_primary_select_all_follow_grid_focus() {
     let mut roll = Roll::new();
     let [first, second, third] = roll.notes();
     let centers = |roll: &mut Roll| {
-        roll.rects(AMBER)
+        roll.rects(themed(AMBER))
             .into_iter()
             .map(|rect| rect.center())
             .collect::<Vec<_>>()
@@ -203,7 +203,7 @@ fn group_drag_previews_without_writing_and_commits_bounded_offsets_in_one_undo()
     for note in [first, second, third] {
         let expected = note.translate(shift);
         assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-            Shape::Rect(rect) if rect.fill == AMBER_WELL
+            Shape::Rect(rect) if rect.fill == themed(AMBER_WELL)
                 && rect.rect.min.distance(expected.min) < 0.01
                 && rect.rect.max.distance(expected.max) < 0.01
         )));
@@ -239,18 +239,18 @@ fn cancelled_drag_preserves_selection_and_deleted_notes_invalidate_active_gestur
     assert!(roll.frame(vec![Event::PointerMoved(finish)]).1.is_empty());
     assert!(roll.key(Key::Escape, Modifiers::NONE).is_empty());
     assert!(roll.button(finish, false, Modifiers::NONE).is_empty());
-    assert_eq!(roll.rects(AMBER).len(), 2);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 2);
     assert!(!roll.session.can_undo());
 
     roll.button(start, true, Modifiers::NONE);
     roll.frame(vec![Event::PointerMoved(finish)]);
     roll.apply(&[Command::DeleteNote { note: ids[0] }]);
     assert!(roll.button(finish, false, Modifiers::NONE).is_empty());
-    assert_eq!(roll.rects(AMBER).len(), 1);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 1);
     let nudged = roll.key(Key::ArrowRight, Modifiers::NONE);
     assert!(matches!(&nudged[..], [Command::MoveNote { note, .. }] if *note == ids[1]));
 
-    let start = roll.rects(AMBER)[0].center();
+    let start = roll.rects(themed(AMBER))[0].center();
     roll.button(start, true, Modifiers::NONE);
     roll.frame(vec![Event::PointerMoved(finish)]);
     assert!(roll.frame(vec![Event::PointerGone]).1.is_empty());
@@ -271,7 +271,7 @@ fn trimmed_group_never_moves_in_the_opposite_direction_or_jumps_to_a_boundary() 
     let [_, second, _] = roll.notes();
     roll.click(second.center(), Modifiers::NONE);
     roll.key(Key::A, Modifiers::COMMAND);
-    assert_eq!(roll.rects(AMBER).len(), 3);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 3);
     assert!(roll.key(Key::ArrowLeft, Modifiers::NONE).is_empty());
     assert!(roll.key(Key::ArrowRight, Modifiers::NONE).is_empty());
     let start = second.center();
@@ -381,7 +381,7 @@ fn horizontal_nudge_and_delete_edit_the_selection_in_one_undo_each() {
     let delete = roll.key(Key::Delete, Modifiers::NONE);
     roll.apply(&delete);
     assert_eq!(roll.ids().len(), 1);
-    assert!(roll.rects(AMBER).is_empty());
+    assert!(roll.rects(themed(AMBER)).is_empty());
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.session.document().manifest(), &before);
     assert!(!roll.session.can_undo());
@@ -495,7 +495,7 @@ fn group_duplicate_button_and_shortcuts_select_copies_and_commit_once() {
             notes.extend([late, early]);
         }
         assert_eq!(roll.session.document().manifest(), &expected);
-        assert_eq!(roll.rects(AMBER).len(), 2);
+        assert_eq!(roll.rects(themed(AMBER)).len(), 2);
         assert_eq!(
             roll.key(Key::ArrowUp, Modifiers::SHIFT),
             [
@@ -518,7 +518,7 @@ fn group_duplicate_button_and_shortcuts_select_copies_and_commit_once() {
             }]
         );
         assert!(roll.key(Key::Escape, Modifiers::NONE).is_empty());
-        assert!(roll.rects(AMBER).is_empty());
+        assert!(roll.rects(themed(AMBER)).is_empty());
         roll.session.undo(roll.session.stamp()).unwrap();
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
@@ -556,7 +556,7 @@ fn group_duplicate_rejects_the_entire_batch_on_linked_collision_or_clip_end() {
         let before = roll.session.document().manifest().clone();
         assert!(roll.key(Key::D, Modifiers::COMMAND).is_empty());
         feedback(roll, message);
-        assert_eq!(roll.rects(AMBER).len(), 2);
+        assert_eq!(roll.rects(themed(AMBER)).len(), 2);
         assert_eq!(roll.session.document().manifest(), &before);
         assert!(!roll.session.can_undo());
     }
@@ -674,11 +674,11 @@ fn wheel_preserves_the_selection_and_undo_groups_live_changes_until_idle() {
     roll.wheel(first, vec2(0., 50.), Modifiers::SHIFT);
     let adjusted = [104. / 127., 78. / 127., 0.7];
     assert_eq!(roll.velocities(), adjusted);
-    assert_eq!(roll.rects(AMBER).len(), 2);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 2);
     roll.tick += 37;
     roll.wheel(third, vec2(0., -50.), Modifiers::SHIFT);
     assert_eq!(roll.velocities(), [104. / 127., 78. / 127., 88. / 127.]);
-    assert_eq!(roll.rects(AMBER).len(), 2);
+    assert_eq!(roll.rects(themed(AMBER)).len(), 2);
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.velocities(), adjusted);
     roll.session.undo(roll.session.stamp()).unwrap();
@@ -771,6 +771,81 @@ fn velocity_readout_moves_the_group_by_ten_and_stops_at_the_first_limit() {
     assert_eq!(roll.velocities(), [1., 102. / 127., 0.7]);
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.velocities(), original);
+}
+
+#[test]
+fn f0495_typed_pitch_and_velocity_apply_to_the_group_but_leave_unselected_notes_unchanged() {
+    for (label, input) in [("0.6", "0.45"), ("58", "63")] {
+        let mut roll = Roll::new();
+        roll.editor.clip_panel.midi.shown = false;
+        let before = roll.session.document().manifest().clone();
+        let [first, second, _] = roll.notes().map(|r| r.center());
+        roll.click(first, Modifiers::NONE);
+        roll.click(second, Modifiers::SHIFT);
+        let output = roll.frame(vec![]).0;
+        let field = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().parse::<f64>() == label.parse::<f64>() => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        roll.click(field, Modifiers::NONE);
+        roll.frame(vec![]);
+        assert!(roll.frame(vec![Event::Text(input.into())]).1.is_empty());
+        let edits = roll.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(edits.len(), 2);
+        roll.apply(&edits);
+        let mut expected = before.clone();
+        for clip in expected["tracks"][0]["midiClips"].as_array_mut().unwrap() {
+            for n in clip["notes"].as_array_mut().unwrap().iter_mut().take(2) {
+                if label == "58" {
+                    n["pitch"] = json!(63);
+                } else {
+                    n["velocity"] = json!(0.45);
+                }
+            }
+        }
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+    }
+}
+
+#[test]
+fn f0495_wheel_speed_persists_off_fractional_and_double_steps() {
+    for (speed, notches, expected) in [
+        (0, 4, 0.8),
+        (1, 3, 0.8),
+        (1, 4, 103. / 127.),
+        (8, 1, 104. / 127.),
+    ] {
+        let mut roll = Roll::new();
+        roll.editor.clip_panel.wheel_quarters = speed;
+        let saved = serde_json::to_string(&roll.editor.clip_panel).unwrap();
+        roll.editor.clip_panel = serde_json::from_str(&saved).unwrap();
+        let pos = roll.notes()[0].center();
+        for _ in 0..notches {
+            roll.wheel(pos, vec2(0., 50.), Modifiers::SHIFT);
+        }
+        assert_eq!(roll.velocities(), [expected, 0.6, 0.7]);
+        assert_eq!(roll.session.can_undo(), expected != 0.8);
+        if expected != 0.8 {
+            roll.session.undo(roll.session.stamp()).unwrap();
+            assert_eq!(roll.velocities(), [0.8, 0.6, 0.7]);
+        }
+    }
 }
 
 #[test]

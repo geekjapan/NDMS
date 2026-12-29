@@ -74,6 +74,10 @@ impl super::focus::Scope {
                 if focus {
                     response.scroll_to_me(None);
                 }
+                // DragValue stores the draft again after committing Enter.
+                if response.lost_focus() {
+                    ui.data_mut(|d| d.remove::<String>(id));
+                }
                 if response.has_focus() {
                     ui.memory_mut(|m| {
                         m.set_focus_lock_filter(

@@ -377,3 +377,139 @@ fn ruler_stops_at_the_last_note_and_does_not_snap_a_stationary_click() {
     let (seek, edits) = roll.transport_frame(1., vec![click(edge, false)]);
     assert!(edits.is_empty() && seek.is_none());
 }
+
+#[test]
+fn f0495_i_splits_on_the_playhead_and_n_joins_only_compatible_notes() {
+    for (pitch, join) in [(60, false), (58, true)] {
+        let mut roll = Roll::new();
+        roll.click(roll.at(1., pitch), Modifiers::NONE);
+        let before = roll.session.document().manifest().clone();
+        let (seek, edits) = roll.transport_frame(1., vec![press(Key::I)]);
+        assert!(seek.is_none());
+        assert_eq!(edits.len(), 1);
+        roll.apply(&edits);
+        assert_eq!(roll.notes(0)[3]["start"], 1.);
+        assert_eq!(roll.editor.selected_notes.len(), 2);
+        let (_, edits) = roll.transport_frame(1., vec![press(Key::N)]);
+        if join {
+            assert!(!edits.is_empty());
+            roll.apply(&edits);
+            assert_eq!(roll.editor.selected_notes.len(), 1);
+            assert_eq!(
+                roll.session.document().manifest()["tracks"],
+                before["tracks"]
+            );
+            roll.session.undo(roll.session.stamp()).unwrap();
+        } else {
+            assert!(edits.is_empty());
+            assert_eq!(
+                roll.notes(0)[3]["mpe"]["pressure"],
+                json!([0.0, 0.5, 0.25, 0.6])
+            );
+        }
+        roll.undo();
+    }
+}
+
+#[test]
+fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
+    let mut roll = Roll::new();
+    let mut manifest = roll.session.document().manifest().clone();
+    let notes = manifest["tracks"][0]["midiClips"][0]["notes"].clone();
+    manifest["sceneCount"] = json!(1);
+    manifest["tracks"][0]["sessionSlots"] = json!([{"scene":0,"name":"Loop","lengthBeats":4,"loop":true,"notes":notes,"controllers":[{"ctl":11,"beats":[0.75],"values":[0.3]}]}]);
+    roll.session = ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
+    roll.editor = Editor::default();
+    let track = roll.session.track_id(0).unwrap();
+    let before = roll.session.document().manifest().clone();
+    let frame = |roll: &mut Roll, events: Vec<Event>| {
+        roll.tick += 1;
+        let row = &roll.session.document().manifest()["tracks"][0]["sessionSlots"][0];
+        let clip = Clip::session_slot(row);
+        let song = Song::read(&roll.session, &roll.assets);
+        let mut edits = Vec::new();
+        let output = roll.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                time: Some(f64::from(roll.tick) / 60.),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    edits = roll.editor.show_session_slot(
+                        ui,
+                        &roll.session,
+                        &song,
+                        &roll.assets,
+                        (track, 0, &clip, row),
+                        None,
+                    );
+                });
+            },
+        );
+        assert!(roll.editor.take_seek().is_none());
+        (output, edits)
+    };
+    let output = frame(&mut roll, vec![]).0;
+    let handles: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == themed(MUTED) && r.rect.size() == vec2(5., 7.) => {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(handles.len(), 1);
+    let edge = handles[0];
+    let width = roll.editor.zoom as f32;
+    let left = edge - vec2(4. * width - 6., 0.);
+    let end = edge - vec2(1.5 * width, 0.);
+    for (from, cancel) in [(left, false), (edge, true), (edge, false)] {
+        assert!(
+            frame(
+                &mut roll,
+                vec![Event::PointerMoved(from), click(from, true)]
+            )
+            .1
+            .is_empty()
+        );
+        assert!(
+            frame(&mut roll, vec![Event::PointerMoved(end)])
+                .1
+                .is_empty()
+        );
+        if cancel {
+            assert!(frame(&mut roll, vec![press(Key::Escape)]).1.is_empty());
+        }
+        let edits = frame(&mut roll, vec![click(end, false)]).1;
+        if from == left || cancel {
+            assert!(edits.is_empty());
+            continue;
+        }
+        assert!(matches!(
+            edits.as_slice(),
+            [Command::SetSessionSlotLength {
+                scene: 0,
+                length_beats: 2.5,
+                ..
+            }]
+        ));
+        roll.session.apply(roll.session.stamp(), &edits).unwrap();
+    }
+    let mut expected = before.clone();
+    expected["tracks"][0]["sessionSlots"][0]["lengthBeats"] = json!(2.5);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        expected["tracks"]
+    );
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        expected["tracks"]
+    );
+}

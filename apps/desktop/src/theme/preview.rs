@@ -105,8 +105,29 @@ impl Radii {
     }
 }
 
+const CONTROL_ROLES: [&str; 5] = ["KeyWhite", "KeyBlack", "Well", "KnobTrack", "VizInk"];
+
 thread_local! {
+    static BUILTIN_ROLES: RefCell<BTreeMap<&'static str, Color32>> = const { RefCell::new(BTreeMap::new()) };
     static MAPPING: RefCell<Option<PalettePatch>> = const { RefCell::new(None) };
+}
+
+pub(super) fn set_builtin_roles(palette: Option<Palette>, classic: bool, theme_accent: bool) {
+    BUILTIN_ROLES.with_borrow_mut(|roles| {
+        roles.clear();
+        if let Some(palette) = palette {
+            let colors = &palette.data(classic)["colors"];
+            for role in paint_roles(classic)
+                .map(|(name, _)| name)
+                .into_iter()
+                .chain(CONTROL_ROLES)
+            {
+                if theme_accent || role != "TextOnAccent" {
+                    roles.insert(role, file_color(colors, role).expect("bundled Nota color"));
+                }
+            }
+        }
+    });
 }
 
 pub(super) fn color_override(stock: Color32) -> Option<Color32> {
@@ -122,6 +143,7 @@ pub(crate) fn role_color(role: &str, default: Color32) -> Color32 {
         mapping
             .as_ref()
             .and_then(|patch| patch.role_colors.get(role).copied())
+            .or_else(|| BUILTIN_ROLES.with_borrow(|roles| roles.get(role).copied()))
             .unwrap_or(default)
     })
 }
@@ -230,7 +252,14 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let patch = palette_patch(look, theme, |_| true)?;
+        let mut patch = palette_patch(look, theme, |_| true)?;
+        let colors = &theme.data()["colors"];
+        for role in CONTROL_ROLES {
+            patch.role_colors.insert(role, file_color(colors, role)?);
+        }
+        patch
+            .colors
+            .insert(GRID.to_array(), file_color(colors, "GridBeat")?);
         Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 

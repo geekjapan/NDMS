@@ -12,15 +12,45 @@ pub(super) fn destination_parent<'a>(
     if destination.file_name().is_none() {
         return Err(ExportError::Invalid("destination must have a file name"));
     }
-    match fs::symlink_metadata(destination) {
-        Ok(_) => return Err(ExportError::DestinationExists(destination.into())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(destination
+    require_vacant(destination)?;
+    let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new(".")))
+        .unwrap_or(Path::new("."));
+    check_output_folder(parent, false)?;
+    Ok(parent)
+}
+
+pub(super) fn require_vacant(destination: &Path) -> Result<(), ExportError> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Err(ExportError::DestinationExists(destination.into())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn existing_folder(folder: &Path) -> Result<(), ExportError> {
+    if !fs::symlink_metadata(folder)?.is_dir() {
+        return Err(ExportError::Invalid(
+            "select an existing folder, not a file or link",
+        ));
+    }
+    check_output_folder(folder, true)
+}
+
+fn check_output_folder(folder: &Path, selected: bool) -> Result<(), ExportError> {
+    for ancestor in folder.canonicalize()?.ancestors() {
+        if ancestor
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nota"))
+            || (selected && ancestor.join("project.json").try_exists()?)
+        {
+            return Err(ExportError::Invalid(
+                "choose a destination outside the project bundle",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn destination_error(destination: &Path, error: io::Error) -> ExportError {
@@ -32,14 +62,14 @@ pub(super) fn destination_error(destination: &Path, error: io::Error) -> ExportE
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-pub(super) fn directory(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
 
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
 #[cfg(windows)]
-pub(super) fn directory(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
@@ -58,9 +88,9 @@ pub(super) fn directory(from: &Path, to: &Path) -> io::Result<()> {
     target_os = "android",
     windows
 )))]
-pub(super) fn directory(_from: &Path, _to: &Path) -> io::Result<()> {
+pub(super) fn rename_noreplace(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "atomic directory rename without replacement is unavailable",
+        "atomic rename without replacement is unavailable",
     ))
 }

@@ -1637,7 +1637,11 @@ enum FormOutcome {
 
 impl Form {
     fn new(tool: PaletteTool) -> Self {
-        let fields = tool.declaration.params.values().map(Field::new).collect();
+        let fields = tool
+            .declaration
+            .ordered_params()
+            .map(|(_, param)| Field::new(param))
+            .collect();
         Self {
             tool,
             fields,
@@ -1649,8 +1653,7 @@ impl Form {
         let values = self
             .tool
             .declaration
-            .params
-            .iter()
+            .ordered_params()
             .zip(&self.fields)
             .try_fold(
                 Map::new(),
@@ -1692,8 +1695,7 @@ impl Form {
                     for (index, ((name, parameter), field)) in self
                         .tool
                         .declaration
-                        .params
-                        .iter()
+                        .ordered_params()
                         .zip(&mut self.fields)
                         .enumerate()
                     {

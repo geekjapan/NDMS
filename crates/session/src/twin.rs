@@ -140,8 +140,121 @@ impl From<native::TwinPattern> for TwinPattern {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TwinSequenceEdit {
+    Record(Vec<(u8, Vec<u8>, u8)>),
+    MotionTarget {
+        lane: u8,
+        target: Option<usize>,
+    },
+    Smooth {
+        lane: u8,
+        smooth: bool,
+    },
+    MotionValue {
+        lane: u8,
+        step: u8,
+        value: Option<f32>,
+    },
+    ClearMotion(u8),
+    Length(u8),
+    Rest(u8),
+    AddNote {
+        step: u8,
+        pitch: u8,
+    },
+    RemoveNote {
+        step: u8,
+        pitch: u8,
+    },
+    Velocity {
+        step: u8,
+        velocity: u8,
+    },
+    Gate {
+        step: u8,
+        gate: u8,
+    },
+}
+
+impl TwinSequenceEdit {
+    fn apply(&self, program: &mut TwinProgram, pattern: u8) -> Result<(), SessionError> {
+        if let Self::Record(rows) = self {
+            if rows.is_empty()
+                || rows.len() > 128
+                || rows.iter().any(|(_, notes, _)| {
+                    notes.is_empty()
+                        || notes
+                            .iter()
+                            .enumerate()
+                            .any(|(i, n)| notes[..i].contains(n))
+                })
+            {
+                return Err(SessionError::InvalidEdit("invalid Twin chord"));
+            }
+            program.record_pattern_steps(
+                usize::from(pattern),
+                rows.iter()
+                    .map(|(step, notes, velocity)| (usize::from(*step), notes.clone(), *velocity))
+                    .collect(),
+            )?;
+            return Ok(());
+        }
+        // TwinSeq actions encode note and step in the low and high bytes.
+        let note = |step: u8, pitch: u8| i32::from(step) << 8 | i32::from(pitch);
+        let (action, arg, value) = match *self {
+            Self::Length(n @ 1..=64) => (1, i32::from(n), 0.0),
+            Self::Rest(step @ 0..64) => (2, i32::from(step), 0.0),
+            Self::AddNote {
+                step: step @ 0..64,
+                pitch: pitch @ 0..128,
+            } => (3, note(step, pitch), 0.0),
+            Self::RemoveNote {
+                step: step @ 0..64,
+                pitch: pitch @ 0..128,
+            } => (4, note(step, pitch), 0.0),
+            Self::Velocity {
+                step: step @ 0..64,
+                velocity: velocity @ 1..=127,
+            } => (5, i32::from(step), f32::from(velocity) / 127.0),
+            Self::Gate {
+                step: step @ 0..64,
+                gate: gate @ 1..=101,
+            } => (6, i32::from(step), f32::from(gate) / 100.0),
+            Self::MotionTarget {
+                lane: lane @ 0..4,
+                target,
+            } if target.is_none_or(native::motion_target) => (
+                11,
+                i32::from(lane) << 16 | target.map_or(0xffff, |i| i as i32),
+                0.,
+            ),
+            Self::Smooth {
+                lane: lane @ 0..4,
+                smooth,
+            } => (12, i32::from(lane), f32::from(smooth)),
+            Self::MotionValue {
+                lane: lane @ 0..4,
+                step: step @ 0..64,
+                value,
+            } if value.is_none_or(|v| (0.0..=1.).contains(&v)) => {
+                (13, note(lane, step), value.unwrap_or(-1.))
+            }
+            Self::ClearMotion(lane @ 0..4) => (15, i32::from(lane), 0.),
+            _ => return Err(SessionError::InvalidEdit("invalid Twin sequence edit")),
+        };
+        program.edit_pattern_action(usize::from(pattern), action, arg, value)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TwinEdit {
+    Sequence {
+        pattern: u8,
+        change: TwinSequenceEdit,
+    },
     ReplacePattern {
         pattern: u8,
         steps: Vec<TwinStep>,
@@ -240,6 +353,17 @@ impl ProjectSession {
         Ok(program(self.document(), index)?.parameters()?)
     }
 
+    pub fn twin_motion_lanes(
+        &self,
+        track: TrackId,
+        pattern: u8,
+    ) -> Result<[native::MotionLane; 4], SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        Ok(program(self.document(), index)?.motion_lanes(pattern)?)
+    }
+
     pub fn twin_pattern(&self, track: TrackId, pattern: u8) -> Result<TwinPattern, SessionError> {
         let index = self
             .track_index(track)
@@ -313,6 +437,7 @@ pub(crate) fn apply(
     let index = candidate.track_index(track)?;
     let mut program = read_program(&candidate.document, &candidate.manifest["tracks"][index])?;
     match edit {
+        TwinEdit::Sequence { pattern, change } => change.apply(&mut program, *pattern)?,
         TwinEdit::ReplacePattern {
             pattern,
             steps,

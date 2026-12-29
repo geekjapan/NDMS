@@ -444,6 +444,10 @@ pub(crate) struct Physical {
     expression: [f32; 3],
     expression_coeff: f32,
     voices: [Voice; VOICES],
+    last_voice: Option<usize>,
+    fundamental: f32,
+    peak: f32,
+    noise_trace: [f32; 2],
     sustain: Sustain,
     rng: u32,
 }
@@ -465,6 +469,10 @@ impl Physical {
             rate,
             params,
             bodies: [None, None],
+            last_voice: None,
+            fundamental: 0.,
+            peak: 0.,
+            noise_trace: [4., 0.],
             pan: [angle.cos(), angle.sin()],
             release: release_coefficient(params[33], rate),
             choke: coefficient(0.004, rate),
@@ -516,6 +524,8 @@ impl Physical {
         let p = &self.params;
         let tune = (f64::from(p[31]) - 0.5) * 48.0 + (f64::from(p[32]) - 0.5) * 2.0;
         let fundamental = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0 + tune);
+        self.last_voice = Some(index);
+        self.fundamental = fundamental as f32;
         let contact = exp_map(1. - p[1], 0.0004, 0.010) * self.rate;
         let mut strike = |index: usize, base: usize| {
             self.bodies[index]
@@ -562,9 +572,33 @@ impl Physical {
         for voice in &mut self.voices {
             voice.strike = Strike::Silent;
         }
+        self.last_voice = None;
+        self.noise_trace = [4., 0.];
         self.sustain = Sustain::default();
         self.expression = [0.0; 3];
     }
+}
+
+// Expand the resonators on the reader thread. Only the two banks of eight controls,
+// the four meters and the noise contour need to cross the audio thread boundary.
+pub(super) fn read_scope(values: [f32; 22], output: &mut [f32]) -> usize {
+    let mut scope = [0.; 4 + 6 * MODES + 2];
+    let count = output.len().min(scope.len());
+    scope[..4].copy_from_slice(&values[..4]);
+    for (bank, row) in values[4..20]
+        .chunks_exact(8)
+        .zip(scope[4..100].chunks_exact_mut(3 * MODES))
+    {
+        let partials = physical_partials(bank.try_into().unwrap());
+        for (i, [ratio, amplitude, ring]) in partials.into_iter().enumerate() {
+            row[i] = ratio;
+            row[MODES + i] = amplitude;
+            row[2 * MODES + i] = ring;
+        }
+    }
+    scope[100..].copy_from_slice(&values[20..]);
+    output[..count].copy_from_slice(&scope[..count]);
+    count
 }
 
 impl VoiceEngine for Physical {
@@ -597,6 +631,22 @@ impl VoiceEngine for Physical {
             }
             _ => {}
         }
+    }
+
+    fn synth_scope(&self) -> Option<crate::SynthScope> {
+        let mut values = [0.; 22];
+        values[0] = self
+            .voices
+            .iter()
+            .filter(|voice| matches!(voice.strike, Strike::Held | Strike::Released))
+            .count() as f32;
+        values[1] = f32::from(self.params[36] >= 0.5);
+        values[2] = self.fundamental;
+        values[3] = self.peak;
+        values[4..12].copy_from_slice(&self.params[13..21]);
+        values[12..20].copy_from_slice(&self.params[22..30]);
+        values[20..].copy_from_slice(&self.noise_trace);
+        Some(crate::SynthScope::Physical(values))
     }
 
     fn active_voices(&self) -> Option<usize> {
@@ -692,6 +742,8 @@ impl VoiceEngine for Physical {
         let mut noise = || xorshift32(rng) * 2.0 - 1.0;
         let nyquist = self.rate * 0.49;
 
+        let fall = (-(output.len() as f64) / (0.3 * self.rate)).exp() as f32;
+        let mut peak = self.peak * fall;
         for frame in output {
             let mut mono = 0.0;
             for voice in &mut self.voices {
@@ -781,9 +833,16 @@ impl VoiceEngine for Physical {
                 }
             }
             let sample = mono * p[35] * 0.4;
+            peak = peak.max(sample.abs());
             frame[0] += sample * self.pan[0];
             frame[1] += sample * self.pan[1];
         }
+        self.peak = peak;
+        self.noise_trace = self
+            .last_voice
+            .map(|index| &mut self.voices[index])
+            .filter(|voice| voice.strike != Strike::Silent)
+            .map_or([4., 0.], |voice| voice.burst.trace(self.burst.sustain));
     }
 
     fn release_for_playback_seek(&mut self) {
@@ -792,6 +851,8 @@ impl VoiceEngine for Physical {
 
     fn reset(&mut self) {
         self.stop();
+        self.peak = 0.;
+        self.fundamental = 0.;
         self.rng = SEED;
     }
 

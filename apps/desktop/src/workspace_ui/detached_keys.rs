@@ -89,20 +89,29 @@ fn ime_id(viewport: egui::ViewportId) -> Id {
     Id::new(("ndms.detached-ime", viewport))
 }
 
-pub(super) fn set_palette_keys(ctx: &Context, prefs: &Preferences) {
-    ctx.data_mut(|data| {
-        data.insert_temp(
-            Id::new("modular-palette-keys"),
-            prefs.bindings(Shortcut::CommandPalette),
-        )
-    });
+pub(crate) struct ModularKeys<'a> {
+    pub(crate) shortcuts: Option<&'a Preferences>,
+    pub(crate) editable: bool,
+    pub(crate) actions: Vec<Action>,
 }
 
-pub(crate) fn palette_shortcut(ctx: &Context) -> bool {
-    let keys = ctx
-        .data(|data| data.get_temp(Id::new("modular-palette-keys")))
-        .unwrap_or_else(|| Preferences::default().bindings(Shortcut::CommandPalette));
-    !ime_for_frame(ctx) && crate::palette::shortcut(ctx, keys)
+impl ModularKeys<'_> {
+    pub(crate) fn show(&mut self, ctx: &Context, content: impl FnOnce()) -> bool {
+        let ime = ime_for_frame(ctx);
+        let palette = !ime
+            && self.shortcuts.is_some_and(|prefs| {
+                crate::palette::shortcut(ctx, prefs.bindings(Shortcut::CommandPalette))
+            });
+        let prefs = self
+            .shortcuts
+            .filter(|_| !ime && !palette && accepts_shortcuts(ctx));
+        transport(ctx, prefs, false, &mut self.actions);
+        content();
+        if self.editable {
+            edits(ctx, prefs, &mut self.actions);
+        }
+        palette
+    }
 }
 
 pub(super) fn ime_for_frame(ctx: &Context) -> bool {

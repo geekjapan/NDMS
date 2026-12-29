@@ -9,14 +9,27 @@ use eframe::egui::{self, Rect, Stroke, StrokeKind, pos2, vec2};
 use super::{Preferences, Translation};
 use crate::theme::{self, Accent, Appearance, ClipStyle, ColorMode, Palette, WaveformStyle};
 
+impl Preferences {
+    pub(super) fn base_appearance(&self) -> Appearance {
+        let mut base = self.appearance;
+        if self.user_dark_theme.is_some() || base.dark.is_none() {
+            base.dark = Some(Palette::StudioDark);
+        }
+        if self.user_light_theme.is_some() {
+            base.light = Palette::StudioLight;
+        }
+        base
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
-    hex: Option<String>,
-    error: Option<&'static str>,
+    picker: Option<AccentPicker>,
     themes: Option<(PathBuf, theme::user::UserThemes)>,
     refreshed: bool,
     catalog_reload: bool,
     theme_status: Option<String>,
+    pub(super) submission: Option<ndms_mcp::ThemeDraft>,
 }
 
 impl Editor {
@@ -45,8 +58,7 @@ impl Editor {
     }
 
     pub(super) fn reset_accent(&mut self) {
-        self.hex = None;
-        self.error = None;
+        self.picker = None;
     }
 
     pub(super) fn show(
@@ -123,13 +135,36 @@ impl Editor {
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Accent"));
-            for (value, label) in Accent::OPTIONS {
-                ui.selectable_value(&mut appearance.accent, value, tr(label));
+            let presets = Accent::PRESETS
+                .map(|(value, name)| ui.selectable_value(&mut appearance.accent, value, tr(name)));
+            theme::move_card_focus(&presets, false);
+            let custom =
+                ui.selectable_label(appearance.accent == Accent::Custom, tr("Custom colour"));
+            let popup = egui::Popup::from_toggle_button_response(&custom)
+                .width(282.)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    let opening = self.picker.is_none();
+                    let picker = self
+                        .picker
+                        .get_or_insert_with(|| AccentPicker::new(appearance));
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        (
+                            appearance.accent,
+                            appearance.custom_accent,
+                            appearance.has_custom_accent,
+                        ) = picker.before;
+                        custom.request_focus();
+                        ui.close();
+                    } else if picker.show(ui, appearance, draft.classic, &translation, opening) {
+                        custom.request_focus();
+                        ui.close();
+                    }
+                });
+            if popup.is_none_or(|popup| popup.response.should_close()) {
+                self.reset_accent();
             }
         });
-        if appearance.accent == Accent::Custom {
-            self.custom_color(ui, appearance, &translation);
-        }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr("Phrase lines"));
             egui::ComboBox::from_id_salt("arrangement-phrase-lines")
@@ -165,7 +200,8 @@ impl Editor {
     ) {
         let tr = |s| translation.text(s);
         let mut copy = None;
-        let appearance = draft.appearance;
+        let mut submission = None;
+        let appearance = draft.base_appearance();
         let can_duplicate = self.themes.is_some();
         let catalog = self.catalog();
         for (mode, palettes) in [
@@ -181,6 +217,14 @@ impl Editor {
                 &mut draft.user_dark_theme
             };
             ui.horizontal_wrapped(|ui| {
+                let mut cards = Vec::new();
+                let mut user_ids = Vec::new();
+                let selected_user = slot.as_deref().filter(|id| {
+                    catalog.is_some_and(|manual| {
+                        manual.find(id, light).is_some()
+                            || installed.find(manual, id, light).is_some()
+                    })
+                });
                 for palette in palettes {
                     let pick = if light {
                         appearance.light
@@ -193,23 +237,18 @@ impl Editor {
                         ui,
                         palette.label(),
                         sample,
-                        active && pick == palette && slot.is_none(),
+                        active && pick == palette && selected_user.is_none(),
                         None,
                     );
-                    if card.clicked() {
-                        *slot = None;
-                        if light {
-                            draft.appearance.light = palette;
-                        } else {
-                            draft.appearance.dark = Some(palette);
-                        }
-                        if appearance.color_mode != ColorMode::System {
-                            draft.appearance.color_mode = mode;
-                        }
-                    }
-                    if can_duplicate && duplicate_menu(&card, translation) {
+                    if can_duplicate
+                        && matches!(
+                            card_menu(&card, translation, false),
+                            Some(CardAction::Duplicate)
+                        )
+                    {
                         copy = Some((mode, data));
                     }
+                    cards.push(card);
                 }
                 let manual = catalog
                     .into_iter()
@@ -251,7 +290,7 @@ impl Editor {
                         };
                         format!("{source} · {} {word}", warnings.len())
                     };
-                    let selected = active && slot.as_deref() == Some(id);
+                    let selected = active && selected_user == Some(id);
                     let card = ui
                         .push_id(id, |ui| {
                             theme_card(ui, &name, sample, selected, Some(&caption))
@@ -283,19 +322,35 @@ impl Editor {
                             card.clone().on_hover_text(tip.join("\n"));
                         }
                     }
-                    if card.clicked() {
-                        *slot = Some(id.to_owned());
-                        if appearance.color_mode != ColorMode::System {
-                            draft.appearance.color_mode = mode;
-                        }
+                    match card_menu(&card, translation, receipt.is_none()) {
+                        Some(CardAction::Duplicate) => copy = Some((mode, data)),
+                        Some(CardAction::Submit) => submission = Some(user.clone()),
+                        None => {}
                     }
-                    if receipt.is_none() && duplicate_menu(&card, translation) {
-                        copy = Some((mode, data));
+                    cards.push(card);
+                    user_ids.push(id);
+                }
+                if let Some(index) = theme::move_card_focus(&cards, false)
+                    .or_else(|| cards.iter().position(egui::Response::clicked))
+                {
+                    if let Some(&palette) = palettes.get(index) {
+                        *slot = None;
+                        if light {
+                            draft.appearance.light = palette;
+                        } else {
+                            draft.appearance.dark = Some(palette);
+                        }
+                    } else {
+                        *slot = Some(user_ids[index - palettes.len()].to_owned());
+                    }
+                    if appearance.color_mode != ColorMode::System {
+                        draft.appearance.color_mode = mode;
                     }
                 }
             });
         }
         let copy = copy.map(|(mode, data)| (mode, data.clone()));
+        self.submission = submission;
         let Some((path, catalog)) = &mut self.themes else {
             return;
         };
@@ -382,47 +437,121 @@ impl Editor {
             }
         }
     }
+}
 
-    fn custom_color(
+struct AccentPicker {
+    before: (Accent, [u8; 3], bool),
+    original: egui::Color32,
+    hex: String,
+    error: Option<&'static str>,
+}
+
+impl AccentPicker {
+    fn new(appearance: &Appearance) -> Self {
+        let original = theme::color(theme::AMBER);
+        let [r, g, b] = if appearance.has_custom_accent || appearance.accent == Accent::Custom {
+            appearance.custom_accent
+        } else {
+            [original.r(), original.g(), original.b()]
+        };
+        Self {
+            before: (
+                appearance.accent,
+                appearance.custom_accent,
+                appearance.has_custom_accent,
+            ),
+            original,
+            hex: format!("#{r:02X}{g:02X}{b:02X}"),
+            error: None,
+        }
+    }
+
+    fn show(
         &mut self,
         ui: &mut egui::Ui,
         appearance: &mut Appearance,
+        classic: bool,
         translation: &Translation,
-    ) {
-        ui.horizontal(|ui| {
-            let label = ui.label(translation.text("Hex colour"));
-            let mut color = appearance.custom_accent;
-            if ui
-                .color_edit_button_srgb(&mut color)
+        opening: bool,
+    ) -> bool {
+        use egui::color_picker::{Alpha, color_picker_color32};
+        ui.spacing_mut().slider_width = 264.;
+        let [r, g, b] = parse_hex(&self.hex).unwrap_or(appearance.custom_accent);
+        let mut color = egui::Color32::from_rgb(r, g, b);
+        if color_picker_color32(ui, &mut color, Alpha::Opaque) {
+            let [r, g, b, _] = color.to_array();
+            self.hex = format!("#{r:02X}{g:02X}{b:02X}");
+            self.apply_color(appearance, [r, g, b]);
+        }
+        let field = ui
+            .horizontal(|ui| {
+                let (chip, _) = ui.allocate_exact_size(vec2(36., 22.), egui::Sense::hover());
+                let (old, new) = chip.split_left_right_at_fraction(0.5);
+                ui.painter().rect_filled(old, 0., self.original);
+                ui.painter().rect_filled(new, 0., color);
+                let label = ui.label(translation.text("Hex colour"));
+                theme::text_edit(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.hex).desired_width(88.),
+                )
                 .labelled_by(label.id)
-                .changed()
-            {
-                self.apply_color(appearance, color);
-                self.hex = None;
+            })
+            .inner;
+        if opening {
+            field.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(self.hex.len()),
+                    )));
+                state.store(ui.ctx(), field.id);
             }
-            let current = appearance.custom_accent;
-            let hex = self.hex.get_or_insert_with(|| {
-                format!("#{:02X}{:02X}{:02X}", current[0], current[1], current[2])
-            });
-            let input = theme::text_edit(ui, egui::TextEdit::singleline(hex).desired_width(68.))
-                .labelled_by(label.id);
-            if input.lost_focus() {
-                if let Some(candidate) = parse_hex(hex) {
-                    self.apply_color(appearance, candidate);
-                } else {
-                    self.error = Some("Use three or six hexadecimal digits.");
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if field.changed() || enter {
+            if let Some(rgb) = parse_hex(&self.hex) {
+                self.apply_color(appearance, rgb);
+            } else {
+                self.error = Some("Use three or six hexadecimal digits.");
+            }
+        }
+        if let Some(error) = self.error {
+            ui.colored_label(theme::color(theme::DANGER), translation.text(error));
+        }
+        let candidate = Appearance {
+            accent: Accent::Custom,
+            custom_accent: parse_hex(&self.hex).unwrap_or(appearance.custom_accent),
+            ..*appearance
+        };
+        ui.horizontal(|ui| {
+            for palette in Palette::DARK.into_iter().chain(Palette::LIGHT) {
+                let sample = theme::CardPreview::new(palette.data(classic), candidate, classic);
+                let (rect, response) = ui.allocate_exact_size(vec2(60., 24.), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 3., sample.panel);
+                if self.error.is_none() {
+                    ui.painter().rect_filled(rect.shrink(5.), 2., sample.accent);
+                    if sample.accent != color {
+                        ui.painter().circle_filled(
+                            rect.right_top() + vec2(-4., 4.),
+                            2.,
+                            sample.text,
+                        );
+                    }
                 }
+                response.on_hover_text(palette.label());
             }
         });
-        if let Some(error) = self.error {
-            ui.label(translation.text(error));
-        }
+        enter
     }
 
     fn apply_color(&mut self, appearance: &mut Appearance, color: [u8; 3]) {
         self.error = theme::invalid_custom_accent(color);
         if self.error.is_none() {
+            appearance.accent = Accent::Custom;
             appearance.custom_accent = color;
+            appearance.has_custom_accent = true;
         }
     }
 }
@@ -445,7 +574,16 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn duplicate_menu(card: &egui::Response, translation: &Translation) -> bool {
+enum CardAction {
+    Duplicate,
+    Submit,
+}
+
+fn card_menu(
+    card: &egui::Response,
+    translation: &Translation,
+    user_theme: bool,
+) -> Option<CardAction> {
     use egui::SetOpenCommand;
 
     card.ctx.accesskit_node_builder(card.id, |node| {
@@ -462,18 +600,22 @@ fn duplicate_menu(card: &egui::Response, translation: &Translation) -> bool {
     } else {
         None
     };
-    let mut copy = false;
+    let mut action = None;
     egui::Popup::menu(card).open_memory(command).show(|ui| {
         let button = ui.button(translation.text("Duplicate"));
         if keyboard {
             button.request_focus();
         }
         if button.clicked() {
-            copy = true;
+            action = Some(CardAction::Duplicate);
+            ui.close();
+        }
+        if user_theme && ui.button(translation.text("Submit theme…")).clicked() {
+            action = Some(CardAction::Submit);
             ui.close();
         }
     });
-    copy
+    action
 }
 
 fn theme_card(
@@ -499,6 +641,9 @@ fn theme_card(
             .accesskit_node_builder(response.id, |node| node.set_description(caption));
     }
     paint_theme_card(ui, response.rect, name, sample, caption);
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if selected || response.has_focus() {
         let color = if response.has_focus() {
             theme::color(theme::AMBER)
@@ -508,7 +653,7 @@ fn theme_card(
         ui.painter().rect_stroke(
             response.rect,
             4.,
-            Stroke::new(1., color),
+            Stroke::new(if response.has_focus() { 2. } else { 1. }, color),
             StrokeKind::Inside,
         );
     }
@@ -632,7 +777,7 @@ mod tests {
     #[test]
     fn custom_accent_accepts_hex_but_refuses_grey_and_state_colours() {
         let mut appearance = Appearance::default();
-        let mut editor = Editor::default();
+        let mut editor = AccentPicker::new(&appearance);
         editor.apply_color(&mut appearance, parse_hex("#a3f").unwrap());
         assert_eq!(appearance.custom_accent, [0xAA, 0x33, 0xFF]);
         assert!(editor.error.is_none());

@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn stored_state(engine: *mut NotaEngine, track: i32) -> Vec<u8> {
+pub(super) fn stored_state(engine: *mut NotaEngine, track: i32) -> Vec<u8> {
     let mut stored = None;
     access(engine, (), (), |engine| {
         let row = device_row(engine, track, 0).unwrap();

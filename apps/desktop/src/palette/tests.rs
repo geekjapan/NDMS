@@ -848,6 +848,7 @@ fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     app.device_editor.palette_catalog_fixture = vec![ndms_plugins::PluginDescriptor {
+        sidechain: None,
         id: ndms_plugins::PluginId::Vst2(12),
         name: "Decapitator".into(),
         vendor: Some("Soundtoys".into()),
@@ -1145,6 +1146,7 @@ fn f1880_palette_uses_known_plugin_metadata_and_revalidates_catalog_before_inser
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     let plugin = PluginDescriptor {
+        sidechain: None,
         id: PluginId::Vst2(12),
         name: "Synthetic echo".into(),
         vendor: Some("Synthetic Audio".into()),
@@ -1239,6 +1241,7 @@ fn f1666_palette_inserts_approved_binary_instruments_bypassed() {
         ("au:aumu:NDN1:Ndms".parse().unwrap(), "AU"),
     ] {
         let plugin = PluginDescriptor {
+            sidechain: None,
             id,
             name: "Synthetic note".into(),
             vendor: Some("Fixture".into()),
@@ -1546,4 +1549,38 @@ fn f1880_palette_pages_through_results_and_stops_at_the_list_ends() {
     assert_eq!(step(Key::PageDown), last);
     assert_eq!(step(Key::Home), 0);
     assert_eq!(step(Key::PageUp), 0);
+}
+
+#[test]
+fn f0100_palette_finds_the_save_version_command_and_checks_history_settings() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let label = format!(
+        "Save version with note…   ·   File {}",
+        app.settings
+            .current
+            .label(&ctx, Shortcut::SaveVersionWithNote)
+    );
+    for enabled in [false, true] {
+        app.settings.current.record_version_history = enabled;
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text(">file.saveVersion".into())],
+        );
+        assert_eq!(node(&nodes, &label).is_disabled(), !enabled);
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        if enabled {
+            assert_eq!(actions.len(), 1);
+            for action in actions {
+                app.dispatch(action, &ctx);
+            }
+            assert!(matches!(app.modal, Some(crate::Modal::VersionNote { .. })));
+        } else {
+            assert!(actions.is_empty());
+            frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(app.modal.is_none());
+        }
+    }
 }

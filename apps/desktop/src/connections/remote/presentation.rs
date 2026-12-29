@@ -29,8 +29,6 @@ use crate::{
 
 use super::RemoteSessionPresentation;
 
-const MAX_TRACKS: usize = 128;
-const MAX_SCENES: usize = 128;
 const RECORD_PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
 type ClipGrid = BTreeMap<(TrackId, usize), ClipPreview>;
@@ -213,7 +211,6 @@ impl Presentation {
                 .song
                 .tracks
                 .iter()
-                .take(MAX_TRACKS)
                 .map(|track| (track.id, css(theme::track_color(track.color))))
                 .collect();
             hub.set_track_colors(stamp, colors);
@@ -400,18 +397,11 @@ fn theme_packet(appearance: &Appearance) -> Value {
         "ink":["#17181A","#FFFFFF"], "th":themes})
 }
 
-fn scene_count(session: &ProjectSession) -> usize {
-    session.document().manifest()["sceneCount"]
-        .as_u64()
-        .unwrap_or(8)
-        .min(MAX_SCENES as u64) as usize
-}
-
 fn scene_packet(session: &ProjectSession, status: &SceneStatus) -> Value {
     let tracks = array(&session.document().manifest()["tracks"]);
-    let count = scene_count(session);
+    let count = session.session_scene_count().unwrap_or_default();
     let mut rows = Vec::new();
-    for (index, track) in tracks.iter().take(MAX_TRACKS).enumerate() {
+    for (index, track) in tracks.iter().enumerate() {
         let Some(id) = session.track_id(index) else {
             continue;
         };
@@ -503,9 +493,9 @@ fn rounded(value: f64, scale: f64) -> f64 {
 
 fn clip_previews(session: &ProjectSession, assets: &Assets) -> ClipGrid {
     let tracks = array(&session.document().manifest()["tracks"]);
-    let count = scene_count(session);
+    let count = session.session_scene_count().unwrap_or_default();
     let mut grid = BTreeMap::new();
-    for (index, track) in tracks.iter().take(MAX_TRACKS).enumerate() {
+    for (index, track) in tracks.iter().enumerate() {
         let Some(id) = session.track_id(index) else {
             continue;
         };
@@ -564,7 +554,7 @@ fn recording_clip(
 ) -> Option<((TrackId, usize), ClipPreview)> {
     let plan = take.plan;
     let index = session.track_index(plan.track)?;
-    if index >= MAX_TRACKS || plan.scene >= scene_count(session) {
+    if plan.scene >= session.session_scene_count().ok()? {
         return None;
     }
     let tracks = array(&session.document().manifest()["tracks"]);
@@ -993,7 +983,6 @@ fn device_controls(
     let mut displays = BTreeMap::new();
     let tracks = array(&session.document().manifest()["tracks"])
         .iter()
-        .take(MAX_TRACKS)
         .enumerate()
         .filter_map(|(track_index, row)| {
             if row["type"] == 2 {

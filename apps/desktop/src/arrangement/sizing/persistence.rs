@@ -26,6 +26,8 @@ struct SavedLayout {
     tempo_lane_range: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     automation_shown: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collapsed_groups: Option<Vec<usize>>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -40,6 +42,7 @@ struct SavedHeight {
 impl Arrangement {
     pub(crate) fn load_layout(&mut self, root: &Path, song: &Song) {
         self.sizing = Sizing::default();
+        self.folded_groups.clear();
         self.tempo_lane.range = None;
         self.restore_lanes(song, None);
         match read(root, SIDECAR) {
@@ -68,11 +71,18 @@ impl Arrangement {
                         .automation_shown
                         .or_else(|| legacy.as_ref().and_then(legacy_shown));
                     self.restore_lanes(song, shown.as_deref());
+                    if let Some(groups) = layout.collapsed_groups {
+                        self.restore_groups(song, groups);
+                    } else if let Some(legacy) = legacy.as_ref() {
+                        self.restore_groups(song, legacy_groups(legacy));
+                    }
                     self.sizing.managed = true;
                 }
             }
             Ok(None) => {
                 if let Some(legacy) = legacy_layout(root) {
+                    self.restore_groups(song, legacy_groups(&legacy));
+                    self.sizing.managed = !self.folded_groups.is_empty();
                     self.tempo_lane.range = legacy_tempo_range(&legacy);
                     self.restore_lanes(song, legacy_shown(&legacy).as_deref());
                     if let Some(width) = legacy["headerWidth"].as_f64() {
@@ -105,6 +115,14 @@ impl Arrangement {
         self.sizing.changed
     }
 
+    fn restore_groups(&mut self, song: &Song, indices: impl IntoIterator<Item = usize>) {
+        self.folded_groups
+            .extend(indices.into_iter().filter_map(|index| {
+                let track = song.tracks.get(index)?;
+                (track.kind == "Group").then_some(track.id)
+            }));
+    }
+
     pub(crate) fn save_layout(&mut self, root: &Path, song: &Song) -> io::Result<()> {
         if !self.sizing.changed && !self.sizing.managed {
             return Ok(());
@@ -115,6 +133,16 @@ impl Arrangement {
             master_height: (self.sizing.master != ROW).then_some(self.sizing.master),
             tempo_lane_range: self.tempo_lane.range,
             automation_shown: self.saved_lanes(song),
+            collapsed_groups: Some(
+                song.tracks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, track)| {
+                        (track.kind == "Group" && self.folded_groups.contains(&track.id))
+                            .then_some(index)
+                    })
+                    .collect(),
+            ),
             track_heights: song
                 .tracks
                 .iter()
@@ -178,6 +206,12 @@ fn legacy_layout(root: &Path) -> Option<Value> {
             .get("version")
             .is_none_or(|value| value.as_u64() == Some(1)))
     .then_some(legacy)
+}
+
+fn legacy_groups(legacy: &Value) -> impl Iterator<Item = usize> + '_ {
+    crate::song::array(&legacy["collapsedGroups"])
+        .iter()
+        .filter_map(|value| usize::try_from(value.as_u64()?).ok())
 }
 
 fn legacy_shown(legacy: &Value) -> Option<Vec<i64>> {
