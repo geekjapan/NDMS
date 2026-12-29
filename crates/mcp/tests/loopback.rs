@@ -2076,6 +2076,15 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
         )
         .unwrap();
     let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed input".into(),
+            }],
+        )
+        .unwrap();
     let stamp = session.stamp();
     let meter = MeterLevels {
         peak_l: 0.25,
@@ -2168,8 +2177,11 @@ fn mixer_telemetry_requires_publication_and_monitor_has_its_own_gate() {
             client.tool("get_master_meter", json!({}), None)["result"]["isError"],
             true
         );
-        // Monitoring is not an undo step (EngineRecordingInputs.cpp:231).
-        assert_eq!(result(&client.tool("undo", json!({}), None)), false);
+        // Monitoring is not an undo step (EngineRecordingInputs.cpp:231). Undo takes back
+        // the new name and leaves the monitor on.
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        let song = result(&client.tool("get_overview", json!({}), None));
+        assert_eq!(song["tracks"][0]["name"], "Synthetic input", "{song}");
         assert_eq!(
             result(&client.tool("get_track_monitor", json!({"trackId":track}), None)),
             true

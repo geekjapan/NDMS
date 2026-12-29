@@ -751,7 +751,10 @@ fn f1880_palette_commands_use_the_live_view_and_project_history() {
     // The metronome is not an undo step (EngineTransport.cpp:203-208), so it keeps its state.
     let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
     app.dispatch(
-        Action::Commands(vec![Command::SetVolume { track, value: 0.25 }]),
+        Action::Commands(vec![ndms_session::Command::SetVolume {
+            track,
+            value: 0.25,
+        }]),
         &ctx,
     );
     let volume = |app: &Desktop| {

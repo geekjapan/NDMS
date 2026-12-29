@@ -186,6 +186,11 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
     assert!(!session.can_undo());
 
     // The phone writes these without a step (RemoteHub.Apply.cs:134-136).
+    hub.set_host_capabilities(HostCapabilities {
+        metronome: true,
+        transport_loop: true,
+        ..Default::default()
+    });
     for packet in [
         json!({"t":"mute","id":track,"on":true}),
         json!({"t":"solo","id":track,"on":true}),
@@ -1161,15 +1166,29 @@ fn remote_transport_edits_persist_and_undo_once_per_gesture() {
     transport.process_block(24_001, |block| clicks += block.clicks().count());
     assert!(clicks >= 2);
     assert_eq!(transport.song_frame(), 1);
+    // Undo takes the volume back. The loop and the metronome stay as they are now
+    // (RemoteHub.Apply.cs:134-136, EngineTransport.cpp:191-208).
+    let mut kept = original;
+    kept["loopOn"] = json!(true);
+    kept["loopStart"] = json!(0.0);
+    kept["loopEnd"] = json!(1.0);
+    kept["metronomeOn"] = json!(true);
     for _ in 0..3 {
         phone.send(json!({"t":"undo"}));
         phone.received();
         hub.tick(&mut session, &mut transport, |_| {});
+        assert!(!session.can_undo());
+        assert_eq!(session.document().manifest()["transport"], kept);
     }
-    assert!(!session.can_undo());
-    assert_eq!(session.document().manifest()["transport"], original);
+    let mut clicks = 0;
+    transport.process_block(24_000, |block| clicks += block.clicks().count());
+    assert!(clicks >= 1);
+    assert_eq!(transport.song_frame(), 1);
+    phone.send(json!({"t":"met","on":false}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
     transport.process_block(24_000, |block| assert_eq!(block.clicks().count(), 0));
-    assert_eq!(transport.song_frame(), 24_001);
+    assert_eq!(transport.song_frame(), 1);
 }
 
 #[test]
