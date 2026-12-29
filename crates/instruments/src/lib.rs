@@ -46,11 +46,12 @@ pub use grain::GRAIN_SCOPE_VALUES;
 pub use keys::authoring as keys_authoring;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
-    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout,
-    MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback, MosaicSourceKey,
-    MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
-    mosaic_bundle_sample_index, mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
-    mosaic_program_with_samples, mosaic_zone_layout, read_mosaic_program, read_mosaic_zone_sample,
+    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicFile,
+    MosaicFontRange, MosaicGroupLayout, MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback,
+    MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout,
+    MosaicZoneSample, map_mosaic_files, mosaic_bundle_sample_index, mosaic_escape_field,
+    mosaic_program_lines, mosaic_program_summary, mosaic_program_text, mosaic_program_with_samples,
+    mosaic_zone_layout, read_mosaic_program, read_mosaic_program_samples, read_mosaic_zone_sample,
     with_mosaic_program,
 };
 pub use pendulum::{
@@ -309,8 +310,9 @@ pub(crate) trait VoiceEngine: Send {
     fn part_output(&self, _: usize, _: bool) -> Option<&[[f32; 2]]> {
         None
     }
-    fn supports_lfo_preview(&self) -> bool {
-        false
+    /// LFOs with a live position, three to a part.
+    fn lfo_count(&self) -> usize {
+        0
     }
     fn lfo_playback(&self, _: usize, _: usize) -> Option<LfoPlayback> {
         None
@@ -326,6 +328,11 @@ pub(crate) trait VoiceEngine: Send {
         0
     }
     fn enable_rhythm_observation(&mut self, _: &mut dyn FnMut(usize, usize, EffectObserver)) {}
+    fn enable_rhythm_effects(
+        &mut self,
+        _: &mut dyn FnMut(usize, usize, EffectObserver, Option<ActionSender>),
+    ) {
+    }
     fn rhythm_effect_observer(&self, _: usize, _: usize) -> Option<&EffectObserver> {
         None
     }
@@ -783,6 +790,15 @@ impl Instrument {
     }
 
     fn swap_voices(&mut self, previous: &mut Self) {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::rhythm_mut),
+        ) {
+            next.exchange_insert_readback(old);
+        }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
     }
@@ -1059,16 +1075,6 @@ impl Instrument {
         self.device.as_ref()?.part_output(part, pre)
     }
 
-    pub fn supports_lfo_preview(&self) -> bool {
-        self.device
-            .as_ref()
-            .is_some_and(|device| device.supports_lfo_preview())
-    }
-
-    pub fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {
-        self.device.as_ref()?.lfo_playback(part, lfo)
-    }
-
     pub fn active_voices(&self) -> Option<usize> {
         self.device.as_ref()?.active_voices()
     }
@@ -1086,6 +1092,17 @@ impl Instrument {
     ) {
         if let Some(device) = &mut self.device {
             device.enable_rhythm_observation(&mut emit);
+        }
+    }
+
+    /// Like `enable_rhythm_observation`, with each insert's actions. The readback stays with
+    /// this graph when an edited graph takes over the playing pads.
+    pub fn enable_rhythm_effects(
+        &mut self,
+        mut emit: impl FnMut(usize, usize, EffectObserver, Option<ActionSender>),
+    ) {
+        if let Some(device) = &mut self.device {
+            device.enable_rhythm_effects(&mut emit);
         }
     }
 
@@ -1170,6 +1187,13 @@ pub fn sampler_program_state(
     }
     let bytes = program.encode();
     sampler::parameter_state(sampler, state, Some(&bytes), None)
+}
+
+/// Read a preset's Sampler state over its named controls. A state without parameter words keeps them.
+pub fn sampler_preset_state(values: &[f32], incoming: &[u8]) -> Result<Vec<u8>, InstrumentError> {
+    let mut current = SamplerProgram::default().encode();
+    current.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    sampler::parameter_state(&Value::Null, Some(&current), Some(incoming), None)
 }
 
 /// Read or edit effective Sampler controls without resolving the source PCM.

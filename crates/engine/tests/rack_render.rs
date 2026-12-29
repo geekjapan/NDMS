@@ -1618,3 +1618,59 @@ fn observing_midi_instrument_and_audio_racks_preserves_pcm_without_heap_operatio
         );
     }
 }
+
+#[test]
+fn observed_rack_children_take_actions_in_the_callback_without_heap_traffic() {
+    let root = tempfile::tempdir().unwrap();
+    // Every effect that a chain can hold. Kind 5 is the rack and 28 needs a script.
+    let kinds: Vec<i32> = (0..31).filter(|kind| ![5, 28].contains(kind)).collect();
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains = kinds
+        .iter()
+        .map(|&kind| Chain {
+            effects: vec![Child {
+                kind,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .collect();
+    let mut track = instrument(0, "synth", json!([note(60, 103, 0, 4096)]));
+    track["instrument"] = json!({"kind":0});
+    track["devices"] = json!([{"builtinKind":5,"state":"plugin-states/rack"}]);
+    let doc = project(
+        root.path(),
+        json!([track]),
+        &[("rack", &rack.encode().unwrap())],
+    );
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let rack = renderer.observe_racks().pop().unwrap().readback;
+    let mut frames = [[0.0; 2]; 256];
+    renderer.process(&mut frames);
+
+    let mut sent = Vec::new();
+    for (chain, &kind) in kinds.iter().enumerate() {
+        assert!(
+            rack.effect(chain, 0).is_some(),
+            "kind {kind} has no readback"
+        );
+        if let Some(actions) = rack.effect_actions(chain, 0) {
+            sent.push(kind);
+            for id in 0..8 {
+                actions.enqueue(id, 0, 0.0);
+            }
+        }
+    }
+    assert_eq!(
+        sent,
+        [
+            0, 2, 3, 4, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 22, 23, 24, 25
+        ]
+    );
+    HEAP_OPS.set(Some(0));
+    for _ in 0..64 {
+        renderer.process(&mut frames);
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+}

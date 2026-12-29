@@ -335,7 +335,6 @@ mod plugin {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     editor.review_discovered_plugins(
                         ui,
-                        session,
                         Default::default(),
                         Default::default,
                         None,

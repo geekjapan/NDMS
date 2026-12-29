@@ -750,15 +750,18 @@ pub enum Command {
         scene: usize,
         length_beats: f64,
     },
+    /// `bpm` is the playing tempo, which gives an unwarped clip its length in beats.
     ArrangementClipToSession {
         clip: ClipId,
         scene: usize,
+        bpm: f64,
     },
     /// Resolve the MIDI-then-audio index after earlier edits in this transaction.
     ArrangementClipToSessionAt {
         track: TrackId,
         index: usize,
         scene: usize,
+        bpm: f64,
         expected_length: f64,
     },
     SetSessionLaunchQuant {

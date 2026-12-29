@@ -30,23 +30,44 @@ const FLOOR_DB: f64 = -48.0;
 /// The Sampler's cutoff, which its page and its graph write the same way.
 pub(super) const SAMPLER: Unit = Unit::Hertz(20.0, 20_000.0);
 
-pub(super) fn show(
+/// What the running instrument adds to its filter graph.
+#[derive(Clone, Copy)]
+pub(super) struct Live<'a> {
+    pub spectrum: Option<(f64, &'a [f32])>,
+    /// The Sampler and Mosaic report the cutoff of their loudest voice here.
+    pub scope: &'a [f32],
+}
+
+impl<'a> From<Option<(f64, &'a [f32])>> for Live<'a> {
+    fn from(spectrum: Option<(f64, &'a [f32])>) -> Self {
+        Self {
+            spectrum,
+            scope: &[],
+        }
+    }
+}
+
+impl Live<'_> {
+    fn cutoff(self, slug: &str) -> Option<f64> {
+        let slot = match slug {
+            "sampler" => 5,
+            "mosaic" => 11,
+            _ => return None,
+        };
+        let hz = f64::from(*self.scope.get(slot)?);
+        (hz > 0.0).then_some(hz)
+    }
+}
+
+pub(super) fn show<'a>(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
     parameters: &[Parameter],
     commands: &mut Vec<Command>,
-    spectrum: Option<(f64, &[f32])>,
+    live: impl Into<Live<'a>>,
 ) {
-    show_inner(
-        ui,
-        card,
-        chain,
-        parameters,
-        commands,
-        spectrum,
-        (None, None),
-    );
+    show_inner(ui, card, chain, parameters, commands, live.into(), None);
 }
 
 pub(super) fn show_volt(
@@ -64,30 +85,8 @@ pub(super) fn show_volt(
         chain,
         parameters,
         commands,
-        spectrum,
-        (Some((selected, height)), None),
-    );
-}
-
-/// `live` is the cutoff that the loudest voice hears now.
-pub(super) fn show_sampler(
-    ui: &mut Ui,
-    card: Card<'_>,
-    chain: Chain<'_>,
-    parameters: &[Parameter],
-    commands: &mut Vec<Command>,
-    spectrum: Option<(f64, &[f32])>,
-    live: Option<f32>,
-) {
-    let live = live.map(f64::from);
-    show_inner(
-        ui,
-        card,
-        chain,
-        parameters,
-        commands,
-        spectrum,
-        (None, live),
+        spectrum.into(),
+        Some((selected, height)),
     );
 }
 
@@ -97,8 +96,8 @@ fn show_inner(
     chain: Chain<'_>,
     parameters: &[Parameter],
     commands: &mut Vec<Command>,
-    spectrum: Option<(f64, &[f32])>,
-    (target, live): (Option<(usize, f32)>, Option<f64>),
+    live: Live<'_>,
+    target: Option<(usize, f32)>,
 ) {
     let stamp = chain.session.stamp();
     if card.stage != DeviceKind::Instrument {
@@ -206,7 +205,8 @@ fn show_inner(
             if response.hovered() || active {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
-            draw(ui, plot, &filter, hover, spectrum, live);
+            let heard = live.cutoff(registration.slug);
+            draw(ui, plot, &filter, hover, live.spectrum, heard);
             if typed {
                 let cutoff = Quantity::Log(filter.hz(0.), filter.hz(1.), "Hz", 0);
                 let reso = match registration.slug {
@@ -274,7 +274,7 @@ fn draw(
     filter: &Filter,
     hover: Option<Pos2>,
     spectrum: Option<(f64, &[f32])>,
-    live: Option<f64>,
+    heard: Option<f64>,
 ) {
     let painter = ui.painter();
     let clipped = painter.with_clip_rect(plot);
@@ -355,19 +355,24 @@ fn draw(
         );
         clipped.circle(marker, 3.5, well, Stroke::new(1.5, amber));
     }
-    if let Some(hz) = live.filter(|hz| *hz > 0.0 && (hz / cutoff).log2().abs() > 0.05) {
-        let x = x_at(hz);
-        clipped.vline(x, plot.y_range(), Stroke::new(1.2, solo));
-        let (x, align) = if x + 26.0 <= plot.right() {
-            (x + 3.0, Align2::LEFT_TOP)
-        } else {
-            (x - 3.0, Align2::RIGHT_TOP)
-        };
-        let at = egui::pos2(x, plot.top() + 14.0);
-        clipped.text(at, align, "live", FontId::monospace(10.0), solo);
-    }
 
     let font = FontId::monospace(10.0);
+    // SamplerViews.cs:776-785 leaves the line out while the voice sits on the set cutoff, and
+    // while the filter is off.
+    if let Some(hz) = heard.filter(|hz| !filter.idle() && (hz / cutoff).log2().abs() > 0.05) {
+        let x = x_at(hz);
+        clipped.vline(x, plot.y_range(), Stroke::new(1.2, ink));
+        let label = painter.layout_no_wrap("live".into(), font.clone(), ink);
+        let left = if x + 5.0 + label.size().x <= plot.right() {
+            x + 3.0
+        } else {
+            x - 3.0 - label.size().x
+        };
+        let top = plot.top() + 3.0 + label.size().y;
+        clipped.galley(egui::pos2(left, top), label, Color32::PLACEHOLDER);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
     for (label, db, align) in [
         ("+18", TOP_DB, Align2::LEFT_TOP),
         ("−48 dB", FLOOR_DB, Align2::LEFT_BOTTOM),

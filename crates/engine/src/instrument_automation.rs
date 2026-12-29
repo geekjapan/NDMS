@@ -58,17 +58,6 @@ pub(crate) struct InstrumentAutomation {
     aurora_bends: Vec<Lane>,
 }
 
-pub(crate) fn prepare_tempo(mut tempo: TempoMap, tracks: &[TrackSource]) -> TempoMap {
-    if tempo.has_tempo_lane()
-        && tracks.iter().any(
-            |track| matches!(track, TrackSource::Instrument(source) if source.automation.active()),
-        )
-    {
-        tempo.prepare_playback();
-    }
-    tempo
-}
-
 impl InstrumentAutomation {
     pub(crate) fn swap_curve(&mut self, address: Address, curve: &mut Automation) -> bool {
         let Some(lane) = self
@@ -447,17 +436,14 @@ impl InstrumentAutomation {
         let release = last_note.checked_add(midi)?;
         let mut end = release.checked_add(audio)?;
         if self.rhythm_hold_end > 0. {
-            let thaw = tempo
-                .playback_sample_at(self.rhythm_hold_end, sample_rate)
-                .ceil() as u64;
+            let thaw = tempo.sample_at(self.rhythm_hold_end, sample_rate).ceil() as u64;
             end = end.max(thaw.checked_add(audio)?);
         }
         let mut changes = Vec::new();
         for lane in self.lanes.iter().filter(|lane| lane.can_restart_release) {
             for pair in lane.curve.points().windows(2) {
                 if pair[0].value != pair[1].value {
-                    let frame =
-                        |p: Point| tempo.playback_sample_at(p.beat, sample_rate).ceil() as u64;
+                    let frame = |p: Point| tempo.sample_at(p.beat, sample_rate).ceil() as u64;
                     let stop = frame(pair[1]);
                     if stop > release {
                         changes.push((frame(pair[0]), stop));
@@ -539,7 +525,7 @@ impl InstrumentAutomation {
             let block = match (lane.address, &mut *instrument) {
                 (Address::Instrument(_), TrackInstrument::Leaf(leaf)) => {
                     if !has_events && span > 1 && leaf.active_voices() == Some(0) {
-                        let end = clock.instrument_beat(frame.saturating_add(span as u64 - 1));
+                        let end = clock.beat(frame.saturating_add(span as u64 - 1));
                         lane.applied = Some(lane.curve.value_at(end).clamp(0.0, 1.0));
                         continue;
                     }
@@ -553,11 +539,11 @@ impl InstrumentAutomation {
             let Some(block) = block else { continue };
             let points = lane.curve.points();
             let last = points.last().unwrap();
-            if points.len() == 1 || clock.instrument_beat(frame) >= last.beat {
+            if points.len() == 1 || clock.beat(frame) >= last.beat {
                 block.fill(last.value.clamp(0.0, 1.0));
             } else {
                 for (offset, value) in block.iter_mut().enumerate() {
-                    let beat = clock.instrument_beat(frame.saturating_add(offset as u64));
+                    let beat = clock.beat(frame.saturating_add(offset as u64));
                     *value = lane.curve.value_at(beat).clamp(0.0, 1.0);
                 }
             }
@@ -577,12 +563,9 @@ impl InstrumentAutomation {
         if self.lanes.is_empty() {
             return ramp;
         }
-        let (beat, phase) = match clock {
-            AutomationClock::Song { tempo, rate } if tempo.has_playback_table() => (
-                tempo.playback_beat_at_sample(frame as f64, rate),
-                tempo.sample_phase(),
-            ),
-            _ => (beat, 0.0),
+        let phase = match clock {
+            AutomationClock::Song { tempo, .. } => tempo.sample_phase(),
+            AutomationClock::Session { .. } => 0.0,
         };
         // Nota's AutomationPieceTime floors the phased sample with a 1e-7 tolerance.
         let grid_offset = u64::from(phase < -1e-7);
@@ -592,7 +575,7 @@ impl InstrumentAutomation {
         let grid_frame = frame.saturating_sub(grid_offset);
         let grid_at = |grid| match clock {
             AutomationClock::Song { tempo, rate } => {
-                tempo.playback_beat_at_sample(grid as f64 - phase, rate)
+                tempo.beat_at_sample(grid as f64 - phase, rate)
             }
             AutomationClock::Session { .. } => clock.beat(grid),
         };
@@ -603,7 +586,7 @@ impl InstrumentAutomation {
                 grid_frame,
                 beat,
                 |grid| *grid_beat.get_or_insert_with(|| grid_at(grid)),
-                |beat| clock.instrument_sample(beat) - (frame - grid_frame) as f64,
+                |beat| clock.sample(beat) - (frame - grid_frame) as f64,
                 &mut piece,
             );
             *span = (*span).min(piece);
@@ -615,10 +598,10 @@ impl InstrumentAutomation {
             // those beats even when a ramp crosses between control samples.
             let value = if lane.twin_pattern {
                 let tick = (beat * 24. + 1e-9).floor();
-                let next = clock.instrument_sample((tick + 1.) / 24.) - frame as f64;
+                let next = clock.sample((tick + 1.) / 24.) - frame as f64;
                 *span = (*span).min((next - 1e-7).ceil().max(1.) as usize);
                 let at = tick / 24.;
-                if frame as f64 - clock.instrument_sample(at) < 1. - 1e-7 {
+                if frame as f64 - clock.sample(at) < 1. - 1e-7 {
                     lane.curve.value_at(at + 1e-7)
                 } else {
                     value
@@ -634,9 +617,7 @@ impl InstrumentAutomation {
                 points[..passed]
                     .iter()
                     .rev()
-                    .take_while(|point| {
-                        frame as f64 - clock.instrument_sample(point.beat) < 1. - 1e-7
-                    })
+                    .take_while(|point| frame as f64 - clock.sample(point.beat) < 1. - 1e-7)
                     .fold(value, |value, point| value.max(point.value))
             } else {
                 value
@@ -655,7 +636,7 @@ impl InstrumentAutomation {
             // A seek can start inside the delay before an odd step fires.
             let value = if lane.rhythm_bank {
                 let step = (beat * 4. + 1e-9).floor() * 0.25;
-                let next = clock.instrument_sample(step + 0.25) - frame as f64;
+                let next = clock.sample(step + 0.25) - frame as f64;
                 *span = (*span).min((next - 1e-7).ceil().max(1.) as usize);
                 lane.curve.value_at(step + 1e-7).clamp(0., 1.)
             } else {
@@ -1080,20 +1061,6 @@ impl AutomationClock<'_> {
         crate::effects::segment_span(end, tempo, frame, frames)
     }
 
-    fn instrument_beat(self, frame: u64) -> f64 {
-        match self {
-            Self::Song { tempo, rate } => tempo.playback_beat_at_sample(frame as f64, rate),
-            Self::Session { .. } => self.beat(frame),
-        }
-    }
-
-    fn instrument_sample(self, beat: f64) -> f64 {
-        match self {
-            Self::Song { tempo, rate } => tempo.playback_sample_at(beat, rate),
-            Self::Session { .. } => self.sample(beat),
-        }
-    }
-
     pub(crate) fn beat(self, frame: u64) -> f64 {
         match self {
             Self::Song { tempo, rate } => tempo.frame_to_beat(frame, rate),
@@ -1108,7 +1075,7 @@ impl AutomationClock<'_> {
 
     pub(crate) fn bpm(self, beat: f64) -> f64 {
         match self {
-            Self::Song { tempo, .. } => tempo.bpm_at(beat),
+            Self::Song { tempo, .. } => tempo.clock_bpm(beat),
             Self::Session { bpm, .. } => bpm,
         }
     }
@@ -1126,8 +1093,9 @@ impl AutomationClock<'_> {
     }
 }
 
+// Nota plays a whole song on one TempoMap (TempoMap.h:66, 121), with or without instrument lanes.
 #[test]
-fn playback_table_requires_an_active_instrument_lane() {
+fn every_song_plays_on_the_table_whether_or_not_an_instrument_lane_is_active() {
     use serde_json::json;
 
     let mut manifest = json!({
@@ -1137,24 +1105,23 @@ fn playback_table_requires_an_active_instrument_lane() {
         ]}]},
         "tracks":[{"type":1, "instrument":{"kind":5}}]
     });
-    let prepared = |manifest: &Value| {
+    let check = |manifest: &Value| {
         let doc = ProjectDocument::new()
             .with_manifest(manifest.clone())
             .unwrap();
-        crate::Renderer::prepare(&doc, 48000)
-            .unwrap()
-            .tempo
-            .has_playback_table()
+        let renderer = crate::Renderer::prepare(&doc, 48000).unwrap();
+        let beat = renderer.tempo.frame_to_beat(3548, 48000);
+        assert!((beat - 0.15936187531350673).abs() < 1e-13, "{beat}");
     };
-    assert!(!prepared(&manifest));
+    check(&manifest);
     manifest["tracks"][0]["automation"] = json!([{
         "target":3, "deviceIndex":-1, "pluginParamId":"bend", "suppressRead":true,
         "points":[{"beat":0,"value":0.2},{"beat":1,"value":0.8}]
     }]);
-    assert!(!prepared(&manifest));
+    check(&manifest);
     manifest["tracks"][0]["automation"][0]["suppressRead"] = json!(false);
-    assert!(prepared(&manifest));
+    check(&manifest);
     manifest["tracks"][0]["modulators"] = json!([{"id":0,"kind":4,"depth":0.2}]);
     manifest["tracks"][0]["cvLinks"] = json!([{"source":0,"targetKind":1,"device":-1,"param":144}]);
-    assert!(!prepared(&manifest));
+    check(&manifest);
 }

@@ -927,7 +927,7 @@ fn audio_automation_support(
         None
     } else if matches!(builtin_kind(DeviceKind::Audio, node), Some(0 | 13)) {
         ndms_session::read_eq_annotation_state(document, node).map_err(|error| error.to_string())?
-    } else if supported_effect(node).is_some() {
+    } else if supported_effect(node).is_some_and(ndms_effects::builtin_reads_state) {
         return Err("Automation editing is unavailable for this saved effect state.".into());
     } else {
         None

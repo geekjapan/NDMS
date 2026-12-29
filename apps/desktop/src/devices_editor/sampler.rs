@@ -562,14 +562,17 @@ fn filter_kind(fields: &Fields<'_>) -> usize {
 
 fn filter_page(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
     let kind = filter_kind(fields);
-    filter_graph::show_sampler(
+    let live = filter_graph::Live {
+        spectrum: target.live().map(|(_, rate, audio)| (rate, audio)),
+        scope: target.scope(),
+    };
+    filter_graph::show(
         ui,
         fields.card,
         fields.chain,
         fields.params,
         fields.commands,
-        target.live().map(|(_, rate, audio)| (rate, audio)),
-        target.sounding(5).filter(|_| kind > 0),
+        live,
     );
     ui.horizontal_wrapped(|ui| {
         for (index, label) in FILTERS.into_iter().enumerate() {

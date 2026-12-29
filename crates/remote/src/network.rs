@@ -303,6 +303,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
             id,
             Peer {
                 via: service.via,
+                rtt: None,
                 device: None,
                 selection: Default::default(),
                 held: BTreeMap::new(),

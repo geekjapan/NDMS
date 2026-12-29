@@ -41,14 +41,25 @@ pub(super) struct Editor {
     sample: sample::Cache,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Track(Option<&'a DeviceMeters>),
+    /// The rack's row for the sample, which this card shows but cannot change, the chain's own
+    /// scope and the rate of its graph.
+    Rack {
+        sampler: &'a Value,
+        scope: &'a [f32],
+        rate: Option<f64>,
+    },
+}
+
 /// What a card plays and where its voices are.
-struct Source<'a> {
+struct Playing<'a> {
     /// The object that names the sample and its root.
     sampler: &'a Value,
     scope: &'a [f32],
     heads: [f32; SAMPLE_PLAYHEADS],
     rate: f64,
-    /// A rack keeps the sample and its root: the card shows them only.
     in_rack: bool,
 }
 
@@ -65,47 +76,34 @@ impl Editor {
         card: Card<'_>,
         chain: Chain<'_>,
         params: &[Parameter],
-        meters: Option<&DeviceMeters>,
+        source: Source<'_>,
         commands: &mut Vec<Command>,
     ) -> Option<PathBuf> {
         let mut scope = [0.0; GRAIN_SCOPE_VALUES];
-        let readback =
-            meters.and_then(|meters| meters.grain(chain.session, chain.track, &mut scope));
+        let (sampler, readback) = match source {
+            Source::Track(meters) => (
+                &card.value["sampler"],
+                meters.and_then(|meters| meters.grain(chain.session, chain.track, &mut scope)),
+            ),
+            Source::Rack {
+                sampler,
+                scope,
+                rate,
+            } => {
+                let heads = [-1.0; SAMPLE_PLAYHEADS];
+                (sampler, rate.map(|rate| (scope, heads, rate)))
+            }
+        };
         let (scope, heads, rate) =
             readback.unwrap_or((&[], [-1.0; SAMPLE_PLAYHEADS], f64::from(EXPORT_RATE)));
-        let source = Source {
-            sampler: &card.value["sampler"],
+        let source = Playing {
+            sampler,
             scope,
             heads,
             rate,
-            in_rack: false,
+            in_rack: matches!(source, Source::Rack { .. }),
         };
-        self.card(ui, Fields::new(card, chain, params, commands)?, source)
-    }
-
-    /// The same card for a Grain that plays a rack's chain. `sample` is the rack's row for it.
-    pub(super) fn show_in_rack(
-        &mut self,
-        ui: &mut Ui,
-        card: Card<'_>,
-        chain: Chain<'_>,
-        params: &[Parameter],
-        (sample, scope): (&Value, &[f32]),
-        commands: &mut Vec<Command>,
-    ) {
-        let source = Source {
-            sampler: sample,
-            scope,
-            heads: [-1.0; SAMPLE_PLAYHEADS],
-            rate: f64::from(EXPORT_RATE),
-            in_rack: true,
-        };
-        if let Some(fields) = Fields::new(card, chain, params, commands) {
-            self.card(ui, fields, source);
-        }
-    }
-
-    fn card(&mut self, ui: &mut Ui, mut fields: Fields<'_>, source: Source<'_>) -> Option<PathBuf> {
+        let mut fields = Fields::new(card, chain, params, commands)?;
         let stamp = fields.chain.session.stamp();
         let reference = source.sampler["sample"].as_str().unwrap_or_default();
         let name = ndms_session::preset::GrainSource::from_sampler(source.sampler)
@@ -182,7 +180,7 @@ impl Editor {
 fn sound(
     ui: &mut Ui,
     fields: &mut Fields<'_>,
-    source: &Source<'_>,
+    source: &Playing<'_>,
     waveform: Option<&crate::song::Waveform>,
     name: &str,
 ) -> Option<PathBuf> {
@@ -209,9 +207,15 @@ fn sound(
         band: (step(fields.value("scanmode"), MODES.len()) != 2)
             .then(|| fields.value("spray") as f32 * 0.25),
         rate: overlap / seconds,
-        loads: !source.in_rack,
     };
-    let (edit, drop) = graph::show(ui, fields.card, fields.chain, &position, display);
+    let (edit, drop) = graph::show(
+        ui,
+        fields.card,
+        fields.chain,
+        &position,
+        display,
+        !source.in_rack,
+    );
     if let Some(value) = edit {
         fields.commit("position", value);
     }

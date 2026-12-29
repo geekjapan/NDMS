@@ -22,7 +22,7 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::transport::{ClockPosition, clock};
+use crate::transport::ClockPosition;
 
 use crate::{
     NotaClipInfo, NotaResult, NotaTrackInfo,
@@ -600,7 +600,7 @@ impl Engine {
         if !beat.is_finite() {
             return Err(NotaResult::InvalidArg);
         }
-        let position = self.tempo.playback_sample_at(beat, self.rate);
+        let position = self.tempo.sample_at(beat, self.rate);
         if !position.is_finite() || position.abs() > (1_u64 << 53) as f64 {
             return Err(NotaResult::InvalidArg);
         }
@@ -653,7 +653,7 @@ impl Engine {
             return Err(NotaResult::AlreadyRunning);
         }
         let track = self.track_index(id).ok_or(NotaResult::InvalidArg)?;
-        let position = self.tempo.playback_sample_at(beat, self.rate);
+        let position = self.tempo.sample_at(beat, self.rate);
         if !position.is_finite() || position.abs() > (1_u64 << 53) as f64 {
             return Err(NotaResult::InvalidArg);
         }
@@ -2814,7 +2814,7 @@ impl Engine {
     pub(crate) fn bpm(&self) -> f64 {
         self.cached_session_renderer()
             .and_then(Renderer::scene_bpm_override)
-            .unwrap_or_else(|| clock::bpm_at(&self.tempo, self.position()))
+            .unwrap_or_else(|| self.tempo.clock_bpm(self.position()))
     }
 
     pub(crate) fn flat_layout_bpm(&self) -> Option<f64> {
@@ -2934,17 +2934,22 @@ impl Engine {
         self.position.beat(&self.tempo, self.rate)
     }
 
+    /// The part of a frame that the playhead is past its whole frame.
+    pub(crate) fn frame_fraction(&self) -> f64 {
+        self.position.phase()
+    }
+
     /// The tempo that plays now, including a hand-held one.
     pub(crate) fn tempo(&self) -> &TempoMap {
         &self.tempo
     }
 
     pub(crate) fn seconds_at_beat(&self, beat: f64) -> f64 {
-        clock::seconds_at(&self.tempo, beat)
+        self.tempo.seconds_at(beat)
     }
 
     pub(crate) fn beat_at_seconds(&self, seconds: f64) -> f64 {
-        clock::beat_at_seconds(&self.tempo, seconds)
+        self.tempo.beat_at_seconds(seconds)
     }
 
     pub(crate) fn tempo_at(&self, beat: f64) -> f64 {
@@ -2955,12 +2960,11 @@ impl Engine {
         &self,
         document: &ProjectDocument,
     ) -> Result<Option<(TempoMap, ClockPosition)>, NotaResult> {
-        let mut tempo =
+        let tempo =
             TempoMap::from_manifest(document.manifest()).map_err(|_| NotaResult::InvalidArg)?;
         if self.tempo == tempo {
             return Ok(None);
         }
-        tempo.prepare_playback();
         let position = ClockPosition::at_beat(&tempo, self.position(), self.rate)?;
         Ok(Some((tempo, position)))
     }
@@ -3532,7 +3536,7 @@ impl Engine {
         let Some(end) = transport["loopEnd"].as_f64() else {
             return;
         };
-        let end = self.tempo.playback_sample_at(end, self.rate);
+        let end = self.tempo.sample_at(end, self.rate);
         // A half sample left at the beginning of a segment belongs to the next pass.
         if (end - 0.5..end).contains(&self.position.samples())
             && let Some(landing) = crate::transport::loop_landing(self, &self.tempo)

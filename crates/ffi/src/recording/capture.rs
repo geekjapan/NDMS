@@ -658,7 +658,8 @@ mod tests {
             tempo.beat_to_frame(clip["startBeat"].as_f64().unwrap(), 8_000),
             4_000
         );
-        assert_eq!(clip["lengthFrames"], 141);
+        // The clip is its whole file, which is read below (EngineRecordingAudio.cpp:292, 324).
+        assert_eq!(clip["lengthFrames"], 0);
         let asset = reopened
             .resolve_sample(clip["sample"].as_str().unwrap())
             .unwrap();
@@ -762,7 +763,9 @@ mod tests {
             let clip = &engine.document().manifest()["tracks"][index]["audioClips"][0];
             assert!((clip["startBeat"].as_f64().unwrap() - expected).abs() < 1e-10);
             assert_eq!(clip["sourceOffsetFrames"], offset);
-            assert_eq!(clip["lengthFrames"], 3 - offset);
+            // Without a trim the clip is its whole file (EngineRecordingAudio.cpp:324).
+            let length = if offset == 0 { 0 } else { 3 - offset };
+            assert_eq!(clip["lengthFrames"], length);
             assert_eq!(recorded(&engine, track), [[0.25; 2], [0.5; 2], [0.75; 2]]);
         }
     }
@@ -899,7 +902,8 @@ mod tests {
                 let clip = &manifest["tracks"][engine.track_index(track).unwrap()]["audioClips"][0];
                 assert!((clip["startBeat"].as_f64().unwrap() - beat).abs() < 1e-10);
                 assert_eq!(clip["sourceOffsetFrames"], 0);
-                assert_eq!(clip["lengthFrames"], 128);
+                // The clip is its whole file (EngineRecordingAudio.cpp:292).
+                assert_eq!(clip["lengthFrames"], 0);
             }
             assert_eq!(recorded(&engine, device), [[0.75; 2]; 128]);
             assert_eq!(recorded(&engine, bus), output);

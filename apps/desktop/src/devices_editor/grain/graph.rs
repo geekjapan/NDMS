@@ -23,8 +23,6 @@ pub(super) struct Display<'a> {
     pub(super) heads: &'a [f32],
     pub(super) band: Option<f32>,
     pub(super) rate: f64,
-    /// Whether a dropped sound loads here.
-    pub(super) loads: bool,
 }
 
 pub(super) fn show(
@@ -33,6 +31,7 @@ pub(super) fn show(
     chain: Chain<'_>,
     control: &ControlValue,
     display: Display<'_>,
+    takes_samples: bool,
 ) -> (Option<f64>, Option<PathBuf>) {
     let stamp = chain.session.stamp();
     let position = control.value;
@@ -45,7 +44,7 @@ pub(super) fn show(
         return (None, None);
     }
     let response = response.on_hover_cursor(CursorIcon::ResizeHorizontal);
-    if display.loads {
+    if takes_samples {
         ClipSample::drop_on(
             ui,
             frame,
@@ -55,7 +54,7 @@ pub(super) fn show(
             },
         );
     }
-    let hover_drop = display.loads && response.dnd_hover_payload::<BrowserAudio>().is_some();
+    let hover_drop = takes_samples && response.dnd_hover_payload::<BrowserAudio>().is_some();
     let drop = hover_drop
         .then(|| response.dnd_release_payload::<BrowserAudio>())
         .flatten()
@@ -112,8 +111,11 @@ pub(super) fn show(
     if pointer_position.is_some() {
         record_touch(ui, card, chain, control.index, Some((visual, committed)));
     }
-    response
-        .on_hover_text("Drag to move Position · double-click to reset · drop a sample to load it");
+    response.on_hover_text(if takes_samples {
+        "Drag to move Position · double-click to reset · drop a sample to load it"
+    } else {
+        "Drag to move Position · double-click to reset"
+    });
     let edit = selected.filter(|value| {
         (committed || keyboard.is_some()) && (value - position).abs() > f64::from(f32::EPSILON)
     });

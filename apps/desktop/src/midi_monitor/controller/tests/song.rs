@@ -1318,13 +1318,11 @@ fn f0772_phone_learn_requires_local_consent_and_binds_only_the_first_new_touch()
             .is_empty()
     );
     monitor.set_phone_connected(true);
+    assert!(!monitor.phone_controls(&session, false, true).learning);
     monitor.learn_phone_for_test(&session, "Gain");
-    assert!(
-        monitor
-            .phone_controls(&session, true, true)
-            .pending
-            .is_none()
-    );
+    assert!(monitor.phone_controls(&session, false, true).learning);
+    let recording = monitor.phone_controls(&session, true, true);
+    assert!(!recording.learning && recording.pending.is_none());
     assert!(
         monitor
             .phone_controls(&session, false, true)

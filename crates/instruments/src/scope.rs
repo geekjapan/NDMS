@@ -21,6 +21,7 @@ pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
 pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
 pub const MOSAIC_SCOPE_VALUES: usize = 138;
 const MOSAIC_PEAK: usize = 6;
+const PART_LFOS: usize = 3;
 /// Each retry means a whole block was published during a copy that takes under a microsecond.
 const READ_TRIES: usize = 16;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
@@ -106,10 +107,6 @@ impl SynthScope {
                 &pentad
             }
             Self::Sampler(values) => {
-                if let Some(lfo) = &state.sampler_lfo {
-                    let live = device.lfo_playback(0, 0).unwrap_or_default();
-                    lfo.publish(&[live.phase, live.value, live.next], 0.0);
-                }
                 for (index, (&value, slot)) in values.iter().zip(&state.values).enumerate() {
                     if index == 6 {
                         slot.fetch_max(left.max(right).to_bits(), Relaxed);
@@ -239,8 +236,29 @@ struct ScopeState {
     length: usize,
     values: [AtomicU32; TWIN_SCOPE_VALUES],
     snapshot: Option<SnapshotScope>,
-    sampler_lfo: Option<SnapshotScope>,
     wheels: Option<[AtomicU32; 2]>,
+    /// The peak in slot 6 holds until an editor reads it.
+    latched_peak: bool,
+    /// Three LFOs for each part, or one for an instrument with a single LFO.
+    lfos: Box<[SnapshotScope]>,
+}
+
+impl ScopeState {
+    fn publish_lfos(&self, playback: impl Fn(usize, usize) -> Option<LfoPlayback>) {
+        for (index, snapshot) in self.lfos.iter().enumerate() {
+            let LfoPlayback {
+                phase,
+                value,
+                previous,
+                next,
+            } = playback(index / PART_LFOS, index % PART_LFOS).unwrap_or_default();
+            snapshot.publish(&[phase, value, previous, next], 0.0);
+        }
+    }
+}
+
+fn lfo_slot(part: usize, lfo: usize) -> Option<usize> {
+    (lfo < PART_LFOS).then(|| part.checked_mul(PART_LFOS)?.checked_add(lfo))?
 }
 
 /// Shared readback for a native synth's scope.
@@ -258,21 +276,18 @@ impl InstrumentScope {
         self.0.rendered.load(Acquire)
     }
 
-    /// The Sampler's phase and held value belong to the same voice and block.
-    /// Reading them separately keeps the ten-value scope and its peak latch intact.
-    pub fn sampler_lfo(&self) -> Option<LfoPlayback> {
-        let mut values = [0.; 3];
-        let count = self
-            .0
-            .sampler_lfo
-            .as_ref()?
-            .read(&mut values, HeldPeak::Keep);
-        let [phase, value, hold] = values;
-        (count == 3).then_some(LfoPlayback {
+    /// The phase, value and held endpoints belong to the same voice and block.
+    /// Reading them here keeps the scope values and their peak latch intact.
+    pub fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {
+        let mut values = [0.; 4];
+        let snapshot = self.0.lfos.get(lfo_slot(part, lfo)?)?;
+        let count = snapshot.read(&mut values, HeldPeak::Keep);
+        let [phase, value, previous, next] = values;
+        (count == values.len()).then_some(LfoPlayback {
             phase,
             value,
-            previous: hold,
-            next: hold,
+            previous,
+            next,
         })
     }
 
@@ -318,7 +333,7 @@ impl InstrumentScope {
         for (out, value) in output[..count].iter_mut().zip(&self.0.values) {
             *out = f32::from_bits(value.load(Relaxed));
         }
-        if self.0.sampler_lfo.is_some() && count > 6 {
+        if self.0.latched_peak && count > 6 {
             output[6] = held.read(&self.0.values[6]);
         }
         if let Some((index, cpu)) = &self.0.cpu
@@ -371,11 +386,14 @@ impl ScopeTiming {
                 SynthScope::Pendulum => Some(SnapshotScope::new(length, None)),
                 _ => None,
             },
-            sampler_lfo: matches!(scope, SynthScope::Sampler(_))
-                .then(|| SnapshotScope::new(3, None)),
             wheels: device.wheels().map(|_| Default::default()),
+            latched_peak: matches!(scope, SynthScope::Sampler(_)),
+            lfos: (0..device.lfo_count())
+                .map(|_| SnapshotScope::new(4, None))
+                .collect(),
         }));
         scope.publish(&readback.0, device, 0.0, [0.0; 2]);
+        readback.0.publish_lfos(|_, _| None);
         Self {
             readback,
             timer: cpu.map(|(_, rate)| CpuTimer::new(rate)),
@@ -418,6 +436,9 @@ impl ScopeTiming {
             scope.publish(&self.readback.0, device, active, peaks);
             self.readback.0.rendered.store(true, Release);
         }
+        self.readback
+            .0
+            .publish_lfos(|part, lfo| device.lfo_playback(part, lfo));
     }
 
     pub(crate) fn reset(&mut self, device: &dyn VoiceEngine) {
@@ -428,11 +449,12 @@ impl ScopeTiming {
             if let Some(snapshot) = &self.readback.0.snapshot {
                 snapshot.peak.store(0, Relaxed);
             }
-            if self.readback.0.sampler_lfo.is_some() {
+            if self.readback.0.latched_peak {
                 self.readback.0.values[6].store(0, Relaxed);
             }
             scope.publish(&self.readback.0, device, 0.0, [0.0; 2]);
         }
+        self.readback.0.publish_lfos(|_, _| None);
     }
 }
 

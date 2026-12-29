@@ -190,56 +190,60 @@ impl Editor {
             }
         }
         let catalog = combined.as_slice();
-        ui.strong(tr("Detected plug-ins"));
-        if !previous.is_empty() {
-            ui.weak(format!(
-                "{} {} · {} {}",
-                tr("Approved this session"),
-                approved.len(),
-                tr("Previous scans"),
-                previous.len()
-            ));
-        }
-        if catalog.is_empty() {
-            ui.label(tr("No plug-ins detected."));
-        } else {
-            let mut entries: Vec<_> = catalog.iter().collect();
-            entries.sort_by_cached_key(|entry| (entry.name.to_uppercase(), entry.id.to_string()));
-            egui::ScrollArea::vertical()
-                .id_salt("plug-in-entries")
-                .max_height(146.0)
-                .show(ui, |ui| {
-                    for entry in entries {
-                        let mut enabled = visibility.enabled(entry.id);
-                        let kind = tr(if entry.instrument {
-                            "Instrument"
-                        } else {
-                            "Effect"
-                        });
-                        let vendor =
-                            known_vendor(entry.vendor.as_deref()).unwrap_or(tr("Unknown vendor"));
-                        let format = Format::of(entry.id).label();
-                        ui.push_id(entry.id, |ui| {
-                            let mut label =
-                                format!("{} · {format} · {vendor} · {kind}", entry.name);
-                            let source = previous.get(&entry.id);
-                            if source.is_some() {
-                                label.push_str(" · ");
-                                label.push_str(tr("Review required"));
-                            }
-                            let response = ui.checkbox(&mut enabled, label);
-                            let changed = response.changed();
-                            if let Some(path) = source {
-                                response.on_hover_text(path.display().to_string());
-                            }
-                            if changed {
-                                visibility.set_enabled(entry.id, enabled);
-                                *self = Self::default();
-                            }
-                        });
-                    }
-                });
-        }
+        // The list changes when the check of earlier scans ends. What follows keeps its ids.
+        ui.scope(|ui| {
+            ui.strong(tr("Detected plug-ins"));
+            if !previous.is_empty() {
+                ui.weak(format!(
+                    "{} {} · {} {}",
+                    tr("Approved this session"),
+                    approved.len(),
+                    tr("Previous scans"),
+                    previous.len()
+                ));
+            }
+            if catalog.is_empty() {
+                ui.label(tr("No plug-ins detected."));
+            } else {
+                let mut entries: Vec<_> = catalog.iter().collect();
+                entries
+                    .sort_by_cached_key(|entry| (entry.name.to_uppercase(), entry.id.to_string()));
+                egui::ScrollArea::vertical()
+                    .id_salt("plug-in-entries")
+                    .max_height(146.0)
+                    .show(ui, |ui| {
+                        for entry in entries {
+                            let mut enabled = visibility.enabled(entry.id);
+                            let kind = tr(if entry.instrument {
+                                "Instrument"
+                            } else {
+                                "Effect"
+                            });
+                            let vendor = known_vendor(entry.vendor.as_deref())
+                                .unwrap_or(tr("Unknown vendor"));
+                            let format = Format::of(entry.id).label();
+                            ui.push_id(entry.id, |ui| {
+                                let mut label =
+                                    format!("{} · {format} · {vendor} · {kind}", entry.name);
+                                let source = previous.get(&entry.id);
+                                if source.is_some() {
+                                    label.push_str(" · ");
+                                    label.push_str(tr("Review required"));
+                                }
+                                let response = ui.checkbox(&mut enabled, label);
+                                let changed = response.changed();
+                                if let Some(path) = source {
+                                    response.on_hover_text(path.display().to_string());
+                                }
+                                if changed {
+                                    visibility.set_enabled(entry.id, enabled);
+                                    *self = Self::default();
+                                }
+                            });
+                        }
+                    });
+            }
+        });
 
         ui.separator();
         ui.strong(tr("Format priority"));

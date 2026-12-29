@@ -69,7 +69,7 @@ struct Source<'a> {
 
 impl AudioConsolidation {
     pub(crate) fn new(
-        manifest: &Value,
+        tempo: TempoMap,
         start: f64,
         end: f64,
         rate: u32,
@@ -80,7 +80,6 @@ impl AudioConsolidation {
                 "invalid audio consolidation range or rate",
             ));
         }
-        let tempo = TempoMap::from_manifest(manifest)?;
         let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
         Ok(Self {
             tempo,
@@ -143,13 +142,20 @@ impl AudioConsolidation {
                 continue;
             };
             validate_source(row)?;
-            let has_left = placement.start() < self.start - EDGE;
-            if has_left {
-                clips.push(placement.remainder(row, &self.tempo, placement.start(), self.start)?);
+            let left = if placement.start() < self.start - EDGE {
+                placement.remainder(row, &self.tempo, placement.start(), self.start)?
+            } else {
+                None
+            };
+            let has_left = left.is_some();
+            if let Some(left) = left {
+                clips.push(left);
                 identities.push(id.clone());
             }
-            if placement.end() > self.end + EDGE {
-                let right = placement.remainder(row, &self.tempo, self.end, placement.end())?;
+            if placement.end() > self.end + EDGE
+                && let Some(right) =
+                    placement.remainder(row, &self.tempo, self.end, placement.end())?
+            {
                 identities.push(if has_left {
                     ClipIdentity::from_clip(&right)
                 } else {
@@ -348,6 +354,7 @@ impl ProjectSession {
                 ..
             }
         );
+        let tempo = self.playback_tempo()?;
         let sampler = match &target {
             PreparedSampleTarget::Instrument {
                 track,
@@ -392,7 +399,6 @@ impl ProjectSession {
             };
             let geometry = input.geometry();
             let manifest = document.manifest();
-            let tempo = TempoMap::from_manifest(manifest)?;
             let start = number(&row, "startBeat", 0.)?;
             let placement = audio_placement(&row, &geometry, &tempo, start, true)?;
             let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
@@ -426,7 +432,7 @@ impl ProjectSession {
                     .map(|(preview, _)| preview);
             }
             let mut bounce = AudioConsolidation::new(
-                manifest,
+                tempo,
                 placement.start(),
                 placement.end(),
                 geometry.sample_rate,
