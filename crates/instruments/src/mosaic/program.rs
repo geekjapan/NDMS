@@ -26,7 +26,9 @@ pub use files::{
 
 // Match the authoring limits when opening a saved program, too.
 const MAX_FILES: usize = 4096;
-const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
+/// Frames that one program may keep in memory, 2 GiB as stereo floats. Nota has no limit
+/// (MosaicProgram.cpp 163-233). Here a saved program cannot exhaust memory before it fails.
+pub const MAX_MOSAIC_PCM_FRAMES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct Group {
@@ -71,6 +73,15 @@ pub(super) struct Zone {
 }
 
 impl Zone {
+    /// Gain in decibels and tuning in cents with the group's. A saved program can hold any
+    /// number, so stay within what a voice can apply.
+    pub fn level(self, group: Group) -> [f32; 2] {
+        [
+            (self.gain_db + group.gain_db).clamp(-200.0, 96.0),
+            (self.tune + group.tune).clamp(-25_600.0, 25_600.0),
+        ]
+    }
+
     pub fn matches(self, pitch: u8, velocity: u8, release: bool) -> bool {
         self.release == release
             && (self.keys[0]..=self.keys[1]).contains(&pitch)
@@ -91,6 +102,8 @@ pub struct MosaicLayout {
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
     pub import: Option<ImportInfo>,
+    /// Zones that the import left out because their sample was not there.
+    pub missing_on_import: usize,
     soundfont: Option<relink::LinkedFont>,
 }
 
@@ -213,6 +226,11 @@ impl MosaicLayout {
                         let (bank, preset) = address.split_once(':')?;
                         Some((bank.parse().ok()?, preset.parse().ok()?))
                     });
+                }
+                Some("report") => {
+                    layout.missing_on_import += fields
+                        .find_map(|field| field.strip_prefix("miss=")?.parse().ok())
+                        .unwrap_or(0usize);
                 }
                 Some("group") => {
                     names.push(label(fields.find_map(|field| field.strip_prefix("name="))))
@@ -462,7 +480,8 @@ pub fn mosaic_bundle_sample_index(token: &str) -> Result<Option<usize>, Instrume
 
 // MosaicProgram.h num() reads a signed decimal prefix, including in the exponent.
 // Fold exponents from the right so an untrusted chain of 'e's cannot recurse.
-fn program_number(text: &str, default: f64) -> Result<f64, InstrumentError> {
+// A number past the range of f64 stops at its end, so that one field cannot spoil the program.
+fn program_number(text: &str, default: f64) -> f64 {
     let mut exponent = None;
     for part in text.rsplit(['e', 'E']) {
         let mut value = 0.0;
@@ -497,11 +516,94 @@ fn program_number(text: &str, default: f64) -> Result<f64, InstrumentError> {
         }
         exponent = Some(if part.starts_with('-') { -value } else { value });
     }
-    let value = exponent.unwrap_or(default);
-    value
-        .is_finite()
-        .then_some(value)
-        .ok_or(InstrumentError::Invalid("Mosaic numeric field"))
+    match exponent {
+        Some(value) if !value.is_nan() => value.clamp(f64::MIN, f64::MAX),
+        _ => default,
+    }
+}
+
+fn number_field<'a>(mut fields: impl Iterator<Item = &'a str>, key: &str, default: f64) -> f64 {
+    fields
+        .find_map(|field| field.strip_prefix(key)?.strip_prefix('='))
+        .map_or(default, |value| program_number(value, default))
+}
+
+fn zone_file<'a>(fields: impl Iterator<Item = &'a str>) -> Option<usize> {
+    usize::try_from(number_field(fields, "f", -1.0) as i32).ok()
+}
+
+/// The lines that Nota keeps. It leaves out a file without a path and a zone whose file is not
+/// in the program (MosaicProgram.cpp 71-116), so the n-th `zone` line here is the n-th zone.
+pub fn mosaic_program_lines(text: &str) -> impl Iterator<Item = &str> {
+    let files = text
+        .lines()
+        .map(|line| line.split_ascii_whitespace())
+        .filter_map(|mut fields| (fields.next()? == "file").then(|| fields.next())?)
+        .count();
+    text.lines().filter(move |line| {
+        let mut fields = line.split_ascii_whitespace();
+        match fields.next() {
+            Some("file") => fields.next().is_some(),
+            Some("zone") => zone_file(fields).is_some_and(|file| file < files),
+            _ => true,
+        }
+    })
+}
+
+/// Point each `file` record at its project sample, in order. A file without one could not be read:
+/// leave it out with its zones and count them, as an import does. The others still play, as in Nota
+/// (MosaicProgram.cpp 163-233).
+pub fn mosaic_program_with_samples(text: &str, samples: &[Option<usize>]) -> String {
+    use std::fmt::Write;
+
+    let mut kept = 0;
+    let files: Vec<_> = samples
+        .iter()
+        .map(|sample| {
+            sample.map(|_| {
+                kept += 1;
+                kept - 1
+            })
+        })
+        .collect();
+    let mut program = String::with_capacity(text.len());
+    let mut samples = samples.iter();
+    let mut missing = 0;
+    for line in mosaic_program_lines(text) {
+        let mut fields = line.split_ascii_whitespace();
+        match fields.next() {
+            Some("file") => {
+                if let Some(Some(sample)) = samples.next() {
+                    writeln!(program, "file {MOSAIC_SAMPLE_PREFIX}{sample}").unwrap();
+                }
+            }
+            Some("zone") => {
+                let old = zone_file(fields.clone());
+                let Some(file) = old.and_then(|file| *files.get(file)?) else {
+                    missing += 1;
+                    continue;
+                };
+                if old == Some(file) {
+                    writeln!(program, "{line}").unwrap();
+                    continue;
+                }
+                program.push_str("zone");
+                for field in fields {
+                    if field.starts_with("f=") {
+                        write!(program, " f={file}").unwrap();
+                    } else {
+                        write!(program, " {field}").unwrap();
+                    }
+                }
+                program.push('\n');
+            }
+            _ => writeln!(program, "{line}").unwrap(),
+        }
+    }
+    if missing > 0 {
+        writeln!(program, "report miss={missing}").unwrap();
+    }
+    program
 }
 
 impl Program {
@@ -512,38 +614,21 @@ impl Program {
         let mut program = Self::default();
         let mut references = Vec::new();
         let mut imported = false;
-        for line in text.lines() {
+        for line in mosaic_program_lines(text) {
             let mut fields = line.split_ascii_whitespace();
             let Some(record) = fields.next() else {
                 continue;
             };
-            let values = |key: &str, default: f64| {
-                let value = fields
-                    .clone()
-                    .filter_map(|field| field.split_once('='))
-                    .find(|&(name, _)| name == key)
-                    .map(|(_, value)| value);
-                match value {
-                    None => Ok(default),
-                    Some(value) => program_number(value, default),
-                }
-            };
-            let float = |key, default| {
-                let value = values(key, default)? as f32;
-                value
-                    .is_finite()
-                    .then_some(value)
-                    .ok_or(InstrumentError::Invalid("Mosaic numeric field"))
-            };
-            let int =
-                |key, default| -> Result<i32, InstrumentError> { Ok(values(key, default)? as i32) };
-            let range = |lo, hi| -> Result<[u8; 2], InstrumentError> {
+            let values = |key: &str, default| number_field(fields.clone(), key, default);
+            let float = |key, default| (values(key, default) as f32).clamp(f32::MIN, f32::MAX);
+            let int = |key, default| values(key, default) as i32;
+            let range = |lo, hi| {
                 let mut range = [
-                    int(lo, 0.0)?.clamp(0, 127) as u8,
-                    int(hi, 127.0)?.clamp(0, 127) as u8,
+                    int(lo, 0.0).clamp(0, 127) as u8,
+                    int(hi, 127.0).clamp(0, 127) as u8,
                 ];
                 range.sort_unstable();
-                Ok(range)
+                range
             };
             match record {
                 "source" => imported = matches!(fields.next(), Some("sf2" | "sfz")),
@@ -570,68 +655,60 @@ impl Program {
                     };
                     references.push(Reference {
                         reference: unescape(reference)?,
-                        index: int("sf2", -1.0)?,
-                        pre: values("pre", 0.0)?.max(0.0) as u64,
-                        post: values("post", 0.0)?.max(0.0) as u64,
+                        index: int("sf2", -1.0),
+                        pre: values("pre", 0.0).max(0.0) as u64,
+                        post: values("post", 0.0).max(0.0) as u64,
                         copy,
                         imported,
                     });
                 }
                 "group" => program.groups.push(Group {
-                    gain_db: float("gain", 0.0)?,
-                    tune: float("tune", 0.0)?,
-                    round_robin: int("rr", 0.0)?.clamp(0, 2) as usize,
-                    steps: int("seq", 1.0)?.clamp(1, 64) as usize,
+                    gain_db: float("gain", 0.0),
+                    tune: float("tune", 0.0),
+                    round_robin: int("rr", 0.0).clamp(0, 2) as usize,
+                    steps: int("seq", 1.0).clamp(1, 64) as usize,
                 }),
-                "zone" => {
-                    let file = usize::try_from(int("f", -1.0)?)
-                        .map_err(|_| InstrumentError::Invalid("Mosaic zone sample index"))?;
-                    program.zones.push(Zone {
-                        file,
-                        group: int("g", 0.0)?.max(0) as usize,
-                        root: int("root", 60.0)?.clamp(0, 127),
-                        keys: range("klo", "khi")?,
-                        velocities: range("vlo", "vhi")?,
-                        tune: float("tune", 0.0)?,
-                        gain_db: float("gain", 0.0)?,
-                        pan: float("pan", 0.0)?.clamp(-1.0, 1.0),
-                        start: values("s", 0.0)?.max(0.0),
-                        end: values("e", -1.0)?,
-                        loop_mode: match int("lm", 0.0)?.clamp(0, 2) {
-                            1 => LoopMode::Forward,
-                            2 => LoopMode::PingPong,
-                            _ => LoopMode::Off,
-                        },
-                        loop_start: values("ls", -1.0)?,
-                        loop_end: values("le", -1.0)?,
-                        crossfade: float("xf", 0.0)?.clamp(0.0, 2.0),
-                        step: int("seq", 1.0)?.max(1) as usize,
-                        random: [float("rlo", 0.0)?, float("rhi", 1.0)?],
-                        key_fade: [
-                            int("xkil", -1.0)?,
-                            int("xkih", -1.0)?,
-                            int("xkol", -1.0)?,
-                            int("xkoh", -1.0)?,
-                        ],
-                        velocity_fade: [
-                            int("xvil", -1.0)?,
-                            int("xvih", -1.0)?,
-                            int("xvol", -1.0)?,
-                            int("xvoh", -1.0)?,
-                        ],
-                        release: values("trig", 0.0)? >= 0.5,
-                        exclusive: int("excl", 0.0)?,
-                        off_by: int("off", 0.0)?,
-                        off_normal: values("om", 0.0)? >= 0.5,
-                    });
-                }
-                "mosaic" => {
-                    if fields.next() != Some("1") {
-                        return Err(InstrumentError::Unsupported("Mosaic program version"));
-                    }
-                }
-                "name" | "pidx" | "pack" | "ccs" | "report" | "rign" => {}
-                _ => return Err(InstrumentError::Unsupported("Mosaic program record")),
+                "zone" => program.zones.push(Zone {
+                    file: zone_file(fields.clone())
+                        .ok_or(InstrumentError::Invalid("Mosaic zone sample index"))?,
+                    group: int("g", 0.0).max(0) as usize,
+                    root: int("root", 60.0).clamp(0, 127),
+                    keys: range("klo", "khi"),
+                    velocities: range("vlo", "vhi"),
+                    tune: float("tune", 0.0),
+                    gain_db: float("gain", 0.0),
+                    pan: float("pan", 0.0).clamp(-1.0, 1.0),
+                    start: values("s", 0.0).max(0.0),
+                    end: values("e", -1.0),
+                    loop_mode: match int("lm", 0.0).clamp(0, 2) {
+                        1 => LoopMode::Forward,
+                        2 => LoopMode::PingPong,
+                        _ => LoopMode::Off,
+                    },
+                    loop_start: values("ls", -1.0),
+                    loop_end: values("le", -1.0),
+                    crossfade: float("xf", 0.0).clamp(0.0, 2.0),
+                    step: int("seq", 1.0).max(1) as usize,
+                    random: [float("rlo", 0.0), float("rhi", 1.0)],
+                    key_fade: [
+                        int("xkil", -1.0),
+                        int("xkih", -1.0),
+                        int("xkol", -1.0),
+                        int("xkoh", -1.0),
+                    ],
+                    velocity_fade: [
+                        int("xvil", -1.0),
+                        int("xvih", -1.0),
+                        int("xvol", -1.0),
+                        int("xvoh", -1.0),
+                    ],
+                    release: values("trig", 0.0) >= 0.5,
+                    exclusive: int("excl", 0.0),
+                    off_by: int("off", 0.0),
+                    off_normal: values("om", 0.0) >= 0.5,
+                }),
+                // A newer program still loads the part that is known here (MosaicProgram.h).
+                _ => {}
             }
         }
         if program.groups.is_empty() {
@@ -643,16 +720,7 @@ impl Program {
             });
         }
         for zone in &mut program.zones {
-            if zone.file >= references.len() {
-                return Err(InstrumentError::Invalid("Mosaic zone sample index"));
-            }
             zone.group = zone.group.min(program.groups.len() - 1);
-            let group = program.groups[zone.group];
-            let gain = group.gain_db + zone.gain_db;
-            let tune = group.tune + zone.tune;
-            if !(-200.0..=96.0).contains(&gain) || !(-25_600.0..=25_600.0).contains(&tune) {
-                return Err(InstrumentError::Invalid("Mosaic zone gain or tuning"));
-            }
         }
         Ok((program, references))
     }

@@ -33,7 +33,9 @@ pub fn map_mosaic_files<E: From<InstrumentError>>(
     let mut references = references.into_iter();
     let mut mapped = String::with_capacity(text.len());
     for line in text.lines() {
-        let record = (line.split_ascii_whitespace().next() == Some("file"))
+        // A `file` line without a path is no record (MosaicProgram.cpp:59-63).
+        let mut fields = line.split_ascii_whitespace();
+        let record = (fields.next() == Some("file") && fields.next().is_some())
             .then(|| references.next())
             .flatten();
         let target = match record {

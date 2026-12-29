@@ -574,9 +574,30 @@ fn mosaic_reads_a_factory_source_a_program_or_neither() {
     let render = "mosaic 1\nfile data:mosaic-sources/music-box/music-box_c4_mf_rr1.wav\nzone f=0\n";
     let loaded = read(&folder.whole(&mosaic(json!({"MosaicProgram": render})))).unwrap();
     assert_eq!((loaded.samples.len(), loaded.is_complete()), (1, true));
-    // Without either, or with a text that is not a program, the device keeps its own.
+    // A `file` without a path is no record, so the next one is the first (MosaicProgram.cpp:59-63).
+    let gap = format!(
+        "mosaic 1\nfile\nfile {}\nzone f=0\n",
+        loud.replace(' ', "%20")
+    );
+    let preset = folder.whole(&mosaic(json!({"MosaicProgram": gap})));
+    let loaded = read(&preset).unwrap();
+    assert_eq!(slots(&loaded.program), [Some(0)]);
+    assert_eq!(loaded.samples, [tone(0.01)]);
+    place(&preset);
+    // Nota takes any text. It needs no header (MosaicProgram.cpp:27-116), and a text without
+    // zones is a silent program.
+    for (text, zones) in [
+        (gap.replacen("mosaic 1\n", "", 1), 1),
+        ("not a program".into(), 0),
+    ] {
+        let preset = folder.whole(&mosaic(json!({"MosaicProgram": text})));
+        let session = place(&preset);
+        let layout = session.mosaic_layout(session.track_id(0).unwrap()).unwrap();
+        assert_eq!(layout.zones.len(), zones);
+    }
+    // Without either, or with a reference that is no text, the device keeps its own.
     assert!(read(&folder.whole(&instrument(17))).is_none());
-    let damaged = mosaic(json!({"MosaicProgram": "not a program"}));
+    let damaged = mosaic(json!({"MosaicProgram": "file %FF\nzone f=0\n"}));
     assert!(read(&folder.part(&damaged, "Mosaic program")).is_none());
 }
 

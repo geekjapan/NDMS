@@ -6,6 +6,7 @@
 
 use std::path::{Component, PathBuf};
 
+use ndms_import::{ImportError, decode_import};
 use ndms_instruments::{
     MOSAIC_SAMPLE_PREFIX, MosaicFile, MosaicFontRange, MosaicSoundFont,
     factory_mosaic::factory_mosaic_source, map_mosaic_files, mosaic_escape_field,
@@ -65,11 +66,18 @@ impl<'a> Samples<'a> {
     }
 
     /// Read an audio file. A missing or unreadable file is not an error.
-    fn read(&self, path: &Path) -> Option<(Audio, u16)> {
-        let file = open_regular(path).ok()?;
-        file.metadata().ok()?.is_file().then_some(())?;
-        let (audio, channels) = ndms_import::decode_file(file).ok()?;
-        (!audio.frames.is_empty()).then_some((audio, channels))
+    fn read(&self, path: &Path) -> Result<Option<(Audio, u16)>, String> {
+        let file = open_regular(path)
+            .ok()
+            .filter(|file| file.metadata().is_ok_and(|data| data.is_file()));
+        let Some(file) = file else {
+            return Ok(None);
+        };
+        match decode_import(file, self.frame_limit()) {
+            Ok(decoded) => Ok(Some(decoded).filter(|(audio, _)| !audio.frames.is_empty())),
+            Err(ImportError::TooLarge) => Err(TOO_LARGE.into()),
+            Err(_) => Ok(None),
+        }
     }
 
     fn note_missing(&mut self, reference: &str) {
@@ -78,10 +86,8 @@ impl<'a> Samples<'a> {
 
     /// A single audio file, for a Grain. The path must be absolute, as Nota writes it.
     pub(super) fn wav(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
-        let audio = Path::new(path)
-            .is_absolute()
-            .then(|| self.read(Path::new(path)))
-            .flatten();
+        let place = Some(Path::new(path)).filter(|path| path.is_absolute());
+        let audio = place.map(|path| self.read(path)).transpose()?.flatten();
         let Some((audio, channels)) = audio else {
             self.note_missing(path);
             return Ok(None);
@@ -150,7 +156,8 @@ impl<'a> Samples<'a> {
             font.and_then(|font| font.sample(range, limit).ok())
                 .map(|audio| (audio, 1))
         } else {
-            self.path(reference).and_then(|path| self.read(&path))
+            let path = self.path(reference);
+            path.map(|path| self.read(&path)).transpose()?.flatten()
         };
         let Some((audio, channels)) = audio else {
             self.note_missing(reference);
@@ -178,7 +185,7 @@ impl<'a> Samples<'a> {
         if let Some(path) = self.path(reference).filter(|path| path.is_file()) {
             return Some(path);
         }
-        // Nota looks for a moved SoundFont by its name (SoundFontRelink.cs:22-33).
+        // Nota looks for a moved SoundFont by its name (SoundFontRelink.cs:21-30).
         let folders = self.folders;
         let fonts = self.font_files.get_or_insert_with(|| find_fonts(folders));
         fonts.get(&file_name(reference).to_lowercase()).cloned()

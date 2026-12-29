@@ -10,7 +10,7 @@ const FLOOR: f32 = 1.0e-10;
 const MIN_MASS: f32 = 1.0e-9;
 
 fn sqrt_hann_kernel(distance: f32) -> f32 {
-    let divisor = (-4.0 * distance).mul_add(distance, 1.0);
+    let divisor = (-4.0 * distance).contract_add(distance, 1.0);
     if divisor.abs() < 1.0e-4 {
         PI * 0.25
     } else {
@@ -25,14 +25,14 @@ fn partial_mass(magnitudes: &[f32], tonality: &[f32]) -> f32 {
     let (tone_lanes, tone_tail) = tonality.as_chunks::<4>();
     let mut mass = 0.0;
     for (magnitudes, tones) in magnitude_lanes.iter().zip(tone_lanes) {
-        let weights = tones.map(|tone| 0.75_f32.mul_add(tone, 0.25));
+        let weights = tones.map(|tone| 0.75_f32.contract_add(tone, 0.25));
         for (&magnitude, weight) in magnitudes.iter().zip(weights) {
             mass += (magnitude * magnitude) * weight;
         }
     }
     for (&magnitude, &tone) in magnitude_tail.iter().zip(tone_tail) {
-        let weight = 0.75_f32.mul_add(tone, 0.25);
-        mass = (magnitude * magnitude).mul_add(weight, mass);
+        let weight = 0.75_f32.contract_add(tone, 0.25);
+        mass = (magnitude * magnitude).contract_add(weight, mass);
     }
     mass
 }
@@ -173,7 +173,7 @@ impl Path {
         let mut total = 0.0;
         for peak in peaks {
             let mag = frame.mag[peak.bin as usize];
-            total = mag.mul_add(mag, total);
+            total = mag.contract_add(mag, total);
             if mag > strongest {
                 strongest = mag;
                 anchor = peak.frequency;
@@ -200,10 +200,10 @@ impl Path {
                 if !(1.0..=32.0).contains(&order) {
                     continue;
                 }
-                let error = (-order).mul_add(pitch, peak.frequency)
-                    / 0.008_f32.mul_add(peak.frequency, 0.32);
+                let error = (-order).contract_add(pitch, peak.frequency)
+                    / 0.008_f32.contract_add(peak.frequency, 0.32);
                 let mag = frame.mag[peak.bin as usize];
-                let weight = mag * mag / error.mul_add(error, 1.0);
+                let weight = mag * mag / error.contract_add(error, 1.0);
                 score += weight;
                 weighted_pitch += weight * peak.frequency / order;
             }
@@ -300,8 +300,10 @@ impl Path {
             };
             let harmonic = both_harmonic
                 && (1.0..=32.0).contains(&order)
-                && order.mul_add(carrier.fundamental, -peak.frequency).abs()
-                    < 0.012_f32.mul_add(peak.frequency, 0.45);
+                && order
+                    .contract_add(carrier.fundamental, -peak.frequency)
+                    .abs()
+                    < 0.012_f32.contract_add(peak.frequency, 0.45);
 
             let peak = &mut carrier.peaks[index];
             let mut remaining_carrier = peak.mass;
@@ -350,10 +352,10 @@ impl Path {
                     let share = (mass * inverse_mass).clamp(0.0, 1.0).sqrt();
                     let raw_target =
                         peak.frequency * (destination / peak.frequency).powf(move_to_guide);
-                    let max_glide = 0.55_f32.mul_add(peak.frequency, 12.0);
+                    let max_glide = 0.55_f32.contract_add(peak.frequency, 12.0);
                     let desired_shift = (raw_target - peak.frequency).clamp(-max_glide, max_glide);
                     let final_frequency = (peak.frequency + desired_shift).clamp(1.0, max_bin);
-                    average_shift = desired_shift.mul_add(mass, average_shift);
+                    average_shift = desired_shift.contract_add(mass, average_shift);
                     weights += mass;
                     let dst = (final_frequency.round() as usize).clamp(1, bins - 1);
                     let gain = (glide_env[dst] / (carrier.envelope[center] + floor))
@@ -370,7 +372,7 @@ impl Path {
                         } else {
                             if stepped[dst] == 0.0 {
                                 dst_phases[dst] = phase_remainder(
-                                    FRAC_PI_2.mul_add(final_frequency, dst_phases[dst]),
+                                    FRAC_PI_2.contract_add(final_frequency, dst_phases[dst]),
                                 );
                                 stepped[dst] = 1.0;
                             }
@@ -506,7 +508,7 @@ fn advance_rotation(peak: &mut Partial, shift: f32, motion: f32) {
     peak.shift = if peak.shift == 0.0 || motion == 0.0 {
         shift
     } else if (peak.shift <= 0.0 && shift >= 0.0) || (peak.shift >= 0.0 && shift <= 0.0) {
-        0.62_f32.mul_add(shift, (1.0 - 0.62) * peak.shift)
+        0.62_f32.contract_add(shift, (1.0 - 0.62) * peak.shift)
     } else {
         blend(peak.shift, shift, 0.62)
     };

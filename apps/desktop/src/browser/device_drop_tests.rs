@@ -958,7 +958,7 @@ fn f0463_device_header_drag_rejects_incompatible_and_stale_track_drops() {
 }
 
 #[test]
-fn f0463_device_header_drag_moves_effects_together_and_refuses_their_sidechain_key() {
+fn f0463_device_header_drag_moves_effects_together_and_reports_a_cleared_sidechain_key() {
     use egui::Modifiers;
     let ctx = context();
     let (mut app, source, target) = track_transfer_desktop(&ctx, View::Arrangement, None);
@@ -970,10 +970,31 @@ fn f0463_device_header_drag_moves_effects_together_and_refuses_their_sidechain_k
     let frame = transfer_pointer(&ctx, &mut app, utility, &[true, false], Modifiers::SHIFT);
     let key = bounds(&frame, "Sidechain key arrangement lane").center();
     transfer_drag(&ctx, &mut app, utility, key, false);
+    // Nota clears a key on the new track and reports it (EngineDeviceTransfer.cpp 126-137,
+    // MainWindow.DeviceMoves.cs 134).
+    let moved = &session(&app).document().manifest()["tracks"][2]["devices"];
+    assert_eq!(kinds(session(&app), 2), [1, 4]);
+    assert_eq!(moved[0]["sidechainSource"], -1);
+    assert_eq!(
+        app.notice.as_ref().unwrap().message,
+        "Moved 2 devices to Sidechain key. Disconnected: 1 sidechain."
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(source)
+    );
     assert_eq!(session(&app).document().manifest(), &before);
     assert!(!session(&app).can_undo());
 
+    // The move opened the device panel below. Look at the inspector again, where the undo
+    // shows the source chain with both cards selected.
+    app.devices_detail_visible = false;
+    app.show_inspector = true;
+    app.inspector = crate::Inspector::Devices;
+    transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
     let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+    let utility = text_position(&frame, "Utility").unwrap();
     let destination = bounds(&frame, "Destination arrangement lane").center();
     transfer_drag(&ctx, &mut app, utility, destination, false);
     assert_eq!(
@@ -2134,7 +2155,7 @@ fn dragged_custom_presets_wait_for_approval_or_a_script() {
     assert_eq!(placed, custom);
     assert!(!app.playback.has_remembered_custom_approvals());
 
-    // Nota writes a Custom audio effect without its script (PresetService.cs:88-103).
+    // Nota writes a Custom audio effect without its script (PresetService.cs:88-104).
     import_preset(
         &mut app,
         &folder,

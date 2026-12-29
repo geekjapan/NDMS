@@ -17,7 +17,7 @@ mod write;
 
 pub(super) const EXTENSION: &str = "notapreset";
 
-/// PresetModel.cs:17-104. A missing member has the default of its C# property. `null` is an
+/// PresetModel.cs:13-122. A missing member has the default of its C# property. `null` is an
 /// error for a number and an empty value for the rest.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]

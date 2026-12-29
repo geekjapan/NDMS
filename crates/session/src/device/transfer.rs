@@ -2,12 +2,12 @@
 // Device transfer addresses follow Nota EngineDeviceTransfer.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_midi_effects::MidiEffectKind;
 use ndms_racks::{RackReadBudget, RackState, grouping::paths, links::LinkOwner};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
 use crate::identity::{DevicePosition, items};
+use crate::rack_layout::GroupFamily;
 use crate::rack_transactions::midi_learn;
 use crate::{Command, DeviceId, DeviceKind, PluginId, ProjectSession, SessionError, TrackId};
 
@@ -18,24 +18,6 @@ use super::{
     instrument::{clear_instrument_controls, install_instrument},
     remap_bus, validate_builtin_instrument_replacement,
 };
-
-/// Moving onto the key source would turn the sidechain into a self-connection.
-pub fn effect_uses_sidechain(track: &Value, stage: DeviceKind, slot: usize, source: usize) -> bool {
-    let expected = Some(source as u64);
-    let row = if stage == DeviceKind::Instrument {
-        (slot == 0).then_some(&track["instrument"])
-    } else {
-        items(&track[field(stage)]).get(slot)
-    };
-    row.is_some_and(|row| row["sidechainSource"].as_u64() == expected)
-        || items(&track["nestedSidechains"]).iter().any(|row| {
-            row["source"].as_u64() == expected
-                && row["host"]
-                    .as_i64()
-                    .and_then(|host| decode_index(Address::Host, host))
-                    == Some((stage, slot))
-        })
-}
 
 pub(super) fn effect_ids<'a>(
     edit: &'a mut Candidate<'_>,
@@ -48,13 +30,48 @@ pub(super) fn effect_ids<'a>(
     }
 }
 
+/// How many links of each kind a transfer cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CutLinks {
+    pub sidechains: usize,
+    pub cv: usize,
+    /// Arp CC assignments, in the chain or in a rack.
+    pub cc: usize,
+    /// Audio and MIDI inputs, and track outputs.
+    pub routes: usize,
+}
+
+impl std::ops::AddAssign for CutLinks {
+    fn add_assign(&mut self, other: Self) {
+        self.sidechains += other.sidechains;
+        self.cv += other.cv;
+        self.cc += other.cc;
+        self.routes += other.routes;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceTransferResult {
-    pub sidechain_cleared: bool,
-    pub links_dropped: bool,
+    /// Links of the transferred device. A copy goes without them, and the original keeps them.
+    pub device: CutLinks,
+    /// Links to the parts and rack children of the instrument it replaced.
+    pub replaced: CutLinks,
+    /// Links between the removed source track and the devices and tracks that stay.
+    pub source_track: CutLinks,
     pub source_track_removed: bool,
 }
 
+impl std::ops::AddAssign for DeviceTransferResult {
+    fn add_assign(&mut self, other: Self) {
+        self.device += other.device;
+        self.replaced += other.replaced;
+        self.source_track += other.source_track;
+        self.source_track_removed |= other.source_track_removed;
+    }
+}
+
+/// Which devices may move, and whether playback approval moves with them. Every policy
+/// cuts the links that cannot follow a device and counts them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Policy {
     Strict,
@@ -110,7 +127,6 @@ impl ProjectSession {
                 }
             }
         }
-        let mut result = DeviceTransferResult::default();
         let preview = self.build_preview(
             expected,
             |edit| {
@@ -118,13 +134,19 @@ impl ProjectSession {
                     // Rack child IDs are local playback permissions, never project data.
                     edit.ids.1.remove(&device);
                 }
-                result = transfer(edit, device, track, index, copy, Policy::Report)?;
-                Ok(())
+                transfer(edit, device, track, index, copy, Policy::Report)
             },
             false,
         )?;
         self.commit_preview(preview)?;
-        Ok(result)
+        Ok(self.last_device_transfer().unwrap_or_default())
+    }
+
+    /// What the last edit cut by transferring devices. A later edit, undo or redo ends it.
+    pub fn last_device_transfer(&self) -> Option<DeviceTransferResult> {
+        self.device_transfer_at
+            .filter(|(stamp, _)| *stamp == self.stamp)
+            .map(|(_, result)| result)
     }
 }
 
@@ -222,6 +244,19 @@ pub(super) fn transfer(
     index: usize,
     copy: bool,
     policy: Policy,
+) -> Result<(), SessionError> {
+    let result = transfer_links(edit, device, track, index, copy, policy)?;
+    *edit.device_transfer.get_or_insert_default() += result;
+    Ok(())
+}
+
+fn transfer_links(
+    edit: &mut Candidate<'_>,
+    device: DeviceId,
+    track: TrackId,
+    index: usize,
+    copy: bool,
+    policy: Policy,
 ) -> Result<DeviceTransferResult, SessionError> {
     let location = Location::resolve(&edit.ids, device)?;
     let source = location.track().ok();
@@ -261,20 +296,15 @@ pub(super) fn transfer(
     {
         return Err(SessionError::InvalidEdit("unsupported device transfer"));
     }
-    let mut result = DeviceTransferResult::default();
-    if let LinkOwner::Track(target) = destination {
-        result.sidechain_cleared = effect_uses_sidechain(bus(owner), kind, slot, target);
-    }
     if let (Some(source), LinkOwner::Track(destination)) = (source, destination)
         && kind == DeviceKind::Instrument
     {
         if policy == Policy::Strict {
             validate_builtin_instrument_replacement(edit, source.track)?;
         }
-        result.links_dropped = transfer_instrument(edit, source, destination, copy, policy)?;
-        result.source_track_removed = !copy;
-        return Ok(result);
+        return transfer_instrument(edit, source, destination, copy, policy);
     }
+    let mut cut = CutLinks::default();
     let target = bus(destination);
     if kind == DeviceKind::Midi && target["type"].as_u64() != Some(1) {
         return Err(SessionError::InvalidEdit(
@@ -287,37 +317,43 @@ pub(super) fn transfer(
             "device destination is out of bounds",
         ));
     }
+    // The panel shows one XL device on a track, so the one that arrives goes back to L.
+    let joins_xl = policy == Policy::Card
+        && kind == DeviceKind::Audio
+        && items(&target["devices"])
+            .iter()
+            .any(|effect| xl_view(effect).is_some());
     let old_track = bus_mut(&mut edit.manifest, owner);
     let effect = &old_track[field(kind)][slot];
     if policy == Policy::Strict && defaults(kind, code(effect, kind)?).is_none() {
         return Err(SessionError::InvalidEdit("effect kind is unavailable"));
     }
     let mut effect = transfer_row(effect, policy);
+    if joins_xl && let Some(index) = xl_view(&effect) {
+        effect["params"][index] = json!(0.0);
+    }
     if kind == DeviceKind::Midi && has_cc_destination(&effect) {
-        let nested = policy == Policy::Report
-            && effect["kind"] == MidiEffectKind::Arpeggiator as i32
-            && effect["ccDestChain"].as_u64().is_some()
-            && (effect["ccDestSlot"].is_null() || effect["ccDestSlot"].as_u64().is_some())
-            && paths::cc_address(&effect, false).is_some_and(|address| address.chain.is_some());
-        if !nested && arp_cc_transfer_slot(old_track, slot).is_none() {
-            return Err(would_disconnect());
+        if [&effect["ccDestChain"], &effect["ccDestSlot"]]
+            .iter()
+            .any(|part| !part.is_null() && part.as_i64().is_none())
+        {
+            return Err(SessionError::InvalidEdit(
+                "device transfer would lose an unreadable CC or modulation route",
+            ));
         }
-        // The destination slot names an insert on the source track.
+        // Nota clears any target here, even one that names no insert on the source track.
         paths::set_cc_address(&mut effect, false, None);
-        result.links_dropped = true;
+        cut.cc += 1;
     }
     let linked = |raw: &Value, address: Address| {
         raw.as_i64().and_then(|value| decode_index(address, value)) == Some((kind, slot))
     };
-    if items(&old_track["nestedCcRoutes"])
-        .iter()
-        .any(|row| linked(&row["host"], Address::Host))
-    {
-        if policy != Policy::Report {
-            return Err(would_disconnect());
-        }
+    if copy {
         // CC routes from a MIDI rack name inserts on its original track.
-        result.links_dropped = true;
+        cut.cc += items(&old_track["nestedCcRoutes"])
+            .iter()
+            .filter(|row| linked(&row["host"], Address::Host))
+            .count();
     }
     let mut nested = select_rows(old_track, "nestedSidechains", copy, |row| {
         linked(&row["host"], Address::Host)
@@ -341,14 +377,9 @@ pub(super) fn transfer(
         let mapping = (0..count)
             .map(|old| (old != slot).then(|| old - usize::from(old > slot)))
             .collect::<Vec<_>>();
-        let connections = modulation_count(&edit.manifest);
+        let links = modulation(&edit.manifest);
         remap_bus(edit, owner, kind, &mapping)?;
-        if modulation_count(&edit.manifest) != connections {
-            if policy != Policy::Report {
-                return Err(would_disconnect());
-            }
-            result.links_dropped = true;
-        }
+        cut += modulation_lost(&edit.manifest, links);
         list(bus_mut(&mut edit.manifest, owner), field(kind))?.remove(slot);
         let original = effect_ids(edit, owner, kind).remove(slot);
         if needs_new_identity(&effect, kind, policy) {
@@ -371,9 +402,9 @@ pub(super) fn transfer(
     }
     if let LinkOwner::Track(track) = destination {
         midi_learn::append_device_rows(edit, DevicePosition { track, index, kind }, moved)?;
-        clear_self_key(&mut effect, "sidechainSource", "sidechainPart", track);
+        cut.sidechains += clear_self_key(&mut effect, "sidechainSource", "sidechainPart", track);
         for row in &mut nested {
-            clear_self_key(row, "source", "part", track);
+            cut.sidechains += clear_self_key(row, "source", "part", track);
         }
     } else if !moved.is_empty() {
         return Err(SessionError::InvalidEdit(
@@ -401,7 +432,10 @@ pub(super) fn transfer(
         list(target, "nestedSidechains")?.extend(nested);
     }
     edit.validate_audio_routes = true;
-    Ok(result)
+    Ok(DeviceTransferResult {
+        device: cut,
+        ..Default::default()
+    })
 }
 
 fn resume_lane(lane: &mut Value) {
@@ -429,11 +463,10 @@ fn transfer_instrument(
     destination: usize,
     copy: bool,
     policy: Policy,
-) -> Result<bool, SessionError> {
+) -> Result<DeviceTransferResult, SessionError> {
     if policy != Policy::Report {
         validate_builtin_instrument_replacement(edit, destination)?;
     }
-    let links = (policy != Policy::Report).then(|| modulation_count(&edit.manifest));
     let mut instrument = transfer_row(get(edit, source), policy);
     if instrument["kind"] == -2 {
         return Err(SessionError::InvalidEdit("source instrument is empty"));
@@ -444,12 +477,15 @@ fn transfer_instrument(
     if instrument["kind"].is_null() {
         object(&mut instrument, "instrument")?.insert("kind".into(), json!(0));
     }
-    clear_self_key(
-        &mut instrument,
-        "sidechainSource",
-        "sidechainPart",
-        destination,
-    );
+    let mut cut = CutLinks {
+        sidechains: clear_self_key(
+            &mut instrument,
+            "sidechainSource",
+            "sidechainPart",
+            destination,
+        ),
+        ..Default::default()
+    };
     let is_host = |raw: &Value| {
         raw.as_i64()
             .and_then(|raw| decode_index(Address::Host, raw))
@@ -459,42 +495,24 @@ fn transfer_instrument(
         lane["chain"].as_u64().is_some()
             && (lane["deviceIndex"].is_null() || is_host(&lane["deviceIndex"]))
     };
-    let mut detached = false;
-    if policy == Policy::Report {
-        // Nota leaves these links on the retired chains. Here they are addressed by
-        // position and would reach into the arriving instrument.
-        let routes = modulation_count(&edit.manifest);
-        clear_instrument_controls(&mut edit.manifest, destination, false);
-        select_rows(
-            &mut edit.manifest["tracks"][destination],
-            "automation",
-            false,
-            nested_lane,
-        )?;
-        detached = modulation_count(&edit.manifest) != routes;
-    } else if items(&edit.manifest["tracks"][destination]["automation"])
-        .iter()
-        .any(nested_lane)
-    {
-        return Err(SessionError::InvalidEdit(
-            "target rack has automated children",
-        ));
-    }
+    // Nota leaves these links on the retired chains. Here they are addressed by
+    // position and would reach into the arriving instrument.
+    let links = modulation(&edit.manifest);
+    clear_instrument_controls(&mut edit.manifest, destination, false);
+    select_rows(
+        &mut edit.manifest["tracks"][destination],
+        "automation",
+        false,
+        nested_lane,
+    )?;
+    let mut replaced = modulation_lost(&edit.manifest, links);
     let source_track = &mut edit.manifest["tracks"][source.track];
-    let mut internal_cc = Vec::new();
-    for row in items(&source_track["nestedCcRoutes"])
+    let (internal_cc, external_cc): (Vec<_>, Vec<_>) = items(&source_track["nestedCcRoutes"])
         .iter()
         .filter(|row| is_host(&row["host"]))
-    {
-        if policy != Policy::Report {
-            return Err(would_disconnect());
-        }
-        if is_host(&row["destDevice"]) && row["destChain"].as_u64().is_some() {
-            internal_cc.push(row.clone());
-        } else {
-            detached = true;
-        }
-    }
+        .cloned()
+        .partition(|row| is_host(&row["destDevice"]) && row["destChain"].as_u64().is_some());
+    cut.cc += external_cc.len();
     let nested = select_rows(source_track, "nestedSidechains", true, |row| {
         is_host(&row["host"])
     })?;
@@ -515,6 +533,14 @@ fn transfer_instrument(
         let moved = midi_learn::take_device_rows(edit, source)?;
         midi_learn::append_device_rows(edit, dest, moved)?;
     }
+    // The replaced instrument takes its own key along, as does a removed source track.
+    replaced.sidechains = buses(&edit.manifest)
+        .filter(|(owner, _)| copy || *owner != LinkOwner::Track(source.track))
+        .map(|(owner, bus)| {
+            let instrument = owner != LinkOwner::Track(destination);
+            listeners(bus, destination, true, instrument)
+        })
+        .sum();
     install_instrument(&mut edit.manifest, destination, instrument)?;
     let target = &mut edit.manifest["tracks"][destination];
     if !internal_cc.is_empty() {
@@ -529,7 +555,7 @@ fn transfer_instrument(
     }
     if !nested.is_empty() {
         for mut row in nested {
-            clear_self_key(&mut row, "source", "part", destination);
+            cut.sidechains += clear_self_key(&mut row, "source", "part", destination);
             list(target, "nestedSidechains")?.push(row);
         }
     }
@@ -544,17 +570,20 @@ fn transfer_instrument(
                 .expect("identity came from an instrument")
         };
     edit.ids.0[destination].instrument = Some(instrument_id);
+    let mut removed = CutLinks::default();
     if !copy {
+        removed = track_links(&edit.manifest, source.track);
         edit.apply_all(&[Command::DeleteTrack {
             track: source_track,
         }])?;
     }
-    // The native sourceTrackRemoved flag accounts for the removed track's links.
-    if links.is_some_and(|count| modulation_count(&edit.manifest) != count) {
-        return Err(would_disconnect());
-    }
     edit.validate_audio_routes = true;
-    Ok(detached)
+    Ok(DeviceTransferResult {
+        device: cut,
+        replaced,
+        source_track: removed,
+        source_track_removed: !copy,
+    })
 }
 
 fn direct_instrument_lane(lane: &Value) -> bool {
@@ -629,92 +658,214 @@ fn select_rows(
     Ok(selected)
 }
 
-fn clear_self_key(row: &mut Value, source: &str, part: &str, destination: usize) {
-    if row[source].as_u64() == Some(destination as u64) {
+/// A device on its own key source would listen to itself.
+fn clear_self_key(row: &mut Value, source: &str, part: &str, destination: usize) -> usize {
+    let listens = row[source].as_u64() == Some(destination as u64);
+    if listens {
         row[source] = json!(-1);
         row[part] = json!(-1);
     }
+    usize::from(listens)
+}
+
+/// A CV or Arp CC link, by the devices it connects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModulationLink {
+    pub cc: bool,
+    pub from: (TrackId, LinkEnd),
+    pub to: (TrackId, LinkEnd),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum LinkEnd {
+    /// An audio or MIDI effect. A device in its rack counts as the rack.
+    Effect(DeviceId),
+    Instrument,
+    /// A device in the instrument rack.
+    RackChild,
+    /// Anything else on the track, or a device that does not exist.
+    Other,
 }
 
 impl ProjectSession {
-    /// The direct local audio insert whose Arp CC assignment would be cleared on transfer.
-    pub fn arp_cc_transfer_target(&self, device: DeviceId) -> Option<DeviceId> {
-        let source = self.arp_cc_source(device)?;
-        let slot = arp_cc_transfer_slot(
-            &self.document().manifest()["tracks"][source.track],
-            source.index,
-        )?;
-        self.device_id_at_track_index(source.track, DeviceKind::Audio, slot)
+    pub fn modulation_links(&self) -> impl Iterator<Item = ModulationLink> + '_ {
+        buses(self.document().manifest()).flat_map(move |(owner, bus)| {
+            let cv = items(&bus["cvLinks"]).iter().filter_map(move |row| {
+                let [from, to] = paths::cv_ends(row, owner);
+                self.modulation_link(false, owner, from, to)
+            });
+            let on_track = move |address: Option<_>| address.map(|address| (owner, address));
+            let arps =
+                items(&bus["midiEffects"])
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(slot, row)| {
+                        let to = paths::cc_address(row, false)?;
+                        let from = paths::Address::flat(GroupFamily::Midi, slot);
+                        self.modulation_link(true, owner, on_track(Some(from)), on_track(Some(to)))
+                    });
+            let nested = items(&bus["nestedCcRoutes"]).iter().filter_map(move |row| {
+                let from = on_track(paths::cc_route_host(row));
+                let to = on_track(paths::cc_address(row, true));
+                self.modulation_link(true, owner, from, to)
+            });
+            cv.chain(arps).chain(nested)
+        })
     }
 
-    /// The address a script can track while staging changes to the insert's mode.
-    pub fn arp_cc_transfer_candidate(&self, device: DeviceId) -> Option<(DeviceId, usize)> {
-        let source = self.arp_cc_source(device)?;
-        let track = &self.document().manifest()["tracks"][source.track];
-        let (slot, parameter) = arp_cc_transfer_address(track, source.index)?;
-        if !ndms_effects::builtin_parameter_mappable_in_default_mode(
-            &track["devices"][slot],
-            parameter,
-        ) {
-            return None;
-        }
-        let id = self.device_id_at_track_index(source.track, DeviceKind::Audio, slot)?;
-        Some((id, parameter))
-    }
-
-    fn arp_cc_source(&self, device: DeviceId) -> Option<DevicePosition> {
-        self.current
-            .ids
-            .device_position(device)
-            .filter(|source| source.kind == DeviceKind::Midi)
+    fn modulation_link(
+        &self,
+        cc: bool,
+        owner: LinkOwner,
+        from: Option<(LinkOwner, paths::Address)>,
+        to: Option<(LinkOwner, paths::Address)>,
+    ) -> Option<ModulationLink> {
+        let end = |end: Option<(LinkOwner, paths::Address)>| {
+            let (owner, address) =
+                end.map_or((owner, None), |(owner, address)| (owner, Some(address)));
+            let track = match owner {
+                LinkOwner::Master => TrackId::MASTER,
+                LinkOwner::Track(index) => self.track_id(index)?,
+            };
+            let device = |kind, index| self.device_id(track, kind, index).map(LinkEnd::Effect);
+            let end = match address {
+                Some(address) if address.family == GroupFamily::Instrument => {
+                    Some(if address.chain.is_some() {
+                        LinkEnd::RackChild
+                    } else {
+                        LinkEnd::Instrument
+                    })
+                }
+                Some(address) if address.family == GroupFamily::Midi => {
+                    device(DeviceKind::Midi, address.index)
+                }
+                Some(address) => device(DeviceKind::Audio, address.index),
+                None => None,
+            };
+            Some((track, end.unwrap_or(LinkEnd::Other)))
+        };
+        Some(ModulationLink {
+            cc,
+            from: end(from)?,
+            to: end(to)?,
+        })
     }
 }
 
-fn arp_cc_transfer_slot(track: &Value, slot: usize) -> Option<usize> {
-    let (target, parameter) = arp_cc_transfer_address(track, slot)?;
-    ndms_effects::builtin_parameter_mappable(&track["devices"][target], parameter).then_some(target)
-}
-
-fn arp_cc_transfer_address(track: &Value, slot: usize) -> Option<(usize, usize)> {
-    let arp = &track["midiEffects"][slot];
-    if code(arp, DeviceKind::Midi).ok()? != MidiEffectKind::Arpeggiator as i32
-        || !arp["ccDestChain"].is_null()
-        || !arp["ccDestSlot"].is_null()
-    {
-        return None;
-    }
-    let target_slot = usize::try_from(arp["ccDestDevice"].as_u64()?).ok()?;
-    let parameter = usize::try_from(arp["ccDestParam"].as_u64()?).ok()?;
-    let target = &track["devices"][target_slot];
-    let kind = u32::try_from(code(target, DeviceKind::Audio).ok()?).ok()?;
-    ((target["state"].is_null() || !ndms_effects::builtin_reads_state(kind))
-        && ndms_effects::builtin_is_supported(kind)
-        && ndms_effects::builtin_parameters(kind).is_some_and(|params| parameter < params.len()))
-    .then_some((target_slot, parameter))
+/// The parameter that shows this device in XL.
+fn xl_view(effect: &Value) -> Option<usize> {
+    let kind = u32::try_from(code(effect, DeviceKind::Audio).ok()?).ok()?;
+    let parameters = ndms_effects::builtin_parameters(kind)?;
+    let index = parameters
+        .iter()
+        .rposition(|parameter| parameter.name == "View")?;
+    let size = effect["params"][index].as_f64()?.round_ties_even();
+    (parameters[index].maximum == 2.0 && size == 2.0).then_some(index)
 }
 
 fn has_cc_destination(row: &Value) -> bool {
-    row["ccDestParam"].as_u64().is_some()
-        && row["ccDestDevice"]
-            .as_i64()
-            .is_some_and(|host| host >= -1 || host <= super::MIDI_RACK_BASE)
+    paths::cc_address(row, false).is_some()
 }
 
-fn modulation_count(manifest: &Value) -> usize {
+fn buses(manifest: &Value) -> impl Iterator<Item = (LinkOwner, &Value)> {
     items(&manifest["tracks"])
         .iter()
-        .chain(std::iter::once(&manifest["master"]))
-        .map(|track| {
-            items(&track["cvLinks"]).len()
-                + items(&track["nestedCcRoutes"]).len()
-                + items(&track["midiEffects"])
-                    .iter()
-                    .filter(|row| has_cc_destination(row))
-                    .count()
-        })
-        .sum()
+        .enumerate()
+        .map(|(index, track)| (LinkOwner::Track(index), track))
+        .chain([(LinkOwner::Master, &manifest["master"])])
 }
 
-fn would_disconnect() -> SessionError {
-    SessionError::InvalidEdit("device transfer would disconnect a CC or modulation route")
+fn modulation(manifest: &Value) -> CutLinks {
+    let mut links = CutLinks::default();
+    for (_, bus) in buses(manifest) {
+        links.cv += items(&bus["cvLinks"]).len();
+        links.cc += items(&bus["nestedCcRoutes"]).len()
+            + items(&bus["midiEffects"])
+                .iter()
+                .filter(|row| has_cc_destination(row))
+                .count();
+    }
+    links
+}
+
+fn modulation_lost(manifest: &Value, before: CutLinks) -> CutLinks {
+    let after = modulation(manifest);
+    CutLinks {
+        cv: before.cv - after.cv,
+        cc: before.cc - after.cc,
+        ..Default::default()
+    }
+}
+
+fn listeners(bus: &Value, source: usize, parts_only: bool, instrument: bool) -> usize {
+    let listens = |row: &Value, key: &str, part: &str| {
+        row[key].as_u64() == Some(source as u64) && (!parts_only || row[part].as_u64().is_some())
+    };
+    instrument
+        .then_some(&bus["instrument"])
+        .into_iter()
+        .chain(items(&bus["devices"]))
+        .filter(|row| listens(row, "sidechainSource", "sidechainPart"))
+        .count()
+        + items(&bus["nestedSidechains"])
+            .iter()
+            .filter(|row| listens(row, "source", "part"))
+            .count()
+}
+
+/// Links with one end on a track that is about to go and the other on something that stays.
+/// The instrument on the track stays, because it has already moved.
+fn track_links(manifest: &Value, track: usize) -> CutLinks {
+    let removed = &manifest["tracks"][track];
+    let mut links = CutLinks::default();
+    for (owner, bus) in buses(manifest) {
+        let targets_track = |link: &Value| match link["targetTrack"].as_i64().unwrap_or(-1) {
+            -1 => owner == LinkOwner::Track(track),
+            target => target == track as i64,
+        };
+        let targets_instrument = |link: &Value| link["targetKind"].as_i64() == Some(1);
+        links.cv += items(&bus["cvLinks"])
+            .iter()
+            .filter(|link| {
+                if owner == LinkOwner::Track(track) {
+                    !targets_track(link) || targets_instrument(link)
+                } else {
+                    targets_track(link)
+                }
+            })
+            .count();
+        if owner == LinkOwner::Track(track) {
+            continue;
+        }
+        links.sidechains += listeners(bus, track, false, true);
+        let source = track as u64;
+        links.routes += usize::from(bus["mainOutput"].as_u64() == Some(source))
+            + usize::from(bus["recordInput"].as_u64() == Some(source + 2))
+            + usize::from(if bus["midiFromTracks"].is_null() {
+                bus["midiFrom"].as_u64() == Some(source)
+            } else {
+                items(&bus["midiFromTracks"])
+                    .iter()
+                    .any(|input| input.as_u64() == Some(source))
+            });
+    }
+    let to_instrument = |row: &Value, nested| {
+        paths::cc_address(row, nested)
+            .is_some_and(|address| address.family == GroupFamily::Instrument)
+    };
+    links.cc = items(&removed["midiEffects"])
+        .iter()
+        .filter(|row| to_instrument(row, false))
+        .count()
+        + items(&removed["nestedCcRoutes"])
+            .iter()
+            .filter(|row| {
+                to_instrument(row, true)
+                    && row["host"]
+                        .as_i64()
+                        .and_then(|host| decode_index(Address::Host, host))
+                        .is_some_and(|(kind, _)| kind != DeviceKind::Instrument)
+            })
+            .count();
+    links
 }

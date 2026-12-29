@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota FusionShapeBank. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::Contour;
+use super::{Contour, ContractAdd};
 use num_complex::{Complex32, Complex64};
 use std::f32::consts::PI;
 
@@ -49,13 +49,21 @@ fn smoothstep(value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// `std::lerp`, including its clamp at the end point.
 pub(super) fn blend(a: f32, b: f32, t: f32) -> f32 {
     if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
         t * b + (1.0 - t) * a
     } else if t == 1.0 {
         b
     } else {
-        (b - a).mul_add(t, a)
+        let x = (b - a).contract_add(t, a);
+        if (t > 1.0) == (b > a) {
+            if b < x { x } else { b }
+        } else if b > x {
+            x
+        } else {
+            b
+        }
     }
 }
 

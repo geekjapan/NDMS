@@ -110,7 +110,7 @@ fn save(session: &mut ProjectSession, kind: DeviceKind, path: &Path) -> (Preset,
     (saved, serde_json::from_slice(&file).unwrap())
 }
 
-fn apply(session: &mut ProjectSession, kind: DeviceKind, preset: &Preset) {
+pub(super) fn apply(session: &mut ProjectSession, kind: DeviceKind, preset: &Preset) {
     let commands = first(session, kind).commands(preset).unwrap();
     assert_eq!(commands.len(), 1);
     let mut panel = PresetState {
@@ -288,8 +288,33 @@ fn mosaic_saves_its_program_with_samples_that_nota_can_open() {
         session.redo(session.stamp()).unwrap();
         assert_eq!(loaded(&session).as_ref(), Some(&expected));
     }
+    // Nota sets the program as it stands (PresetService.cs:689-690), plays the zones it can and
+    // counts the files it cannot read (MosaicProgram.cpp 163-233).
+    let mut partial = file.clone();
+    let program = format!(
+        "mosaic 1\nfile {}/absent.wav\nfile {reference}\ngroup\nzone f=0 root=48\nzone root=60 f=1\n",
+        reference.rsplit_once('/').unwrap().0
+    );
+    partial["MosaicProgram"] = program.into();
+    #[cfg(unix)]
+    {
+        let mut device = file.clone();
+        device["MosaicProgram"] = "mosaic 1\nfile /dev/zero\ngroup\nzone f=0 root=60\n".into();
+        // The device is not read. It counts as a missing sample.
+        let device = import(&device, temp.path()).unwrap();
+        let device = &device.mosaic.as_ref().unwrap().0;
+        assert!(device.samples.is_empty() && !device.is_complete());
+    }
+    let mut session = instrument(17);
+    let partial = import(&partial, temp.path()).unwrap();
+    apply(&mut session, DeviceKind::Instrument, &partial);
+    let layout = session.mosaic_layout(session.track_id(0).unwrap()).unwrap();
+    assert_eq!(layout.file_slots, [None, Some(0)]);
+    assert_eq!(layout.zones.len(), 2);
+    assert_eq!([layout.zones[1].file, layout.zones[1].root.into()], [1, 60]);
+
     std::fs::remove_file(&sample).unwrap();
-    // LoadMosaicProgram (PresetService.cs:712-730) keeps a program whose samples are missing.
+    // LoadMosaicProgram (PresetService.cs:678-692) keeps a program whose samples are missing.
     let bare = import(&file, temp.path()).unwrap();
     let bare = &bare.mosaic.as_ref().unwrap().0;
     assert!(bare.samples.is_empty() && !bare.is_complete());
@@ -334,8 +359,8 @@ fn custom_devices_save_their_script_and_stay_off_until_approved() {
             other.undo(other.stamp()).unwrap();
             assert_eq!(*other.document().manifest(), before);
         }
-        // Nota writes no script for a Custom audio effect (PresetService.cs:88-103). Its file
-        // places a device that waits for a script (917-938).
+        // Nota writes no script for a Custom audio effect (PresetService.cs:88-104). Its file
+        // places a device that waits for a script (886-905).
         let mut bare = file.clone();
         bare["StateBase64"] = json!("");
         bare.as_object_mut().unwrap().remove("CustomScripts");
@@ -400,7 +425,7 @@ fn importing_a_file_stores_one_preset_and_a_damaged_file_changes_nothing() {
         assert!(browser.import_preset(&picked).is_err(), "{case}");
         assert_eq!(browser.preferences.presets.len(), 1);
     }
-    // Nota loads each of these (PresetService.cs:397-420, 473, 747 and PresetModel.cs:17-104).
+    // Nota loads each of these (PresetService.cs:385-407, 448-462 and PresetModel.cs:13-122).
     for case in [
         damaged("BuiltinKind", json!(5)),
         damaged("NamedParams", json!(null)),

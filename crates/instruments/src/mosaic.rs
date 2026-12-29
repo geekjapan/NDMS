@@ -22,10 +22,11 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params
 
 use self::program::{LoopMode, Program};
 pub use self::program::{
-    MOSAIC_SAMPLE_PREFIX, MosaicFile, MosaicFontRange, MosaicGroupLayout, MosaicLayout,
-    MosaicReadback, MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset,
-    MosaicZoneLayout, MosaicZoneSample, map_mosaic_files, mosaic_bundle_sample_index,
-    mosaic_escape_field,
+    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicFile, MosaicFontRange, MosaicGroupLayout,
+    MosaicLayout, MosaicReadback, MosaicSoundFont, MosaicSourceKey, MosaicWaveformSource,
+    MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample, map_mosaic_files,
+    mosaic_bundle_sample_index, mosaic_escape_field, mosaic_program_lines,
+    mosaic_program_with_samples,
 };
 pub use loading::{MosaicAddress, MosaicLoader, MosaicProgress};
 
@@ -548,7 +549,7 @@ impl Mosaic {
                 continue;
             };
             let group = program.groups[zone.group];
-            let tune = f64::from(zone.tune + group.tune) / 100.0;
+            let tune = f64::from(zone.level(group)[1]) / 100.0;
             let interval = f64::from(i32::from(zone.keys[0]) - zone.root);
             let frames = if zone.end > 0.0 {
                 (zone
@@ -879,7 +880,8 @@ impl Mosaic {
             };
             let crossfade = (f64::from(zone.crossfade) * f64::from(sample.sample_rate))
                 .min((loop_end - loop_start) * 0.5);
-            let level = 10.0_f64.powf(f64::from(zone.gain_db + group.gain_db) / 20.0) as f32
+            let [gain_db, tune] = zone.level(group);
+            let level = 10.0_f64.powf(f64::from(gain_db) / 20.0) as f32
                 * gain
                 * velocity_gain
                 * release_gain;
@@ -900,7 +902,7 @@ impl Mosaic {
                 age: self.serial,
                 position: start,
                 note: f64::from(if release { pitch } else { from }),
-                tune: f64::from((zone.tune + group.tune) / 100.0),
+                tune: f64::from(tune / 100.0),
                 end,
                 loop_mode: zone.loop_mode,
                 loop_start,

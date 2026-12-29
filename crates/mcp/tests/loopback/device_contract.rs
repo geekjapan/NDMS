@@ -508,6 +508,264 @@ fn eq8_band_profile_preserves_unset_fields_and_undo_covers_text_and_raw() {
     });
 }
 
+/// DeviceTools.cs:725-867 (ReadForge, SetForge and SetForgeStage) at Nota ea4778c2.
+#[test]
+fn forge_profile_edits_globals_and_stages_in_units_and_undo_restores_them() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":17},{"builtinKind":7}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"audio"});
+        let read = || {
+            client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            )
+        };
+        let original = read();
+        let before = result(&original);
+        let desc = result(&client.tool("describe_device", json!({"device":device}), None));
+        assert_eq!(desc["identity"]["profile"], "nota-forge");
+        let part = &desc["profile"]["parts"][0];
+        assert_eq!(
+            (&part["name"], &part["count"]),
+            (&json!("stage"), &json!(3))
+        );
+        let names = |fields: &serde_json::Value| -> Vec<String> {
+            let fields = fields.as_array().unwrap().iter();
+            fields
+                .map(|f| f["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(&part["values"]),
+            [
+                "type",
+                "drivePercent",
+                "outDb",
+                "feedbackPercent",
+                "on",
+                "biasPercent",
+                "toneDb",
+                "widthPercent"
+            ]
+        );
+        let readouts = before["readouts"].as_object().unwrap();
+        let mut described = names(&desc["profile"]["readouts"]);
+        described.sort();
+        assert_eq!(described, readouts.keys().cloned().collect::<Vec<_>>());
+
+        // Nothing plays, so the meters rest while the curve and harmonics still describe the sound.
+        assert_eq!(before["readouts"]["routing"], "Serial");
+        assert_eq!(before["readouts"]["signal"], false);
+        assert_eq!(before["readouts"]["inputPeakDb"], -120.);
+        assert_eq!(before["readouts"]["sampleRate"], 0.);
+        assert!(before["readouts"]["thdPercent"].as_f64().unwrap() > 1.);
+        assert_eq!(
+            before["readouts"]["harmonicsDb"].as_array().unwrap().len(),
+            8
+        );
+        let curve = before["readouts"]["transferCurve"].as_array().unwrap();
+        assert_eq!((curve.len(), &curve[8]), (17, &json!(0.)));
+        assert!(curve[0].as_f64().unwrap() < 0. && curve[16].as_f64().unwrap() > 0.);
+
+        let edit = |index, values| json!({"device":device,"part":"Stage","partIndex":index,"values":values});
+        for bad in [
+            edit(0, json!({"on":true})),
+            edit(4, json!({"on":true})),
+            edit(2, json!({"on":true,"type":"Valve"})),
+            edit(2, json!({"on":true,"amountDb":3})),
+            edit(2, json!({"drivePercent":"loud"})),
+            json!({"device":device,"part":"stage","values":{"on":true}}),
+            json!({"device":device,"partIndex":1,"values":{"on":true}}),
+            json!({"device":device,"part":"band","partIndex":1,"values":{"on":true}}),
+            json!({"device":device,"values":{"amountDb":3,"drivePercent":3}}),
+            json!({"device":device,"values":{"amountDb":3,"routing":"Diagonal"}}),
+            json!({"device":device,"values":{"amountDb":3,"oversampling":3}}),
+            json!({"device":device,"values":{"amountDb":3,"lfoDivision":"1/3"}}),
+            json!({"device":device,"values":{"amountDb":3},"raw":[{"index":37,"value":1}]}),
+            json!({"device":{"track":track,"chain":"audio","index":1},"part":"stage","partIndex":1,"values":{"on":true}}),
+        ] {
+            let response = client.tool("set_device_params", bad.clone(), Some(recent(&original)));
+            assert_eq!(response["result"]["isError"], true, "{bad} {response}");
+            assert_eq!(result(&read()), before);
+        }
+
+        let mut request = edit(
+            2,
+            json!({"on":true,"type":" fold ","drivePercent":62.5,"outDb":-6,"feedbackPercent":25,
+                "biasPercent":-50,"toneDb":3,"widthPercent":150}),
+        );
+        request["raw"] = json!([{"index":0,"value":0.5}]);
+        let edited = result(&client.tool("set_device_params", request, Some(recent(&original))));
+        let after = result(&read());
+        assert_eq!(after["readouts"], edited["readouts"]);
+        // The amount drives every stage, so their distortion moves while their controls stay.
+        let controls = |state: &serde_json::Value, stage: usize| {
+            let mut stage = state["readouts"]["stages"][stage].clone();
+            assert!(stage["thdPercent"].as_f64().unwrap() > 1.);
+            for analysis in ["thdPercent", "flavor", "harmonicsDb"] {
+                stage.as_object_mut().unwrap().remove(analysis).unwrap();
+            }
+            stage
+        };
+        assert_eq!(
+            controls(&after, 1),
+            json!({"stage":2,"on":true,"type":"Fold","role":"Serial","drivePercent":62.5,
+                "outDb":-6.,"feedbackPercent":25.,"biasPercent":-50.,"toneDb":3.,"widthPercent":150.})
+        );
+        for (index, value) in [
+            (0, 0.5),
+            (16, 1.),
+            (17, 0.625),
+            (18, 0.25),
+            (19, 0.25),
+            (20, 1.),
+            (30, 0.25),
+            (31, 0.625),
+            (32, 0.75),
+        ] {
+            assert_eq!(after["parameters"][index]["value"], value, "{index}");
+        }
+        assert_eq!(after["readouts"]["amountDb"], 15.);
+        assert_eq!(after["readouts"]["aliasingWarning"], true);
+        for stage in [0, 2] {
+            assert_eq!(controls(&after, stage), controls(&before, stage));
+        }
+        result(&client.tool("undo", json!({}), None));
+        assert_eq!(result(&read()), before);
+        result(&client.tool("redo", json!({}), None));
+        assert_eq!(result(&read()), after);
+
+        let set = |values| {
+            let edit = json!({"device":device,"values":values});
+            result(&client.tool("set_device_params", edit, None))["readouts"].clone()
+        };
+        let values = set(
+            json!({"routing":"M/S","amountDb":12,"wetPercent":50,"outputDb":-6,
+            "lfoDrivePercent":40,"envTonePercent":20,"lfoHz":2,"oversampling":4,
+            "masterTonePercent":-20,"masterBiasPercent":10,"masterWidthPercent":400}),
+        );
+        for (name, value) in [
+            ("routing", json!("Mid/Side")),
+            ("amountDb", json!(12.)),
+            ("wet", json!(0.5)),
+            ("outputDb", json!(-6.)),
+            ("lfoDrivePercent", json!(40.)),
+            ("envTonePercent", json!(20.)),
+            ("lfoSync", json!(false)),
+            ("lfoRate", json!("2.00 Hz")),
+            ("lfoHz", json!(2.)),
+            ("oversampling", json!("4x")),
+            ("masterTonePercent", json!(-20.)),
+            ("masterBiasPercent", json!(10.)),
+            // Values past the range stop at its end.
+            ("masterWidthPercent", json!(200.)),
+            ("aliasingWarning", json!(false)),
+        ] {
+            assert_eq!(values[name], value, "{name}");
+        }
+        let roles = |values: &serde_json::Value| {
+            [0, 1, 2].map(|i| values["stages"][i]["role"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(roles(&values), ["Mid", "Side", "M+S"]);
+        // A division sets sync after any rate, whichever comes first in the request.
+        let values = set(json!({"lfoDivision":"1/8","lfoHz":3,"routing":"multi"}));
+        assert_eq!(
+            (&values["lfoSync"], &values["lfoRate"]),
+            (&json!(true), &json!("1/8"))
+        );
+        assert_eq!(roles(&values), ["Low", "Mid", "High"]);
+        let values = set(json!({"lfoHz":0.05,"routing":"Parallel","oversampling":1}));
+        assert_eq!(
+            (&values["lfoSync"], &values["lfoRate"]),
+            (&json!(false), &json!("0.05 Hz"))
+        );
+        assert_eq!(values["oversampling"], "Off");
+        assert_eq!(roles(&values), ["Parallel"; 3]);
+    });
+}
+
+#[test]
+fn mcp_forge_meters_move_only_for_an_observed_insert() {
+    use ndms_effects::{Effect, ProcessContext};
+    use ndms_session::DeviceKind;
+
+    let node = json!({"builtinKind":17});
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"devices":[node]}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut effect = Effect::prepare(&node, 48_000, 256).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    for block in 0..512 {
+        let start = block * 256;
+        let mut tone = [[0.; 2]; 256];
+        for (i, frame) in tone.iter_mut().enumerate() {
+            let phase = std::f64::consts::TAU * (start + i) as f64 / 48.;
+            *frame = [(0.25 * phase.sin()) as f32; 2];
+        }
+        effect.process(
+            &mut tone,
+            ProcessContext {
+                start_frame: start as u64,
+                beat: start as f64 / 24_000.,
+                bpm: 120.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+    }
+    // 32 meters, eight harmonics for the whole device and each stage, then 129-point curves.
+    let mut scope = [0.; 32 + 4 * 8 + 8 * 129];
+    assert_eq!(observer.read_scope(&mut scope), scope.len());
+    let mut server = McpServer::start(0).unwrap();
+    server.set_effect_observers(session.stamp(), vec![(id, 48_000., observer)]);
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"audio"});
+        let state = result(&client.tool("get_device_state", json!({"device":device}), None));
+        let values = &state["readouts"];
+        assert_eq!(values["live"], state["reading"]);
+        assert_eq!(values["inputPeakDb"], -12.);
+        assert!(values["outputPeakDb"].as_f64().unwrap() > -12.);
+        assert!((values["inputRmsDb"].as_f64().unwrap() + 15.).abs() < 1.);
+        assert_eq!(values["signal"], true);
+        assert_eq!(values["sampleRate"], 48_000.);
+        let near = |value: &serde_json::Value, index: usize, step: f64| {
+            let (value, own) = (value.as_f64().unwrap(), f64::from(scope[index]));
+            assert!((value - own).abs() <= step, "{index}: {value} is not {own}");
+        };
+        for point in 0..17 {
+            near(&values["transferCurve"][point], 64 + point * 8, 0.0006);
+        }
+        for harmonic in 0..8 {
+            near(&values["harmonicsDb"][harmonic], 32 + harmonic, 0.06);
+            for stage in 0..3 {
+                let own = 40 + stage * 8 + harmonic;
+                near(&values["stages"][stage]["harmonicsDb"][harmonic], own, 0.06);
+            }
+        }
+        near(&values["thdPercent"], 13, 0.06);
+        near(&values["stages"][2]["thdPercent"], 16, 0.06);
+        // The default LFO follows quarter notes, so it turns twice a second at 120 BPM.
+        assert_eq!(
+            (&values["lfoRate"], &values["lfoHz"]),
+            (&json!("1/4"), &json!(2.))
+        );
+        // A staged edit previews the new sound, which nobody has heard yet.
+        let edit = json!({"device":device,"values":{"amountDb":0}});
+        let edited = result(&client.tool("set_device_params", edit, None));
+        assert_eq!(edited["readouts"]["inputPeakDb"], -120.);
+    });
+}
+
 #[test]
 fn auto_shift_follow_displays_the_effective_scale_without_rewriting_imported_values() {
     let document = ProjectDocument::new()
