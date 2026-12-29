@@ -205,3 +205,128 @@ fn chorus_modes_lock_only_the_ignored_control_and_keep_its_setting() {
     assert_eq!(scope[21], 0.);
     editor.at("Off");
 }
+
+#[test]
+fn orbit_switches_shape_to_glide_without_losing_the_free_rate_or_phase() {
+    let mut editor = Editor::new(9);
+    editor.at("Shape");
+    editor.type_value("Rate", "2.5 Hz", 0, 250_f64.log(4000.));
+    editor.type_value("Phase", "270 deg", 4, 0.75);
+    editor.press("S&H", 2, 1.);
+    editor.absent("Shape");
+    editor.type_value("Glide", "40%", 3, 0.4);
+    editor.press("Sync", 6, 1.);
+    editor.absent("2.50 Hz");
+    editor.press("1/16D", 7, 0.8);
+    let scope = editor.verify_sound_and_history(|ui| ui.press("Sqr", 2, 0.75));
+    assert!((scope[7] - 16. / 3.).abs() < 1e-6);
+    editor.at("Shape");
+    editor.at("40%");
+    editor.at("270°");
+    editor.press("Hz", 6, 0.);
+    editor.at("2.50 Hz");
+    editor.press("0°", 4, 0.);
+    editor.at("Tremolo");
+    editor.press("90°", 4, 0.25);
+    editor.at("Offset pan");
+    editor.press("180°", 4, 0.5);
+    editor.at("Auto-pan");
+}
+
+#[test]
+fn orbit_meter_text_is_the_gain_and_the_period_covers_one_cycle() {
+    use crate::devices_editor::effect_panel::tests::frame_with_live;
+    use ndms_session::DeviceKind;
+    let mut song = session(9);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let changes = [(1, 0.5), (2, 0.75), (6, 1.), (7, 7. / 15.)].map(|(index, value)| {
+        Command::SetDeviceParameter {
+            device,
+            index,
+            value,
+        }
+    });
+    song.apply(song.stamp(), &changes).unwrap();
+    let mut fx = Effect::prepare(
+        &song.document().manifest()["tracks"][0]["devices"][0],
+        48000,
+        128,
+    )
+    .unwrap();
+    let observer = fx.enable_observation().unwrap();
+    fx.process(
+        &mut [[0.25, 0.25]; 128],
+        ProcessContext {
+            start_frame: 0,
+            beat: 0.,
+            bpm: 120.,
+            playing: true,
+            beats_per_bar: 4.,
+            sidechain: None,
+        },
+    );
+    let mut scope = [0.; 32];
+    assert_eq!(observer.read_scope(&mut scope), 32);
+    assert!((scope[1] + 12.0412).abs() < 1e-3);
+    assert!((scope[2] + 18.0618).abs() < 1e-3);
+    let output = frame_with_live(
+        &test_context(),
+        &song,
+        vec![],
+        700.,
+        Some((48000., &observer)),
+    )
+    .0;
+    for label in [
+        "Out L · 0.0 dB",
+        "Out R · -6.0 dB",
+        "2.00 Hz · Period 500 ms",
+    ] {
+        assert!(
+            find_text_position(&output.shapes, label).is_some(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn every_note_selects_the_matching_tempo_division_on_its_own_card() {
+    for (kind, names, sync, rate) in [
+        (
+            9,
+            "4/1 2/1 1/1 1/2D 1/2 1/2T 1/4D 1/4 1/4T 1/8D 1/8 1/8T 1/16D 1/16 1/16T 1/32",
+            6,
+            7,
+        ),
+        (23, "2/1 1/1 1/2 1/4D 1/4 1/4T 1/8 1/8T 1/16", 6, 6),
+        (24, "4/1 2/1 1/1 1/2 1/4D 1/4 1/4T 1/8 1/16", 6, 6),
+        (25, "4/1 2/1 1/1 1/2 1/4 1/4T 1/8 1/8T 1/16", 2, 10),
+    ] {
+        let mut editor = Editor::new(kind);
+        editor.press("Sync", sync, 1.);
+        let count = names.split_whitespace().count();
+        for (index, name) in names.split_whitespace().enumerate() {
+            editor.press(name, sync + 1, index as f64 / (count - 1) as f64);
+            let (num, den) = name.trim_end_matches(['D', 'T']).split_once('/').unwrap();
+            let beats = 4. * num.parse::<f64>().unwrap() / den.parse::<f64>().unwrap();
+            let ratio = if name.ends_with('D') {
+                1.5
+            } else if name.ends_with('T') {
+                2. / 3.
+            } else {
+                1.
+            };
+            let hz = 2. / (beats * ratio);
+            let (_, scope) = render(&editor.song);
+            assert!((f64::from(scope[rate]) - hz).abs() < 1e-6, "{kind} {name}");
+            let text = if kind == 9 {
+                format!("{hz:.2} Hz · Period {:.0} ms", 1000. / hz)
+            } else {
+                format!("{hz:.2} Hz · 2 × {:.2} s", hz.recip())
+            };
+            editor.at(&text);
+        }
+    }
+}

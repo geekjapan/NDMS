@@ -10,6 +10,7 @@ use super::{Panel, compact::Controls, fraction, frequency, kind};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
 mod controls;
+pub(super) use controls::{Lfo, sections};
 
 const VOICE_INK: [Color32; 3] = [SOLO, AMBER, MUTED];
 
