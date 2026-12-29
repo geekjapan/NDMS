@@ -5,6 +5,7 @@
 use std::f64::consts::{LN_2, PI, TAU};
 
 // Nota divides the resonance by a rounded 1/sqrt(2).
+#[expect(clippy::approx_constant)]
 const BUTTERWORTH_Q: f64 = 0.707_106_78;
 
 pub(crate) const ORDERS: [usize; 9] = [2, 4, 8, 1, 3, 6, 12, 16, 24];
