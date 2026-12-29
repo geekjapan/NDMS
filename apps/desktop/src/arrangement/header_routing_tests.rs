@@ -42,7 +42,7 @@ fn replace_project(ui: &mut Harness, tracks: Value) {
 }
 
 #[test]
-fn f0418_arrangement_and_session_share_cue_through_undo_and_reopen() {
+fn f0418_arrangement_and_session_share_cue_without_a_step_and_reopen() {
     let mut ui = Harness::new(48.);
     replace_project(
         &mut ui,
@@ -82,10 +82,12 @@ fn f0418_arrangement_and_session_share_cue_through_undo_and_reopen() {
     ui.app.view = crate::View::Arrangement;
     let frame = ui.frame(vec![]);
     assert_eq!(control(&frame, label).1.toggled(), Some(Toggled::False));
-    activate(&mut ui, "Undo");
+    // Cue is a live switch, not a step (TrackLifecycle.cpp:61-66).
+    assert!(!ui.workspace().session.can_undo());
+    ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(
         control(&ui.frame(vec![]), label).1.toggled(),
-        Some(Toggled::True)
+        Some(Toggled::False)
     );
 
     ui.app.workspace = Some(Workspace::new(

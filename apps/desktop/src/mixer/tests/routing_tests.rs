@@ -255,20 +255,11 @@ fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
             Some(accesskit::Toggled::True)
         );
 
-        dock.frame(vec![click(&edited, "Undo")]);
-        let restored = dock.frame(vec![]);
-        assert_eq!(
-            control(&restored, "Cue gain value").1.numeric_value(),
-            Some(1.0)
-        );
-        dock.frame(vec![click(&restored, "Undo")]);
-        let undone = dock.frame(vec![]);
-        assert!(!has_text(&undone, "Cue gain value"));
+        // Cue and its level are for listening, so they add no step (MixerView.Cue.cs:102).
         assert!(!dock.session().can_undo());
-        dock.frame(vec![click(&undone, "Redo")]);
-        let cued = dock.frame(vec![]);
-        assert!(has_text(&cued, "Reset Cue meter peak hold"));
-        dock.frame(vec![click(&cued, "Redo")]);
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        let kept = dock.frame(vec![]);
+        assert!(has_text(&kept, "Reset Cue meter peak hold"));
         assert_eq!(
             control(&dock.frame(vec![]), "Cue gain value")
                 .1
