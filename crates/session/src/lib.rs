@@ -705,8 +705,14 @@ impl ProjectSession {
 
     /// Resolve a track audio device to the ordered track and insert slot of this revision.
     pub fn audio_device_slot(&self, device: DeviceId) -> Option<(usize, usize)> {
+        let (track, kind, slot) = self.device_slot(device)?;
+        (kind == DeviceKind::Audio).then_some((track, slot))
+    }
+
+    /// The track index, stage and slot of a device outside the Master.
+    pub fn device_slot(&self, device: DeviceId) -> Option<(usize, DeviceKind, usize)> {
         let position = self.current.ids.device_position(device)?;
-        (position.kind == DeviceKind::Audio).then_some((position.track, position.index))
+        Some((position.track, position.kind, position.index))
     }
 
     pub fn rhythm_voice_fx(
