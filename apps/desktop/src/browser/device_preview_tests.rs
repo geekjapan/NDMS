@@ -345,6 +345,9 @@ fn device_preview_respects_a_silent_output_and_leaves_the_song_clock_stopped() {
     key_click(&ctx, &mut desktop, "MIDI Effects");
     key_click(&ctx, &mut desktop, "Preview Arp");
     desktop.poll_panels(&ctx);
+    if let Some(audition) = &mut desktop.browser.audition {
+        audition.wait_until_prepared();
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     while desktop.browser.audition.is_some() {
         desktop.poll_panels(&ctx);
@@ -428,14 +431,17 @@ fn browser_preview_auto_off_keeps_a_focused_selection_silent_and_prefetches_one_
         .next
         .clone()
         .expect("next visible preview");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while browser.preset_preview.cached(&next, generation).is_none() {
+    // The worker renders the selected row and then its neighbor. The last pass keeps the neighbor.
+    for _ in 0..3 {
         browser
             .preset_preview
             .warm(&ctx, browser.audition.as_ref(), generation);
-        assert!(Instant::now() < deadline, "neighbor did not render");
-        std::thread::sleep(Duration::from_millis(1));
+        browser.preset_preview.wait_for_warm();
     }
+    assert!(
+        browser.preset_preview.cached(&next, generation).is_some(),
+        "neighbor did not render"
+    );
     assert!(browser.audition.is_none());
     let output = desktop_draw(&ctx, &mut desktop, vec![]);
     let auto = control(&output, "Auto preview", accesskit::Action::Click).unwrap();

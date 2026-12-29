@@ -1855,6 +1855,13 @@ impl Panel {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_for_warm(&mut self) {
+        if let Some(warm) = &mut self.warm {
+            warm.wait_until_prepared();
+        }
+    }
+
     pub(super) fn cached(&self, plan: &Plan, generation: u64) -> Option<&Audition> {
         self.cache
             .iter()

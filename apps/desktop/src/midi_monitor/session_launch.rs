@@ -935,7 +935,8 @@ mod tests {
                          button: bool,
                          editing: bool,
                          recording: Option<LaunchTarget>| {
-            now += 1_000_000;
+            // Learn starts at the real time, so a press must not be older than it.
+            now = (now + 1_000_000).max(ndms_io::midi_host_time());
             let mut buttons = [false; 12];
             buttons[0] = button;
             gamepad.sample(
