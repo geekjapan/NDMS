@@ -50,6 +50,9 @@ pub(crate) use controller::{EditedPages, page_menu};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use surface::DeviceKnob;
 
+/// The name and the parameter of each knob on a page that the musician arranged.
+pub(crate) type EditedPage = (Option<String>, Vec<Option<usize>>);
+
 /// Without controllers nobody arranges device pages.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[derive(Clone, Default, PartialEq)]
@@ -62,7 +65,7 @@ impl EditedPages {
         _session: &ProjectSession,
         _device: ndms_session::DeviceId,
         _params: &[(usize, String)],
-    ) -> Option<Vec<(Option<String>, Vec<Option<usize>>)>> {
+    ) -> Option<Vec<EditedPage>> {
         None
     }
 }

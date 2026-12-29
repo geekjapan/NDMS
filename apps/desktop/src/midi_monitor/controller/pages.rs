@@ -64,13 +64,13 @@ impl EditedPages {
         }))
     }
 
-    /// The name and the parameters of each page, if this type of device has pages of its own.
+    /// The pages of this type of device, if it has any of its own.
     pub(crate) fn of(
         &self,
         session: &ProjectSession,
         device: DeviceId,
         params: &[(usize, String)],
-    ) -> Option<Vec<(Option<String>, Vec<Option<usize>>)>> {
+    ) -> Option<Vec<crate::midi_monitor::EditedPage>> {
         let key = device_key(session, device)?;
         let pages = self.0.edited(&key).filter(|pages| !pages.is_empty())?;
         let on = |slot: &Option<String>| {
