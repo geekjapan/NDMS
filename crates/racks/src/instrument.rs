@@ -149,11 +149,13 @@ fn pad_fall(decay: f32, sample_rate: f64) -> f32 {
 }
 
 impl Branch {
+    /// Whether a plug-in plays in this branch, or will once it has loaded.
     fn hosts_plugins(&self) -> bool {
         let source = match &self.source {
             Some(Source::Hosted(_)) => true,
             Some(Source::Drum(rack)) => rack.branches.iter().any(Self::hosts_plugins),
-            Some(Source::Instrument(_)) | None => false,
+            Some(Source::Instrument(_)) => false,
+            None => self.loading.is_some(),
         };
         source
             || self

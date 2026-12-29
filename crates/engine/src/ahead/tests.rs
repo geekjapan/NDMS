@@ -258,6 +258,43 @@ fn only_tracks_the_reference_accepts_render_ahead() {
     assert_eq!(tempo, [0; 0]);
 }
 
+#[test]
+fn a_rack_stays_on_the_audio_thread_while_its_plug_in_loads() {
+    // RenderGraphExecutor.cpp:504-511 and HybridBufferController.cpp:239-283.
+    let workers = |instrument: Child| {
+        let mut state = rack(RackKind::Instrument, &[6, 0]);
+        state.chains[1].instrument = instrument;
+        let state = state.encode().unwrap();
+        let (doc, state) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+        let doc = doc
+            .with_manifest(json!({"formatVersion":39, "tracks":[
+                {"type":1, "instrument":{"kind":3, "state":state}, "midiClips":notes(48)}
+            ]}))
+            .unwrap();
+        let mut renderer = Renderer::prepare_with_loading_hosted_sources(
+            &doc,
+            RATE,
+            Vec::new(),
+            &crate::CustomPrograms::default(),
+            crate::StreamingPolicy::default(),
+        )
+        .unwrap();
+        renderer
+            .enable_device_workers(&doc, 0, Some(HybridCounters::default()), None)
+            .unwrap()
+            .is_some()
+    };
+    assert!(workers(Child {
+        kind: 0,
+        ..Child::default()
+    }));
+    assert!(!workers(Child {
+        plugin_id: "vst2:42".into(),
+        payload: ndms_racks::Payload::Bytes(vec![7; 64]),
+        ..Child::default()
+    }));
+}
+
 fn note(track: usize, on: bool) -> LiveMidiEvent {
     LiveMidiEvent::new(ExternalMidiEvent {
         frame_offset: 0,

@@ -152,6 +152,7 @@ impl PlayedInstrument {
     /// hold keys and delayed events that a later route change needs as they are.
     pub(crate) fn renders_ahead(&self) -> bool {
         self.instrument.is_native()
+            && !self.instrument.renders_on_audio_thread()
             && self.chain.is_empty()
             && self.loading_midi.is_none()
             && self.rack_parts.is_empty()
