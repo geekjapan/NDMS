@@ -8,8 +8,9 @@ use std::process::Command;
 
 use eframe::egui::{self, Context, Ui};
 
-use super::{BrowserState, Preferences, Request, Tab, navigation, normalize, theme, user_dirs};
-use crate::workspace_ui::project_focus;
+use super::{
+    BrowserState, Preferences, Request, Tab, Translation, navigation, normalize, theme, user_dirs,
+};
 
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,7 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Folders {
     rename: Option<Rename>,
-    /// The default folder, while the browser asks whether to remove it.
+    /// The default folder, while the user is asked whether to remove it.
     removing: Option<PathBuf>,
     legacy_overlap: bool,
     pub(super) unavailable: BTreeSet<PathBuf>,
@@ -31,19 +32,24 @@ struct Rename {
 
 pub(super) enum Action {
     Add(Vec<PathBuf>),
+    /// Adds a folder of the browse view and says so.
+    AddShown(PathBuf),
     Rename(PathBuf),
     SetDefault(PathBuf),
     Reveal(PathBuf),
     Remove(PathBuf),
+    /// Removes the default folder after the user agreed.
+    RemoveDefault(PathBuf),
 }
 
+/// The refusals of Nota's SampleFolderUi.cs:18-31. {0} is the name of the registered folder.
 fn conflict(path: &Path, registered: &Path) -> Option<&'static str> {
     if path == registered {
-        Some("This sample folder is already registered")
+        Some("This sample folder is already registered.")
     } else if path.starts_with(registered) {
-        Some("This folder is inside a registered sample folder")
+        Some("This folder is inside the sample folder {0}.")
     } else if registered.starts_with(path) {
-        Some("This folder contains a registered sample folder")
+        Some("This folder contains the sample folder {0}.")
     } else {
         None
     }
@@ -71,8 +77,9 @@ pub(super) fn matches(preferences: &Preferences, path: &Path, query: &str) -> bo
 
 impl BrowserState {
     pub(super) fn approve_folder(&mut self, ctx: &Context, root: &Path) -> Result<(), String> {
-        let root =
-            fs::canonicalize(root).map_err(|error| format!("Could not open folder: {error}"))?;
+        let tr = &Translation::shared(ctx);
+        let root = fs::canonicalize(root)
+            .map_err(|error| tr.format("Could not open folder: {0}", &[&error.to_string()]))?;
         if !root.is_dir() || root.to_str().is_none() {
             return Err("Choose an audio directory with a Unicode path.".into());
         }
@@ -81,7 +88,7 @@ impl BrowserState {
                 let canonical = registered.canonicalize().ok()?;
                 conflict(&root, &canonical)
             }) {
-                return Err(format!("{reason} ({}).", registered.display()));
+                return Err(tr.format(reason, &[label(&self.preferences, registered)]));
             }
         }
         if self.preferences.roots.is_empty() {
@@ -102,9 +109,9 @@ impl BrowserState {
         if self.tab != Tab::Files || self.files.mode != navigation::Mode::Browse {
             return self.approve_folder(ctx, folder);
         }
-        let location = folder
-            .canonicalize()
-            .map_err(|e| format!("Could not open folder: {e}"))?;
+        let location = folder.canonicalize().map_err(|error| {
+            Translation::shared(ctx).format("Could not open folder: {0}", &[&error.to_string()])
+        })?;
         if !self.in_approved_folder(&location) {
             self.approve_folder(ctx, &location)?;
         } else if !self.files.indexed_folder(&location) {
@@ -142,6 +149,9 @@ impl BrowserState {
 
     pub(crate) fn refresh_sample_packs(&mut self, ctx: &Context, packs: BTreeSet<PathBuf>) {
         let refreshing = self.requests.iter().any(|r| matches!(r, Request::Refresh));
+        if !packs.is_empty() {
+            self.devices.packs.rescan();
+        }
         let mut roots = BTreeSet::new();
         for pack in packs {
             let Some(root) = pack.parent().and_then(Path::parent) else {
@@ -221,6 +231,12 @@ impl BrowserState {
                     self.notice = Some(Err(errors.join("\n")));
                 }
             }
+            Action::AddShown(path) => {
+                self.approve_folder(ctx, &path)?;
+                self.notice = Some(Ok(
+                    Translation::shared(ctx).format("Added {0}", &[navigation::name(&path)])
+                ));
+            }
             Action::Rename(root) if self.preferences.roots.contains(&root) => {
                 let draft = label(&self.preferences, &root).to_owned();
                 self.folders.rename = Some(Rename {
@@ -248,9 +264,17 @@ impl BrowserState {
                 std::thread::spawn(move || child.wait());
             }
             // Like Nota, the browser keeps at least one sample folder.
-            Action::Remove(root) if self.preferences.roots.len() > 1 => {
+            Action::Remove(root)
+                if self.preferences.roots.len() > 1 && self.sample_pack_folder() == Some(&root) =>
+            {
+                self.folders.removing = Some(root);
+            }
+            Action::Remove(root) | Action::RemoveDefault(root)
+                if self.preferences.roots.len() > 1 =>
+            {
                 if let Some(index) = self.preferences.roots.iter().position(|path| path == &root) {
                     let was_default = self.sample_pack_folder() == Some(&root);
+                    let next_default = self.next_default(index).cloned();
                     self.preferences.roots.remove(index);
                     if !self.preferences.roots.contains(&root) {
                         self.preferences.folder_labels.remove(&root);
@@ -263,9 +287,7 @@ impl BrowserState {
                             self.preferences.browse_folder = None;
                         }
                         if was_default {
-                            let remaining = &self.preferences.roots;
-                            self.preferences.default_folder =
-                                remaining.get(index).or_else(|| remaining.last()).cloned();
+                            self.preferences.default_folder = next_default;
                         }
                         self.folders.unavailable.remove(&root);
                         self.prune_folders();
@@ -279,85 +301,77 @@ impl BrowserState {
         Ok(())
     }
 
-    /// Performs a choice from a folder's menu. Removing the default folder asks first.
-    pub(super) fn choose_folder_action(&mut self, action: Action) {
-        match action {
-            // Dropping one of two equal registrations leaves the default in place.
-            Action::Remove(root)
-                if self.preferences.roots.len() > 1
-                    && self.sample_pack_folder() == Some(&root)
-                    && self
-                        .preferences
-                        .roots
-                        .iter()
-                        .filter(|path| **path == root)
-                        .count()
-                        == 1 =>
-            {
-                self.folders.removing = Some(root);
-            }
-            action => self.requests.push(Request::Folder(action)),
-        }
+    /// The default folder once the folder at `index` is gone.
+    fn next_default(&self, index: usize) -> Option<&PathBuf> {
+        let roots = &self.preferences.roots;
+        roots
+            .get(index + 1)
+            .or_else(|| roots.get(index.checked_sub(1)?))
     }
 
-    pub(super) fn show_folder_removal(&mut self, ctx: &Context) {
-        let Some(root) = self.folders.removing.take() else {
+    /// Asks before the default folder is removed, as Nota's SampleFolderUi.cs:50-66 does.
+    pub(super) fn confirm_removal(&mut self, ctx: &Context) {
+        let Some(root) = &self.folders.removing else {
             return;
         };
-        let roots = &self.preferences.roots;
-        let Some(next) = roots
-            .iter()
-            .position(|path| path == &root)
-            .and_then(|index| {
-                roots
-                    .get(index + 1)
-                    .or_else(|| roots.get(index.checked_sub(1)?))
-            })
-        else {
+        let index = self.preferences.roots.iter().position(|path| path == root);
+        let Some(next) = index.and_then(|index| self.next_default(index)) else {
+            self.folders.removing = None;
             return;
         };
-        let next = label(&self.preferences, next);
-        let modal = egui::Modal::new("remove-default-folder".into()).show(ctx, |ui| {
+        let tr = &Translation::shared(ctx);
+        let modal = egui::Modal::new("remove-default-sample-folder".into()).show(ctx, |ui| {
             ui.set_max_width(420.0);
-            ui.heading("Remove the default sample folder?");
-            ui.label(format!(
-                "{next} becomes the default folder. Files stay on disk."
+            ui.heading(tr.text("Remove the default sample folder?"));
+            ui.label(tr.format(
+                "{0} becomes the default sample folder. Files stay on disk.",
+                &[label(&self.preferences, next)],
             ));
-            ui.horizontal_wrapped(|ui| {
-                let cancel = ui.button("Cancel");
-                let confirm = ui.button("Remove from browser");
+            ui.horizontal(|ui| {
                 (
-                    project_focus(ui, cancel).clicked(),
-                    project_focus(ui, confirm).clicked(),
+                    ui.button(tr.text("Cancel")).clicked(),
+                    ui.button(tr.text("Remove from browser")).clicked(),
                 )
             })
             .inner
         });
-        let (cancel, confirm) = modal.inner;
-        if confirm {
-            self.requests.push(Request::Folder(Action::Remove(root)));
-        } else if !cancel && !modal.should_close() {
-            self.folders.removing = Some(root);
+        let (cancel, remove) = modal.inner;
+        if cancel || remove || modal.should_close() {
+            let root = self.folders.removing.take();
+            self.requests.extend(
+                root.filter(|_| remove)
+                    .map(|root| Request::Folder(Action::RemoveDefault(root))),
+            );
         }
     }
 
     pub(super) fn show_folder_settings(&mut self, ui: &mut Ui) {
-        ui.label(theme::strong("Sample folders", 15.0));
+        let tr = &Translation::shared(ui.ctx());
+        ui.label(theme::strong(tr.text("Sample folders"), 15.0));
         ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::quiet_button("Add folder…")).clicked() {
+            if ui
+                .add(theme::quiet_button(tr.text("Add folder…")))
+                .clicked()
+            {
                 self.requests.push(Request::ChooseFolder);
             }
             if self.preferences.roots.is_empty()
                 && let Some(path) = self.samples_location()
                 && ui
-                    .add(theme::quiet_button("Use default folder"))
-                    .on_hover_text(format!("Add {} and create it if needed.", path.display()))
+                    .add(theme::quiet_button(tr.text("Use default folder")))
+                    .on_hover_text(tr.format(
+                        "Add {0} and create it if needed.",
+                        &[&path.display().to_string()],
+                    ))
                     .clicked()
             {
                 self.requests.push(Request::UseDefaultSamplesFolder);
             }
             if ui
-                .add_enabled(self.roots().next().is_some(), theme::quiet_button("Rescan"))
+                .add_enabled(
+                    self.roots().next().is_some(),
+                    theme::quiet_button(tr.text("Rescan")),
+                )
                 .clicked()
             {
                 self.requests.push(Request::Refresh);
@@ -366,19 +380,19 @@ impl BrowserState {
         if self.preferences.roots.is_empty()
             && let Some(path) = self.samples_location()
         {
-            let text = format!("Default · {}", path.display());
+            let text = tr.format("Default · {0}", &[&path.display().to_string()]);
             ui.add(egui::Label::new(theme::secondary(&text)).truncate())
                 .on_hover_text(text);
         }
         if self.folders.legacy_overlap {
-            ui.label(theme::secondary("Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk."));
+            ui.label(theme::secondary(tr.text("Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk.")));
         }
         if let Some(mut rename) = self.folders.rename.take() {
-            let title = ui.label("Folder display name");
+            let title = ui.label(tr.text("Folder display name"));
             let edit = theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut rename.draft)
-                    .hint_text("Use the folder name")
+                    .hint_text(tr.text("Use the folder name"))
                     .id_salt("sample-folder-label"),
             )
             .labelled_by(title.id);
@@ -398,8 +412,8 @@ impl BrowserState {
             let mut save =
                 edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
-                save |= ui.small_button("Save name").clicked();
-                cancel = ui.small_button("Cancel").clicked();
+                save |= ui.small_button(tr.text("Save name")).clicked();
+                cancel = ui.small_button(tr.text("Cancel")).clicked();
             });
             if save {
                 if self.preferences.roots.contains(&rename.root) {
@@ -417,7 +431,6 @@ impl BrowserState {
                 self.folders.rename = Some(rename);
             }
         }
-        let mut chosen = None;
         egui::ScrollArea::vertical()
             .id_salt("sample-browser-folders")
             .max_height(180.0)
@@ -428,53 +441,57 @@ impl BrowserState {
                         let caption = label(&self.preferences, root);
                         let mut title = egui::RichText::new(caption);
                         if self.folders.unavailable.contains(root) {
-                            title = theme::secondary(format!("{caption} (Unavailable)"));
+                            title = theme::secondary(tr.format("{0} (Unavailable)", &[caption]));
                         }
                         ui.horizontal_wrapped(|ui| {
                             ui.add(egui::Label::new(title).truncate())
                                 .on_hover_text(root.display().to_string());
                             if default {
-                                ui.label(theme::secondary("Default · New packs in Downloaded"));
+                                ui.label(theme::secondary(
+                                    tr.text("Default · New packs in Downloaded"),
+                                ));
                             }
                         });
                         self.folder_buttons(ui, root)
                     });
-                    chosen = chosen.take().or(row.inner);
+                    if let Some(action) = row.inner {
+                        self.requests.push(Request::Folder(action));
+                    }
                 }
                 for root in &self.pack_roots {
-                    ui.label(theme::secondary(format!(
-                        "Installed pack · {}",
-                        root.file_name().unwrap_or_default().to_string_lossy()
-                    )));
+                    let name = root.file_name().unwrap_or_default().to_string_lossy();
+                    ui.label(theme::secondary(
+                        tr.format("Installed pack · {0}", &[&name]),
+                    ));
                 }
             });
-        if let Some(action) = chosen {
-            self.choose_folder_action(action);
-        }
     }
 
     pub(super) fn folder_buttons(&self, ui: &mut Ui, root: &Path) -> Option<Action> {
+        let tr = &Translation::shared(ui.ctx());
         let available = !self.folders.unavailable.contains(root);
         let can_set = available && self.sample_pack_folder().map(PathBuf::as_path) != Some(root);
         ui.horizontal_wrapped(|ui| {
-            let rename = ui.small_button("Rename").clicked();
+            let rename = ui.small_button(tr.text("Rename")).clicked();
             let make_default = ui
-                .add_enabled(can_set, egui::Button::new("Set as default").small())
-                .on_hover_text("Use for Home and save new packs in Downloaded.")
+                .add_enabled(
+                    can_set,
+                    egui::Button::new(tr.text("Set as default")).small(),
+                )
+                .on_hover_text(tr.text("Use for Home and save new packs in Downloaded."))
                 .clicked();
             let reveal = ui
                 .add_enabled(
                     available,
-                    egui::Button::new(format!("Show in {}", crate::file_reveal::manager_name()))
-                        .small(),
+                    egui::Button::new(super::results::show_in(tr)).small(),
                 )
                 .clicked();
             let remove = ui
                 .add_enabled(
                     self.preferences.roots.len() > 1,
-                    egui::Button::new("Remove from browser").small(),
+                    egui::Button::new(tr.text("Remove from browser")).small(),
                 )
-                .on_hover_text("Files stay on disk.")
+                .on_hover_text(tr.text("Files stay on disk."))
                 .clicked();
             if rename {
                 Some(Action::Rename(root.to_owned()))

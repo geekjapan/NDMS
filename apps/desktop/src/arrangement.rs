@@ -196,6 +196,8 @@ pub struct Arrangement {
     pub(crate) freeze_availability: crate::freeze::Availability,
     pub(crate) can_transcribe: bool,
     pub(crate) clipboard: ClipTransfer,
+    /// Who plays each track from a phone.
+    pub(crate) players: std::collections::BTreeMap<TrackId, Vec<String>>,
     clipboard_error: Option<&'static str>,
     paste_cursor: f64,
     playhead: f64,
@@ -262,6 +264,7 @@ impl Default for Arrangement {
             freeze_availability: Default::default(),
             can_transcribe: false,
             clipboard: ClipTransfer::default(),
+            players: std::collections::BTreeMap::new(),
             clipboard_error: None,
             paste_cursor: 0.0,
             playhead: 0.0,
@@ -2480,8 +2483,22 @@ impl Arrangement {
         });
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let header = response.clone();
-        let response = if let Some(status) = live_status {
-            let description = format!("{} · {status}", track_menu.language.text("Live freeze"));
+        let players = self.players.get(&track.id).map(|names| names.join(", "));
+        let description = [
+            live_status
+                .map(|status| format!("{} · {status}", track_menu.language.text("Live freeze"))),
+            players.as_ref().map(|names| {
+                track_menu
+                    .language
+                    .text("Played from a phone by {names}")
+                    .replace("{names}", names)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+        let response = if !description.is_empty() {
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_description(description.as_str());
             });
@@ -2811,6 +2828,20 @@ impl Arrangement {
             crate::mixer::group_link::linked_mark(&mut badge, &track.title);
             name_x += 18.;
         }
+        // Nota ArrangementView.cs 2407-2409: who plays the track takes the place of its type. A row
+        // without a type line shows it after the name, which gives way first as in NameTagPanel.
+        let type_line = !compact && !show_picker;
+        if let Some(names) = players.as_deref().filter(|_| !type_line) {
+            const NAME: f32 = 14.0;
+            let pill = player_pill(
+                &painter.with_clip_rect(target),
+                Align2::RIGHT_CENTER,
+                pos2(title_right - 3.0, rect.top() + title_y),
+                title_right - name_x - 3.0 - NAME,
+                names,
+            );
+            title_right -= pill + 3.0;
+        }
         let indent =
             (outline.depth(track).min(5) as f32 * 9.0).min((title_right - name_x - 25.0).max(0.0));
         title(
@@ -2852,7 +2883,15 @@ impl Arrangement {
                 picker.width(),
                 crate::editor::LaneKind::Parameter,
             );
-        } else if !compact {
+        } else if let Some(names) = players.as_deref().filter(|_| type_line) {
+            player_pill(
+                &painter.with_clip_rect(target),
+                Align2::LEFT_CENTER,
+                rect.left_top() + vec2(detail_x, 43.0),
+                target.width() - detail_x - 3.0,
+                names,
+            );
+        } else if type_line {
             title(
                 painter.with_clip_rect(target),
                 rect.left_top() + vec2(detail_x, 43.0),
@@ -3225,7 +3264,7 @@ impl Arrangement {
         let edge_at = |point: Pos2| {
             // Keep the existing warp and loop title grip for moves and sampler drops.
             if audio_trim
-                && !trims_source_frames(authored)
+                && !audio_trim_supported(authored)
                 && point.y < (rect.top() + 17.).min(rect.center().y)
             {
                 return None;
@@ -3894,7 +3933,7 @@ impl Arrangement {
                     &edit,
                     selected || response.is_some_and(egui::Response::hovered),
                     detail,
-                    song.tempo.bpm_at(self.playhead),
+                    song.tempo.clock_bpm(self.playhead),
                 );
             }
         }
@@ -4432,9 +4471,6 @@ pub(crate) fn clip_document<'a>(
 }
 
 fn arrangement_trim_supported(clip: &Value) -> bool {
-    if !clip["takeId"].is_null() {
-        return false;
-    }
     if !clip["loop"].is_null() {
         return midi_loop(clip).is_some_and(|region| region.duration.is_some_and(|d| d > 0.));
     }
@@ -4442,20 +4478,16 @@ fn arrangement_trim_supported(clip: &Value) -> bool {
         && (clip["warpSourceWindow"].is_null() || clip["warpEnabled"].as_i64().unwrap_or(0) != 0)
 }
 
+/// The clip plays its source at its own speed once, so its edges are source frames.
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
     ndms_session::audio_warp_editable(clip) && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
 }
 
-/// The clip plays its source at its own speed once, so its edges are source frames.
-fn trims_source_frames(clip: &Value) -> bool {
-    audio_trim_supported(clip)
-        || !clip["retainedTiming"].is_null()
-            && clip["loop"].is_null()
-            && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
-}
-
 pub(crate) fn audio_split_supported(clip: &Value) -> bool {
-    audio_trim_supported(clip) && clip["volumeEnvelope"].is_null() && clip["panEnvelope"].is_null()
+    audio_trim_supported(clip)
+        && ["volumeEnvelope", "panEnvelope", "retainedTiming"]
+            .iter()
+            .all(|field| clip[*field].is_null())
 }
 
 struct TrimEdit<'a> {
@@ -4528,7 +4560,7 @@ fn trim_clip<'a>(
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
             let kept = !authored["retainedTiming"].is_null();
-            if !trims_source_frames(authored) {
+            if !audio_trim_supported(authored) {
                 let audio =
                     AudioWaveform::read(item, wave, authored, clip.start, clip.end - clip.start);
                 return audio.trim_playback(item, edge, target, authored);
@@ -4650,6 +4682,33 @@ pub fn title(painter: Painter, position: Pos2, label: &str, width: f32, size: f3
     layout.wrap.break_anywhere = true;
     let galley = painter.layout_job(layout);
     painter.galley(position - vec2(0.0, galley.size().y / 2.0), galley, color);
+}
+
+/// Nota ArrangementView.cs 3232-3253 `PlayerTag`: a phone outline and the players' names in a
+/// pill. Returns its width, or zero when `room` cannot hold a readable part of a name.
+fn player_pill(painter: &Painter, align: Align2, at: Pos2, room: f32, names: &str) -> f32 {
+    let ink = themed(INK);
+    let mut layout = egui::text::LayoutJob::simple_singleline(names.into(), display(10.0), ink);
+    layout.wrap.max_width = 70.0_f32.min(room - 22.0);
+    layout.wrap.max_rows = 1;
+    layout.wrap.break_anywhere = true;
+    if layout.wrap.max_width < 14.0 {
+        return 0.0;
+    }
+    let galley = painter.layout_job(layout);
+    let pill = align.anchor_size(at, vec2(galley.size().x + 22.0, 16.0));
+    painter.rect(
+        pill,
+        radius(RadiusStep::Group, 5),
+        role_color("TrackOff", themed(WELL)),
+        Stroke::new(1.0, role_color("BorderStrong", themed(SUBTLE))),
+        StrokeKind::Inside,
+    );
+    let phone = Rect::from_center_size(pos2(pill.left() + 9.0, pill.center().y), vec2(6.0, 9.0));
+    painter.rect_stroke(phone, 1.0, Stroke::new(1.0, ink), StrokeKind::Inside);
+    let text = pos2(pill.left() + 16.0, pill.center().y - galley.size().y / 2.0);
+    painter.galley(text, galley, ink);
+    pill.width()
 }
 
 pub fn state_button(label: &'static str, active: bool, tone: Color32) -> Button<'static> {

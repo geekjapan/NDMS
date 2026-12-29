@@ -9,10 +9,22 @@ use serde_json::json;
 use super::*;
 use crate::{Action, Desktop, Workspace};
 
+#[path = "category_tests.rs"]
+mod category_tests;
 #[path = "device_preview_tests.rs"]
 mod device_preview_tests;
 #[path = "factory_preset_tests.rs"]
 mod factory_preset_tests;
+#[path = "language_tests.rs"]
+mod language_tests;
+#[cfg(unix)]
+#[path = "mosaic_pack_tests.rs"]
+mod mosaic_pack_tests;
+#[path = "row_tests.rs"]
+mod row_tests;
+#[cfg(target_os = "linux")]
+#[path = "scan_history_tests.rs"]
+mod scan_history_tests;
 
 fn context() -> Context {
     let ctx = Context::default();
@@ -677,7 +689,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             name: "VST2 Synth".into(),
             instrument: true,
             vendor: None,
-            category: None,
+            category: Some("Shell".into()),
             version: 1,
         },
         PluginDescriptor {
@@ -738,7 +750,12 @@ fn check_instrument_insert(index: usize, count: usize) {
     assert!(text_position(&output, "Synth Fixture").is_some());
     assert!(text_position(&output, "VST2 Synth").is_some());
     assert!(text_position(&output, "Effect Fixture").is_none());
-    assert!(text_position(&output, "VST3").is_some());
+    // The vendor is what gets trimmed in a narrow panel (BrowserViewModel.cs:499-503).
+    let vst3 = "VST3 · A manufacturer name too wide for the compact browser";
+    assert_eq!(
+        row_tests::shown(&output, vst3).0,
+        row_tests::Shown::Shortened
+    );
     assert!(text_position(&output, "VST2").is_some());
     frame(vec![click(&output, &plugins[index].name)]);
     assert!(commands.is_empty());

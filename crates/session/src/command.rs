@@ -735,15 +735,18 @@ pub enum Command {
         scene: usize,
         length_beats: f64,
     },
+    /// `bpm` is the playing tempo, which gives an unwarped clip its length in beats.
     ArrangementClipToSession {
         clip: ClipId,
         scene: usize,
+        bpm: f64,
     },
     /// Resolve the MIDI-then-audio index after earlier edits in this transaction.
     ArrangementClipToSessionAt {
         track: TrackId,
         index: usize,
         scene: usize,
+        bpm: f64,
         expected_length: f64,
     },
     SetSessionLaunchQuant {
@@ -827,11 +830,13 @@ pub enum Command {
         start_beat: f64,
         clip: ClipSnapshot,
     },
-    /// Fill each track's slots from `scene` down with its copied clips in time order.
+    /// Fill each track's slots from `scene` down with its copied clips in time order. `bpm`
+    /// is the playing tempo, which gives an unwarped clip its length in beats.
     #[serde(skip)]
     PasteClipsToSession {
         clips: Vec<(TrackId, ClipSnapshot)>,
         scene: usize,
+        bpm: f64,
     },
     /// Land the clips at their beats, or all of them later by the same amount when one
     /// would cover a clip.

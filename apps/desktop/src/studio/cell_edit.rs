@@ -34,7 +34,7 @@ pub(super) fn commands(
     if id == EditPaste
         && let Some(clipboard) = clipboard.filter(|clipboard| clipboard.holds_block())
     {
-        return paste_block(session, clipboard, target);
+        return paste_block(session, clipboard, target, beat);
     }
     match target {
         Target::Slot { track, scene } => {
@@ -51,6 +51,7 @@ fn paste_block(
     session: &ProjectSession,
     clipboard: &ClipTransfer,
     target: Target,
+    playhead: f64,
 ) -> Result<Vec<Command>, &'static str> {
     let (column, scene) = match target {
         Target::Slot { track, scene } => (session.track_index(track), scene),
@@ -79,7 +80,10 @@ fn paste_block(
     if clips.is_empty() {
         return Err(PASTE_MISMATCH);
     }
-    Ok(vec![Command::PasteClipsToSession { clips, scene }])
+    let bpm = session
+        .playing_bpm(playhead)
+        .map_err(|_| "The project tempo is invalid.")?;
+    Ok(vec![Command::PasteClipsToSession { clips, scene, bpm }])
 }
 
 fn slot_commands(

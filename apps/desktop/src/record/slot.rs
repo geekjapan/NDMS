@@ -647,7 +647,7 @@ impl Desktop {
             Some(SlotCountIn::new(
                 session,
                 beat,
-                map.bpm_at(beat),
+                map.clock_bpm(beat),
                 rate,
                 self.recording.settings.count_in_bars,
             )?)

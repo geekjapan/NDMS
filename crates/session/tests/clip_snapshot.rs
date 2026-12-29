@@ -899,6 +899,7 @@ fn arrangement_snapshots_fill_slots_in_time_order_and_keep_the_slots_own_rules()
     let paste = |scene| Command::PasteClipsToSession {
         clips: clips.iter().map(|clip| (track, clip.clone())).collect(),
         scene,
+        bpm: 120.,
     };
     apply(&mut session, &[paste(7)]);
     let after = session.document().manifest().clone();
@@ -929,6 +930,7 @@ fn arrangement_snapshots_fill_slots_in_time_order_and_keep_the_slots_own_rules()
     let mismatched = Command::PasteClipsToSession {
         clips: vec![(audio, clips[0].clone())],
         scene: 0,
+        bpm: 120.,
     };
     assert!(session.apply(stamp, &[mismatched]).is_err());
     assert_eq!(session.document().manifest(), &after);
@@ -964,6 +966,7 @@ fn an_audio_take_pasted_into_another_tracks_slot_plays_without_its_take_lane() {
         &[Command::PasteClipsToSession {
             clips: vec![(own, clip.clone()), (other, clip)],
             scene: 2,
+            bpm: 120.,
         }],
     );
     let tracks = &session.document().manifest()["tracks"];

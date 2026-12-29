@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ndms_project::{ProjectDocument, StagedAudioBacking};
 use serde_json::{Value, json};
 
-use crate::edit::{Candidate, list, object, set_number, validate_position, validate_span};
+use crate::edit::{Candidate, list, object, place, set_number, validate_position, validate_span};
 use crate::identity::{ClipPosition, items};
 use crate::{ClipId, ClipKind, ProjectSession, SessionError, TrackId};
 
@@ -158,11 +158,6 @@ pub(crate) fn paste(
         }
         ClipKind::Audio => {
             validate_position(start)?;
-            if !clip["retainedTiming"].is_null() && start != previous_start {
-                return Err(SessionError::InvalidEdit(
-                    "audio clips with retained timing cannot change beat",
-                ));
-            }
             if let Some(sample) = &source.sample {
                 sample.restore(edit, &mut clip)?;
             }
@@ -184,7 +179,7 @@ pub(crate) fn paste(
         }
     }
     object(&mut clip, "clip")?.remove("clipSourceId");
-    set_number(&mut clip, "startBeat", start, 0.)?;
+    place(&mut clip, start)?;
     edit.insert_clip(destination, source.kind, clip)
 }
 

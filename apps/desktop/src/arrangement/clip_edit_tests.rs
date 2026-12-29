@@ -699,6 +699,48 @@ fn an_edge_drag_trims_a_clip_that_a_tempo_mapping_kept() {
     }
 }
 
+// Nota plays this lane at 92.3 BPM with the playhead at beat 1.7, and measures the slot with
+// that (EngineSessionSlots.cpp:384, TempoMap.h:195).
+#[test]
+fn f0283_a_clip_copied_to_session_lasts_as_long_as_it_plays_at_the_playhead() {
+    let (_dir, mut ui) = rising_project(json!({}), None);
+    ui.app.dispatch(Action::Seek(1.7), &ui.ctx);
+    let p = bounds(control(&ui.frame(vec![]), "Long").1).center();
+    let before = ui.manifest().clone();
+    let menu = context_menu(&mut ui, p);
+    click_control(&mut ui, &menu, "Copy to Session");
+    let slot = &ui.manifest()["tracks"][0]["sessionSlots"][0];
+    let length = slot["lengthBeats"].as_f64().unwrap();
+    assert!((length - 3.077_508_912_651_1).abs() < 1e-9, "{length}");
+    ui.history_and_save(&before);
+}
+
+// The paste fills the slot through the same slotFromAudioClip (EngineSessionScenes.cpp:145).
+#[test]
+fn f1933_a_clip_pasted_into_a_slot_lasts_as_long_as_it_plays_at_the_playhead() {
+    let (_dir, mut ui) = rising_project(json!({}), None);
+    let stamp = ui.workspace().session.stamp();
+    for action in [
+        Action::ClipEdit(stamp, crate::arrangement::ClipEdit::SelectAll),
+        Action::ClipClipboard(crate::arrangement::ClipClipboardAction::Copy),
+        Action::Seek(1.7),
+    ] {
+        ui.app.dispatch(action, &ui.ctx);
+    }
+    let before = ui.manifest().clone();
+    ui.app.view = crate::View::Session;
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let at = crate::studio::SessionSelection::Slot { track, scene: 0 };
+    ui.app.studio.set_session_selection(session, at);
+    let paste = Action::SessionEdit(stamp, Shortcut::EditPaste);
+    ui.app.dispatch(paste, &ui.ctx);
+    let slot = &ui.manifest()["tracks"][0]["sessionSlots"][0];
+    let length = slot["lengthBeats"].as_f64().unwrap();
+    assert!((length - 3.077_508_912_651_1).abs() < 1e-9, "{length}");
+    ui.history_and_save(&before);
+}
+
 #[test]
 fn f0283_audio_menu_sends_gain_pitch_warp_and_envelope_in_one_saved_edit() {
     let (_dir, mut ui) = audio_project(|data| {

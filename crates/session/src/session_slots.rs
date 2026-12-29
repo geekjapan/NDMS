@@ -5,12 +5,10 @@
 use std::path::Path;
 
 use ndms_project::{PreparedAudio, ProjectDocument};
-use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audio_clock::{beat_at_seconds, seconds_at};
-use crate::clip_edit::{audio_geometry, check_region};
+use crate::clip_edit::{audio_geometry, played_frames};
 use crate::edit::{
     Candidate, list, object, set_number, validate_note_expression_length, validate_number,
     validate_span,
@@ -71,13 +69,14 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let content = &mut edit.manifest["tracks"][slot.track][SLOTS][index];
             set_number(content, "lengthBeats", *length_beats, 4.)?;
         }
-        ArrangementClipToSession { clip, scene } => {
-            copy_arrangement_clip(edit, edit.clip_position(*clip)?, *scene, None)?;
+        ArrangementClipToSession { clip, scene, bpm } => {
+            copy_arrangement_clip(edit, edit.clip_position(*clip)?, *scene, *bpm, None)?;
         }
         ArrangementClipToSessionAt {
             track,
             index,
             scene,
+            bpm,
             expected_length,
         } => {
             let track = edit.track_index(*track)?;
@@ -95,7 +94,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 index,
                 session: false,
             };
-            copy_arrangement_clip(edit, pos, *scene, Some(*expected_length))?;
+            copy_arrangement_clip(edit, pos, *scene, *bpm, Some(*expected_length))?;
         }
         SessionSlotToArrangement {
             track,
@@ -106,7 +105,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let clip = slot_to_clip(edit, slot, slot.track)?;
             land_on_timeline(edit, slot.track, slot.kind, clip, *start_beat)?;
         }
-        PasteClipsToSession { clips, scene } => paste_clips(edit, clips, *scene)?,
+        PasteClipsToSession { clips, scene, bpm } => paste_clips(edit, clips, *scene, *bpm)?,
         PasteClipBlock { clips } => {
             let mut landings = Vec::with_capacity(clips.len());
             for (track, start, snapshot) in clips {
@@ -208,10 +207,11 @@ pub(crate) fn add_prepared_audio(
     let slot = Slot::resolve(edit, track, scene)?;
     slot.require_kind(ClipKind::Audio)?;
     validate_number(beat, 0.0, MAX_BEAT, "invalid Session import beat")?;
-    let tempo = TempoMap::from_manifest(&edit.manifest)
+    let tempo = edit
+        .audio_clock()
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
     let info = asset.info();
-    let length = info.frames as f64 / f64::from(info.sample_rate) * tempo.bpm_at(beat) / 60.0;
+    let length = info.frames as f64 / f64::from(info.sample_rate) * tempo.clock_bpm(beat) / 60.0;
     let existing = slot.index(edit)?.map(|_| slot.existing(edit)).transpose()?;
     write_prepared_audio(edit, slot, asset, length, existing)
 }
@@ -261,10 +261,11 @@ pub(crate) fn insert_imported_audio(
     let slot = Slot::resolve(edit, track, scene)?;
     slot.require_kind(ClipKind::Audio)?;
     slot.vacant(edit)?;
-    let tempo = TempoMap::from_manifest(&edit.manifest)
+    let tempo = edit
+        .audio_clock()
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
     clip["lengthFrames"] = json!(frames);
-    let length = audio_duration(&clip, frames, sample_rate)?.beats(tempo.bpm_at(beat));
+    let length = audio_duration(&clip, frames, sample_rate)?.beats(tempo.clock_bpm(beat));
     validate_number(
         length,
         f64::MIN_POSITIVE,
@@ -487,6 +488,7 @@ fn paste_clips(
     edit: &mut Candidate<'_>,
     clips: &[(TrackId, ClipSnapshot)],
     scene: usize,
+    bpm: f64,
 ) -> Result<(), SessionError> {
     if clips.is_empty() || scene >= scene_count(&edit.manifest)? {
         return Err(SessionError::InvalidEdit("session scene does not exist"));
@@ -503,7 +505,7 @@ fn paste_clips(
         let slot = Slot::at_track(edit, track, *row)?;
         slot.require_kind(snapshot.kind())?;
         let clip = snapshot.clip_on(edit, track)?;
-        let length = clip_length(edit, &clip, slot.kind, None)?;
+        let length = clip_duration(edit, &clip, slot.kind)?.beats(bpm);
         let content = clip_to_slot(clip, slot.kind, length)?;
         if slot.index(edit)?.is_some() {
             slot.remove(edit)?;
@@ -650,6 +652,7 @@ fn copy_arrangement_clip(
     edit: &mut Candidate<'_>,
     pos: ClipPosition,
     scene: usize,
+    bpm: f64,
     expected_length: Option<f64>,
 ) -> Result<(), SessionError> {
     let target = Slot::at_track(edit, pos.track, scene)?;
@@ -676,9 +679,9 @@ fn copy_arrangement_clip(
                 return Err(missing);
             }
             let duration = SessionAudioDuration::capture(&edit.document, &clip).ok_or(missing)?;
-            duration.beats(number(&edit.manifest["transport"], "bpm", 120.)?)
+            duration.beats(bpm)
         }
-        kind => clip_length(edit, &clip, kind, None)?,
+        kind => clip_duration(edit, &clip, kind)?.beats(bpm),
     };
     let content = clip_to_slot(clip, pos.kind, length)?;
     if expected_length.is_some_and(|expected| expected != length) {
@@ -717,18 +720,20 @@ fn clip_to_slot(mut clip: Value, kind: ClipKind, length: f64) -> Result<Value, S
     Ok(slot)
 }
 
-fn clip_length(
+/// How long a clip lasts from `start` in the arrangement.
+fn timeline_length(
     edit: &Candidate<'_>,
     clip: &Value,
     kind: ClipKind,
-    start: Option<f64>,
+    start: f64,
 ) -> Result<f64, SessionError> {
-    match kind {
-        ClipKind::Midi => clip["lengthBeats"]
-            .as_f64()
-            .ok_or(SessionError::MalformedField("lengthBeats")),
-        ClipKind::Audio => audio_clip_length(edit, clip, start),
-    }
+    Ok(match clip_duration(edit, clip, kind)? {
+        SessionAudioDuration::Beats(beats) => beats,
+        SessionAudioDuration::Seconds(seconds) => {
+            let clock = edit.audio_clock()?;
+            clock.beat_at_seconds(clock.seconds_at(start) + seconds) - start
+        }
+    })
 }
 
 /// One pass of the slot as an arrangement clip for `destination`, not placed yet.
@@ -826,7 +831,7 @@ fn shared_shift(edit: &Candidate<'_>, block: &[Landing]) -> Result<f64, SessionE
         let mut next = shift;
         for (landing, taken) in block.iter().zip(&taken) {
             let start = landing.start + shift;
-            let end = start + clip_length(edit, &landing.clip, landing.kind, Some(start))?;
+            let end = start + timeline_length(edit, &landing.clip, landing.kind, start)?;
             for (_, to) in taken.iter().filter(|(from, to)| start < *to && end > *from) {
                 next = f64::max(next, to - landing.start);
             }
@@ -851,7 +856,7 @@ fn land_on_timeline(
         MAX_BEAT,
         "arrangement start beat is outside the supported range",
     )?;
-    let length = clip_length(edit, &clip, kind, Some(start))?;
+    let length = timeline_length(edit, &clip, kind, start)?;
     validate_span(start, length)?;
     if start + length > MAX_BEAT {
         return Err(SessionError::InvalidEdit(
@@ -865,23 +870,19 @@ fn land_on_timeline(
     edit.insert_clip(track, kind, clip)
 }
 
-fn audio_clip_length(
+fn clip_duration(
     edit: &Candidate<'_>,
     clip: &Value,
-    arrangement_start: Option<f64>,
-) -> Result<f64, SessionError> {
-    let geometry = audio_geometry(&edit.document, clip)?;
-    match audio_duration(clip, geometry.frames, geometry.sample_rate)? {
-        SessionAudioDuration::Beats(beats) => Ok(beats),
-        SessionAudioDuration::Seconds(seconds) => {
-            if let Some(start) = arrangement_start {
-                let clock = edit.audio_clock()?;
-                return Ok(beat_at_seconds(&clock, seconds_at(&clock, start) + seconds) - start);
-            }
-            let bpm = number(&edit.manifest["transport"], "bpm", 120.)?;
-            Ok(seconds * bpm / 60.)
-        }
+    kind: ClipKind,
+) -> Result<SessionAudioDuration, SessionError> {
+    if kind == ClipKind::Midi {
+        let beats = clip["lengthBeats"].as_f64();
+        return beats
+            .map(SessionAudioDuration::Beats)
+            .ok_or(SessionError::MalformedField("lengthBeats"));
     }
+    let geometry = audio_geometry(&edit.document, clip)?;
+    audio_duration(clip, geometry.frames, geometry.sample_rate)
 }
 
 /// The source duration of an arrangement audio clip before placing it in a Session slot.
@@ -926,21 +927,16 @@ fn audio_duration(
             .ok_or(SessionError::MalformedField("lengthFrames"))?,
         None => 0,
     };
-    check_region(offset, frames, available)?;
+    let frames = played_frames(offset, frames, available)?;
     if integer(clip, "warpEnabled", 0)? != 0 {
         return Ok(SessionAudioDuration::Beats(warped_audio_length(
             clip,
             Some(available),
         )?));
     }
-    let frames = if frames == 0 {
-        available as f64 - offset
-    } else {
-        frames as f64
-    };
     let pitch = (number(clip, "pitchSemitones", 0.)? / 12.).exp2();
     Ok(SessionAudioDuration::Seconds(
-        frames / (f64::from(sample_rate) * pitch),
+        frames as f64 / (f64::from(sample_rate) * pitch),
     ))
 }
 
@@ -974,7 +970,8 @@ pub(crate) fn warped_audio_window(
         let (last_frame, last_beat) = anchors[anchors.len() - 1];
         if first_frame < 0.
             || first_beat < 0.
-            || source_frames.is_some_and(|frames| last_frame > frames as f64)
+            // A region that starts inside a frame ends less than one past the file.
+            || source_frames.is_some_and(|frames| last_frame >= frames as f64 + 1.0)
             || !anchors
                 .windows(2)
                 .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1)

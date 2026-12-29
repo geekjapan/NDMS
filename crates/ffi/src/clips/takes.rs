@@ -244,13 +244,18 @@ pub extern "C" fn nota_track_take_delete(
 ) -> NotaResult {
     change(engine, |e| {
         let track = e.track_index(track).ok_or(INVALID)?;
+        // Sections that met keep their join without the take.
+        let joins = take_joins(e, &e.document().manifest()["tracks"][track]);
         e.edit_manifest(|manifest| {
             let row = &mut manifest["tracks"][track];
             let index = take_index(row, id).ok_or(INVALID)?;
             array_mut(row, "takes")?.remove(index);
-            for clip in array_mut(row, AUDIO)? {
+            for (clip, edges) in array_mut(row, AUDIO)?.iter_mut().zip(joins) {
                 if clip["takeId"].as_i64() == Some(i64::from(id)) {
                     clip.as_object_mut().ok_or(INVALID)?.remove("takeId");
+                }
+                if edges.persistent != 0 || !clip["joinedEdges"].is_null() {
+                    clip["joinedEdges"] = json!(edges.persistent);
                 }
             }
             Ok(())
@@ -315,7 +320,16 @@ pub extern "C" fn nota_clip_joined_edges(engine: *const NotaEngine, track: i32, 
         let Ok(a) = ClipAddress::arrangement(e, track, clip).and_then(ClipAddress::audio) else {
             return 0;
         };
-        a.get(e)["joinedEdges"].as_i64().unwrap_or(0) as i32 & 3
+        // Derived from where the clips are now, as the original settles them after every edit
+        // (settleTakeJoins, EngineTakes.cpp:137).
+        let clip = a.get(e);
+        if clip["takeId"].is_null() && clip["joinedEdges"].as_u64().unwrap_or(0) == 0 {
+            return 0;
+        }
+        let joins = take_joins(e, &e.document().manifest()["tracks"][a.track]);
+        joins
+            .get(a.index)
+            .map_or(0, |edges| i32::from(edges.persistent))
     })
 }
 
@@ -493,6 +507,7 @@ fn take_joins(engine: &Engine, row: &Value) -> Vec<TakeJoins> {
     let mut tails = Vec::new();
     for (index, clip) in clips.iter().enumerate() {
         if clip["warpEnabled"].as_i64().unwrap_or_default() != 0
+            || marked(clip) == 0 && group(clip).is_none()
             || source_sample(engine, clip).is_none()
         {
             continue;
@@ -527,6 +542,36 @@ fn take_joins(engine: &Engine, row: &Value) -> Vec<TakeJoins> {
         }
     }
     masks
+}
+
+/// Edges that no longer meet lose the join they were saved with (settleTakeJoins,
+/// EngineTakes.cpp:137), so they fade even when a later edit brings them back together.
+pub(super) fn leave_joins(e: &mut Engine, track: usize) -> Result<(), NotaResult> {
+    let marked = |clip: &Value| clip["joinedEdges"].as_u64().unwrap_or(0) as u8 & 3;
+    let row = &e.document().manifest()["tracks"][track];
+    let clips = items(&row[AUDIO]);
+    if clips.iter().all(|clip| marked(clip) == 0) {
+        return Ok(());
+    }
+    let kept: Vec<_> = clips
+        .iter()
+        .zip(take_joins(e, row))
+        .map(|(clip, edges)| marked(clip) & edges.persistent)
+        .collect();
+    if clips.iter().map(marked).eq(kept.iter().copied()) {
+        return Ok(());
+    }
+    e.edit_live_manifest(|manifest| {
+        for (clip, mask) in array_mut(&mut manifest["tracks"][track], AUDIO)?
+            .iter_mut()
+            .zip(kept)
+        {
+            if marked(clip) != mask {
+                clip["joinedEdges"] = json!(mask);
+            }
+        }
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]

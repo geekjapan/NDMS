@@ -3,9 +3,13 @@
 // Expression pad and matrix interactions follow Nota at ea4778c2.
 
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
+use ndms_instruments::LfoPlayback;
 use ndms_session::{
     Command, Stamp,
-    twin::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide},
+    twin::{
+        TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide,
+        TwinSource,
+    },
 };
 
 use super::{Card, Chain, parameters::Parameter};
@@ -18,11 +22,22 @@ mod record;
 mod sequencer;
 mod sound;
 
+pub(super) use record::{Gate, Keys};
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
-    pub reader: Option<(usize, &'a ndms_engine::InstrumentReadback)>,
+    /// Live keys for step recording.
+    pub keys: Option<Keys<'a>>,
+    pub actions: Option<&'a ndms_effects::ActionSender>,
+    pub lfos: [[LfoPlayback; 3]; 2],
 }
+
+/// The three LFOs of both parts. One that is not running has a negative phase.
+pub(super) fn lfos(read: impl Fn(usize, usize) -> Option<LfoPlayback>) -> [[LfoPlayback; 3]; 2] {
+    std::array::from_fn(|part| std::array::from_fn(|lfo| read(part, lfo).unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +60,7 @@ struct Controls<'a> {
     chain: Chain<'a>,
     params: &'a [Parameter],
     commands: &'a mut Vec<Command>,
+    source: TwinSource<'a>,
 }
 
 impl Controls<'_> {
@@ -122,7 +138,7 @@ impl Controls<'_> {
     }
 }
 
-const KIND: i32 = 18;
+pub(super) const KIND: i32 = 18;
 const EDIT_BEAT: &str = "twin-edit-beat";
 
 impl super::DeviceEditor {
@@ -148,6 +164,7 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
+    source: TwinSource<'_>,
     live: Live<'_>,
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
@@ -247,10 +264,12 @@ pub(super) fn show(
             chain,
             params,
             commands,
+            source,
         };
         ui.horizontal_wrapped(|ui| {
             controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
             controls.number(ui, &format!("{prefix}.morph"), "Morph");
+            parts::morph_strip(ui, &controls, part, live.scope);
             if !compact {
                 parts::sides(ui, &mut controls, part);
             }
@@ -270,7 +289,7 @@ pub(super) fn show(
         }
         if matches!(tab, Tab::Osc | Tab::Filter | Tab::Env | Tab::Lfo | Tab::Fx) && !compact {
             ui.push_id((tab as u8, side as u8, part as u8), |ui| {
-                sound::show(ui, &mut controls, tab, prefix, bank)
+                sound::show(ui, &mut controls, tab, (part, side), &live.lfos)
             });
         } else if tab == Tab::Voice && !compact {
             parts::voice(ui, &mut controls, key, prefix, bank, live.scope);
@@ -279,7 +298,7 @@ pub(super) fn show(
                 sequencer::show(ui, &mut controls, live, &format!("{prefix}.{bank}."))
             });
         } else if tab == Tab::Matrix && !compact {
-            match chain.session.twin_routes(chain.track, part) {
+            match chain.session.twin_routes(source, part) {
                 Ok(routes) => {
                     show_matrix(ui, stamp, side, part, &routes, |edit| controls.edit(edit));
                     sound::macros(ui, &mut controls, prefix);
@@ -290,7 +309,11 @@ pub(super) fn show(
                     );
                 }
             }
-        } else if let Some(values) = pad(ui, stamp, [x.1, y.1, z.1]) {
+        } else if let Some(values) = pad(ui, stamp, [x.1, y.1, z.1], |ui, axes| {
+            for ((index, _), value) in [x, y, z].into_iter().zip(axes) {
+                super::parameters::child_touch(ui, card, chain, index, value);
+            }
+        }) {
             let values: Vec<_> = [x, y, z]
                 .into_iter()
                 .zip(values)
@@ -351,7 +374,12 @@ struct PadDrag {
     held: bool,
 }
 
-fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
+fn pad(
+    ui: &mut Ui,
+    stamp: Stamp,
+    original: [f64; 3],
+    held: impl Fn(&Ui, [f64; 3]),
+) -> Option<[f64; 3]> {
     let width = ui.available_width().clamp(1.0, 260.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 124.0), Sense::click_and_drag());
@@ -416,6 +444,7 @@ fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
         if !down && drag.axes[2] == 0.0 {
             commit = Some(drag.axes);
         } else {
+            held(ui, drag.axes);
             Gesture::store(ui, id, stamp, drag);
             ui.ctx().request_repaint();
         }

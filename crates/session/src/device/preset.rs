@@ -40,6 +40,8 @@ pub(super) use rack::apply as apply_rack;
 pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
 
 const TAG: &str = "preset";
+/// An External MIDI instrument has no controls. Its preset only places the device.
+pub const EXTERNAL_MIDI: i32 = 19;
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("device preset is unavailable");
 const VIEW_FLAGS: u32 = ParameterInfo::EDITOR_VIEW | ParameterInfo::NO_PRESET;
 
@@ -242,6 +244,7 @@ fn controls(kind: DeviceKind, builtin: i32) -> Option<Vec<Control>> {
                 })
                 .collect()
         }
+        DeviceKind::Instrument if builtin == EXTERNAL_MIDI => Vec::new(),
         DeviceKind::Instrument => {
             if builtin != 1 && ndms_instruments::parameter_values(builtin, None).is_err() {
                 return None;
@@ -286,6 +289,9 @@ impl PresetPatch {
 
     pub fn instrument_track_name(&self) -> Option<&'static str> {
         (self.kind == DeviceKind::Instrument).then_some(())?;
+        if self.builtin_kind == EXTERNAL_MIDI {
+            return Some(TrackKind::DEFAULT_INSTRUMENT_NAME);
+        }
         ndms_instruments::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == self.builtin_kind)
@@ -344,16 +350,87 @@ impl PresetPatch {
     pub fn factory(
         kind: DeviceKind,
         builtin_kind: i32,
-        named: &std::collections::BTreeMap<String, f32>,
+        named: &BTreeMap<String, f32>,
         reset: bool,
     ) -> Option<Self> {
         let controls = controls(kind, builtin_kind)?;
         if controls.is_empty() {
             return None;
         }
+        let (patch, matched) = Self::named(kind, builtin_kind, &controls, named, reset);
+        (matched || named.is_empty()).then_some(patch)
+    }
+
+    /// Read the controls of a preset file (PresetService.cs:299-441, 593-603 and 846-857).
+    /// `None` in the result means that the device keeps its value.
+    pub fn from_file(
+        kind: DeviceKind,
+        builtin_kind: i32,
+        named: &BTreeMap<String, f32>,
+        positional: &[f32],
+    ) -> Option<Self> {
+        let controls = controls(kind, builtin_kind)?;
+        if kind == DeviceKind::Instrument || !named.is_empty() {
+            let (mut patch, _) = Self::named(kind, builtin_kind, &controls, named, true);
+            if kind == DeviceKind::Midi {
+                patch.convert_legacy_midi(named);
+            }
+            return Some(patch);
+        }
+        let mut patch = Self::controls_only(kind, builtin_kind, vec![None; controls.len()]);
+        if kind == DeviceKind::Audio {
+            for (index, (slot, control)) in patch.values.iter_mut().zip(&controls).enumerate() {
+                let name = control.name.as_ref();
+                *slot = if !control.editable {
+                    None
+                } else if builtin_kind == 16 && index == 10 && positional.len() <= 10 {
+                    Some(0.)
+                } else if let Some(value) = positional.get(index) {
+                    Some(value.clamp(control.minimum, control.maximum))
+                } else {
+                    (builtin_kind == 27
+                        && matches!(
+                            name,
+                            "Mute low" | "Mute high" | "Pre" | "Post" | "Pre enabled"
+                        ))
+                    .then_some(control.default)
+                };
+            }
+        }
+        Some(patch)
+    }
+
+    /// Chord, Length and Velocity presets from before their current controls.
+    fn convert_legacy_midi(&mut self, named: &BTreeMap<String, f32>) {
+        let read = |values: &[Option<f32>], index: usize| values[index].unwrap_or_default();
+        let values = &mut self.values;
+        let missing = |name: &str| !named.contains_key(name);
+        if self.builtin_kind == 1 && missing("On 1") && values.len() >= 22 {
+            for voice in 0..6 {
+                let on = read(values, voice).abs() >= 0.5;
+                values[16 + voice] = Some(f32::from(on));
+            }
+        }
+        if self.builtin_kind == 3 && !missing("Rate") && missing("Division") && values.len() >= 12 {
+            let rate = read(values, 0).round_ties_even().clamp(0., 3.) as usize;
+            values[11] = Some([1., 2., 6., 3.][rate]);
+            values[7] = Some(-read(values, 7));
+        }
+        if self.builtin_kind == 4 && missing("Random On") && values.len() >= 8 {
+            values[7] = Some(f32::from(read(values, 3) > 0.));
+        }
+    }
+
+    fn named(
+        kind: DeviceKind,
+        builtin_kind: i32,
+        controls: &[Control],
+        named: &BTreeMap<String, f32>,
+        reset: bool,
+    ) -> (Self, bool) {
         let mut values = Vec::with_capacity(controls.len());
         let mut matched = false;
-        for control in &controls {
+        for control in controls {
             let name = control.name.as_ref();
             let lookup = if kind == DeviceKind::Audio
                 && builtin_kind == 22
@@ -401,7 +478,7 @@ impl PresetPatch {
             };
             values.push(value);
         }
-        (matched || named.is_empty()).then_some(Self::controls_only(kind, builtin_kind, values))
+        (Self::controls_only(kind, builtin_kind, values), matched)
     }
 }
 
@@ -412,6 +489,7 @@ fn current_values(
     builtin: i32,
 ) -> Result<Vec<f32>, SessionError> {
     match kind {
+        DeviceKind::Instrument if builtin == EXTERNAL_MIDI => Ok(Vec::new()),
         DeviceKind::Instrument if builtin == 1 && node["state"].is_null() => Ok(
             ndms_instruments::sampler_parameter_values(&node["sampler"])?,
         ),
@@ -462,8 +540,7 @@ fn read_node(
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
     let builtin = code(device, kind)?;
     if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=18))
-        || (kind == DeviceKind::Audio
-            && (builtin == 15 || !device["state"].is_null() && !effect::has_state(kind, builtin)))
+        || (kind == DeviceKind::Audio && builtin == 15)
     {
         return Err(UNSUPPORTED);
     }
@@ -578,6 +655,11 @@ impl PresetPatch {
         }
     }
 
+    /// A device of this kind can take the preset.
+    pub fn is_valid(&self) -> bool {
+        self.validate().is_ok()
+    }
+
     fn validate(&self) -> Result<(), SessionError> {
         let controls = controls(self.kind, self.builtin_kind).ok_or(UNSUPPORTED)?;
         if self.twin_patterns.is_some()
@@ -636,9 +718,8 @@ pub(super) fn apply_master(
         }
     }
     row["params"] = json!(values);
-    let state = effect::stored(builtin, &patch.effect_state);
-    if !state.is_empty() {
-        row["state"] = json!(edit.stage_tracked_state(state)?);
+    if effect::is_kept(patch.kind, builtin) && !patch.effect_state.is_empty() {
+        row["state"] = json!(edit.stage_tracked_state(&patch.effect_state)?);
     }
     row[TAG] = json!(PresetTag::new(tag.0.clone(), tag.1.clone(), values));
     Ok(())
@@ -741,7 +822,11 @@ pub(super) fn apply(
             .zip(&patch.values)
             .flat_map(|(before, value)| value.unwrap_or(before).to_le_bytes())
             .collect();
-        edited.extend(tables.bytes());
+        edited.extend(tables.for_device(
+            &edit.document,
+            get(edit, pos),
+            original.as_deref().unwrap_or_default(),
+        )?);
         ndms_instruments::aurora_authoring::store_track_state(
             edit.document.to_mut(),
             &mut edit.manifest["tracks"][track]["instrument"],
@@ -755,7 +840,7 @@ pub(super) fn apply(
         if let Some(bytes) = program.edited_state() {
             set_native_state(edit, pos, bytes)?;
         }
-    } else if kind == DeviceKind::Instrument && builtin != 1 {
+    } else if kind == DeviceKind::Instrument && !matches!(builtin, 1 | EXTERNAL_MIDI) {
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(builtin, original.as_deref())?;
         let legacy = if builtin == 10 {
@@ -795,7 +880,8 @@ pub(super) fn apply(
                 set_parameter(edit, pos, index, f64::from(*value))?;
             }
         }
-        if effect::has_state(kind, builtin) {
+        // A preset without band text clears it.
+        if effect::is_kept(kind, builtin) {
             effect::apply(edit, pos, &patch.effect_state)?;
         }
     }
