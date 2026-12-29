@@ -766,6 +766,14 @@ impl InstrumentRack {
         self.branches.iter().any(|branch| branch.midi.is_some())
     }
 
+    pub fn midi_set_sample_phase(&mut self, phase: f64) {
+        for branch in &mut self.branches {
+            if let Some(midi) = &mut branch.midi {
+                midi.set_sample_phase(phase);
+            }
+        }
+    }
+
     pub fn midi_time_jump(&mut self, beats: f64) {
         for branch in &mut self.branches {
             if let Some(midi) = &mut branch.midi {

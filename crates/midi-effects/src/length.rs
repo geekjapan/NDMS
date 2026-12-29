@@ -208,7 +208,8 @@ impl Length {
         let mut index = 0;
         while index < self.sounding.len() {
             if let Some(off) = self.sounding[index].off
-                && (off < beat || (inclusive && off == beat))
+                && (block.sample(off) < block.sample(beat)
+                    || (inclusive && block.sample(off) == block.sample(beat)))
             {
                 let sound = self.sounding.swap_remove(index);
                 out.push(sound.note.off(block.offset(off), 0.0));
@@ -244,7 +245,10 @@ impl Length {
     fn length(&mut self, p: &[f32], note: Note, held: f64, mode: i32, block: Block) -> f64 {
         let mut len = match mode {
             2 => held * (f64::from(p[4].clamp(1.0, 200.0)) / 100.0),
-            1 => f64::from(p[3].clamp(1.0, 2000.0)) / 1000.0 * block.sample_rate / block.spb,
+            1 => {
+                f64::from(p[3].clamp(1.0, 2000.0)) / 1000.0 * block.sample_rate
+                    / block.spb_at(block.beat_at(note.offset))
+            }
             _ => {
                 DIVISIONS[(p[11].round() as i32).clamp(0, 7) as usize]
                     * f64::from(p[1].clamp(0.05, 2.0))

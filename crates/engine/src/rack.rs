@@ -874,6 +874,16 @@ impl TrackMidi {
             .all(|stage| !matches!(stage, MidiStage::Custom(..)))
     }
 
+    pub(crate) fn set_sample_phase(&mut self, phase: f64) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(_, chain) => chain.set_sample_phase(phase),
+                MidiStage::Rack(_, rack) => rack.set_sample_phase(phase),
+                MidiStage::Custom(..) => {}
+            }
+        }
+    }
+
     pub(crate) fn time_jump(&mut self, beats: f64) {
         for stage in &mut self.stages {
             match stage {

@@ -1727,6 +1727,14 @@ impl Renderer {
         self.tempo.set_sample_phase(phase);
         self.mixer.set_sample_phase(phase);
         self.effects.set_sample_phase(phase);
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.set_sample_phase(phase);
+                if let rack::TrackInstrument::Rack(rack, _) = &mut source.instrument {
+                    rack.midi_set_sample_phase(phase);
+                }
+            }
+        }
         if let Some(window) = &self.loop_window {
             self.loop_armed = self.position < window.end_frame(phase);
         }

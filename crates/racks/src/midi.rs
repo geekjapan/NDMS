@@ -321,6 +321,12 @@ impl MidiRack {
         }
     }
 
+    pub fn set_sample_phase(&mut self, phase: f64) {
+        for branch in &mut self.branches {
+            branch.effects.set_sample_phase(phase);
+        }
+    }
+
     pub fn time_jump(&mut self, delta_beats: f64) {
         for branch in &mut self.branches {
             branch.effects.time_jump(delta_beats);

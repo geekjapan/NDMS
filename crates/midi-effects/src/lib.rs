@@ -165,7 +165,9 @@ impl Output<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Block {
+struct Block<'a> {
+    tempo: &'a TempoMap,
+    frame: u64,
     clock: u64,
     frames: u32,
     beat: f64,
@@ -173,19 +175,30 @@ struct Block {
     sample_rate: f64,
 }
 
-impl Block {
+impl Block<'_> {
     fn end(self) -> u64 {
         self.clock.saturating_add(u64::from(self.frames))
     }
 
     fn beat_at(self, offset: u32) -> f64 {
-        self.beat + f64::from(offset) / self.spb
+        self.tempo.frame_to_beat(
+            self.frame.saturating_add(u64::from(offset)),
+            self.sample_rate,
+        )
+    }
+
+    fn sample(self, beat: f64) -> i64 {
+        (self.tempo.sample_at(beat, self.sample_rate) + 0.5).floor() as i64
     }
 
     fn offset(self, beat: f64) -> u32 {
-        ((beat - self.beat) * self.spb + 0.5)
-            .floor()
-            .clamp(0.0, f64::from(self.frames - 1)) as u32
+        self.sample(beat)
+            .saturating_sub(self.frame as i64)
+            .clamp(0, i64::from(self.frames - 1)) as u32
+    }
+
+    fn spb_at(self, beat: f64) -> f64 {
+        self.sample_rate * 60. / self.tempo.bpm_at(beat)
     }
 
     fn frame_offset(self, frame: u64) -> u32 {
@@ -422,20 +435,6 @@ impl MidiChain {
         if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
             return Err(MidiEffectError::Field("sample rate"));
         }
-        if tempo.has_tempo_lane()
-            && devices.iter().any(|device| {
-                matches!(
-                    device.settings.kind,
-                    MidiEffectKind::Arpeggiator
-                        | MidiEffectKind::NoteLength
-                        | MidiEffectKind::Random
-                )
-            })
-        {
-            return Err(MidiEffectError::Unsupported(
-                "tempo lanes for time-dependent MIDI effects",
-            ));
-        }
         let capacity = if devices.is_empty() {
             0
         } else {
@@ -475,7 +474,16 @@ impl MidiChain {
             return None;
         }
         let rate = self.sample_rate;
-        let spb = rate * 60.0 / self.tempo.bpm_at(0.0);
+        // A duration converted at the fastest tempo may finish at the slowest.
+        let mut shortest = f64::INFINITY;
+        let mut longest: f64 = 0.;
+        for beat in self.tempo.change_beats() {
+            for bpm in [self.tempo.bpm_at(beat), self.tempo.bpm_before(beat)] {
+                let spb = rate * 60. / bpm;
+                shortest = shortest.min(spb);
+                longest = longest.max(spb);
+            }
+        }
         for (slot, device) in self.devices.iter().enumerate() {
             if device.settings.bypassed {
                 continue;
@@ -483,15 +491,16 @@ impl MidiChain {
             let range = |index| bounds(slot, index).unwrap_or([device.settings.params[index]; 2]);
             let extra = match device.settings.kind {
                 MidiEffectKind::Arpeggiator => {
-                    let (extra, length) = arp::tail_beats(range, rate, spb)?;
+                    let (extra, length) = arp::tail_beats(range, rate, shortest)?;
                     tail.note_beats = length;
-                    extra * spb
+                    extra * longest
                 }
                 MidiEffectKind::Chord => f64::from(range(6)[1].clamp(0.0, 200.0)) * 0.006 * rate,
                 MidiEffectKind::NoteLength => {
-                    let (extra, length) = length::tail_beats(range, tail.note_beats, rate, spb);
+                    let (extra, length) =
+                        length::tail_beats(range, tail.note_beats, rate, shortest);
                     tail.note_beats = length;
-                    extra * spb
+                    extra * longest
                 }
                 MidiEffectKind::Random if range(0)[1] > 0.0 => {
                     f64::from(range(3)[1].clamp(0.0, 1.0)) * 0.1 * rate
@@ -679,6 +688,10 @@ impl MidiChain {
         }
     }
 
+    pub fn set_sample_phase(&mut self, phase: f64) {
+        self.tempo.set_sample_phase(phase);
+    }
+
     /// A transport loop wrap shifts beat-clock state but preserves the pending real-time events.
     pub fn time_jump(&mut self, delta_beats: f64) {
         if delta_beats.is_finite() {
@@ -830,11 +843,11 @@ impl MidiChain {
         emit: &mut impl FnMut(MidiEvent, bool),
         pulse: &mut impl FnMut(usize),
     ) -> usize {
-        let beat = self.tempo.frame_to_beat(
-            start_frame.saturating_add(u64::from(origin)),
-            self.sample_rate,
-        );
+        let frame = start_frame.saturating_add(u64::from(origin));
+        let beat = self.tempo.frame_to_beat(frame, self.sample_rate);
         let block = Block {
+            tempo: &self.tempo,
+            frame,
             clock: self.clock,
             frames,
             beat,

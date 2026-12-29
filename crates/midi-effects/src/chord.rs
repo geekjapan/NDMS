@@ -161,7 +161,8 @@ impl Chord {
             for (index, &(pitch, velocity)) in pitches.iter().enumerate() {
                 let delay = strum * index as f64;
                 let duration = if note.duration > 0.0 {
-                    (note.duration - (delay / block.spb) as f32).max(1.0 / 256.0)
+                    (note.duration - (delay / block.spb_at(block.beat_at(note.offset))) as f32)
+                        .max(1.0 / 256.0)
                 } else {
                     0.0
                 };
