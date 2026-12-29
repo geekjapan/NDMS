@@ -57,7 +57,7 @@ fn normalized(event: MidiEventKind) -> Option<(u8, f64)> {
         {
             (controller, f64::from(value) / 127.0)
         }
-        MidiEventKind::PitchBend { value } => (128, (f64::from(value) - 8192.0) / 8192.0),
+        MidiEventKind::PitchBend { value } => (128, f64::from(ndms_midi::normalized_wheel(value))),
         MidiEventKind::ChannelPressure { value } => (129, f64::from(value) / 127.0),
         _ => return None,
     })

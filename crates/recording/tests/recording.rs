@@ -2607,3 +2607,42 @@ fn a_journal_with_seven_bit_velocities_remains_recoverable() {
         ndms_midi::normalized_velocity(100)
     );
 }
+
+#[test]
+fn a_physical_wheel_reaches_both_ends_of_its_recorded_range() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Instrument]);
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let bend = |frame, value| midi(frame, 0, MidiEventKind::PitchBend { value });
+    let events = [
+        midi(0, 0, on(1, 60)),
+        bend(6_000, 16_383),
+        bend(12_000, 4096),
+        bend(18_000, 8192),
+        bend(24_000, 0),
+        midi(30_000, 0, off(1, 60)),
+    ];
+    assert_eq!(stream.midi.push(7, 0, &events), events.len());
+    let saved = recorder
+        .finish(30_000)
+        .unwrap()
+        .commit(&source, source.stamp(), &scratch.path().join("bend.nota"))
+        .unwrap();
+    let lane = &saved.manifest()["tracks"][0]["midiClips"][0]["controllers"][0];
+    assert_eq!(lane["ctl"], 128);
+    for (beat, value) in [
+        (0.25, 1.0),
+        (0.5, -4096.0 / 8191.0),
+        (0.75, 0.0),
+        (1.0, -1.0),
+    ] {
+        let recorded = ndms_recording::controller_value_at(lane, beat).unwrap();
+        assert_eq!(recorded as f32, value as f32, "beat {beat}");
+    }
+}

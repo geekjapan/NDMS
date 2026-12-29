@@ -398,7 +398,7 @@ impl Expression {
 }
 
 pub fn wheel(value: u16) -> f32 {
-    ((f32::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0)
+    ndms_midi::normalized_wheel(value)
 }
 
 pub fn velocity(value: u8) -> f32 {

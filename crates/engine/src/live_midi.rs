@@ -698,7 +698,7 @@ impl LiveMidi {
                     (controller, f32::from(value) / 127.0)
                 }
                 MidiEventKind::ChannelPressure { value } => (129, f32::from(value) / 127.0),
-                MidiEventKind::PitchBend { value } => (128, (f32::from(value) - 8192.0) / 8192.0),
+                MidiEventKind::PitchBend { value } => (128, ndms_midi::normalized_wheel(value)),
                 MidiEventKind::AllNotesOff => {
                     for controller in [64, 65, 66, 67, 68, 69, 128] {
                         let slot = &self.receipts.values[track][controller];

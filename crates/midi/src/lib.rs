@@ -79,6 +79,11 @@ pub const fn normalized_velocity(velocity: u8) -> f32 {
     velocity as f32 / 127.0
 }
 
+/// Converts a 14-bit wheel position to its bipolar value. Both ends of the wheel reach 1.
+pub fn normalized_wheel(value: u16) -> f32 {
+    ((f32::from(value) - 8192.0) / 8191.0).clamp(-1.0, 1.0)
+}
+
 /// Converts a normalized velocity to its nearest MIDI wire byte.
 pub fn velocity_byte(velocity: f32) -> u8 {
     (velocity.clamp(0.0, 1.0) * 127.0).round() as u8
