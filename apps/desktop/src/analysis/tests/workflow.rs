@@ -442,7 +442,7 @@ fn cancel_stem_separation_preserves_source_and_previous_export() {
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("private_source.wav");
     let destination = scratch.path().join("existing_stems.nota");
-    tone(&source, 440.0, 7.0);
+    tone(&source, 440.0, 32.0);
     let source_before = fs::read(&source).unwrap();
 
     let mut ui = Panel::new();

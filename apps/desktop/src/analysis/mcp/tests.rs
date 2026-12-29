@@ -8,7 +8,6 @@ use ndms_project::ProjectDocument;
 use ndms_session::Command;
 use serde_json::{Value, json};
 
-use super::jobs::Output;
 use super::*;
 use crate::analysis::tests::{mcp_request_at, tone};
 
@@ -380,31 +379,23 @@ impl AnalysisPanel {
     }
 }
 
-pub(in crate::analysis) fn synthetic_output(model: Model, audio: &Audio) -> Output {
-    match model {
-        Model::HtDemucs => {
-            Output::Stems(crate::analysis::clip_stems::tests::synthetic_stems(audio))
-        }
-        Model::BasicPitch => {
-            let notes = if audio.frames.iter().any(|frame| frame[0] != 0.) {
-                vec![
-                    Note {
-                        start_seconds: 0.,
-                        end_seconds: 0.15,
-                        midi: 69,
-                        amplitude: 0.8,
-                    },
-                    Note {
-                        start_seconds: 0.04,
-                        end_seconds: 0.15,
-                        midi: 72,
-                        amplitude: 0.4,
-                    },
-                ]
-            } else {
-                Vec::new()
-            };
-            Output::Midi(notes)
-        }
+pub(in crate::analysis) fn synthetic_notes(audio: &Audio) -> Vec<Note> {
+    if audio.frames.iter().any(|frame| frame[0] != 0.) {
+        vec![
+            Note {
+                start_seconds: 0.,
+                end_seconds: 0.15,
+                midi: 69,
+                amplitude: 0.8,
+            },
+            Note {
+                start_seconds: 0.04,
+                end_seconds: 0.15,
+                midi: 72,
+                amplitude: 0.4,
+            },
+        ]
+    } else {
+        Vec::new()
     }
 }

@@ -324,7 +324,11 @@ impl AnalysisPanel {
                 ui.label(file_label(source));
             }
         });
-        ui.label(format!("WAV, FLAC or MP3, up to {MAX_SECONDS} seconds."));
+        if self.operation == Operation::Separation {
+            ui.label("WAV, FLAC or MP3, from 0.1 seconds to 10 minutes.");
+        } else {
+            ui.label(format!("WAV, FLAC or MP3, up to {MAX_SECONDS} seconds."));
+        }
         if self.operation == Operation::Similarity {
             ui.horizontal(|ui| {
                 if ui.button("Choose candidate samples…").clicked() {

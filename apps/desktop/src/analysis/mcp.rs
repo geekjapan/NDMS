@@ -280,10 +280,7 @@ fn transcribe_clip(
     #[cfg(test)]
     if folder == Path::new(tests::SCRIPT_FIXTURE) {
         let input = read_clip_frames(reader, range, job)?;
-        let jobs::Output::Midi(notes) = tests::synthetic_output(Model::BasicPitch, &input) else {
-            unreachable!()
-        };
-        return Ok(notes);
+        return Ok(tests::synthetic_notes(&input));
     }
     let mut model = jobs::open_model(Model::BasicPitch, folder, job)?;
     Ok(ndms_analysis::transcribe_wav(

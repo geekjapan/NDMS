@@ -14,6 +14,21 @@ use super::{
     mcp::{ClipError, open_clip_audio},
 };
 
+pub(super) const MAX_STEM_SECONDS: u64 = 600;
+
+pub(super) fn separate_region(
+    reader: &mut WavReader,
+    range: Range<usize>,
+    folder: &Path,
+    job: &mut Job<'_>,
+) -> Result<[StreamedAudio; 4], AnalysisError> {
+    let mut session = open_model(Model::HtDemucs, folder, job)?;
+    separate_wav(reader, range, &mut session, job).map_err(|error| match error {
+        OutputError::Analysis(error) => error,
+        _ => AnalysisError::Audio("could not stage the separated stem audio"),
+    })
+}
+
 pub(super) fn separate_clip(
     source: AudioClipAnalysis,
     folder: &Path,
@@ -26,11 +41,7 @@ pub(super) fn separate_clip(
         });
     }
     process_region(source, job, |reader, range, job| {
-        let mut session = open_model(Model::HtDemucs, folder, job)?;
-        separate_wav(reader, range, &mut session, job).map_err(|error| match error {
-            OutputError::Analysis(error) => error.into(),
-            _ => AnalysisError::Audio("could not stage the separated stem audio").into(),
-        })
+        separate_region(reader, range, folder, job).map_err(Into::into)
     })
 }
 
@@ -71,7 +82,7 @@ fn process_region(
         // Give the model context while keeping the input in original source order.
         start.saturating_sub(rate)..end.saturating_add(rate).min(frames)
     };
-    if range.len() > 600 * rate {
+    if range.len() > MAX_STEM_SECONDS as usize * rate {
         return Err(ClipError::InvalidInput(
             "split the clip so the audio including context is at most 10 minutes long",
         ));
