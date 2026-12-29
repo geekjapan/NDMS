@@ -104,7 +104,7 @@ pub(crate) enum Accent {
 }
 
 impl Accent {
-    pub(crate) const OPTIONS: [(Self, &'static str); 8] = [
+    pub(crate) const PRESETS: [(Self, &'static str); 7] = [
         (Self::Orange, "Orange"),
         (Self::Lime, "Lime"),
         (Self::Aqua, "Aqua"),
@@ -112,7 +112,6 @@ impl Accent {
         (Self::Violet, "Violet"),
         (Self::Magenta, "Magenta"),
         (Self::Pink, "Pink"),
-        (Self::Custom, "Custom colour"),
     ];
 
     pub(super) fn override_color(self, custom: [u8; 3]) -> Option<Color32> {
@@ -161,6 +160,7 @@ pub(crate) struct Appearance {
     pub(crate) light: Palette,
     pub(crate) accent: Accent,
     pub(crate) custom_accent: [u8; 3],
+    pub(crate) has_custom_accent: bool,
     pub(crate) clip_style: ClipStyle,
     pub(crate) waveform_style: WaveformStyle,
     pub(crate) scale: u16,
@@ -171,10 +171,11 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             color_mode: ColorMode::Dark,
-            dark: None,
+            dark: Some(Palette::StudioDark),
             light: Palette::StudioLight,
             accent: Accent::Orange,
             custom_accent: [169, 141, 245],
+            has_custom_accent: false,
             clip_style: ClipStyle::FollowLook,
             waveform_style: WaveformStyle::Smooth,
             scale: 100,
@@ -185,11 +186,14 @@ impl Default for Appearance {
 
 impl Appearance {
     pub(crate) fn normalize(&mut self) {
-        if self.dark.is_some_and(Palette::is_light) {
-            self.dark = None;
+        if self.dark.is_none_or(Palette::is_light) {
+            self.dark = Some(Palette::StudioDark);
         }
         if !self.light.is_light() {
             self.light = Palette::StudioLight;
+        }
+        if self.accent == Accent::Custom || self.custom_accent != Self::default().custom_accent {
+            self.has_custom_accent = true;
         }
         if !SCALES.contains(&self.scale) {
             self.scale = 100;

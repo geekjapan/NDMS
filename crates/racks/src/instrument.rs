@@ -73,6 +73,7 @@ enum MacroTarget {
     Audio(usize, usize, u32),
     Midi(usize, usize, usize, f32, f32),
     Leaf(usize, usize),
+    Hosted(usize, u32),
     Drum(usize, usize),
 }
 
@@ -88,7 +89,13 @@ fn macro_target(
         (-2, 1) => Some(MacroTarget::Pan(chain)),
         (-2, 2) if branch.pad.is_some() => Some(MacroTarget::Tune(chain)),
         (-2, 3) if branch.pad.is_some() => Some(MacroTarget::Decay(chain)),
-        (-1, parameter) if parameter >= 0 => match branch.source.as_ref()? {
+        (-1, parameter) if parameter >= 0 => match branch.source.as_mut()? {
+            Source::Hosted(host) => {
+                let parameter = parameter as u32;
+                host.bind_macro_parameter(parameter).then_some(())?;
+                host.set_macro_parameter(parameter, mapping.value(initial));
+                Some(MacroTarget::Hosted(chain, parameter))
+            }
             Source::Instrument(_) => Some(MacroTarget::Leaf(chain, parameter as usize)),
             Source::Drum(rack) if rack.supports_macro(parameter as usize) => {
                 Some(MacroTarget::Drum(chain, parameter as usize))
@@ -116,6 +123,8 @@ fn macro_target(
             if let AudioChild::Hosted(host) = effect {
                 host.bind_macro_parameter(parameter).then_some(())?;
                 host.set_macro_parameter(parameter, mapping.value(initial));
+            } else if let AudioChild::Custom(custom) = effect {
+                custom.set_parameter(parameter, mapping.value(initial));
             } else if !effect.supports_parameter(parameter) {
                 return None;
             }
@@ -145,7 +154,7 @@ impl Branch {
             && !self
                 .effects
                 .iter()
-                .any(|effect| matches!(effect, AudioChild::Hosted(_)))
+                .any(|effect| matches!(effect, AudioChild::Hosted(_) | AudioChild::Custom(_)))
     }
 
     fn update_gains(&mut self) {
@@ -154,6 +163,13 @@ impl Branch {
             self.gain * (1.0 + self.pan.min(0.0)),
         ];
     }
+}
+
+/// MIDI effects can change durations while preserving per-note expression routes.
+#[derive(Clone, Copy, Default)]
+pub struct NoteTimelines<'a> {
+    pub expression: Option<&'a MidiTimeline>,
+    pub lengths: Option<&'a MidiTimeline>,
 }
 
 pub struct InstrumentRack {
@@ -335,6 +351,9 @@ impl InstrumentRack {
                     (AudioChild::Effect(next), AudioChild::Effect(old)) => {
                         next.continue_observed_runtime_from(old)
                     }
+                    (AudioChild::Custom(next), AudioChild::Custom(old)) if hosted => {
+                        std::mem::swap(next, old)
+                    }
                     (AudioChild::Hosted(next), AudioChild::Hosted(old)) if hosted => {
                         next.continue_from(old.as_mut())
                     }
@@ -366,6 +385,13 @@ impl InstrumentRack {
 
     pub fn grouped_midi_chain_mut(&mut self) -> Option<&mut MidiChain> {
         self.branches.first_mut()?.midi.as_mut()
+    }
+
+    pub fn custom_faulted(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            branch.effects.iter().any(AudioChild::custom_faulted)
+                || matches!(&branch.source, Some(Source::Drum(rack)) if rack.custom_faulted())
+        })
     }
 
     pub fn is_builtin(&self) -> bool {
@@ -515,7 +541,7 @@ impl InstrumentRack {
             track.map(|track| (track, None)),
             &mut hosts,
         )?;
-        if !hosts.effects.is_empty() || !hosts.instruments.is_empty() {
+        if !hosts.custom.is_empty() || !hosts.effects.is_empty() || !hosts.instruments.is_empty() {
             return Err(RackError::Invalid("unused hosted rack binding"));
         }
         Ok(rack)
@@ -635,7 +661,7 @@ impl InstrumentRack {
                     AudioChild::prepare_hosted(
                         child,
                         spec,
-                        &mut hosts.effects,
+                        hosts,
                         HostedEffectAddress {
                             drum: address.and_then(|address| address.drum),
                             chain: index,
@@ -1010,6 +1036,11 @@ impl InstrumentRack {
                         effect.set_parameter(parameter, value);
                     }
                 }
+                MacroTarget::Hosted(chain, index) => {
+                    if let Some(Source::Hosted(host)) = &mut self.branches[chain].source {
+                        host.set_macro_parameter(index, value);
+                    }
+                }
                 MacroTarget::Leaf(chain, index) => {
                     if let Some(Source::Instrument(leaf)) = &mut self.branches[chain].source {
                         leaf.set_automated_parameter(index, value);
@@ -1093,6 +1124,22 @@ impl InstrumentRack {
         output: &mut [Frame],
         (events, timeline): (&[MidiEvent], Option<&MidiTimeline>),
         context: ProcessContext<'a>,
+        sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
+        admit: impl Fn(usize, &MidiEvent) -> bool,
+        pool: Option<&ThreadPool>,
+    ) {
+        let sources = NoteTimelines {
+            expression: timeline,
+            lengths: timeline,
+        };
+        self.process_with_routes(output, (events, sources), context, sidechain, admit, pool);
+    }
+
+    pub fn process_with_routes<'a>(
+        &mut self,
+        output: &mut [Frame],
+        (events, timeline): (&[MidiEvent], NoteTimelines<'_>),
+        context: ProcessContext<'a>,
         mut sidechain: impl FnMut(&[(usize, usize)]) -> Option<Sidechain<'a>>,
         admit: impl Fn(usize, &MidiEvent) -> bool,
         pool: Option<&ThreadPool>,
@@ -1162,7 +1209,7 @@ impl InstrumentRack {
     fn block<'a>(
         &mut self,
         output: &mut [Frame],
-        (events, timeline): (&[MidiEvent], Option<&MidiTimeline>),
+        (events, timeline): (&[MidiEvent], NoteTimelines<'_>),
         context: ProcessContext<'a>,
         sidechain: &mut SidechainResolver<'a, '_>,
         admit: &dyn Fn(usize, &MidiEvent) -> bool,
@@ -1197,7 +1244,7 @@ impl InstrumentRack {
                 .map_or(0, |pad| pad.group)
         });
         let routing = BlockRouting {
-            timeline,
+            timeline: timeline.lengths,
             events,
             plain_events,
             pads: &self.pad_groups,
@@ -1208,6 +1255,7 @@ impl InstrumentRack {
         };
         let dsp = BlockDsp {
             context,
+            timeline: timeline.expression,
             samples_per_beat: spb,
             readback: self.readback.as_ref(),
         };
@@ -1343,6 +1391,7 @@ impl BlockRouting<'_> {
 #[derive(Clone, Copy)]
 struct BlockDsp<'audio, 'rack> {
     context: ProcessContext<'audio>,
+    timeline: Option<&'rack MidiTimeline>,
     samples_per_beat: f64,
     readback: Option<&'rack RackReadback>,
 }
@@ -1395,14 +1444,27 @@ impl Branch {
                 }
             }
             Some(Source::Drum(nested)) => {
-                nested.process_with_sidechains(scratch, events, context, |path| match path {
-                    &[pad] => sidechain(&[(index, 0), pad]),
-                    _ => None,
-                });
+                nested.process_with_routes(
+                    scratch,
+                    (
+                        events,
+                        NoteTimelines {
+                            expression: dsp.timeline,
+                            lengths: None,
+                        },
+                    ),
+                    context,
+                    |path| match path {
+                        &[pad] => sidechain(&[(index, 0), pad]),
+                        _ => None,
+                    },
+                    |_, _| true,
+                    None,
+                );
             }
             Some(Source::Hosted(host)) => {
                 scratch.fill([0.0; 2]);
-                host.process(scratch, events, context);
+                host.process_with_routes(scratch, events, context, dsp.timeline);
             }
             None => return,
         }
@@ -1613,6 +1675,17 @@ fn route_pad(
             {
                 event.kind
             }
+            MidiEventKind::Expression {
+                note_id,
+                pitch,
+                dimension,
+                value,
+            } if hosted && pitch == pad.trigger => MidiEventKind::Expression {
+                note_id,
+                pitch: tuned(pitch),
+                dimension,
+                value,
+            },
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,

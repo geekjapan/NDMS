@@ -216,6 +216,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     }
     let mut state = state.borrow_mut();
     if let Some(reason) = state.rejected {
+        if state.local_run
+            && state.project.patch_diagnostics
+            && let Err(Failure::Source(mut diagnostic)) = result
+            && diagnostic.message == reason
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+            return Err(Failure::Source(diagnostic));
+        }
         return Err(reason.into());
     }
     if (state.history.is_some() || state.transport_action.is_some())
@@ -265,7 +273,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if state.project.can_annotate_versions && !state.edits.is_empty() {
         return Err("a version request must be the only edit in a run".into());
     }
-    let result = result?;
+    let result = result.map_err(|mut failure| {
+        if state.local_run
+            && let Failure::Source(diagnostic) = &mut failure
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+        }
+        failure
+    })?;
     let result = if state.theme_action.is_some() || state.host_request.is_some() {
         serde_json::Value::Null
     } else {
@@ -1716,18 +1731,24 @@ fn install_bridge<'js>(
             let params = value
                 .into_object()
                 .and_then(|item| item.get::<_, rquickjs::Object>("params").ok());
-            declaration.first_numeric = params
+            declaration.parameter_order = params
                 .into_iter()
                 .flat_map(|params| params.keys::<String>())
                 .filter_map(Result::ok)
+                .filter(|name| declaration.params.contains_key(name))
+                .collect();
+            declaration.first_numeric = declaration
+                .parameter_order
+                .iter()
                 .find(|name| {
-                    declaration.params.get(name).is_some_and(|param| {
+                    declaration.params.get(*name).is_some_and(|param| {
                         matches!(
                             param.kind,
                             crate::ParameterKind::Number | crate::ParameterKind::Int
                         )
                     })
-                });
+                })
+                .cloned();
             state.declaration = Some(declaration);
             Ok(())
         }
@@ -2909,7 +2930,7 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     if name == "consolidate_clips" {
         tool["description"] =
-            "Consolidate simple MIDI clips within a beat range and keep the parts outside it."
+            "Consolidate MIDI clips, including loops and controller curves, within a beat range. Keep the parts outside it."
                 .into();
     }
     if name == "get_rhythm" {

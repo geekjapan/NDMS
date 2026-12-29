@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use eframe::egui::{self, Ui, collapsing_header::CollapsingState};
 use ndms_instruments::factory_kits::{Kit, factory_kits};
 use ndms_session::DeviceKind;
-use ndms_session::preset::{FactoryPreset, factory_catalog};
+use ndms_session::preset::{FactoryPreset, browser_factory_catalog};
 
 use super::{
     audition::{
@@ -50,7 +50,7 @@ pub(super) fn for_device(stage: DeviceKind, kind: i32) -> Option<&'static Device
     static INDEX: OnceLock<[BTreeMap<i32, DevicePresets>; 3]> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
         let mut index: [BTreeMap<_, DevicePresets>; 3] = Default::default();
-        for preset in factory_catalog() {
+        for preset in browser_factory_catalog() {
             let device = index[stage_index(preset.kind)]
                 .entry(preset.builtin_kind)
                 .or_default();

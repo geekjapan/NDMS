@@ -74,10 +74,12 @@ impl Headless {
                 ..Default::default()
             },
             |ctx| {
+                let shortcut = self.panel.source_shortcut(ctx, session);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     action = self
                         .panel
-                        .show(ui, session, false, None, &self.analysis, None);
+                        .show(ui, session, false, None, &self.analysis, None)
+                        .or(shortcut);
                 });
             },
         );
@@ -854,5 +856,608 @@ fn f2331_keystroke_arriving_with_a_proposal_belongs_to_the_original_editor() {
     assert_eq!(
         review_session_script(&app.session, 0).unwrap().source(),
         PATCH
+    );
+}
+
+impl Headless {
+    fn center(&mut self, label: &str) -> egui::Pos2 {
+        let b = self.control(label).1.bounds().unwrap();
+        egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.)
+    }
+
+    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        self.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        self.frame(vec![egui::Event::PointerMoved(to)]);
+        self.frame(vec![button(to, false)]);
+    }
+
+    fn type_into(&mut self, hint: &str, value: &str) {
+        let target = self
+            .frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.placeholder() == Some(hint))
+            .unwrap_or_else(|| panic!("missing {hint}"))
+            .0;
+        self.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target,
+            data: None,
+        })]);
+        self.frame(vec![egui::Event::Text(value.into())]);
+    }
+
+    fn patch(&self) -> Value {
+        serde_json::from_str(&self.panel.draft.as_ref().unwrap().asset.source).unwrap()
+    }
+}
+
+#[test]
+fn f2344_drag_changes_only_layout_once_at_zoom_and_survives_project_history() {
+    let mut app = Headless::new();
+    let source = PATCH.replace(
+        r#""tempo":[40,80]"#,
+        r#""tempo":[40,80,7],"start":[-170,80],"number":[250,80]"#,
+    );
+    app.panel
+        .stage_mcp_patch(&app.session, None, &source, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("Save to project");
+    app.click("Edit");
+    let before = app.session.stamp();
+    let card = "tempo\nop.set_tempo";
+    let position = app.center(card);
+    app.drag(position, position + egui::vec2(20., -30.));
+    let mut expected: Value = serde_json::from_str(&source).unwrap();
+    expected["layout"]["tempo"] = json!([60, 50, 7]);
+    assert_eq!(app.patch(), expected);
+    app.click("Undo patch edit");
+    assert_eq!(app.panel.draft.as_ref().unwrap().asset.source, source);
+    assert!(app.control("Undo patch edit").1.is_disabled());
+    app.click("Redo patch edit");
+    app.click("Zoom in");
+    let pos = app.center(card);
+    let offset = pos - app.center("start\nevent.run");
+    assert!(offset.x > 230.);
+    app.drag(pos, pos + offset * 0.2);
+    expected["layout"]["tempo"] = json!([106, 44, 7]);
+    assert_eq!(app.patch(), expected);
+    app.click("Fit all");
+    assert_eq!(app.session.stamp(), before);
+    app.click("Save to project");
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    app.session.redo(app.session.stamp()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Layout.nota");
+    ndms_storage::save_as(app.session.document(), &path).unwrap();
+    app.session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    app.click("Edit");
+    assert_eq!(app.patch(), expected);
+    let delta = app.center(card) - app.center("start\nevent.run");
+    assert!((delta.x - 276.).abs() < 1. && (delta.y + 36.).abs() < 1.);
+}
+
+#[test]
+fn f2344_block_search_places_and_removes_a_box_with_its_coordinates() {
+    let mut app = Headless::new();
+    app.panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.type_into("Find a block", "Set Tempo");
+    app.click("Add block");
+    let data = app.patch();
+    assert_eq!(data["blocks"][3]["type"], "op.set_tempo");
+    assert!(data["layout"]["block1"].is_array());
+    assert_ne!(data["layout"]["block1"], data["layout"]["tempo"]);
+    app.click("Remove block");
+    assert!(app.patch()["layout"].get("block1").is_none());
+    app.click("Undo patch edit");
+    assert_eq!(app.patch(), data);
+}
+
+#[test]
+fn f2344_typed_fields_and_wires_reject_known_mismatches_before_running() {
+    let mut app = Headless::new();
+    let mut patch: Value = serde_json::from_str(PATCH).unwrap();
+    patch["blocks"].as_array_mut().unwrap().extend([
+        json!({"id":"text","type":"value.text"}),
+        json!({"id":"math","type":"logic.math"}),
+        json!({"id":"len","type":"list.length"}),
+        json!({"id":"toggle","type":"logic.not"}),
+        json!({"id":"range","type":"list.range"}),
+    ]);
+    let before = app.session.stamp();
+    app.panel
+        .stage_mcp_patch(&app.session, None, &patch.to_string(), "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("text\nvalue.text");
+    app.click("Set value");
+    app.type_into("Text", "音量 \"2\"");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][3]["params"]["value"], "音量 \"2\"");
+    app.click("Output out");
+    for (card, input, why) in [
+        ("tempo\nop.set_tempo", "Input bpm", "needs a number"),
+        ("math\nlogic.math", "Input a", "needs a number"),
+        ("len\nlist.length", "Input list", "needs a list"),
+        ("toggle\nlogic.not", "Input a", "needs a Yes/No"),
+    ] {
+        app.click(card);
+        app.click(input);
+        assert!(app.sees(why), "{card}");
+        assert!(app.patch()["wires"].as_array().unwrap().is_empty());
+    }
+    app.click("Cancel connection");
+    app.click("tempo\nop.set_tempo");
+    app.click("Set bpm");
+    app.type_into("Number", "133.75");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][1]["params"]["bpm"], 133.75);
+    app.click("range\nlist.range");
+    app.click("Set count");
+    app.type_into("Integer", "4.7");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][7]["params"]["count"], 5);
+    app.click("Output out");
+    app.click("len\nlist.length");
+    app.click("Input list");
+    assert_eq!(app.patch()["wires"][0]["from"], "range.out");
+    assert!(app.control("Set list").1.is_disabled());
+    app.click("Undo patch edit");
+    app.click("Redo patch edit");
+    app.click("start\nevent.run");
+    app.click("Output fired");
+    app.click("tempo\nop.set_tempo");
+    app.click("Input run");
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":133.75})"));
+    assert_eq!(app.session.stamp(), before);
+}
+
+#[test]
+fn f2344_drag_wires_respects_types_and_one_step_undo() {
+    let mut app = Headless::new();
+    app.panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    let start = app.center("start.fired output");
+    let bpm = app.center("tempo.bpm input");
+    app.drag(start, bpm);
+    assert!(app.sees("Connect an event output"));
+    assert!(app.patch()["wires"].as_array().unwrap().is_empty());
+    let run = app.center("tempo.run input");
+    app.drag(start, run);
+    assert_eq!(
+        app.patch()["wires"][0],
+        json!({"from":"start.fired","to":"tempo.run"})
+    );
+    let number = app.center("number.out output");
+    app.drag(number, bpm);
+    assert_eq!(
+        app.patch()["wires"][1],
+        json!({"from":"number.out","to":"tempo.bpm"})
+    );
+    app.click("Undo patch edit");
+    assert_eq!(app.patch()["wires"].as_array().unwrap().len(), 1);
+    app.click("Redo patch edit");
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":112})"));
+    let before = app.patch();
+    app.drag(start - egui::vec2(30., 65.), start - egui::vec2(10., 55.));
+    let moved = app.center("start.fired output");
+    assert!((moved - start - egui::vec2(20., 10.)).length() < 1.);
+    assert_eq!(app.patch(), before);
+}
+
+#[test]
+fn f2310_picker_filters_library_and_project_names_without_changing_edit_targets() {
+    let mut app = Headless::new();
+    let root = tempfile::tempdir().unwrap();
+    app.panel = ScriptPanel::with_state_root(Some(root.path()));
+    for (name, enabled) in [("Unrelated", true), ("Alpha 例", false), ("Another", true)] {
+        app.click("New script or tool");
+        let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+        asset.name = name.into();
+        asset.source = format!("// {name}");
+        asset.enabled = enabled;
+        if !enabled {
+            app.click("Save to library");
+        }
+        app.click("Save to project");
+    }
+    let before = app.session.stamp();
+    app.click("Open script library");
+    app.type_into("Find scripts", "  ALpHa  ");
+    assert!(app.sees("Disabled"));
+    assert!(!app.sees("Unrelated"));
+    assert!(!app.sees("Another"));
+    app.click("Review Alpha 例");
+    assert_eq!(
+        app.panel.review.as_ref().unwrap().bundle.project_index(),
+        Some(1)
+    );
+    assert!(app.control("Approve these bytes").1.is_disabled());
+    app.click("Edit");
+    assert_eq!(
+        app.panel.draft.as_ref().unwrap().asset.source,
+        "// Alpha 例"
+    );
+    app.click("Cancel");
+    app.click("Review library tool");
+    assert!(
+        app.panel
+            .review
+            .as_ref()
+            .unwrap()
+            .bundle
+            .project_index()
+            .is_none()
+    );
+    assert!(app.control("Approve these bytes").1.is_disabled());
+    app.type_into("Find scripts", "nothing");
+    assert!(app.sees("No matching project scripts"));
+    assert!(app.sees("No matching library scripts"));
+    app.click("Clear search");
+    assert!(app.sees("Unrelated"));
+    app.click("New tool patch");
+    assert!(app.sees("Patch graph"));
+    assert_eq!(app.session.stamp(), before);
+}
+
+impl Headless {
+    fn wait_for(&mut self, text: &str) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            self.panel.poll(&mut self.session, &self.ctx);
+            if self.panel.pending.is_none() && self.sees(text) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < limit,
+                "missing {text}: {:?}",
+                self.panel.feedback.as_ref().and_then(|r| r.as_ref().err())
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2310_check_save_continue_and_run_keep_the_exact_owner_review() {
+    let mut app = Headless::new();
+    let empty = app.session.stamp();
+    app.click("New script or tool");
+    let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+    asset.name = "Owner".into();
+    asset.source = "// title\r\nconst = 2;".into();
+    app.click("Check syntax");
+    app.wait_for("line 2");
+    assert_eq!(app.panel.draft.as_ref().unwrap().error_line, Some(2));
+    let source = "// title\r\nlog('requested');\r\nnota.set_tempo({bpm:142});";
+    app.panel.draft.as_mut().unwrap().asset.source = source.into();
+    app.click("Check syntax");
+    app.wait_for("Syntax checked");
+    assert_eq!(app.session.stamp(), empty);
+    assert!(app.panel.review.is_none());
+    app.click("Save and continue");
+    assert!(app.sees("JavaScript source"));
+    let first = app.session.stamp();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    app.click("Save and continue");
+    assert_eq!(app.session.stamp(), first);
+    assert!(app.panel.pending.is_none());
+    assert!(app.panel.review.as_ref().unwrap().approval.is_none());
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    assert_eq!(app.session.stamp(), first);
+    app.click("Run script");
+    app.wait_for("requested");
+    assert_eq!(app.session.playback_tempo().unwrap().bpm_at(0.), 142.);
+    let approved = app.panel.review.as_ref().unwrap();
+    let fingerprint = approved.bundle.fingerprint();
+    let host = approved.approval.clone().unwrap();
+    assert!(host.is_approved(fingerprint));
+    app.type_into("JavaScript source", "// changed\n");
+    assert!(!app.sees("Run script"));
+    assert!(!host.is_approved(fingerprint));
+    app.click("Save and continue");
+    let saved = review_session_script(&app.session, 0).unwrap();
+    assert_ne!(saved.source(), source);
+    assert!(app.panel.review.as_ref().unwrap().approval.is_none());
+    app.click("Cancel");
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(app.session.playback_tempo().unwrap().bpm_at(0.), 120.);
+    app.session.redo(app.session.stamp()).unwrap();
+    app.session.redo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        saved.source()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Owner.nota");
+    ndms_storage::save_as(app.session.document(), &path).unwrap();
+    let restored = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        review_session_script(&restored, 0).unwrap().source(),
+        saved.source()
+    );
+    assert_eq!(restored.playback_tempo().unwrap().bpm_at(0.), 142.);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2310_editor_shortcuts_keep_failed_run_logs_and_clear_console() {
+    let mut app = Headless::new();
+    app.click("New script or tool");
+    app.panel.draft.as_mut().unwrap().asset.name = "Console".into();
+    let source = "log('stage '+11);\r\nnota.set_tempo({bpm:167});\r\nthrow Error('end '+22);";
+    app.type_into("JavaScript source", source);
+    let key = |key| {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            })
+            .collect()
+    };
+    app.frame(key(egui::Key::S));
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    let before = app.session.stamp();
+    app.frame(key(egui::Key::Enter));
+    assert!(app.panel.pending.is_none());
+    assert!(app.panel.review.as_ref().unwrap().approval.is_none());
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    for count in 1..=2 {
+        app.type_into("JavaScript source", "");
+        app.frame(key(egui::Key::Enter));
+        assert!(app.panel.pending.is_some());
+        app.wait_for("stage 11");
+        assert!(app.sees("end 22"));
+        assert_eq!(app.panel.draft.as_ref().unwrap().error_line, Some(3));
+        let rows = app
+            .frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        assert_eq!(
+            rows.iter()
+                .filter(|(_, node)| node.role() == egui::accesskit::Role::Label
+                    && node
+                        .value()
+                        .is_some_and(|value| value.contains("UTC  stage 11")))
+                .count(),
+            count
+        );
+        assert_eq!(app.session.stamp(), before);
+        assert_eq!(app.session.playback_tempo().unwrap().bpm_at(0.), 120.);
+    }
+    app.click("Clear console");
+    assert!(!app.sees("stage 11"));
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2344_failed_run_reveals_the_box_and_preserves_the_json() {
+    let mut app = Headless::new();
+    app.click("New tool patch");
+    let patch = json!({
+        "format":"nota.patch","kind":"tool","formatVersion":1,
+        "meta":{"name":"Mapped"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"trace","type":"logic.print","params":{"value":"printed"}},
+            {"id":"bad-id","type":"op.set_tempo","params":{"bpm":"invalid"}}
+        ],
+        "wires":[{"from":"start.fired","to":"trace.run"},{"from":"trace.done","to":"bad-id.run"}],
+        "layout":{"bad-id":[-101,800]}
+    })
+    .to_string();
+    let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+    asset.name = "Mapped".into();
+    asset.source = patch.clone();
+    app.click("Save and continue");
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    let before = app.session.stamp();
+    app.click("Run script");
+    app.wait_for("Failed block bad-id");
+    let draft = app.panel.draft.as_ref().unwrap();
+    assert_eq!(draft.patch_graph.failed.as_deref(), Some("bad-id"));
+    assert_eq!(draft.error_line, None);
+    assert_eq!(draft.asset.source, patch);
+    assert_eq!(app.session.stamp(), before);
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        patch
+    );
+    app.click("JSON source");
+    app.type_into("Tool patch JSON", " ");
+    assert!(
+        app.panel
+            .draft
+            .as_ref()
+            .unwrap()
+            .patch_graph
+            .failed
+            .is_none()
+    );
+    assert!(app.panel.review.is_none());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2344_continue_saves_each_visual_change_and_history_without_approving_it() {
+    let mut app = Headless::new();
+    app.click("New tool patch");
+    app.click("Add block");
+    assert!(entries(app.session.document()).is_empty());
+    app.click("Save and continue");
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    let original = review_session_script(&app.session, 0).unwrap();
+    let host = app.panel.review.as_ref().unwrap().approval.clone().unwrap();
+    assert!(host.is_approved(original.fingerprint()));
+    let card = "block1\nevent.run";
+    let p = app.center(card);
+    app.drag(p, p + egui::vec2(21., 7.));
+    assert_eq!(app.patch()["layout"]["block1"], json!([21, 7]));
+    let edited = review_session_script(&app.session, 0).unwrap();
+    assert_eq!(
+        edited.source(),
+        app.panel.draft.as_ref().unwrap().asset.source
+    );
+    assert!(!host.is_approved(original.fingerprint()));
+    assert!(!app.sees("Run script"));
+    app.click("Undo patch edit");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        original.source()
+    );
+    app.click("Redo patch edit");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        edited.source()
+    );
+    let before = app.session.stamp();
+    app.click("Zoom out");
+    app.click("Fit all");
+    app.click("Show as script");
+    assert!(app.sees("run(args)"));
+    assert_eq!(app.session.stamp(), before);
+    app.click("Save each graph edit");
+    app.click("Undo patch edit");
+    assert_eq!(app.session.stamp(), before);
+    assert_eq!(
+        app.panel.draft.as_ref().unwrap().asset.source,
+        original.source()
+    );
+    app.click("Cancel");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        edited.source()
+    );
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        original.source()
+    );
+    app.session.redo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        edited.source()
+    );
+}
+
+#[test]
+fn f2344_overview_navigation_is_transient_and_input_click_edits_the_box() {
+    let mut app = Headless::new();
+    app.panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    let before = app.session.stamp();
+    app.click("Overview");
+    let start = app.center("start\nevent.run");
+    let map = app.center("Patch overview");
+    app.drag(map, map + egui::vec2(12., 0.));
+    let moved = app.center("start\nevent.run");
+    assert!(moved.x < start.x - 40.);
+    assert_eq!(app.panel.draft.as_ref().unwrap().asset.source, PATCH);
+    assert!(app.control("Undo patch edit").1.is_disabled());
+    app.click("Fit all");
+    app.click("start.fired output");
+    app.click("tempo.run input");
+    assert!(app.sees("missing operation input"));
+    app.click("tempo.bpm input");
+    app.type_into("Number", "143.25");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][1]["params"]["bpm"], json!(143.25));
+    assert!(!app.sees("missing operation input"));
+    app.click("Show as script");
+    assert!(app.sees("nota.set_tempo({\"bpm\":143.25})"));
+    assert_eq!(app.session.stamp(), before);
+    app.click("Undo patch edit");
+    assert!(app.sees("missing operation input"));
+}
+
+#[test]
+fn f2344_searches_nota_titles_and_keeps_existing_get_field_paths() {
+    let mut app = Headless::new();
+    app.click("New tool patch");
+    app.click("Add block");
+    app.type_into("Find a block", "Get field");
+    app.click("Add block");
+    assert_eq!(app.patch()["blocks"][1]["type"], "value.get");
+    let nodes = app
+        .frame(vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, n)| matches!(n.label(), Some("Input path" | "block2.path input")))
+    );
+    app.click("Set path");
+    app.type_into("Text", "tracks.0.id");
+    app.click("Apply value");
+    assert_eq!(app.patch()["blocks"][1]["params"]["path"], "tracks.0.id");
+    let mut old = app.patch();
+    old["blocks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"key","type":"value.text","params":{"value":"name"}}));
+    old["wires"] = json!([{"from":"key.out","to":"block2.path"}]);
+    app.click("Cancel");
+    let source = old.to_string();
+    app.panel
+        .stage_mcp_patch(&app.session, None, &source, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("block2.path input");
+    assert!(app.control("Set path").1.is_disabled());
+    app.click("Show as script");
+    assert!(app.sees("run(args)"));
+    app.click("Save to project");
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
     );
 }

@@ -93,9 +93,10 @@ pub use command::SampleInstrumentKind;
 pub use command::{
     AutomationPoint, AutomationTarget, BuiltinDeviceEdit, ClipAdsr, ClipEnvelopeLane,
     ClipEnvelopePoint, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, DeviceKind,
-    ExpressionDimension, HostedEffect, NoteLiltEdit, RecordInput, SessionNote, TrackKind,
-    TrackOutput, WarpMarker,
+    ExpressionDimension, HostedEffect, NoteLiltEdit, NoteSnapshot, RecordInput, SessionNote,
+    TrackKind, TrackOutput, WarpMarker,
 };
+pub use curves::RackCustomParameter;
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
     RhythmMacroTarget, RhythmRow, RhythmState, RhythmStep, ScriptRhythmControls,
@@ -822,11 +823,7 @@ impl ProjectSession {
 
     /// Read the eight labels of a native EQ-8 or Dynamic EQ-8.
     pub fn eq_band_labels(&self, device: DeviceId) -> Result<[String; 8], SessionError> {
-        let position = self
-            .current
-            .ids
-            .device_position(device)
-            .ok_or(SessionError::UnknownDevice(device))?;
+        let position = device::Location::resolve(&self.current.ids, device)?;
         device::eq::labels(self.document(), position)
     }
 
@@ -918,6 +915,7 @@ impl ProjectSession {
                     &snapshot.document,
                     previous,
                     Some(&mut sidecars),
+                    self.current.ids.same_audio_order(&snapshot.ids),
                 )?),
                 ids: snapshot.ids.clone(),
             }))
@@ -971,7 +969,7 @@ impl ProjectSession {
         let rebase = assets::Rebase::from_baseline(&projection, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::snapshot(Snapshot {
-                document: Arc::new(rebase.apply(&snapshot.document, None, None)?),
+                document: Arc::new(rebase.apply(&snapshot.document, None, None, false)?),
                 ids: snapshot.ids.clone(),
             }))
         };
@@ -1378,7 +1376,7 @@ impl ProjectSession {
             }
         }
         if let Some(manifest) = manifest {
-            snapshot.document = Arc::new(snapshot.document.with_session_manifest(manifest)?);
+            snapshot.document = Arc::new(snapshot.document.with_same_audio_order(manifest)?);
         }
         Ok(snapshot)
     }
@@ -1606,7 +1604,11 @@ impl Snapshot {
                 self.clone()
             } else {
                 Snapshot {
-                    document: Arc::new(base.with_session_manifest(manifest)?),
+                    document: Arc::new(if self.ids.same_audio_order(&ids) {
+                        base.with_same_audio_order(manifest)?
+                    } else {
+                        base.with_session_manifest(manifest)?
+                    }),
                     ids,
                 }
             }

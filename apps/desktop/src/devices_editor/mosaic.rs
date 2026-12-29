@@ -18,6 +18,7 @@ use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
 mod import;
+pub(crate) use import::FileImport;
 mod map;
 mod rail;
 #[cfg(test)]
@@ -197,7 +198,7 @@ impl Editor {
             })
             .is_some_and(|param| param.value() >= 0.5);
 
-        ui.push_id(("mosaic-zones", target, stamp.generation), |ui| {
+        let card = ui.push_id(("mosaic-zones", target, stamp.generation), |ui| {
             let id = ui.id();
             let mut selection = ui
                 .data(|data| data.get_temp::<Selection>(id))
@@ -389,6 +390,10 @@ impl Editor {
             }
             ui.data_mut(|data| data.insert_temp(id, selection));
         });
+        if let Some(import) = import::drop_on(ui, card.response.rect, key) {
+            self.import = Some(import);
+            ui.ctx().request_repaint();
+        }
     }
 }
 

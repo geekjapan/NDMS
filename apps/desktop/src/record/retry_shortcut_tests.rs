@@ -61,13 +61,22 @@ fn click(output: &FullOutput, label: &str) -> Event {
     })
 }
 
-#[test]
-fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
-    let primary = if cfg!(target_os = "macos") {
+fn command_modifiers() -> Modifiers {
+    if cfg!(target_os = "macos") {
         Modifiers::MAC_CMD | Modifiers::COMMAND
     } else {
         Modifiers::CTRL | Modifiers::COMMAND
-    };
+    }
+}
+
+pub(super) fn press_retry(app: &mut Desktop, ctx: &Context) {
+    let period = |pressed| key(Key::Period, command_modifiers(), pressed);
+    frame(app, ctx, vec![period(true), period(false)], false);
+}
+
+#[test]
+fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
+    let primary = command_modifiers();
     let period = |pressed| key(Key::Period, primary, pressed);
     let palette = || {
         vec![
@@ -228,4 +237,153 @@ fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
         assert_eq!(session.stamp(), stamp);
         assert!(!session.can_undo());
     }
+}
+
+#[test]
+fn f0876_retry_discards_only_the_first_unarmed_performance_and_rewinds_playback() {
+    retry_performance(false);
+}
+
+#[test]
+fn f0876_explicit_performance_retry_skips_armed_hardware_without_an_input_grant() {
+    retry_performance(true);
+}
+
+#[test]
+fn f1055_session_launch_take_starts_before_the_callback_reports_playback() {
+    use std::time::Instant;
+    let ctx = Context::default();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    let project = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "sceneCount":2, "tracks":[{"type":0}]}))
+        .unwrap();
+    app.workspace = Some(Workspace::new(project, &ctx, false));
+    app.recording.settings.session_slots = true;
+    app.recording.recovery_root = Some(scratch.path().to_owned());
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut following = 0;
+    while following < 20 {
+        app.recording_tick(&ctx);
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            panic!("take ended early: {:?}", app.recording.message);
+        };
+        assert!(!capture.stopping(), "{:?}", app.recording.message);
+        following += usize::from(!capture.rolling_waiting());
+        assert!(Instant::now() < deadline, "software clock stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        assert!(Instant::now() < deadline, "take did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !app.workspace.as_ref().unwrap().session.can_undo(),
+        "a silent Session has nothing to land"
+    );
+}
+
+fn retry_performance(explicit: bool) {
+    use crate::studio::StudioPlayback;
+    use std::time::Instant;
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    let scratch = tempfile::tempdir().unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    let project = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
+        "session":{"launchQuant":0},
+        "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
+            {"scene":0,"lengthBeats":1,"notes":[{"pitch":50,"start":0.0,"length":0.5,"velocity":0.8}]},
+            {"scene":1,"lengthBeats":1,"notes":[{"pitch":71,"start":0.0,"length":0.5,"velocity":0.8}]}
+        ]},{"type":0,"armed":explicit,"inputFirst":1,"inputWidth":1}]
+    })).unwrap();
+    app.recording.settings.session_slots = explicit;
+    app.workspace = Some(Workspace::new(project, &ctx, false));
+    app.show_welcome = false;
+    app.recording.recovery_root = Some(scratch.path().to_owned());
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    app.playback.connect_recording_test_clock(session);
+    app.playback.play_recording_test_clock();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let wait = || {
+        assert!(Instant::now() < deadline, "software clock stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    while app.playback.slot_recording_clock(session).is_none() {
+        wait();
+    }
+    let launch = |scene| Action::Studio(StudioPlayback::LaunchSlot { track, scene });
+    app.dispatch(launch(0), &ctx);
+    while app
+        .playback
+        .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
+        .is_none_or(|clock| !clock.session_slots_active)
+    {
+        wait();
+    }
+    app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+    let original = app.recording.active_take_journal().unwrap().to_owned();
+    let await_scene = |app: &mut Desktop, scene, min_beats| {
+        loop {
+            app.recording_tick(&ctx);
+            if app
+                .recording
+                .session_clips(&app.workspace.as_ref().unwrap().session)
+                .iter()
+                .any(|clip| {
+                    clip.scene == scene && clip.span.end_beat - clip.span.start_beat > min_beats
+                })
+            {
+                break;
+            }
+            wait();
+        }
+    };
+    await_scene(&mut app, 0, 0.1);
+    app.dispatch(launch(1), &ctx);
+    await_scene(&mut app, 1, 0.1);
+    press_retry(&mut app, &ctx);
+    assert!(app.recording.retry.is_some());
+    while app.recording.retry.is_some() || !app.recording.can_retry_take() {
+        app.recording_tick(&ctx);
+        wait();
+    }
+    assert!(app.playback.playing);
+    assert_ne!(app.recording.active_take_journal().unwrap(), original);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+    // Restart preserves the playing slot's phase. Include one entire loop even if the
+    // journal was closed during the silent half of the slot.
+    await_scene(&mut app, 1, 1.05);
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        wait();
+    }
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let landed = session.document().manifest().clone();
+    assert_eq!(app.recording.permission_attempt, 0);
+    assert_eq!(landed["tracks"][1]["armed"], explicit);
+    assert!(landed["tracks"][1]["audioClips"].is_null());
+    let clips = landed["tracks"][0]["midiClips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0]["startBeat"], 0.0);
+    let notes = clips[0]["notes"].as_array().unwrap();
+    assert!(
+        !notes.is_empty() && notes.iter().all(|note| note["pitch"] == 71),
+        "{clips:?}"
+    );
+    let undo = session.undo(session.stamp()).unwrap();
+    assert!(session.document().manifest()["tracks"][0]["midiClips"].is_null());
+    assert!(!session.can_undo());
+    session.redo(undo).unwrap();
+    assert_eq!(*session.document().manifest(), landed);
 }

@@ -324,6 +324,7 @@ pub(crate) struct LocalCatalogs {
     pub loop_record_replace: bool,
     pub automation_recording: bool,
     pub samples: Option<Arc<ApprovedSampleCatalog>>,
+    pub skills: Option<Arc<crate::SkillSource>>,
     pub session: Option<Arc<crate::SessionRuntimeView>>,
     pub dsp_sources: Arc<[crate::ApprovedDeviceSource]>,
     pub script_source: Option<Arc<crate::ApprovedUserToolSource>>,

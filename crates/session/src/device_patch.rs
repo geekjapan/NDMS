@@ -256,6 +256,26 @@ impl DevicePatch {
     }
 }
 
+/// Rebuild an inspected program, preserving the source map of imported effects.
+pub fn compile_saved(
+    source: &str,
+    prior_slots: &[u32],
+    fingerprint: &[u8; 32],
+) -> Result<(Vec<u8>, ndms_custom::ProgramDescription), Diagnostic> {
+    let bytes = compile(source, prior_slots)?;
+    let program = ndms_custom::inspect_bytes(&bytes).map_err(|e| error(e.to_string()))?;
+    if program.source_fingerprint != *fingerprint
+        && program.kind == ndms_custom::Kind::Audio
+        && prior_slots.is_empty()
+        && let Ok(legacy) = compiler::compile_nota_audio(source)
+        && let Ok(description) = ndms_custom::inspect_bytes(&legacy)
+        && description.source_fingerprint == *fingerprint
+    {
+        return Ok((legacy, description));
+    }
+    Ok((bytes, program))
+}
+
 /// Compiles DSP text or a Nota v1 device patch with the same NCDP verifier and stable slots.
 pub fn compile(source: &str, prior_slots: &[u32]) -> Result<Vec<u8>, Diagnostic> {
     if !DevicePatch::looks_like(source) {

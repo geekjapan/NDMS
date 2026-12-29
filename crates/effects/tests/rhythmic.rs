@@ -547,3 +547,97 @@ fn shutter_pattern_out_follows_native_map_idle_wake_volume_and_off() {
     shutter.reset();
     assert_eq!(shutter.cv_output(27), Some(1.0));
 }
+
+#[test]
+fn beat_repeat_stops_scheduled_bursts_but_holds_the_manual_slice_until_release() {
+    let rate = 8000;
+    let mut effect = prepare(11, &[0., 0., 0.6, 0., 1., 1.], rate);
+    let observer = effect.enable_observation().unwrap();
+    let mut scope = [0.; 352];
+    let stopped = ProcessContext {
+        playing: false,
+        ..context(3000, rate, None)
+    };
+    let mut signal = vec![[0.3, -0.2]; 2600];
+    process(&mut effect, &mut signal, context(0, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!(scope[3], 2.);
+    let position = scope[7];
+    let mut block = [[0.; 2]; 128];
+    process(&mut effect, &mut block, stopped);
+    observer.read_scope(&mut scope);
+    assert_eq!(scope[24], 0.);
+    assert_eq!(scope[7], position);
+    assert_eq!(scope[3], 0.);
+    assert_eq!(block, [[0.; 2]; 128]);
+
+    effect.set_parameter(15, 1.);
+    let mut slice = [[0.25, -0.1]; 500];
+    process(&mut effect, &mut slice, stopped);
+    for _ in 0..22 {
+        block.fill([0.; 2]);
+        process(&mut effect, &mut block, stopped);
+        assert!(block.iter().any(|f| f[0] > 0.24 && f[1] < -0.09));
+    }
+    observer.read_scope(&mut scope);
+    assert_eq!((scope[3], scope[18], scope[24]), (2., 1., 0.));
+    effect.set_parameter(15, 0.);
+    block.fill([0.; 2]);
+    process(&mut effect, &mut block, stopped);
+    assert_eq!(block, [[0.; 2]; 128]);
+    process(&mut effect, &mut block, context(12_000, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!((scope[3], scope[18], scope[24]), (0., 0., 1.));
+    assert_eq!(scope[23], 2.);
+}
+
+#[test]
+fn beat_repeat_reports_pitch_filter_and_rounded_burst_length_during_capture_and_after_release() {
+    let rate = 8000;
+    // 5/16 of one beat is 1.25 slices. The burst length counts the capture.
+    let mut effect = prepare(
+        11,
+        &[
+            0.2,
+            0.,
+            0.4,
+            0.,
+            0.,
+            5. / 16.,
+            0.75,
+            0.5,
+            0.5,
+            0.,
+            0.,
+            0.5,
+            0.5,
+        ],
+        rate,
+    );
+    let observer = effect.enable_observation().unwrap();
+    let mut scope = [0.; 352];
+    assert!(effect.device_action(1, 0, 0.));
+    process(&mut effect, &mut [[0.2, -0.3]; 128], context(0, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!(&scope[3..6], &[1., 1., 1.]);
+    assert_eq!(scope[20], 6.);
+    assert!((scope[21] - 948.6833).abs() < 0.01);
+    assert_eq!(scope[22], 2.);
+    effect.set_parameter(15, 1.);
+    effect.set_parameter(19, 1.);
+    process(
+        &mut effect,
+        &mut [[0.2, -0.3]; 1600],
+        context(128, rate, None),
+    );
+    observer.read_scope(&mut scope);
+    assert_eq!(&scope[3..6], &[2., 3., 0.]);
+    assert_eq!(scope[20], 3.);
+    assert!((scope[21] - 948.6833 * 2f32.powf(-0.25)).abs() < 0.01);
+    assert_eq!(scope[22], 1.5);
+    effect.set_parameter(15, 0.);
+    process(&mut effect, &mut [[0.; 2]; 128], context(1728, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!(&scope[3..6], &[0., 0., 1.]);
+    assert_eq!(scope[20], 3.);
+}

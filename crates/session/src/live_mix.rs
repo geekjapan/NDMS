@@ -259,7 +259,7 @@ impl Snapshot {
             }
         }
         Ok(Self {
-            document: Arc::new(document.with_session_manifest(manifest)?),
+            document: Arc::new(document.with_same_audio_order(manifest)?),
             ids: self.ids.clone(),
         })
     }

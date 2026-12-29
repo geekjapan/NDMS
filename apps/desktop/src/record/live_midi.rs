@@ -3,9 +3,8 @@
 // The live note overlay follows Nota RecordPreview.cs at ea4778c2.
 
 use eframe::egui::{self, Color32, Painter, Rect, Sense, Stroke, Ui, pos2, vec2};
-use ndms_recording::{RecordingSpan, TakePreview};
+use ndms_recording::{MidiReplay, RecordingSpan, TakePreview};
 use ndms_session::{ProjectSession, SessionTakeKind, TrackId};
-use ndms_transport::TempoMap;
 
 use super::{Phase, RecordingState};
 use crate::arrangement::Selection;
@@ -29,7 +28,6 @@ struct LiveNote {
     start: f64,
     end: f64,
     colour_progress: f32,
-    replay: Option<ReplayNote>,
 }
 
 fn colour_progress(age: i128, rate: u32) -> f32 {
@@ -37,19 +35,9 @@ fn colour_progress(age: i128, rate: u32) -> f32 {
     (1.0 - (1.0 - progress).powi(2)) as f32
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct ReplayNote {
-    track: usize,
-    pitch: u8,
-    channel: u8,
-    velocity: f32,
-    start: f64,
-    end: f64,
-}
-
 #[derive(Default)]
 pub(super) struct LoopPreview {
-    notes: Vec<ReplayNote>,
+    replay: Option<MidiReplay>,
     pending: Option<std::sync::mpsc::Receiver<Result<ndms_engine::MidiPreview, String>>>,
 }
 
@@ -60,7 +48,7 @@ impl crate::Desktop {
                 if self.recording.active_slot.is_none()
                     && capture.loop_preview_active(workspace.session.stamp()))
         });
-        if active.is_none() && self.recording.loop_preview.notes.is_empty() {
+        if active.is_none() && self.recording.loop_preview.replay.is_none() {
             return;
         }
         let Some(control) = self.playback.recording_preview_control() else {
@@ -72,25 +60,23 @@ impl crate::Desktop {
             let graph = control.snapshot().stamp;
             graph.generation == stamp.generation && graph.revision == stamp.revision
         }) else {
-            if !self.recording.loop_preview.notes.is_empty() {
+            if self.recording.loop_preview.replay.is_some() {
                 control.cancel_midi_preview();
                 self.recording.loop_preview = LoopPreview::default();
             }
             return;
         };
         let session = &workspace.session;
-        let takes = self.recording.midi_takes(session);
-        if takes.is_empty() {
+        let Phase::Capturing(capture) = &self.recording.phase else {
             return;
-        }
-        let notes = takes
-            .iter()
-            .flat_map(|take| take.notes.iter().filter_map(|note| note.replay))
-            .collect();
+        };
+        let Some((replay, rate)) = capture.loop_midi_replay() else {
+            return;
+        };
         if let Err(error) = self
             .recording
             .loop_preview
-            .update(ctx, control, session, notes)
+            .update(ctx, control, session, replay, rate)
         {
             self.recording.message = Some(format!("Could not preview recorded MIDI. {error}"));
         }
@@ -103,14 +89,18 @@ impl LoopPreview {
         ctx: &egui::Context,
         control: &mut ndms_realtime::Control,
         session: &ProjectSession,
-        notes: Vec<ReplayNote>,
+        replay: MidiReplay,
+        input_rate: u32,
     ) -> Result<(), String> {
         let snapshot = control.snapshot();
-        if notes.is_empty() && !self.notes.is_empty() {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|old| old.replace_start() != replay.replace_start())
+        {
             // A new Replace pass can silence the preceding pass before the first key-up.
             control.cancel_midi_preview();
             *self = Self::default();
-            return Ok(());
         }
         if let Some(pending) = &self.pending {
             let result = match pending.try_recv() {
@@ -121,35 +111,42 @@ impl LoopPreview {
                 }
             };
             self.pending = None;
-            if notes.starts_with(&self.notes) {
-                match control.preview_midi(snapshot.stamp, result?) {
-                    Ok(()) => {}
-                    Err(ndms_realtime::PublishError::Full) => {
-                        control.cancel_midi_preview();
-                        self.notes.clear();
-                    }
-                    Err(error) => return Err(error.to_string()),
+            match control.preview_midi(snapshot.stamp, result?) {
+                Ok(()) => {}
+                Err(ndms_realtime::PublishError::Full) => {
+                    control.cancel_midi_preview();
+                    self.replay = None;
                 }
+                Err(error) => return Err(error.to_string()),
             }
         }
-        if !self.notes.is_empty() && control.midi_preview_rejected() {
+        if self.replay.is_some() && control.midi_preview_rejected() {
             control.cancel_midi_preview();
             return Err("The current playback graph cannot preview this take.".into());
         }
-        if self.notes == notes {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|old| replay.unchanged_since(old))
+        {
             return Ok(());
         }
-        self.notes = notes;
+        self.replay = Some(replay.clone());
         let document = session.document().clone();
         let tempo = session.playback_tempo().map_err(|e| e.to_string())?;
-        let notes = self.notes.clone();
         let rate = snapshot.sample_rate;
         let (send, receive) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("recording-preview".into())
             .spawn(move || {
-                let result = Self::prepare(&document, &notes, rate, &tempo);
+                let result = replay
+                    .prepare(&document, &tempo, input_rate)
+                    .map_err(|e| e.to_string())
+                    .and_then(|candidate| {
+                        ndms_engine::MidiPreview::prepare_at_tempo(&candidate, rate, &tempo)
+                            .map_err(|e| e.to_string())
+                    });
                 if send.send(result).is_ok() {
                     ctx.request_repaint();
                 }
@@ -157,41 +154,6 @@ impl LoopPreview {
             .map_err(|e| e.to_string())?;
         self.pending = Some(receive);
         Ok(())
-    }
-
-    // The temporary clips are used only to build the playback schedule. They never
-    // enter edit history, the MIDI input queue or the recovery journal.
-    fn prepare(
-        document: &ndms_project::ProjectDocument,
-        notes: &[ReplayNote],
-        rate: f64,
-        tempo: &TempoMap,
-    ) -> Result<ndms_engine::MidiPreview, String> {
-        use serde_json::json;
-        let mut manifest = document.manifest().clone();
-        for lane in notes.chunk_by(|a, b| a.track == b.track) {
-            let clips = &mut manifest["tracks"][lane[0].track]["midiClips"];
-            if clips.is_null() {
-                *clips = json!([]);
-            }
-            let clips = clips.as_array_mut().ok_or("Missing MIDI clip list.")?;
-            let end = lane.iter().map(|n| n.end).fold(0.0, f64::max);
-            let notes: Vec<_> = lane
-                .iter()
-                .map(|note| {
-                    json!({
-                        "pitch": note.pitch, "start": note.start, "length": note.end - note.start,
-                        "velocity": note.velocity, "channel": note.channel + 1,
-                    })
-                })
-                .collect();
-            clips.push(json!({"startBeat":0, "lengthBeats":end, "active":true, "notes":notes}));
-        }
-        let candidate = document
-            .with_session_manifest(manifest)
-            .map_err(|e| e.to_string())?;
-        ndms_engine::MidiPreview::prepare_at_tempo(&candidate, rate, tempo)
-            .map_err(|e| e.to_string())
     }
 }
 
@@ -314,23 +276,11 @@ impl MidiTake {
                 }
                 start = start.min(left);
                 end = end.max(right);
-                let complete = until == boundary || release == Some(until);
-                let replay = (span.loop_frames.is_some() && complete && right > left).then_some(
-                    ReplayNote {
-                        track: preview.track(),
-                        pitch: note.pitch,
-                        channel: note.channel,
-                        velocity: f32::from(ndms_midi::velocity_byte(note.velocity).max(1)) / 127.,
-                        start: left,
-                        end: right,
-                    },
-                );
                 notes.push(LiveNote {
                     pitch: note.pitch,
                     start: left,
                     end: right,
                     colour_progress: colour_progress(now - head, rate),
-                    replay,
                 });
                 if until == stop {
                     break;
@@ -369,7 +319,6 @@ impl MidiTake {
                     start: beat(start),
                     end: beat(end),
                     colour_progress: colour_progress(now - start, rate),
-                    replay: None,
                 })
             })
             .collect()
@@ -658,12 +607,15 @@ pub(super) mod tests {
                 .and_then(|t| t.notes.last())
                 .is_some_and(|n| n.start == 0. && n.end == 0.25)
         });
-        let replay: Vec<_> = takes[0]
-            .notes
-            .iter()
-            .filter_map(|n| n.replay)
-            .map(|n| (n.start, n.end))
-            .collect();
+        let live: Vec<_> = takes[0].notes.iter().map(|n| (n.start, n.end)).collect();
+        let Phase::Capturing(capture) = &app.recording.phase else {
+            panic!()
+        };
+        let session = &app.workspace.as_ref().unwrap().session;
+        let (replay, rate) = capture.loop_midi_replay().unwrap();
+        let candidate = replay
+            .prepare(session.document(), &session.playback_tempo().unwrap(), rate)
+            .unwrap();
         stop_take(&mut app, &ctx);
         let doc = app.workspace.as_ref().unwrap().session.document();
         let notes = doc.manifest()["tracks"][0]["midiClips"][0]["notes"]
@@ -678,7 +630,11 @@ pub(super) mod tests {
                 (start, start + n["length"].as_f64().unwrap())
             })
             .collect();
-        assert_eq!(replay, saved);
+        assert_eq!(live, saved);
+        assert_eq!(
+            candidate.manifest()["tracks"][0]["midiClips"][0]["notes"],
+            serde_json::json!(notes)
+        );
     }
 
     #[test]

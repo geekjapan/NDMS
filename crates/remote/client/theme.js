@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-const pairingKey = 'ndms-remote-pairing';
 const validColor = value => typeof value === 'string' && value.length === 7 && /^#[0-9a-f]{6}$/i.test(value);
 
 function luminance(hex) {
@@ -88,9 +87,8 @@ const remoteTheme = (() => {
   }
 
   function paint() {
-    const phonePick = last?.[phone.matches ? 'dark' : 'light'] ??
-      (last?.on.dark === phone.matches ? last?.on : null);
-    const entry = followPhone ? phonePick : last?.on;
+    const phonePick = last?.[phone.matches ? 'dark' : 'light'];
+    const entry = followPhone ? phonePick ?? last?.on : last?.on;
     const dark = entry?.dark ?? (!followPhone || phone.matches);
     const scheme = dark ? 'dark' : 'light';
     const palette = { ...defaults[scheme], ...entry?.c };
@@ -126,27 +124,26 @@ const remoteTheme = (() => {
 
   function store() {
     try {
-      if (sessionStorage.getItem(pairingKey)) {
-        sessionStorage.setItem(storageKey, JSON.stringify({ theme: last, followPhone }));
-      }
+      localStorage.setItem(storageKey, JSON.stringify({ theme: last, followPhone }));
+      sessionStorage.removeItem(storageKey);
     } catch { /* Theme remains available for the current page. */ }
   }
 
   function forget() {
     last = null;
     followPhone = false;
-    try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
+    try { localStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
+    try { sessionStorage.removeItem(storageKey); } catch { /* Old per-tab cache. */ }
     paint();
   }
 
   try {
-    if (sessionStorage.getItem(pairingKey) && !new URLSearchParams(location.hash.slice(1)).has('p')) {
-      const cached = JSON.parse(sessionStorage.getItem(storageKey));
-      last = checkedTheme(cached?.theme?.on, cached?.theme?.dark, cached?.theme?.light, cached?.theme?.ink);
-      followPhone = cached?.followPhone === true;
-    } else {
-      sessionStorage.removeItem(storageKey);
-    }
+    // An open tab may still hold the previous shell's theme. Revalidate it before saving.
+    const saved = localStorage.getItem(storageKey);
+    const cached = JSON.parse(saved ?? sessionStorage.getItem(storageKey));
+    last = checkedTheme(cached?.theme?.on, cached?.theme?.dark, cached?.theme?.light, cached?.theme?.ink);
+    followPhone = cached?.followPhone === true;
+    if (saved === null && last) store();
   } catch { /* Use the built-in theme. */ }
   paint();
   phone.addEventListener('change', () => { if (followPhone) paint(); });

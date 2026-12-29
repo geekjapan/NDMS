@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Playback, SlotState, stamp};
+use super::{DeviceMeters, Playback, SlotState, stamp};
 use ndms_mcp::{
     CpuLoad, EngineDiagnosticsView, HostAction, HostOutcome, HostRequest, HostRequestError,
     MeterLevels, MeterView, SessionAction, SessionRuntimeView, SessionSlotState, SessionSlotView,
@@ -10,6 +10,53 @@ use ndms_session::{ProjectSession, TrackId};
 use std::{collections::BTreeMap, sync::mpsc};
 
 impl Playback {
+    pub(crate) fn sync_mcp_effects(
+        &self,
+        server: &mut ndms_mcp::McpServer,
+        session: &ProjectSession,
+        published: &mut Option<DeviceMeters>,
+    ) {
+        let current = self.output.as_ref().and_then(|output| {
+            let snapshot = output.snapshot();
+            (self.playing
+                && snapshot.playing
+                && snapshot.stamp == stamp(session)
+                && !snapshot.closed
+                && !snapshot.faulted
+                && !snapshot.render_faulted
+                && !output.status().needs_reconnect)
+                .then_some(self.device_meters.as_ref()?)
+                .filter(|meters| meters.graph == snapshot.stamp)
+        });
+        match (published.as_ref(), current) {
+            (None, None) => return,
+            (Some(old), Some(new)) if old.graph == new.graph && old.same_processors(new) => return,
+            _ => {}
+        }
+        let observers = current.into_iter().flat_map(|meters| {
+            meters.effects.iter().filter_map(move |(id, observer)| {
+                let ndms_engine::NodeId::Track(track) = id.node else {
+                    return None;
+                };
+                let device = session.device_id_at_track_index(
+                    track,
+                    ndms_session::DeviceKind::Audio,
+                    id.slot?,
+                )?;
+                Some((device, meters.rate, observer.clone()))
+            })
+        });
+        server.set_effect_observers(session.stamp(), observers);
+        *published = current.cloned();
+    }
+
+    /// False while a Play or Stop is still on its way to the audio callback.
+    pub(crate) fn transport_applied(&self) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|output| output.snapshot().playing == self.playing)
+    }
+
     pub(crate) fn observe_mcp_meters(&mut self, enabled: bool) {
         if self.mcp_meters && !enabled && !self.mixer_visible {
             self.clear_mixer_meters();
@@ -245,6 +292,44 @@ impl Playback {
         {
             output.control().stop_at_beat(self.beat);
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        all(windows, target_pointer_width = "64")
+    )
+))]
+impl Playback {
+    pub(crate) fn live_test_note(&mut self, track: usize, pitch: u8, down: bool) {
+        use ndms_midi::{MidiEvent, MidiEventKind};
+        let kind = if down {
+            MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch,
+                velocity: 0.8,
+            }
+        } else {
+            MidiEventKind::NoteOff {
+                note_id: 1,
+                pitch,
+                velocity: 0,
+            }
+        };
+        let control = self.output.as_mut().unwrap().control();
+        let event = ndms_engine::LiveMidiEvent::new(MidiEvent {
+            frame_offset: 0,
+            track,
+            role: 0,
+            channel: 0,
+            kind,
+        });
+        control
+            .enqueue_live_midi(control.requested_stamp(), &[event])
+            .unwrap();
     }
 }
 

@@ -394,6 +394,313 @@ fn appearance_click(frame: &FullOutput, label: &str) -> egui::Event {
     })
 }
 
+fn appearance_frame(
+    ctx: &egui::Context,
+    settings: &mut Settings,
+    events: Vec<egui::Event>,
+) -> FullOutput {
+    ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1100., 900.),
+            )),
+            events,
+            ..RawInput::default()
+        },
+        |ctx| {
+            settings.sync_os_appearance(ctx);
+            settings.show(ctx, true, &[], &[], None, |_, _, _| {});
+        },
+    )
+}
+
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn focus(frame: &FullOutput, label: &str) -> egui::Event {
+    egui::Event::AccessKitActionRequest(accesskit::ActionRequest {
+        action: accesskit::Action::Focus,
+        target: appearance_node(frame, label).0,
+        data: None,
+    })
+}
+
+#[test]
+fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview() {
+    use egui::{Event, Key, Modifiers};
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut settings = Settings::default();
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    let draw = |settings: &mut Settings, events| appearance_frame(&ctx, settings, events);
+    let click = |settings: &mut Settings, name| {
+        let page = draw(settings, vec![]);
+        draw(settings, vec![appearance_click(&page, name)]);
+    };
+    let type_hex = |settings: &mut Settings, hex: &str| {
+        draw(
+            settings,
+            vec![key(Key::A, Modifiers::COMMAND), Event::Text(hex.into())],
+        );
+        draw(settings, vec![])
+    };
+    click(&mut settings, "Classic");
+    let page = draw(&mut settings, vec![]);
+    draw(&mut settings, vec![focus(&page, "Lime")]);
+    draw(&mut settings, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+    let page = draw(&mut settings, vec![]);
+    assert_eq!(
+        page.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        appearance_node(&page, "Aqua").0
+    );
+    assert_eq!(settings.preview().appearance.accent, theme::Accent::Orange);
+    draw(&mut settings, vec![key(Key::Space, Modifiers::NONE)]);
+    let before = settings.preview().appearance;
+    assert_eq!(before.accent, theme::Accent::Aqua);
+    let saved = ctx.style().visuals.selection.stroke.color;
+    let has_hex = |page: &FullOutput, hex: &str| {
+        page.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some(hex))
+    };
+    click(&mut settings, "Custom colour");
+    let page = draw(&mut settings, vec![]);
+    assert!(has_hex(&page, "#39BBAA"), "start on the current accent");
+    assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
+    draw(&mut settings, vec![Event::Text("#a3f".into())]);
+    assert_eq!(settings.preview().appearance.custom_accent, [170, 51, 255]);
+    let live = ctx.style().visuals.selection.stroke.color;
+    assert_ne!(live, saved);
+    let page = type_hex(&mut settings, "#777777");
+    assert!(
+        page.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.value() == Some("Choose a colour with more saturation.") })
+    );
+    assert_eq!(ctx.style().visuals.selection.stroke.color, live);
+    let page = draw(&mut settings, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(settings.is_open());
+    assert!(settings.preview().classic);
+    assert_eq!(settings.preview().appearance, before);
+    assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
+    assert_eq!(
+        page.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        appearance_node(&page, "Custom colour").0
+    );
+    click(&mut settings, "Custom colour");
+    draw(&mut settings, vec![]);
+    type_hex(&mut settings, "#AA33FF");
+    draw(&mut settings, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(ctx.style().visuals.selection.stroke.color, live);
+    click(&mut settings, "Apply");
+    let mut storage = Store::default();
+    eframe::set_value(&mut storage, "preferences", &settings.current);
+    let saved = Preferences::load(Some(&storage));
+    assert!(saved.classic);
+    assert_eq!(saved.appearance.accent, theme::Accent::Custom);
+    assert_eq!(saved.appearance.custom_accent, [170, 51, 255]);
+    let mut settings = Settings {
+        current: saved,
+        ..Default::default()
+    };
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    click(&mut settings, "Aqua");
+    click(&mut settings, "Custom colour");
+    for _ in 0..12 {
+        draw(&mut settings, vec![]);
+    }
+    let page = draw(&mut settings, vec![]);
+    assert!(has_hex(&page, "#AA33FF"), "remember the accepted colour");
+    let swatches = page
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if r.rect.size() == egui::vec2(50., 14.) => Some(r.fill),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(swatches.len(), 4);
+    assert_eq!(
+        swatches[0], live,
+        "show the custom colour on Studio Dark before accepting it"
+    );
+    assert_eq!(
+        ctx.style().visuals.selection.stroke.color,
+        Color32::from_rgb(0x39, 0xBB, 0xAA)
+    );
+    draw(&mut settings, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(settings.preview().appearance.accent, theme::Accent::Custom);
+    assert_eq!(ctx.style().visuals.selection.stroke.color, live);
+}
+
+#[test]
+fn f2090_theme_arrows_pick_local_and_builtin_cards_and_preserve_a_missing_skin() {
+    use egui::{Key, Modifiers};
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let themes = root.join("Themes");
+    fs::create_dir(&themes).unwrap();
+    let path = themes.join("night.json");
+    write_theme(&path, "night", "Night", "dark", "#123456");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut settings = Settings::with_state_root(Some(&root));
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    let draw = |settings: &mut Settings, events| appearance_frame(&ctx, settings, events);
+    let page = draw(&mut settings, vec![]);
+    draw(&mut settings, vec![focus(&page, "Studio Dark")]);
+    for (direction, label, panel) in [
+        (Key::ArrowRight, "Ember Graphite", [0x14, 0x13, 0x10]),
+        (Key::ArrowRight, "Night", [0x12, 0x34, 0x56]),
+        (Key::ArrowLeft, "Ember Graphite", [0x14, 0x13, 0x10]),
+        (Key::ArrowRight, "Night", [0x12, 0x34, 0x56]),
+    ] {
+        draw(&mut settings, vec![key(direction, Modifiers::NONE)]);
+        let page = draw(&mut settings, vec![]);
+        let (id, node) = appearance_node(&page, label);
+        assert_eq!(
+            page.platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .focus,
+            id
+        );
+        assert_eq!(node.toggled(), Some(accesskit::Toggled::True), "{label}");
+        assert_eq!(ctx.style().visuals.window_fill.to_array()[..3], panel);
+    }
+    let page = draw(&mut settings, vec![]);
+    draw(&mut settings, vec![appearance_click(&page, "Apply")]);
+    let mut storage = Store::default();
+    eframe::set_value(&mut storage, "preferences", &settings.current);
+    drop(settings);
+    fs::write(&path, "bad data").unwrap();
+    let mut settings = Settings::with_state_root(Some(&root));
+    settings.current = Preferences::load(Some(&storage));
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    let page = draw(&mut settings, vec![]);
+    assert_eq!(
+        ctx.style().visuals.window_fill,
+        Color32::from_rgb(0x26, 0x28, 0x2c)
+    );
+    assert_eq!(
+        appearance_node(&page, "Studio Dark").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    write_theme(&path, "night", "Night", "dark", "#314159");
+    draw(
+        &mut settings,
+        vec![appearance_click(&page, "Reload themes")],
+    );
+    let page = draw(&mut settings, vec![]);
+    assert_eq!(
+        appearance_node(&page, "Night").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    assert_eq!(
+        ctx.style().visuals.window_fill,
+        Color32::from_rgb(0x31, 0x41, 0x59)
+    );
+}
+
+#[test]
+fn f1898_first_launch_matches_the_selected_card_before_and_after_an_explicit_pick() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut settings = Settings::default();
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    let initial = ctx.style().visuals.clone();
+    settings.open();
+    let page = appearance_frame(&ctx, &mut settings, vec![]);
+    assert_eq!(
+        appearance_node(&page, "Studio Dark").1.toggled(),
+        Some(accesskit::Toggled::True)
+    );
+    appearance_frame(
+        &ctx,
+        &mut settings,
+        vec![appearance_click(&page, "Studio Dark")],
+    );
+    assert_eq!(initial.window_fill, Color32::from_rgb(0x26, 0x28, 0x2C));
+    assert_eq!(
+        initial.selection.stroke.color,
+        Color32::from_rgb(0xFF, 0x9F, 0x1C)
+    );
+    assert_eq!(initial, ctx.style().visuals);
+}
+
+#[test]
+fn f1908_legacy_default_keeps_studio_dark_when_classic_is_applied_and_reopened() {
+    let mut storage = Store::default();
+    for dark in ["None", "Some(StudioLight)"] {
+        eframe::Storage::set_string(
+            &mut storage,
+            "preferences",
+            format!("(language:English,appearance:(dark:{dark},scale:125))"),
+        );
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut settings = Settings {
+            current: Preferences::load(Some(&storage)),
+            ..Default::default()
+        };
+        settings.apply_stored_appearance(&ctx);
+        settings.open();
+        let page = appearance_frame(&ctx, &mut settings, vec![]);
+        let page = appearance_frame(
+            &ctx,
+            &mut settings,
+            vec![appearance_click(&page, "Classic")],
+        );
+        let panel = Color32::from_rgb(0x2B, 0x2D, 0x31);
+        assert_eq!(ctx.style().visuals.window_fill, panel);
+        assert!(theme::solid_clips());
+        appearance_frame(&ctx, &mut settings, vec![appearance_click(&page, "Apply")]);
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let mut reopened = Settings {
+            current: Preferences::load(Some(&storage)),
+            ..Default::default()
+        };
+        let fresh = egui::Context::default();
+        reopened.apply_stored_appearance(&fresh);
+        assert_eq!(reopened.current.appearance.scale, 125);
+        assert_eq!(fresh.style().visuals.window_fill, panel);
+        assert_eq!(fresh.style().visuals.window_corner_radius.nw, 3);
+        assert_eq!(theme::track_color(0), Color32::from_rgb(0x7F, 0xB8, 0x7A));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn f2090_folder_command_is_local_and_linked_theme_paths_refuse_actions() {
@@ -428,7 +735,7 @@ fn f2090_folder_command_is_local_and_linked_theme_paths_refuse_actions() {
 }
 
 #[test]
-fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() {
+fn f2080_catalog_themes_are_copied_only_on_explicit_duplicate_and_survive_removal() {
     use ndms_catalog::{Cancellation, Catalog, Source, Store as CatalogStore};
     use std::time::{Duration, Instant};
 
@@ -552,7 +859,10 @@ fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() 
     assert!(button(&page, "Local Theme").is_some());
     assert!(button(&page, "Conflicting Catalog Name").is_none());
     assert!(button(&page, "Reserved Catalog Name").is_none());
-    assert_eq!(appearance_node(&page, "Catalog Night").1.has_popup(), None);
+    assert_eq!(
+        appearance_node(&page, "Catalog Night").1.has_popup(),
+        Some(accesskit::HasPopup::Menu)
+    );
     assert_eq!(
         appearance_node(&page, "Local Theme").1.has_popup(),
         Some(accesskit::HasPopup::Menu)
@@ -613,16 +923,35 @@ fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() 
     });
     assert!(button(&fallback, "Catalog Night").is_none());
 
-    fs::write(&theme_file, valid).unwrap();
+    fs::write(&theme_file, &valid).unwrap();
     let page = click(&mut reopened, &fallback, "Reload themes");
     assert_ne!(
         ctx.style().visuals.window_fill,
         Color32::from_rgb(0x17, 0x34, 0x55)
     );
     assert!(button(&page, "Local Theme").is_some());
-    wait_for(&mut reopened, &|_| {
+    let page = wait_for(&mut reopened, &|_| {
         ctx.style().visuals.window_fill == catalog_color
     });
+    assert_eq!(fs::read_dir(&themes).unwrap().count(), 1);
+    frame(&mut reopened, vec![focus(&page, "Catalog Night")]);
+    frame(
+        &mut reopened,
+        vec![key(egui::Key::F10, egui::Modifiers::SHIFT)],
+    );
+    let menu = frame(&mut reopened, vec![]);
+    assert!(button(&menu, "Submit theme…").is_none());
+    let page = click(&mut reopened, &menu, "Duplicate");
+    let copy = themes.join("catalog-night-copy.json");
+    assert_eq!(fs::read(&theme_file).unwrap(), valid);
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(&copy).unwrap()).unwrap();
+    assert_eq!(data["colors"]["Panel"], "#285067");
+    assert_eq!(
+        reopened.preview().user_dark_theme.as_deref(),
+        Some("catalog-night-copy")
+    );
+    click(&mut reopened, &page, "Cancel");
+    reopened.open();
     store
         .apply(
             store
@@ -641,5 +970,6 @@ fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() 
     click(&mut reopened, &page, "Cancel");
     assert_eq!(ctx.style().visuals.window_fill, builtin);
     assert_eq!(fs::read(&local_file).unwrap(), local_content);
-    assert_eq!(fs::read_dir(themes).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(themes).unwrap().count(), 2);
+    assert!(copy.is_file());
 }

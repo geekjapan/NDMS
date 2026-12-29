@@ -677,11 +677,12 @@ impl RemoteHub {
             core.presentation_generation = generation;
             core.extras = messages
                 .iter()
-                .filter(|message| {
-                    matches!(
-                        message["t"].as_str(),
-                        Some("theme" | "ses" | "mac" | "xy" | "foc" | "learn" | "clips" | "led")
-                    ) && message.to_string().len() <= 64 * 1024
+                .filter(|message| match message["t"].as_str() {
+                    Some("ses") => true,
+                    Some("theme" | "mac" | "xy" | "foc" | "learn" | "clips" | "led") => {
+                        message.to_string().len() <= 64 * 1024
+                    }
+                    _ => false,
                 })
                 .take(16)
                 .cloned()

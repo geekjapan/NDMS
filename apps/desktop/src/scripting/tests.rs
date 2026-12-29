@@ -1766,6 +1766,7 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
                 line: 141.try_into().unwrap(),
                 column: None,
                 message: "synthetic".into(),
+                log: Vec::new(),
             })))
             .unwrap();
         Pending {
@@ -3930,6 +3931,7 @@ fn shutdown_waits_for_script_execution_and_verification_without_applying_results
         let cancel = Cancellation::default();
         if checking {
             app.scripts.pending_approval = Some(PendingApproval {
+                remember: false,
                 stamp,
                 result: approval_result,
                 cancelled: false,

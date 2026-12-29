@@ -114,12 +114,8 @@ impl Owner<'_> {
                             param,
                         },
                         Control {
-                            name: format!(
-                                "Chain {} · {} {} · {name}",
-                                chain + 1,
-                                fx.slug(),
-                                slot + 1
-                            ),
+                            place: format!("Chain {} · {} {} · ", chain + 1, fx.slug(), slot + 1),
+                            name,
                             lane: AutomationLane {
                                 target: AutomationTarget::RackMidi {
                                     rack,

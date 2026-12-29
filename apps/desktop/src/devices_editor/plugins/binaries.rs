@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Context, Ui};
@@ -12,12 +13,18 @@ use ndms_session::{Command, ProjectSession, TrackId};
 
 use super::{POLL, WORKER_TIMEOUT, worker};
 use crate::devices_editor::BinarySelection;
-use crate::settings::{Language, plugin_scan::Roots};
+use crate::settings::{
+    Language,
+    plugin_scan::{Roots, Store},
+};
 use crate::theme;
 
 mod inventory;
 
-use inventory::{Counts, Event, Job, Outcome, Scan};
+#[cfg(all(test, target_os = "linux"))]
+mod rescan_tests;
+
+use inventory::{Classes, Counts, Event, Job, Outcome, Scan};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_focus_test.rs"]
@@ -26,17 +33,19 @@ mod native_focus_test;
 #[cfg(all(test, target_os = "linux"))]
 mod parameter_editor;
 
-type ScanResult = Result<(ApprovedBinary, Vec<PluginDescriptor>), String>;
+type ScanResult = Result<Vec<PluginDescriptor>, String>;
 
 #[derive(Default)]
 pub(super) struct BinaryInspector {
+    pub(super) store: Arc<Store>,
     generation: Option<u64>,
     request: Option<(BinarySelection, Option<PathBuf>)>,
     awaiting: Option<BinarySelection>,
     candidate: Option<(BinarySelection, StagedBinary)>,
     confirmed: bool,
     approval_revision: u64,
-    scanner: Option<(BinarySelection, String, Receiver<ScanResult>)>,
+    scanner: Option<(BinarySelection, ApprovedBinary, Receiver<ScanResult>)>,
+    retries: HashMap<PathBuf, Job>,
     approved: HashMap<PluginId, (PluginDescriptor, ApprovedBinary)>,
     from_settings: HashSet<PluginId>,
     inventory: Option<Scan>,
@@ -139,6 +148,8 @@ impl BinaryInspector {
                     item.instrument,
                     self.approval_revision,
                 )
+                .map(|plugin| plugin.with_sidechain(item.sidechain.is_some()))
+                .map(|entry| entry.with_metadata(item.vendor.as_deref(), item.category.as_deref()))
             })
             .collect()
     }
@@ -169,6 +180,7 @@ impl BinaryInspector {
         let generation = session.map(|session| session.stamp().generation);
         if self.generation != generation {
             *self = Self {
+                store: Arc::clone(&self.store),
                 generation,
                 ..Self::default()
             };
@@ -186,21 +198,34 @@ impl BinaryInspector {
         if std::mem::take(&mut self.confirmed)
             && let Some((request, candidate)) = self.candidate.take()
         {
-            let name = candidate
-                .source_path()
-                .file_name()
-                .expect("staged binary has a file name")
-                .to_string_lossy()
-                .into_owned();
-            match resolve_worker().and_then(|path| scan(path, candidate, request.expected)) {
-                Ok(receiver) => self.scanner = Some((request, name, receiver)),
-                Err(error) => {
-                    self.notice = Some((request, format!("Could not scan {name}. {error}")))
+            let binary = candidate.approve();
+            self.retries.remove(binary.source_path());
+            let count = self.approved.len();
+            self.approved.retain(|id, (_, previous)| {
+                if previous.source_path() == binary.source_path() && !previous.same_source(&binary)
+                {
+                    self.from_settings.remove(id);
+                    return false;
                 }
+                true
+            });
+            if self.approved.len() != count {
+                self.approval_revision += 1;
+            }
+            match resolve_worker().and_then(|path| {
+                scan(
+                    path,
+                    binary.clone(),
+                    request.expected,
+                    request.from_settings,
+                    Arc::clone(&self.store),
+                )
+            }) {
+                Ok(receiver) => self.scanner = Some((request, binary, receiver)),
+                Err(error) => self.finish_scan(request, binary, Err(error)),
             }
         }
-        if let Some((request, name, receiver)) = self.scanner.as_ref() {
-            let request = *request;
+        if let Some((_, _, receiver)) = self.scanner.as_ref() {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => {
@@ -209,30 +234,68 @@ impl BinaryInspector {
                 }
                 Err(TryRecvError::Disconnected) => Err("The binary scanner stopped.".into()),
             };
-            let result = result.map_err(|error| format!("Could not scan {name}. {error}"));
-            self.scanner = None;
-            let Some(session) =
-                session.filter(|session| session.track_index(request.track).is_some())
-            else {
-                return;
-            };
-            match result {
-                Ok((binary, descriptors)) if matches_selection(session, request) => {
-                    self.approval_revision += 1;
-                    for descriptor in descriptors {
-                        if request.from_settings {
-                            self.from_settings.insert(descriptor.id);
-                        } else {
-                            self.from_settings.remove(&descriptor.id);
-                        }
-                        self.approved
-                            .insert(descriptor.id, (descriptor, binary.clone()));
-                    }
-                    self.notice = None;
-                }
-                Ok(_) => {}
-                Err(error) => self.notice = Some((request, error)),
+            let (request, binary, _) = self.scanner.take().unwrap();
+            if session.is_some_and(|session| matches_selection(session, request)) {
+                self.finish_scan(request, binary, result);
+            } else if let Err(error) = result
+                && session.is_some_and(|session| session.track_index(request.track).is_some())
+            {
+                self.scan_error(request, &binary, error);
             }
+        }
+    }
+
+    fn scan_error(&mut self, request: BinarySelection, binary: &ApprovedBinary, error: String) {
+        let name = binary.source_path().file_name().unwrap().to_string_lossy();
+        self.notice = Some((request, format!("Could not scan {name}. {error}")));
+    }
+
+    fn finish_scan(
+        &mut self,
+        request: BinarySelection,
+        binary: ApprovedBinary,
+        result: ScanResult,
+    ) {
+        match result {
+            Ok(descriptors) => {
+                self.register(binary, request.from_settings, descriptors);
+                self.notice = None;
+            }
+            Err(error) => {
+                self.scan_error(request, &binary, error);
+                if self.approved.iter().any(|(id, (_, current))| {
+                    current.same_source(&binary)
+                        && request.expected.is_none_or(|expected| *id == expected)
+                }) {
+                    return;
+                }
+                self.retries.insert(
+                    binary.source_path().to_owned(),
+                    Job {
+                        approval: binary,
+                        from_settings: request.from_settings,
+                        classes: Classes::Retry(request.expected),
+                    },
+                );
+            }
+        }
+    }
+
+    fn register(
+        &mut self,
+        binary: ApprovedBinary,
+        from_settings: bool,
+        descriptors: Vec<PluginDescriptor>,
+    ) {
+        self.approval_revision += 1;
+        for descriptor in descriptors {
+            if from_settings {
+                self.from_settings.insert(descriptor.id);
+            } else {
+                self.from_settings.remove(&descriptor.id);
+            }
+            self.approved
+                .insert(descriptor.id, (descriptor, binary.clone()));
         }
     }
 
@@ -246,15 +309,47 @@ impl BinaryInspector {
         let mut search = None;
         let tr = |text| lang.text(text);
         let start = ui.add_enabled(
-            self.can_choose() && self.candidate.is_none() && !self.approved.is_empty(),
+            self.can_choose() && self.candidate.is_none(),
             egui::Button::new(tr("Search saved folders and rescan approved plug-ins")),
         );
-        ui.weak(tr("Approved rescans use the saved scan folders."));
+        ui.weak(tr(
+            "Rescan retries failed scans of approved binaries. New or changed files require review.",
+        ));
+        if !self.approved.is_empty() || !self.retries.is_empty() {
+            ui.collapsing(tr("Binaries included in rescan"), |ui| {
+                let mut jobs = self.inventory_jobs();
+                jobs.sort_by(|a, b| a.approval.source_path().cmp(b.approval.source_path()));
+                egui::ScrollArea::vertical()
+                    .id_salt("rescan-scope")
+                    .max_height(130.)
+                    .show_rows(ui, ui.spacing().interact_size.y, jobs.len(), |ui, rows| {
+                        for job in &jobs[rows] {
+                            let status = match job.classes {
+                                Classes::Retry(_) => tr("Retry failed scan"),
+                                Classes::Refresh(_) => tr("Refresh"),
+                            };
+                            let scope = if job.from_settings {
+                                tr("Saved folders only")
+                            } else {
+                                tr("Manually selected")
+                            };
+                            let path = job.approval.source_path();
+                            let name = path.file_name().unwrap().to_string_lossy();
+                            let format = crate::settings::plugin_scan::label(job.approval.format());
+                            ui.add(
+                                egui::Label::new(format!("{name} · {format} · {scope} · {status}"))
+                                    .truncate(),
+                            )
+                            .on_hover_text(path.display().to_string());
+                        }
+                    });
+            });
+        }
         if start.clicked() {
             let jobs = self.inventory_jobs();
             self.inventory_report = None;
             let roots = roots();
-            match Scan::start(jobs, roots.clone(), log_dir) {
+            match Scan::start(jobs, roots.clone(), log_dir, Arc::clone(&self.store)) {
                 Ok(scan) => {
                     self.inventory = Some(scan);
                     search = Some(roots);
@@ -321,20 +416,27 @@ impl BinaryInspector {
         let mut artifacts: HashMap<_, Vec<Job>> = HashMap::new();
         for (id, (_, approval)) in &self.approved {
             let jobs = artifacts.entry(approval.source_path()).or_default();
-            if let Some(job) = jobs
+            if let Some(Job {
+                classes: Classes::Refresh(ids),
+                ..
+            }) = jobs
                 .iter_mut()
                 .find(|job| job.approval.same_approval(approval))
             {
-                job.ids.push(*id);
+                ids.push(*id);
             } else {
                 jobs.push(Job {
                     approval: approval.clone(),
                     from_settings: self.from_settings.contains(id),
-                    ids: vec![*id],
+                    classes: Classes::Refresh(vec![*id]),
                 });
             }
         }
-        artifacts.into_values().flatten().collect()
+        artifacts
+            .into_values()
+            .flatten()
+            .chain(self.retries.values().cloned())
+            .collect()
     }
 
     fn poll_inventory(&mut self, ctx: &Context) {
@@ -370,16 +472,39 @@ impl BinaryInspector {
     }
 
     fn apply_inventory_result(&mut self, job: Job, outcome: Outcome) {
+        let Classes::Refresh(ids) = job.classes else {
+            let path = job.approval.source_path();
+            if !self
+                .retries
+                .get(path)
+                .is_some_and(|retry| retry.approval.same_approval(&job.approval))
+            {
+                return;
+            }
+            if matches!(
+                outcome,
+                Outcome::Failed | Outcome::NoAnswer | Outcome::Timeout | Outcome::Unavailable
+            ) {
+                return;
+            }
+            self.retries.remove(path);
+            if let Outcome::Found(mut descriptors) = outcome {
+                descriptors.retain(|entry| !self.approved.contains_key(&entry.id));
+                self.register(job.approval, job.from_settings, descriptors);
+                self.notice = None;
+            }
+            return;
+        };
         let mut refreshed: HashMap<_, _> = match outcome {
             Outcome::Found(descriptors) => descriptors
                 .into_iter()
                 .map(|info| (info.id, info))
                 .collect(),
             Outcome::OutOfScope | Outcome::Expired => HashMap::new(),
-            Outcome::Failed | Outcome::Timeout => return,
+            Outcome::Failed | Outcome::NoAnswer | Outcome::Timeout | Outcome::Unavailable => return,
         };
         let mut changed = false;
-        for id in job.ids {
+        for id in ids {
             if let Some((descriptor, approved)) = self.approved.get_mut(&id)
                 && approved.same_approval(&job.approval)
             {
@@ -403,6 +528,7 @@ impl BinaryInspector {
         session: &ProjectSession,
         track: TrackId,
         index: usize,
+        visibility: &crate::settings::plugin_visibility::Visibility,
         commands: &mut Vec<Command>,
     ) {
         ui.collapsing("Native plug-ins", |ui| {
@@ -415,7 +541,11 @@ impl BinaryInspector {
                 self.choose(ui, session, track, format, None);
             }
             self.review(ui, track, None, false);
-            let mut found: Vec<_> = self.approved.values().collect();
+            let mut found: Vec<_> = self
+                .approved
+                .values()
+                .filter(|(plugin, _)| visibility.enabled(plugin.id))
+                .collect();
             found.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
             for (plugin, _) in found {
                 if plugin.instrument {
@@ -566,33 +696,61 @@ fn matches_selection(session: &ProjectSession, request: BinarySelection) -> bool
 
 fn scan(
     path: PathBuf,
-    candidate: StagedBinary,
+    binary: ApprovedBinary,
     expected: Option<PluginId>,
+    from_settings: bool,
+    store: Arc<Store>,
 ) -> Result<Receiver<ScanResult>, String> {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("ndms-approved-plugin-scan".into())
         .spawn(move || {
-            let binary = candidate.approve();
-            let result = (|| {
-                let mut descriptors = ndms_plugins::scan_binary(&path, &binary, WORKER_TIMEOUT)
-                    .map_err(|error| match error {
-                        PluginError::Timeout | PluginError::WorkerExit(_) => error.to_string(),
-                        _ => "The scanner could not read the selected plug-in.".into(),
-                    })?;
-                if let Some(id) = expected {
-                    descriptors.retain(|plugin| plugin.id == id);
-                }
-                if descriptors.is_empty() {
-                    return Err(if expected.is_some() {
-                        "The selected binary does not supply the plug-in saved in this project."
-                    } else {
-                        "No VST plug-in was found in the selected binary."
+            let scanned = ndms_plugins::scan_binary(&path, &binary, WORKER_TIMEOUT);
+            // A missing scanner is not evidence of a broken plug-in.
+            let launched = !matches!(
+                scanned,
+                Err(PluginError::Io(_) | PluginError::InvalidRequest(_))
+            );
+            let timed_out = matches!(scanned, Err(PluginError::Timeout));
+            if launched {
+                let found = scanned.as_deref().ok().filter(|items| !items.is_empty());
+                store.record(&binary, from_settings, found);
+            }
+            let result = scanned
+                .map_err(|error| match error {
+                    PluginError::Timeout | PluginError::WorkerExit(_) => error.to_string(),
+                    _ => "The scanner could not read the selected plug-in.".into(),
+                })
+                .and_then(|mut descriptors| {
+                    if let Some(id) = expected {
+                        descriptors.retain(|plugin| plugin.id == id);
                     }
-                    .into());
-                }
-                Ok((binary, descriptors))
-            })();
+                    if descriptors.is_empty() {
+                        return Err(if expected.is_some() {
+                            "The selected binary does not supply the plug-in saved in this project."
+                        } else if binary.format() == BinaryFormat::Au {
+                            "No supported Audio Unit was found in the selected bundle."
+                        } else {
+                            "No VST plug-in was found in the selected binary."
+                        }
+                        .into());
+                    }
+                    Ok(descriptors)
+                });
+            if let Some(dir) = store.log_dir() {
+                let counts = Counts {
+                    total: 1,
+                    done: 1,
+                    refreshed: usize::from(result.is_ok()),
+                    timed_out: usize::from(timed_out),
+                    failed: usize::from(result.is_err() && !timed_out),
+                    ..Counts::default()
+                };
+                store.log_failed.store(
+                    inventory::write_log(&dir, &counts, 0, false).is_err(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
             let _ = sender.send(result);
         })
         .map_err(|error| error.to_string())?;
@@ -642,11 +800,18 @@ impl crate::devices_editor::DeviceEditor {
     ) -> ApprovedBinary {
         let path = PathBuf::from(std::env::var_os(variable).expect("self-built fixture"));
         let staged = StagedBinary::stage(format, &path).unwrap();
-        let (binary, descriptors) = scan(worker("ndms-plugin-scan").unwrap(), staged, None)
-            .unwrap()
-            .recv_timeout(WORKER_TIMEOUT)
-            .unwrap()
-            .unwrap();
+        let binary = staged.approve();
+        let descriptors = scan(
+            worker("ndms-plugin-scan").unwrap(),
+            binary.clone(),
+            None,
+            false,
+            Arc::default(),
+        )
+        .unwrap()
+        .recv_timeout(WORKER_TIMEOUT)
+        .unwrap()
+        .unwrap();
         let inspector = &mut self.plugins.binaries;
         inspector.generation = Some(session.stamp().generation);
         inspector.approval_revision += 1;
@@ -675,8 +840,8 @@ impl crate::devices_editor::DeviceEditor {
             .validate_for_launch()
             .map(|_| ())
             .map_err(|error| error.to_string());
-        tx.send(result.map(|()| (binary, descriptors))).unwrap();
-        inspector.scanner = Some((request, "Fixture".into(), rx));
+        tx.send(result.map(|()| descriptors)).unwrap();
+        inspector.scanner = Some((request, binary, rx));
         inspector.poll_with_worker(ctx, Some(session), || panic!("unexpected scan"));
     }
 }
@@ -926,12 +1091,19 @@ mod tests {
             assert_eq!(devices[1]["bypassed"], true);
         };
         check(&app, false);
-        for label in ["First", "Allow and enable this plug-in"] {
-            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-            let point = text_position(&shapes, label);
-            let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
-            assert!(commands.is_empty());
-        }
+        assert!(app.devices_detail_visible);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(track)
+        );
+        assert_eq!(
+            app.device_editor.palette_anchor(session, track),
+            Some(device)
+        );
+        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+        let point = text_position(&shapes, "Allow and enable this plug-in");
+        let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
+        assert!(commands.is_empty());
         check(&app, false);
         let mut actions = Vec::new();
         app.poll_plugin_editor(&ctx, &mut actions);
@@ -950,8 +1122,52 @@ mod tests {
         app.device_editor
             .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
         assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        let restored = session.stamp();
+        let press = |app: &mut Desktop, label| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+            let point = text_position(&shapes, label);
+            frame(&ctx, &mut app.device_editor, session, track, Some(point));
+            let mut actions = Vec::new();
+            app.poll_plugin_editor(&ctx, &mut actions);
+            app.dispatch_frame_actions(&ctx, actions);
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.device_editor
+                .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
+            assert_eq!(session.stamp(), restored);
+            app.playback.hosted_plan(session).unwrap().is_active()
+        };
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.device_editor.plugins.playback_loads.insert(
+            (track, device),
+            crate::playback::hosted_loading::Status::Failed("Selected plug-in changed.".into()),
+        );
         let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-        text_position(&shapes, "Allow this plug-in to process audio");
+        text_position(&shapes, "Choose VST2 plug-in…");
+        text_position(&shapes, "Try again");
+        let replacement = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        app.device_editor
+            .plugins
+            .binaries
+            .approved
+            .get_mut(&plugin)
+            .unwrap()
+            .1 = replacement;
+        app.poll_plugin_editor(&ctx, &mut Vec::new());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        assert!(!press(&mut app, "Revoke processing approval"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert_eq!(
+            session.document().manifest()["tracks"][1]["devices"][0]["bypassed"],
+            false
+        );
     }
 
     #[test]
@@ -1351,6 +1567,99 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the self-built mixed AUv2 bundle and scanner on macOS"]
+    fn f1666_au_effect_review_registers_the_selected_class_for_the_editor() {
+        use super::super::{Card, HostedApproval, PluginInspector};
+        use ndms_session::DeviceKind;
+        use std::time::Instant;
+
+        let fixture = PathBuf::from(std::env::var_os("NDMS_TEST_AU_INSTRUMENT_FIXTURE").unwrap());
+        let worker = PathBuf::from(std::env::var_os("NDMS_TEST_AU_SCANNER").unwrap());
+        let plugin: PluginId = "au:aufx:NDN1:Ndms".parse().unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Review".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let ctx = Context::default();
+        let mut inspector = PluginInspector::default();
+        inspector.binaries.poll(&ctx, Some(&session));
+        inspector.select_discovered_plugin(&session, BinaryFormat::Au, fixture.clone());
+        let (request, selected) = inspector.take_binary_selection_request().unwrap();
+        assert_eq!(selected.as_ref(), Some(&fixture));
+        let staged = StagedBinary::stage(request.format, &fixture).unwrap();
+        inspector.set_binary_candidate(request, Ok(staged), Some(&session));
+        inspector
+            .binaries
+            .poll_with_worker(&ctx, Some(&session), || panic!("unapproved scan"));
+        let catalog =
+            |inspector: &PluginInspector| inspector.browser_catalog(session.stamp().generation);
+        assert!(catalog(&inspector).is_empty());
+        inspector.binaries.confirmed = true;
+        inspector
+            .binaries
+            .poll_with_worker(&ctx, Some(&session), || Ok(worker));
+        let deadline = Instant::now() + WORKER_TIMEOUT;
+        while inspector.binaries.scanner.is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(POLL);
+            inspector
+                .binaries
+                .poll_with_worker(&ctx, Some(&session), || panic!("second scan"));
+        }
+        let found = catalog(&inspector);
+        assert_eq!(found.len(), 3, "{:?}", inspector.binaries.notice);
+        let effect = found.iter().find(|item| item.id == plugin).unwrap();
+        assert!(!effect.instrument);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertNamedHostedPlugin {
+                    track,
+                    index: Some(0),
+                    plugin_id: plugin,
+                    name: effect.name.clone(),
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (_, value) = session.hosted_device(track, device, plugin).unwrap();
+        assert_eq!(value["bypassed"], true);
+        let card = Card {
+            id: device,
+            stage: DeviceKind::Audio,
+            slot: 0,
+            value,
+        };
+        assert!(!inspector.processing_allowed(&session, card));
+        assert!(inspector.open_inserted(&session, track, device, plugin));
+        let (target, native) = inspector.pending_open.take().unwrap();
+        assert!(native);
+        assert!(target.matches(&session, &inspector.binaries, &inspector.rack_approved));
+        assert!(inspector.allowed.is_empty());
+        inspector.confirm_processing(&HostedApproval {
+            stamp: session.stamp(),
+            track,
+            device,
+            plugin_id: plugin,
+            binary: target.binary.clone(),
+        });
+        assert_eq!(
+            inspector.processing_allowed(&session, card),
+            cfg!(target_os = "macos")
+        );
+        inspector.binaries.poll(&ctx, None);
+        assert!(!inspector.processing_allowed(&session, card));
+        assert!(!target.matches(&session, &inspector.binaries, &inspector.rack_approved));
+    }
+
+    #[test]
     fn plugin_scan_reconciles_only_classes_of_the_exact_existing_approval() {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join(if cfg!(windows) {
@@ -1390,7 +1699,7 @@ mod tests {
         let mut jobs = inspector.inventory_jobs();
         assert_eq!(jobs.len(), 1);
         let job = jobs.pop().unwrap();
-        assert_eq!(job.ids.len(), 2);
+        assert!(matches!(&job.classes, Classes::Refresh(ids) if ids.len() == 2));
         inspector.apply_inventory_result(
             job.clone(),
             Outcome::Found(vec![info(first, "Updated"), info(unknown, "Unapproved")]),

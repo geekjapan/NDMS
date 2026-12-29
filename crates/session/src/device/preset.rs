@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 use ndms_effects::ParameterInfo;
 use ndms_instruments::aurora_authoring::{KIND as AURORA, PresetTables};
+use ndms_instruments::twin_authoring::{PresetPatterns, TwinProgram};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub struct PresetPatch {
     sampler: Option<SamplerPreset>,
     #[serde(skip)]
     aurora_tables: Option<PresetTables>,
+    #[serde(skip)]
+    twin_patterns: Option<PresetPatterns>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +84,31 @@ impl FactoryPreset {
         patch.grain_source = self.grain_source;
         Some(patch)
     }
+}
+
+/// Include sample-backed rows for consumers that can prepare Mosaic programs.
+/// The parameter-only catalog and its callers continue to expose just Mosaic Init.
+pub fn browser_factory_catalog() -> impl Iterator<Item = &'static FactoryPreset> {
+    static MOSAIC: OnceLock<Vec<FactoryPreset>> = OnceLock::new();
+    let multisamples = MOSAIC.get_or_init(|| {
+        crate::factory_mosaic_presets()
+            .iter()
+            .filter(|preset| preset.name != "Init")
+            .map(|preset| FactoryPreset {
+                id: format!("mosaic/{}", preset.name),
+                category: preset.folder.into(),
+                kind: DeviceKind::Instrument,
+                builtin_kind: 17,
+                grain_source: None,
+                named_params: preset
+                    .parameters()
+                    .into_iter()
+                    .map(|(id, value)| (id.to_owned(), value))
+                    .collect(),
+            })
+            .collect()
+    });
+    factory_catalog().iter().chain(multisamples)
 }
 
 pub fn factory_catalog() -> &'static [FactoryPreset] {
@@ -125,7 +153,7 @@ impl PresetState {
     pub fn sanitized(mut self) -> Self {
         if !self.id.is_empty()
             && !valid_preset_name(&self.id)
-            && !factory_catalog().iter().any(|preset| preset.id == self.id)
+            && !browser_factory_catalog().any(|preset| preset.id == self.id)
         {
             self.id.clear();
         }
@@ -234,6 +262,14 @@ impl PresetPatch {
             .map(|entry| entry.slug)
     }
 
+    pub fn with_twin_patterns(mut self, patterns: PresetPatterns) -> Option<Self> {
+        if self.kind != DeviceKind::Instrument || self.builtin_kind != 18 {
+            return None;
+        }
+        self.twin_patterns = Some(patterns);
+        Some(self)
+    }
+
     pub fn with_aurora_tables(mut self, tables: PresetTables) -> Option<Self> {
         if self.kind != DeviceKind::Instrument || self.builtin_kind != AURORA {
             return None;
@@ -267,6 +303,7 @@ impl PresetPatch {
             grain_sample: None,
             sampler: None,
             aurora_tables: None,
+            twin_patterns: None,
         })
     }
 
@@ -332,6 +369,7 @@ impl PresetPatch {
             grain_sample: None,
             sampler: None,
             aurora_tables: None,
+            twin_patterns: None,
         })
     }
 }
@@ -392,7 +430,7 @@ fn read_node(
 
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
     let builtin = code(device, kind)?;
-    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=11 | 13..=16))
+    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=11 | 13..=16 | 18))
         || (kind == DeviceKind::Audio && (builtin == 15 || !device["state"].is_null()))
     {
         return Err(UNSUPPORTED);
@@ -510,8 +548,10 @@ impl PresetPatch {
 
     fn validate(&self) -> Result<(), SessionError> {
         let controls = controls(self.kind, self.builtin_kind).ok_or(UNSUPPORTED)?;
-        if self.grain_input().is_some()
-            && (self.kind != DeviceKind::Instrument || self.builtin_kind != 10)
+        if self.twin_patterns.is_some()
+            && (self.kind != DeviceKind::Instrument || self.builtin_kind != 18)
+            || self.grain_input().is_some()
+                && (self.kind != DeviceKind::Instrument || self.builtin_kind != 10)
             || self.sampler.is_some()
                 && (self.kind != DeviceKind::Instrument || self.builtin_kind != 1)
             || controls.len() != self.values.len()
@@ -527,14 +567,17 @@ impl PresetPatch {
 
     pub fn rack_parameters(&self) -> Option<Vec<(usize, f32)>> {
         self.validate().ok()?;
-        (self.aurora_tables.is_none() && self.grain_input().is_none() && self.sampler.is_none())
-            .then(|| {
-                self.values
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, value)| value.map(|value| (index, value)))
-                    .collect()
-            })
+        (self.aurora_tables.is_none()
+            && self.grain_input().is_none()
+            && self.sampler.is_none()
+            && self.twin_patterns.is_none())
+        .then(|| {
+            self.values
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| value.map(|value| (index, value)))
+                .collect()
+        })
     }
 }
 
@@ -643,6 +686,13 @@ pub(super) fn apply(
             &edited,
             None,
         )?;
+    } else if kind == DeviceKind::Instrument && builtin == 18 {
+        let original = read_native_state(edit, pos)?;
+        let mut program = TwinProgram::read(original.as_deref())?;
+        program.apply_preset(&patch.values, patch.twin_patterns.as_ref())?;
+        if let Some(bytes) = program.edited_state() {
+            set_native_state(edit, pos, bytes)?;
+        }
     } else if kind == DeviceKind::Instrument && builtin != 1 {
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(builtin, original.as_deref())?;

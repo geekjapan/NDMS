@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Take and MIDI pass semantics follow Nota ea4778c2.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use ndms_midi::{ExpressionDimension, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -105,7 +106,8 @@ impl Recording {
                 };
                 let automation =
                     &session.document().manifest()["tracks"][plan.track_index]["automation"];
-                let written = self.place_midi_automation(
+                let written = Self::place_midi_automation(
+                    &self.events,
                     &mut pass,
                     plan.track_index,
                     automation,
@@ -113,8 +115,7 @@ impl Recording {
                     &timeline,
                 )?;
                 let first = span.capture_start;
-                let events = self
-                    .event_range(first, first + frame_count)
+                let events = event_range(&self.events, first, first + frame_count)
                     .iter()
                     .filter_map(|event| match *event {
                         Event::Midi {
@@ -127,8 +128,13 @@ impl Recording {
                         _ => None,
                     });
                 let mut clip = json!({"notes":[]});
-                let mut placement =
-                    fold_midi(&mut MidiFold::default(), events, &span, &timeline, false);
+                let mut placement = fold_midi(
+                    &mut MidiFold::default(),
+                    events,
+                    &span,
+                    &timeline,
+                    PassEnd::Stop,
+                );
                 placement
                     .controllers
                     .retain(|&(_, controller), _| !written.contains(&controller));
@@ -417,7 +423,7 @@ impl Recording {
     }
 
     fn place_midi_automation(
-        &self,
+        events: &[Event],
         pass: &mut RecordedPass,
         track: usize,
         automation: &Value,
@@ -463,7 +469,7 @@ impl Recording {
                     (controller, BTreeMap::from([(take.start_frame, sweep.held)]))
                 })
                 .collect();
-            for event in self.event_range(start, end) {
+            for event in event_range(events, start, end) {
                 if let Event::Midi {
                     frame,
                     pickup_frames: None,
@@ -577,8 +583,11 @@ impl Recording {
         let mut mode_override = None;
         let mut replace_first_pass = false;
         for (index, take) in takes.iter().enumerate() {
-            let events =
-                self.event_range(take.capture_start, take.capture_start + take.frame_count);
+            let events = event_range(
+                &self.events,
+                take.capture_start,
+                take.capture_start + take.frame_count,
+            );
             for event in events {
                 if let Event::LoopMode { frame, replace } = *event
                     && frame == take.capture_start
@@ -599,13 +608,6 @@ impl Recording {
         }
         for route in &self.config.midi {
             let track = track_as(tracks, route.track, 1)?;
-            let written = self.place_midi_automation(
-                pass,
-                route.track,
-                &track["automation"],
-                takes,
-                timeline,
-            )?;
             let cue = timeline.beat(if self.config.project_loop.is_some() {
                 self.config.begin()
             } else {
@@ -615,76 +617,20 @@ impl Recording {
                 MidiMode::Overdub if !replace_first_pass => 0,
                 _ => first,
             };
-            let mut messages = Vec::new();
-            let mut fold = MidiFold::default();
-            for (index, take) in takes.iter().enumerate() {
-                let start = take.capture_start;
-                let end = start + take.frame_count;
-                let range = self.event_range(start, end);
-                let midi = range.iter().filter_map(|event| match *event {
-                    Event::Midi {
-                        frame,
-                        pickup_frames,
-                        event,
-                    } if event.track == route.track => {
-                        let offset = pickup_frames
-                            .map_or(i128::from(frame - start), |frames| -i128::from(frames));
-                        Some((offset, event.channel, event.kind))
-                    }
-                    _ => None,
-                });
-                let mut placement =
-                    fold_midi(&mut fold, midi, take, timeline, index + 1 < takes.len());
-                if index >= first {
-                    placement
-                        .controllers
-                        .retain(|&(_, controller), _| !written.contains(&controller));
-                    messages.push(placement);
-                }
+            let messages = MidiLane {
+                events: &self.events,
+                takes,
+                timeline,
+                first,
+                cue,
+                end: PassEnd::Stop,
             }
-            if messages.iter().all(MidiPlacement::is_empty) {
-                continue;
-            }
-            let song_start = messages
-                .iter()
-                .filter(|message| !message.is_empty())
-                .map(|message| timeline.beat(message.start_frame) + message.first_offset(timeline))
-                .fold(cue, f64::min)
-                .max(0.0);
-            let song_end = takes[first..]
-                .iter()
-                .map(|take| timeline.beat(take.start_frame + take.frame_count))
-                .fold(song_start, f64::max);
-            let clips = array(&mut track["midiClips"])?;
-            let existing = midi_recording_target(clips, cue);
-            let clip = if let Some(index) = existing {
-                &mut clips[index]
-            } else {
-                clips.push(json!({"startBeat": song_start, "active": true, "notes": []}));
-                clips.last_mut().expect("clip just inserted")
-            };
-            let start = clip["startBeat"].as_f64().unwrap_or(0.0);
-            let clip_start = start.min(song_start);
-            if clip_start < start {
-                RecordedPass::extend_midi_clip_left(clip, clip_start);
-            }
-            let length = clip["lengthBeats"].as_f64().unwrap_or(0.0);
-            clip["lengthBeats"] = json!(length.max(song_end - clip_start));
-            for message in &messages {
-                let offset = timeline.beat(message.start_frame) - clip_start;
-                message.add_to_clip(clip, offset, timeline, None)?;
-            }
-            if self.config.session_slots {
+            .place(route.track, track, pass)?;
+            if self.config.session_slots && !messages.is_empty() {
                 input.insert(route.track, messages);
             }
         }
         Ok(input)
-    }
-
-    fn event_range(&self, start: u64, end: u64) -> &[Event] {
-        let first = self.events.partition_point(|event| event.frame() < start);
-        let last = self.events.partition_point(|event| event.frame() < end);
-        &self.events[first..last]
     }
 
     fn place_session(
@@ -700,7 +646,7 @@ impl Recording {
         let mut active = BTreeMap::new();
         let mut intervals = Vec::new();
         let mut wraps = Vec::new();
-        for event in self.event_range(0, end) {
+        for event in event_range(&self.events, 0, end) {
             if let Event::SessionWrap(wrap) = *event {
                 wraps.push(wrap);
                 continue;
@@ -1138,6 +1084,207 @@ impl Timeline {
 
 type NoteKey = (u8, u8, u64);
 
+/// Accepted loop events through a capture clock snapshot, shared with the preview worker.
+#[derive(Clone)]
+pub struct MidiReplay {
+    pub(crate) lanes: Vec<Arc<VecDeque<Event>>>,
+    pub(crate) passes: crate::passes::Passes,
+    pub(crate) last: u64,
+    pub(crate) latest: u64,
+    pub(crate) replace: Option<u64>,
+}
+
+impl MidiReplay {
+    pub fn replace_start(&self) -> Option<u64> {
+        self.replace
+    }
+
+    pub fn unchanged_since(&self, previous: &Self) -> bool {
+        self.last == previous.last
+            && self.latest == previous.latest
+            && self.replace == previous.replace
+            && self.lanes.len() == previous.lanes.len()
+            && self
+                .lanes
+                .iter()
+                .zip(&previous.lanes)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// Build a temporary playback document. The session and recovery files are untouched.
+    pub fn prepare(
+        &self,
+        document: &ProjectDocument,
+        tempo: &TempoMap,
+        rate: u32,
+    ) -> Result<ProjectDocument, RecordingError> {
+        if self.last >= crate::spool::MAX_TAKES as u64 {
+            return Err(RecordingError::TakeSize);
+        }
+        let timeline = Timeline::new(tempo.clone(), rate);
+        let mut manifest = document.manifest().clone();
+        let tracks = array(&mut manifest["tracks"])?;
+        let mut pass = RecordedPass::default();
+        let mut takes = Vec::new();
+        for index in 0..=self.last {
+            let capture_start = self
+                .passes
+                .capture_start(index)
+                .ok_or(RecordingError::TakeSize)?;
+            takes.push(Take {
+                start_frame: self.passes.arrangement_start(index),
+                capture_start,
+                frame_count: self.passes.capacity(index),
+                audio: Vec::new(),
+            });
+        }
+        let cue = timeline.beat(takes[0].start_frame);
+        let first = self
+            .replace
+            .map_or(0, |frame| self.passes.pass_at(frame) as usize);
+        for lane in &self.lanes {
+            let mut events: Vec<_> = lane
+                .iter()
+                .copied()
+                .filter(|event| event.frame() <= self.latest)
+                .collect();
+            events.sort_by_key(|e| e.frame());
+            let Some(Event::Midi { event, .. }) = events.first() else {
+                continue;
+            };
+            let track = track_as(tracks, event.track, 1)?;
+            MidiLane {
+                events: &events,
+                takes: &takes,
+                timeline: &timeline,
+                first,
+                cue,
+                end: PassEnd::Open,
+            }
+            .place(event.track, track, &mut pass)?;
+        }
+        pass.apply_to(&mut manifest)?;
+        Ok(document.with_session_manifest(manifest)?)
+    }
+}
+
+fn event_range(events: &[Event], start: u64, end: u64) -> &[Event] {
+    let first = events.partition_point(|event| event.frame() < start);
+    let last = events.partition_point(|event| event.frame() < end);
+    &events[first..last]
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PassEnd {
+    Wrap,
+    Stop,
+    Open,
+}
+
+struct MidiLane<'a> {
+    events: &'a [Event],
+    takes: &'a [Take],
+    timeline: &'a Timeline,
+    first: usize,
+    cue: f64,
+    end: PassEnd,
+}
+
+impl MidiLane<'_> {
+    fn place(
+        &self,
+        track_index: usize,
+        track: &mut Value,
+        pass: &mut RecordedPass,
+    ) -> Result<Vec<MidiPlacement>, RecordingError> {
+        let Self {
+            takes,
+            timeline,
+            first,
+            cue,
+            ..
+        } = *self;
+        let written = Recording::place_midi_automation(
+            self.events,
+            pass,
+            track_index,
+            &track["automation"],
+            takes,
+            timeline,
+        )?;
+        let mut messages = Vec::new();
+        let mut fold = MidiFold::default();
+        for (index, take) in takes.iter().enumerate() {
+            let start = take.capture_start;
+            let end = start + take.frame_count;
+            let range = event_range(self.events, start, end);
+            let midi = range.iter().filter_map(|event| match *event {
+                Event::Midi {
+                    frame,
+                    pickup_frames,
+                    event,
+                } if event.track == track_index => {
+                    let offset = pickup_frames
+                        .map_or(i128::from(frame - start), |frames| -i128::from(frames));
+                    Some((offset, event.channel, event.kind))
+                }
+                _ => None,
+            });
+            let mut placement = fold_midi(
+                &mut fold,
+                midi,
+                take,
+                timeline,
+                if index + 1 < takes.len() {
+                    PassEnd::Wrap
+                } else {
+                    self.end
+                },
+            );
+            if index >= first {
+                placement
+                    .controllers
+                    .retain(|&(_, controller), _| !written.contains(&controller));
+                messages.push(placement);
+            }
+        }
+        if messages.iter().all(MidiPlacement::is_empty) {
+            return Ok(Vec::new());
+        }
+        let song_start = messages
+            .iter()
+            .filter(|message| !message.is_empty())
+            .map(|message| timeline.beat(message.start_frame) + message.first_offset(timeline))
+            .fold(cue, f64::min)
+            .max(0.0);
+        let song_end = takes[first..]
+            .iter()
+            .map(|take| timeline.beat(take.start_frame + take.frame_count))
+            .fold(song_start, f64::max);
+        let clips = array(&mut track["midiClips"])?;
+        let existing = midi_recording_target(clips, cue);
+        let clip = if let Some(index) = existing {
+            &mut clips[index]
+        } else {
+            clips.push(json!({"startBeat": song_start, "active": true, "notes": []}));
+            clips.last_mut().expect("clip just inserted")
+        };
+        let start = clip["startBeat"].as_f64().unwrap_or(0.0);
+        let clip_start = start.min(song_start);
+        if clip_start < start {
+            RecordedPass::extend_midi_clip_left(clip, clip_start);
+        }
+        let length = clip["lengthBeats"].as_f64().unwrap_or(0.0);
+        clip["lengthBeats"] = json!(length.max(song_end - clip_start));
+        for message in &messages {
+            let offset = timeline.beat(message.start_frame) - clip_start;
+            message.add_to_clip(clip, offset, timeline, None)?;
+        }
+
+        Ok(messages)
+    }
+}
+
 #[derive(Default)]
 struct MidiPlacement {
     notes: Vec<Value>,
@@ -1300,7 +1447,7 @@ fn fold_midi(
     events: impl Iterator<Item = (i128, u8, MidiEventKind)>,
     take: &Take,
     timeline: &Timeline,
-    next_pass: bool,
+    end: PassEnd,
 ) -> MidiPlacement {
     let MidiFold { held, articulation } = state;
     let beat = |offset| timeline.midi_beat(take.start_frame, offset);
@@ -1415,6 +1562,11 @@ fn fold_midi(
             MidiEventKind::Articulation { index } => articulation[usize::from(channel)] = Some(index),
         }
     }
+    // While recording, a key still down belongs to live input until release or wrap.
+    if end == PassEnd::Open {
+        held.clear();
+    }
+    let next_pass = end == PassEnd::Wrap;
     for (key, note) in std::mem::take(held) {
         if next_pass {
             let carry = Held {

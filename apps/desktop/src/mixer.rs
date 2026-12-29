@@ -3,6 +3,7 @@
 // Compact strip dimensions and pan law footer adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use eframe::egui::{
@@ -21,16 +22,18 @@ use crate::workspace_ui::project_focus;
 mod cue;
 mod devices;
 mod folds;
+pub(crate) use folds::fold_button;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
 mod numeric;
+mod sections;
 pub(crate) use numeric::parse_parameter_quantity;
 mod stereo_map;
 mod track_faders;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum MixerView {
     #[default]
     Strips,
@@ -39,8 +42,13 @@ enum MixerView {
 
 const VIEW: &str = "mixer-view";
 
+pub(crate) fn routes_id() -> Id {
+    Id::new("mixer-midi-routes-visible")
+}
+
 pub(crate) fn map_selected(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<MixerView>(Id::new(VIEW))) == Some(MixerView::StereoMap)
+    ctx.data_mut(|data| data.get_persisted::<MixerView>(Id::new(VIEW)))
+        == Some(MixerView::StereoMap)
 }
 
 pub(crate) use cue::{Output as CueOutput, track_key as cue_key};
@@ -62,7 +70,7 @@ pub(crate) fn view_selector(ui: &mut Ui) {
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
         });
         if project_focus(ui, response).clicked() {
-            ui.data_mut(|data| data.insert_temp(Id::new(VIEW), view));
+            ui.data_mut(|data| data.insert_persisted(Id::new(VIEW), view));
         }
     }
 }
@@ -105,6 +113,7 @@ pub(crate) enum MixerSelection {
 
 #[derive(Default)]
 pub struct MixerInput {
+    pub(crate) toggle_group: Option<TrackId>,
     pub(crate) selection: Option<MixerSelection>,
     pub(crate) device: Option<(TrackId, Option<ndms_session::DeviceId>)>,
     pub commands: Vec<Command>,
@@ -113,6 +122,7 @@ pub struct MixerInput {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct StripHeights {
+    bands: f32,
     core: f32,
     full: f32,
     footer: f32,
@@ -137,14 +147,39 @@ fn height_id(host: egui::ViewportId) -> Id {
     Id::new(("mixer-content-height", host))
 }
 
+const STRIPS_WIDTH: &str = "mixer-strips-width";
+const ROUTES_WIDTH: f32 = 280.;
+
+pub(crate) fn window_width(ctx: &egui::Context, host: egui::ViewportId) -> f32 {
+    let (width, routes) = ctx.data_mut(|data| {
+        (
+            data.get_temp::<f32>(Id::new(STRIPS_WIDTH)).unwrap_or(720.),
+            data.get_persisted::<bool>(routes_id()).unwrap_or_default(),
+        )
+    });
+    let limit = ctx.input(|input| {
+        input
+            .raw
+            .viewports
+            .get(&host)
+            .and_then(|info| info.monitor_size)
+            .or(input.viewport().monitor_size)
+            .map_or(f32::INFINITY, |size| size.x.max(560.))
+    });
+    let extra = if routes {
+        ROUTES_WIDTH + ctx.style().spacing.item_spacing.x
+    } else {
+        0.
+    };
+    (width.max(560.) + extra).ceil().min(limit)
+}
+
 pub(crate) fn heights(ctx: &egui::Context, host: egui::ViewportId) -> Heights {
-    let (measured, layout, devices) = ctx.data_mut(|data| {
+    let (measured, layout) = ctx.data_mut(|data| {
         (
             data.get_temp::<StripHeights>(height_id(host))
                 .unwrap_or_default(),
             data.get_persisted::<StripLayout>(Id::new("mixer-strip-layout"))
-                .unwrap_or_default(),
-            data.get_temp::<devices::Visibility>(Id::new("mixer-device-section"))
                 .unwrap_or_default(),
         )
     });
@@ -155,11 +190,10 @@ pub(crate) fn heights(ctx: &egui::Context, host: egui::ViewportId) -> Heights {
         0.
     };
     let core = measured.core.max(STRIP_MIN);
-    let natural = if devices == devices::Visibility::Hidden {
-        core + footer
-    } else {
-        (measured.full.max(core) + footer).max(layout.devices_height())
-    };
+    let mut natural = measured.full.max(core) + footer;
+    if sections::Sections::read(ctx).wants_devices() {
+        natural = natural.max(layout.devices_height() + measured.bands);
+    }
     Heights {
         minimum: core + footer + padding,
         natural: natural + padding,
@@ -188,7 +222,8 @@ pub fn show(
     )
 }
 
-pub(crate) struct Readback {
+pub(crate) struct Readback<'a> {
+    pub folded_groups: &'a HashSet<TrackId>,
     pub beat: f64,
     pub master: Option<[f32; 2]>,
 }
@@ -202,7 +237,7 @@ pub(crate) fn show_with_stereo(
     meters: (&[Option<MixerLevel>], Option<MixerLevel>),
     playing: bool,
     stereo: Option<&ndms_engine::StereoReadback>,
-    readback: Option<Readback>,
+    readback: Option<Readback<'_>>,
     cue_output: CueOutput,
 ) -> MixerInput {
     let mut input = MixerInput::default();
@@ -211,6 +246,7 @@ pub(crate) fn show_with_stereo(
     let stereo_pan = manifest["mixer"]["panLaw"].as_str() == Some("stereo");
     let beat = readback.as_ref().map_or(0.0, |readback| readback.beat);
     let master_position = readback
+        .as_ref()
         .and_then(|readback| readback.master)
         .map(|[pan, volume]| [f64::from(pan), f64::from(volume)])
         .unwrap_or_else(|| {
@@ -238,14 +274,24 @@ pub(crate) fn show_with_stereo(
     });
     let stamp = session.stamp();
     numeric::begin(ui, stamp);
-    let folds = folds::Folds::read(ui, stamp.generation);
+    let empty = HashSet::new();
+    let folded = readback.map_or(&empty, |readback| readback.folded_groups);
+    let mut outline = crate::arrangement::Outline::new(session, song);
+    let (groups, bands_height) = folds::groups(
+        ui,
+        &outline,
+        song,
+        folded,
+        routing,
+        meters.0,
+        stamp.generation,
+    );
+    input.strips.bands = bands_height;
+    outline.apply_folds(song, folded);
     let selected_strip = match selected {
-        Some(MixerSelection::Track(track)) => Some(
-            session
-                .track_index(track)
-                .and_then(|index| folds.hiding_group(session, routing, index))
-                .unwrap_or(track),
-        ),
+        Some(MixerSelection::Track(id)) => song
+            .track(id)
+            .map(|track| song.tracks[outline.rows[outline.position(track)]].id),
         _ => None,
     };
     let group_links = group_link::GroupLinks::read(session);
@@ -273,11 +319,7 @@ pub(crate) fn show_with_stereo(
         layout
     };
     let output_room = output_layout.output_room() * if show_cue { 2.0 } else { 1.0 };
-    let devices_id = Id::new("mixer-device-section");
-    let devices = ui.data(|data| {
-        data.get_temp::<devices::Visibility>(devices_id)
-            .unwrap_or_default()
-    });
+    let sections = sections::Sections::read(ui.ctx());
     let height_id = height_id(ui.ctx().viewport_id());
     let previous = ui
         .data(|data| data.get_temp::<StripHeights>(height_id))
@@ -290,7 +332,7 @@ pub(crate) fn show_with_stereo(
     // A scrollable host gives the row more room than its visible portion.
     let track_height =
         (ui.available_height() - footer - if map { 2. * MAP_MARGIN } else { 0. }).max(STRIP_MIN);
-    let show_devices = devices.shown(layout, strip_height);
+    let shown = sections.fit(layout, strip_height - bands_height);
     let curves = track_faders::curves(ui, session);
     let track_values = |track: &Track, index: usize| {
         curves.get(index).map_or_else(
@@ -312,7 +354,21 @@ pub(crate) fn show_with_stereo(
                 }
                 let offset_id = Id::new("mixer-track-scroll-offset");
                 let previous = ui.data(|data| data.get_temp::<(u64, Id, f32)>(offset_id));
+                let follow_id = Id::new("mixer-follow-selection");
+                let target = (
+                    stamp.generation,
+                    selected,
+                    selected_strip,
+                    layout,
+                    track_width,
+                );
+                let reveal = ui.data_mut(|data| {
+                    let previous = data.get_temp(follow_id);
+                    data.insert_temp(follow_id, target);
+                    previous != Some(target)
+                });
                 let mut scroll = egui::ScrollArea::both()
+                    .animated(false)
                     .id_salt("mixer-tracks")
                     .max_height(track_height)
                     .auto_shrink([false, true]);
@@ -323,19 +379,16 @@ pub(crate) fn show_with_stereo(
                     scroll = scroll.horizontal_scroll_offset(offset);
                 }
                 let result = scroll.show(ui, |ui| {
+                    let top = ui.cursor().top();
+                    let mut strips = Vec::with_capacity(outline.rows.len());
+                    let tint = ui.painter().add(egui::Shape::Noop);
+                    ui.add_space(bands_height);
                     ui.horizontal_top(|ui| {
-                        for track in &song.tracks {
-                            let Some(index) = session.track_index(track.id) else {
-                                continue;
-                            };
-                            let Some(route) = routing.get(index) else {
-                                continue;
-                            };
-                            if folds.hiding_group(session, routing, index).is_some() {
-                                continue;
-                            }
+                        for &index in &outline.rows {
+                            let track = &song.tracks[index];
+                            let route = &routing[index];
                             let id = ("mixer-strip", ui.layer_id(), track.id);
-                            ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+                            let card = ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
                                 strip(
                                     ui,
                                     layout,
@@ -348,16 +401,40 @@ pub(crate) fn show_with_stereo(
                                     stamp,
                                     track_values(track, index),
                                     &group_links,
-                                    &folds,
+                                    groups[index],
                                     playing,
                                     selected_strip == Some(track.id),
                                     stereo_pan,
-                                    show_devices,
+                                    shown,
                                     input,
                                 );
                             });
+                            let rect = card.response.rect;
+                            if reveal && selected_strip == Some(track.id) {
+                                ui.scroll_to_rect(rect, None);
+                            }
+                            strips.push(rect);
                         }
                     });
+                    if !map {
+                        let span = strips
+                            .first()
+                            .zip(strips.last())
+                            .map_or(0., |(first, last)| last.right() - first.left());
+                        let width = span + output_room + 26.;
+                        let key = Id::new(STRIPS_WIDTH);
+                        let changed = ui.data_mut(|data| {
+                            let old = data.get_temp::<f32>(key);
+                            data.insert_temp(key, width);
+                            old != Some(width)
+                        });
+                        if changed {
+                            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    }
+                    folds::bands(ui, &outline, song, &groups, &strips, top, tint);
+                    input.strips.core += bands_height;
+                    input.strips.full += bands_height;
                 });
                 ui.data_mut(|data| {
                     data.insert_temp(
@@ -434,11 +511,11 @@ pub(crate) fn show_with_stereo(
             ui.horizontal_top(|ui| show_strips(ui, input));
         }
     };
-    let routes_id = Id::new("mixer-midi-routes-visible");
+    let routes_id = routes_id();
     let mut show_routes =
         ui.data_mut(|data| data.get_persisted::<bool>(routes_id).unwrap_or_default());
     if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {
-        let routes_width = 280.0;
+        let routes_width = ROUTES_WIDTH;
         let strips_width = ui.available_width() - routes_width - ui.spacing().item_spacing.x;
         let height = track_height + if map { 2. * MAP_MARGIN } else { 0. };
         ui.horizontal_top(|ui| {
@@ -491,30 +568,7 @@ pub(crate) fn show_with_stereo(
         ui.separator();
         pan_law(ui, &manifest["mixer"], &mut input);
         ui.separator();
-        let device_toggle = ui.selectable_label(show_devices, "Devices").on_hover_text(
-            if !show_devices && devices == devices::Visibility::Auto {
-                "Show Devices even when the Mixer is short"
-            } else {
-                "Show or hide Mixer Devices"
-            },
-        );
-        device_toggle.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::Checkbox,
-                true,
-                show_devices,
-                "Mixer Devices",
-            )
-        });
-        if project_focus(ui, device_toggle).clicked() {
-            let visibility = match (devices, show_devices) {
-                (_, true) => devices::Visibility::Hidden,
-                (devices::Visibility::Auto, false) => devices::Visibility::Pinned,
-                _ => devices::Visibility::Auto,
-            };
-            ui.data_mut(|data| data.insert_temp(devices_id, visibility));
-            ui.ctx().request_repaint();
-        }
+        sections.toggles(ui, shown);
         let routes = ui.toggle_value(&mut show_routes, "MIDI routes");
         if project_focus(ui, routes).changed() {
             ui.data_mut(|data| data.insert_persisted(routes_id, show_routes));
@@ -542,11 +596,11 @@ fn strip(
     stamp: Stamp,
     values: track_faders::Values,
     group_links: &group_link::GroupLinks,
-    folds: &folds::Folds,
+    group: folds::Group,
     playing: bool,
     selected: bool,
     stereo_pan: bool,
-    show_devices: bool,
+    shown: sections::Shown,
     input: &mut MixerInput,
 ) {
     let compact = layout == StripLayout::Compact;
@@ -573,8 +627,11 @@ fn strip(
         }
     };
     let frame = egui::Frame::new()
-        .fill(if selected { SELECTED } else { PANEL })
-        .stroke(Stroke::new(1.0, if selected { SUBTLE } else { LINE }))
+        .fill(color(if selected { SELECTED } else { PANEL }))
+        .stroke(Stroke::new(
+            1.0,
+            color(if selected { SUBTLE } else { LINE }),
+        ))
         .corner_radius(radius(RadiusStep::Group, 5))
         .inner_margin(if compact {
             egui::Margin::symmetric(4, 4)
@@ -582,10 +639,11 @@ fn strip(
             egui::Margin::symmetric(9, 7)
         });
     let mut optional = 0.;
+    let mut fold_hovered = false;
     let strip = frame.show(ui, |ui| {
         ui.vertical(|ui| {
             ui.set_width(layout.content_width());
-            ui.spacing_mut().item_spacing.y = if compact { 2.0 } else { 4.0 };
+            ui.spacing_mut().item_spacing.y = if compact { 1.0 } else { 2.0 };
             ui.spacing_mut().interact_size.y = if compact { 18.0 } else { 21.0 };
             if compact {
                 ui.spacing_mut().button_padding = vec2(2.0, 2.0);
@@ -600,8 +658,12 @@ fn strip(
                 );
                 let mut title_width = if compact { 53.0 } else { 80.0 };
                 if track.kind == "Group" {
-                    folds.button(ui, track);
-                    title_width -= 19.0;
+                    let start = ui.cursor().left_top();
+                    title_width -= group.button(ui, track, input);
+                    fold_hovered = ui.rect_contains_pointer(Rect::from_min_max(
+                        start,
+                        ui.cursor().left_bottom(),
+                    ));
                 }
                 if group_links.linked(track.id) {
                     group_link::linked_mark(ui, &track.title);
@@ -625,7 +687,7 @@ fn strip(
                 if project_focus(ui, title).clicked() {
                     input.selection = Some(MixerSelection::Track(track.id));
                 }
-                if !compact {
+                if !compact && shown.sends {
                     sends(ui, track, routing, returns, stamp, input, [63.0, 22.0]);
                 }
             });
@@ -637,18 +699,27 @@ fn strip(
                     } else {
                         layout.content_width()
                     };
-                    sends(ui, track, routing, returns, stamp, input, [width, 18.0]);
+                    if shown.sends {
+                        sends(ui, track, routing, returns, stamp, input, [width, 18.0]);
+                    }
                     if has_track_control {
                         track_control(ui, 18.0, input);
                     }
                 });
             }
-            if track.kind == "MIDI" {
-                midi_source_picker(ui, track, routing, session, song, &mut input.commands);
-            } else if !compact && !show_devices {
-                ui.label(secondary("Gain · dB"));
+            let section_top = ui.cursor().top();
+            if shown.io {
+                if track.kind == "MIDI" {
+                    midi_source_picker(ui, track, routing, session, song, &mut input.commands);
+                } else {
+                    sections::io_row(ui, track, routing, song);
+                }
             }
-            if !compact && !show_devices {
+            if shown.sends && returns[..2].iter().any(Option::is_some) {
+                sections::send_bars(ui, track, routing, returns, stamp, input);
+            }
+            optional += ui.cursor().top() - section_top;
+            if !compact && !shown.devices {
                 track_faders::slider(
                     ui,
                     layout,
@@ -660,16 +731,19 @@ fn strip(
                     input,
                 );
             }
-            ui.horizontal(|ui| {
-                ui.label(if compact {
-                    secondary("Pan")
-                } else {
-                    secondary("Pan · L / R")
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 12.;
+                ui.horizontal(|ui| {
+                    ui.label(if compact {
+                        secondary("Pan")
+                    } else {
+                        secondary("Pan · L / R")
+                    });
+                    if stereo_pan && track.kind == "Group" {
+                        ui.label(secondary("BAL"))
+                            .on_hover_text("Groups keep balance with unity gain at center.");
+                    }
                 });
-                if stereo_pan && track.kind == "Group" {
-                    ui.label(secondary("BAL"))
-                        .on_hover_text("Groups keep balance with unity gain at center.");
-                }
             });
             track_faders::slider(
                 ui,
@@ -735,10 +809,10 @@ fn strip(
                     });
                 }
             });
-            if show_devices {
+            if shown.devices {
                 let devices =
                     ui.scope(|ui| devices::show(ui, layout, track, routing, session, input));
-                optional = devices.response.rect.height() + ui.spacing().item_spacing.y;
+                optional += devices.response.rect.height() + ui.spacing().item_spacing.y;
             }
             if compact {
                 track_faders::compact_gain(
@@ -747,15 +821,13 @@ fn strip(
                     stamp,
                     values.gain,
                     meter,
+                    30. - shown.shorten,
                     playing,
                     session,
                     input,
                 );
             } else {
-                if show_devices {
-                    if track.kind != "MIDI" {
-                        ui.label(secondary("Gain · dB"));
-                    }
+                if shown.devices {
                     track_faders::slider(
                         ui,
                         layout,
@@ -767,11 +839,27 @@ fn strip(
                         input,
                     );
                 }
-                track_meter(ui, track, stamp.generation, meter, playing);
+                track_meter(
+                    ui,
+                    track,
+                    stamp.generation,
+                    meter,
+                    playing,
+                    14. - shown.shorten * 0.5,
+                );
             }
         });
     });
-    let height = strip.response.rect.height();
+    let rect = strip.response.rect;
+    if !selected
+        && ui.is_enabled()
+        && ui.rect_contains_pointer(rect)
+        && ui.input(|i| i.pointer.primary_pressed())
+        && !fold_hovered
+    {
+        input.selection = Some(MixerSelection::Track(track.id));
+    }
+    let height = rect.height();
     input.strips.core = input.strips.core.max((height - optional).ceil());
     input.strips.full = input.strips.full.max(height.ceil());
     device_drop::drop_on(
@@ -790,7 +878,7 @@ fn gain_db(ui: &mut Ui, gain: f64) {
     } else {
         format!("{:+.1} dB", 20.0 * gain.log10()).replace('-', "−")
     };
-    ui.add(egui::Label::new(digits(&db, 10.0).color(MUTED)).truncate())
+    ui.add(egui::Label::new(digits(&db, 10.0).color(color(MUTED))).truncate())
         .on_hover_text(db);
 }
 
@@ -823,18 +911,24 @@ fn track_meter(
     generation: u64,
     reading: Option<MixerLevel>,
     playing: bool,
+    height: f32,
 ) {
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let rails = std::array::from_fn(|index| {
-        let y = area.top() + 1.0 + index as f32 * 7.0;
-        ui.painter().text(
-            pos2(area.left(), y + 2.5),
-            Align2::LEFT_CENTER,
-            ["L", "R"][index],
-            numeric(8.0),
-            MUTED,
-        );
-        Rect::from_min_max(pos2(area.left() + 10.0, y), pos2(area.right(), y + 5.0))
+        let y = area.top() + 1.0 + index as f32 * height * 0.5;
+        if height >= 13. {
+            ui.painter().text(
+                pos2(area.left(), y + height * 0.25 - 1.),
+                Align2::LEFT_CENTER,
+                ["L", "R"][index],
+                numeric(8.0),
+                color(MUTED),
+            );
+        }
+        Rect::from_min_max(
+            pos2(area.left() + 10.0, y),
+            pos2(area.right(), y + height * 0.5 - 2.),
+        )
     });
     levels::meter(
         ui,
@@ -1363,7 +1457,7 @@ fn master(
                 Align2::CENTER_TOP,
                 letter,
                 numeric(8.0),
-                MUTED,
+                color(MUTED),
             );
         }
         for ordinate in [6, 0, -12, -24, -48, -60] {
@@ -1374,11 +1468,11 @@ fn master(
                 Align2::LEFT_CENTER,
                 value,
                 numeric(9.0),
-                MUTED,
+                color(MUTED),
             );
             painter.line_segment(
                 [pos2(meter.left() - 5.0, y), pos2(meter.left() - 1.0, y)],
-                Stroke::new(1.0, SUBTLE),
+                Stroke::new(1.0, color(SUBTLE)),
             );
         }
         let state = if playing {
@@ -1389,7 +1483,7 @@ fn master(
         ui.label(
             RichText::new(state)
                 .size(10.0)
-                .color(if playing { GREEN } else { MUTED }),
+                .color(color(if playing { GREEN } else { MUTED })),
         );
     });
     input.strips.core = input.strips.core.max(strip.response.rect.height().ceil());
@@ -1751,7 +1845,7 @@ mod tests {
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(card)
-                    if card.fill == SELECTED
+                    if card.fill == color(SELECTED)
                         && card.corner_radius.nw == 5
                         && shape.clip_rect.contains_rect(card.rect) =>
                 {

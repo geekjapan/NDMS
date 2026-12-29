@@ -44,6 +44,13 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (8, 24, "Tone", 2, -2.8, 0.22),
         (9, 8, "Phase °", 4, 90.0, 0.25),
         (11, 20, "Gate /16", 5, 7.0, 0.4375),
+        (14, 11, "Ceiling dB", 0, -5.5, -5.5),
+        (18, 10, "Trim dB", 3, 6.0, 0.75),
+        (12, 13, "Bits", 0, 0.25, 0.25),
+        (27, 27, "Amount", 2, 0.4, 0.4),
+        (23, 9, "Delay ms", 1, 4.0, 40f64.log(80.)),
+        (24, 10, "Center Hz", 1, 500.0, 0.5),
+        (25, 11, "Width %", 8, 163.0, 0.815),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();
@@ -137,6 +144,34 @@ fn modular(ctx: &Context, song: &ProjectSession, size: ModularCardSize, width: f
             });
         },
     )
+}
+
+#[test]
+fn dedicated_effect_panels_honor_modular_size_without_changing_the_project() {
+    for (kind, detail) in [
+        (6, "Harmonics"),
+        (8, "Wear"),
+        (12, "Spectrum"),
+        (27, "Root"),
+    ] {
+        let ctx = editor::test_context();
+        let song = panel::session(kind);
+        let before = song.document().manifest().clone();
+        for (size, width) in [
+            (ModularCardSize::Small, 146.),
+            (ModularCardSize::Large, 248.),
+            (ModularCardSize::Large, 740.),
+        ] {
+            let output = modular(&ctx, &song, size, width);
+            assert_eq!(
+                editor::find_text_position(&output.shapes, detail).is_some(),
+                matches!(size, ModularCardSize::Large),
+                "{kind} {width}"
+            );
+            assert!(panel::plot(&output).width() <= width);
+        }
+        assert_eq!(*song.document().manifest(), before);
+    }
 }
 
 #[test]
@@ -295,11 +330,11 @@ fn compact_repeat_triggers_through_the_observer_and_latches_in_the_project() {
     .unwrap();
     let (output, _, _) = draw(&song, vec![]);
     let repeat = editor::text_position(&output.shapes, "Repeat");
-    draw(
+    let (_, commands, request) = draw(
         &song,
         vec![Event::PointerMoved(repeat), panel::button(repeat, true)],
     );
-    let (_, commands, request) = draw(&song, vec![panel::button(repeat, false)]);
+    assert!(draw(&song, vec![panel::button(repeat, false)]).1.is_empty());
     assert!(request.is_none());
     assert!(matches!(
         &commands[..],
@@ -594,4 +629,39 @@ fn auto_shift_header_sets_the_saved_size_and_modular_size_stays_local() {
     song.undo(song.stamp()).unwrap();
     song.undo(song.stamp()).unwrap();
     assert_eq!(song.document().manifest(), &original);
+}
+
+#[test]
+fn large_modulation_cards_offer_one_rate_and_no_generic_selectors() {
+    for kind in [9, 23, 24, 25, 3] {
+        let ctx = editor::test_context();
+        ctx.enable_accesskit();
+        let song = panel::session(kind);
+        let track = song.track_id(0).unwrap();
+        let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut editor = DeviceEditor::default();
+        editor.select_one(Some(device));
+        let (output, commands) =
+            editor::frame_with_events_at_height(&ctx, &mut editor, &song, track, vec![], 2500.);
+        assert!(commands.is_empty());
+        let update = output.platform_output.accesskit_update.unwrap();
+        let numbers: Vec<_> = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.supports_action(Action::SetValue))
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        if kind == 3 {
+            assert!(numbers.contains(&"Feedback"), "{kind} {numbers:?}");
+            continue;
+        }
+        assert_eq!(
+            numbers.iter().filter(|v| **v == "Rate").count(),
+            1,
+            "{kind} {numbers:?}"
+        );
+        for label in ["Waveform", "Sync", "Division", "Stages", "Mode", "View"] {
+            assert!(!numbers.contains(&label), "{kind} {numbers:?}");
+        }
+    }
 }

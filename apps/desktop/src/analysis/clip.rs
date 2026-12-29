@@ -19,7 +19,8 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum ClipAnalysis {
-    Midi(MidiMode),
+    BasicPitch(MidiMode),
+    LocalMidi(MidiMode),
     DrumMidi(DrumMidiMode),
     Stems,
 }
@@ -27,14 +28,18 @@ pub(crate) enum ClipAnalysis {
 impl ClipAnalysis {
     fn error_title(self) -> &'static str {
         match self {
-            Self::Midi(_) | Self::DrumMidi(_) => "Could not convert audio to MIDI",
+            Self::BasicPitch(_) | Self::LocalMidi(_) | Self::DrumMidi(_) => {
+                "Could not convert audio to MIDI"
+            }
             Self::Stems => "Could not separate stems",
         }
     }
 
     fn stale_message(self) -> &'static str {
         match self {
-            Self::Midi(_) => "The project changed while transcribing the audio clip.",
+            Self::BasicPitch(_) | Self::LocalMidi(_) => {
+                "The project changed while transcribing the audio clip."
+            }
             Self::DrumMidi(_) => "The project changed while converting the audio clip.",
             Self::Stems => "The project changed while separating the audio clip.",
         }
@@ -69,8 +74,16 @@ impl Desktop {
             }
         };
         let folder = match kind {
-            ClipAnalysis::Midi(_) => self.analysis.local_model_folder(Model::BasicPitch),
-            ClipAnalysis::DrumMidi(_) => None,
+            ClipAnalysis::BasicPitch(_) => {
+                let Some(folder) = self.analysis.local_model_folder(Model::BasicPitch) else {
+                    self.analysis.show_transcription_setup();
+                    self.analysis_visible = true;
+                    ctx.request_repaint();
+                    return;
+                };
+                Some(folder)
+            }
+            ClipAnalysis::LocalMidi(_) | ClipAnalysis::DrumMidi(_) => None,
             ClipAnalysis::Stems => self.analysis.local_model_folder(Model::HtDemucs),
         }
         .map(std::path::Path::to_owned);
@@ -85,7 +98,9 @@ impl Desktop {
             return;
         }
         let tempo = match kind {
-            ClipAnalysis::Midi(_) | ClipAnalysis::DrumMidi(_) => match session.playback_tempo() {
+            ClipAnalysis::BasicPitch(_)
+            | ClipAnalysis::LocalMidi(_)
+            | ClipAnalysis::DrumMidi(_) => match session.playback_tempo() {
                 Ok(tempo) => Some(tempo),
                 Err(error) => {
                     self.error(kind.error_title(), error);
@@ -96,8 +111,11 @@ impl Desktop {
         };
         self.analysis.start(ctx, Task::Clip(kind), move |job| {
             let result = match (kind, tempo, folder) {
-                (ClipAnalysis::Midi(mode), Some(tempo), folder) => {
-                    transcribe_clip(source, tempo, mode, folder.as_deref(), job)
+                (ClipAnalysis::BasicPitch(mode), Some(tempo), Some(folder)) => {
+                    transcribe_clip(source, tempo, mode, Some(&folder), job)
+                }
+                (ClipAnalysis::LocalMidi(mode), Some(tempo), None) => {
+                    transcribe_clip(source, tempo, mode, None, job)
                 }
                 (ClipAnalysis::DrumMidi(mode), Some(tempo), None) => {
                     convert_drums_or_slices(source, tempo, mode, job)
@@ -145,12 +163,13 @@ impl Desktop {
                     workspace
                         .arrangement
                         .select_placed(std::iter::once((track, 0, id)), true);
+                    self.show_devices_detail();
                 }
                 self.status(match kind {
-                    ClipAnalysis::DrumMidi(DrumMidiMode::Drums) => {
+                    ClipAnalysis::DrumMidi(DrumMidiMode::Drums | DrumMidiMode::PlaybackDrums) => {
                         format!("Converted {notes} hits to a new Drum Rack track.")
                     }
-                    ClipAnalysis::DrumMidi(DrumMidiMode::Slice) => {
+                    ClipAnalysis::DrumMidi(DrumMidiMode::Slice | DrumMidiMode::PlaybackSlice) => {
                         format!("Created a Drum Rack track with {notes} slices.")
                     }
                     _ => format!("Converted {notes} notes to a new MIDI track."),

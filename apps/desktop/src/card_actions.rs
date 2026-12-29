@@ -20,6 +20,8 @@ use crate::{
     files,
 };
 
+pub(crate) mod rack_sample;
+pub(crate) mod rhythm;
 mod strata;
 pub(super) use strata::Capture;
 
@@ -67,13 +69,16 @@ impl EffectTarget {
     }
 }
 
-fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
+fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
     let input = ndms_import::decode_preview(path, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
         .map_err(|error| error.to_string())?;
-    let asset = PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
-        .map_err(|error| error.to_string())?;
+    PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
+        .map_err(|error| error.to_string())
+}
+
+fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
     assignment
-        .prepare(asset)
+        .prepare(decode_sample(path)?)
         .map(|(edit, _)| edit)
         .map_err(|error| error.to_string())
 }
@@ -371,11 +376,27 @@ impl Desktop {
             if kind == 15 {
                 return self.strata_action(ctx, &target, track, *action);
             }
-            return self
-                .playback
+            self.playback
                 .submit_card_action(session, track, target.slot, kind, *action)
-                .map(|_| ())
-                .map_err(str::to_owned);
+                .map_err(str::to_owned)?;
+            // Queue the meter reset against the current graph before editing Gain changes its stamp.
+            if (kind, action.id) == (4, 1) {
+                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
+                if row["params"][0].as_f64().unwrap_or_default() == 0.0 {
+                    return Ok(());
+                }
+                self.edit_device_commands(
+                    ctx,
+                    Some(target.stamp),
+                    &[ndms_session::Command::SetDeviceParameter {
+                        device: target.device,
+                        index: 0,
+                        value: 0.0,
+                    }],
+                    true,
+                );
+            }
+            return Ok(());
         }
         if self.card_job.is_some() || self.strata_capture.is_some() {
             return Err("Another device file is still being processed.".into());
@@ -462,6 +483,14 @@ impl Desktop {
     }
 
     pub(super) fn tick_card_job(&mut self, ctx: &Context) {
+        if let Err(error) = self.begin_rhythm_sample(ctx, rhythm::choose) {
+            self.error("Could not load the Rhythm sample", error);
+        }
+        if let Some(drop) = rack_sample::RackSample::take(ctx)
+            && let Err(error) = self.begin_rack_sample(ctx, drop)
+        {
+            self.error("Could not load the rack sample", error);
+        }
         if let Some(drop) = crate::browser::ClipSampleDrop::take(ctx)
             && let Err(error) = self.begin_sample_drop(
                 ctx,

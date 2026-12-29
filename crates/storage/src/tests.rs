@@ -378,6 +378,71 @@ fn scripts_and_custom_assets_are_copied_as_data() {
 }
 
 #[test]
+fn resizing_a_midi_clip_preserves_unknown_note_fields_at_a_unique_start() {
+    let root = tempdir().unwrap();
+    let source = project(
+        &root.path().join("source.nota"),
+        json!({"tracks":[{"type":1, "midiClips":[
+            {"startBeat":3.5, "lengthBeats":8, "notes":[
+                {"pitch":60,"start":0,"length":1,"velocity":100,"extension":{"color":7}},
+                {"pitch":59,"start":4.36,"length":0.5,"velocity":100}
+            ]},
+            {"startBeat":16, "lengthBeats":8}
+        ]}]}),
+    );
+    let mut edited = source.manifest().clone();
+    let clips = edited["tracks"][0]["midiClips"].as_array_mut().unwrap();
+    clips[0]["notes"][1]["start"] = json!(7.625);
+    clips[0]["lengthBeats"] = json!(8.125);
+    clips.swap(0, 1);
+    let document = source.with_manifest(edited.clone()).unwrap();
+    let saved = save_as(&document, &root.path().join("expanded.nota")).unwrap();
+    assert_eq!(saved.manifest()["tracks"], edited["tracks"]);
+
+    edited["tracks"][0]["midiClips"][1]["notes"][0]["extension"]["color"] = json!(9);
+    let changed = source.with_manifest(edited).unwrap();
+    let destination = root.path().join("changed.nota");
+    assert!(matches!(
+        save_as(&changed, &destination),
+        Err(SaveError::Metadata(path)) if path.ends_with("/notes/0/extension")
+    ));
+    assert!(!destination.exists());
+}
+
+#[test]
+fn resized_midi_clips_cannot_claim_an_ambiguous_start_or_another_source() {
+    let root = tempdir().unwrap();
+    let clip = json!({"startBeat":0, "lengthBeats":8, "clipSourceId":"a", "future":7});
+    let other = json!({"startBeat":0, "lengthBeats":2, "clipSourceId":"a"});
+    let mut expanded = clip.clone();
+    expanded["lengthBeats"] = json!(9);
+    let mut unlinked = expanded.clone();
+    unlinked["clipSourceId"] = json!("b");
+    for (i, (before, after)) in [
+        (json!([clip, other]), json!([expanded, other])),
+        (json!([clip]), json!([expanded, other])),
+        (json!([clip]), json!([unlinked])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = project(
+            &root.path().join(format!("source-{i}.nota")),
+            json!({"tracks":[{"type":1, "midiClips":before}]}),
+        );
+        let mut edited = source.manifest().clone();
+        edited["tracks"][0]["midiClips"] = after;
+        let document = source.with_manifest(edited).unwrap();
+        let destination = root.path().join(format!("copy-{i}.nota"));
+        assert!(matches!(
+            save_as(&document, &destination),
+            Err(SaveError::Metadata(path)) if path == "/tracks/0/midiClips/0"
+        ));
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
 fn reordered_nested_records_keep_their_opaque_metadata() {
     let root = tempdir().unwrap();
     let source = project(

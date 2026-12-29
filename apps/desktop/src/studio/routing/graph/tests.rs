@@ -11,6 +11,7 @@ use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
 mod cv;
+mod racks;
 mod scope;
 mod search;
 mod track;
@@ -174,6 +175,9 @@ fn frame(
                     None,
                     Language::English,
                     crate::studio::ModularCards {
+                        headers: None,
+                        shortcuts: None,
+                        activity: None,
                         editor: devices,
                         editable,
                         cv_readback: cv,

@@ -385,6 +385,7 @@ impl DeviceEditor {
         let width = match view {
             Some((_, true)) => 280.0,
             Some((_, false)) => 720.0,
+            None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => 960.0,
             None => 480.0,
         };
         let title = format!("{name} · {track_name}");
@@ -615,36 +616,6 @@ impl DeviceEditor {
                                 if let Some(open) = open {
                                     self.open_child(ui.ctx(), card, chain, open);
                                 }
-                            } else if mode == PageMode::Gui
-                                && let Some((outer_chain, index, params)) = page.mosaic()
-                            {
-                                let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
-                                let count = self
-                                    .device_meters
-                                    .as_ref()
-                                    .and_then(|meters| {
-                                        meters.rack(
-                                            session,
-                                            chain.track,
-                                            outer_chain.map_or(
-                                                ndms_engine::RackAddress::Instrument,
-                                                ndms_engine::RackAddress::Drum,
-                                            ),
-                                        )
-                                    })
-                                    .map_or(0, |rack| rack.instrument_scope(index, &mut scope));
-                                self.mosaic.show(
-                                    ui,
-                                    session,
-                                    super::mosaic::Target::Rack {
-                                        rack: card.id,
-                                        outer_chain,
-                                        chain: index,
-                                    },
-                                    params,
-                                    edits,
-                                    &scope[..count],
-                                );
                             } else {
                                 page.show(
                                     ui,
@@ -658,8 +629,11 @@ impl DeviceEditor {
                                         }),
                                     },
                                     edits,
-                                    aurora,
-                                    &mut self.sampler,
+                                    child::Editors {
+                                        aurora,
+                                        sampler: &mut self.sampler,
+                                        mosaic: &mut self.mosaic,
+                                    },
                                 );
                             }
                         } else {

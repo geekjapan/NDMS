@@ -110,11 +110,15 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         (DeviceKind::Instrument, 8) => Some(("Rate (%)", "rate", -100.0, 100.0)),
         (DeviceKind::Instrument, 10) => Some(("Size", "grainsize", 4.0, 400.0)),
         (DeviceKind::Instrument, 11) => Some(("Vector X", "vecx", 0.0, 1.0)),
+        (DeviceKind::Instrument, 14) => Some(("Mod Wheel", "modwheel", 0.0, 1.0)),
         _ => None,
     };
     let audio_scaled = match (stage, kind) {
-        (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0)),
-        (DeviceKind::Audio, 20) => Some(("Output dB", 39, -24.0, 12.0)),
+        (DeviceKind::Audio, 6) => Some(("Output dB", 6, -12.0, 12.0, 10.0)),
+        (DeviceKind::Audio, 8) => Some(("Tone", 2, -5.0, 5.0, 1.0)),
+        (DeviceKind::Audio, 16) => Some(("Output", 9, -24.0, 24.0, 1.0)),
+        (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0, 1.0)),
+        (DeviceKind::Audio, 20) => Some(("Output dB", 39, -24.0, 12.0, 1.0)),
         _ => None,
     };
     let midi_scaled = match (stage, kind) {
@@ -177,13 +181,13 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
             "{title}: {edits:?}"
         );
         f64::from(wanted as f32 / factor)
-    } else if let Some((_, index, low, high)) = audio_scaled {
+    } else if let Some((_, index, low, high, raw_max)) = audio_scaled {
         assert_eq!((min, max), (low, high), "{title}");
         assert!(matches!(
             &edits[..],
             [Command::SetDeviceParameter { index: edited, .. }] if *edited == index
         ));
-        if wanted == max { 1.0 } else { 0.0 }
+        if wanted == max { raw_max } else { 0.0 }
     } else {
         wanted
     };

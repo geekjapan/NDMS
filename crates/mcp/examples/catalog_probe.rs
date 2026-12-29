@@ -174,6 +174,7 @@ fn publish(
         server.set_project_history(Some(ndms_mcp::ProjectHistoryView {
             stamp,
             saved: true,
+            history_enabled: true,
             allow_requests: true,
             allow_annotation: true,
             versions: vec![version].into(),

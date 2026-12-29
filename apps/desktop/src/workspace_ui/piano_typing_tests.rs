@@ -56,14 +56,18 @@ fn render(ctx: &Context, app: &mut Desktop, input: RawInput) -> FullOutput {
 }
 
 fn highlights(output: &FullOutput) -> Vec<&str> {
+    let accent = color(AMBER);
+    let black = role_color("KeyBlack", color(WELL));
     let mut keys = Vec::new();
     let mut rows = Vec::new();
     for shape in &output.shapes {
         if let Shape::Rect(rect) = &shape.shape {
-            if rect.fill == AMBER && rect.rect.width() == 43.0 {
+            if rect.fill == accent && rect.rect.width() == 43.0 {
                 keys.push(rect.rect.top());
             }
-            if rect.fill == mix(WELL, AMBER, 0.19) || rect.fill == mix(CANVAS, AMBER, 0.19) {
+            if rect.fill == mix(black, accent, 0.19)
+                || rect.fill == mix(color(CANVAS), accent, 0.19)
+            {
                 rows.push(rect.rect.top());
             }
         }

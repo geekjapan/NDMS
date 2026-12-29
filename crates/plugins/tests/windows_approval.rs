@@ -14,6 +14,10 @@ fn exact_bytes_need_consent_and_source_path_identity_is_retained() {
         staged.digest().map(|byte| format!("{byte:02x}")).concat(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+    assert_eq!(
+        StagedBinary::source_digest(staged.format(), staged.source_path()).unwrap(),
+        staged.digest()
+    );
     let approved = staged.approve();
     let snapshot = approved.validate_for_launch().unwrap().to_owned();
     assert_eq!(fs::read(&snapshot).unwrap(), b"abc");
@@ -78,7 +82,11 @@ fn approved_bundle_names_a_bounded_windows_module() {
         .unwrap(),
         b"synthetic"
     );
+    let current_digest =
+        || StagedBinary::source_digest(BinaryFormat::Vst3, approval.source_path()).unwrap();
+    assert_eq!(current_digest(), approval.digest());
     fs::write(architecture.join("unapproved.dll"), b"new").unwrap();
+    assert_ne!(current_digest(), approval.digest());
     assert!(approval.validate_for_launch().is_err());
 }
 

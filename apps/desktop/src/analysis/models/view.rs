@@ -60,6 +60,21 @@ impl Package {
 }
 
 impl AnalysisPanel {
+    fn installation_available(&self) -> bool {
+        self.models.store.is_some() && ONNX_ENABLED && runtime_pin().is_some()
+    }
+
+    pub(crate) fn show_transcription_setup(&mut self) {
+        self.show_model_manager();
+        if self.installation_available()
+            && self.worker.is_none()
+            && self.dialog.is_none()
+            && !self.models.installed.status.contains_key(&Package::Pitch)
+        {
+            self.models.pending = Some(Change::Download(Package::Pitch));
+        }
+    }
+
     pub(in crate::analysis) fn show_models(&mut self, ui: &mut Ui, ctx: &Context) {
         ui.label("Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.");
         if !ONNX_ENABLED || runtime_pin().is_none() {
@@ -163,9 +178,7 @@ impl AnalysisPanel {
                 self.models.pending = Some(Change::Remove(package));
             }
         } else if package != Package::Runtime {
-            let enabled = self.models.store.is_some()
-                && ONNX_ENABLED
-                && runtime_pin().is_some()
+            let enabled = self.installation_available()
                 && (!needs_pair || self.models.confirmed && pair.is_some())
                 && self.models.pending.is_none();
             if self.models.pending == Some(Change::Download(package)) {
@@ -222,6 +235,10 @@ impl AnalysisPanel {
             "Download {name}{requirements} ({:.2} MB)?",
             size as f64 / 1e6
         ));
+        if first {
+            let runtime = Package::Runtime.info();
+            ui.small(format!("{} · {}", runtime.name, runtime.credit));
+        }
         for pin in files {
             if let Some(url) = download::location(pin) {
                 ui.small(format!(

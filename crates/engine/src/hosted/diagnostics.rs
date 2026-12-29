@@ -83,7 +83,18 @@ impl HostedInstrument for TraceRackInstrument {
         events: &[ndms_midi::MidiEvent],
         context: ndms_effects::ProcessContext<'_>,
     ) {
-        self.processor.process(output, context.start_frame, events);
+        self.process_with_routes(output, events, context, None);
+    }
+
+    fn process_with_routes(
+        &mut self,
+        output: &mut [[f32; 2]],
+        events: &[ndms_midi::MidiEvent],
+        context: ndms_effects::ProcessContext<'_>,
+        timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        self.processor
+            .process_instrument(output, context.start_frame, events, timeline);
     }
 
     fn latency_frames(&self) -> usize {

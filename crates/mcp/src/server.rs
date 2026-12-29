@@ -88,6 +88,7 @@ enum Recording {
 struct Pending {
     analysis: AnalysisStart,
     call: Call,
+    host_version: u64,
     observed: Option<Stamp>,
     claimed: Arc<AtomicBool>,
     reply: oneshot::Sender<Value>,
@@ -892,8 +893,46 @@ impl McpServer {
         {
             state.host.live_lease = Arc::default();
         }
+        state.host.midi_effects = None;
+        state.host.instruments = None;
         state.diagnostics = view;
         Ok(())
+    }
+
+    /// Attach MIDI activity to this diagnostics publication. Publishing new diagnostics revokes it.
+    pub fn set_midi_effect_reader(
+        &mut self,
+        stamp: Stamp,
+        read: impl Fn(&ProjectSession, TrackId, usize) -> Option<ndms_midi_effects::MidiEffectObserver>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if state.diagnostics.is_some_and(|view| view.stamp == stamp) {
+            state.host.midi_effects = Some((stamp, Arc::new(read)));
+        }
+    }
+
+    /// Attach running instruments to this diagnostics publication. Publishing new diagnostics revokes them.
+    /// `playing` is the transport state the audio callback has applied. Readings stop at the next Play or Stop.
+    pub fn set_instrument_reader(
+        &mut self,
+        stamp: Stamp,
+        playing: bool,
+        read: impl Fn(&ProjectSession, TrackId) -> Option<ndms_instruments::InstrumentScope>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut state = self.catalogs.lock().expect("MCP catalog lock");
+        if state.diagnostics.is_some_and(|view| view.stamp == stamp) {
+            state.host.instruments = Some(crate::host_request::InstrumentView {
+                stamp,
+                playing,
+                read: Arc::new(read),
+            });
+        }
     }
 
     /// Separately authorize control of monitoring previously approved record input.
@@ -941,6 +980,26 @@ impl McpServer {
             .update(|host| {
                 std::mem::replace(&mut host.device_actions_generation, generation) != generation
             });
+    }
+
+    /// Publish the current graph's insert meters for get_device_state. An empty list clears them.
+    pub fn set_effect_observers(
+        &mut self,
+        stamp: Stamp,
+        observers: impl IntoIterator<Item = (ndms_session::DeviceId, f64, ndms_effects::EffectObserver)>,
+    ) {
+        let readings = tools::device::EffectReadings {
+            stamp,
+            effects: observers
+                .into_iter()
+                .map(|(id, rate, observer)| (id, (rate, observer)))
+                .collect(),
+        };
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .effect_readings = (!readings.effects.is_empty()).then(|| Arc::new(readings));
     }
 
     /// Publish only the Session operations the owner can execute through its current engine.
@@ -1096,6 +1155,13 @@ impl McpServer {
                 gates.next_plugin_index = next_index;
                 true
             });
+    }
+
+    /// Share verified registry references independently of installation and removal grants.
+    pub fn set_skill_source(&mut self, source: Option<crate::SkillSource>) {
+        self.catalogs.lock().expect("MCP catalog lock").skills = source
+            .filter(|_| self.toolsets.includes("skills"))
+            .map(Arc::new);
     }
 
     /// Publish catalog metadata the owner already loaded. Wire clients cannot refresh sources.
@@ -1366,7 +1432,7 @@ impl McpServer {
             });
         *self.stamp.lock().expect("MCP stamp lock") = Some(before);
         for _ in 0..QUEUE_CAPACITY {
-            let Ok(pending) = self.queue.try_recv() else {
+            let Ok(mut pending) = self.queue.try_recv() else {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
@@ -1383,8 +1449,44 @@ impl McpServer {
                     ));
                     continue;
                 }
+                // Only the owner can resolve the device. Carry the publication observed at
+                // dispatch so requests queued before a grant change cannot use its replacement.
+                if let Target::Builtin(tool) | Target::Automation(tool, _) = &pending.call.target
+                    && matches!(
+                        tool.name,
+                        "describe_device"
+                            | "get_device_state"
+                            | "set_device_params"
+                            | "add_macro_mapping"
+                            | "add_effect_rack_mapping"
+                    )
+                    && recording == Recording::Idle
+                {
+                    let catalog = self
+                        .catalogs
+                        .lock()
+                        .expect("MCP catalog lock")
+                        .host
+                        .plugins
+                        .clone();
+                    if let Some(action) = catalog.as_ref().and_then(|catalog| {
+                        crate::PluginParameterRequest::resolve(
+                            tool.name,
+                            &pending.call.arguments,
+                            session,
+                            catalog,
+                            transport.playing,
+                        )
+                    }) {
+                        pending.call.target = Target::Host {
+                            tool,
+                            action: HostAction::PluginParameters(Box::new(action)),
+                            version: pending.host_version,
+                        };
+                    }
+                }
                 match pending.call.target {
-                    Target::Builtin(_) | Target::Automation(_, _) => {
+                    Target::Builtin(_) | Target::Automation(_, _) | Target::Sidechain(_, _) => {
                         let mut published = self.catalogs.lock().expect("MCP catalog lock").clone();
                         published.automation_recording = recording == Recording::Automation;
                         let consolidation_sample_rate = self
@@ -1545,23 +1647,25 @@ impl McpServer {
 fn allowed_during_session_recording(target: &Target) -> bool {
     use crate::tools::Access;
     match target {
-        Target::Builtin(tool) | Target::Automation(tool, _) => matches!(
-            tool.access,
-            Access::Read
-                | Access::Reference
-                | Access::Samples
-                | Access::Models
-                | Access::SessionView
-                | Access::DspSource
-                | Access::ScriptView
-                | Access::Meters
-                | Access::AudioInputs
-                | Access::Diagnostics
-                | Access::CpuLoad
-                | Access::DownloadCatalog
-                | Access::PluginRead
-                | Access::SampleInstrumentInfo
-        ),
+        Target::Builtin(tool) | Target::Automation(tool, _) | Target::Sidechain(tool, _) => {
+            matches!(
+                tool.access,
+                Access::Read
+                    | Access::Reference
+                    | Access::Samples
+                    | Access::Models
+                    | Access::SessionView
+                    | Access::DspSource
+                    | Access::ScriptView
+                    | Access::Meters
+                    | Access::AudioInputs
+                    | Access::Diagnostics
+                    | Access::CpuLoad
+                    | Access::DownloadCatalog
+                    | Access::PluginRead
+                    | Access::SampleInstrumentInfo
+            )
+        }
         Target::Host {
             action:
                 HostAction::Recorder(
@@ -1629,6 +1733,8 @@ impl Drop for McpServer {
             catalogs.meters = None;
             catalogs.audio_inputs = None;
             catalogs.diagnostics = None;
+            catalogs.host.midi_effects = None;
+            catalogs.host.instruments = None;
             catalogs.host.set_appearance_view(None);
         }
         *self.stamp.lock().expect("MCP stamp lock") = None;
@@ -1779,11 +1885,29 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
     let outcome = match dispatch {
         protocol::Dispatch::Notify => return empty(StatusCode::ACCEPTED),
         protocol::Dispatch::Reply(value) => value,
-        protocol::Dispatch::Reference {
-            id,
-            name,
-            arguments,
-        } => protocol::tool_response(id, tools::reference(name, &arguments), None),
+        protocol::Dispatch::Reference { id, request } => {
+            if let Some(source) = catalogs.skills.filter(|_| request.uses_skills()) {
+                let reader = source.clone();
+                let request_id = id.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    reader.read(|library| request.reply(request_id, library))
+                })
+                .await;
+                let current = state
+                    .catalogs
+                    .lock()
+                    .expect("MCP catalog lock")
+                    .skills
+                    .as_ref()
+                    .is_some_and(|now| Arc::ptr_eq(now, &source));
+                match result {
+                    Ok(value) if current => value,
+                    _ => protocol::error(id, -32000, "Skill publication unavailable"),
+                }
+            } else {
+                request.reply(id, &tools::skills::BUNDLED)
+            }
+        }
         protocol::Dispatch::LocalCatalog {
             id,
             name,
@@ -1814,7 +1938,9 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
                 None,
             )
         }
-        protocol::Dispatch::Project(call) => queue_call(state, call, observed).await,
+        protocol::Dispatch::Project(call) => {
+            queue_call(state, call, observed, catalogs.host.version).await
+        }
     };
     let payload = outcome.to_string();
     if payload.len() > MAX_RESPONSE {
@@ -1835,7 +1961,12 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         .expect("valid HTTP headers")
 }
 
-async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Value {
+async fn queue_call(
+    state: HttpState,
+    call: Call,
+    observed: Option<Stamp>,
+    host_version: u64,
+) -> Value {
     let id = call.id.clone();
     let host = match &call.target {
         Target::Host {
@@ -1886,6 +2017,7 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
         .try_send(Pending {
             analysis: state.analysis.clone(),
             call,
+            host_version,
             observed,
             claimed: claimed.clone(),
             reply,

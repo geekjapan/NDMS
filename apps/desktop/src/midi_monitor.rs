@@ -21,6 +21,14 @@ use controller::*;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller;
+
+pub(crate) fn controller_menu(
+    _ui: &mut eframe::egui::Ui,
+    _control: &crate::control_automation::Control<'_>,
+) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::controller_menu(_ui, _control);
+}
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -986,6 +994,19 @@ impl crate::Desktop {
         self.midi_monitor.companion.applying_profile_at = None;
     }
 
+    pub(crate) fn step_device(&mut self, ctx: &Context, direction: i8) {
+        if let Some(workspace) = &self.workspace {
+            self.device_editor.controller_focus(
+                &workspace.session,
+                workspace.selected_track(),
+                Some(direction),
+            );
+            self.midi_monitor.controller.profile.surface_page = 0;
+            self.midi_monitor.controller.profile.reset_pickup();
+            ctx.request_repaint();
+        }
+    }
+
     fn dispatch_profile_action(&mut self, ctx: &Context, action: profiles::ProfileAction) {
         use crate::{
             Action, View,
@@ -1105,14 +1126,7 @@ impl crate::Desktop {
                 Action::ControllerCommands(vec![command])
             }
             Device(direction) => {
-                self.device_editor.controller_focus(
-                    &workspace.session,
-                    workspace.selected_track(),
-                    Some(direction),
-                );
-                self.midi_monitor.controller.profile.surface_page = 0;
-                self.midi_monitor.controller.profile.reset_pickup();
-                ctx.request_repaint();
+                self.step_device(ctx, direction);
                 return;
             }
             Page(direction) => {

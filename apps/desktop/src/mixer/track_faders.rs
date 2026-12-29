@@ -235,6 +235,7 @@ pub(super) fn compact_gain(
     stamp: Stamp,
     gain: f64,
     reading: Option<MixerLevel>,
+    height: f32,
     playing: bool,
     session: &ProjectSession,
     input: &mut MixerInput,
@@ -246,7 +247,7 @@ pub(super) fn compact_gain(
     let start = preview.map_or(gain, |drag| drag.start);
     let mut value = preview.map_or(gain, |drag| drag.value);
     let (area, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     let mut response =
         project_focus(ui, response).on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let alt = ui.input(|input| input.modifiers.alt) && response.interact_pointer_pos().is_some();
@@ -348,11 +349,19 @@ pub(super) fn compact_gain(
     let y = (area.bottom() - area.height() * levels::fraction(value as f32))
         .clamp(area.top() + 3.0, area.bottom() - 3.0);
     let tip = pos2(rails[1].right() + 1.0, y);
-    ui.painter()
-        .hline(rails[0].left()..=tip.x, y, Stroke::new(1.0, INK));
+    let ink = if response.hovered() || response.dragged() {
+        color(AMBER)
+    } else {
+        role_color("VizInk", color(INK))
+    };
+    ui.painter().hline(
+        rails[0].left()..=tip.x,
+        y,
+        Stroke::new(1.0, ink.gamma_multiply(0.55)),
+    );
     ui.painter().add(egui::Shape::convex_polygon(
         vec![tip, tip + vec2(6.0, -3.0), tip + vec2(6.0, 3.0)],
-        INK,
+        ink,
         Stroke::NONE,
     ));
     response.widget_info(|| {

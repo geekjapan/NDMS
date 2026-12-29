@@ -3,6 +3,7 @@
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod asio;
 mod automation;
+pub(crate) use automation::HostedAutomation;
 mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
@@ -162,7 +163,7 @@ struct GraphBindings {
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
-    track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    track_peaks: Option<(GraphStamp, crate::studio::RoutingMeters)>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
@@ -245,7 +246,7 @@ enum HostedOwner {
         track: TrackId,
         device: DeviceId,
     },
-    Master(usize),
+    Master(DeviceId),
     Rack {
         track: TrackId,
         rack: DeviceId,
@@ -300,11 +301,6 @@ struct LiveHostedPlan {
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
-    unavailable: Vec<HostedBinding>,
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
     attach: bool,
 }
 
@@ -321,30 +317,8 @@ impl From<HostedPlan> for LiveHostedPlan {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            unavailable: Vec::new(),
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
             attach: false,
         }
-    }
-}
-
-impl LiveHostedPlan {
-    fn project(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        if !self.unavailable.is_empty() {
-            let mut manifest = document.manifest().clone();
-            for binding in &self.unavailable {
-                binding.bypass_pending(&mut manifest);
-            }
-            return document.with_manifest(manifest).map_err(|e| e.to_string());
-        }
-        Ok(document)
     }
 }
 
@@ -355,7 +329,8 @@ impl LiveHostedPlan {
 #[derive(Clone)]
 struct HostedWorker {
     binding: HostedBinding,
-    automation: Option<ndms_mcp::ApprovedHostedAutomation>,
+    facts: hosted_loading::CardFacts,
+    automation: Option<HostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }
@@ -446,7 +421,7 @@ impl DeviceMeters {
             .into_iter()
             .filter_map(|effect| Some((effect.id, effect.observer?)))
             .collect();
-        let racks = renderer.observe_instrument_racks();
+        let racks = renderer.observe_racks();
         let midi_effects: HashMap<_, _> = renderer
             .observe_midi_effects()
             .into_iter()
@@ -492,6 +467,15 @@ impl DeviceMeters {
             return None;
         }
         self.midi_effects.get(&(session.track_index(track)?, slot))
+    }
+
+    pub(crate) fn instrument_scope(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::InstrumentScope> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.instrument_scope(index)
     }
 
     pub(crate) fn grain<'a>(
@@ -543,7 +527,7 @@ impl DeviceMeters {
         (snapshot, actions)
     }
 
-    fn instrument_reader(
+    pub(crate) fn instrument_reader(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -862,7 +846,7 @@ pub struct Playback {
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
-    track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    track_peaks: Option<(GraphStamp, crate::studio::RoutingMeters)>,
     remote_levels: Vec<[f32; 2]>,
     device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
@@ -951,10 +935,9 @@ impl HostedPlan {
         let needs_approval = |slot, device: &serde_json::Value| {
             device["bypassed"] != true
                 && !device["pluginId"].is_null()
-                && !self
-                    .inserts
-                    .iter()
-                    .any(|binding| binding.track == Some(track) && binding.slot == slot)
+                && !self.inserts.iter().any(|binding| {
+                    binding.track == Some(track) && binding.slot == slot && binding.rack.is_none()
+                })
         };
         if needs_approval(None, &row["instrument"])
             || crate::song::array(&row["devices"])
@@ -962,22 +945,21 @@ impl HostedPlan {
                 .enumerate()
                 .any(|(slot, device)| needs_approval(Some(slot), device))
         {
-            return Err("Approve active hosted plug-ins before freezing this track.");
+            return Err("Approve active hosted plug-ins before rendering this track.");
         }
-        crate::freeze::validate_racks(document, track, |rack, chain, slot, plugin| {
+        crate::freeze::validate_racks(document, track, |rack, address, plugin| {
             self.inserts.iter().any(|binding| {
                 binding.track == Some(track)
-                    && binding.slot == Some(rack)
+                    && binding.slot == rack
                     && binding.id == plugin
-                    && binding.rack.as_ref().is_some_and(|leaf| {
-                        leaf.address.drum.is_none()
-                            && leaf.address.chain == chain
-                            && leaf.address.slot == Some(slot)
-                    })
+                    && binding
+                        .rack
+                        .as_ref()
+                        .is_some_and(|leaf| leaf.address == address)
             })
         })?;
         if self.custom.has_unapproved_track_device(track, row) {
-            return Err("Approve active Custom DSP before freezing this track.");
+            return Err("Approve active Custom DSP before rendering this track.");
         }
         Ok(())
     }
@@ -1064,7 +1046,10 @@ impl HostedPlan {
         (cancelled, mosaic): (&AtomicBool, Option<&ndms_instruments::MosaicLoader>),
         (mut ready, attach): (Vec<hosted_loading::Ready>, bool),
     ) -> Result<PreparedGraph, String> {
-        let document = &self.custom.prepare_document(document)?;
+        let document = &hosted_loading::playback_document(
+            self.custom.prepare_document(document)?,
+            &self.inserts,
+        )?;
         if !self.is_active() {
             return Renderer::prepare_with_mosaic_loading(
                 document,
@@ -1175,6 +1160,7 @@ impl HostedPlan {
             let insert = insert.map_err(|error| error.to_string())?;
             workers.push(HostedWorker {
                 binding,
+                facts: hosted_loading::CardFacts::from(&info),
                 automation,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
@@ -1189,7 +1175,17 @@ impl HostedPlan {
             self.policy,
             mosaic,
         )
-        .map(|renderer| PreparedGraph { renderer, workers })
+        .map(|renderer| {
+            // Continuations also need the new strip's latency after a sibling attaches.
+            for worker in &mut workers {
+                if let Some(track) = worker.binding.track
+                    && let Some(frames) = renderer.strip_latency(ndms_engine::NodeId::Track(track))
+                {
+                    worker.facts.latency_ms = 1000.0 * frames as f64 / renderer.sample_rate();
+                }
+            }
+            PreparedGraph { renderer, workers }
+        })
         .map_err(|error| error.to_string())
     }
 
@@ -1222,16 +1218,37 @@ impl HostedPlan {
         })
         .map_err(|error| error.to_string())
     }
+}
 
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+impl HostedPlan {
     pub fn prepare_offline(
         &self,
         document: &ProjectDocument,
         rate: u32,
         cancelled: &AtomicBool,
+    ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
+        self.prepare_hosted_offline(document, rate, cancelled, false)
+    }
+
+    pub(crate) fn prepare_capture(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
+        self.prepare_hosted_offline(document, rate, cancelled, true)
+    }
+
+    fn prepare_hosted_offline(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        cancelled: &AtomicBool,
+        capture: bool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
         let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
@@ -1252,6 +1269,26 @@ impl HostedPlan {
             if let Some(state) = initial_state(document, binding).map_err(make_error)? {
                 host.restore_state(&state)
                     .map_err(|error| make_error(error.to_string()))?;
+            }
+            if capture {
+                // The general renderer treats the AU offline property as optional.
+                // A printed clip must not silently use a realtime-only Audio Unit.
+                if matches!(
+                    binding.id,
+                    PluginId::AppleLowPass | PluginId::AuInstrument { .. }
+                ) {
+                    host.set_offline(true)
+                        .map_err(|error| make_error(error.to_string()))?;
+                }
+                if let Some(address) = binding.rack_address()
+                    && address.slot.is_none() != host.info().instrument
+                {
+                    return Err(make_error(if address.slot.is_none() {
+                        "The selected rack plug-in cannot be used as an instrument.".into()
+                    } else {
+                        "The selected rack plug-in cannot be used as an effect.".into()
+                    }));
+                }
             }
             if let Some(address) = binding.rack_address() {
                 match address.slot {
@@ -1436,6 +1473,11 @@ enum HostedTarget<'a> {
     Rack(ndms_session::RackHostedPosition),
 }
 
+fn master_slot(session: &ProjectSession, device: DeviceId) -> Option<usize> {
+    (0..array(&session.document().manifest()["master"]["devices"]).len())
+        .find(|&index| session.master_audio_device_id(index) == Some(device))
+}
+
 fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option<HostedTarget<'a>> {
     if session.stamp().generation != consent.generation {
         return None;
@@ -1449,7 +1491,8 @@ fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option
                 effect,
             })
         }
-        HostedOwner::Master(index) => {
+        HostedOwner::Master(device) => {
+            let index = master_slot(session, device)?;
             let (_, _, effect) = session.hosted_effect(HostedEffect::Master(index), consent.id)?;
             Some(HostedTarget::Insert {
                 track: None,
@@ -1952,7 +1995,7 @@ impl Playback {
             let observer =
                 renderer.enable_device_workers(document.as_ref(), 0, None, plan.render_workers)?;
             let device_meters = DeviceMeters::observe(&mut renderer, target)?;
-            let peaks = renderer.observe_track_peaks();
+            let peaks = crate::studio::RoutingMeters::observe(&mut renderer, session);
             let meters = renderer.observe_mixer_levels()?;
             let stereo = renderer
                 .observe_stereo_with_gate(Some(master.clone()), Some(self.stereo_gate.clone()))?;
@@ -2547,7 +2590,13 @@ impl Playback {
         ) {
             self.update_graph(ctx, session);
         }
-        // A live approval does not edit the project. poll_hosted_loads connects the new worker.
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if self.output.is_none() && self.pending.is_none() {
+            self.prepare_disconnected_hosted(ctx, session);
+        }
         ctx.request_repaint();
     }
 
@@ -2704,9 +2753,13 @@ impl Playback {
                     }
                 )
             });
-        let notes_only = change == GraphChange::MidiNotes
-            && self.unpublished_non_routing_edit == Some(GraphChange::MidiNotes);
-        if self.unpublished_non_routing_edit.is_some() && !only_session_gates_pending && !notes_only
+        let same_schedule = matches!(
+            change,
+            GraphChange::MidiNotes | GraphChange::SessionSlotLength(_)
+        ) && self.unpublished_non_routing_edit == Some(change);
+        if self.unpublished_non_routing_edit.is_some()
+            && !only_session_gates_pending
+            && !same_schedule
             || routing_pending
                 && matches!(
                     change,
@@ -2762,6 +2815,11 @@ impl Playback {
             return false;
         }
         if self.output.is_none() {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            self.prepare_disconnected_hosted(ctx, session);
             return false;
         }
         let attempt = self.prepare_live_change(
@@ -3021,7 +3079,10 @@ impl Playback {
             }
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
-        let track_peaks = Some((target, renderer.observe_track_peaks()));
+        let track_peaks = Some((
+            target,
+            crate::studio::RoutingMeters::observe(&mut renderer, session),
+        ));
         let mut device_meters = match DeviceMeters::observe(&mut renderer, target) {
             Ok(meters) => meters,
             Err(error) => {
@@ -3377,7 +3438,7 @@ impl Playback {
             .track_peaks
             .as_ref()
             .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
-            .map_or_else(Vec::new, |(_, peaks)| peaks.take());
+            .map_or_else(Vec::new, |(_, meters)| meters.peaks.take());
         self.mixer_master_level = None;
         if let Some((graph, meters)) = &mut self.mixer_reader {
             let current = *graph == snapshot.stamp
@@ -3668,6 +3729,28 @@ impl Playback {
             .map(|snapshot| snapshot.master_controls)
     }
 
+    pub(crate) fn routing_activity(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<crate::studio::Activity<'_>> {
+        let (graph, meters) = self.track_peaks.as_ref()?;
+        let snapshot = self.snapshot?;
+        (*graph == stamp(session)
+            && *graph == snapshot.stamp
+            && !snapshot.closed
+            && !snapshot.render_faulted
+            && !snapshot.faulted
+            && !self.output.as_ref()?.status().needs_reconnect
+            && (!snapshot.playing || self.playing)
+            && (snapshot.playing
+                || snapshot.session_slots_active
+                || snapshot.peak.iter().any(|v| *v > 0.)))
+        .then_some(crate::studio::Activity {
+            meters,
+            peaks: &self.remote_levels,
+        })
+    }
+
     pub(crate) fn cv_readback(
         &self,
         session: &ProjectSession,
@@ -3800,6 +3883,19 @@ impl Playback {
                     && !snapshot.faulted
                     && !snapshot.render_faulted
             })
+    }
+
+    pub(crate) fn pattern_slot_position(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+    ) -> Option<f64> {
+        if !self.playing || !self.snapshot?.playing || !self.studio_ready(session) {
+            return None;
+        }
+        let slot = self.slots.get(&session.track_index(track)?)?;
+        (slot.active == Some(scene)).then_some(slot.position_millibeats? as f64 / 1000.)
     }
 
     pub fn studio_action(
@@ -3976,12 +4072,12 @@ impl Playback {
 
     pub fn set_record_monitor(
         &mut self,
-        monitor: Option<ndms_io::OutputMonitor>,
+        monitor: Option<Vec<ndms_io::OutputMonitor>>,
     ) -> Result<(), String> {
         self.output
             .as_mut()
             .ok_or("Connect an audio output before enabling monitoring.")?
-            .set_monitor(monitor)
+            .set_monitors(monitor.unwrap_or_default())
             .map_err(|error| error.to_string())
     }
 
@@ -4238,7 +4334,6 @@ fn prepare_graph_document(
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
     let plan = plan.into();
-    let document = plan.project(document)?;
     let silent_inputs = Playback::master_monitor_inputs(session);
     let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);
@@ -5817,6 +5912,15 @@ mod hosted_tests {
                 graph.renderer.hosted_telemetry().minimum_pipeline_frames,
                 128
             );
+            let strip = graph
+                .renderer
+                .strip_latency(ndms_engine::NodeId::Track(0))
+                .unwrap();
+            assert_eq!(strip, ndms_plugins::BLOCK_FRAMES);
+            assert_eq!(
+                graph.workers[0].facts.latency_ms,
+                1000.0 * strip as f64 / 48_000.0
+            );
             let mut output = [[0.0; 2]; 128];
             for _ in 0..4 {
                 graph.renderer.process(&mut output);
@@ -5836,6 +5940,12 @@ mod hosted_tests {
                 Vec::new(),
                 &cancel,
             )?;
+            let expected_ms = 1000.0
+                * graph
+                    .renderer
+                    .strip_latency(ndms_engine::NodeId::Track(0))
+                    .unwrap() as f64
+                / graph.renderer.sample_rate();
             let target = stamp(&session);
             playback.hosted_workers = graph.workers;
             playback.graph_target = Some(target);
@@ -5847,12 +5957,17 @@ mod hosted_tests {
                 std::thread::yield_now();
             }
             assert_eq!(playback.mcp_hosted_automation(&session).len(), 1);
+            let facts = playback.track_hosted_facts(&session);
+            let facts = facts.get(&device).unwrap();
+            assert_eq!(facts.parameters, 1);
+            assert_eq!(facts.latency_ms, expected_ms);
             playback
                 .snapshot
                 .as_mut()
                 .unwrap()
                 .hosted_callback_exceeds_pipeline = true;
             assert!(playback.mcp_hosted_automation(&session).is_empty());
+            assert!(playback.track_hosted_facts(&session).is_empty());
             playback
                 .snapshot
                 .as_mut()
@@ -5872,6 +5987,19 @@ mod hosted_tests {
 
             let reopened = ProjectSession::new(session.document().clone());
             assert!(!playback.hosted_plan(&reopened)?.is_active());
+            assert!(playback.track_hosted_facts(&reopened).is_empty());
+            session.apply(
+                session.stamp(),
+                &[
+                    Command::RemoveDevice { device },
+                    Command::InsertHostedPlugin {
+                        track,
+                        index: 0,
+                        plugin_id,
+                    },
+                ],
+            )?;
+            assert!(playback.track_hosted_facts(&session).is_empty());
         }
         Ok(())
     }

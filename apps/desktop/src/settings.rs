@@ -9,8 +9,10 @@ use std::{
 };
 
 mod appearance;
+mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 mod connections;
+pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
@@ -33,8 +35,12 @@ pub enum Shortcut {
     Open,
     Save,
     SaveAs,
+    #[serde(rename = "file.saveVersion")]
+    SaveVersionWithNote,
     Export,
     Quit,
+    #[serde(rename = "view.palette")]
+    CommandPalette,
     #[serde(rename = "view.openMenu")]
     OpenMenu,
     #[serde(rename = "view.fullscreen")]
@@ -47,6 +53,8 @@ pub enum Shortcut {
     ToggleAssistant,
     Undo,
     Redo,
+    #[serde(rename = "edit.pasteBounced")]
+    PasteBounced,
     Consolidate,
     GroupTracks,
     UngroupTracks,
@@ -122,6 +130,276 @@ pub enum Shortcut {
     SessionSelectLeft,
     #[serde(rename = "session.selectRight")]
     SessionSelectRight,
+    #[serde(rename = "file.saveVersionAs")]
+    SaveVersion,
+    #[serde(rename = "file.import")]
+    ImportAudio,
+    #[serde(rename = "view.arrangement")]
+    ShowArrangement,
+    #[serde(rename = "view.session")]
+    ShowSession,
+    #[serde(rename = "view.modular")]
+    ShowModular,
+    #[serde(rename = "view.mixer")]
+    ShowMixer,
+    #[serde(rename = "view.mixerFloat")]
+    FloatMixer,
+    #[serde(rename = "view.midiRoutes")]
+    MidiRoutes,
+    #[serde(rename = "view.connectPhone")]
+    ConnectPhone,
+    #[serde(rename = "view.articulationMaps")]
+    ArticulationMaps,
+    #[serde(rename = "view.toggleBrowser")]
+    ToggleBrowser,
+    #[serde(rename = "view.toggleDetail")]
+    ToggleDetail,
+    #[serde(rename = "view.showDevices")]
+    ShowDevices,
+    #[serde(rename = "view.toggleMeterTrack")]
+    ToggleMeterTrack,
+    #[serde(rename = "view.follow")]
+    Follow,
+    #[serde(rename = "view.headersRight")]
+    HeadersRight,
+    #[serde(rename = "view.history")]
+    History,
+    #[serde(rename = "view.menuBar")]
+    MenuBar,
+    #[serde(rename = "transport.armOnSelect")]
+    ArmOnSelect,
+    #[serde(rename = "transport.tempoDown")]
+    TempoDown,
+    #[serde(rename = "transport.tempoUp")]
+    TempoUp,
+    #[serde(rename = "track.newInstrument")]
+    NewInstrument,
+    #[serde(rename = "track.newAudio")]
+    NewAudio,
+    #[serde(rename = "track.newReturn")]
+    NewReturn,
+    #[serde(rename = "session.launchScene")]
+    LaunchScene,
+    #[serde(rename = "session.stopAll")]
+    StopAll,
+    #[serde(rename = "session.insertScene")]
+    InsertScene,
+    #[serde(rename = "session.toggleSlot")]
+    ToggleSlot,
+    #[serde(rename = "session.stopTrack")]
+    StopTrack,
+    #[serde(rename = "prefs.open")]
+    SettingsOpen,
+    #[serde(rename = "prefs.audio")]
+    AudioSettings,
+    #[serde(rename = "prefs.inputs")]
+    InputSettings,
+    #[serde(rename = "prefs.midi")]
+    MidiSettings,
+    #[serde(rename = "prefs.gamepads")]
+    GamepadSettings,
+    #[serde(rename = "prefs.remote")]
+    RemoteSettings,
+    #[serde(rename = "prefs.mcp")]
+    McpSettings,
+    #[serde(rename = "prefs.assistant")]
+    AssistantSettings,
+    #[serde(rename = "prefs.plugins")]
+    PluginSettings,
+    #[serde(rename = "prefs.downloads")]
+    Downloads,
+    #[serde(rename = "prefs.library")]
+    LibrarySettings,
+    #[serde(rename = "prefs.appearance")]
+    AppearanceSettings,
+    #[serde(rename = "prefs.layout")]
+    LayoutSettings,
+    #[serde(rename = "prefs.graphics")]
+    GraphicsSettings,
+    #[serde(rename = "prefs.language")]
+    LanguageSettings,
+    #[serde(rename = "prefs.editing")]
+    EditingSettings,
+    #[serde(rename = "prefs.shortcuts")]
+    KeySettings,
+    #[serde(rename = "prefs.updates")]
+    UpdateSettings,
+    #[serde(rename = "help.docs")]
+    Documentation,
+    #[serde(rename = "help.whatsNew")]
+    WhatsNew,
+    #[serde(rename = "help.checkUpdates")]
+    CheckUpdates,
+    #[serde(rename = "help.about")]
+    About,
+    #[serde(rename = "view.toggleOverview")]
+    ToggleOverview,
+    #[serde(rename = "view.clipNames")]
+    ClipNames,
+    #[serde(rename = "grid.narrower")]
+    GridNarrower,
+    #[serde(rename = "grid.wider")]
+    GridWider,
+    #[serde(rename = "grid.triplets")]
+    GridTriplets,
+    #[serde(rename = "grid.snap")]
+    GridSnap,
+    #[serde(rename = "grid.adaptive")]
+    GridAdaptive,
+    #[serde(rename = "view.toggleSections")]
+    ToggleSections,
+    #[serde(rename = "edit.lockEnvelopes")]
+    LockEnvelopes,
+    #[serde(rename = "edit.resetSectionName")]
+    ResetSection,
+    #[serde(rename = "edit.moveSectionEarlier")]
+    EarlierSection,
+    #[serde(rename = "edit.moveSectionLater")]
+    LaterSection,
+    #[serde(rename = "edit.duplicateSectionWithContent")]
+    DuplicateSection,
+    #[serde(rename = "edit.deleteSectionWithContent")]
+    DeleteSection,
+    #[serde(rename = "transport.tapTempo")]
+    TapTempo,
+    #[serde(rename = "roll.trackMode")]
+    ClipTrackMode,
+    #[serde(rename = "roll.editSelected")]
+    EditSelected,
+    #[serde(rename = "edit.fadeSplits")]
+    FadeSplits,
+    #[serde(rename = "device.importSaved")]
+    ImportCustom,
+    #[serde(rename = "view.scripts")]
+    ShowScripts,
+    #[serde(rename = "device.focusNext")]
+    FocusNext,
+    #[serde(rename = "device.focusPrevious")]
+    FocusPrevious,
+    #[serde(rename = "roll.moveLeft")]
+    RollMoveLeft,
+    #[serde(rename = "roll.moveRight")]
+    RollMoveRight,
+    #[serde(rename = "roll.transposeUp")]
+    RollTransposeUp,
+    #[serde(rename = "roll.transposeDown")]
+    RollTransposeDown,
+    #[serde(rename = "roll.octaveUp")]
+    RollOctaveUp,
+    #[serde(rename = "roll.octaveDown")]
+    RollOctaveDown,
+    #[serde(rename = "roll.shorten")]
+    RollShorten,
+    #[serde(rename = "roll.lengthen")]
+    RollLengthen,
+    #[serde(rename = "roll.velocityUp")]
+    RollVelocityUp,
+    #[serde(rename = "roll.velocityDown")]
+    RollVelocityDown,
+    #[serde(rename = "roll.velocityUpFine")]
+    RollVelocityUpFine,
+    #[serde(rename = "roll.velocityDownFine")]
+    RollVelocityDownFine,
+    #[serde(rename = "roll.fold")]
+    RollFold,
+    #[serde(rename = "roll.quantize")]
+    RollQuantize,
+    #[serde(rename = "clip.tool.select")]
+    ClipToolSelect,
+    #[serde(rename = "clip.tool.secondary.select")]
+    ClipToolSecondarySelect,
+    #[serde(rename = "clip.tool.draw")]
+    ClipToolDraw,
+    #[serde(rename = "clip.tool.secondary.draw")]
+    ClipToolSecondaryDraw,
+    #[serde(rename = "clip.tool.paint")]
+    ClipToolPaint,
+    #[serde(rename = "clip.tool.secondary.paint")]
+    ClipToolSecondaryPaint,
+    #[serde(rename = "clip.tool.line")]
+    ClipToolLine,
+    #[serde(rename = "clip.tool.secondary.line")]
+    ClipToolSecondaryLine,
+    #[serde(rename = "clip.tool.erase")]
+    ClipToolErase,
+    #[serde(rename = "clip.tool.secondary.erase")]
+    ClipToolSecondaryErase,
+    #[serde(rename = "clip.tool.split")]
+    ClipToolSplit,
+    #[serde(rename = "clip.tool.secondary.split")]
+    ClipToolSecondarySplit,
+    #[serde(rename = "clip.tool.mute")]
+    ClipToolMute,
+    #[serde(rename = "clip.tool.secondary.mute")]
+    ClipToolSecondaryMute,
+    #[serde(rename = "clip.tool.holdSecondary")]
+    ClipToolHoldSecondary,
+    #[serde(rename = "envelope.moveLeft")]
+    EnvelopeMoveLeft,
+    #[serde(rename = "envelope.moveLeftFine")]
+    EnvelopeMoveLeftFine,
+    #[serde(rename = "envelope.moveRight")]
+    EnvelopeMoveRight,
+    #[serde(rename = "envelope.moveRightFine")]
+    EnvelopeMoveRightFine,
+    #[serde(rename = "envelope.moveUp")]
+    EnvelopeMoveUp,
+    #[serde(rename = "envelope.moveUpFine")]
+    EnvelopeMoveUpFine,
+    #[serde(rename = "envelope.moveDown")]
+    EnvelopeMoveDown,
+    #[serde(rename = "envelope.moveDownFine")]
+    EnvelopeMoveDownFine,
+    #[serde(rename = "edit.duplicate")]
+    EditDuplicate,
+    #[serde(rename = "edit.split")]
+    EditSplit,
+    #[serde(rename = "edit.duplicateTime")]
+    EditDuplicateTime,
+    #[serde(rename = "edit.insertSilence")]
+    EditInsertSilence,
+    #[serde(rename = "edit.cut")]
+    EditCut,
+    #[serde(rename = "edit.copy")]
+    EditCopy,
+    #[serde(rename = "edit.paste")]
+    EditPaste,
+    #[serde(rename = "edit.pasteLinked")]
+    EditPasteLinked,
+    #[serde(rename = "edit.copyToOtherView")]
+    EditCopyAcross,
+    #[serde(rename = "edit.delete")]
+    EditDelete,
+    #[serde(rename = "edit.selectAll")]
+    EditSelectAll,
+    #[serde(rename = "edit.toggleClipActive")]
+    EditToggleActive,
+    #[serde(rename = "arr.nudgeLeft")]
+    NudgeLeft,
+    #[serde(rename = "arr.nudgeRight")]
+    NudgeRight,
+    #[serde(rename = "arr.nudgeFineLeft")]
+    NudgeFineLeft,
+    #[serde(rename = "arr.nudgeFineRight")]
+    NudgeFineRight,
+    #[serde(rename = "arr.moveToTrackUp")]
+    MoveToTrackUp,
+    #[serde(rename = "arr.moveToTrackDown")]
+    MoveToTrackDown,
+    #[serde(rename = "roll.fitNotes")]
+    RollFitNotes,
+    #[serde(rename = "roll.randomize")]
+    RollRandomize,
+    #[serde(rename = "view.popOutDetail")]
+    PopOutDetail,
+    #[serde(rename = "view.midiLearn")]
+    MidiLearn,
+    #[serde(rename = "track.freeze")]
+    FreezeTrack,
+    #[serde(rename = "roll.removeOutOfScale")]
+    RollRemoveOutOfScale,
+    #[serde(rename = "prefs.outputs")]
+    OutputSettings,
     UserTool([u8; 16]),
 }
 
@@ -185,6 +463,17 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
 fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
     commands()
         .map(|(id, name, _)| (id, name))
+        .chain(
+            crate::palette::commands::CATALOG
+                .iter()
+                .filter_map(|&(id, name, ..)| {
+                    (!COMMANDS.iter().any(|row| row.0 == id)
+                        && editor_keys::row(id).is_none()
+                        && (id != MenuBar || crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY))
+                        .then_some((id, name))
+                }),
+        )
+        .chain(editor_keys::ROWS.iter().map(|&(id, label, ..)| (id, label)))
         .chain(EnvelopeCommand::ALL.map(|(command, name, _)| (Shortcut::envelope(command), name)))
         .chain(crate::palette::SessionStep::ALL.map(|(_, id, name, _)| (id, name)))
         .map(|(id, name)| (id, name as &'a str))
@@ -218,6 +507,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S),
     ),
     (
+        SaveVersionWithNote,
+        "Save version with note…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::S),
+    ),
+    (
         Export,
         "Export audio…",
         KeyboardShortcut::new(Modifiers::COMMAND, Key::E),
@@ -231,6 +525,66 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         OpenMenu,
         "Open menu",
         KeyboardShortcut::new(Modifiers::NONE, Key::F10),
+    ),
+    (
+        CommandPalette,
+        "Command palette…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P),
+    ),
+    (
+        ShowMixer,
+        "Show mixer",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::M),
+    ),
+    (
+        LaunchScene,
+        "Launch scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter),
+    ),
+    (
+        StopAll,
+        "Stop all clips",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Enter),
+    ),
+    (
+        InsertScene,
+        "Insert scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::I),
+    ),
+    (
+        StopTrack,
+        "Stop selected track",
+        KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter),
+    ),
+    (
+        SettingsOpen,
+        "Settings…",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma),
+    ),
+    (
+        GridNarrower,
+        "Narrow grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1),
+    ),
+    (
+        GridWider,
+        "Widen grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num2),
+    ),
+    (
+        GridTriplets,
+        "Triplets",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num3),
+    ),
+    (
+        GridSnap,
+        "Snap to grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num4),
+    ),
+    (
+        GridAdaptive,
+        "Adaptive grid",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Num5),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
@@ -257,6 +611,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         Redo,
         "Redo",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z),
+    ),
+    (
+        PasteBounced,
+        "Paste bounced audio",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V),
     ),
     (
         Consolidate,
@@ -488,6 +847,88 @@ impl Language {
             "Graphics" => "グラフィックス",
             "Settings: Audio" => "設定：オーディオ",
             "Settings: Graphics" => "設定：グラフィックス",
+            "Show mixer" => "ミキサーを表示",
+            "Mixer in its own window" => "ミキサーを別ウィンドウで表示",
+            "MIDI routes" => "MIDI経路",
+            "Connect phone…" => "スマートフォンを接続",
+            "Articulation maps…" => "アーティキュレーションマップ",
+            "Toggle browser" => "ブラウザー表示切替",
+            "Play / Stop" => "再生 停止",
+            "Decrease tempo" => "テンポを下げる",
+            "Increase tempo" => "テンポを上げる",
+            "New instrument track" => "楽器トラックを追加",
+            "New audio track" => "オーディオトラックを追加",
+            "New return track" => "リターントラックを追加",
+            "Ungroup tracks" => "トラックのグループ解除",
+            "Launch scene" => "シーンを起動",
+            "Stop all clips" => "すべてのクリップを停止",
+            "Insert scene" => "シーンを挿入",
+            "Toggle selected slot" => "選択スロットの再生を切替",
+            "Stop selected track" => "選択したトラックを停止",
+            "Settings: Inputs" => "設定：入力",
+            "Settings: MIDI" => "設定：MIDI",
+            "Settings: Gamepads" => "設定：ゲームパッド",
+            "Settings: Remote" => "設定：リモート",
+            "Settings: AI control (MCP)" => "設定：AI制御",
+            "Settings: Assistant" => "設定：アシスタント",
+            "Settings: Plug-ins" => "設定：プラグイン",
+            "Settings: Library" => "設定：ライブラリ",
+            "Settings: Appearance" => "設定：外観",
+            "Settings: Layout" => "設定：レイアウト",
+            "Settings: Language" => "設定：言語",
+            "Settings: Editing" => "設定：編集",
+            "Arrangement overview" => "アレンジ概観",
+            "Cycle clip names" => "クリップ名の表示切替",
+            "Clip names: Every clip" => "クリップ名：すべて",
+            "Clip names: First in each run" => "クリップ名：連続部分の先頭",
+            "Clip names: Named clips only" => "クリップ名：名前付きのみ",
+            "Narrow grid" => "グリッドを細かく",
+            "Widen grid" => "グリッドを粗く",
+            "Triplets" => "三連符",
+            "Snap to grid" => "グリッドにスナップ",
+            "Adaptive grid" => "自動グリッド",
+            "Toggle sections" => "セクション表示切替",
+            "Lock envelopes" => "エンベロープを固定",
+            "Reset section name" => "セクション名をリセット",
+            "Move section earlier" => "セクションを前へ",
+            "Move section later" => "セクションを後ろへ",
+            "Duplicate section with content" => "セクションを内容ごと複製",
+            "Delete section with content" => "セクションを内容ごと削除",
+            "Toggle clip editor track mode" => "トラックモード切替",
+            "Edit selected clips together" => "選択したクリップをまとめて編集",
+            "Fade at splits" => "分割点をフェード",
+            "Import custom device…" => "カスタムデバイスを読み込み",
+            "Focus next device" => "次のデバイスを選択",
+            "Focus previous device" => "前のデバイスを選択",
+            "Duplicate clips" => "クリップを複製",
+            "Split at playhead" => "再生位置で分割",
+            "Duplicate time" => "時間を複製",
+            "Insert silence" => "無音を挿入",
+            "Copy clips to Session or Arrangement" => "セッションまたはアレンジへコピー",
+            "Delete clips" => "クリップを削除",
+            "Select all clips" => "すべてのクリップを選択",
+            "Activate or deactivate clips" => "クリップの有効切替",
+            "Nudge clips left" => "クリップを左へ",
+            "Nudge clips right" => "クリップを右へ",
+            "Nudge clips left finely" => "クリップを少し左へ",
+            "Nudge clips right finely" => "クリップを少し右へ",
+            "Move clips to track above" => "クリップを上のトラックへ",
+            "Move clips to track below" => "クリップを下のトラックへ",
+            "Quantize selected notes" => "選択したノートをクオンタイズ 量子化",
+            "Transpose notes up an octave" => "ノートを1オクターブ上げる",
+            "Transpose notes down an octave" => "ノートを1オクターブ下げる",
+            "Fold the piano roll" => "ピアノロールを折り畳む",
+            "Fit to notes" => "ノートに合わせる",
+            "Randomize" => "ランダム化",
+            "Open detail in its own window" => "詳細を別ウィンドウで表示",
+            "MIDI Learn" => "MIDI学習",
+            "Freeze or unfreeze track" => "トラックをフリーズまたは解除",
+            "No editable notes outside the active scale." => {
+                "有効なスケールの外に編集可能なノートがありません。"
+            }
+            "Remove out-of-scale notes" => "スケール外のノートを削除",
+            "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
+            "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
@@ -784,6 +1225,15 @@ impl Language {
             "Local translation file" => "ローカル翻訳ファイル",
             "Fetching available languages…" => "言語一覧を取得しています…",
             "Downloading translation…" => "翻訳をダウンロードしています…",
+            "Downloading {0}…" => "{0} をダウンロードしています…",
+            "Download {0}" => "{0} をダウンロード",
+            "Could not download {0}. {1}" => "{0} をダウンロードできませんでした。{1}",
+            "{0} is ready. Restart" => "{0} が利用できます。再起動",
+            "Not now" => "今はしない",
+            "The selected language is not in the catalog." => "選択した言語は一覧にありません。",
+            "Automatic checks also look for translations and download your saved language if it is missing." => {
+                "自動確認を有効にすると翻訳も確認し、保存した言語が未導入の場合はダウンロードします。"
+            }
             "Finishing previous translation request…" => "前の翻訳リクエストを終了しています…",
             "No downloadable languages were found." => "ダウンロードできる言語が見つかりません。",
             "Could not reach the public translation catalog." => {
@@ -811,6 +1261,11 @@ impl Language {
             "Could not load translation." => "翻訳を読み込めませんでした。",
             "Missing translations appear in English." => "未翻訳の項目は英語で表示されます。",
             "Unused translations" => "未使用の翻訳",
+            "Unused translations ({0})" | "Unused translation ({0})" => "未使用の翻訳 ({0})",
+            "{0} · Language not installed. Using English." => {
+                "{0} · 未導入の言語のため、英語で表示しています。"
+            }
+            "{0} · {1} translated · {2} unused" => "{0} · 翻訳率 {1} · 未使用 {2} 件",
             "translated labels" => "項目を翻訳済み",
             "Browser: Back" => "ブラウザーで戻る",
             "Browser: Forward" => "ブラウザーで進む",
@@ -854,6 +1309,9 @@ impl Language {
             "Save" => "保存",
             "Save as…" => "別名で保存…",
             "Save version as…" => "版を付けて保存…",
+            "Save version with note…" => "メモ付きで版を保存…",
+            "Save version" => "版を保存",
+            "What changed in this version?" => "この版で何を変更しましたか？",
             "Version history…" => "版履歴…",
             "Export audio…" => "音声を書き出す…",
             "Crash recovery…" => "作業を復元…",
@@ -890,6 +1348,31 @@ impl Language {
             "The track selection changed." => "トラックの選択が変わりました。",
             "Select a track in the arrangement." => "アレンジメントでトラックを選択してください。",
             "Copy tracks before pasting." => "貼り付けるトラックを先にコピーしてください。",
+            "Paste bounced audio" => "バウンスしたオーディオを貼り付ける",
+            "Preparing bounce…" => "バウンスを準備中…",
+            "Bouncing audio…" => "オーディオをバウンス中…",
+            "Cancel bounce" => "バウンスをキャンセル",
+            "Bounce cancelled" => "バウンスをキャンセルしました",
+            "Could not paste bounced audio" => "バウンスしたオーディオを貼り付けられませんでした",
+            "Pasted bounced audio" => "バウンスしたオーディオを貼り付けました",
+            "The bounce worker stopped." => "バウンス処理が停止しました。",
+            "The project changed before the bounce." => {
+                "バウンス前にプロジェクトが変更されました。"
+            }
+            "The project changed during the bounce." => {
+                "バウンス中にプロジェクトが変更されました。"
+            }
+            "The bounce selection is empty or too long." => "バウンスの範囲が空か、長すぎます。",
+            "Select a time range on an audio or instrument track first." => {
+                "オーディオまたは楽器トラック上で時間範囲を選択してください。"
+            }
+            "Select a time range on just one track." => "1トラックだけを範囲選択してください。",
+            "Select an audio track for the bounced clip." => {
+                "貼り付け先のオーディオトラックを選択してください。"
+            }
+            "Unfreeze the destination before pasting audio." => {
+                "貼り付け先のフリーズを解除してください。"
+            }
             "Paste at playhead" => "再生位置に貼り付ける",
             "Paste linked at playhead" => "再生位置にリンクして貼り付ける",
             "Consolidate clips" => "クリップを結合",
@@ -1163,12 +1646,27 @@ impl Language {
             "Remove scan folder" => "検索フォルダーを削除",
             "Choose a plug-in scan folder" => "プラグインの検索フォルダーを選択",
             "Restore scan defaults" => "既定の検索フォルダーを復元",
+            "Checking previous plug-in scans…" => "過去の検査結果を照合中…",
+            "Some previous plug-in scans could not be verified." => {
+                "一部の検査結果を照合できませんでした。"
+            }
+            "Some plug-in scan results could not be saved." => {
+                "一部の検査結果を保存できませんでした。"
+            }
+            "Previous failures skipped. Rescan to retry." => {
+                "前回失敗した候補を除外しました。再スキャンで再試行できます。除外数"
+            }
             "Find plug-in candidates" => "プラグインの候補を探す",
             "Cancel folder search" => "フォルダー検索をキャンセル",
             "The folder search was cancelled." => "フォルダー検索をキャンセルしました。",
-            "Approved rescans use the saved scan folders." => {
-                "承認済みプラグインの再スキャンには保存済みの検索フォルダーを使います。"
+            "Rescan retries failed scans of approved binaries. New or changed files require review." => {
+                "再スキャンでは、承認後に検査が失敗した機器も再試行します。新規・変更済みの機器は確認が必要です。"
             }
+            "Binaries included in rescan" => "再スキャンの対象",
+            "Retry failed scan" => "失敗した検査を再試行",
+            "Saved folders only" => "保存済みのフォルダー内のみ",
+            "Manually selected" => "個別に選択",
+            "All formats" => "すべての形式",
             "Search saved folders and rescan approved plug-ins" => {
                 "保存済みフォルダーを検索して承認済みプラグインを再スキャン"
             }
@@ -1180,6 +1678,7 @@ impl Language {
             "The approved plug-in scan finished." => "承認済みプラグインのスキャンが完了しました。",
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
+            "Refresh" => "再検査",
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",
@@ -1199,6 +1698,9 @@ impl Language {
             "Hidden plug-ins cannot be added. Saved projects can still use them." => {
                 "非表示のプラグインは新規追加できません。保存済みのプロジェクトでは引き続き使えます。"
             }
+            "Approved this session" => "今回承認済み",
+            "Previous scans" => "以前の検査結果",
+            "Review required" => "使用前に要確認",
             "Detected plug-ins" => "検出されたプラグイン",
             "No plug-ins detected." => "プラグインは検出されていません。",
             "Effect" => "エフェクト",
@@ -1474,7 +1976,9 @@ impl Language {
             "Finish recording before changing freeze state." => {
                 "フリーズ状態を変更するには録音を終了してください。"
             }
-            "Stop playback before freezing tracks." => "フリーズするには再生を停止してください。",
+            "Stop playback before rendering tracks." => {
+                "トラックをレンダリングするには再生を停止してください。"
+            }
             "Another operation is in progress." => "別の処理を実行中です。",
             "Waiting for the arrangement to load…" => "アレンジメントの読み込み中…",
             "There are no arrangement clips to freeze." => {
@@ -1483,20 +1987,20 @@ impl Language {
             "The arrangement is too long to freeze." => {
                 "アレンジメントが長すぎるためフリーズできません。"
             }
-            "Approve active hosted plug-ins before freezing this track." => {
-                "フリーズするには、有効なプラグインを承認してください。"
+            "Approve active hosted plug-ins before rendering this track." => {
+                "レンダリングするには、有効なプラグインを承認してください。"
             }
-            "Approve active Custom DSP before freezing this track." => {
-                "フリーズするには、有効な Custom DSP を承認してください。"
+            "Approve active Custom DSP before rendering this track." => {
+                "レンダリングするには、有効な Custom DSP を承認してください。"
             }
-            "A track rack could not be read for freeze." => {
-                "フリーズに必要なトラックのラックを読み込めませんでした。"
+            "A rack on this track could not be read." => {
+                "このトラックのラックを読み込めませんでした。"
             }
-            "A rack contains an active device unavailable for freeze." => {
-                "ラックにフリーズで利用できない有効なデバイスがあります。"
+            "Approve active rack plug-ins and disable unsupported devices before rendering." => {
+                "ラック内の有効なプラグインを承認し、未対応のデバイスは無効にしてください。"
             }
-            "Hosted plug-in freeze is unavailable on this platform." => {
-                "このプラットフォームではプラグインをフリーズできません。"
+            "Offline plug-in rendering is unavailable on this platform." => {
+                "このプラットフォームではプラグインのオフラインレンダリングができません。"
             }
             "Cancel export" => "書き出しをキャンセル",
             "Preparing export…" => "書き出しを準備中…",
@@ -1678,6 +2182,8 @@ pub struct Preferences {
     #[serde(skip)]
     graphics_options: graphics::Options,
     pub arrangement_show_sections: bool,
+    pub arrangement_show_overview: bool,
+    pub arrangement_clip_names: crate::arrangement::ClipNames,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1750,6 +2256,8 @@ impl Default for Preferences {
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
+            arrangement_show_overview: true,
+            arrangement_clip_names: crate::arrangement::ClipNames::default(),
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,
@@ -1896,7 +2404,7 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
-        prefs.translations.normalize();
+        prefs.translations.normalize(&mut prefs.language);
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
@@ -1916,6 +2424,8 @@ impl Preferences {
         for id in [
             Save,
             SaveAs,
+            SaveVersionWithNote,
+            PasteBounced,
             Consolidate,
             Record,
             RetryTake,
@@ -1971,6 +2481,45 @@ impl Preferences {
                     .is_none_or(|binding| shortcuts::valid_capture(id, Slot::Alternative, binding))
         });
         prefs.cleared_shortcuts.retain(|&id| !id.is_fixed());
+        // A new default must not take an existing user assignment on upgrade.
+        for id in [
+            CommandPalette,
+            ShowMixer,
+            LaunchScene,
+            StopAll,
+            InsertScene,
+            StopTrack,
+            SettingsOpen,
+            GridNarrower,
+            GridWider,
+            GridTriplets,
+            GridSnap,
+            GridAdaptive,
+        ]
+        .into_iter()
+        .chain(editor_keys::ROWS.iter().map(|row| row.0))
+        .chain(clip_keys::KEYS.iter().map(|row| row.0))
+        {
+            if let Some(binding) = prefs.slot_binding(id, Slot::Primary)
+                && !prefs.shortcuts.contains_key(&id)
+                && prefs
+                    .shortcuts
+                    .iter()
+                    .chain(
+                        prefs
+                            .alternate_shortcuts
+                            .iter()
+                            .filter_map(|(id, key)| Some((id, key.as_ref()?))),
+                    )
+                    .any(|(&other, &assigned)| {
+                        assigned == binding
+                            && !editor_keys::distinct_scopes(other, id)
+                            && !clip_keys::separate(other, id)
+                    })
+            {
+                prefs.cleared_shortcuts.insert(id);
+            }
+        }
         prefs
     }
 
@@ -1990,11 +2539,43 @@ impl Preferences {
         })
     }
 
+    pub(crate) fn bindings(&self, id: Shortcut) -> [Option<KeyboardShortcut>; 2] {
+        Slot::ALL.map(|slot| self.slot_binding(id, slot))
+    }
+
     pub fn label(&self, ctx: &Context, command: Shortcut) -> String {
         Slot::ALL
             .into_iter()
             .find_map(|slot| self.slot_binding(command, slot))
             .map_or_else(String::new, |binding| ctx.format_shortcut(&binding))
+    }
+
+    pub(crate) fn consume_bounce(&self, input: &mut InputState, down: &mut bool) -> bool {
+        let mut triggered = false;
+        let native = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        if Slot::ALL.into_iter().any(|slot| {
+            self.slot_binding(PasteBounced, slot) == Some(KeyboardShortcut::new(native, Key::V))
+        }) {
+            // egui-winit replaces a paste key press with clipboard text and sends only
+            // the key release when the system clipboard is empty.
+            let modifiers = input.modifiers;
+            input.events.retain(|event| {
+                let pressed = match event {
+                    Event::Paste(_) if modifiers.matches_exact(native) => true,
+                    Event::Key {
+                        key: Key::V,
+                        pressed,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_exact(native) => *pressed,
+                    _ => return true,
+                };
+                triggered |= !*down;
+                *down = pressed;
+                false
+            });
+        }
+        self.consume(input, PasteBounced) || triggered
     }
 
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {
@@ -2016,7 +2597,7 @@ impl Preferences {
         command: Shortcut,
         text_focused: bool,
     ) -> bool {
-        let bindings = Slot::ALL.map(|slot| self.slot_binding(command, slot));
+        let bindings = self.bindings(command);
         let mut found = false;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }
@@ -2034,6 +2615,7 @@ impl Preferences {
                         | AutomationMode
                         | MaximizeClip
                         | ToggleAssistant
+                        | PasteBounced
                         | Consolidate
                         | GroupTracks
                         | UngroupTracks
@@ -2075,8 +2657,10 @@ impl Preferences {
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
     // Browser path editing handles its default first while the file list has focus.
-    matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
-        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
+    matches!((a, b), (EditSplit, Export) | (Export, EditSplit))
+        && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::E)
+        || matches!((a, b), (Loop, BrowserEditPath) | (BrowserEditPath, Loop))
+            && binding == KeyboardShortcut::new(Modifiers::COMMAND, Key::L)
 }
 
 fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -2096,6 +2680,28 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
         )
     {
         return false;
+    }
+    if (editor_keys::row(command).is_some() || command.clip_default().is_some())
+        && !m.command
+        && matches!(
+            key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Num0
+                | Key::Num1
+                | Key::Num2
+                | Key::Num3
+                | Key::Num4
+                | Key::Num5
+                | Key::Num6
+                | Key::Num7
+                | Key::Num8
+                | Key::Num9
+        )
+    {
+        return true;
     }
     if m.command {
         if cfg!(target_os = "macos")
@@ -2166,7 +2772,7 @@ pub(crate) enum ConnectionPage {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Page {
+pub(crate) enum Page {
     #[default]
     Appearance,
     Layout,
@@ -2572,6 +3178,7 @@ pub struct Settings {
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
+    pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
     midi_refreshed: Option<std::time::Instant>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
@@ -2853,16 +3460,25 @@ impl Settings {
         Self {
             plugin_scan_root: root.clone(),
             connections: connections::Connections::configured(),
+            plugin_catalog: std::sync::Arc::new(plugin_scan::Store::new(root.as_deref())),
             themes_root: root.as_ref().map(|root| root.join("Themes")),
             catalog_themes: theme::user::CatalogThemes::new(root.as_deref()),
             ..Self::default()
         }
     }
 
-    pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
+    pub(crate) fn themes_root(&self) -> Option<&Path> {
+        self.themes_root.as_deref()
+    }
+
+    pub(crate) fn reload_user_themes(&mut self) {
         if let Some(path) = &self.themes_root {
             self.themes = theme::user::UserThemes::scan(path);
         }
+    }
+
+    pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
+        self.reload_user_themes();
         self.refresh_catalog_themes(ctx);
         self.render_appearance(ctx);
     }
@@ -2875,7 +3491,7 @@ impl Settings {
         self.system_theme = ctx.system_theme();
         self.user_skin = None;
         let prefs = self.draft.as_ref().unwrap_or(&self.current);
-        theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
+        theme::apply_appearance(ctx, prefs.classic, prefs.base_appearance());
         let light = prefs
             .appearance
             .active(self.system_theme)
@@ -2980,7 +3596,7 @@ impl Settings {
         self.shortcut_editor.editing()
     }
 
-    fn open_page(&mut self, page: Page) {
+    pub(crate) fn open_page(&mut self, page: Page) {
         if !self.is_open() {
             self.open();
         }
@@ -2988,10 +3604,12 @@ impl Settings {
         self.reveal_settings_page = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn open_graphics(&mut self) {
         self.open_page(Page::Graphics);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_audio(&mut self) {
         self.open_page(Page::Connection(ConnectionPage::Audio));
     }
@@ -3000,6 +3618,7 @@ impl Settings {
         self.open_page(Page::Plugins);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_shortcuts(&mut self) {
         self.open_page(Page::Shortcuts);
     }
@@ -3225,10 +3844,10 @@ impl Settings {
         )>,
         mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
+        self.poll_languages(ctx);
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        self.translation_catalog.poll(ctx, &mut draft.translations);
         let before = (
             draft.classic,
             draft.appearance,
@@ -3295,10 +3914,17 @@ impl Settings {
                             ui.small(tr(description));
                             ui.separator();
                             if self.page == Page::Plugins {
+                                self.plugin_scan_editor.check_history(
+                                    ui,
+                                    &self.plugin_catalog,
+                                    || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
+                                    lang,
+                                );
                                 self.plugin_visibility_editor.show(
                                     ui,
                                     lang,
                                     catalog,
+                                    &self.plugin_scan_editor,
                                     &mut draft.plugin_visibility,
                                 );
                                 ui.separator();
@@ -3336,14 +3962,18 @@ impl Settings {
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
                                     ) {
-                                        self.plugin_scan_editor.search(roots, lang);
+                                        self.plugin_scan_editor.search(roots, lang, true);
                                     }
                                 }
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);
+                                ui.small(tr("Automatic checks also look for translations and download your saved language if it is missing."));
                             } else if self.page == Page::Connections {
                                 self.connections.show(ui, &translation);
                             } else if self.page == Page::Language {
+                                if self.current.automatic_update_checks && draft.automatic_update_checks {
+                                    self.translation_catalog.check_list(ctx);
+                                }
                                 if draft.language_restart_pending(&self.startup_translation) {
                                     ui.small(tr("Restart NDMS to apply the language everywhere."));
                                 }
@@ -3479,6 +4109,11 @@ impl Settings {
             }
         }
         if apply {
+            if draft.language != self.current.language
+                || draft.translations != self.current.translations
+            {
+                self.translation_catalog.language_changed(draft);
+            }
             draft.audio_input_setups.retain(|_, setup| {
                 setup.normalize();
                 !setup.is_empty()
@@ -4279,7 +4914,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                ctx.input_mut(|input| prefs.clip_grid.shortcut(input));
+                ctx.input_mut(|input| prefs.clip_grid.shortcut(input, &Preferences::default()));
             },
         );
         prefs.phrase_bars = PhraseBars::Sixteen;
@@ -4299,6 +4934,7 @@ mod tests {
         let defaults = Preferences::default();
         for (action, key) in [
             (Export, SaveAs),
+            (Export, SaveVersionWithNote),
             (SaveAs, Save),
             (Export, Consolidate),
             (Export, Record),

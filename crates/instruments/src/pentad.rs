@@ -171,7 +171,9 @@ pub(crate) struct Pentad {
     controls_changed: bool,
     sample_rate: f64,
     polyphony: usize,
+    output_peak: [f32; 2],
     mix_peak: f32,
+    envelope_trace: [f32; 4],
     mode: usize,
     voices: [Voice; 16],
     held: Held<128>,
@@ -287,7 +289,9 @@ impl Pentad {
             controls_changed: false,
             sample_rate,
             polyphony,
+            output_peak: [0.; 2],
             mix_peak: 0.0,
+            envelope_trace: crate::scope::IDLE_ENVELOPE_PAIR,
             mode: steps(p(VoiceMode), 2.0),
             voices: array::from_fn(|index| Voice::new(index, default_seed, &control)),
             held: Held::default(),
@@ -638,6 +642,11 @@ impl Pentad {
                 };
             }
         }
+        // Pentad meters decay once per 64-frame chunk. Measure our signal before
+        // it is added to the destination, which can already contain another voice.
+        let decay = (-(n as f64) / (0.3 * self.sample_rate)).exp() as f32;
+        self.mix_peak *= decay;
+        self.output_peak = self.output_peak.map(|peak| peak * decay);
         let mut mix = [[[0.0; 2]; 4]; BLOCK];
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
             voice.prepare_block(&self.control);
@@ -665,15 +674,19 @@ impl Pentad {
                 }),
             };
             if sample.iter().all(|value| value.is_finite()) {
-                out[0] += sample[0];
-                out[1] += sample[1];
+                for i in 0..2 {
+                    self.output_peak[i] = self.output_peak[i].max(sample[i].abs());
+                    out[i] += sample[i];
+                }
             }
         }
     }
 
     fn reset_all(&mut self) {
         self.sync_controls();
+        self.output_peak = [0.; 2];
         self.mix_peak = 0.0;
+        self.envelope_trace = crate::scope::IDLE_ENVELOPE_PAIR;
         let seed = self.control.seed;
         self.voices = array::from_fn(|index| Voice::new(index, seed, &self.control));
         self.held = Held::default();
@@ -767,10 +780,18 @@ impl VoiceEngine for Pentad {
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {
+        let mut values = [0.; 28];
+        values[0] = self.polyphony as f32;
+        values[2..4].copy_from_slice(&self.output_peak);
+        values[4] = self.mix_peak;
+        values[6] = self.control.oversampling as f32;
+        values[7] = self.sample_rate as f32;
+        for (slot, voice) in values[8..24].iter_mut().zip(&self.voices) {
+            *slot = voice.level(self.control.fade);
+        }
+        values[24..].copy_from_slice(&self.envelope_trace);
         Some(crate::SynthScope::Pentad {
-            polyphony: self.polyphony,
-            mix_peak: self.mix_peak,
-            oversampling: self.control.oversampling,
+            values,
             rate: self.sample_rate,
         })
     }
@@ -875,10 +896,15 @@ impl VoiceEngine for Pentad {
         self.released = None;
         self.sync_controls();
         self.transport.frames += output.len() as u64;
-        self.mix_peak *= (-(output.len() as f64) / (0.3 * self.sample_rate)).exp() as f32;
         for chunk in output.chunks_mut(BLOCK) {
             self.render_block(chunk);
         }
+        self.envelope_trace = self
+            .voices
+            .iter_mut()
+            .filter(|voice| voice.active)
+            .max_by_key(|voice| voice.order)
+            .map_or(crate::scope::IDLE_ENVELOPE_PAIR, Voice::contour_positions);
     }
 
     fn reset(&mut self) {

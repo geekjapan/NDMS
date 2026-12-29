@@ -152,6 +152,9 @@ fn f0120_position_and_rulers_switch_using_meter_and_integrated_tempo() {
     let clip = bounds(node(&initial, "Phrase").1).center();
     ui.app.editor_visible = true;
     ui.click(clip);
+    assert!((4.0..16.0).contains(&ui.app.playback.beat));
+    assert_ne!(ui.app.playback.beat, 9.25);
+    ui.app.dispatch(Action::Seek(9.25), &ui.ctx);
     let bars = ui.frame(vec![]);
     let position = bounds(node(&bars, POSITION).1);
     let ruler = bounds(node(&bars, "Seek using time ruler").1);
@@ -427,7 +430,7 @@ fn f0120_audio_ruler_tracks_the_played_origin_in_source_and_reversed_warp_views(
             .iter()
             .find_map(|entry| match &entry.shape {
                 Shape::Rect(shape)
-                    if shape.fill == WELL
+                    if shape.fill == color(WELL)
                         && shape.rect.width() > 500.0
                         && shape.rect.width() < 560.0
                         && shape.rect.height() > 100.0 =>

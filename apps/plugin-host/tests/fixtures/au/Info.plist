@@ -38,6 +38,30 @@
       <key>version</key><integer>1</integer>
       <key>name</key><string>NDMS: No render method</string>
     </dict>
+    <dict>
+      <key>type</key><string>aufx</string>
+      <key>subtype</key><string>NDN1</string>
+      <key>manufacturer</key><string>Ndms</string>
+      <key>factoryFunction</key><string>NDMSNoteWithoutMidiFactory</string>
+      <key>version</key><integer>1</integer>
+      <key>name</key><string>NDMS: Gain</string>
+    </dict>
+    <dict>
+      <key>type</key><string>aumf</string>
+      <key>subtype</key><string>NDN1</string>
+      <key>manufacturer</key><string>Ndms</string>
+      <key>factoryFunction</key><string>NDMSNoteFactory</string>
+      <key>version</key><integer>1</integer>
+      <key>name</key><string>NDMS: Music Gain</string>
+    </dict>
+    <dict>
+      <key>type</key><string>aufx</string>
+      <key>subtype</key><string>NORE</string>
+      <key>manufacturer</key><string>Ndms</string>
+      <key>factoryFunction</key><string>NDMSNoteWithoutRenderFactory</string>
+      <key>version</key><integer>1</integer>
+      <key>name</key><string>NDMS: No effect render</string>
+    </dict>
   </array>
 </dict>
 </plist>

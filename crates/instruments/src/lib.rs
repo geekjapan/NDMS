@@ -13,6 +13,7 @@ mod keys;
 mod monolith;
 mod mosaic;
 mod operator;
+pub use operator::{RATIOS as OPERATOR_RATIOS, preview_operator_modulation};
 mod pedals;
 mod pendulum;
 mod pentad;
@@ -37,6 +38,7 @@ use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
+pub use keys::authoring as keys_authoring;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
     MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout, MosaicLayout,
@@ -288,6 +290,7 @@ pub(crate) trait VoiceEngine: Send {
     fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
+    fn publish_operator_scope(&self, _: &operator::Readback) {}
     fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
         [0.0; PENDULUM_SCOPE_VALUES]
     }
@@ -378,6 +381,7 @@ register_instruments! {
 }
 
 pub struct Instrument {
+    kind: Option<i32>,
     device: Option<Box<dyn VoiceEngine>>,
     // Initially authored values, then the last values applied by the timeline. A graph
     // arriving without a former lane must restore its authored value on the held voice.
@@ -414,6 +418,7 @@ impl Instrument {
             .and_then(VoiceEngine::mosaic_readback)
             .cloned();
         Self {
+            kind: None,
             device,
             control_values: Box::default(),
             actions: None,
@@ -592,6 +597,7 @@ impl Instrument {
         };
         let node = instrument;
         let mut instrument = Self::with_device(Some(device));
+        instrument.kind = Some(registration.kind);
         if registration.kind == grain::REGISTRATION.kind {
             instrument.control_values =
                 Box::new(grain::Grain::parameters(&node["sampler"], state)?);
@@ -747,9 +753,13 @@ impl Instrument {
             actions.drain(|action| old.apply_action(action));
         }
         old.set_live_parameter(index, value);
+        self.swap_voices(previous);
+        true
+    }
+
+    fn swap_voices(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
-        true
     }
 
     /// Whether the device has no observer writers that would follow its voice state.
@@ -787,8 +797,7 @@ impl Instrument {
                 }
             }
         }
-        std::mem::swap(&mut self.device, &mut previous.device);
-        std::mem::swap(&mut self.pedals, &mut previous.pedals);
+        self.swap_voices(previous);
     }
 
     /// Fill the next Aurora block with normalized bend values, one per frame.
@@ -907,6 +916,9 @@ impl Instrument {
         self.clear_seek_actions();
         if let Some(device) = &mut self.device {
             device.release_for_playback_seek();
+            if let Some(scope) = &mut self.scope {
+                scope.reset(device.as_ref());
+            }
         }
     }
 
@@ -922,7 +934,8 @@ impl Instrument {
     pub fn observe_synth_scope(&mut self) -> Option<InstrumentScope> {
         if self.scope.is_none() {
             let device = self.device.as_mut()?;
-            self.scope = Some(ScopeTiming::new(device.synth_scope()?, device.as_ref()));
+            let scope = device.synth_scope()?;
+            self.scope = Some(ScopeTiming::new(self.kind, scope, device.as_ref()));
         }
         Some(self.scope.as_ref()?.readback())
     }
