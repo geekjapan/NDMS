@@ -876,3 +876,91 @@ fn f2372_audio_automation_survives_removal_of_the_target_knob() {
     manifest["tracks"][0]["automation"][0]["paramIndex"] = json!(0);
     check_automated_notes(&manifest, &programs, [66.; 2], [0.25; 2]);
 }
+
+fn custom_rack_project(
+    kind: ndms_racks::RackKind,
+    bypassed: bool,
+) -> (ProjectDocument, CustomPrograms) {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    let mut programs = CustomPrograms::default();
+    grant(&mut programs, 1, VOICE);
+    // The same effect has a track grant. A child with matching bytes has no grant.
+    grant(&mut programs, 2, GAIN);
+    let description = ndms_custom::inspect_bytes(GAIN).unwrap();
+    let state = SavedState::from_parts(description.source_fingerprint, vec![], None).unwrap();
+    let mut rack = RackState::empty(kind);
+    let mut chain = Chain {
+        effects: vec![Child {
+            kind: 28,
+            bypassed,
+            payload: Payload::Bytes(state.to_bytes()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    };
+    let mut track = json!({"type":1,"volume":1.0,"pan":0.0,
+        "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"velocity":1.0,"start":0,"length":0.5}]}],
+        "automation":[{"target":2,"chain":0,"slot":0,"paramIndex":0,"points":[{"beat":0,"value":0.25}]}]
+    });
+    if kind == RackKind::Instrument {
+        chain.instrument.kind = 0;
+    }
+    rack.chains.push(chain);
+    let (doc, path) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    if kind == RackKind::Audio {
+        track["instrument"] = reference("kind", 20, 1, VOICE);
+        track["devices"] = json!([{"builtinKind":5,"state":path}]);
+        track["automation"][0]["deviceIndex"] = json!(0);
+    } else {
+        track["instrument"] = json!({"kind":3,"state":path});
+        track["automation"][0]["deviceIndex"] = json!(-1);
+    }
+    (
+        doc.with_manifest(json!({"formatVersion":39,"tracks":[track]}))
+            .unwrap(),
+        programs,
+    )
+}
+
+fn check_inactive_rack_automation(kind: ndms_racks::RackKind) {
+    let mut reference = None;
+    for bypassed in [true, false] {
+        let (doc, programs) = custom_rack_project(kind, bypassed);
+        let original = doc.manifest().clone();
+        let mut dry = original.clone();
+        dry["tracks"][0]["automation"] = json!([]);
+        for project in [&doc.with_manifest(dry).unwrap(), &doc] {
+            let mut renderer = Renderer::prepare_with_custom(project, RATE, &programs).unwrap();
+            let mut pcm = [[0.; 2]; 512];
+            renderer.process_offline(&mut pcm).unwrap();
+            assert!(pcm.iter().any(|frame| frame[0] != 0.));
+            assert_eq!(&pcm, reference.get_or_insert(pcm));
+        }
+        assert_eq!(doc.manifest(), &original);
+    }
+}
+
+#[test]
+fn f2372_audio_rack_keeps_unapproved_custom_lanes_dormant() {
+    check_inactive_rack_automation(ndms_racks::RackKind::Audio);
+}
+
+#[test]
+fn f2372_instrument_rack_keeps_unapproved_custom_lanes_dormant() {
+    check_inactive_rack_automation(ndms_racks::RackKind::Instrument);
+}
+
+#[test]
+fn f2372_master_custom_fx_obeys_automation_and_suppression() {
+    let (mut manifest, programs) =
+        automation_project(json!({"target":2,"deviceIndex":0,"paramIndex":1}));
+    manifest["master"]["devices"] = manifest["tracks"][0]["devices"].take();
+    manifest["master"]["automation"] = manifest["tracks"][0]["automation"].take();
+    manifest["tracks"][0]["devices"] = json!([]);
+    manifest["tracks"][0]["automation"] = json!([]);
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.125, 0.5]);
+    manifest["master"]["automation"][0]["suppressRead"] = json!(true);
+    check_automated_notes(&manifest, &programs, [66.; 2], [0.25; 2]);
+}
