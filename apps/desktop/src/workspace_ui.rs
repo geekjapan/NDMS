@@ -2457,10 +2457,13 @@ impl Desktop {
     }
 
     pub(super) fn device_editing_blocked(&self) -> bool {
+        self.recording.capturing() || self.device_window_blocked()
+    }
+
+    pub(super) fn device_window_blocked(&self) -> bool {
         self.modal.is_some()
             || self.operation_modal_active()
             || self.settings.is_open()
-            || self.recording.capturing()
             || self.after_export.is_some()
             || self.exit_approved
     }

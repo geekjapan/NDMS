@@ -187,14 +187,6 @@ impl Desktop {
         let session = &workspace.session;
         let stamp = session.stamp();
         let arrangement = &workspace.arrangement;
-        if self.recording.busy()
-            && !matches!(
-                id,
-                Stop | Play | PlayPause | Record | Metronome | LoopRecordMode | RetryTake
-            )
-        {
-            return Err("Finish recording before running this command.");
-        }
         if self.after_export.is_some() {
             return Err("Close the export result before running this command.");
         }
@@ -303,7 +295,6 @@ impl Desktop {
                 Action::Grid(id, host)
             }
             TapTempo if self.can_tap_tempo() => Action::TapTempo(ctx.input(|input| input.time)),
-            TapTempo => return Err("Finish the current tempo edit first."),
             RetryTake if self.recording.can_retry_take() => {
                 Action::Recording(RecordingAction::RetryTake)
             }
@@ -334,7 +325,11 @@ impl Desktop {
             {
                 Action::ImportCustomDevice
             }
+            ImportCustom | TapTempo if self.recording.capturing() => {
+                return Err("Finish recording before running this command.");
+            }
             ImportCustom => return Err("The custom device library is unavailable."),
+            TapTempo => return Err("Finish the current tempo edit first."),
             ShowScripts if !self.scripts_visible => Action::OpenScripts,
             ShowScripts => Action::WindowCommand(id),
             FocusNext | FocusPrevious if workspace.selected_track().is_some() => {
