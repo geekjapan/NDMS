@@ -231,3 +231,102 @@ fn f0157_modular_and_scope_ignore_ime_focus_loss_minimize_and_settings() {
         assert!(observe(&mut ui, raw(id, true, editing_keys())).is_empty());
     }
 }
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
+    use std::time::{Duration, Instant};
+    let mut ui = DesktopWindows::new();
+    let doc = ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+        "formatVersion":39, "bpm":120.0, "tracks":[
+            {"name":"Source","type":1,"instrument":{"kind":0,"name":"Voice"},
+             "midiClips":[{"startBeat":0,"lengthBeats":8,"notes":[{"pitch":60,"velocity":0.9,"start":1,"length":4}]}],
+             "sends":[0.25,0,0,0]},
+            {"name":"Sink","type":1,"instrument":{"kind":0,"name":"Receiver"},"midiFromTracks":[0],
+             "devices":[{"builtinKind":1,"name":"Compressor","sidechainSource":0}]},
+            {"name":"Room","type":2,"returnIndex":0}
+        ]
+    })).unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Routing graph");
+    ui.click(ROOT, "Open Modular window");
+    let id = *ui.children.borrow().output.keys().next().unwrap();
+    let cables = |ui: &DesktopWindows| {
+        ui.inspect(id, |out| {
+            let center = |text| {
+                let b = control(out, text).1.bounds().unwrap();
+                pos2(((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32)
+            };
+            [
+                ("Source · Input · MIDI out", "Receiver · MIDI in"),
+                ("Source · Output · Main out", "Master · Audio in"),
+                ("Source · Output · Send out", "Room · Input · Audio in"),
+                (
+                    "Source · Output · Sidechain out",
+                    "Compressor · Sidechain in",
+                ),
+            ]
+            .map(|(a, b)| {
+                let (from, to) = (center(a), center(b));
+                out.shapes
+                    .iter()
+                    .find_map(|shape| {
+                        let Shape::CubicBezier(curve) = &shape.shape else {
+                            return None;
+                        };
+                        if curve.points[0] != from || curve.points[3] != to {
+                            return None;
+                        }
+                        match curve.stroke.color {
+                            egui::epaint::ColorMode::Solid(c) => Some(c.a()),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| panic!("{a} to {b}"))
+            })
+        })
+    };
+    let silent = cables(&ui);
+    ui.app
+        .playback
+        .prepare_test_output(
+            &ui.ctx,
+            &ui.app.workspace.as_ref().unwrap().session,
+            Some(0.),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut peak = silent;
+    let mut heard = false;
+    loop {
+        ui.idle(id);
+        assert_eq!(ui.app.playback.error, None);
+        let values = cables(&ui);
+        for (max, value) in peak.iter_mut().zip(values) {
+            *max = (*max).max(value);
+        }
+        heard |= ui.app.playback.peak[0] > 0.01;
+        if ui.app.playback.beat > 2. {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(heard);
+    eprintln!("MIDI, Main, Send, Sidechain alpha {silent:?} -> {peak:?}");
+    assert!(peak.iter().zip(silent).all(|(a, b)| *a > b));
+    assert!(peak[1] > peak[2]);
+    ui.shortcut(id, Key::Enter, Modifiers::NONE);
+    while ui.app.playback.playing {
+        assert!(Instant::now() < deadline);
+        ui.idle(id);
+    }
+    ui.idle(id);
+    assert_eq!(cables(&ui), silent);
+}
