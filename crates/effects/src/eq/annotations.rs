@@ -39,6 +39,25 @@ impl<'a> EqAnnotations<'a> {
         Ok(annotations)
     }
 
+    /// The bands before the first damaged one, like Nota. Text never changes the sound, so a
+    /// song with a damaged record still plays.
+    pub fn readable(bytes: Option<&'a [u8]>) -> Self {
+        let mut annotations = Self::default();
+        let mut bytes = bytes
+            .and_then(|bytes| bytes.strip_prefix(SIGNATURE))
+            .unwrap_or_default();
+        for (label, note) in annotations.labels.iter_mut().zip(&mut annotations.notes) {
+            let (Ok(next_label), Ok(next_note)) = (
+                read(&mut bytes, Self::LABEL_LIMIT),
+                read(&mut bytes, NOTE_LIMIT),
+            ) else {
+                break;
+            };
+            (*label, *note) = (next_label, next_note);
+        }
+        annotations
+    }
+
     pub fn labels(&self) -> [&'a str; BANDS] {
         self.labels
     }

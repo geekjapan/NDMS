@@ -118,7 +118,8 @@ fn listener_clock_keeps_the_authored_meter_and_reports_manual_tempo() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0], ("beat".into(), json!({"bar": 1, "beat": 3})));
     assert_eq!(events[1].0, "tempo");
-    assert!((events[1].1["bpm"].as_f64().unwrap() - 110.0).abs() < 1e-9);
+    // The tempo that plays: the table interval at beat 2 (TempoMap.h:195, EventHub.cs:107).
+    assert!((events[1].1["bpm"].as_f64().unwrap() - 110.01953009423617).abs() < 1e-9);
     session
         .apply_with_manual_tempo(
             session.stamp(),

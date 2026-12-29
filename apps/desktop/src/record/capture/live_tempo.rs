@@ -238,7 +238,7 @@ impl Capture {
         let index = anchors.partition_point(|anchor| anchor.frame <= frame);
         match index.checked_sub(1) {
             Some(index) => anchors[index].bpm,
-            None => tempo.bpm_at(self.beat_at(frame)),
+            None => tempo.clock_bpm(self.beat_at(frame)),
         }
     }
 

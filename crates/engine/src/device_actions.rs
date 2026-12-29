@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::{EffectId, Renderer, TrackSource};
+use crate::{EffectId, NodeId, Renderer, TrackSource};
 use ndms_effects::DeviceAction;
+use ndms_racks::InstrumentRack;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BuiltinDeviceAction {
@@ -29,8 +30,19 @@ pub enum BuiltinDeviceOutcome {
 }
 
 impl Renderer {
+    /// Whether this is a Strata or a rack that holds one. No slot names the track's instrument.
     pub fn has_strata(&self, effect: EffectId) -> bool {
-        self.effects.effect_kind_id(effect) == Some("strata")
+        match effect {
+            EffectId {
+                node: NodeId::Track(track),
+                slot: None,
+            } => matches!(
+                self.tracks.get(track),
+                Some(TrackSource::Instrument(source))
+                    if source.instrument.rack(None).is_some_and(InstrumentRack::has_strata)
+            ),
+            _ => self.effects.has_strata(effect),
+        }
     }
 
     /// Keep the running loop across a prepared tempo-only graph change.

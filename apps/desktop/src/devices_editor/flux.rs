@@ -30,6 +30,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Option<&[f32]>,
+    header: bool,
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -44,7 +45,9 @@ pub(super) fn show(
     let (Some(x), Some(y)) = (parameter("vecx"), parameter("vecy")) else {
         return;
     };
-    presets(ui, card, chain, params, commands);
+    if header {
+        presets(ui, card, chain, params, commands);
+    }
 
     let live = live.and_then(react::Snapshot::read);
     if live.is_some() {
