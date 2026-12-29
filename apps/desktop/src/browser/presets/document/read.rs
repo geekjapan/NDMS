@@ -454,9 +454,17 @@ impl Reader<'_> {
             if let Some(failure) = failure {
                 return Err(failure);
             }
-            rack = read.ok();
-            if rack.is_none() {
-                self.warn("The rack's contents could not be read.");
+            match read {
+                Ok((read, reset)) => {
+                    rack = Some(read);
+                    if reset > 0 {
+                        self.warn(format!(
+                            "The settings of {reset} plug-in{} in the rack are too large for NDMS.",
+                            if reset == 1 { "" } else { "s" },
+                        ));
+                    }
+                }
+                Err(_) => self.warn("The rack's contents could not be read."),
             }
         }
         let mut rack = match rack {
@@ -574,11 +582,8 @@ impl Reader<'_> {
 
     /// PresetService.cs:532-551. Placing it needs the plug-in and its usual approval.
     fn plugin(&mut self, name: String, kind: DeviceKind) -> Result<Preset, String> {
-        let id = &self.document.plugin_id;
-        let id = id
-            .parse()
-            .map_err(|_| format!("NDMS does not know the plug-in “{id}”."))?;
         let state = self.state_or_empty();
+        let id = &self.document.plugin_id;
         let title = Some(self.document.device_name.trim()).filter(|name| !name.is_empty());
         PortablePlugin::imported(title.unwrap_or("Plug-in").into(), id, state)?
             .preset(name, kind)

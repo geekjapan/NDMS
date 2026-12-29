@@ -11,12 +11,13 @@ use std::{
 use ndms_custom::SavedState;
 use ndms_instruments::{mosaic_program_text, with_mosaic_program};
 use ndms_media::Audio;
-use ndms_plugins::{PluginId, PluginState};
+use ndms_plugins::{PluginDescriptor, PluginId, PluginState};
 use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument, RackGrainAddress};
 use ndms_racks::{Child, Payload, RackKind, RackState, links};
 use serde_json::{Value, json};
 
 use crate::device::{self, Location};
+use crate::hosted::{NotaPlugin, STATE_LIMIT};
 use crate::{
     DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
 };
@@ -94,15 +95,29 @@ impl RackPreset {
 
     /// Read the rack of a preset file. `mosaic` points each program at the samples that the
     /// caller embeds. The caller adds these samples, and those of the Grain chains.
+    ///
+    /// Also counts the plug-ins whose saved settings are too large for NDMS. They keep their
+    /// place in the rack and start with their own settings.
     pub fn from_state(
         kind: DeviceKind,
         builtin: i32,
         state: &[u8],
         scripts: &BTreeMap<String, String>,
         mosaic: &mut impl FnMut(&str) -> Result<String, SessionError>,
-    ) -> Result<Self, SessionError> {
+    ) -> Result<(Self, usize), SessionError> {
         let (rack_kind, _) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
         let mut state = RackState::decode(rack_kind, state)?;
+        let mut reset = 0;
+        visit_hosted(&mut state, &mut |child, _| {
+            if child
+                .payload
+                .bytes()
+                .is_some_and(|state| state.len() > STATE_LIMIT)
+            {
+                child.payload = Payload::Bytes(Vec::new());
+                reset += 1;
+            }
+        });
         let mut custom_sources = BTreeMap::new();
         make_portable(&mut state, &mut |saved| {
             let digest = custom::fingerprint(saved);
@@ -113,13 +128,14 @@ impl RackPreset {
             Ok(())
         })?;
         visit_mosaic(&mut state, mosaic)?;
-        Ok(Self {
+        let preset = Self {
             state: state.encode()?,
             samples: Vec::new(),
             grain_samples: Vec::new(),
             custom_sources,
             bypassed: false,
-        })
+        };
+        Ok((preset, reset))
     }
 
     /// Point the Mosaic programs of a rack state at other references. Preset files name samples
@@ -194,17 +210,51 @@ impl RackPreset {
         self.contents(rack_kind, false).map(|_| ())
     }
 
-    /// Every script and every Mosaic sample is in the preset.
+    /// Every script and every Mosaic sample is in the preset, and NDMS knows its plug-ins.
     pub fn is_complete(&self, kind: DeviceKind, builtin: i32) -> bool {
         let mut complete = self
             .custom_sources
             .values()
             .all(|source| !source.is_empty());
+        if let Some((rack_kind, _)) = rack_kind(kind, builtin)
+            && let Ok(mut state) = RackState::decode(rack_kind, &self.state)
+        {
+            visit_hosted(&mut state, &mut |child, _| {
+                complete &= child.plugin_id.parse::<PluginId>().is_ok();
+            });
+        }
         let read = Self::map_mosaic(kind, builtin, &self.state, &mut |program| {
             complete &= is_complete(program);
             Ok(program.to_owned())
         });
         read.is_ok() && complete
+    }
+
+    /// Point the plug-ins that a Nota file named at the approved ones that match. Nothing else
+    /// changes, and a plug-in still needs its usual approval to run.
+    pub fn link_plugins(
+        &self,
+        kind: DeviceKind,
+        builtin: i32,
+        approved: &[PluginDescriptor],
+    ) -> Option<Self> {
+        let (rack_kind, _) = rack_kind(kind, builtin)?;
+        let mut state = RackState::decode(rack_kind, &self.state).ok()?;
+        let mut linked = false;
+        visit_hosted(&mut state, &mut |child, kind| {
+            let instrument = kind == DeviceKind::Instrument;
+            let found = NotaPlugin::parse(&child.plugin_id)
+                .and_then(|plugin| plugin.find(approved, instrument));
+            if let Some(id) = found {
+                child.plugin_id = id.to_string();
+                linked = true;
+            }
+        });
+        linked.then_some(())?;
+        Some(Self {
+            state: state.encode().ok()?,
+            ..self.clone()
+        })
     }
 
     fn contents(&self, kind: RackKind, reviewed: bool) -> Result<Contents<'_>, SessionError> {
@@ -782,16 +832,46 @@ fn make_portable(
     Ok(())
 }
 
+/// Visit the plug-ins of a rack, with the role that each one has.
+fn visit_hosted(rack: &mut RackState, visit: &mut impl FnMut(&mut Child, DeviceKind)) {
+    let instruments = matches!(rack.kind, RackKind::Instrument | RackKind::Drum);
+    for chain in &mut rack.chains {
+        if let Payload::Rack(nested) = &mut chain.instrument.payload {
+            visit_hosted(nested, visit);
+        } else if instruments && !chain.instrument.plugin_id.is_empty() {
+            visit(&mut chain.instrument, DeviceKind::Instrument);
+        }
+        for child in &mut chain.effects {
+            if child.kind == -1 {
+                visit(child, DeviceKind::Audio);
+            }
+        }
+    }
+}
+
 fn make_hosted_portable(child: &mut Child, kind: DeviceKind) -> Result<(), SessionError> {
-    let id: PluginId = child.plugin_id.parse().map_err(|_| NONPORTABLE)?;
-    if !id.supports_role(kind == DeviceKind::Instrument) {
+    let id = match child.plugin_id.parse() {
+        Ok(id) => Some(id),
+        // Without a matching plug-in the child waits under the name that Nota gave it.
+        Err(_) => match NotaPlugin::parse(&child.plugin_id).ok_or(NONPORTABLE)? {
+            NotaPlugin::Vst2(id) => Some(id),
+            NotaPlugin::Vst3(_) | NotaPlugin::AudioUnit { .. } => None,
+        },
+    };
+    if id.is_some_and(|id: PluginId| !id.supports_role(kind == DeviceKind::Instrument)) {
         return Err(NONPORTABLE);
     }
     let state = child.payload.bytes().ok_or(NONPORTABLE)?;
-    if !state.is_empty() {
-        PluginState::from_bytes(id, state.to_vec())?;
+    match id {
+        Some(id) => {
+            if !state.is_empty() {
+                PluginState::from_bytes(id, state.to_vec())?;
+            }
+            child.plugin_id = id.to_string();
+        }
+        None if state.len() > STATE_LIMIT => return Err(NONPORTABLE),
+        None => {}
     }
-    child.plugin_id = id.to_string();
     child.preview.clear();
     // NRK1 stores effect bypass. Instrument processing requires its own session approval.
     if kind == DeviceKind::Audio {

@@ -221,7 +221,8 @@ fn a_rack_preset_without_contents_sets_macros_and_keeps_the_chains() {
         &BTreeMap::new(),
         &mut |program| Ok(program.to_owned()),
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let append = PresetTarget::Append(track);
     session
         .apply(
@@ -303,6 +304,7 @@ fn a_rack_preset_keeps_custom_devices_without_scripts_and_missing_samples() {
             Ok(program.to_owned())
         })
         .unwrap()
+        .0
     };
     let whole = load(&custom.scripts);
     assert_eq!(whole.custom_sources, custom.scripts);

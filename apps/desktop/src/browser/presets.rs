@@ -85,9 +85,12 @@ pub(super) struct Preset {
     /// Controls that the preset leaves as they are, by index. `params` holds their defaults.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kept: Vec<usize>,
-    /// A script or a sample of the preset is missing. Assistants are not offered it.
+    /// A script, a sample or a plug-in of the preset is missing. Assistants are not offered it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     partial: bool,
+    /// The version of the plug-in list that this preset was last compared with.
+    #[serde(skip)]
+    compared: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,6 +474,7 @@ impl Preset {
             params: Vec::new(),
             kept: Vec::new(),
             partial: false,
+            compared: 0,
             aurora: None,
             twin: None,
             grain: None,
@@ -566,6 +570,7 @@ impl Preset {
             .custom
             .as_ref()
             .is_some_and(|custom| !custom.0.is_complete())
+            || self.plugin.as_ref().is_some_and(PortablePlugin::is_waiting)
             || self
                 .mosaic
                 .as_ref()
@@ -994,6 +999,7 @@ enum PresetDialog {
 
 #[derive(Default)]
 pub(super) struct PresetState {
+    known_plugins: plugin::KnownPlugins,
     target: Option<DeviceId>,
     active: Option<usize>,
     name: String,

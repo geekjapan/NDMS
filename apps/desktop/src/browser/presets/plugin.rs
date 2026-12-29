@@ -2,72 +2,125 @@
 
 use super::*;
 use crate::browser::{BrowserState, BrowserTarget, device_drop};
-use ndms_plugins::{PluginId, PluginState};
+use ndms_plugins::{PluginDescriptor, PluginId, PluginState};
+use ndms_session::NotaPlugin;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(try_from = "PluginFile", into = "PluginFile")]
 pub(super) struct PortablePlugin {
     pub(super) name: String,
-    pub(super) id: PluginId,
+    pub(super) link: Link,
     /// Without a state the plug-in starts with its own settings.
-    state: Option<(Arc<PluginState>, Arc<[u8]>)>,
+    bytes: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone)]
+pub(super) enum Link {
+    Plugin(PluginId, Option<Arc<PluginState>>),
+    /// The name that a Nota file gives a VST3 or an Audio Unit plug-in. The preset waits for an
+    /// approved plug-in that matches it.
+    Nota(String),
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PluginFile {
-    id: PluginId,
+    id: String,
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_base64: Option<String>,
 }
 
+const STATE_LIMIT: usize = 32 * 1024;
+
 impl TryFrom<PluginFile> for PortablePlugin {
-    type Error = &'static str;
+    type Error = String;
 
     fn try_from(file: PluginFile) -> Result<Self, Self::Error> {
-        let Some(state) = file.state_base64 else {
-            return Ok(Self {
-                name: file.name,
-                id: file.id,
-                state: None,
-            });
+        let bytes = match file.state_base64 {
+            None => None,
+            Some(state) if state.len() > STATE_LIMIT.div_ceil(3) * 4 => {
+                return Err("Plug-in preset exceeds the state size limit".into());
+            }
+            Some(state) => {
+                let bytes = STANDARD
+                    .decode(state)
+                    .map_err(|_| "Invalid plug-in preset data")?;
+                if bytes.is_empty() {
+                    return Err("Invalid plug-in preset state".into());
+                }
+                Some(bytes)
+            }
         };
-        if state.len() > (32 * 1024usize).div_ceil(3) * 4 {
-            return Err("Plug-in preset exceeds the state size limit");
-        }
-        let bytes = STANDARD
-            .decode(state)
-            .map_err(|_| "Invalid plug-in preset data")?;
-        let state =
-            PluginState::from_bytes(file.id, bytes).map_err(|_| "Invalid plug-in preset state")?;
-        Ok(Self::new(file.name, state))
+        Self::read(file.name, &file.id, bytes)
     }
 }
 
 impl PortablePlugin {
     fn new(name: String, state: PluginState) -> Self {
-        let bytes = state.as_bytes().into();
         Self {
             name,
-            id: state.plugin_id(),
-            state: Some((Arc::new(state), bytes)),
+            bytes: Some(state.as_bytes().into()),
+            link: Link::Plugin(state.plugin_id(), Some(Arc::new(state))),
         }
+    }
+
+    fn read(name: String, identifier: &str, bytes: Option<Vec<u8>>) -> Result<Self, String> {
+        if bytes
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > STATE_LIMIT)
+        {
+            return Err("The plug-in state in this preset is too large for NDMS.".into());
+        }
+        let link = match (identifier.parse(), NotaPlugin::parse(identifier)) {
+            (Ok(id), _) | (_, Some(NotaPlugin::Vst2(id))) => Link::Plugin(id, None),
+            (_, Some(_)) => Link::Nota(identifier.into()),
+            _ => return Err(format!("NDMS does not know the plug-in “{identifier}”.")),
+        };
+        let mut plugin = Self {
+            name,
+            link,
+            bytes: bytes.map(Into::into),
+        };
+        if let Link::Plugin(id, _) = plugin.link {
+            plugin.set_plugin(id);
+        }
+        Ok(plugin)
+    }
+
+    fn set_plugin(&mut self, id: PluginId) {
+        let state = self.bytes.as_deref().map(<[u8]>::to_vec);
+        let state = state.and_then(|state| PluginState::from_bytes(id, state).ok());
+        self.link = Link::Plugin(id, state.map(Arc::new));
     }
 
     /// A plug-in from a preset file. An empty state leaves the plug-in's own settings.
-    pub(super) fn imported(name: String, id: PluginId, state: Vec<u8>) -> Result<Self, String> {
-        if state.is_empty() {
-            let state = None;
-            return Ok(Self { name, id, state });
-        }
-        PluginState::from_bytes(id, state)
-            .map(|state| Self::new(name, state))
-            .map_err(|_| "The plug-in state in this preset is too large for NDMS.".into())
+    pub(super) fn imported(name: String, id: &str, state: Vec<u8>) -> Result<Self, String> {
+        Self::read(name, id, (!state.is_empty()).then_some(state))
     }
 
     pub(super) fn bytes(&self) -> Option<&Arc<[u8]>> {
-        self.state.as_ref().map(|(_, bytes)| bytes)
+        self.bytes.as_ref()
+    }
+
+    /// Whether this preset has yet to find its plug-in.
+    pub(super) fn is_waiting(&self) -> bool {
+        matches!(self.link, Link::Nota(_))
+    }
+
+    /// Take the approved plug-in that a Nota file named. It still needs its usual approval to run.
+    pub(super) fn link(&mut self, stage: DeviceKind, approved: &[PluginDescriptor]) -> bool {
+        let instrument = stage == DeviceKind::Instrument;
+        let found = match &self.link {
+            Link::Nota(name) => {
+                NotaPlugin::parse(name).and_then(|plugin| plugin.find(approved, instrument))
+            }
+            Link::Plugin(..) => None,
+        };
+        if let Some(id) = found {
+            self.set_plugin(id);
+        }
+        found.is_some()
     }
 
     /// The saved state of the hosted device that an MCP save request addresses.
@@ -100,17 +153,22 @@ impl PortablePlugin {
 impl From<PortablePlugin> for PluginFile {
     fn from(plugin: PortablePlugin) -> Self {
         Self {
-            id: plugin.id,
+            id: match plugin.link {
+                Link::Plugin(id, _) => id.to_string(),
+                Link::Nota(name) => name,
+            },
             name: plugin.name,
-            state_base64: plugin.state.map(|(_, bytes)| STANDARD.encode(bytes)),
+            state_base64: plugin.bytes.map(|bytes| STANDARD.encode(bytes)),
         }
     }
 }
 
 impl Preset {
     pub(super) fn plugin_state(&self) -> Option<&Arc<PluginState>> {
-        let (state, _) = self.placeable_plugin()?.state.as_ref()?;
-        Some(state)
+        match &self.placeable_plugin()?.link {
+            Link::Plugin(_, state) => state.as_ref(),
+            Link::Nota(_) => None,
+        }
     }
 
     fn placeable_plugin(&self) -> Option<&PortablePlugin> {
@@ -126,17 +184,18 @@ impl Preset {
     }
 
     pub(super) fn plugin_source(&self, browser: &BrowserTarget<'_>) -> Option<device_drop::Source> {
-        let plugin = self.placeable_plugin()?;
-        let stage = self.family.kind();
-        let id = plugin.id;
+        let Link::Plugin(id, state) = &self.placeable_plugin()?.link else {
+            return None;
+        };
+        let (id, stage) = (*id, self.family.kind());
         let descriptor = browser.plugins.iter().find(|item| {
             item.id == id
                 && browser.plugin_visibility.enabled(id)
                 && crate::settings::plugin_visibility::plugin_stage(item) == Some(stage)
         })?;
         let plugin_name = descriptor.name.clone();
-        Some(match &plugin.state {
-            Some((state, _)) => device_drop::Source::PluginPreset {
+        Some(match state {
+            Some(state) => device_drop::Source::PluginPreset {
                 stage,
                 plugin_name,
                 preset_name: self.name.clone(),
@@ -147,7 +206,55 @@ impl Preset {
     }
 }
 
+impl Preset {
+    pub(super) fn link_plugins(&mut self, approved: &[PluginDescriptor]) {
+        let kind = self.family.kind();
+        let mut linked = false;
+        if let Some(plugin) = &mut self.plugin {
+            linked = plugin.link(kind, approved);
+        }
+        if let Some(PortableRack(rack)) = &mut self.rack
+            && let Ok(builtin) = i32::try_from(self.kind)
+            && let Some(found) = rack.link_plugins(kind, builtin, approved)
+        {
+            *rack = Arc::new(found);
+            linked = true;
+        }
+        if linked {
+            self.find_missing_parts();
+        }
+    }
+}
+
+/// The approved plug-ins that the incomplete presets were last compared with.
+#[derive(Default)]
+pub(super) struct KnownPlugins {
+    approved: Vec<PluginDescriptor>,
+    version: u32,
+}
+
 impl BrowserState {
+    /// Match the plug-ins that Nota files name with the approved ones. `approved` runs only while
+    /// a preset is incomplete, and each preset is read once for each list of plug-ins.
+    pub(crate) fn link_plugin_presets(&mut self, approved: impl FnOnce() -> Vec<PluginDescriptor>) {
+        let presets = &mut self.preferences.presets;
+        if !presets.iter().any(|preset| preset.partial) {
+            return;
+        }
+        let approved = approved();
+        let known = &mut self.presets.known_plugins;
+        if known.version == 0 || known.approved != approved {
+            known.approved = approved;
+            known.version += 1;
+        }
+        for preset in presets {
+            if preset.partial && preset.compared != known.version {
+                preset.compared = known.version;
+                preset.link_plugins(&known.approved);
+            }
+        }
+    }
+
     pub(crate) fn plugin_presets(
         &self,
         plugin: PluginId,
