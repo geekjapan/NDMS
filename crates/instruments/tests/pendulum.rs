@@ -11,6 +11,92 @@ const DEFAULT: &[u8] = include_bytes!("pendulum/default.bin");
 const CLUSTER: &[u8] = include_bytes!("pendulum/cluster.bin");
 
 #[test]
+fn pendulum_sleeps_after_silence_and_wakes_for_reset_parameter_and_midi() {
+    use ndms_instruments::{PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+    let mut synth = prepare(8, DEFAULT, 39, RATE).unwrap();
+    let observer = synth.observe_synth_scope().unwrap();
+    let actions = synth.enable_actions().unwrap();
+    let phase = || {
+        let mut scope = [0.0; PENDULUM_SCOPE_VALUES];
+        observer.read(&mut scope);
+        PendulumSnapshot::read(&scope).unwrap().balls[0].phase
+    };
+    let mut frames = [[0.0; 2]; 256];
+    no_allocations(|| {
+        for _ in 0..64 {
+            synth.process(&mut frames, &[]);
+        }
+        assert!(synth.needs_stopped_idle_render());
+        synth.process(&mut frames, &[]);
+        assert!(!synth.needs_stopped_idle_render());
+        let asleep = phase();
+        synth.process(&mut frames, &[]);
+        assert_eq!(phase(), asleep);
+        synth.set_automated_parameter(1, 0.75);
+        assert!(synth.needs_stopped_idle_render());
+        synth.process(&mut frames, &[]);
+        assert_ne!(phase(), asleep);
+        synth.set_automated_parameter(25, 1.0);
+        synth.process(&mut frames, &[]);
+        let reset = phase();
+        synth.process(&mut frames, &[]);
+        assert_ne!(phase(), reset);
+        synth.set_automated_parameter(25, 1.0);
+        synth.process(&mut frames, &[]);
+        assert_eq!(phase(), reset);
+        for _ in 0..65 {
+            synth.process(&mut frames, &[]);
+        }
+        assert!(!synth.needs_stopped_idle_render());
+    });
+    assert!(actions.enqueue(PENDULUM_RESET_PHASE, 0, 1.0));
+    no_allocations(|| {
+        synth.process(&mut frames, &[]);
+        assert!(synth.needs_stopped_idle_render());
+        assert!((phase() - 256.0 / 44100.0).abs() < 1e-6);
+        for _ in 0..65 {
+            synth.process(&mut frames, &[]);
+        }
+        assert!(!synth.needs_stopped_idle_render());
+        synth.process(&mut frames, &[note(0, 61, 100)]);
+        for _ in 0..48 {
+            synth.process(&mut frames, &[]);
+        }
+        assert!(synth.needs_stopped_idle_render());
+        assert!(frames.iter().flatten().any(|x| x.abs() > 1e-5));
+    });
+}
+
+#[test]
+fn pendulum_latched_notes_keep_the_clock_awake_through_a_silent_gap() {
+    let mut synth = prepare(8, DEFAULT, 39, 8_000).unwrap();
+    synth.set_automated_parameter(6, 0.0);
+    synth.set_automated_parameter(9, 0.0);
+    synth.set_automated_parameter(12, 0.0);
+    synth.set_automated_parameter(21, 1.0);
+    synth.set_transport(0.0, 4_000.0, false);
+    let mut frames = [[0.0; 2]; 512];
+    no_allocations(|| {
+        synth.process(&mut frames, &[note(0, 65, 100), note(2, 65, 0)]);
+        for _ in 0..48 {
+            frames.fill([0.0; 2]);
+            synth.process(&mut frames, &[]);
+        }
+        assert_eq!(synth.active_voices(), Some(0));
+        assert_eq!(frames, [[0.0; 2]; 512]);
+        assert!(synth.needs_stopped_idle_render());
+        synth.set_automated_parameter(25, 1.0);
+        synth.process(&mut frames, &[]);
+        assert!(frames.iter().flatten().any(|x| x.abs() > 1e-5));
+        synth.process(&mut frames, &[event(0, MidiEventKind::AllNotesOff)]);
+        for _ in 0..33 {
+            synth.process(&mut frames, &[]);
+        }
+        assert!(!synth.needs_stopped_idle_render());
+    });
+}
+
+#[test]
 fn matches_pinned_default_and_old_state() {
     for (format, state) in [(39, DEFAULT), (23, &DEFAULT[..18 * 4])] {
         let mut instrument = prepare(8, state, format, RATE).unwrap();
