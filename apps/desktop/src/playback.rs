@@ -418,7 +418,7 @@ impl DeviceMeters {
             .into_iter()
             .filter_map(|effect| Some((effect.id, effect.observer?)))
             .collect();
-        let racks = renderer.observe_instrument_racks();
+        let racks = renderer.observe_racks();
         let midi_effects: HashMap<_, _> = renderer
             .observe_midi_effects()
             .into_iter()
@@ -543,6 +543,26 @@ impl DeviceMeters {
         chain: usize,
     ) -> Option<u32> {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
+    }
+
+    pub(crate) fn rack_utility(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        address: ndms_engine::RackAddress,
+        chain: usize,
+        slot: usize,
+    ) -> Option<(
+        f64,
+        &ndms_engine::EffectObserver,
+        &ndms_effects::ActionSender,
+    )> {
+        let rack = self.rack(session, track, address)?;
+        Some((
+            self.rate,
+            rack.effect(chain, slot)?,
+            rack.effect_actions(chain, slot)?,
+        ))
     }
 
     pub(crate) fn rack(
