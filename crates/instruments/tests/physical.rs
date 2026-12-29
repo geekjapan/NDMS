@@ -94,3 +94,33 @@ fn bounds_state_stops_pedal_and_resets_repeatably() {
         });
     }
 }
+
+#[test]
+fn strike_velocity_is_bounded_to_the_full_scale_output() {
+    let strike = |velocity| {
+        let mut instrument = prepare(2, DEFAULT, 39, RATE).unwrap();
+        let mut frames = [[0.0; 2]; 256];
+        let hit = event(
+            0,
+            MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch: 69,
+                velocity,
+            },
+        );
+        no_allocations(|| instrument.process(&mut frames, &[hit]));
+        frames
+    };
+    let full = strike(1.0);
+    assert!(full.iter().flatten().any(|v| v.abs() > 0.001));
+    assert_eq!(strike(0.5), full.map(|frame| frame.map(|v| v * 0.5)));
+    for v in [1.25, f32::INFINITY] {
+        assert!(strike(v) == full, "velocity {v} exceeded a full strike");
+    }
+    for v in [-0.25, f32::NEG_INFINITY, f32::NAN] {
+        assert!(
+            strike(v).iter().flatten().all(|&s| s == 0.0),
+            "velocity {v} leaked into the output"
+        );
+    }
+}

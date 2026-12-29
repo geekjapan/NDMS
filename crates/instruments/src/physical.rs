@@ -574,6 +574,10 @@ impl Physical {
     }
 
     fn note_on(&mut self, key: Key, velocity: f32) {
+        if velocity.is_nan() {
+            return;
+        }
+        let velocity = velocity.clamp(0.0, 1.0);
         if let Some(released) = self.sustain.take_for_pitch(key.pitch) {
             self.release(released);
         }
