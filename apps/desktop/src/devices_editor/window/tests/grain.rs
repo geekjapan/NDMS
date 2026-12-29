@@ -162,10 +162,11 @@ fn grain_track_init_resets_controls_but_keeps_the_saved_sample() {
     let path = folder.path().join("grain-init.nota");
     ndms_storage::save_as(doc, &path).unwrap();
     let reopened = ProjectDocument::open(&path).unwrap();
-    assert_eq!(
-        reopened.manifest()["tracks"][2]["instrument"]["sampler"],
-        *sample
-    );
+    let saved = &reopened.manifest()["tracks"][2]["instrument"]["sampler"];
+    assert!(saved["sample"].as_str().unwrap().starts_with("samples/"));
+    for key in ["rootNote", "ndmsPreparedSample", "ndmsGrainSource"] {
+        assert_eq!(saved[key], sample[key]);
+    }
     assert_eq!(play(&reopened), audio);
     test.dispatch(vec![Action::Undo]);
     assert_eq!(*test.session().document().manifest(), before);

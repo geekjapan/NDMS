@@ -2,10 +2,7 @@
 // Device window identity adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{self, Context, ScrollArea, Ui, ViewportBuilder, ViewportClass, ViewportId};
-use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId,
-    preset::{self, PresetTarget},
-};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
 use crate::{settings::Language, theme};
 
@@ -487,46 +484,27 @@ impl DeviceEditor {
                             self.bypass_checkbox(ui, card, chain, name, edits);
                         }
                     });
-                    let tag = if child_page.is_none() && !card.value["preset"].is_null() {
-                        preset::state(session, target.track, stage, card.slot)
-                    } else {
-                        Default::default()
-                    };
-                    let current = preset_id.unwrap_or(&tag.id);
-                    let caption =
-                        if let Some((_, name)) = preset_id.and_then(|id| id.split_once('/')) {
-                            name.to_owned()
-                        } else if tag.name.is_empty() {
-                            "Init".to_owned()
-                        } else if tag.modified {
-                            format!("{} *", tag.name)
-                        } else {
-                            tag.name
-                        };
-                    if let Some(preset) =
-                        controls::picker(ui, language, stage, builtin, current, &caption)
+                    if target.child.is_none() {
+                        edits.extend(controls::track_preset(ui, card, chain));
+                    } else if let Some(address) = target.child
+                        && let Some(preset) =
+                            controls::child_preset(ui, language, stage, builtin, preset_id)
                         && let Some(patch) = preset.patch(true)
                     {
                         if preset.id == "mosaic/Init" {
-                            let mosaic = match target.child {
-                                None => Some(mosaic::Target::Track {
-                                    track: target.track,
-                                    device: card.id,
-                                }),
-                                Some(ChildAddress::Rack {
-                                    outer_chain, chain, ..
-                                }) => Some(mosaic::Target::Rack {
+                            if let ChildAddress::Rack {
+                                outer_chain, chain, ..
+                            } = address
+                            {
+                                let mosaic = mosaic::Target::Rack {
                                     rack: card.id,
                                     outer_chain,
                                     chain,
-                                }),
-                                Some(ChildAddress::Rhythm { .. }) => None,
-                            };
-                            if let Some(mosaic) = mosaic {
+                                };
                                 edits.push(mosaic.command(ndms_session::MosaicEdit::ResetCard));
                                 preset_id = None;
                             }
-                        } else if let Some(address) = target.child {
+                        } else {
                             let values = patch
                                 .values
                                 .into_iter()
@@ -551,15 +529,6 @@ impl DeviceEditor {
                                 }
                             }
                             preset_id = Some(&preset.id);
-                        } else {
-                            edits.push(Command::ApplyDevicePreset {
-                                target: PresetTarget::InPlace {
-                                    track: target.track,
-                                    index: card.slot,
-                                },
-                                patch,
-                                tag: Some((preset.id.clone(), preset.name().to_owned())),
-                            });
                         }
                     }
                     egui::TopBottomPanel::bottom(ui.id().with("device-window-status")).show_inside(

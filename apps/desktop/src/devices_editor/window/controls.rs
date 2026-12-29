@@ -4,51 +4,157 @@
 
 use eframe::egui::{self, Ui};
 use ndms_session::{
-    DeviceKind,
-    preset::{FactoryPreset, factory_catalog},
+    Command, DeviceKind,
+    preset::{self, FactoryPreset, PresetPatch, PresetTarget, factory_catalog},
 };
 
+use super::{Card, Chain, kind, mosaic};
 use crate::{settings::Language, theme};
 
-pub(in crate::devices_editor) fn picker(
+enum Choice {
+    Init,
+    Factory(&'static FactoryPreset),
+}
+
+pub(in crate::devices_editor) fn track_preset(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+) -> Option<Command> {
+    let builtin = kind(card)?;
+    let tag = preset::state(chain.session, chain.track, card.stage, card.slot);
+    let caption = if tag.name.is_empty() {
+        "Init".into()
+    } else if tag.modified {
+        format!("{} *", tag.name)
+    } else {
+        tag.name
+    };
+    let choice = picker(
+        ui,
+        chain.language,
+        card.stage,
+        builtin,
+        &tag.id,
+        &caption,
+        true,
+    )?;
+    let (patch, tag) = match choice {
+        Choice::Init => (
+            PresetPatch::factory(card.stage, builtin, &Default::default(), true)?,
+            Default::default(),
+        ),
+        Choice::Factory(preset) if preset.id == "mosaic/Init" => {
+            return Some(
+                mosaic::Target::Track {
+                    track: chain.track,
+                    device: card.id,
+                }
+                .command(ndms_session::MosaicEdit::ResetCard),
+            );
+        }
+        Choice::Factory(preset) => {
+            let tag = if preset.name() == "Init" {
+                Default::default()
+            } else {
+                (preset.id.clone(), preset.name().to_owned())
+            };
+            (preset.patch(true)?, tag)
+        }
+    };
+    Some(Command::ApplyDevicePreset {
+        target: PresetTarget::InPlace {
+            track: chain.track,
+            index: card.slot,
+        },
+        patch,
+        tag: Some(tag),
+    })
+}
+
+pub(super) fn child_preset(
+    ui: &mut Ui,
+    language: Language,
+    stage: DeviceKind,
+    builtin: i32,
+    current: Option<&str>,
+) -> Option<&'static FactoryPreset> {
+    let caption = current
+        .and_then(|id| id.split_once('/'))
+        .map_or("Init", |(_, name)| name);
+    match picker(
+        ui,
+        language,
+        stage,
+        builtin,
+        current.unwrap_or_default(),
+        caption,
+        false,
+    )? {
+        Choice::Factory(preset) => Some(preset),
+        Choice::Init => None,
+    }
+}
+
+fn picker(
     ui: &mut Ui,
     language: Language,
     stage: DeviceKind,
     builtin: i32,
     current: &str,
     caption: &str,
-) -> Option<&'static FactoryPreset> {
+    track_device: bool,
+) -> Option<Choice> {
     let presets: Vec<_> = factory_catalog()
         .iter()
         .filter(|preset| preset.kind == stage && preset.builtin_kind == builtin)
         .collect();
     let first = *presets.first()?;
     let last = *presets.last()?;
-    let selected = presets.iter().position(|preset| preset.id == current);
+    let own_init = presets.iter().position(|preset| preset.name() == "Init");
+    let add_init = track_device && own_init.is_none();
+    let selected = if track_device && current.is_empty() {
+        own_init
+    } else {
+        presets.iter().position(|preset| preset.id == current)
+    };
     ui.scope(|ui| {
         let previous = localized(language, "Previous preset", "前のプリセット");
         let next = localized(language, "Next preset", "次のプリセット");
         let mut choice = None;
         ui.horizontal(|ui| {
             if named_button(ui, "‹", previous).clicked() {
-                choice = Some(selected.map_or(last, |index| {
-                    presets[(index + presets.len() - 1) % presets.len()]
-                }));
+                choice = Some(match selected {
+                    Some(0) if add_init => Choice::Init,
+                    Some(i) if i > 0 => Choice::Factory(presets[i - 1]),
+                    _ => Choice::Factory(last),
+                });
             }
             let button_room = ui.spacing().interact_size.x
                 + ui.spacing().item_spacing.x
                 + ui.spacing().button_padding.x * 2.0;
             egui::ComboBox::from_id_salt("window-preset")
                 .selected_text(caption)
+                .height(260.0)
                 .width((ui.available_width() - button_room).clamp(12.0, 156.0))
                 .truncate()
                 .show_ui(ui, |ui| {
-                    for preset in &presets {
+                    if add_init {
                         if ui
-                            .selectable_label(preset.id == current, preset.name())
+                            .selectable_label(current.is_empty() && caption == "Init", "Init")
                             .clicked()
                         {
-                            choice = Some(*preset);
+                            choice = Some(Choice::Init);
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
+                    for (index, preset) in presets.iter().enumerate() {
+                        if ui
+                            .selectable_label(selected == Some(index), preset.name())
+                            .clicked()
+                        {
+                            choice = Some(Choice::Factory(preset));
                             ui.close();
                         }
                     }
@@ -60,7 +166,11 @@ pub(in crate::devices_editor) fn picker(
                     "ファクトリープリセット",
                 ));
             if named_button(ui, "›", next).clicked() {
-                choice = Some(selected.map_or(first, |index| presets[(index + 1) % presets.len()]));
+                choice = Some(match selected {
+                    Some(i) if i + 1 < presets.len() => Choice::Factory(presets[i + 1]),
+                    Some(_) if add_init => Choice::Init,
+                    _ => Choice::Factory(first),
+                });
             }
         });
         choice

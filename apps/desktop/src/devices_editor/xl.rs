@@ -3,10 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Rect, Ui};
-use ndms_session::{
-    Command, DeviceKind, ProjectSession, TrackId,
-    preset::{self, PresetTarget},
-};
+use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde_json::Value;
 
 use super::{Card, Chain, effect_panel, kind, stage_values, window::controls};
@@ -124,26 +121,7 @@ pub(super) fn choose(ui: &mut Ui, language: Language, size: Size) -> Option<Size
 }
 
 pub(super) fn presets(ui: &mut Ui, card: Card<'_>, chain: Chain<'_>, commands: &mut Vec<Command>) {
-    let tag = preset::state(chain.session, chain.track, card.stage, card.slot);
-    let caption = if tag.name.is_empty() {
-        "Init".to_owned()
-    } else if tag.modified {
-        format!("{} *", tag.name)
-    } else {
-        tag.name
-    };
-    if let Some(preset) = controls::picker(ui, chain.language, card.stage, KIND, &tag.id, &caption)
-        && let Some(patch) = preset.patch(true)
-    {
-        commands.push(Command::ApplyDevicePreset {
-            target: PresetTarget::InPlace {
-                track: chain.track,
-                index: card.slot,
-            },
-            patch,
-            tag: Some((preset.id.clone(), preset.name().to_owned())),
-        });
-    }
+    commands.extend(controls::track_preset(ui, card, chain));
 }
 
 #[cfg(test)]
