@@ -8,6 +8,7 @@ use super::*;
 
 mod groups;
 mod layout;
+mod menus;
 mod slot_length;
 mod transfer;
 

@@ -6,6 +6,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) use ndms_project::LockedFile;
 use ndms_storage::private;
 use tempfile::TempDir;
 
@@ -200,25 +201,6 @@ pub(crate) fn verify_opened(file: &File, path: &Path) -> Result<(), HistoryError
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct LockedFile(File);
-
-impl std::ops::Deref for LockedFile {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        &self.0
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        // A process launched concurrently can inherit the open file description
-        // until exec. End the lock when this operation finishes, even then.
-        let _ = self.0.unlock();
-    }
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn lock_directory(path: &Path) -> Result<LockedFile, HistoryError> {
     let directory = try_lock(open_directory(path)?, path)?;
@@ -227,16 +209,14 @@ pub(crate) fn lock_directory(path: &Path) -> Result<LockedFile, HistoryError> {
 }
 
 pub(crate) fn try_lock_shared(file: File) -> Result<LockedFile, std::fs::TryLockError> {
-    file.try_lock_shared()?;
-    Ok(LockedFile(file))
+    LockedFile::try_shared(file)
 }
 
 pub(crate) fn try_lock(file: File, path: &Path) -> Result<LockedFile, HistoryError> {
-    file.try_lock().map_err(|error| match error {
+    LockedFile::try_exclusive(file).map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => HistoryError::Busy(path.to_owned()),
         std::fs::TryLockError::Error(error) => io_at(path, error),
-    })?;
-    Ok(LockedFile(file))
+    })
 }
 
 pub(crate) fn lock_file(root: &Path, name: &str) -> Result<LockedFile, HistoryError> {

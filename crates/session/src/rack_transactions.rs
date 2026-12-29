@@ -281,12 +281,6 @@ pub(crate) fn apply(
     edit: &RackEdit,
 ) -> Result<(), SessionError> {
     let position = device::Location::resolve(&batch.ids, id)?;
-    if matches!(
-        edit,
-        RackEdit::ActivateHostedEffect { .. } | RackEdit::ActivateHostedChild { .. }
-    ) {
-        position.track()?;
-    }
     let mut root = rack_edit::read_at(&batch.document, position.node(&batch.manifest), position)?;
     let (rack, host) = if let Some(index) = outer_chain {
         (nested_drum(&mut root, index)?, DRUM_BASE - index as i32)

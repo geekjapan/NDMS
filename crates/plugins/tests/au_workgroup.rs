@@ -78,6 +78,11 @@ impl Fixture {
         };
         assert!(matches!(event, PluginEvent::Ready(_)), "{event:?}");
         assert!(effect.is_ready());
+        // Except for a stalled worker, the shutdown answers may come later than the live grace.
+        if !self.0.path().join("stall").exists() {
+            fs::write(self.0.path().join("slow"), []).unwrap();
+            control.wait_for_shutdown();
+        }
         (control, effect)
     }
 

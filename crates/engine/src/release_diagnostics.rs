@@ -361,7 +361,9 @@ mod tests {
                 builtin
                     .iter()
                     .filter_map(|event| match event {
-                        Delivery::Event(event) => Some((event.channel, event.kind)),
+                        Delivery::Event(event) => {
+                            Some((event.channel, event.kind.with_wire_controller()))
+                        }
                         Delivery::Render(_) => None,
                     })
                     .eq([
@@ -539,7 +541,7 @@ fn default_and_addressed_channel_one_hold_one_physical_pedal_until_both_release(
             delivered
                 .iter()
                 .filter_map(|item| match item {
-                    Delivery::Event(event) => Some(event.kind),
+                    Delivery::Event(event) => Some(event.kind.with_wire_controller()),
                     Delivery::Render(_) => None,
                 })
                 .eq([

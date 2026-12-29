@@ -1156,7 +1156,7 @@ impl Effects {
         fallback: Option<SessionMeter>,
         points: &[crate::instrument::ClockPoint],
     ) {
-        if self.clock.meter_lane {
+        if self.clock.meter.has_markers() {
             return;
         }
         self.clock.session_meters.clear();
@@ -1470,7 +1470,6 @@ struct EffectClock {
     meter: MeterMap,
     sample_rate: f64,
     boundaries: Vec<f64>,
-    meter_lane: bool,
     session_meters: Vec<(u64, Option<SessionMeter>)>,
 }
 
@@ -1484,11 +1483,11 @@ impl EffectClock {
         let mut boundaries = Vec::new();
         let meter = if active {
             let meter = MeterMap::from_manifest(manifest)?;
-            let markers = array(&manifest["transport"], "meterMarkers")?;
-            let meter_beats = markers.iter().skip(1).map(|marker| {
-                let bar = marker["bar"].as_u64().expect("validated meter marker") as u32;
-                meter.beat_at_bar(bar)
-            });
+            let meter_beats = meter
+                .regions()
+                .iter()
+                .skip(1)
+                .map(|region| region.start_beat);
             boundaries.extend(
                 tempo
                     .change_beats()
@@ -1507,9 +1506,6 @@ impl EffectClock {
             meter,
             sample_rate,
             boundaries,
-            meter_lane: manifest["transport"]["meterMarkers"]
-                .as_array()
-                .is_some_and(|markers| !markers.is_empty()),
             session_meters: Vec::with_capacity(MIX_FRAMES),
         })
     }

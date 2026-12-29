@@ -5,7 +5,7 @@
 use std::path::Path;
 pub(crate) mod build;
 
-use ndms_import::detect_warp;
+use ndms_import::{beat_markers, detect_warp};
 use serde_json::json;
 
 use crate::{NotaEngine, NotaResult, access, clips::ClipAddress, state::Engine};
@@ -32,26 +32,11 @@ fn warp(engine: &mut Engine, track: i32, clip: i32, mode: Warp) -> Option<f64> {
             detect_warp(&audio, asset.sample_rate(), beats_mode)
         }
     };
-    if !bpm.is_finite() || bpm <= 0.0 {
-        return None;
-    }
-    let beats = (length as f64 / f64::from(asset.sample_rate()) * bpm / 60.0)
-        .round()
-        .max(1.0);
-    if !beats.is_finite() {
-        return None;
-    }
-    let mut markers = vec![json!({"src":offset,"beat":0.0})];
-    let mut previous = 0.0;
-    for onset in onsets {
-        let source = offset.trunc() + onset as f64;
-        let beat = ((source - offset) / length as f64 * beats * 4.0).round() / 4.0;
-        if beat > previous + 1e-6 && beat < beats - 1e-6 {
-            markers.push(json!({"src":source,"beat":beat}));
-            previous = beat;
-        }
-    }
-    markers.push(json!({"src":offset + length as f64,"beat":beats}));
+    let (beats, markers) = beat_markers(offset, length as f64, asset.sample_rate(), bpm, &onsets)?;
+    let markers: Vec<_> = markers
+        .into_iter()
+        .map(|(src, beat)| json!({"src":src,"beat":beat}))
+        .collect();
     address
         .edit_warp(engine, |clip| {
             clip.as_object_mut()
