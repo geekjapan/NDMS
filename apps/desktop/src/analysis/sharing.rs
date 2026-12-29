@@ -240,11 +240,9 @@ impl AnalysisPanel {
                     if ui.button("Revoke candidates").clicked() {
                         self.revoke_sample_sharing();
                     }
-                } else if self.latest_samples.is_some() {
-                    if ui.button("Share candidates").clicked() {
-                        self.sharing.error =
-                            self.share_samples(server).err().map(|err| err.to_string());
-                    }
+                } else if self.latest_samples.is_some() && ui.button("Share candidates").clicked() {
+                    self.sharing.error =
+                        self.share_samples(server).err().map(|err| err.to_string());
                 }
             });
         }
