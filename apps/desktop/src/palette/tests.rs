@@ -834,6 +834,7 @@ fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     app.device_editor.palette_catalog_fixture = vec![ndms_plugins::PluginDescriptor {
+        sidechain: None,
         id: ndms_plugins::PluginId::Vst2(12),
         name: "Decapitator".into(),
         vendor: Some("Soundtoys".into()),
@@ -1146,6 +1147,7 @@ fn f1880_palette_uses_known_plugin_metadata_and_revalidates_catalog_before_inser
     let ctx = Context::default();
     let mut app = desktop(&ctx);
     let plugin = PluginDescriptor {
+        sidechain: None,
         id: PluginId::Vst2(12),
         name: "Synthetic echo".into(),
         vendor: Some("Synthetic Audio".into()),
@@ -1240,6 +1242,7 @@ fn f1666_palette_inserts_approved_binary_instruments_bypassed() {
         ("au:aumu:NDN1:Ndms".parse().unwrap(), "AU"),
     ] {
         let plugin = PluginDescriptor {
+            sidechain: None,
             id,
             name: "Synthetic note".into(),
             vendor: Some("Fixture".into()),

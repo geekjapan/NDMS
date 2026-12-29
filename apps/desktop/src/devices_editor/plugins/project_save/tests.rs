@@ -568,6 +568,7 @@ fn quit_dialog_waits_for_plugin_state_and_ignores_a_replaced_session() {
 fn synthetic_editor_info() -> PluginInfo {
     PluginInfo {
         descriptor: PluginDescriptor {
+            sidechain: None,
             id: APPROVED,
             name: "Synthetic editor".into(),
             instrument: false,

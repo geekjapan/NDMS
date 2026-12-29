@@ -7,6 +7,7 @@ use crate::settings::{Preferences, Settings, tests::Store};
 
 fn descriptor(id: PluginId, name: &str, vendor: &str, instrument: bool) -> PluginDescriptor {
     PluginDescriptor {
+        sidechain: None,
         id,
         name: name.into(),
         vendor: Some(vendor.into()),

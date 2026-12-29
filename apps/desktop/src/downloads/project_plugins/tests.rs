@@ -20,6 +20,7 @@ const INSPECT: &str = "Review Fixture 1.0 for scanning";
 
 fn gain() -> PluginDescriptor {
     PluginDescriptor {
+        sidechain: None,
         id: ID,
         name: "Test-Gain".into(),
         instrument: false,

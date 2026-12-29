@@ -637,6 +637,7 @@ impl super::PluginInspector {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Fixture".into(),
                     vendor: None,
@@ -703,6 +704,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Gain".into(),
                     vendor: None,
@@ -832,6 +834,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Fixture".into(),
                     vendor: None,
@@ -939,6 +942,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Gain".into(),
                     vendor: None,
@@ -1053,6 +1057,7 @@ mod tests {
             };
             let binary = StagedBinary::stage(format, &path).unwrap().approve();
             let descriptor = PluginDescriptor {
+                sidechain: None,
                 id: plugin,
                 name: "Fixture".into(),
                 vendor: None,
@@ -1121,6 +1126,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Old".into(),
                     vendor: None,
@@ -1267,6 +1273,7 @@ mod tests {
             plugin,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     id: plugin,
                     name: "Review".into(),
                     vendor: None,
@@ -1304,6 +1311,7 @@ mod tests {
         let second = PluginId::Vst2(2);
         let unknown = PluginId::Vst2(3);
         let info = |id, name: &str| PluginDescriptor {
+            sidechain: None,
             id,
             name: name.into(),
             vendor: None,

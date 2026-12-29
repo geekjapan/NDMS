@@ -366,6 +366,7 @@ fn approve_fixture(
             PLUGIN,
             (
                 PluginDescriptor {
+                    sidechain: None,
                     instrument: false,
                     id: PLUGIN,
                     name: "NDMS VST3 Gain".into(),

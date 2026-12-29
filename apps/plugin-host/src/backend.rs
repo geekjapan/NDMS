@@ -9,21 +9,10 @@ pub trait PluginBackend {
     fn process(
         &mut self,
         input: &AudioBlock,
-        events: &[ParameterEvent],
-    ) -> Result<AudioBlock, PluginError>;
-    fn process_with_midi(
-        &mut self,
-        input: &AudioBlock,
+        sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
-    ) -> Result<AudioBlock, PluginError> {
-        if !midi.is_empty() {
-            return Err(PluginError::InvalidRequest(
-                "this plugin has no instrument MIDI input",
-            ));
-        }
-        self.process(input, events)
-    }
+    ) -> Result<AudioBlock, PluginError>;
     fn parameter(&mut self, id: u32) -> Result<f32, PluginError>;
     fn set_parameter(&mut self, id: u32, value: f32) -> Result<(), PluginError>;
     fn parameter_text(&mut self, _id: u32) -> Result<String, PluginError> {

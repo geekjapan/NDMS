@@ -1855,6 +1855,7 @@ pub(super) mod tests {
                 effect,
                 info: PluginInfo {
                     descriptor: ndms_plugins::PluginDescriptor {
+                        sidechain: None,
                         instrument: false,
                         id: plugin,
                         name: "Synthetic".into(),

@@ -12,6 +12,7 @@ fn project(ctx: &Context, track: Value) -> Desktop {
         .unwrap();
     app.workspace = Some(Workspace::new(document, ctx, false));
     app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+        sidechain: None,
         id: PluginId::Vst3([9; 16]),
         name: "Synthetic prism".into(),
         vendor: Some("Fixture".into()),

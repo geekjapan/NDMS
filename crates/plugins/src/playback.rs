@@ -134,6 +134,7 @@ struct Block {
 
 struct InputBlock {
     block: Block,
+    sidechain: Option<AudioBlock>,
     transport: Option<crate::PluginTransport>,
     parameter_count: usize,
     midi_count: usize,
@@ -280,6 +281,17 @@ impl PluginEffect {
         midi: &[MidiEvent],
         transport: Option<crate::PluginTransport>,
     ) -> bool {
+        self.submit_block_with_sidechain(input, None, parameters, midi, transport)
+    }
+
+    pub fn submit_block_with_sidechain(
+        &mut self,
+        input: &AudioBlock,
+        sidechain: Option<&AudioBlock>,
+        parameters: &[ParameterEvent],
+        midi: &[MidiEvent],
+        transport: Option<crate::PluginTransport>,
+    ) -> bool {
         let revision = self.status.revision.load(Ordering::Acquire);
         let queued =
             if revision == 0 || parameters.len() > MAX_EVENTS || midi.len() > MAX_MIDI_EVENTS {
@@ -293,6 +305,7 @@ impl PluginEffect {
                         audio: *input,
                     },
                     transport,
+                    sidechain: sidechain.copied(),
                     parameter_count: parameters.len(),
                     midi_count: midi.len(),
                     parameters: [ParameterEvent::default(); MAX_EVENTS],
@@ -596,8 +609,9 @@ impl PlaybackWorker {
                     host.reset()?;
                 }
                 previous = Some((block.sequence, block.continuity));
-                block.audio = host.process_block(
+                block.audio = host.process_block_with_sidechain(
                     &block.audio,
+                    packet.sidechain.as_ref(),
                     &packet.parameters[..packet.parameter_count],
                     &packet.midi[..packet.midi_count],
                     packet.transport,

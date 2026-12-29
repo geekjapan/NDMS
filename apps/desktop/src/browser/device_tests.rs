@@ -654,6 +654,7 @@ fn check_instrument_insert(index: usize, count: usize) {
     let track = session.track_id(0).unwrap();
     let plugins = [
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst3([42; 16]),
             name: "Synth Fixture".into(),
             instrument: true,
@@ -662,6 +663,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst2(42),
             name: "VST2 Synth".into(),
             instrument: true,
@@ -670,6 +672,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: "au:aumu:NDN1:Ndms".parse().unwrap(),
             name: "AU Synth".into(),
             instrument: true,
@@ -678,6 +681,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst3([43; 16]),
             name: "Effect Fixture".into(),
             instrument: false,
@@ -748,6 +752,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
     let session = ProjectSession::new(ProjectDocument::new());
     let plugins = [
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst3([44; 16]),
             name: "VST3 Compressor".into(),
             instrument: false,
@@ -756,6 +761,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::Vst2(45),
             name: "VST2 Compressor".into(),
             instrument: false,
@@ -764,6 +770,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
             version: 1,
         },
         PluginDescriptor {
+            sidechain: None,
             id: PluginId::AppleLowPass,
             name: "AU Compressor".into(),
             instrument: false,
@@ -1201,6 +1208,7 @@ fn f1748_category_chips_combine_with_search_favorites_and_tags_per_tab() {
         (PluginId::Vst2(8), "Soft Spatializer", false, "Spacializer"),
     ];
     let plugins = descriptors.map(|(id, name, instrument, category)| PluginDescriptor {
+        sidechain: None,
         id,
         name: name.into(),
         instrument,
@@ -1338,6 +1346,7 @@ fn f1684_browser_filters_hidden_plugins_and_ignores_a_stale_insertion() {
     let shown = PluginId::Vst2(150);
     let catalog =
         [(hidden, "Hidden fixture"), (shown, "Shown fixture")].map(|(id, name)| PluginDescriptor {
+            sidechain: None,
             id,
             instrument: false,
             name: name.into(),

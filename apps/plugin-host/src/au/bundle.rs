@@ -60,6 +60,7 @@ pub(super) fn components(info: &Info) -> Result<Vec<Component>, PluginError> {
         };
         components.push(Component {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 instrument: true,
                 id,
                 name,

@@ -283,8 +283,17 @@ impl From<PluginId> for String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidechainInput {
+    Mono,
+    Stereo,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<SidechainInput>,
     #[serde(default)]
     pub instrument: bool,
     pub id: PluginId,

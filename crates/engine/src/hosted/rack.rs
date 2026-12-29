@@ -625,6 +625,7 @@ mod tests {
         let mut sink = diagnostics::TraceSink::default();
         sink.plugin_info = Some(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id,
                 name: "Synthetic effect".into(),
                 vendor: None,
@@ -813,6 +814,7 @@ mod tests {
             rack: Some(Target::Effect(first)),
             info: Arc::new(PluginInfo {
                 descriptor: PluginDescriptor {
+                    sidechain: None,
                     id,
                     name: "Synthetic effect".into(),
                     vendor: None,

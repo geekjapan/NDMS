@@ -99,6 +99,7 @@ fn synthetic_worker(gate: &Path) {
     let (mut input, mut output) = (stream(3), stream(4));
     let mut info = PluginInfo {
         descriptor: PluginDescriptor {
+            sidechain: None,
             id: ID,
             name: "Synthetic delay".into(),
             vendor: None,

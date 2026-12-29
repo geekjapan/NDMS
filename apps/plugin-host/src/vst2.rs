@@ -240,6 +240,7 @@ impl Effect {
         let flags = unsafe { addr_of!((*raw).flags).read() };
         let category = self.category();
         Ok(PluginDescriptor {
+            sidechain: None,
             instrument: PluginFlags::from_bits_truncate(flags).contains(PluginFlags::IS_SYNTH)
                 || category == Some("Synth"),
             id: PluginId::Vst2(id),
@@ -734,14 +735,7 @@ impl PluginBackend for Vst2Unit {
     fn process(
         &mut self,
         input: &AudioBlock,
-        events: &[ParameterEvent],
-    ) -> Result<AudioBlock, PluginError> {
-        self.process_with_midi(input, events, &[])
-    }
-
-    fn process_with_midi(
-        &mut self,
-        input: &AudioBlock,
+        _sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {

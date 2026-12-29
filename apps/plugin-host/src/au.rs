@@ -120,6 +120,7 @@ fn descriptor(id: PluginId, component: AudioComponent) -> Result<PluginDescripto
         AudioComponentGetVersion(component, NonNull::from(&mut version))
     })?;
     Ok(PluginDescriptor {
+        sidechain: None,
         id,
         name,
         vendor: None,
@@ -924,14 +925,7 @@ impl crate::backend::PluginBackend for Unit {
     fn process(
         &mut self,
         input: &AudioBlock,
-        events: &[ParameterEvent],
-    ) -> Result<AudioBlock, PluginError> {
-        self.process_with_midi(input, events, &[])
-    }
-
-    fn process_with_midi(
-        &mut self,
-        input: &AudioBlock,
+        _sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {

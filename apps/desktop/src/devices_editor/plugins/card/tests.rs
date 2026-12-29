@@ -117,6 +117,7 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
         .send(HostEvent::Info {
             info: PluginInfo {
                 descriptor: PluginDescriptor {
+                    sidechain: None,
                     instrument: false,
                     id: APPROVED,
                     name: "Fixture".into(),
@@ -361,6 +362,7 @@ fn f1016_hosted_parameter_touch_and_menu_use_the_loaded_card_without_opening_a_p
         watched: vec![3],
         info: Some(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 instrument: false,
                 id: APPROVED,
                 name: "Fixture".into(),
