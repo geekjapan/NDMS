@@ -2,6 +2,27 @@
 
 use ndms_plugins::{AudioBlock, MidiEvent, ParameterEvent, PluginError, PluginInfo, PluginState};
 
+pub(crate) fn write_sidechain(
+    planar: &mut [[f32; ndms_plugins::BLOCK_FRAMES]],
+    key: Option<&AudioBlock>,
+) {
+    let Some(key) = key else { return };
+    match planar {
+        [mono] => {
+            for (sample, &[l, r]) in mono.iter_mut().zip(key) {
+                *sample = 0.5 * l + 0.5 * r;
+            }
+        }
+        [left, right, ..] => {
+            for (i, &[l, r]) in key.iter().enumerate() {
+                left[i] = l;
+                right[i] = r;
+            }
+        }
+        [] => {}
+    }
+}
+
 pub trait PluginBackend {
     fn info(&self) -> &PluginInfo;
     fn set_audio_workgroup(&mut self, _device_uid: Option<String>) {}

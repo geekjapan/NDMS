@@ -5,7 +5,7 @@ use std::{path::Path, rc::Rc};
 use ndms_plugins::{
     AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
     PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
-    ProcessingStatus,
+    ProcessingStatus, SidechainInput,
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 #[cfg(target_os = "macos")]
@@ -15,9 +15,10 @@ use objc2_app_kit::NSView;
 #[cfg(target_os = "macos")]
 use objc2_foundation::NSSize;
 use plughost_core::{
-    AudioDirection, AutomationEvent, BarPosition, BlockContext, Event, EventData, Events,
-    HostIdentity, Layout, LoopRegion, Note, ParameterChange, PluginKind, PluginTiming,
-    ProcessConfig, ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
+    AudioBusConfig, AudioBusRole, AudioConfig, AudioDirection, AutomationEvent, BarPosition,
+    BlockContext, Event, EventData, Events, HostIdentity, Layout, LoopRegion, Note,
+    ParameterChange, PluginKind, PluginTiming, ProcessConfig, ProcessMode, SampleFormat,
+    StatePurpose, TimeSignature, Transport,
     render::{Process, Tail},
 };
 use plughost_formats::{
@@ -59,9 +60,70 @@ fn descriptor(info: &plughost_core::PluginInfo) -> Result<PluginDescriptor, Plug
     })
 }
 
+fn prepare_sidechain(plugin: &mut Plugin, rate: f64, mode: ProcessMode) -> Option<SidechainInput> {
+    let buses = plugin.audio_buses().ok()?;
+    let has_bus = |direction, index, role| {
+        buses
+            .iter()
+            .any(|bus| bus.direction == direction && bus.index == index && bus.role == role)
+    };
+    if !has_bus(AudioDirection::Input, 0, AudioBusRole::Main)
+        || !has_bus(AudioDirection::Input, 1, AudioBusRole::Auxiliary)
+        || !has_bus(AudioDirection::Output, 0, AudioBusRole::Main)
+    {
+        return None;
+    }
+    let main = AudioBusConfig::new(0, Layout::Stereo, true);
+    for (layout, key, channels) in [
+        (Layout::Stereo, SidechainInput::Stereo, 2),
+        (Layout::Mono, SidechainInput::Mono, 1),
+    ] {
+        let config = AudioConfig::new(
+            rate,
+            BLOCK_FRAMES,
+            SampleFormat::F32,
+            vec![main, AudioBusConfig::new(1, layout, true)],
+            vec![main],
+        )
+        .with_mode(mode);
+        let Ok(active) = plugin.prepare_audio(&config) else {
+            continue;
+        };
+        let accepted = |direction, index, count| {
+            active.iter().any(|bus| {
+                bus.direction == direction
+                    && bus.index == index
+                    && bus.active == Some(true)
+                    && bus.channels == count
+            })
+        };
+        if accepted(AudioDirection::Input, 0, 2)
+            && accepted(AudioDirection::Input, 1, channels)
+            && accepted(AudioDirection::Output, 0, 2)
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
+fn prepare(
+    plugin: &mut Plugin,
+    config: &ProcessConfig,
+) -> Result<Option<SidechainInput>, PluginError> {
+    if config.input == Layout::Stereo
+        && let Some(key) = prepare_sidechain(plugin, config.sample_rate, config.mode)
+    {
+        return Ok(Some(key));
+    }
+    plugin.prepare(config).map_err(native_error)?;
+    Ok(None)
+}
+
 pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
-    let catalog = load_module(path)?
-        .classes()
+    let module = load_module(path)?;
+    let classes = module.classes();
+    let mut catalog = classes
         .iter()
         .map(descriptor)
         .collect::<Result<Vec<_>, _>>()?;
@@ -70,6 +132,15 @@ pub fn scan(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
         return Err(PluginError::Worker(
             "ambiguous VST3 class ID in the selected module".into(),
         ));
+    }
+    for (class, descriptor) in classes.iter().zip(&mut catalog) {
+        if class.kind == PluginKind::Effect
+            && let Ok(mut plugin) =
+                Plugin::new(&module, class.id.class_id().as_str(), &host_identity())
+        {
+            descriptor.sidechain = prepare_sidechain(&mut plugin, 48_000.0, ProcessMode::Realtime);
+            plugin.unprepare();
+        }
     }
     Ok(catalog)
 }
@@ -142,7 +213,8 @@ impl Vst3Unit {
             Layout::Stereo,
         )
         .with_mode(ProcessMode::Realtime);
-        plugin.prepare(&config).map_err(native_error)?;
+        let mut descriptor = descriptor(&info)?;
+        descriptor.sidechain = prepare(&mut plugin, &config)?;
         let latency_frames = Process::<f32>::latency(&plugin).map_err(native_error)?;
         let sleep_candidate = info.kind == PluginKind::Effect;
         let parameters = plugin
@@ -170,7 +242,7 @@ impl Vst3Unit {
             config,
             context: BlockContext::new(BLOCK_FRAMES),
             info: PluginInfo {
-                descriptor: descriptor(&info)?,
+                descriptor,
                 sample_rate,
                 latency_frames,
                 supports_offline_info: true,
@@ -271,7 +343,7 @@ impl PluginBackend for Vst3Unit {
     fn process(
         &mut self,
         input: &AudioBlock,
-        _sidechain: Option<&AudioBlock>,
+        sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {
@@ -302,7 +374,11 @@ impl PluginBackend for Vst3Unit {
             && !self.sleep_status.held_by_editor
             && events.is_empty()
             && midi.is_empty()
-            && input.iter().flatten().all(|sample| *sample == 0.0);
+            && input
+                .iter()
+                .chain(sidechain.into_iter().flatten())
+                .flatten()
+                .all(|sample| *sample == 0.0);
         if quiet && self.skip_quiet_block() {
             self.sleep_status.idle = true;
             return Ok([[0.0; 2]; BLOCK_FRAMES]);
@@ -324,7 +400,13 @@ impl PluginBackend for Vst3Unit {
             .collect::<Result<Vec<_>, PluginError>>()?;
         Process::<f32>::validate_automation(&mut self.plugin, &automation)
             .map_err(|error| PluginError::Rejected(format!("VST3 automation {error}")))?;
-        let mut planar = [[0.0; BLOCK_FRAMES]; 2];
+        let channels = match self.info.descriptor.sidechain {
+            Some(SidechainInput::Mono) => 3,
+            Some(SidechainInput::Stereo) => 4,
+            None => 2,
+        };
+        let mut planar = [[0.0; BLOCK_FRAMES]; 4];
+        crate::backend::write_sidechain(&mut planar[2..channels], sidechain);
         for (frame, [left, right]) in input.iter().copied().enumerate() {
             planar[0][frame] = left;
             planar[1][frame] = right;
@@ -350,7 +432,7 @@ impl PluginBackend for Vst3Unit {
                 .push(event)
                 .map_err(|_| PluginError::InvalidRequest("VST3 event input capacity exceeded"))?;
         }
-        let audio_input: [&[f32]; 2] = [&planar[0], &planar[1]];
+        let audio_input = planar.each_ref().map(|channel| channel.as_slice());
         let mut output = [[0.0_f32; BLOCK_FRAMES]; 2];
         let [left, right] = &mut output;
         Process::<f32>::process(
@@ -359,7 +441,7 @@ impl PluginBackend for Vst3Unit {
             if self.info.instrument {
                 &[]
             } else {
-                &audio_input
+                &audio_input[..channels]
             },
             &mut [left, right],
             &automation,
@@ -466,7 +548,7 @@ impl PluginBackend for Vst3Unit {
         };
         if mode != self.config.mode {
             let config = self.config.with_mode(mode);
-            self.plugin.prepare(&config).map_err(native_error)?;
+            self.info.descriptor.sidechain = prepare(&mut self.plugin, &config)?;
             let latency_frames = Process::<f32>::latency(&self.plugin).map_err(native_error)?;
             self.config = config;
             self.info.latency_frames = latency_frames;

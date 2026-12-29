@@ -1074,19 +1074,19 @@ mod tests {
         assert!(unit.sleep_frames <= 480_000);
         let silent = [[0.; 2]; BLOCK_FRAMES];
         for _ in 0..=unit.sleep_frames.div_ceil(BLOCK_FRAMES as u64) {
-            PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+            PluginBackend::process(&mut unit, &silent, None, &[], &[]).unwrap();
         }
         let asleep = unit.quiet_frames;
-        PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+        PluginBackend::process(&mut unit, &silent, None, &[], &[]).unwrap();
         assert_eq!(unit.quiet_frames, asleep);
         let mut input = silent;
         input[0] = [0.5, 0.5];
-        let output = PluginBackend::process(&mut unit, &input, &[]).unwrap();
+        let output = PluginBackend::process(&mut unit, &input, None, &[], &[]).unwrap();
         assert!(output.iter().flatten().any(|&sample| sample != 0.0));
         assert_eq!(unit.quiet_frames, 0);
         unit.set_automatic_sleep(false).unwrap();
         unit.quiet_frames = unit.sleep_frames;
-        PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+        PluginBackend::process(&mut unit, &silent, None, &[], &[]).unwrap();
         assert_ne!(unit.quiet_frames, unit.sleep_frames);
     }
 }
