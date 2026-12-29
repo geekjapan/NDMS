@@ -254,6 +254,10 @@ fn menu_inner(
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description("Automated"));
     }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    if let Some(control) = control {
+        crate::midi_monitor::marks::control(ui, response, control.target);
+    }
     if !response.enabled() {
         return None;
     }

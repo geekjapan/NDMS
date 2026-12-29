@@ -3,10 +3,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{self, Color32, Key, Rect, Sense, Stroke, Ui, vec2};
+use ndms_engine::RackControl;
 use ndms_racks::RackKind;
 use ndms_session::{RackEdit, Stamp};
 
 use super::{ChainDetails, RackControls, RackEditor};
+use crate::devices_editor::Audition;
 use crate::theme;
 
 const MAX: f32 = 127.0;
@@ -41,6 +43,7 @@ impl RackControls {
                         theme::SUBTLE
                     },
                 );
+                bar.hold(edit.held(RackControl::Selector), 0);
                 bar.response.labelled_by(label.id).context_menu(|ui| {
                     self.macros.map_selector(ui, edit);
                 });
@@ -235,6 +238,17 @@ pub(super) struct BarResponse {
     pub(super) axis: Rect,
     pub(super) values: [f32; 2],
     pub(super) committed: Option<[f32; 2]>,
+    held: bool,
+}
+
+impl BarResponse {
+    /// Let playback hear a point while the pointer holds it.
+    pub(super) fn hold(&self, audition: Audition, index: usize) {
+        if self.held {
+            let value = f64::from(self.values[0]);
+            audition.number_touch(&self.response.ctx, index, value, false);
+        }
+    }
 }
 
 pub(super) fn bar(
@@ -300,6 +314,7 @@ pub(super) fn bar(
     };
     let mut values = original;
     let mut committed = None;
+    let mut held = false;
     if let Some(mut drag) = drag
         && let Some(pos) = response.interact_pointer_pos()
     {
@@ -307,6 +322,7 @@ pub(super) fn bar(
         values = drag.values;
         if response.dragged_by(egui::PointerButton::Primary) {
             drag.frame = frame;
+            held = true;
             ui.data_mut(|data| data.insert_temp(key, drag));
         } else if response.drag_stopped_by(egui::PointerButton::Primary) {
             committed = (values != original).then_some(values);
@@ -377,6 +393,7 @@ pub(super) fn bar(
         axis,
         values,
         committed,
+        held,
     }
 }
 

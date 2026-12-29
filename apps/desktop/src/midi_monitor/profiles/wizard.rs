@@ -24,11 +24,75 @@ struct Step {
 
 impl Step {
     fn continuous(self) -> bool {
-        matches!(
-            self.role,
-            Role::Fader(_) | Role::Knob(_) | Role::MasterFader | Role::Action(Action::Jog(_))
-        )
+        continuous(self.role)
     }
+}
+
+pub(super) fn continuous(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Fader(_) | Role::Knob(_) | Role::MasterFader | Role::Action(Action::Jog(_))
+    )
+}
+
+pub(super) const GROUPS: [&str; 6] = [
+    "Faders",
+    "Knobs",
+    "Transport",
+    "Navigation",
+    "Session",
+    "Extra",
+];
+
+/// Every function a controller can have, in the order the setup asks for them.
+fn steps() -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut add = |group, role| steps.push(Step { role, group });
+    for index in 0..8 {
+        add("Faders", Role::Fader(index));
+    }
+    add("Faders", Role::MasterFader);
+    for index in 0..8 {
+        add("Knobs", Role::Knob(index));
+    }
+    for action in [Action::Play, Action::Stop, Action::Record, Action::Loop] {
+        add("Transport", Role::Action(action));
+    }
+    add("Transport", Role::Pair(Pair::Wind));
+    for pair in [Pair::Tracks, Pair::Banks, Pair::Pages, Pair::Devices] {
+        add("Navigation", Role::Pair(pair));
+    }
+    add("Navigation", Role::Mode(Mode::Volume));
+    add("Navigation", Role::Mode(Mode::Pan));
+    add("Navigation", Role::CycleSends);
+    for pair in [Pair::Scenes, Pair::SessionTracks] {
+        add("Session", Role::Pair(pair));
+    }
+    for action in [
+        Action::ToggleSlot,
+        Action::StopTrack,
+        Action::LaunchScene,
+        Action::StopAll,
+    ] {
+        add("Session", Role::Action(action));
+    }
+    for pair in [Pair::History, Pair::Tempo] {
+        add("Extra", Role::Pair(pair));
+    }
+    for action in [
+        Action::Metronome,
+        Action::Save,
+        Action::TapTempo,
+        Action::Jog(0),
+    ] {
+        add("Extra", Role::Action(action));
+    }
+    steps
+}
+
+pub(super) fn functions() -> Vec<(&'static str, Role)> {
+    let steps = steps().into_iter();
+    steps.map(|step| (step.group, step.role)).collect()
 }
 
 pub(super) fn definition(role: Role, address: Address, encoder: Encoder) -> Value {
@@ -114,47 +178,7 @@ pub(in crate::midi_monitor) struct Wizard {
 
 impl Wizard {
     pub fn new(port: Port) -> Self {
-        let mut steps = Vec::new();
-        let mut add = |group, role| steps.push(Step { role, group });
-        for index in 0..8 {
-            add("Faders", Role::Fader(index));
-        }
-        add("Faders", Role::MasterFader);
-        for index in 0..8 {
-            add("Knobs", Role::Knob(index));
-        }
-        for action in [Action::Play, Action::Stop, Action::Record, Action::Loop] {
-            add("Transport", Role::Action(action));
-        }
-        add("Transport", Role::Pair(Pair::Wind));
-        for pair in [Pair::Tracks, Pair::Banks, Pair::Pages, Pair::Devices] {
-            add("Navigation", Role::Pair(pair));
-        }
-        add("Navigation", Role::Mode(Mode::Volume));
-        add("Navigation", Role::Mode(Mode::Pan));
-        add("Navigation", Role::CycleSends);
-        for pair in [Pair::Scenes, Pair::SessionTracks] {
-            add("Session", Role::Pair(pair));
-        }
-        for action in [
-            Action::ToggleSlot,
-            Action::StopTrack,
-            Action::LaunchScene,
-            Action::StopAll,
-        ] {
-            add("Session", Role::Action(action));
-        }
-        for pair in [Pair::History, Pair::Tempo] {
-            add("Extra", Role::Pair(pair));
-        }
-        for action in [
-            Action::Metronome,
-            Action::Save,
-            Action::TapTempo,
-            Action::Jog(0),
-        ] {
-            add("Extra", Role::Action(action));
-        }
+        let steps = steps();
         Self {
             port,
             original: None,
@@ -401,14 +425,7 @@ impl Wizard {
             step.role.label()
         ));
         ui.horizontal_wrapped(|ui| {
-            for group in [
-                "Faders",
-                "Knobs",
-                "Transport",
-                "Navigation",
-                "Session",
-                "Extra",
-            ] {
+            for group in GROUPS {
                 if ui.selectable_label(group == step.group, group).clicked() {
                     self.go_to(self.steps.iter().position(|s| s.group == group).unwrap());
                 }

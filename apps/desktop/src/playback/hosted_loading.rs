@@ -710,6 +710,26 @@ impl Playback {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )
     ))]
+    pub(crate) fn master_hosted_approvals(
+        &self,
+        session: &ProjectSession,
+    ) -> impl Iterator<Item = (DeviceId, PluginId, Option<ApprovedBinary>)> {
+        self.hosted_permissions.iter().filter_map(|consent| {
+            let HostedOwner::Master(device) = consent.owner else {
+                return None;
+            };
+            resolve_consent(session, consent)?;
+            Some((device, consent.id, consent.binary.clone()))
+        })
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     pub(crate) fn rack_hosted_approvals(
         &self,
         session: &ProjectSession,

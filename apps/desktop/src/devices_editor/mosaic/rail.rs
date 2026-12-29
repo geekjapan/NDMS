@@ -73,6 +73,7 @@ pub(super) fn summary(ui: &mut Ui, layout: &MosaicLayout, zone: MosaicZoneLayout
 pub(super) fn voices(
     ui: &mut Ui,
     target: Target,
+    stamp: Stamp,
     params: &[Parameter],
     scope: &[f32],
     commands: &mut Vec<Command>,
@@ -141,23 +142,27 @@ pub(super) fn voices(
                     ));
                 }
                 ui.small("Steal released, quietest, then oldest");
-                if let Some(n) = groups::number(
+                if let Some(value) = groups::knob(
                     ui,
                     "Per key",
                     1.0 + (per_key.value() * 3.0).round(),
                     1.0..=4.0,
                     0,
+                    (target, stamp, per_key),
+                    |count| (count.round() - 1.0) / 3.0,
                 ) {
-                    set(per_key, (n.round() - 1.0) / 3.0);
+                    set(per_key, value);
                 }
-                if let Some(ms) = groups::number(
+                if let Some(value) = groups::knob(
                     ui,
                     "Old fade (ms)",
                     200.0_f64.powf(fade.value()),
                     1.0..=200.0,
                     0,
+                    (target, stamp, fade),
+                    |ms| ms.log(200.0),
                 ) {
-                    set(fade, ms.log(200.0));
+                    set(fade, value);
                 }
             });
         } else if ui.button(label).clicked() {
@@ -188,8 +193,12 @@ pub(super) fn voices(
         (velocity, "Vel → Vol %", 0.0),
     ] {
         let range = 100.0 - min;
-        if let Some(value) = groups::number(ui, label, min + range * p.value(), min..=100.0, 0) {
-            set(p, (value - min) / range);
+        let shown = min + range * p.value();
+        let owner = (target, stamp, p);
+        if let Some(value) = groups::knob(ui, label, shown, min..=100.0, 0, owner, |percent| {
+            (percent - min) / range
+        }) {
+            set(p, value);
         }
     }
     let ms = if glide.value() <= 0.001 {
@@ -197,7 +206,10 @@ pub(super) fn voices(
     } else {
         2000.0_f64.powf(glide.value())
     };
-    if let Some(ms) = groups::number(ui, "Glide (ms)", ms, 0.0..=2000.0, 0) {
-        set(glide, ms.max(1.0).log(2000.0));
+    let owner = (target, stamp, glide);
+    if let Some(value) = groups::knob(ui, "Glide (ms)", ms, 0.0..=2000.0, 0, owner, |ms| {
+        ms.max(1.0).log(2000.0)
+    }) {
+        set(glide, value);
     }
 }

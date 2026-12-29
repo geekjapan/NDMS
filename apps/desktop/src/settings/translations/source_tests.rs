@@ -263,8 +263,7 @@ fn call(tokens: &[Token], open: usize) -> Call {
 }
 
 fn lacks_wording(text: &str) -> bool {
-    Language::Japanese.builtin_text(text) == text
-        && !ENGLISH.iter().any(|entry| entry.label == text)
+    Language::Japanese.builtin_text(text) == text && !references().any(|entry| entry.label == text)
 }
 
 /// The texts of one source file that lack a translation.

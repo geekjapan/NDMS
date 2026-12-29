@@ -4,15 +4,15 @@ use crate::settings::loc;
 use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Ui};
-use ndms_engine::RackAddress;
-use ndms_racks::{Chain, RackKind, RackState};
+use ndms_engine::{RackAddress, RackControl};
+use ndms_racks::{Chain, HostedEffectAddress, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
-use super::super::{Card, available_devices, device_name, sidechain};
+use super::super::{Audition, Card, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
 mod custom;
@@ -207,6 +207,28 @@ impl<'a> RackEditor<'a> {
 
     pub(super) fn device(&self) -> DeviceId {
         self.rack
+    }
+
+    pub(super) fn audition(&self, chain: usize, kind: DeviceKind, slot: usize) -> Audition {
+        match kind {
+            DeviceKind::Audio => Audition::rack_child(
+                self.session,
+                self.track,
+                self.rack,
+                HostedEffectAddress {
+                    drum: self.outer_chain,
+                    chain,
+                    slot,
+                },
+            ),
+            DeviceKind::Instrument => self.held(RackControl::Instrument(chain)),
+            DeviceKind::Midi => self.held(RackControl::Midi { chain, slot }),
+        }
+    }
+
+    /// Where a held rack control is heard before its edit is saved.
+    fn held(&self, control: RackControl) -> Audition {
+        Audition::rack_control(self.session, self.track, self.address, control)
     }
 
     pub(super) fn clipboard_context(
@@ -524,12 +546,21 @@ impl RackControls {
                 mode_picker(ui, self.mode, modes, edit);
             }
             if matches!(self.kind, RackKind::Audio | RackKind::Midi) {
-                scalar(ui, "Rack selector", self.selector, 0.0..=1.0, |selector| {
-                    edit.apply(RackEdit::SetSelector { selector });
-                });
+                let held = edit.held(RackControl::Selector);
+                scalar(
+                    ui,
+                    "Rack selector",
+                    self.selector,
+                    0.0..=1.0,
+                    held,
+                    |selector| {
+                        edit.apply(RackEdit::SetSelector { selector });
+                    },
+                );
             }
             if self.kind != RackKind::Midi {
-                scalar(ui, "Rack gain", self.gain, 0.0..=4.0, |volume| {
+                let held = edit.held(RackControl::Volume);
+                scalar(ui, "Rack gain", self.gain, 0.0..=4.0, held, |volume| {
                     edit.apply(RackEdit::SetRackGain { volume });
                 });
             }
@@ -538,7 +569,8 @@ impl RackControls {
                     check(ui, "Delay compensation", self.pdc, |enabled| {
                         edit.apply(RackEdit::SetRackPdc { enabled });
                     });
-                    scalar(ui, "Dry/Wet", self.dry_wet, 0.0..=1.0, |value| {
+                    let held = edit.held(RackControl::DryWet);
+                    scalar(ui, "Dry/Wet", self.dry_wet, 0.0..=1.0, held, |value| {
                         edit.apply(RackEdit::SetDryWet { value });
                     });
                     check(ui, "Follow selector", self.selector_follow, |follow| {
@@ -566,7 +598,8 @@ impl RackControls {
                             glide: None,
                         });
                     });
-                    scalar(ui, "Glide", self.glide, 0.0..=1.0, |glide| {
+                    let held = edit.held(RackControl::Glide);
+                    scalar(ui, "Glide", self.glide, 0.0..=1.0, held, |glide| {
                         edit.apply(RackEdit::SetInstrumentBehavior {
                             mono: None,
                             glide: Some(glide),
@@ -831,20 +864,28 @@ impl ChainControls {
     fn mix(&self, ui: &mut Ui, kind: RackKind, chain: usize, edit: &mut RackEditor<'_>) {
         let midi = kind == RackKind::Midi;
         let mut mix = Mix::default();
-        let (label, value, max) = if midi {
-            ("Velocity scale", self.velocity_scale, 2.0)
+        let (label, value, max, control) = if midi {
+            let control = RackControl::VelocityScale(chain);
+            ("Velocity scale", self.velocity_scale, 2.0, control)
         } else {
-            ("Chain gain", self.gain, 4.0)
+            ("Chain gain", self.gain, 4.0, RackControl::Gain(chain))
         };
-        scalar(ui, label, value, 0.0..=max, |volume| {
+        scalar(ui, label, value, 0.0..=max, edit.held(control), |volume| {
             mix.volume = Some(volume)
         });
         if midi {
-            integer(ui, "Transpose", self.transpose, -48..=48, |transpose| {
-                mix.transpose = Some(transpose as i16)
-            });
+            let held = Some(edit.held(RackControl::Transpose(chain)));
+            integer(
+                ui,
+                "Transpose",
+                self.transpose,
+                -48..=48,
+                held,
+                |transpose| mix.transpose = Some(transpose as i16),
+            );
         } else {
-            scalar(ui, "Chain pan", self.pan, -1.0..=1.0, |pan| {
+            let held = edit.held(RackControl::Pan(chain));
+            scalar(ui, "Chain pan", self.pan, -1.0..=1.0, held, |pan| {
                 mix.pan = Some(pan)
             });
         }
@@ -889,7 +930,7 @@ impl ChainControls {
     }
 
     fn pad_controls(&self, ui: &mut Ui, chain: usize, edit: &mut RackEditor<'_>) {
-        integer(ui, "Choke group", self.choke, 0..=8, |choke| {
+        integer(ui, "Choke group", self.choke, 0..=8, None, |choke| {
             edit.apply(RackEdit::SetChainPad {
                 chain,
                 choke: Some(choke as u8),
@@ -897,7 +938,8 @@ impl ChainControls {
                 decay: None,
             });
         });
-        integer(ui, "Pad tune", self.tune, -48..=48, |tune| {
+        let held = Some(edit.held(RackControl::Tune(chain)));
+        integer(ui, "Pad tune", self.tune, -48..=48, held, |tune| {
             edit.apply(RackEdit::SetChainPad {
                 chain,
                 choke: None,
@@ -905,7 +947,8 @@ impl ChainControls {
                 decay: None,
             });
         });
-        scalar(ui, "Pad decay", self.decay, 0.0..=1.0, |decay| {
+        let held = edit.held(RackControl::Decay(chain));
+        scalar(ui, "Pad decay", self.decay, 0.0..=1.0, held, |decay| {
             edit.apply(RackEdit::SetChainPad {
                 chain,
                 choke: None,
@@ -917,7 +960,7 @@ impl ChainControls {
 
     fn zones(&self, ui: &mut Ui, kind: RackKind, chain: usize, edit: &mut RackEditor<'_>) {
         if kind == RackKind::Drum {
-            integer(ui, "Pad note", self.trigger, 0..=127, |note| {
+            integer(ui, "Pad note", self.trigger, 0..=127, None, |note| {
                 edit.apply(RackEdit::SetChainTrigger {
                     chain,
                     note: note as u8,
@@ -1156,10 +1199,32 @@ fn edit_name(
     .inner
 }
 
-fn scalar(ui: &mut Ui, label: &str, value: f32, range: RangeInclusive<f64>, set: impl FnOnce(f64)) {
+fn scalar(
+    ui: &mut Ui,
+    label: &str,
+    value: f32,
+    range: RangeInclusive<f64>,
+    held: Audition,
+    set: impl FnOnce(f64),
+) {
+    indexed_scalar(ui, label, value, range, (held, 0), set);
+}
+
+fn indexed_scalar(
+    ui: &mut Ui,
+    label: &str,
+    value: f32,
+    range: RangeInclusive<f64>,
+    (held, index): (Audition, usize),
+    set: impl FnOnce(f64),
+) {
     ui.horizontal_wrapped(|ui| {
         ui.label(theme::secondary(label));
-        if let Some(value) = mixer::number(ui, f64::from(value), range, 0.01, 3, label) {
+        let (changed, response, touch) =
+            mixer::number_response_with_touch(ui, f64::from(value), range, 0.01, 3, label);
+        if held.follow(&response, index, touch)
+            && let Some(value) = changed
+        {
             set(value);
         }
     });
@@ -1170,18 +1235,24 @@ fn integer(
     label: &str,
     value: i32,
     range: RangeInclusive<i32>,
+    held: Option<Audition>,
     set: impl FnOnce(i32),
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(theme::secondary(label));
-        if let Some(value) = mixer::number(
+        let (changed, response, touch) = mixer::number_response_with_touch(
             ui,
             f64::from(value),
             f64::from(*range.start())..=f64::from(*range.end()),
             1.0,
             0,
             label,
-        ) {
+        );
+        // The saved value drops the fraction that a slow drag passes through.
+        let touch = touch.map(|(value, released)| (value.trunc(), released));
+        if held.is_none_or(|held| held.follow(&response, 0, touch))
+            && let Some(value) = changed
+        {
             set(value as i32);
         }
     });
@@ -1190,12 +1261,17 @@ fn integer(
 fn zone(ui: &mut Ui, label: &str, bounds: [i32; 2]) -> [Option<u8>; 2] {
     let mut changed = [None; 2];
     let [low, high] = bounds;
-    integer(ui, &format!("{label} low"), low, 0..=high, |low| {
+    integer(ui, &format!("{label} low"), low, 0..=high, None, |low| {
         changed[0] = Some(low as u8)
     });
-    integer(ui, &format!("{label} high"), high, low..=127, |high| {
-        changed[1] = Some(high as u8)
-    });
+    integer(
+        ui,
+        &format!("{label} high"),
+        high,
+        low..=127,
+        None,
+        |high| changed[1] = Some(high as u8),
+    );
     changed
 }
 

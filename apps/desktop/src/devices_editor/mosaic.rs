@@ -65,6 +65,20 @@ impl Target {
         }
     }
 
+    /// Report a control while the pointer holds it.
+    fn touch(self, ui: &Ui, stamp: Stamp, index: usize, (value, released): (f64, bool)) {
+        let device = match self {
+            Self::Track { device, .. } => device,
+            Self::Rack { .. } => super::window::rack_child_device(),
+        };
+        let command = Command::SetDeviceParameter {
+            device,
+            index,
+            value,
+        };
+        crate::record::parameters::touch(ui.ctx(), stamp, command, released);
+    }
+
     fn parameter(self, index: usize, value: f64) -> Command {
         match self {
             Self::Track { device, .. } => Command::SetDeviceParameter {
@@ -360,6 +374,7 @@ impl Editor {
                     rail::voices(
                         ui,
                         target,
+                        stamp,
                         params,
                         activity.map_or(&[][..], |_| scope),
                         commands,

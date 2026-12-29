@@ -92,7 +92,7 @@ impl Playback {
     pub(crate) fn apply_effect_parameter_previews(
         &mut self,
         session: &ProjectSession,
-        touches: &[(ndms_engine::EffectId, u32, f32)],
+        touches: &[ndms_engine::EffectTouch],
     ) {
         if let Some(output) = &mut self.output {
             let control = output.control();

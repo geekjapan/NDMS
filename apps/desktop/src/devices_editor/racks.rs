@@ -537,7 +537,8 @@ impl RackDetails {
                     }
                     match &child.parameters {
                         Ok(params) => {
-                            parameter_groups(ui, params, None, |parameter, value| {
+                            let audition = Some(edit.audition(index, address.kind, address.slot));
+                            parameter_groups(ui, params, None, audition, |parameter, value| {
                                 edit.apply(RackEdit::SetDeviceParameter {
                                     chain: index,
                                     kind: address.kind,

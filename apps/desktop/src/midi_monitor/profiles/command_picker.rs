@@ -5,7 +5,7 @@ use crate::settings::loc;
 use eframe::egui::{self, Key};
 
 use super::Role;
-use super::functions::{FUNCTIONS, Function};
+use super::functions::{Function, commands};
 
 pub(super) fn covers(role: Role, other: Role) -> bool {
     role == other || matches!(role, Role::Pair(pair) if pair.roles().contains(&other))
@@ -21,10 +21,8 @@ pub(super) struct Picker {
 impl Picker {
     fn matches(&self, assigned: impl Iterator<Item = Role> + Clone) -> Vec<Function> {
         let query = self.query.trim().to_lowercase();
-        let mut commands: Vec<_> = FUNCTIONS
-            .iter()
-            .copied()
-            .filter(|f| f.is_command() && !assigned.clone().any(|role| covers(role, f.role)))
+        let mut commands: Vec<_> = commands()
+            .filter(|f| !assigned.clone().any(|role| covers(role, f.role)))
             .filter(|f| {
                 [f.title, f.category, f.id]
                     .iter()
@@ -116,7 +114,13 @@ mod tests {
                 query: query.into(),
                 ..Default::default()
             };
-            assert!(picker.matches(assigned.clone()).is_empty());
+            let commands = picker.matches(assigned.clone());
+            assert!(
+                !commands
+                    .iter()
+                    .any(|f| f.title == "Undo" || f.title == "Redo")
+            );
+            assert_eq!(commands.is_empty(), query != "EDIT");
         }
         for query in ["session", "Launch or stop", "toggleSlot"] {
             let picker = Picker {

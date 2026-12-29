@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
+mod handshake;
 mod pages;
-mod song;
+pub(crate) use pages::editor::menu as page_menu;
+pub(super) mod song;
 pub(super) use song::controller_menu;
 
 use std::borrow::Cow;
@@ -17,9 +19,10 @@ use ndms_io::{
 };
 use ndms_session::{Command, LaunchMapping, LaunchTarget, ProjectSession, Stamp, TrackId};
 
+use super::cue_learn::{Target as CuePick, Transport};
 use super::mapping::{
-    Control, ControlEdit, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device,
-    track_name,
+    Control, ControlEdit, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, Source,
+    device, track_name,
 };
 use super::profiles::{Catalog, Editor, Overrides, ProfileAction, ProfileFiles, Runtime, Wizard};
 use super::{
@@ -98,6 +101,8 @@ pub(super) struct Controller {
     input_head: Option<MidiInputPoll>,
     feedback: Option<Feedback>,
     recent_feedback: SentFeedback,
+    identity_reader: ndms_io::MidiIdentityReader,
+    identity_changed: bool,
     project_stamp: Option<Stamp>,
     cutoff: u64,
     was_enabled: bool,
@@ -113,7 +118,8 @@ pub(super) struct Controller {
     rack_mappings: rack_learn::Mappings,
     song: song::Song,
     pages: pages::Store,
-    page_focus: Option<(ndms_session::DeviceId, String)>,
+    page_focus: Option<pages::Focus>,
+    page_editor: Option<pages::editor::Editor>,
     selected_track: Option<TrackId>,
     song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,
@@ -169,6 +175,7 @@ enum LearnPicker {
     Master,
     Cue,
     CueLevel,
+    Transport(Transport),
     Device(device::Target),
 }
 
@@ -311,7 +318,7 @@ impl Controller {
             input.set_surface_claim(
                 self.test.is_none()
                     && !self.listening_paused
-                    && (self.profile.protocol().is_some() || self.profile_learning()),
+                    && (self.profile.claims_port() || self.profile_learning()),
             );
         }
     }
@@ -669,15 +676,16 @@ impl Controller {
         let pages = self.page_count(&self.device_knobs);
         if self.needs_device_knobs() && pages > 1 {
             self.profile.surface_page = self.profile.surface_page.min(pages - 1);
+            let label = |page: usize| match self.page_name(&self.device_knobs, page) {
+                "" => format!("Page {}", page + 1),
+                name => format!("Page {} · {name}", page + 1),
+            };
+            let labels: Vec<_> = (0..pages).map(label).collect();
             egui::ComboBox::from_id_salt("hardware-surface-page")
-                .selected_text(format!("Page {}", self.profile.surface_page + 1))
+                .selected_text(labels[self.profile.surface_page].as_str())
                 .show_ui(ui, |ui| {
-                    for page in 0..pages {
-                        ui.selectable_value(
-                            &mut self.profile.surface_page,
-                            page,
-                            format!("Page {}", page + 1),
-                        );
+                    for (page, label) in labels.iter().enumerate() {
+                        ui.selectable_value(&mut self.profile.surface_page, page, label);
                     }
                 });
         }
@@ -697,13 +705,6 @@ impl Controller {
             self.remote_pages = None;
             self.profile.surface_page = 0;
         }
-        if self.needs_device_knobs() && self.remote_pages.is_none() {
-            let last = self.page_count(&knobs).saturating_sub(1);
-            if self.profile.surface_page > last {
-                self.profile.surface_page = last;
-                self.profile.reset_pickup();
-            }
-        }
         self.surface.observe_knobs(&knobs);
         self.device_knobs = knobs;
     }
@@ -712,7 +713,9 @@ impl Controller {
         &self,
         knobs: &'a [surface::DeviceKnob],
     ) -> Cow<'a, [surface::DeviceKnob]> {
-        knob_page(
+        pages::resolve(
+            &self.pages.layout,
+            self.page_focus.as_ref(),
             self.profile.surface_page,
             knobs,
             self.remote_pages.as_deref(),
@@ -974,8 +977,7 @@ impl Controller {
             {
                 match MidiOutput::open(port.id) {
                     Ok(output) => {
-                        self.feedback = Some(Feedback::new(FeedbackOutput::Hardware(output)));
-                        self.error = None;
+                        self.start_feedback(FeedbackOutput::Hardware(output), Instant::now());
                     }
                     Err(error) => self.error = Some(error.to_string()),
                 }
@@ -985,6 +987,15 @@ impl Controller {
             ui.label(secondary(
                 "Feedback sends mapped MIDI values to the selected output.",
             ));
+        }
+        if self.input.is_some()
+            && let Some(profile) = &self.profile.active
+            && !profile.setup.is_empty()
+        {
+            ui.label(secondary(format!(
+                "Feedback also sends the setup messages of {}.",
+                profile.name
+            )));
         }
         ui.horizontal(|ui| {
             ui.add(
@@ -1086,6 +1097,7 @@ impl Controller {
                 LearnPicker::Mixer(parameter) => parameter.label(),
                 LearnPicker::Cue => Parameter::Cue.label(),
                 LearnPicker::CueLevel => Parameter::CueLevel.label(),
+                LearnPicker::Transport(button) => button.label(),
                 LearnPicker::Device(target) => devices
                     .iter()
                     .find(|(device, _)| *device == target)
@@ -1114,6 +1126,13 @@ impl Controller {
                         LearnPicker::CueLevel,
                         Parameter::CueLevel.label(),
                     );
+                    for button in Transport::ALL {
+                        ui.selectable_value(
+                            &mut self.picker,
+                            LearnPicker::Transport(button),
+                            button.label(),
+                        );
+                    }
                     if !devices.is_empty() {
                         ui.separator();
                     }
@@ -1146,6 +1165,9 @@ impl Controller {
                     ))
                 }),
                 LearnPicker::CueLevel => session.map(|_| (LearnTarget::CueLevel, "Cue mix")),
+                LearnPicker::Transport(button) => {
+                    session.map(|_| (LearnTarget::Transport(button), "Transport"))
+                }
                 LearnPicker::Device(target) => devices
                     .iter()
                     .any(|(device, _)| *device == target)
@@ -1402,7 +1424,7 @@ impl Controller {
     ) -> (GamepadActivity, Edits) {
         self.sync_project(routing.session);
         let mut activity = GamepadActivity::default();
-        let edits = self.gamepads.frame(
+        let mut edits = self.gamepads.frame(
             poll,
             routing,
             routing.session.map(|session| session_launch::Routing {
@@ -1414,12 +1436,18 @@ impl Controller {
             gamepad::Learner {
                 rack_mappings: &self.rack_mappings,
                 preferences: &mut self.preferences,
+                learn_in_song: self.song.learn && self.learn_armed != Some(LearnOrigin::Remote),
+                song: &mut self.song,
                 pending: &mut self.pending,
                 error: &mut self.learn_error,
                 since: self.learn_since,
             },
             &mut activity,
         );
+        if let Some(action) = edits.transport.take() {
+            let pressed_at = poll.sampled_at.unwrap_or_else(midi_host_time);
+            self.profile_action.get_or_insert((action, pressed_at));
+        }
         (activity, edits)
     }
 
@@ -1637,8 +1665,8 @@ impl Controller {
             |(recording, budget, peer)| (Some(recording), budget, peer),
         );
         self.sync_project(session);
+        self.focus_pages(session);
         if !self.companion_input {
-            self.focus_pages(session);
             self.selected_track = selected;
             self.handle_midi_card(ctx, session, enabled);
             if self.handle_controller_menu(ctx, session, enabled) {
@@ -1694,9 +1722,11 @@ impl Controller {
                 && let Some(pick) = cue_pick
                 && pick.stamp == session.stamp()
             {
-                self.learn_target(pick.track.map_or(LearnTarget::CueLevel, |track| {
-                    LearnTarget::Fixed(track, Parameter::Cue)
-                }));
+                self.learn_target(match pick.target {
+                    CuePick::Cue(track) => LearnTarget::Fixed(track, Parameter::Cue),
+                    CuePick::CueLevel => LearnTarget::CueLevel,
+                    CuePick::Transport(button) => LearnTarget::Transport(button),
+                });
             }
             if self.learn_session
                 && self.learn_input_available()
@@ -1741,6 +1771,7 @@ impl Controller {
             }
         }
         self.sync_surface_claim();
+        self.sync_setup(Instant::now());
         self.sync_launchkey_mode();
         let capturing_profile = self.profile_learning();
         let protocol = self.profile.protocol();
@@ -1814,21 +1845,16 @@ impl Controller {
             self.page_focus.as_ref(),
             self.profile.surface_page,
             &self.device_knobs,
-        )
-        .map(Cow::Owned)
-        .unwrap_or_else(|| {
-            knob_page(
-                self.profile.surface_page,
-                &self.device_knobs,
-                self.remote_pages.as_deref(),
-            )
-        });
+            self.remote_pages.as_deref(),
+        );
         let mut disconnected = false;
         let mut drained = false;
+        let mut reply = None;
         let source = self.preferences.source.clone();
         // Rack and Session edits become visible to routing only after this poll.
         let mut learned_source = None;
-        while *budget > 0 {
+        // A gamepad press from this frame is dispatched before later packets.
+        while *budget > 0 && self.profile_action.is_none() {
             if let Some(peer) = peer {
                 match Self::peek_input(&mut self.input, &mut self.input_head) {
                     MidiInputPoll::Empty => {
@@ -1867,8 +1893,9 @@ impl Controller {
                 MidiInputPoll::Event(packet) => {
                     self.last = Some(packet);
                     self.received = self.received.saturating_add(1);
+                    reply = self.identity_reader.read(&packet).or(reply);
                     let raw = Signal::decode(packet);
-                    if capturing_profile && let Some(editor) = &mut self.profile_editor {
+                    if let Some(editor) = &mut self.profile_editor {
                         if let Some(signal) = raw
                             && !self.listening_paused
                             && !self.recent_feedback.is_echo(signal, packet.host_time)
@@ -1876,9 +1903,17 @@ impl Controller {
                                 feedback.sent.is_echo(signal, packet.host_time)
                             })
                         {
-                            editor.capture(signal, packet.host_time);
+                            match editor {
+                                _ if capturing_profile => editor.capture(signal, packet.host_time),
+                                ProfileEditor::Assignments(editor) if signal.learnable() => {
+                                    editor.touch(signal.control);
+                                }
+                                _ => {}
+                            }
                         }
-                        continue;
+                        if capturing_profile {
+                            continue;
+                        }
                     }
                     let script_rack = self.script_rack_pick(packet.host_time);
                     let signal = if let Some(protocol) = protocol {
@@ -2080,9 +2115,11 @@ impl Controller {
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
                                 }
-                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel if learn_in_song => {
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel | LearnTarget::Transport(_) if learn_in_song => {
                                     learned_source = Some(signal.control);
-                                    song::bind(session, signal.control, target)
+                                    signal.control.launch_source()
+                                        .ok_or("Use a MIDI CC or note to learn into a song.")
+                                        .and_then(|source| self.song.learn(session, source, target))
                                         .map(|command| edits.song_mappings.push(command))
                                 }
                                 _ => self.preferences.bind(
@@ -2144,6 +2181,19 @@ impl Controller {
                             {
                                 continue;
                             }
+                            let edges = (was_pressed, signal.pressed());
+                            let transport = song_input
+                                .then_some(signal.control.launch_source())
+                                .flatten()
+                                .and_then(|source| self.song.transport(source, edges))
+                                .or_else(|| {
+                                    let source = Source::Midi(port, signal.control);
+                                    self.preferences.transport(source, edges, session)
+                                })
+                                .filter(|action| {
+                                    profile_actions
+                                        && (enabled || action.available_while_recording())
+                                });
                             if protocol.is_none() && self.profile.active.is_some() && !explicit {
                                 let Some(profile_input) =
                                     self.profile.decode(signal, was_pressed, |control| {
@@ -2180,7 +2230,7 @@ impl Controller {
                                         session,
                                         &mut edits,
                                         mapping,
-                                    ) && enabled
+                                    ) && (enabled || action.available_while_recording())
                                         && profile_actions
                                     {
                                         self.profile_action = Some((action, packet.host_time));
@@ -2191,13 +2241,7 @@ impl Controller {
                                 if profile_actions
                                     && let Some(action) = profile_input.action()
                                     && !self.song.blocks_action(action)
-                                    && (enabled
-                                        || matches!(
-                                            action,
-                                            ProfileAction::Stop
-                                                | ProfileAction::Record
-                                                | ProfileAction::ToggleSlot
-                                        ))
+                                    && (enabled || action.available_while_recording())
                                 {
                                     self.profile_action = Some((action, packet.host_time));
                                     break;
@@ -2274,6 +2318,10 @@ impl Controller {
                                 if minilab_display && let Some(target) = target {
                                     self.minilab_movement = Some(target);
                                 }
+                            }
+                            if let Some(action) = transport {
+                                self.profile_action = Some((action, packet.host_time));
+                                break;
                             }
                         }
                     }
@@ -2429,6 +2477,9 @@ impl Controller {
             self.stop_feedback();
             self.error = Some(format!("MIDI feedback stopped: {error}"));
         }
+        if let Some(reply) = reply {
+            self.identify(reply);
+        }
         if disconnected {
             self.disconnect();
         }
@@ -2448,6 +2499,7 @@ pub(super) struct TestPort {
     surface: surface::Feedback,
     sent: SentFeedback,
     launchkey: LaunchkeyMode,
+    handshake: handshake::Handshake,
 }
 
 fn append_reply(reply: &mut Vec<u8>, bytes: &[u8]) {
@@ -2460,6 +2512,7 @@ struct Feedback {
     output: FeedbackOutput,
     sent: SentFeedback,
     launchkey: LaunchkeyMode,
+    handshake: handshake::Handshake,
     surface: surface::Feedback,
     minilab: minilab::Feedback,
 }
@@ -2470,6 +2523,7 @@ impl Feedback {
             output,
             sent: SentFeedback::default(),
             launchkey: LaunchkeyMode::default(),
+            handshake: handshake::Handshake::default(),
             surface: surface::Feedback::default(),
             minilab: minilab::Feedback::default(),
         }
@@ -2495,6 +2549,9 @@ impl Drop for Feedback {
         let _ = self
             .launchkey
             .sync(false, |bytes| self.output.send_protocol(&bytes));
+        let _ = self
+            .handshake
+            .sync(None, |bytes| self.output.send_protocol(bytes));
     }
 }
 
@@ -2535,6 +2592,8 @@ struct TestOutput {
     present: bool,
     fail_at: Option<usize>,
     packets: Vec<Vec<u8>>,
+    /// Hears what is sent while the output closes.
+    copy: Option<std::sync::mpsc::Sender<Vec<u8>>>,
 }
 
 #[cfg(test)]
@@ -2551,6 +2610,9 @@ impl TestOutput {
             });
         }
         self.packets.push(bytes.to_vec());
+        if let Some(copy) = &self.copy {
+            let _ = copy.send(bytes.to_vec());
+        }
         Ok(())
     }
 }
@@ -2705,6 +2767,7 @@ mod tests {
     mod device_learn;
     mod feedback;
     mod gamepad_learn;
+    mod handshake;
     mod hosted_learn;
     mod port_profiles;
     mod rack_learn;

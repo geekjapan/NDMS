@@ -123,8 +123,10 @@ fn assert_grid_line(output: &FullOutput, x: f32, role: &str) {
 
 #[test]
 fn drag_across_meter_change_commits_to_the_grid_line_used_by_the_preview() {
+    // Nota picks one bar from the 4/4 at the playhead, so 3/8 also snaps every bar
+    // (ArrangementView.TimeAxis.cs 65, ArrangementView.cs 568 and 1556-1558).
     for (zoom, before_line, before_role, after_line) in
-        [(48., 7.5, "GridSubBeat", 9.5), (6., 8., "GridBar", 11.)]
+        [(48., 7.5, "GridSubBeat", 9.5), (6., 8., "GridBar", 9.5)]
     {
         let mut ui = Harness::new(zoom);
         let initial = ui.frame(vec![]);

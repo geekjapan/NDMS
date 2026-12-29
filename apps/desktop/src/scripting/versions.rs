@@ -317,6 +317,17 @@ impl crate::Desktop {
                 return Err("Script run cancelled.".into());
             }
             self.check_version_copy()?;
+            if self.scripts.unsaved_drafts()
+                && matches!(
+                    pending.staged.version_request(),
+                    Some(VersionRequest::Switch {
+                        discard_unsaved_changes: false,
+                        ..
+                    })
+                )
+            {
+                return Err("Switching versions would discard unsaved script drafts.".into());
+            }
             if !allowed
                 || self.export.is_some()
                 || (save && !self.settings.current.record_version_history)

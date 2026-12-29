@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_RESULT: usize = 64 * 1024;
+/// How much of an earlier step a later request repeats.
+const MAX_NOTE_CHARS: usize = 600;
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +93,24 @@ impl Step {
                 Outcome::Completed { result, .. } => result.to_string().len() <= MAX_RESULT,
                 Outcome::Failed { error } => valid_text(error, 4096),
             }
+    }
+
+    pub(super) fn for_model(&self) -> String {
+        let outcome = match &self.outcome {
+            Outcome::Running => "stopped".into(),
+            Outcome::Completed { result, .. } => result.to_string(),
+            Outcome::Failed { error } => format!("error: {error}"),
+        };
+        let cut = |text: &str| match text.char_indices().nth(MAX_NOTE_CHARS) {
+            Some((end, _)) => format!("{}… (cut)", &text[..end]),
+            None => text.to_owned(),
+        };
+        format!(
+            "(called {} {} → {})",
+            self.tool,
+            cut(&self.arguments.to_string()),
+            cut(&outcome)
+        )
     }
 
     pub(super) fn show(&self, ui: &mut Ui) {

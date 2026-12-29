@@ -816,7 +816,7 @@ impl Editor {
                 } else {
                     self.tools
                         .draw_step
-                        .unwrap_or_else(|| self.edit_grid(target).step(clips.origin + start))
+                        .unwrap_or_else(|| self.edit_grid(target).step())
                 };
                 let velocity = if moved && modifiers.command {
                     (velocity + f64::from(stroke.anchor.y - stroke.last.y) / 127.0)

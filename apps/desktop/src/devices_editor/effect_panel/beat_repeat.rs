@@ -55,25 +55,14 @@ fn repeat_button(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         && ui.input(|i| i.pointer.primary_down());
     if holding {
         ui.data_mut(|data| data.insert_temp(key, panel.stamp));
-        panel.preview(REPEAT, 1.);
     } else if held {
         ui.data_mut(|data| data.remove::<ndms_session::Stamp>(key));
     }
     if cancelled || !(holding || held) {
         return;
     }
-    if crate::record::parameters::graph_recording(ui.ctx(), panel.stamp) {
-        crate::record::parameters::touch(
-            ui.ctx(),
-            panel.stamp,
-            ndms_session::Command::SetDeviceParameter {
-                device: panel.card.id,
-                index: REPEAT,
-                value: f64::from(holding),
-            },
-            !holding,
-        );
-    } else if !holding {
+    panel.number_touch(REPEAT, f64::from(holding), !holding);
+    if !holding && !crate::record::parameters::graph_recording(ui.ctx(), panel.stamp) {
         panel.set(REPEAT, 0.);
     }
 }

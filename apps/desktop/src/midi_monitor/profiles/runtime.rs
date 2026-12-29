@@ -5,6 +5,7 @@ use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ndms_io::MidiIdentity;
 use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 
 use crate::midi_monitor::hosted;
@@ -22,6 +23,7 @@ pub(in crate::midi_monitor) enum Target {
     Send(TrackId, u8),
     Master,
     Device { id: DeviceId, index: usize },
+    Macro { rack: DeviceId, index: usize },
     Hosted(hosted::Address),
 }
 
@@ -65,6 +67,12 @@ impl Pickup {
         self.written = accept.then_some(value);
         accept
     }
+
+    /// The target and the hardware position while the control has not picked up.
+    pub fn waiting(&self) -> Option<(Target, f64)> {
+        self.target
+            .zip(self.previous.filter(|_| self.written.is_none()))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +113,8 @@ impl ProfileInput {
 pub(in crate::midi_monitor) struct Runtime {
     pub choice: Option<String>,
     pub active: Option<Arc<Profile>>,
+    /// What the device behind the port answered.
+    pub identity: Option<MidiIdentity>,
     pub pickup_choice: Option<bool>,
     bank: usize,
     mode: Mode,
@@ -138,8 +148,9 @@ impl Runtime {
         verified_port: Option<&Port>,
     ) -> bool {
         let matched = match self.choice.as_deref() {
-            None => verified_port
-                .map_or_else(|| catalog.matched(name), |port| catalog.matched_port(port)),
+            None => catalog
+                .identified(name, self.identity.as_ref())
+                .or_else(|| catalog.learned(verified_port?)),
             Some(id) => catalog.explicit(id),
         }
         .filter(|profile| {
@@ -265,6 +276,13 @@ impl Runtime {
         self.pickup.clear();
     }
 
+    pub fn waiting(&self) -> impl Iterator<Item = (Target, f64)> + '_ {
+        self.pickup
+            .values()
+            .filter(|_| self.pickup_enabled())
+            .filter_map(Pickup::waiting)
+    }
+
     pub fn pickup_enabled(&self) -> bool {
         self.active
             .as_ref()
@@ -282,6 +300,12 @@ impl Runtime {
 
     pub fn bank_origin(&self, session: &ProjectSession) -> usize {
         self.bank.min(tracks(session).len().saturating_sub(1))
+    }
+
+    pub fn claims_port(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|profile| profile.protocol.is_some() || profile.claims_port)
     }
 
     pub fn protocol(&self) -> Option<Protocol> {
@@ -317,13 +341,17 @@ impl Runtime {
     }
 
     pub fn has_knobs(&self) -> bool {
+        self.has_role(|role| matches!(role, Role::Knob(_)))
+    }
+
+    pub fn has_faders(&self) -> bool {
+        self.has_role(|role| matches!(role, Role::Fader(_)))
+    }
+
+    fn has_role(&self, is: impl Fn(Role) -> bool) -> bool {
         self.active.as_ref().is_some_and(|profile| {
-            profile.protocol.is_some()
-                || profile
-                    .controls
-                    .values()
-                    .chain(profile.extended.values())
-                    .any(|decl| matches!(decl.role, Role::Knob(_)))
+            let mut controls = profile.controls.values().chain(profile.extended.values());
+            profile.protocol.is_some() || controls.any(|decl| is(decl.role))
         })
     }
 
@@ -557,7 +585,7 @@ impl Runtime {
                 position.1 = self.knob_position(input, target, position.1 / 2.0)? * 2.0;
                 return Some(target);
             }
-            Target::Device { .. } | Target::Hosted(_) => return None,
+            Target::Device { .. } | Target::Macro { .. } | Target::Hosted(_) => return None,
             Target::Master => {
                 let held = edits
                     .latched_value(AutomationTarget::MasterVolume)
@@ -678,6 +706,9 @@ mod tests {
                 source: "synthetic".into(),
                 user: false,
                 pickup: false,
+                identity: None,
+                setup: Default::default(),
+                claims_port: false,
                 patterns: vec![],
                 extended: BTreeMap::new(),
                 original_controls: None,

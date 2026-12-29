@@ -495,11 +495,19 @@ impl Desktop {
             }) {
                 Err(HostRequestError::Unavailable)
             } else {
-                Ok(self.device_editor.controller_focus(
+                let mut focus = self.device_editor.controller_focus(
                     &workspace.session,
                     workspace.selected_track(),
                     *direction,
-                ))
+                );
+                self.midi_monitor.describe_focus(
+                    port.as_deref(),
+                    grants.physical_uid().is_some(),
+                    &workspace.session,
+                    &crate::midi_monitor::focused_knobs(&self.device_editor, workspace),
+                    &mut focus,
+                );
+                Ok(focus)
             }
         } else {
             self.midi_monitor

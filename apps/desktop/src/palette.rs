@@ -540,8 +540,17 @@ impl Desktop {
             && self.pending_project_save.is_none()
             && (!self.settings.is_open()
                 || host == egui::ViewportId::ROOT && !self.settings.editing_shortcut())
-            && (!self.recording.busy() || self.recording.can_retry_take())
             && !self.exit_approved
+    }
+
+    /// Keeps the palette open and shows why a device could not be inserted.
+    fn palette_edit_waits_for_recording(&mut self) -> bool {
+        let busy = self.recording.busy();
+        if busy && let Some(palette) = &mut self.palette {
+            let language = self.settings.current.ui_language();
+            palette.device_notice = Some(language.text(crate::FINISH_RECORDING).into());
+        }
+        busy
     }
 
     pub(crate) fn run_palette_command(
@@ -825,8 +834,8 @@ impl Desktop {
         translation: &'a crate::settings::Translation,
     ) -> Contents<'a> {
         let settings_only = self.settings.is_open();
-        let can_edit = !settings_only && !self.recording.busy();
-        let can_insert = can_edit && !self.device_editing_blocked();
+        let can_edit = !settings_only;
+        let can_insert = can_edit && !self.device_window_blocked();
         let user_presets = if can_insert {
             devices::user_presets(&self.browser)
         } else {
@@ -963,14 +972,14 @@ impl Desktop {
             return;
         };
         if !self.palette_available()
-            || self.device_editing_blocked()
-            || self.recording.busy()
             || self.view != crate::View::Modular
             || self.ime_active
             || self.ime_input
             || !ctx.input(|input| input.focused)
             || egui::Popup::is_any_open(ctx)
             || target.track != Some(track)
+            || self.palette_edit_waits_for_recording()
+            || self.device_editing_blocked()
         {
             return;
         }
@@ -1035,7 +1044,7 @@ impl Desktop {
         ctx: &Context,
     ) {
         if self.palette_available()
-            && !self.recording.busy()
+            && !self.waits_for_recording()
             && self
                 .envelope_context()
                 .is_some_and(|context| context.target == target && context.can(command))
@@ -1054,7 +1063,7 @@ impl Desktop {
         ctx: &Context,
     ) {
         if self.palette_available()
-            && !self.recording.busy()
+            && !self.waits_for_recording()
             && let Some(workspace) = &mut self.workspace
             && palette_target(workspace) == Some((stamp, clip))
         {

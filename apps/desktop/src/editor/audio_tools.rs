@@ -925,7 +925,7 @@ impl AudioTools {
                         .filter_map(|(i, item)| item.selected.then_some(i))
                         .collect();
                     let mut points = before.clone();
-                    let step = frame.grid.step(0.);
+                    let step = frame.grid.step();
                     move_points(
                         &mut points,
                         &before,
@@ -1369,14 +1369,9 @@ impl Frame<'_> {
 // Nota's grid starts at the first warp or envelope beat, regardless of
 // where the clip was placed. Ruler text still uses the song position.
 pub(super) fn local_meter(target: SelectedClip<'_>) -> ndms_transport::MeterMap {
-    let beats = target
-        .song
-        .meter
-        .at_beat(target.clip.start)
-        .marker
-        .numerator;
+    let beats = project_bar(target.session);
     ndms_transport::MeterMap::new(&[ndms_transport::MeterMarker::new(0, beats, 4)])
-        .expect("validated clip meter")
+        .expect("project numerator is in 1..=32")
 }
 
 pub(super) fn split(target: SelectedClip<'_>, beat: f64, out: &mut Vec<Command>) {
@@ -1537,7 +1532,7 @@ fn ramp(
     let span = end.beat - start.beat;
     if span > 1e-9 {
         if line == Line::Steps {
-            let step = frame.grid.step(start.beat).max(span / 4096.0);
+            let step = frame.grid.step().max(span / 4096.0);
             let count = (span / step - 1e-9).ceil().max(1.0) as usize;
             for i in 0..count {
                 let left = start.beat + i as f64 * step;

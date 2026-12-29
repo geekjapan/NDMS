@@ -48,12 +48,22 @@ pub(super) fn transport(
     });
 }
 
-pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
+fn ready<'a>(ctx: &Context, prefs: Option<&'a Preferences>) -> Option<&'a Preferences> {
     let id = ime_id(ctx.viewport_id());
     let ime = ctx.data(|data| data.get_temp::<(bool, bool)>(id));
-    let Some(prefs) =
-        prefs.filter(|_| !ime.is_some_and(|(_, blocked)| blocked) && accepts_shortcuts(ctx))
-    else {
+    prefs.filter(|_| !ime.is_some_and(|(_, blocked)| blocked) && accepts_shortcuts(ctx))
+}
+
+/// The grid is a view setting, so its keys work during a take. Nota's MixerWindow does not have
+/// them. The other windows run them from HandleFloatingKeyDown.
+pub(super) fn grid(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
+    if let Some(prefs) = ready(ctx, prefs) {
+        crate::edit_grid::shortcuts(ctx, prefs, actions);
+    }
+}
+
+pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
+    let Some(prefs) = ready(ctx, prefs) else {
         return;
     };
     ctx.input_mut(|input| {
@@ -74,10 +84,6 @@ pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Ve
             actions.push(Action::ToggleMetronome);
         }
     });
-    // Nota's MixerWindow only forwards transport keys. The other owners use HandleFloatingKeyDown.
-    if ctx.viewport_id() != egui::ViewportId::from_hash_of(super::MIXER_WINDOW_ID) {
-        crate::edit_grid::shortcuts(ctx, prefs, actions);
-    }
     TypingInput::collect_detached(ctx);
 }
 
@@ -117,6 +123,7 @@ impl ModularKeys<'_> {
             .filter(|_| !ime && !palette && accepts_shortcuts(ctx));
         transport(ctx, prefs, false, &mut self.actions);
         content();
+        grid(ctx, prefs, &mut self.actions);
         if self.editable {
             edits(ctx, prefs, &mut self.actions);
         }

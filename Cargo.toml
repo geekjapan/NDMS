@@ -37,6 +37,7 @@ members = [
     "crates/storage",
     "crates/transport",
     "tools/check",
+    "tools/run",
 ]
 
 [workspace.package]

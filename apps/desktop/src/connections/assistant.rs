@@ -73,6 +73,7 @@ impl AssistantPanel {
     pub(crate) fn new(state_root: Option<&std::path::Path>) -> Self {
         Self {
             history: history::History::new(state_root),
+            local: LocalPanel::open(state_root),
             ..Self::default()
         }
     }
@@ -228,7 +229,8 @@ impl AssistantPanel {
             ui.ctx().request_repaint();
         }
         ui.separator();
-        let context = if mode == Mode::Act && self.proposal.is_none() && action.is_none() {
+        let can_act = mode == Mode::Act && self.proposal.is_none() && action.is_none();
+        let context = if can_act {
             session.and_then(|session| {
                 let (track, _) = self.draft.selected(session)?;
                 Some(Context {
@@ -254,6 +256,9 @@ impl AssistantPanel {
                 previous: self.history.previous_question(),
                 chat_full: self.history.full(),
                 script_context: script_context.as_deref(),
+                can_act,
+                history: Some(&self.history),
+                language: self.manual_language,
             },
         ) {
             match reply {
@@ -289,11 +294,11 @@ impl AssistantPanel {
         }
         if let Some(status) = &self.status {
             ui.colored_label(
-                if status.error {
+                theme::color(if status.error {
                     theme::DANGER
                 } else {
                     theme::GREEN
-                },
+                }),
                 &status.text,
             );
         }
@@ -314,6 +319,7 @@ impl AssistantPanel {
                     session.document().manifest(),
                     edit.preview_manifest(),
                     session.track_index(target.track),
+                    &[],
                 );
                 self.proposal = Some(Proposal {
                     edit,
@@ -324,7 +330,9 @@ impl AssistantPanel {
             }
             Err(_) => {
                 self.status = Some(Status {
-                    text: "The local model did not return a valid edit. Retry or prepare an edit manually.".into(),
+                    text:
+                        "The model did not return a valid edit. Retry or prepare an edit manually."
+                            .into(),
                     error: true,
                 });
             }
@@ -341,7 +349,7 @@ impl AssistantPanel {
             return None;
         };
         ui.label(theme::secondary(
-            "Choose a target for the local model or prepare a manual edit.",
+            "Choose a target for the model or prepare a manual edit.",
         ));
         if let Some(proposal) = &self.proposal {
             theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
@@ -632,17 +640,40 @@ impl Draft {
     }
 }
 
-fn model_summary(before: &Value, after: &Value, track: Option<usize>) -> Vec<String> {
+/// What an edit changes on the given tracks, and what it adds to the song.
+fn model_summary(
+    before: &Value,
+    after: &Value,
+    track: Option<usize>,
+    created: &[usize],
+) -> Vec<String> {
     let mut summary = Vec::new();
     let bpm = |manifest: &Value| manifest["transport"]["bpm"].as_f64().unwrap_or(120.0);
     if bpm(before) != bpm(after) {
         summary.push(format!("Tempo · {} → {} BPM", bpm(before), bpm(after)));
     }
-    let Some(index) = track else {
-        return summary;
-    };
-    let before = &before["tracks"][index];
-    let after = &after["tracks"][index];
+    for &index in track.iter().chain(created) {
+        track_summary(
+            index,
+            &before["tracks"][index],
+            &after["tracks"][index],
+            &mut summary,
+        );
+    }
+    let count = |manifest: &Value| manifest["tracks"].as_array().map_or(0, Vec::len);
+    for index in count(before)..count(after) {
+        let track = &after["tracks"][index];
+        let name = track["name"].as_str().filter(|name| !name.is_empty());
+        summary.push(format!(
+            "New track {} · {:?}",
+            index + 1,
+            name.unwrap_or("Untitled")
+        ));
+    }
+    summary
+}
+
+fn track_summary(index: usize, before: &Value, after: &Value, summary: &mut Vec<String>) {
     let old_name = before["name"].as_str().unwrap_or("Untitled");
     let new_name = after["name"].as_str().unwrap_or("Untitled");
     let track = format!("Track {} ({old_name:?})", index + 1);
@@ -671,7 +702,24 @@ fn model_summary(before: &Value, after: &Value, track: Option<usize>) -> Vec<Str
             summary.push(format!("{track} {key} · {} → {}", state(old), state(new)));
         }
     }
-    summary
+    let list = |value: &Value| value.as_array().map_or(0, Vec::len);
+    for clip in 0..list(&after["midiClips"]) {
+        let (old, new) = (&before["midiClips"][clip], &after["midiClips"][clip]);
+        let start = new["startBeat"].as_f64().unwrap_or_default();
+        if old.is_null() {
+            let length = new["lengthBeats"].as_f64().unwrap_or_default();
+            summary.push(format!(
+                "{track} new MIDI clip · beats {start} to {}",
+                start + length
+            ));
+        }
+        let (had, has) = (list(&old["notes"]), list(&new["notes"]));
+        if has > had {
+            summary.push(format!(
+                "{track} MIDI clip at beat {start} · {had} → {has} notes"
+            ));
+        }
+    }
 }
 
 fn toggle<T>(ui: &mut Ui, value: &mut Option<T>, label: &str, initial: T) -> bool {
@@ -842,19 +890,21 @@ mod tests {
         // Set these only for an approved inference server with request logging disabled.
         assert_eq!(std::env::var("NDMS_P27_APPROVE").as_deref(), Ok("1"));
         let protocol = match std::env::var("NDMS_P27_PROTOCOL").as_deref() {
-            Ok("openai") => ndms_assistant::LocalModelProtocol::OpenAi,
-            Ok("ollama") => ndms_assistant::LocalModelProtocol::Ollama,
+            Ok("openai") => ndms_assistant::ModelProtocol::OpenAi,
+            Ok("ollama") => ndms_assistant::ModelProtocol::Ollama,
             _ => panic!("set NDMS_P27_PROTOCOL to openai or ollama"),
         };
         let address = std::env::var("NDMS_P27_SOCKET")
             .expect("set NDMS_P27_SOCKET to the approved numeric loopback socket")
-            .parse()
+            .parse::<std::net::SocketAddr>()
             .expect("numeric loopback socket required");
         let name =
             std::env::var("NDMS_P27_MODEL").expect("set NDMS_P27_MODEL to the installed model");
-        let endpoint = protocol
-            .model(address, &name)
-            .expect("approved local model");
+        let address = ndms_assistant::ModelAddress::parse(&address.to_string(), protocol).unwrap();
+        // Without permission for other computers, only a loopback address is accepted.
+        let endpoint = ndms_assistant::ModelServer::new(protocol, address, None, false)
+            .and_then(|server| server.model(&name))
+            .expect("approved model");
         let mut session = synthetic_model_session();
         let original = session.document().manifest().clone();
         let stamp = session.stamp();

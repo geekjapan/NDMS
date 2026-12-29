@@ -330,7 +330,7 @@ def check_nix_notices(output, inventory, expected):
     reconciled = sorted((dep["name"], dep["version"], sorted(dep["notices_sha256"]))
                         for dep in expected["cargo"])
     bundled = ["LICENSE", "AUTHORS"]
-    for key in ("vendored_native_notices", "bundled_skill_notices", "bundled_font_notices"):
+    for key in ("vendored_native_notices", "bundled_skill_notices", "bundled_font_notices", "rust_library_notices"):
         bundled.extend(inventory.get(key, []))
     if not reconciled or dependencies != reconciled or sorted(bundled) != sorted(expected["other_sha256"]):
         raise ValueError("Nix notice list differs from the reconciled distribution")

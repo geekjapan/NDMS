@@ -152,7 +152,7 @@ impl Arrangement {
                 let step = if fine {
                     1. / 16.
                 } else {
-                    self.edit_grid(song).step(first.clip.start)
+                    self.edit_grid(song).step()
                 };
                 let delta = if right { step } else { -step };
                 Ok(move_targets(

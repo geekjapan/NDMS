@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Button, Color32, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
+use ndms_effects::STRATA_LAYER_GAIN;
 use ndms_media::Audio;
 use ndms_session::Stamp;
 
@@ -115,7 +116,12 @@ fn controls(
                     .iter()
                     .any(|e| matches!(e, egui::Event::PointerGone))
         });
-        if !cancel && response.dragged() && (current.is_some() || response.drag_started()) {
+        let held = !cancel && (current.is_some() || response.drag_started());
+        if held && (response.dragged() || response.drag_stopped()) {
+            // The frame of the release still holds it, until the loop has the saved gain.
+            panel.preview(STRATA_LAYER_GAIN as usize + index, value.into());
+        }
+        if held && response.dragged() {
             ui.data_mut(|d| d.insert_temp(id, (panel.stamp, version, value)));
         } else if !cancel
             && (response.double_clicked()

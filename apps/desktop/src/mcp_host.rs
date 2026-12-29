@@ -329,6 +329,17 @@ impl Grants {
                 });
             }
         }
+        let loading = playback
+            .mosaic_progress(session)
+            .filter(|_| self.diagnostics)
+            .and_then(|(address, progress)| {
+                let ndms_instruments::MosaicAddress::Track(index) = address else {
+                    return None;
+                };
+                let files = [progress.files_done, progress.files_total];
+                Some((stamp, session.track_id(index)?, files))
+            });
+        server.set_mosaic_loading(loading);
         server
             .set_consolidation_sample_rate(stamp.generation, playback.active_render_sample_rate());
         if self.controls_project.replace(stamp.generation) != Some(stamp.generation) {
@@ -643,6 +654,7 @@ impl Desktop {
                 .host
                 .javascript_checks
                 .sync(drafts, &mut self.scripts, session);
+            self.mcp.scripts.sync_drafts(server, &self.scripts)?;
         }
         self.mcp.host.plugins.sync(
             server,

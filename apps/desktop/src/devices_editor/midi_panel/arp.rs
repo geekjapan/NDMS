@@ -8,6 +8,7 @@ use ndms_engine::MidiEffectObserver;
 use ndms_session::Stamp;
 
 use super::{Panel, graphs, pitch};
+use crate::devices_editor::parameters::child_touch;
 
 const LANES: &[&str] = &["Velocity", "Length", "Chance", "Ratchet", "Transpose"];
 const RATES: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"];
@@ -212,6 +213,11 @@ fn draw_groove(
             if let Some(value) = value {
                 panel.set(base + step, value);
             }
+        }
+    }
+    for (step, value) in draft.iter().flat_map(|edit| edit.values.iter().enumerate()) {
+        if let Some(value) = *value {
+            child_touch(ui, panel.card, panel.chain, base + step, value.into());
         }
     }
     let width = well.width() / steps as f32;

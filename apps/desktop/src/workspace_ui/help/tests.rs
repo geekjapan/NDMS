@@ -175,7 +175,9 @@ fn f1982_help_about_shows_versions_and_keyboard_opens_attributions() {
     view.frame(vec![access(notices, AccessAction::Focus)]);
     view.frame(vec![press(Key::Space)]);
     let notices = view.frame(vec![]);
-    assert!(text(&notices, "packaging/cargo-notices/").is_some());
+    for listed in ["Rust standard library", "Geist and Geist Mono", "MPL-2.0"] {
+        assert!(text(&notices, listed).is_some(), "{listed}");
+    }
 
     let before = text(&notices, "Signalsmith Stretch")
         .unwrap()
@@ -187,15 +189,33 @@ fn f1982_help_about_shows_versions_and_keyboard_opens_attributions() {
         .unwrap()
         .bounds()
         .unwrap();
-    assert!(
-        after.y0 < before.y0,
-        "Page Down moves the long notice upward"
-    );
+    assert!(after.y0 < before.y0, "Page Down moves the long list upward");
+
+    let library = control(&scrolled, "Signalsmith Stretch");
+    view.frame(vec![access(library, AccessAction::Click)]);
+    let license = view.frame(vec![]);
+    let shown = tree(&license).nodes.iter().any(|(_, node)| {
+        node.value()
+            .is_some_and(|text| text.contains("Copyright (c) 2022 Geraint Luff"))
+    });
+    assert!(shown, "the copyright line of the opened library");
+    assert!(text(&license, "Geist and Geist Mono").is_none());
+    let back = control(&license, "Back to the library list");
+    view.frame(vec![access(back, AccessAction::Click)]);
+    let filter = view.frame(vec![]);
+    let filter = control(&filter, "Filter by name or license");
+    view.frame(vec![
+        access(filter, AccessAction::Focus),
+        Event::Text("SIGNAL".into()),
+    ]);
+    let filtered = view.frame(vec![]);
+    assert!(text(&filtered, "Signalsmith Linear").is_some());
+    assert!(text(&filtered, "Rust standard library").is_none());
 
     view.frame(vec![press(Key::Escape)]);
     view.frame(vec![]);
     let closed = view.frame(vec![]);
-    assert!(text(&closed, "packaging/cargo-notices/").is_none());
+    assert!(text(&closed, "Signalsmith Linear").is_none());
     assert_eq!(tree(&closed).focus, help);
 }
 

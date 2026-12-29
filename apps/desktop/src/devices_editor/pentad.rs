@@ -145,20 +145,13 @@ impl Panel<'_> {
         touch: Option<(f64, bool)>,
     ) {
         parameters::instrument_control(ui, response, self.card, self.chain, index);
-        if self
-            .chain
-            .session
-            .device_id(self.chain.track, self.card.stage, self.card.slot)
-            == Some(self.card.id)
-        {
-            parameters::record_touch(
-                ui,
-                self.card,
-                self.chain,
-                index,
-                touch.or_else(|| change.map(|v| (v, true))),
-            );
-        }
+        parameters::record_touch(
+            ui,
+            self.card,
+            self.chain,
+            index,
+            touch.or_else(|| change.map(|v| (v, true))),
+        );
         if let Some(value) = change
             && value as f32 != self.params[index].value() as f32
         {

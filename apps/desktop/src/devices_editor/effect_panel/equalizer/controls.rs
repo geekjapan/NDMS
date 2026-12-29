@@ -337,19 +337,11 @@ fn number(
         .update_while_editing(false);
     let response = ui.add(drag);
     cv_control(ui, &response, index);
+    let stale = stale || !super::super::preview::valid_number_drag(&response, panel.stamp);
     if !stale
         && let Some((value, released)) = crate::mixer::pointer_touch(ui, &response, preview, value)
     {
-        crate::record::parameters::touch(
-            ui.ctx(),
-            panel.stamp,
-            ndms_session::Command::SetDeviceParameter {
-                device: panel.card.id,
-                index,
-                value,
-            },
-            released,
-        );
+        panel.number_touch(index, value, released);
     }
     if stale {
         response.surrender_focus();

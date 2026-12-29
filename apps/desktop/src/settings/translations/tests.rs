@@ -664,7 +664,7 @@ fn f2138_the_names_of_devices_have_no_translation() {
     assert!(names.len() > 20);
     // A script device shows the name that its author gave it.
     for name in names.into_iter().filter(|name| name != "Custom") {
-        assert!(!ENGLISH.iter().any(|entry| entry.label == name), "{name}");
+        assert!(!references().any(|entry| entry.label == name), "{name}");
         assert_eq!(Language::Japanese.builtin_text(&name), name);
     }
 }
@@ -674,7 +674,7 @@ fn f2138_the_names_of_devices_have_no_translation() {
 fn f2138_the_table_holds_each_key_once_with_one_form_per_label() {
     let mut keys = BTreeSet::new();
     let mut forms = BTreeMap::new();
-    for entry in ENGLISH.iter() {
+    for entry in references() {
         assert!(valid_key(entry.key), "{}", entry.key);
         assert!(keys.insert(entry.key), "{}", entry.key);
         assert_eq!(
@@ -742,4 +742,40 @@ fn f2138_stored_labels_are_checked_against_the_current_reference() {
         tr.format("{0} · Language not installed. Using English.", &["fr"]),
         "fr · Language not installed. Using English."
     );
+}
+
+/// Every label with a Nota key reads in Japanese. The rest are names that Nota writes in
+/// capitals on small controls, and MIDI.
+#[test]
+fn every_keyed_label_has_built_in_japanese() {
+    let same: Vec<_> = ENGLISH
+        .iter()
+        .filter(|entry| entry.indices == 0 && Language::Japanese.text(entry.label) == entry.label)
+        .map(|entry| entry.label)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(same, ["KEY", "MIDI", "TAP"]);
+}
+
+#[test]
+fn transport_and_meter_wording_has_built_in_japanese() {
+    for label in [
+        "count-in",
+        "Options",
+        "Choose…",
+        "Snap",
+        "Hide mixer",
+        "Slot settings",
+        "Clear input",
+        "Selected device unavailable",
+        "Move project to Trash?",
+        "You can restore the project from Project Trash in the Projects tab.",
+        "Move to Trash",
+        "This bar already has a time signature.",
+        "The project's time-signature markers could not be loaded.",
+        "the project's time-signature markers could not be loaded and stay as saved",
+    ] {
+        assert_ne!(Language::Japanese.text(label), label);
+    }
 }

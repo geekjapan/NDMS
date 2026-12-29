@@ -503,14 +503,13 @@ impl Desktop {
             keys,
             taking_keys,
         );
-        if let Some(workspace) = ready
-            && let Some(pending) = self.recording.pending_arms(&workspace.session)
-        {
+        if let Some(workspace) = ready {
+            let pending = self.recording.pending_arms(&workspace.session);
             let tracks = keyboard_tracks(&workspace.session, |index, armed| {
                 workspace
                     .session
                     .track_id(index)
-                    .and_then(|track| pending.get(&track))
+                    .and_then(|track| pending.as_ref()?.get(&track))
                     .copied()
                     .unwrap_or(armed)
             });

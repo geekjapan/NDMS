@@ -118,10 +118,7 @@ impl<'a> ClipSet<'a> {
     pub(super) fn new(primary: SelectedClip<'a>, editor: &Editor) -> Option<Self> {
         // Nota's roll counts the transport numerator even when the pointer grid
         // follows a meter track. Multi-clip origin and Quantize use this same bar.
-        let bar_beats = primary.session.document().manifest()["transport"]["timeSigNumerator"]
-            .as_u64()
-            .unwrap_or(4)
-            .clamp(1, 32) as f64;
+        let bar_beats = f64::from(project_bar(primary.session));
         if primary.session_slot.is_some() {
             let active = OpenClip::new(primary, false)?;
             return Some(Self {
@@ -1274,9 +1271,7 @@ impl Editor {
             source_start: start,
             remaining,
         } = clips.placement_near(beat, snapped)?;
-        let (length, velocity) = self
-            .draw_defaults
-            .unwrap_or_else(|| (edit.step(clips.origin + snapped), 0.8));
+        let (length, velocity) = self.draw_defaults.unwrap_or_else(|| (edit.step(), 0.8));
         Some(Command::CreateNote {
             clip: clip.target.id,
             pitch,
@@ -1478,26 +1473,6 @@ impl Editor {
         }
     }
 
-    // The roll's resolved subdivision applies even with pointer snap disabled.
-    // A nudge adds that duration, preserving the offset of an off-grid note.
-    pub(super) fn roll_key_step(&self, clips: &ClipSet<'_>) -> f64 {
-        let edit = self.edit_grid(clips.active.target);
-        if edit.meter.at_beat(0.).marker.beats_per_bar() == clips.bar_beats {
-            return edit.step(0.);
-        }
-        let meter = ndms_transport::MeterMap::new(&[ndms_transport::MeterMarker::new(
-            0,
-            clips.bar_beats as u32,
-            4,
-        )])
-        .expect("roll numerator is in 1..=32");
-        EditGrid {
-            meter: &meter,
-            ..edit
-        }
-        .step(0.)
-    }
-
     pub(super) fn resize_with_keys(
         &self,
         clips: &ClipSet<'_>,
@@ -1505,7 +1480,7 @@ impl Editor {
         direction: f64,
         out: &mut Vec<Command>,
     ) {
-        let step = self.roll_key_step(clips);
+        let step = self.edit_grid(clips.active.target).step();
         let minimum = if self.grid_settings.snap {
             step
         } else {
@@ -1574,7 +1549,7 @@ impl Editor {
             if roll_arrow(ui, Modifiers::SHIFT, key) {
                 self.resize_with_keys(clips, &members, direction, out);
             } else if roll_arrow(ui, Modifiers::NONE, key) {
-                let delta = self.roll_key_step(clips) * direction;
+                let delta = self.edit_grid(clips.active.target).step() * direction;
                 let delta = clips.keyboard_delta(&members, delta);
                 self.move_roll_notes(
                     clips,
@@ -1688,7 +1663,7 @@ impl Editor {
             .iter()
             .map(|member| member.clip.target.clip.start + member.note.end)
             .fold(f64::NEG_INFINITY, f64::max);
-        let shift = (last - first).max(self.edit_grid(clips.active.target).step(first));
+        let shift = (last - first).max(self.edit_grid(clips.active.target).step());
         let mut batches = std::collections::BTreeMap::<ClipId, (OpenClip<'_>, Vec<Value>)>::new();
         let mut commands = Vec::new();
         for member in members {

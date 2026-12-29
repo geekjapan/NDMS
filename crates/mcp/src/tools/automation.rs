@@ -51,11 +51,15 @@ fn instrument_kind(owner: &Value) -> Option<i32> {
         Value::Null => 0,
         value => i32::try_from(value.as_i64()?).ok()?,
     };
-    DeviceKind::is_instrument_leaf(kind).then_some(kind)
+    // A rack's macros are named like an instrument's parameters.
+    (DeviceKind::is_instrument_leaf(kind) || matches!(kind, 3 | 4)).then_some(kind)
 }
 
 // Nota reports the live index for a named lane, even when the saved index is stale.
 fn listed_parameter(owner: &Value, lane: &Value) -> i64 {
+    if let Some(key) = AutomationLaneKey::named_control(owner, lane) {
+        return key.2;
+    }
     if lane["target"] == 3
         && (lane["deviceIndex"].is_null() || lane["deviceIndex"] == -1)
         && lane["chain"].is_null()
@@ -63,7 +67,7 @@ fn listed_parameter(owner: &Value, lane: &Value) -> i64 {
         && !lane["pluginParamId"].is_null()
         && instrument_kind(owner).is_some()
     {
-        return AutomationLaneKey::named_instrument(owner, lane).map_or(-1, |key| key.2);
+        return -1;
     }
     lane["paramIndex"].as_i64().unwrap_or(-1)
 }
@@ -139,19 +143,13 @@ fn resolve_target(
 }
 
 fn lane_key(owner: &Value, lane: &Value) -> Result<AutomationLaneKey, &'static str> {
-    if owner["type"] == 1
-        && let Some(key) = AutomationLaneKey::named_instrument(owner, lane)
-    {
+    if let Some(key) = AutomationLaneKey::named_control(owner, lane) {
         return Ok(key);
     }
     let key =
         AutomationLaneKey::from_lane(lane).ok_or("Invalid or nested rack automation address")?;
     // A legacy numeric placeholder must not redirect edits to a different, named row.
-    if let AutomationLaneKey(2, -1, param) = key
-        && let Some(kind) = instrument_kind(owner)
-        && let Ok(index) = usize::try_from(param)
-        && ndms_instruments::named_automation_parameter(kind, index).is_some()
-    {
+    if instrument_kind(owner).is_some_and(|kind| key.instrument_parameter_id(kind).is_some()) {
         return Err("This numeric instrument lane has no editable target");
     }
     Ok(key)

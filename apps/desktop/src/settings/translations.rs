@@ -26,6 +26,7 @@ use std::{
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const REFERENCE: &str = include_str!("translation_keys.tsv");
+const SHARED: &str = "interface-translation";
 
 /// Keys of Nota whose name spells an NDMS label.
 const REFERENCE_BY_NAME: &str = include_str!("translation_keys_by_name.tsv");
@@ -37,10 +38,19 @@ struct Reference {
     indices: u16,
 }
 
-static ENGLISH: LazyLock<Vec<Reference>> = LazyLock::new(|| {
-    REFERENCE
+/// The labels that also have built-in Japanese.
+static ENGLISH: LazyLock<Vec<Reference>> = LazyLock::new(|| read_table(REFERENCE));
+
+/// Some of these labels only read in another language once a language file is loaded.
+static ENGLISH_BY_NAME: LazyLock<Vec<Reference>> = LazyLock::new(|| read_table(REFERENCE_BY_NAME));
+
+fn references() -> impl Iterator<Item = &'static Reference> {
+    ENGLISH.iter().chain(ENGLISH_BY_NAME.iter())
+}
+
+fn read_table(table: &'static str) -> Vec<Reference> {
+    table
         .lines()
-        .chain(REFERENCE_BY_NAME.lines())
         .filter_map(|line| {
             let (key, label) = line.split_once('\t')?;
             let (label, counted) = label
@@ -54,15 +64,10 @@ static ENGLISH: LazyLock<Vec<Reference>> = LazyLock::new(|| {
             })
         })
         .collect()
-});
+}
 
-static LABEL_COUNT: LazyLock<usize> = LazyLock::new(|| {
-    ENGLISH
-        .iter()
-        .map(|r| r.label)
-        .collect::<BTreeSet<_>>()
-        .len()
-});
+static LABEL_COUNT: LazyLock<usize> =
+    LazyLock::new(|| references().map(|r| r.label).collect::<BTreeSet<_>>().len());
 
 impl Reference {
     fn accepts(&self, text: &str, singular: bool) -> bool {
@@ -144,26 +149,6 @@ impl Translation {
         }
     }
 
-    /// Makes this the language of `loc` and `Language::text` while `ctx` lives, as `Loc` in
-    /// Nota runs in one language. A language file that was shown once stays in memory.
-    pub(crate) fn run(&self, ctx: &egui::Context) {
-        let shown = ctx.data_mut(|data| {
-            let id = egui::Id::new("running-language");
-            Arc::downgrade(data.get_temp_mut_or_default::<Arc<()>>(id))
-        });
-        RUNNING.with_borrow_mut(|running| {
-            let pack = match (&self.pack, running.pack) {
-                (Some(pack), Some(old)) if Arc::ptr_eq(&pack.0, &old.0) => Some(old),
-                (pack, _) => pack.clone().map(|pack| &*Box::leak(Box::new(pack))),
-            };
-            *running = Running {
-                builtin: self.builtin,
-                pack,
-                shown,
-            };
-        });
-    }
-
     pub(super) fn builtin_language(&self) -> Language {
         if self.uses_japanese() {
             Language::Japanese
@@ -178,6 +163,30 @@ impl Translation {
             None if self.builtin == Language::Japanese => "ja",
             None => "en",
         }
+    }
+
+    /// Lets code that only has the egui context read the interface language of this frame, and
+    /// makes it the language of `loc` and `Language::text` while `ctx` lives. A language file
+    /// that was shown once stays in memory.
+    pub(crate) fn share(self, ctx: &egui::Context) {
+        let shared = Arc::new(self);
+        RUNNING.with_borrow_mut(|running| {
+            let pack = match (&shared.pack, running.pack) {
+                (Some(pack), Some(old)) if Arc::ptr_eq(&pack.0, &old.0) => Some(old),
+                (pack, _) => pack.clone().map(|pack| &*Box::leak(Box::new(pack))),
+            };
+            *running = Running {
+                builtin: shared.builtin,
+                pack,
+                shared: Arc::downgrade(&shared),
+            };
+        });
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(SHARED), shared));
+    }
+
+    pub(crate) fn shared(ctx: &egui::Context) -> Arc<Self> {
+        ctx.data(|data| data.get_temp(egui::Id::new(SHARED)))
+            .unwrap_or_default()
     }
 
     pub(crate) fn uses_japanese(&self) -> bool {
@@ -200,8 +209,8 @@ impl Translation {
 struct Running {
     builtin: Language,
     pack: Option<&'static Pack>,
-    /// Gone when the window of this language is.
-    shown: Weak<()>,
+    /// Gone with the egui context that it was shared in.
+    shared: Weak<Translation>,
 }
 
 thread_local! {
@@ -209,13 +218,13 @@ thread_local! {
         RefCell::new(Running {
             builtin: Language::English,
             pack: None,
-            shown: Weak::new(),
+            shared: Weak::new(),
         })
     };
 }
 
 fn running() -> (Language, Option<&'static Pack>) {
-    RUNNING.with_borrow(|running| match running.shown.strong_count() {
+    RUNNING.with_borrow(|running| match running.shared.strong_count() {
         0 => (Language::English, None),
         _ => (running.builtin, running.pack),
     })
@@ -641,7 +650,7 @@ impl Pack {
 
     fn from_data(mut data: PackData) -> Self {
         let mut labels = BTreeMap::new();
-        for reference in ENGLISH.iter() {
+        for reference in references() {
             let key = reference.label;
             let Some(text) = data.labels.remove(key) else {
                 continue;
@@ -753,7 +762,7 @@ impl Pack {
         let mut labels = BTreeMap::new();
         let mut singular = BTreeMap::new();
         let mut problems = Vec::new();
-        for reference in ENGLISH.iter() {
+        for reference in references() {
             let (key, label) = (reference.key, reference.label);
             let Some(value) = strings.remove(key) else {
                 continue;
