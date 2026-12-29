@@ -914,7 +914,7 @@ impl Arrangement {
             return Err("consolidation range exceeds the beat limit");
         }
         enum Planned {
-            Midi(consolidation::Plan),
+            Midi(Box<consolidation::Plan>),
             Audio(Vec<Clip>),
         }
         let mut plans = Vec::new();
@@ -951,7 +951,7 @@ impl Arrangement {
                     .iter()
                     .map(|(_, pieces)| pieces.len())
                     .sum::<usize>();
-            plans.push((track_id, Planned::Midi(plan)));
+            plans.push((track_id, Planned::Midi(Box::new(plan))));
         }
 
         if resulting_count > clip_count.max(MAX_CLIPS) {

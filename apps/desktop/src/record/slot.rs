@@ -2085,6 +2085,7 @@ mod tests {
             [0]
         );
         let mut key = |app: &mut Desktop, pressed| {
+            app.playback.observe_test_clock();
             let _ = ctx.run(
                 RawInput {
                     events: vec![Event::Key {
@@ -2178,6 +2179,7 @@ mod tests {
                 if !played {
                     break;
                 }
+                app.playback.observe_test_clock();
                 let _ = ctx.run(
                     RawInput {
                         events: vec![Event::Key {
@@ -2196,6 +2198,15 @@ mod tests {
                     app.recording_tick(&ctx);
                 }
             }
+            if played {
+                // The journal's writer hands the note to the preview from its own thread.
+                clock.run_until(&mut app, "the live note", |app| {
+                    app.recording_tick(&ctx);
+                    let session = &app.workspace.as_ref().unwrap().session;
+                    let takes = app.recording.midi_takes(session);
+                    takes.iter().any(|take| take.has_midi_notes())
+                });
+            }
             let session = &app.workspace.as_ref().unwrap().session;
             let takes = app.recording.midi_takes(session);
             let [take] = takes.as_slice() else {
@@ -2209,14 +2220,30 @@ mod tests {
                 app.recording_tick(&ctx);
                 !app.recording.capturing()
             });
+            // Nothing waits to launch the slot again, and it sounds once the graph is ready.
             assert!(app.recording.slot_landings.is_empty());
-            assert!(active(&mut app));
+            clock.run_until(&mut app, "the clip after the take", |app| {
+                let workspace = app.workspace.as_mut().unwrap();
+                let end = workspace.end_beat();
+                app.playback.tick(
+                    &ctx,
+                    &mut workspace.session,
+                    &workspace.song.tempo,
+                    end,
+                    crate::playback::RecordingActivity {
+                        transport: app.recording.holds_transport(),
+                        strata: false,
+                    },
+                    |_| {},
+                );
+                active(app)
+            });
             let session = &app.workspace.as_ref().unwrap().session;
             let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
             let notes = slot["notes"].as_array().unwrap();
             assert_eq!(
-                (&slot["name"], &slot["lengthBeats"]),
-                (&json!("Loop"), &json!(1))
+                (slot["name"].as_str(), slot["lengthBeats"].as_f64()),
+                (Some("Loop"), Some(1.0))
             );
             assert_eq!(notes[0], held);
             if played {

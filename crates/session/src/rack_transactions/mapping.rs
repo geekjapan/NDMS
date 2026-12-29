@@ -162,7 +162,7 @@ pub(super) fn follow_custom(
 ) -> Result<bool, SessionError> {
     let value = *rack.macro_values.get(index).ok_or_else(bad_mapping)?;
     let mut changed = false;
-    let mut knobs: Vec<((usize, usize), Vec<(u8, f32)>)> = Vec::new();
+    let mut knobs = std::collections::BTreeMap::<_, Vec<_>>::new();
     for mapping in &rack.mappings {
         let (Ok(chain), Ok(parameter)) = (
             usize::try_from(mapping.chain),
@@ -185,10 +185,7 @@ pub(super) fn follow_custom(
             && child.plugin_id.is_empty()
         {
             let edit = (parameter, mapping.value(value).clamp(0.0, 1.0));
-            match knobs.iter_mut().find(|(at, _)| *at == (chain, slot)) {
-                Some((_, edits)) => edits.push(edit),
-                None => knobs.push(((chain, slot), vec![edit])),
-            }
+            knobs.entry((chain, slot)).or_default().push(edit);
         }
     }
     for ((chain, slot), edits) in knobs {

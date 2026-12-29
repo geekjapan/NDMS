@@ -758,7 +758,7 @@ fn rack_for_group(plan: GroupPlan, restoration: &Restoration) -> RackState {
         // A grouped Custom effect waits bypassed for its approval in the rack.
         bypassed: device.bypassed || device.kind == CUSTOM_EFFECT,
         // The view shows no plug-in's id. This only marks the place as one.
-        plugin_id: device.hosted.then(|| "plug-in".into()).unwrap_or_default(),
+        plugin_id: if device.hosted { "plug-in" } else { "" }.into(),
         ..Child::default()
     };
     let mut rack = RackState::empty(plan.kind);
