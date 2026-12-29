@@ -62,6 +62,15 @@ async fn choose() -> Option<Vec<PathBuf>> {
     Some(files.iter().map(|file| file.path().to_owned()).collect())
 }
 
+async fn locate() -> Option<Vec<PathBuf>> {
+    let files = crate::chooser::AsyncFileDialog::new()
+        .set_title("Choose a SoundFont or select several to match by name")
+        .add_filter("SoundFont", &["sf2"])
+        .pick_files()
+        .await?;
+    Some(files.iter().map(|file| file.path().to_owned()).collect())
+}
+
 enum Phase {
     Choosing(Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>> + Send>>),
     Reading(Job),
@@ -72,6 +81,7 @@ enum Phase {
 pub(super) struct Import {
     key: (Stamp, Target),
     phase: Phase,
+    relink: Option<Arc<MosaicLayout>>,
 }
 
 impl Import {
@@ -82,11 +92,12 @@ impl Import {
         Self {
             key,
             phase: Phase::Choosing(Box::pin(dialog)),
+            relink: None,
         }
     }
 
-    fn start(ctx: &egui::Context, paths: Vec<PathBuf>) -> Phase {
-        let total = paths.len();
+    fn start(ctx: &egui::Context, paths: Vec<PathBuf>, relink: Option<Arc<MosaicLayout>>) -> Phase {
+        let total = if relink.is_some() { 1 } else { paths.len() };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let ctx = ctx.clone();
@@ -94,14 +105,15 @@ impl Import {
         let started = std::thread::Builder::new()
             .name("ndms-mosaic-import".into())
             .spawn(move || {
-                let result = prepare(
-                    &paths,
-                    || cancelled.load(Relaxed),
-                    |done, bytes| {
+                let cancelled = || cancelled.load(Relaxed);
+                let result = if let Some(layout) = relink {
+                    prepare_relink(layout, &paths, cancelled)
+                } else {
+                    prepare(&paths, cancelled, |done, bytes| {
                         let _ = sender.send(Update::Read(done, bytes));
                         ctx.request_repaint();
-                    },
-                );
+                    })
+                };
                 let _ = sender.send(Update::Finished(result));
                 ctx.request_repaint();
             });
@@ -124,7 +136,7 @@ impl Import {
                 let Some(paths) = paths.filter(|p| !p.is_empty()) else {
                     return false;
                 };
-                self.phase = Self::start(ctx, paths);
+                self.phase = Self::start(ctx, paths, self.relink.clone());
             }
         }
         if let Phase::Reading(job) = &mut self.phase {
@@ -176,12 +188,35 @@ pub(super) fn show(
     ui: &mut Ui,
     active: &mut Option<Import>,
     key: (Stamp, Target),
+    layout: &Arc<MosaicLayout>,
     commands: &mut Vec<Command>,
 ) {
     if active.as_ref().is_some_and(|import| import.key.0 != key.0) {
         *active = None;
     }
     let Some(import) = active.as_mut().filter(|i| i.key == key) else {
+        if let Some(name) = layout.soundfont_name() {
+            let source = if layout.soundfont_copied() {
+                "WAV copy"
+            } else {
+                "External SF2"
+            };
+            ui.add(egui::Label::new(format!("{source} · {name}")).truncate())
+                .on_hover_text(name);
+            if ui
+                .button("Locate SF2…")
+                .on_hover_text(
+                    "Keep the zone map. Choose one SF2 or select several to match by name.",
+                )
+                .clicked()
+            {
+                *active = Some(Import {
+                    relink: Some(layout.clone()),
+                    ..Import::choosing(key, locate())
+                });
+                ui.ctx().request_repaint();
+            }
+        }
         if ui
             .button("Load files…")
             .on_hover_text("Choose samples, an SF2, or an SFZ together with its WAV files.")
@@ -227,9 +262,17 @@ pub(super) fn show(
         }
         Phase::Ready((preset, summary)) => {
             ui.add(egui::ProgressBar::new(1.0).show_percentage());
-            ui.label(summary);
+            let confirm = if import.relink.is_some() {
+                ui.add(egui::Label::new(summary).truncate())
+                    .on_hover_text(summary);
+                ui.label("Keep zones and save the SF2 path and WAV copies in this project.");
+                "Relink & copy"
+            } else {
+                ui.label(summary);
+                "Replace program"
+            };
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Replace program").clicked() {
+                if ui.button(confirm).clicked() {
                     commands.push(replace(key.1, preset.clone()));
                     true
                 } else {
@@ -246,6 +289,42 @@ pub(super) fn show(
     if close {
         *active = None;
     }
+}
+
+fn prepare_relink(
+    layout: Arc<MosaicLayout>,
+    paths: &[PathBuf],
+    cancelled: impl Fn() -> bool,
+) -> Result<Prepared, String> {
+    let name = layout.soundfont_name().ok_or("No linked SoundFont")?;
+    let path = if let [path] = paths {
+        path
+    } else {
+        let mut matches = paths.iter().filter(|path| {
+            path.file_name()
+                .is_some_and(|file| file.eq_ignore_ascii_case(name))
+        });
+        let path = matches
+            .next()
+            .ok_or_else(|| format!("Select {name} or choose one replacement SF2."))?;
+        if matches.next().is_some() {
+            return Err(format!("More than one match for {name}. Choose one SF2."));
+        }
+        path
+    };
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sf2"))
+    {
+        return Err("Choose a SoundFont (.sf2).".into());
+    }
+    let file = open(path).map_err(|e| e.to_string())?;
+    let preset = PreparedFactoryMosaicPreset::relink_soundfont(layout, path, file, cancelled)
+        .map_err(|error| error.to_string())?;
+    Ok((
+        preset,
+        path.file_name().unwrap().to_string_lossy().into_owned(),
+    ))
 }
 
 fn prepare(
@@ -282,13 +361,19 @@ fn prepare(
         let root = source.parent().ok_or("Invalid instrument path")?;
         // Only files explicitly selected alongside the SFZ may satisfy references.
         let mut dependencies = std::collections::BTreeMap::new();
+        let mut unique_names = std::collections::BTreeMap::new();
         for path in paths.iter().filter(|p| *p != source) {
             let name = path
                 .strip_prefix(root)
                 .ok()
                 .and_then(|p| p.to_str())
                 .ok_or("Choose the SFZ and its dependencies from the same folder.")?;
-            dependencies.insert(name.replace(std::path::MAIN_SEPARATOR, "/"), path);
+            let name = name.replace(std::path::MAIN_SEPARATOR, "/");
+            unique_names
+                .entry(name.to_lowercase())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(path));
+            dependencies.insert(name, path);
         }
         let mut bytes = file.metadata().map_err(|e| e.to_string())?.len();
         let mut opened = std::collections::BTreeSet::new();
@@ -296,11 +381,15 @@ fn prepare(
             &options,
             file,
             |name| {
-                let Some(path) = dependencies.get(name) else {
+                let Some(path) = dependencies
+                    .get(name)
+                    .copied()
+                    .or_else(|| unique_names.get(&name.to_lowercase()).copied().flatten())
+                else {
                     return Ok(None);
                 };
                 let file = open(path)?;
-                if opened.insert(*path) {
+                if opened.insert(path) {
                     progress(opened.len(), bytes);
                     bytes = bytes.saturating_add(file.metadata()?.len());
                 }
@@ -375,6 +464,40 @@ mod tests {
     use crate::devices_editor::tests::{test_context, text_position};
     use egui::{Event, Modifiers, RawInput};
 
+    impl Import {
+        pub(in crate::devices_editor::mosaic) fn select_for_test(&mut self, paths: Vec<PathBuf>) {
+            let Phase::Choosing(dialog) = &mut self.phase else {
+                panic!("expected a file chooser")
+            };
+            *dialog = Box::pin(async move { Some(paths) });
+        }
+    }
+
+    #[test]
+    fn moved_sfz_matches_only_unambiguous_selected_sample_paths() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layers = dir.path().join("layers");
+        fs::create_dir(&layers).unwrap();
+        let sfz = dir.path().join("Moved.sfz");
+        fs::write(&sfz, r"<region> sample=Layers\TONE.WAV key=60").unwrap();
+        let wav = layers.join("tone.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 128],
+        }
+        .write_wav(&wav)
+        .unwrap();
+        let import = |paths: &[PathBuf]| prepare(paths, || false, |_, _| {});
+        assert!(import(std::slice::from_ref(&sfz)).is_err());
+        import(&[sfz.clone(), wav.clone()]).unwrap();
+        let other = layers.join("Tone.wav");
+        assert!(import(&[sfz.clone(), wav.clone(), other.clone()]).is_err());
+        fs::write(&sfz, "<region> sample=layers/tone.wav key=60").unwrap();
+        import(&[sfz, wav, other]).unwrap();
+    }
+
     #[test]
     fn pending_file_dialog_and_in_flight_read_can_be_cancelled_without_an_edit() {
         let session = ProjectSession::new(
@@ -398,7 +521,8 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.set_width(228.);
-                        show(ui, active, key, &mut commands);
+                        let layout = Arc::new(session.mosaic_layout(track).unwrap());
+                        show(ui, active, key, &layout, &mut commands);
                     });
                 },
             );
@@ -413,6 +537,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         active = Some(Import {
             key,
+            relink: None,
             phase: Phase::Reading(Job {
                 cancel: cancel.clone(),
                 updates,
