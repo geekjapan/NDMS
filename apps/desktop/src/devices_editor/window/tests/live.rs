@@ -12,6 +12,7 @@ use crate::{
     devices_editor::{
         DeviceEditor, EffectRequest, EffectTarget,
         effect_panel::has_panel,
+        pendulum,
         tests::{find_text_position, test_context, text_position},
     },
     playback::DeviceMeters,
@@ -381,6 +382,65 @@ fn rhythm_voice_windows_show_and_reset_their_own_insert() {
     assert!(bench.click("Reset peaks").is_empty());
     bench.play(8);
     assert!(held(&bench) < before - 3.0, "{before} {}", held(&bench));
+}
+
+#[test]
+fn a_bypassed_rack_or_effect_shows_no_live_values() {
+    let window = |bypassed: Option<usize>, meters: bool| {
+        let song = effect_rack(14, &[], [0.0, 0.0]);
+        let mut document = song.document().clone();
+        if let Some(chain) = bypassed {
+            let track = song.track_id(0).unwrap();
+            let rack = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+            let mut state = song.rack_state(rack).unwrap();
+            state.chains[chain].effects[1].bypassed = true;
+            let (next, saved) = document
+                .with_plugin_state(&state.encode().unwrap())
+                .unwrap();
+            let mut manifest = next.manifest().clone();
+            manifest["tracks"][0]["devices"][0]["state"] = json!(saved);
+            document = next.with_manifest(manifest).unwrap();
+        }
+        let mut bench = Bench::open(ProjectSession::new(document), DeviceKind::Audio, FIRST);
+        if !meters {
+            bench.editor.device_meters = None;
+        }
+        bench.play(9_600);
+        bench.picture()
+    };
+    assert_ne!(window(None, true), window(None, false));
+    assert_eq!(window(Some(0), true), window(Some(0), false));
+    assert_eq!(window(Some(1), true), window(None, true));
+}
+
+#[test]
+fn pendulum_reset_reaches_only_its_own_chain() {
+    let scopes = |nested: bool, reset: bool| {
+        let mut bench = instrument_window(pendulum::KIND, nested, Some(48));
+        if reset {
+            assert!(bench.click("Reset phase").is_empty());
+        }
+        bench.play(64);
+        let address = if nested {
+            ndms_engine::RackAddress::Drum(0)
+        } else {
+            ndms_engine::RackAddress::Instrument
+        };
+        let meters = bench.editor.device_meters.as_ref().unwrap();
+        let track = bench.session.track_id(0).unwrap();
+        let rack = meters.rack(&bench.session, track, address).unwrap();
+        [0, 1].map(|chain| {
+            let mut scope = [0.0; ndms_instruments::PENDULUM_SCOPE_VALUES];
+            let count = rack.instrument_scope(chain, &mut scope);
+            assert!(ndms_instruments::PendulumSnapshot::read(&scope[..count]).is_some());
+            scope
+        })
+    };
+    for nested in [false, true] {
+        let ([own, other], [reset, untouched]) = (scopes(nested, false), scopes(nested, true));
+        assert_ne!(own, reset, "nested {nested}");
+        assert_eq!(other, untouched, "nested {nested}");
+    }
 }
 
 /// A low-pass that the envelope opens, for the Sampler and the Mosaic.
