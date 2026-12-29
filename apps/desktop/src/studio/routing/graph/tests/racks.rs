@@ -178,3 +178,70 @@ fn f0317_nested_drums_keep_their_layout_without_changing_track_cards_or_rack_dat
     );
     assert!(!session.is_dirty());
 }
+
+#[test]
+fn f0317_master_rack_is_independent_and_nested_detector_follows_its_child() {
+    let mut rack = two_chains(RackKind::Audio);
+    rack.chains[0].effects.push(Child {
+        kind: 1,
+        ..Default::default()
+    });
+    let doc = fixture(&rack);
+    let mut manifest = doc.manifest().clone();
+    let detector = json!([{"host":0,"chain":0,"slot":0,"source":1}]);
+    manifest["tracks"][0]["nestedSidechains"] = detector.clone();
+    manifest["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":0,"name":"Key"}));
+    manifest["master"] = json!({"devices":[manifest["tracks"][0]["devices"][0],{"builtinKind":4}],"nestedSidechains":detector});
+    let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let edges = routes(&session);
+    for (from, to) in [
+        ("1/-1/-1/5/-1", "0/0/0/1/0"),
+        ("1/-1/-1/5/-1", "master/0/0/1/0"),
+        ("master/-1/-1/1/0", "master/0/1/3/-1"),
+        (
+            "master/0/1/3/-1:out",
+            "master/-1/-1/6/0:rack-output:AudioEffect",
+        ),
+        (
+            "master/-1/-1/6/0:rack-output:AudioEffect",
+            "master/-1/-1/1/1",
+        ),
+    ] {
+        assert!(edges.contains(&(from.into(), to.into())), "{from} -> {to}");
+    }
+}
+
+#[test]
+fn f0317_empty_bypassed_rack_and_unreadable_state_keep_the_audio_path() {
+    let doc = fixture(&RackState::empty(RackKind::Audio));
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"][0]["bypassed"] = json!(true);
+    manifest["tracks"][0]["devices"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"builtinKind":5,"state":"missing.bin"}));
+    let session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let graph = Graph::read(&session, &super::super::super::strips(&session));
+    let by_key = |key: &str| graph.nodes.iter().find(|n| n.key == key).unwrap();
+    let input = by_key("0/-1/-1/1/0");
+    let output = by_key("0/-1/-1/6/0:rack-output:AudioEffect");
+    let missing = by_key("0/-1/-1/1/1");
+    assert_eq!(graph.rack_details[&missing.id], "Rack unavailable");
+    assert_eq!(
+        graph
+            .wires
+            .iter()
+            .filter(|w| w.from.0 == input.id && w.to.0 == output.id)
+            .count(),
+        2
+    );
+    assert!(
+        graph
+            .wires
+            .iter()
+            .any(|w| w.from.0 == output.id && w.to.0 == missing.id)
+    );
+}
