@@ -119,9 +119,8 @@ pub(super) struct Wave<'a> {
     pub(super) bounds: Bounds,
     pub(super) looping: bool,
     pub(super) crossfade: f64,
-    pub(super) cuts: &'a [i64],
+    pub(super) slices: Option<&'a super::SamplerProgram>,
     pub(super) warps: Option<&'a [[f64; 2]]>,
-    pub(super) sliced: bool,
     pub(super) playhead: Option<f32>,
 }
 
@@ -137,6 +136,7 @@ pub(super) enum Change {
 
 pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> {
     let n = wave.sample.frames();
+    let cuts = wave.slices.map_or(&[][..], |program| program.cuts());
     let warps = wave.warps.unwrap_or_default();
     let id = ui.id().with("sampler-wave");
     let (rect, response) = ui.allocate_exact_size(
@@ -237,6 +237,15 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
         }
     }
+    let zoom_label = (view.span < 0.999 && rect.width() > 120.).then(|| {
+        let x = if wave.slices.is_some() {
+            rect.right() - 34.
+        } else {
+            rect.center().x
+        };
+        Rect::from_center_size(egui::pos2(x, rect.bottom() - 16.), egui::vec2(66., 12.))
+    });
+    let over_reset = |pos| zoom_label.is_some_and(|label| label.contains(pos));
     let x = |frame: f64| {
         rect.left() + ((frame / n as f64 - view.start) / view.span) as f32 * rect.width()
     };
@@ -245,8 +254,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             as usize
     };
     let closest_cut = |px: f32| {
-        wave.cuts
-            .iter()
+        cuts.iter()
             .enumerate()
             .filter_map(|(i, cut)| {
                 let frame = cut.unsigned_abs() as usize;
@@ -285,9 +293,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some(cut) = closest_cut(pos.x)
-            && edge.is_none_or(|(_, distance)| {
-                (x(wave.cuts[cut].abs() as f64) - pos.x).abs() < distance
-            })
+            && edge.is_none_or(|(_, distance)| (x(cuts[cut].abs() as f64) - pos.x).abs() < distance)
         {
             return Some(Marker::Cut(cut));
         }
@@ -300,6 +306,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
     if response.drag_started_by(PointerButton::Primary)
         && bar_drag.is_none()
         && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        && !over_reset(origin)
         && let Some(marker) = marker_at(origin)
     {
         drag = Some(Drag {
@@ -351,6 +358,8 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             edit = closest_cut(pos.x)
                 .map(|index| Change::Cut { index, frame: None })
                 .or_else(|| closest_warp(pos.x).map(Change::RemoveWarp));
+        } else if response.clicked_by(PointerButton::Primary) && over_reset(pos) {
+            reset_view = true;
         } else if response.clicked_by(PointerButton::Primary) {
             let double = waveform_double_click(ui, id, stamp, pos);
             let reset = double || ui.input(|i| i.modifiers.alt);
@@ -362,9 +371,9 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
                 }
                 Some(Marker::Cut(index)) if double => Some(Change::Cut { index, frame: None }),
                 Some(Marker::Warp(index)) if reset => Some(Change::RemoveWarp(index)),
-                None if double && wave.sliced => Some(Change::InsertCut(frame)),
+                None if double && wave.slices.is_some() => Some(Change::InsertCut(frame)),
                 None if double && wave.warps.is_some() && n > 1 => Some(Change::InsertWarp(frame)),
-                None if wave.sliced => Some(Change::Audition(frame)),
+                None if wave.slices.is_some() => Some(Change::Audition(frame)),
                 None if double => {
                     reset_view = true;
                     None
@@ -413,12 +422,14 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
     for column in 0..columns {
         let left = rect.left() + rect.width() * column as f32 / columns as f32;
         let right = rect.left() + rect.width() * (column + 1) as f32 / columns as f32;
-        let [low, high] = wave.sample.peaks(frame_at(left), frame_at(right));
+        let start = frame_at(left);
+        let [low, high] = wave.sample.peaks(start, frame_at(right));
+        let active = (display.0[0]..display.0[1]).contains(&start);
         let height = rect.height() * 0.39;
         painter.vline(
             left,
             y - high.clamp(-1.0, 1.0) * height..=y - low.clamp(-1.0, 1.0) * height,
-            Stroke::new(1.0, INK.gamma_multiply(0.65)),
+            Stroke::new(1.0, INK.gamma_multiply(if active { 0.65 } else { 0.25 })),
         );
     }
     for (i, &frame) in display
@@ -433,6 +444,9 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         }
         let color = if i < 2 { INK } else { AMBER };
         painter.vline(px, rect.y_range(), Stroke::new(1.2, color));
+        if wave.slices.is_some() {
+            continue;
+        }
         let (py, align) = if i < 2 {
             (
                 rect.top() + 3.0,
@@ -460,18 +474,90 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             color,
         );
     }
-    for (index, cut) in wave.cuts.iter().enumerate() {
+    let hover = response
+        .hover_pos()
+        .filter(|&pos| !over_bar && !over_reset(pos));
+    let hot_cut = hover.and_then(|pos| closest_cut(pos.x));
+    for (index, cut) in cuts.iter().enumerate() {
+        if cut.unsigned_abs() <= display.0[0] as u64 || cut.unsigned_abs() >= display.0[1] as u64 {
+            continue;
+        }
         let frame = drag
             .filter(|drag| matches!(drag.marker, Marker::Cut(i) if i == index))
             .map_or(cut.abs() as f64, |drag| drag.frame as f64);
         let px = x(frame);
+        let hot = hot_cut == Some(index)
+            || drag.is_some_and(|d| matches!(d.marker, Marker::Cut(i) if i == index));
+        let color = if hot {
+            AMBER
+        } else if *cut > 0 {
+            INK
+        } else {
+            MUTED
+        };
         painter.vline(
             px,
-            rect.top() + 20.0..=rect.bottom(),
-            Stroke::new(1.0, AMBER),
+            rect.y_range(),
+            Stroke::new(if hot { 1.8 } else { 1. }, color),
+        );
+        painter.rect_filled(
+            Rect::from_center_size(egui::pos2(px, rect.top() + 6.), egui::vec2(7., 9.)),
+            1.5,
+            color,
         );
     }
-    for (index, &[frame, _]) in warps.iter().enumerate() {
+    if let Some(program) = wave.slices {
+        let mut info = None;
+        let mut count = 0;
+        let mut last = 0;
+        for (note, region) in program.slice_regions(display.0[0]..display.0[1]) {
+            count += 1;
+            last = usize::from(note);
+            let left = x(region.start as f64).max(rect.left());
+            let right = x(region.end as f64).min(rect.right());
+            let active = hover.is_some_and(|pos| region.contains(&frame_at(pos.x)));
+            let name = super::note_name(last);
+            if active {
+                info = Some(format!(
+                    "{name} · {:.3}–{:.3} s",
+                    region.start as f64 / wave.sample.rate(),
+                    region.end as f64 / wave.sample.rate()
+                ));
+            }
+            if right - left >= 22. {
+                painter.text(
+                    egui::pos2(left + 5., rect.top() + 2.),
+                    Align2::LEFT_TOP,
+                    name,
+                    FontId::monospace(8.),
+                    if active { AMBER } else { INK },
+                );
+            }
+        }
+        let info = info.unwrap_or_else(|| {
+            format!(
+                "{count} · {}–{}",
+                super::note_name(last + 1 - count),
+                super::note_name(last)
+            )
+        });
+        let bottom = if zoom_label.is_some() && rect.width() < 188. {
+            24.
+        } else if view.span < 0.999 {
+            11.
+        } else {
+            2.
+        };
+        painter.text(
+            rect.left_bottom() + egui::vec2(4., -bottom),
+            Align2::LEFT_BOTTOM,
+            info,
+            FontId::monospace(9.),
+            INK,
+        );
+    }
+    let hot_warp = hover.and_then(|pos| closest_warp(pos.x));
+    for (index, &[frame, beat]) in warps.iter().enumerate() {
         let frame = drag
             .filter(|drag| matches!(drag.marker, Marker::Warp(i) if i == index))
             .map_or(frame, |drag| drag.frame as f64);
@@ -482,6 +568,25 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
             Stroke::new(1.0, SOLO),
         );
         painter.circle_filled(egui::pos2(px, rect.top() + 16.), 3.0, SOLO);
+        if (rect.left()..=rect.right()).contains(&px)
+            && (index % 2 == 0
+                || hot_warp == Some(index)
+                || drag.is_some_and(|d| matches!(d.marker, Marker::Warp(i) if i == index)))
+        {
+            let label = format!("{:.1}", beat + 1.);
+            let align = if px > rect.center().x {
+                Align2::RIGHT_TOP
+            } else {
+                Align2::LEFT_TOP
+            };
+            painter.text(
+                egui::pos2(px, rect.top() + 20.),
+                align,
+                label.trim_end_matches(".0"),
+                FontId::monospace(9.),
+                SOLO,
+            );
+        }
     }
     if let Some(position) = wave
         .playhead
@@ -494,6 +599,16 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         );
     }
 
+    if let Some(label) = zoom_label {
+        painter.rect_filled(label, 2., WELL);
+        painter.text(
+            label.center(),
+            Align2::CENTER_CENTER,
+            format!("{:.1}× · Fit", view.span.recip()),
+            FontId::monospace(9.),
+            AMBER,
+        );
+    }
     if view.span < 0.999 && rect.width() > 40. {
         let ink = if over_bar || bar_drag.is_some() {
             AMBER

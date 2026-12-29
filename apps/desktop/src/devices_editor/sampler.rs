@@ -587,7 +587,7 @@ fn sample_page(
     let looping = !program.sliced && !warped && controls.value(7) >= 0.25;
     if let Some(change) = wave::show(
         ui,
-        chain.session.stamp(),
+        stamp,
         Wave {
             sample,
             bounds,
@@ -597,8 +597,7 @@ fn sample_page(
             } else {
                 0.0
             },
-            sliced: program.sliced,
-            cuts: if program.sliced { program.cuts() } else { &[] },
+            slices: program.sliced.then_some(program),
             warps: warped.then_some(program.warp_markers()),
             playhead: target.position(),
         },
