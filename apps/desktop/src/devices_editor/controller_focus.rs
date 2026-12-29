@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Device focus order adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_session::{DeviceKind, ProjectSession, TrackId};
+use ndms_session::{DeviceKind, ProjectSession, RackHostedAddress, TrackId};
 use serde_json::{Value, json};
 
 use crate::midi_monitor::{DeviceKnob, hosted};
 use crate::settings::Language;
 
 use super::{
-    Card, DeviceEditor, builtin_kind, card_name, parameters, rack_kind, registered_slug,
-    stage_values,
+    Card, DeviceEditor, RackChild, builtin_kind, card_name, parameters, rack_kind,
+    racks::{self, RackPlace},
+    registered_slug, stage_values,
 };
 
 impl DeviceEditor {
@@ -25,25 +26,38 @@ impl DeviceEditor {
             return Value::Null;
         };
         let cards = cards(session, track, index);
-        if cards.is_empty() {
+        let Some(mut focus) = self.focus(session, &cards) else {
             return Value::Null;
-        }
-        let current = focused(&cards, self.selected);
-        let selected = direction.map_or(current, |direction| {
-            current
-                .saturating_add_signed(isize::from(direction))
-                .min(cards.len() - 1)
-        });
-        let card = cards[selected];
-        if direction.is_some() {
-            self.select_one(Some(card.id));
-        }
-        let (section, prefix, index) = match card.stage {
-            DeviceKind::Midi => ("midi", "builtin:midi:", json!(card.slot)),
-            DeviceKind::Instrument => ("instrument", "builtin:inst:", json!(-1)),
-            DeviceKind::Audio => ("audio", "builtin:fx:", json!(card.slot)),
         };
-        let (device, type_key) = if let Some(rack) = rack_kind(card) {
+        if let Some(direction) = direction {
+            // A rack is one device to the buttons that step through the chain.
+            let at = focus
+                .at
+                .saturating_add_signed(isize::from(direction))
+                .min(cards.len() - 1);
+            self.select_one(Some(cards[at].id));
+            focus = Focus::card(at);
+        }
+        let card = cards[focus.at];
+        let (section, index) = match card.stage {
+            DeviceKind::Midi => ("midi", json!(card.slot)),
+            DeviceKind::Instrument => ("instrument", json!(-1)),
+            DeviceKind::Audio => ("audio", json!(card.slot)),
+        };
+        let prefix = |stage| match stage {
+            DeviceKind::Midi => "builtin:midi:",
+            DeviceKind::Instrument => "builtin:inst:",
+            DeviceKind::Audio => "builtin:fx:",
+        };
+        let (device, type_key) = if let Some((address, child)) = &focus.child {
+            let key = if child.plugin_id.is_empty() {
+                let slug = registered_slug(address.stage, child.kind).unwrap_or("unknown");
+                format!("{}{slug}", prefix(address.stage))
+            } else {
+                format!("plugin:{}", child.plugin_id)
+            };
+            (self.child_title(address.stage, child), key)
+        } else if let Some(rack) = rack_kind(card) {
             let kind = match rack {
                 ndms_racks::RackKind::Audio => "audio",
                 ndms_racks::RackKind::Instrument => "inst",
@@ -54,16 +68,21 @@ impl DeviceEditor {
         } else if let Some(kind) = builtin_kind(card.stage, card.value)
             && let Some(slug) = registered_slug(card.stage, kind)
         {
-            (card_name(card), format!("{prefix}{slug}"))
+            (card_name(card), format!("{}{slug}", prefix(card.stage)))
+        } else if let Some(plugin) = card.value["pluginId"].as_str() {
+            (card_name(card), format!("plugin:{plugin}"))
         } else {
-            ("Device".into(), format!("{prefix}unknown"))
+            (card_name(card), format!("{}unknown", prefix(card.stage)))
         };
         let native = (card.stage == DeviceKind::Instrument).then(|| {
             ndms_instruments::read_parameter_values(session.document(), card.value)
                 .map_err(|error| error.to_string())
         });
-        let params =
-            parameters::parameters(card.stage, card.value, native.as_ref()).unwrap_or_default();
+        let params = if focus.child.is_some() {
+            Vec::new()
+        } else {
+            parameters::parameters(card.stage, card.value, native.as_ref()).unwrap_or_default()
+        };
         let knobs = (0..8)
             .map(|knob| {
                 let param = params.get(knob);
@@ -76,7 +95,9 @@ impl DeviceEditor {
             .collect::<Vec<_>>();
         json!({
             "track": track, "section": section, "index": index,
-            "rackChain": null, "rackSlot": null, "device": device, "typeKey": type_key,
+            "rackChain": focus.place.map(|(chain, _)| chain),
+            "rackSlot": focus.place.map(|(_, slot)| slot),
+            "device": device, "typeKey": type_key,
             "knobMode": "Device", "page": 0, "pageCount": usize::from(!params.is_empty()),
             "pageName": if params.is_empty() { "" } else { "Main" }, "params": knobs,
         })
@@ -105,9 +126,79 @@ impl DeviceEditor {
         track: TrackId,
     ) -> Option<(ndms_session::DeviceId, String)> {
         let cards = cards(session, track, session.track_index(track)?);
-        cards
-            .get(focused(&cards, self.selected))
-            .map(|card| (card.id, card_name(*card)))
+        let focus = self.focus(session, &cards)?;
+        let card = cards[focus.at];
+        let name = match &focus.child {
+            Some((address, child)) => self.child_title(address.stage, child),
+            None => card_name(card),
+        };
+        Some((card.id, name))
+    }
+
+    /// The device that the knobs are on. The selection inside a rack leads to the device in the
+    /// chain, as FocusedDevice.cs:282-330 and ControllerService.cs:391-412 resolve it.
+    fn focus(&self, session: &ProjectSession, cards: &[Card<'_>]) -> Option<Focus> {
+        let selected = Focus::card(focused(cards, self.selected));
+        let default = Focus::card(focused(cards, None));
+        let card = cards.get(selected.at)?;
+        let Some((_, place)) = self.racks.place.filter(|(rack, _)| *rack == card.id) else {
+            return Some(selected);
+        };
+        let Ok(state) = session.rack_state(card.id) else {
+            return Some(selected);
+        };
+        let place = match place {
+            // The chain keeps the selection of a device that is gone.
+            RackPlace::Device { chain, stage, slot }
+                if racks::child_at(&state, chain, stage, slot).is_none() =>
+            {
+                RackPlace::Chain(chain)
+            }
+            place => place,
+        };
+        let instrument = state.kind == ndms_racks::RackKind::Instrument;
+        let (chain, stage, slot, row) = match place {
+            // The rack's macros reach the MIDI effects in an Instrument Rack.
+            RackPlace::Device { chain, stage, slot } if instrument && stage == DeviceKind::Midi => {
+                return Some(Focus {
+                    place: Some((chain, slot as i64)),
+                    ..selected
+                });
+            }
+            RackPlace::Device { chain, stage, slot } => (chain, stage, slot, slot as i64),
+            RackPlace::Chain(chain) if instrument => (chain, DeviceKind::Instrument, 0, -1),
+            RackPlace::Chain(_) | RackPlace::Nothing => return Some(default),
+        };
+        let Some((_, child)) = racks::child_at(&state, chain, stage, slot) else {
+            return Some(default);
+        };
+        let address = RackChild {
+            rack: card.id,
+            chain,
+            stage,
+            slot,
+        };
+        Some(Focus {
+            at: selected.at,
+            place: Some((chain, row)),
+            child: Some((address, child.clone())),
+        })
+    }
+
+    fn child_title(&self, stage: DeviceKind, child: &ndms_racks::Child) -> String {
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if let Ok(plugin) = child.plugin_id.parse()
+            && let Some(name) = self.plugins.plugin_name(plugin)
+        {
+            return name.to_owned();
+        }
+        racks::child_name(child, stage)
     }
 
     pub(crate) fn hardware_knobs(
@@ -120,9 +211,14 @@ impl DeviceEditor {
             return Vec::new();
         };
         let cards = cards(session, track, index);
-        cards
-            .get(focused(&cards, self.selected))
-            .map_or_else(Vec::new, |card| card_knobs(session, *card, hosted))
+        let Some(focus) = self.focus(session, &cards) else {
+            return Vec::new();
+        };
+        let card = cards[focus.at];
+        match &focus.child {
+            Some((address, _)) => child_knobs(session, *address, hosted),
+            None => card_knobs(session, card, hosted),
+        }
     }
 
     /// The entry in a card's menu that edits what the knobs do on every device of its type.
@@ -155,6 +251,66 @@ impl DeviceEditor {
     }
 }
 
+struct Focus {
+    /// Its card in the track's chain.
+    at: usize,
+    /// The chain and the slot in its rack. The chain's instrument is slot -1.
+    place: Option<(usize, i64)>,
+    child: Option<(RackChild, ndms_racks::Child)>,
+}
+
+impl Focus {
+    fn card(at: usize) -> Self {
+        Self {
+            at,
+            place: None,
+            child: None,
+        }
+    }
+}
+
+/// Every control of one device in a rack, in the order of its card.
+fn child_knobs(
+    session: &ProjectSession,
+    address: RackChild,
+    hosted: Option<&hosted::Surface<'_>>,
+) -> Vec<DeviceKnob> {
+    let slot = (address.stage != DeviceKind::Instrument).then_some(address.slot);
+    let leaf = session.rack_hosted_id(
+        address.rack,
+        RackHostedAddress {
+            drum: None,
+            chain: address.chain,
+            slot,
+        },
+    );
+    if let Some(surface) = hosted.filter(|surface| Some(surface.device.id) == leaf) {
+        return hosted_knobs(surface);
+    }
+    let Ok(state) = session.rack_state(address.rack) else {
+        return Vec::new();
+    };
+    racks::child_controls(session.document(), &state, address)
+}
+
+fn hosted_knobs(surface: &hosted::Surface<'_>) -> Vec<DeviceKnob> {
+    let parameters = surface.info.parameters.iter();
+    parameters
+        .filter_map(|parameter| {
+            let address = hosted::Address {
+                device: surface.device,
+                parameter: parameter.id,
+            };
+            let parameter = surface.parameter(address)?;
+            Some(DeviceKnob::Hosted {
+                address,
+                name: parameter.name.clone(),
+                value: surface.normalized(parameter)?,
+            })
+        })
+        .collect()
+}
+
 /// Every control of one device, in the order of its card.
 fn card_knobs(
     session: &ProjectSession,
@@ -162,23 +318,7 @@ fn card_knobs(
     hosted: Option<&hosted::Surface<'_>>,
 ) -> Vec<DeviceKnob> {
     if let Some(surface) = hosted.filter(|surface| surface.device.id == card.id) {
-        return surface
-            .info
-            .parameters
-            .iter()
-            .filter_map(|parameter| {
-                let address = hosted::Address {
-                    device: surface.device,
-                    parameter: parameter.id,
-                };
-                let parameter = surface.parameter(address)?;
-                Some(DeviceKnob::Hosted {
-                    address,
-                    name: parameter.name.clone(),
-                    value: surface.normalized(parameter)?,
-                })
-            })
-            .collect();
+        return hosted_knobs(surface);
     }
     if rack_kind(card).is_some() {
         let Ok(state) = session.rack_state(card.id) else {

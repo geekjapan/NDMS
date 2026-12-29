@@ -80,6 +80,7 @@ mod xl;
 use compare::Compare;
 pub(crate) use compare::CompareEdit;
 use parameters::{AutomationEditor, parameter_groups, parameters};
+pub(crate) use racks::RackChild;
 use racks::{RackInspector, rack_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1846,7 +1847,8 @@ impl DeviceEditor {
             } else {
                 Vec::new()
             };
-            if let Some(open) = self.racks.show(
+            let place = self.racks.place;
+            let open = self.racks.show(
                 ui,
                 chain,
                 card,
@@ -1866,7 +1868,13 @@ impl DeviceEditor {
                     ))]
                     hosted: Some(&mut self.plugins),
                 },
-            ) {
+            );
+            if in_window {
+                self.racks.place = place;
+            } else if self.racks.place != place {
+                self.select_in_rack(card.id, self.racks.place);
+            }
+            if let Some(open) = open {
                 self.open_child(ui.ctx(), card, chain, open);
             }
             return;
