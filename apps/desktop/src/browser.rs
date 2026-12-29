@@ -5768,11 +5768,17 @@ mod tests {
             click_label(&ctx, &mut desktop, "Audition preset");
             let session = &mut desktop.workspace.as_mut().unwrap().session;
             let mut block = None;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while block.is_none() {
+            // Look once while the worker still renders, then once more when it is done.
+            for wait in [false, true] {
+                if block.is_some() {
+                    break;
+                }
                 let changed = desktop
                     .browser
                     .pump_with_audition(&ctx, session, Some(track), 0.0, |audition, _| {
+                        if wait {
+                            audition.wait_until_prepared();
+                        }
                         block = audition.render_prepared()?;
                         Ok(block.is_none())
                     })
@@ -5782,12 +5788,11 @@ mod tests {
                 assert_eq!(*session.document().manifest(), expected);
                 assert!(!session.is_dirty());
                 assert!(session.can_undo() && session.can_redo());
-                assert!(
-                    Instant::now() < deadline,
-                    "preset \"{label}\" did not reach the synthetic endpoint"
-                );
-                std::thread::sleep(Duration::from_millis(1));
             }
+            assert!(
+                block.is_some(),
+                "preset \"{label}\" did not reach the synthetic endpoint"
+            );
             let pcm = block.unwrap();
             assert!(pcm.frames.iter().flatten().all(|sample| sample.is_finite()));
             assert!(
