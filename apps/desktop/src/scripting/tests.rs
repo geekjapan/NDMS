@@ -923,6 +923,7 @@ fn closing_scripts_dock_stops_watch_and_reopening_leaves_it_stopped() {
 
 #[cfg(target_os = "macos")]
 mod destroy_confirmation;
+mod filled_editor;
 
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]

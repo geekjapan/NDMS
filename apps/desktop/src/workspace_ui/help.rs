@@ -212,6 +212,7 @@ pub(super) fn version_button(
             format!("{tooltip} · {caption}"),
         )
     });
+    crate::connections::assistant_manual::outline(ui, &response, "ui:status.version");
     open_notes(ui, response, actions);
 }
 

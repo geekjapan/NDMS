@@ -200,3 +200,83 @@ fn remapped_session_steps_use_primary_and_alternative_and_yield_to_palette_and_i
             .is_empty()
     );
 }
+
+#[test]
+fn f2154_session_launch_and_rename_follow_selection_and_ignore_ime_and_old_keys() {
+    let ctx = Context::default();
+    let mut app = grid(&ctx);
+    app.settings.current=serde_json::from_value(json!({
+        "shortcuts":{"session.launchSelection":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F6)},
+        "alternate_shortcuts":{"session.rename":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F7)}
+    })).unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.studio.set_session_selection(session, Scene(1));
+    assert!(matches!(
+        &frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).1[..],
+        [Action::Stop]
+    ));
+    app.ime_active = true;
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::F6, Modifiers::NONE)])
+            .1
+            .is_empty()
+    );
+    app.ime_active = false;
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::F6, Modifiers::NONE)]);
+    assert!(matches!(
+        &actions[..],
+        [Action::Studio(crate::studio::StudioPlayback::LaunchScene(
+            1
+        ))]
+    ));
+    let (_, actions) = frame(&mut app, &ctx, vec![key(Key::F7, Modifiers::NONE)]);
+    for action in actions {
+        app.dispatch(action, &ctx);
+    }
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    node(&nodes, "Scene name");
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2154_session_selection_yields_to_focus_outside_the_grid() {
+    let ctx = Context::default();
+    let mut app = grid(&ctx);
+    app.settings.current = serde_json::from_value(json!({
+        "shortcuts":{"session.launchSelection":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F6),
+                     "session.rename":egui::KeyboardShortcut::new(Modifiers::NONE,Key::F7)}
+    }))
+    .unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.studio.set_session_selection(session, Scene(1));
+    let (nodes, _) = frame(&mut app, &ctx, vec![]);
+    let focus = |label: &str| {
+        let target = nodes
+            .iter()
+            .find(|(_, node)| node.label().or(node.value()) == Some(label))
+            .unwrap()
+            .0;
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Focus,
+            target,
+            data: None,
+        })
+    };
+    frame(&mut app, &ctx, vec![focus("Arrangement")]);
+    assert!(ctx.memory(|m| m.focused().is_some()));
+    for k in [Key::F6, Key::F7] {
+        assert!(
+            frame(&mut app, &ctx, vec![key(k, Modifiers::NONE)])
+                .1
+                .is_empty()
+        );
+        assert!(!app.studio.editing_selection());
+    }
+    frame(&mut app, &ctx, vec![focus("Edit scene 2")]);
+    assert!(matches!(
+        &frame(&mut app, &ctx, vec![key(Key::F6, Modifiers::NONE)]).1[..],
+        [Action::Studio(crate::studio::StudioPlayback::LaunchScene(
+            1
+        ))]
+    ));
+}

@@ -651,6 +651,38 @@ fn tool_transcript_fades_in_rotates_and_stops_after_completion() {
     )));
 }
 
+#[test]
+fn f2024_search_history_keeps_three_citations_per_question_and_saves_only_on_request() {
+    let scratch = tempfile::tempdir().unwrap();
+    let doc = project(scratch.path(), "Search");
+    let session = ProjectSession::new(doc.clone());
+    let mut panel = AssistantPanel::new(Some(scratch.path()));
+    panel.project_opened(&doc);
+    let mut view = View::new();
+    view.frame(&mut panel, &session);
+    for query in ["tempo metronome", "write a few notes"] {
+        panel.search = query.into();
+        assert!(!panel.dispatch(super::super::AssistantAction::Search, None, false));
+        let hits = panel.search_results.as_ref().unwrap();
+        assert!(!hits.is_empty());
+        let turn = panel.history.draft.turns.last().unwrap();
+        assert_eq!(turn.question, query);
+        for hit in hits.iter().take(3) {
+            assert!(turn.answer.contains(hit.title));
+        }
+    }
+    assert_eq!(panel.history.draft.turns.len(), 2);
+    assert!(!panel.history.file_for(&doc).unwrap().exists());
+    view.click(&mut panel, &session, "Save chat");
+    view.click(&mut panel, &session, "New chat");
+    assert!(panel.search_results.is_none() && panel.search.is_empty());
+    let mut reopened = AssistantPanel::new(Some(scratch.path()));
+    reopened.project_opened(&doc);
+    assert_eq!(reopened.history.draft.turns.len(), 2);
+    assert_eq!(reopened.history.draft.turns[0].question, "tempo metronome");
+    assert!(!session.can_undo());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_finished_chat_save_releases_the_folder_while_another_process_inherits_it() {

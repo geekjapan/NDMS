@@ -944,10 +944,11 @@ impl McpServer {
         + 'static,
     ) {
         let mut state = self.catalogs.lock().expect("MCP catalog lock");
-        if state.diagnostics.is_some_and(|view| view.stamp == stamp) {
+        if let Some(view) = state.diagnostics.filter(|view| view.stamp == stamp) {
             state.host.instruments = Some(crate::host_request::InstrumentView {
                 stamp,
                 playing,
+                sample_rate: view.sample_rate,
                 read: Arc::new(read),
             });
         }

@@ -6,32 +6,25 @@ use ndms_instruments::{Instrument, PENDULUM_SCOPE_VALUES};
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, TrackId};
 
+fn waltz() -> ProjectDocument {
+    ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,
+            "transport":{"timeSigNumerator":3,"timeSigDenominator":4}}))
+        .unwrap()
+}
+
 #[test]
 fn f2204_pendulum_reads_reverse_motion_then_the_previous_bar_from_the_instrument() {
     use ndms_engine::{LiveMidiKind, MidiWireEvent};
-    use ndms_transport::MeterMarker;
     let params = instrument_raw(8, &[]).unwrap();
-    let mut synth = Instrument::prepare(
-        &ndms_project::ProjectDocument::new(),
-        &json!({"type":1,"instrument":{"kind":8}}),
-        48000,
-    )
-    .unwrap();
+    let mut synth =
+        Instrument::prepare(&waltz(), &json!({"type":1,"instrument":{"kind":8}}), 48000).unwrap();
     let scope = synth.observe_synth_scope().unwrap();
-    let meter = MeterMap::new(&[MeterMarker::new(0, 3, 4)]).unwrap();
-    let read = |synth: &Instrument| {
+    let read = || {
         let mut data = [0.; PENDULUM_SCOPE_VALUES];
         let n = scope.read(&mut data);
         let snapshot = PendulumSnapshot::read(&data[..n]).unwrap();
-        readouts(
-            &params,
-            Some(Live {
-                snapshot: &snapshot,
-                meter: &meter,
-                voices: synth.active_voices().unwrap(),
-                playing: true,
-            }),
-        )
+        readouts(&params, Some(&snapshot))
     };
     synth.set_transport(2.5, 12000., true);
     synth.set_automated_parameter(1, 0.25);
@@ -51,7 +44,7 @@ fn f2204_pendulum_reads_reverse_motion_then_the_previous_bar_from_the_instrument
             },
         }],
     );
-    let live = read(&synth);
+    let live = read();
     assert_eq!(live["live"], true);
     assert_eq!(live["transportRolling"], true);
     assert_eq!(live["lastNote"], "C#4");
@@ -72,7 +65,7 @@ fn f2204_pendulum_reads_reverse_motion_then_the_previous_bar_from_the_instrument
     synth.set_transport(3., 12000., true);
     synth.set_automated_parameter(1, 0.5);
     synth.process(&mut frames, &[]);
-    let still = read(&synth);
+    let still = read();
     assert_eq!(still["balls"][0]["direction"], "still");
     assert_eq!(still["balls"][0]["secondsToWall"], -1.);
     assert_eq!(still["balls"][0]["justFired"], false);
@@ -80,6 +73,90 @@ fn f2204_pendulum_reads_reverse_motion_then_the_previous_bar_from_the_instrument
         still["barNotes"],
         json!([{"step":10,"note":"C#4","bar":"last"}])
     );
+}
+
+#[test]
+fn f2204_pendulum_bar_follows_the_pinned_clock_through_loops_stops_and_sleep() {
+    use ndms_engine::{LiveMidiKind, MidiWireEvent};
+    let document = waltz();
+    let mut synth =
+        Instrument::prepare(&document, &json!({"type":1,"instrument":{"kind":8}}), 48000).unwrap();
+    let params = instrument_raw(8, &[]).unwrap();
+    for id in [9, 12] {
+        synth.set_automated_parameter(id, 0.1);
+    }
+    let scope = synth.observe_synth_scope().unwrap();
+    let chord = |on: bool| {
+        [60, 67].map(|pitch| MidiWireEvent {
+            track: 0,
+            role: 0,
+            frame_offset: 0,
+            channel: 0,
+            kind: if on {
+                LiveMidiKind::NoteOn {
+                    note_id: pitch.into(),
+                    pitch,
+                    velocity: 0.75,
+                }
+            } else {
+                LiveMidiKind::NoteOff {
+                    note_id: pitch.into(),
+                    pitch,
+                    velocity: 0,
+                }
+            },
+        })
+    };
+    // Every reading is Nota's own: PendulumSynth.cpp through ReadPendulum. A loop keeps the
+    // notes it will play over, a stop lets the clock run on, and sleep holds the last block.
+    let looped = "CGCGGCCGCGGC";
+    let filled = "CGCGGCGGCGGC";
+    for (beat, blocks, playing, events, position, voices, last, this, bar) in [
+        (
+            2.5,
+            160,
+            true,
+            &chord(true)[..],
+            0.199,
+            1,
+            "C4",
+            2,
+            "GCCGCGCGCGGC",
+        ),
+        (3., 60, true, &[], 0.512, 1, "C4", 12, looped),
+        (4.75, 10, false, &[], 0.597, 1, "G4", 12, filled),
+        (3.5, 40, true, &chord(false)[..], 0.482, 0, "G4", 12, filled),
+        (9., 60, true, &[], 0.482, 0, "G4", 12, filled),
+    ] {
+        for block in 0..blocks {
+            let moved = if playing {
+                f64::from(block) * 512. / 20_000.
+            } else {
+                0.
+            };
+            synth.set_transport(beat + moved, 20_000., playing);
+            synth.process(&mut [[0.; 2]; 512], if block == 0 { events } else { &[] });
+        }
+        let mut data = [0.; PENDULUM_SCOPE_VALUES];
+        let n = scope.read(&mut data);
+        let snapshot = PendulumSnapshot::read(&data[..n]).unwrap();
+        let live = readouts(&params, Some(&snapshot));
+        let at = format!("from beat {beat}");
+        assert_eq!(live["barPosition"], position, "{at}");
+        assert_eq!(live["stepsPerBar"], 12, "{at}");
+        assert_eq!(live["transportRolling"], playing, "{at}");
+        assert_eq!(live["activeVoices"], voices, "{at}");
+        assert_eq!(live["lastNote"], last, "{at}");
+        let notes: Vec<_> = bar
+            .chars()
+            .enumerate()
+            .map(|(step, note)| {
+                let age = if step < this { "this" } else { "last" };
+                json!({"step":step,"note":format!("{note}4"),"bar":age})
+            })
+            .collect();
+        assert_eq!(live["barNotes"], json!(notes), "{at}");
+    }
 }
 
 fn session() -> (ProjectSession, TrackId) {

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use ndms_instruments::{
-    PendulumSnapshot, PendulumWall,
+    PendulumBar, PendulumSnapshot, PendulumWall,
     units::{
         pendulum::{
             ATTACK, DECAY, DETUNE_CENTS, DIVISIONS, FREE_SECONDS, MOTIONS, NOTE_SECONDS,
@@ -12,7 +12,6 @@ use ndms_instruments::{
         selection,
     },
 };
-use ndms_transport::MeterMap;
 
 use super::{
     Value,
@@ -192,13 +191,6 @@ fn summary(get: impl Fn(&str) -> f64, count: usize) -> String {
     format!("{} → {}", parts.join(" · "), voice.join(" · "))
 }
 
-pub(super) struct Live<'a> {
-    pub snapshot: &'a PendulumSnapshot,
-    pub meter: &'a MeterMap,
-    pub voices: usize,
-    pub playing: bool,
-}
-
 fn pitch(note: Option<i16>) -> String {
     note.and_then(|n| u8::try_from(n).ok())
         .map_or_else(|| "—".into(), note_name)
@@ -223,54 +215,37 @@ fn ball(index: usize, snapshot: Option<&PendulumSnapshot>) -> Value {
         "justFired":ball.pitch.is_some_and(|n|n>=0)&&f64::from(snapshot.since_note[index])<0.16})
 }
 
-fn bar(live: Option<&Live<'_>>) -> (f64, usize, Vec<Value>) {
-    let Some(Live {
-        snapshot, meter, ..
-    }) = live
-    else {
-        let notes = (0..16)
+fn bar_notes(bar: Option<&PendulumBar>) -> Vec<Value> {
+    let Some(bar) = bar else {
+        return (0..16)
             .map(|step| json!({"step":step,"note":"C-1","bar":"this"}))
             .collect();
-        return (0., 16, notes);
     };
-    let bar = meter.bar_at_beat(snapshot.beat);
-    let start = meter.beat_at_bar(bar);
-    let previous = meter.beat_at_bar(bar.saturating_sub(1));
-    let width = meter.beat_at_bar(bar.saturating_add(1)) - start;
-    let count = (width * 4.).round().clamp(1., 32.) as usize;
-    let position = ((snapshot.beat - start) / width).clamp(0., 1.) as f32;
-    let notes = (0..count)
-        .filter_map(|step| {
-            let fraction = step as f64 / count as f64;
-            let note = |beat| snapshot.generated_at(beat).filter(|n| *n >= 0);
-            // A cell keeps last bar's pitch until the current bar overwrites it.
-            let (n, age) = if let Some(n) = note(start + width * fraction) {
-                (n, "this")
-            } else if bar > 0 {
-                (note(previous + (start - previous) * fraction)?, "last")
-            } else {
-                return None;
-            };
-            Some(json!({"step":step, "note":pitch(Some(n)), "bar":age}))
+    let notes = bar.steps.iter().take(bar.step_count).enumerate();
+    notes
+        .filter_map(|(step, note)| {
+            let (note, this) = note.filter(|(note, _)| *note >= 0)?;
+            let age = if this { "this" } else { "last" };
+            Some(json!({"step":step, "note":pitch(Some(note)), "bar":age}))
         })
-        .collect();
-    (rounded(position.into(), 1e3), count, notes)
+        .collect()
 }
 
-pub(super) fn readouts(parameters: &[Value], live: Option<Live<'_>>) -> Value {
+pub(super) fn readouts(parameters: &[Value], snapshot: Option<&PendulumSnapshot>) -> Value {
     let get = |id: &str| value(parameters, id);
     let count = ball_count(get("balls") as f32);
-    let snapshot = live.as_ref().map(|l| l.snapshot);
+    let bar = snapshot.and_then(|s| s.bar.as_ref());
     let held = snapshot.map_or(&[][..], |s| &s.held[..s.held_count]);
     let held: Vec<_> = held.iter().copied().map(note_name).collect();
     let balls: Vec<_> = (0..count).map(|i| ball(i, snapshot)).collect();
-    let (position, steps, notes) = bar(live.as_ref());
     json!({
-        "summary":summary(get,count), "guide":GUIDE, "activeVoices":live.as_ref().map_or(0,|l|l.voices),
-        "maxVoices":VOICES, "heldChord":held, "lastNote":pitch(snapshot.and_then(|s|s.last_pitch)),
-        "barPosition":position,"stepsPerBar":steps,"swingSeconds":snapshot.map_or(0.,|s|rounded(s.swing_seconds.into(),1e3)),
-        "transportRolling":live.as_ref().is_some_and(|l|l.playing), "live":live.is_some(),
-        "balls":balls,"barNotes":notes
+        "summary":summary(get,count), "guide":GUIDE, "activeVoices":bar.map_or(0,|b|b.voices),
+        "maxVoices":VOICES, "heldChord":held, "lastNote":pitch(bar.and_then(|b|b.last_pitch)),
+        "barPosition":bar.map_or(0.,|b|rounded(b.position.into(),1e3)),
+        "stepsPerBar":bar.map_or(16,|b|b.step_count),
+        "swingSeconds":snapshot.map_or(0.,|s|rounded(s.swing_seconds.into(),1e3)),
+        "transportRolling":bar.is_some_and(|b|b.playing), "live":snapshot.is_some(),
+        "balls":balls,"barNotes":bar_notes(bar)
     })
 }
 
