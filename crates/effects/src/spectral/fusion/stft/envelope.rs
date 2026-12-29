@@ -31,7 +31,7 @@ impl Path {
         }
 
         let win = 2 * bins;
-        let floor = rms.mul_add(1e-4, FLOOR);
+        let floor = rms.contract_add(1e-4, FLOOR);
         let cep_log = &mut self.cep_log[..=bins];
         let cep_work = &mut self.cep_work[..=bins];
         let cep_env = &mut self.cep_env[..=bins];
@@ -73,7 +73,7 @@ impl Path {
                     deficit = deficit.max(diff);
                 }
                 cep_work[k] = if diff > 0.0 {
-                    0.55_f32.mul_add(diff, cep_log[k])
+                    0.55_f32.contract_add(diff, cep_log[k])
                 } else {
                     cep_env[k]
                 };
@@ -116,8 +116,8 @@ impl Path {
         for k in 1..bins {
             let left = frame.bins[0][k];
             let right = frame.bins[1][k];
-            let power = left.re.mul_add(left.re, left.im * left.im)
-                + right.re.mul_add(right.re, right.im * right.im);
+            let power = left.re.contract_add(left.re, left.im * left.im)
+                + right.re.contract_add(right.re, right.im * right.im);
             let magnitude = power.sqrt();
             frame.mag[k] = magnitude;
             frame.energy += power;
@@ -128,13 +128,13 @@ impl Path {
             let cross = frame.bins[0][k] * frame.previous[0][k].conj()
                 + frame.bins[1][k] * frame.previous[1][k].conj();
             let offset = (cross * UNDO_HOP[k % 4]).arg() / FRAC_PI_2;
-            let mag_product = magnitude.mul_add(frame.prev_mag[k], FLOOR);
+            let mag_product = magnitude.contract_add(frame.prev_mag[k], FLOOR);
             let delta = offset - frame.prev_offset[k];
-            let coherence = (cross.norm() / mag_product) / (3.5 * delta).mul_add(delta, 1.0);
+            let coherence = (cross.norm() / mag_product) / (3.5 * delta).contract_add(delta, 1.0);
             frame.prev_offset[k] = offset;
             frame.inst_freq[k] = k as f32 + offset;
             let tone = ((coherence - 0.22) / 0.48).clamp(0.0, 1.0);
-            frame.tonality[k] = tone * tone * (-2.0_f32).mul_add(tone, 3.0);
+            frame.tonality[k] = tone * tone * (-2.0_f32).contract_add(tone, 3.0);
         }
         frame.l2_slope = l2_slope_sq.sqrt();
         let rms = (frame.energy / bins.max(1) as f32).sqrt();
@@ -341,14 +341,14 @@ fn apply_gamma_shape(bins: usize, frame: &mut Analysis, rms: f32, gamma: f32) {
         frame.gamma_env[..=bins].fill(0.0);
         return;
     }
-    let exp_g = 1.45_f32.mul_add(gamma.clamp(0.0, 1.0), 0.25);
+    let exp_g = 1.45_f32.contract_add(gamma.clamp(0.0, 1.0), 0.25);
     let inv_rms = (rms + FLOOR).recip();
     let log_rms = (rms + FLOOR).ln();
     for k in 0..=bins {
         let norm = frame.envelope[k] * inv_rms;
         let presence = smoothstep((norm - 0.0006) / 0.004);
         let log_norm = (frame.log_env[k] - log_rms).max(-9.21034);
-        let shaped = exp_g.mul_add(log_norm, log_rms).exp();
+        let shaped = exp_g.contract_add(log_norm, log_rms).exp();
         frame.gamma_env[k] = blend(frame.envelope[k], shaped, presence);
     }
 }

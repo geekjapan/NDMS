@@ -364,6 +364,41 @@ fn replacing_a_missing_rhythm_sample_keeps_voice_metadata_and_undo_restores_the_
     check(&ProjectDocument::open(&bundle).unwrap());
 }
 
+// Nota loads the rows in order: a pad outside the machine is ignored, an absent one is zero and the
+// last row for a pad wins (ProjectService.cs 1025, RhythmMachine.cpp 278).
+#[test]
+fn rhythm_rows_with_repeated_or_unknown_pads_stay_editable() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{
+            "kind":12,"voiceSamples":[
+                {"voice":2,"sample":"samples/first.wav","synth":true},
+                {"voice":99,"sample":"samples/other.wav"},
+                {"voice":2,"sample":"samples/last.wav"},
+                {"sample":"samples/kick.wav"}
+            ]
+        }}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let sources = session.rhythm_state(track).unwrap().sample_sources;
+    assert_eq!(
+        sources,
+        [true, false, true, false, false, false, false, false]
+    );
+    let edit = Command::EditRhythm {
+        track,
+        edit: RhythmEdit::SetVoiceSource {
+            voice: 2,
+            sample: false,
+        },
+    };
+    session.apply(session.stamp(), &[edit]).unwrap();
+    let rows = &session.document().manifest()["tracks"][0]["instrument"]["voiceSamples"];
+    assert_eq!(rows[0]["synth"], true);
+    assert_eq!(rows[2]["synth"], true);
+    assert!(!session.rhythm_state(track).unwrap().sample_sources[2]);
+}
+
 #[test]
 fn rhythm_save_keeps_blank_voice_rows_and_refuses_a_missing_asset() {
     for (sample, can_save) in [

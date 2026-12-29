@@ -205,11 +205,6 @@ impl Arrangement {
         let first = outline.position(track);
         let last = outline.position(target.track);
         let clip = &track.clips[index];
-        // Consecutive Shift clicks extend an existing multi-clip edit. A fresh
-        // rectangle after Select All or a marquee must replace the old picks.
-        let previous = (self.shift_extension == Some(session.stamp())
-            && !self.additional.iter().any(|&(id, _)| id == target.id))
-        .then(|| std::mem::take(&mut self.additional));
         self.select_intersecting(
             session,
             song,
@@ -220,12 +215,5 @@ impl Arrangement {
             ],
             Some(target.id),
         );
-        self.shift_extension = Some(session.stamp());
-        let Some(previous) = previous else { return };
-        let mut included: std::collections::HashSet<_> =
-            self.additional.iter().map(|&(id, _)| id).collect();
-        included.insert(target.id);
-        self.additional
-            .extend(previous.into_iter().filter(|&(id, _)| included.insert(id)));
     }
 }

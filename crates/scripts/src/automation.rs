@@ -292,14 +292,21 @@ impl AutomationView {
     ) -> Result<(), &'static str> {
         let direct =
             |key: AutomationLaneKey| matches!(key, AutomationLaneKey(2 | 3, index, _) if index < 0);
-        let nested = |lane: &Lane| {
+        let on_instrument = |lane: &Lane| {
             lane.hidden
                 .is_some_and(|[_, host, _, _, _]| matches!(host, -1 | ..=-100_000))
         };
-        if self.owner(target)?.lanes.iter().any(nested) {
+        let nested = |lane: &Lane| {
+            on_instrument(lane) && lane.hidden.is_some_and(|[_, _, _, chain, _]| chain >= 0)
+        };
+        let unclear = |lane: &Lane| on_instrument(lane) && !nested(lane);
+        if self.owner(target)?.lanes.iter().any(unclear) {
             return Err("instrument replacement would affect hidden automation");
         }
+        self.owner(source)?;
         let destination = self.owners.get_mut(&target).unwrap().as_mut().unwrap();
+        // The replaced rack takes the lanes of its children along.
+        destination.lanes.retain(|lane| !nested(lane));
         destination.overridden.retain(|&key| !direct(key));
         if old_kind != new_kind {
             for lane in &mut destination.lanes {
@@ -321,7 +328,7 @@ impl AutomationView {
         let original = self.owner(source)?;
         let mut seen = std::collections::BTreeSet::new();
         for lane in &original.lanes {
-            if nested(lane) {
+            if unclear(lane) {
                 return Err("instrument transfer would affect hidden automation");
             }
             let Some(key) = lane.key.filter(|&key| direct(key)) else {
@@ -344,12 +351,13 @@ impl AutomationView {
         let original = self.owners.remove(&source).flatten().unwrap();
         let destination = self.owners.get_mut(&target).unwrap().as_mut().unwrap();
         let mut moved = std::collections::BTreeSet::new();
-        for lane in original
-            .lanes
-            .into_iter()
-            .filter(|lane| lane.removed_with_instrument && lane.key.is_some_and(direct))
-        {
-            let AutomationLaneKey(_, _, index) = lane.key.unwrap();
+        for lane in original.lanes.into_iter().filter(|lane| {
+            nested(lane) || lane.removed_with_instrument && lane.key.is_some_and(direct)
+        }) {
+            let Some(AutomationLaneKey(_, _, index)) = lane.key else {
+                destination.lanes.push(lane);
+                continue;
+            };
             moved.insert(index);
             if let Some(existing) = destination
                 .lanes
