@@ -372,11 +372,6 @@ impl Macros {
     pub(super) fn show_slots(&self, ui: &mut Ui, edit: &mut RackEditor<'_>, graphs: bool) {
         for (index, name) in self.names.iter().enumerate() {
             let title = self.title(index);
-            let set = |value| RackEdit::SetMacro {
-                index,
-                value: Some(value),
-                name: None,
-            };
             let slot = egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
@@ -392,9 +387,13 @@ impl Macros {
                         );
                         level.hold(edit.held(RackControl::Macro), index);
                         let response = level.response.labelled_by(label.id);
-                        edit.press(ui, &response, set(f64::from(self.values[index])));
+                        edit.press_macro(ui, &response, index);
                         if let Some(value) = level.committed {
-                            edit.apply(set(f64::from(value[0])));
+                            edit.apply(RackEdit::SetMacro {
+                                index,
+                                value: Some(f64::from(value[0])),
+                                name: None,
+                            });
                         }
                         self.curve(ui, index, level.values[0], edit);
                         Some(level.values[0])
@@ -412,9 +411,13 @@ impl Macros {
                     let value = self.values[index];
                     let response =
                         indexed_scalar(ui, "Macro value", value, 0.0..=1.0, held, |value| {
-                            edit.apply(set(value));
+                            edit.apply(RackEdit::SetMacro {
+                                index,
+                                value: Some(value),
+                                name: None,
+                            });
                         });
-                    edit.press(ui, &response, set(f64::from(value)));
+                    edit.press_macro(ui, &response, index);
                     ui.horizontal_wrapped(|ui| {
                         if graphs
                             && ui

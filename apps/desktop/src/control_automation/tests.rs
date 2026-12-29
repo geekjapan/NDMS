@@ -13,6 +13,7 @@ struct Cards {
     ctx: Context,
     app: Desktop,
     time: f64,
+    touches: Vec<ndms_engine::EffectTouch>,
 }
 
 impl Cards {
@@ -29,10 +30,18 @@ impl Cards {
             &ctx,
             false,
         ));
-        let mut cards = Self { ctx, app, time: 0. };
+        let mut cards = Self {
+            ctx,
+            app,
+            time: 0.,
+            touches: Vec::new(),
+        };
         let track = cards.session().track_id(0).unwrap();
         let ctx = cards.ctx.clone();
-        let device = cards.session().device_order().next();
+        let session = cards.session();
+        let device = session
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .or_else(|| session.device_order().next());
         let generation = cards.session().stamp().generation;
         cards
             .app
@@ -84,6 +93,7 @@ impl Cards {
             self.app.dispatch(action, &ctx);
         }
         self.app.finish_parameter_pointer(&ctx);
+        self.touches = self.app.effect_touches(&ctx, self.session());
         output
     }
 
@@ -284,4 +294,102 @@ fn f1028_a_press_leaves_typing_resets_and_recording_to_the_card() {
         assert!(cards.app.parameter_write_available());
     }
     assert!(!cards.session().has_automation_overrides());
+}
+
+/// Nota stops reading the lane at the press, so the sound stays where it was caught
+/// (EffectCardEditing.cs:42-46, RackCard.Macros.cs:78-88, EngineAutomationWrite.cpp:174-200).
+#[test]
+fn f1028_a_pressed_effect_control_sounds_at_the_value_it_caught() {
+    use ndms_engine::Renderer;
+    let song = |kind: u32, saved: Value, automation: Value| {
+        let mut device = json!({"builtinKind":kind});
+        device
+            .as_object_mut()
+            .unwrap()
+            .extend(saved.as_object().unwrap().clone());
+        json!({"type":1,"name":"Keys","instrument":{"kind":0},"devices":[device],
+            "automation":automation,"midiClips":[{"startBeat":0,"lengthBeats":8,"notes":[
+                {"pitch":60,"start":0,"length":8,"velocity":0.8}]}]})
+    };
+    let hear = |cards: &Cards| {
+        let document = cards.session().playback_document().unwrap();
+        let mut renderer = Renderer::prepare(&document, 48_000).unwrap();
+        for &(target, parameter, value) in &cards.touches {
+            let index = renderer
+                .effect_parameter_previews()
+                .position(|(id, index, range)| {
+                    (id, index) == (target, parameter) && range.contains(&value)
+                })
+                .unwrap();
+            renderer.set_effect_parameter_preview(index, Some(value));
+        }
+        renderer.render(96_000, 512).unwrap().frames
+    };
+    // The gain is a number and the threshold starts with a graph.
+    for (kind, saved, [from, to], value) in [(4, 0., [-6., 12.], 3.), (1, -18., [-40., -20.], -30.)]
+    {
+        let params = |value: f64| json!({"params":[value]});
+        let mut cards = Cards::new(song(
+            kind,
+            params(saved),
+            json!([ramp(2, 0, 0, [from, to])]),
+        ));
+        let at = cards.automated()[0];
+        let moving = hear(&cards);
+        let caught = hear(&Cards::new(song(kind, params(value), json!([]))));
+        assert!(moving != caught, "{kind}");
+
+        cards.time += 1.;
+        cards.button(at, true);
+        cards.app.playback.beat = 4.;
+        // A long press is no drag either.
+        for _ in 0..2 {
+            cards.time += 1.;
+            cards.frame(vec![]);
+            assert!(hear(&cards) == caught, "{kind}");
+        }
+        assert!(!cards.session().can_undo());
+
+        // Escape gives the sound back to the curve.
+        cards.key(Key::Escape);
+        assert!(hear(&cards) == moving, "{kind}");
+        cards.button(at, false);
+        assert!(hear(&cards) == moving, "{kind}");
+
+        cards.press_and_leave(at, false);
+        assert!(cards.touches.is_empty());
+        assert!(hear(&cards) == caught, "{kind}");
+    }
+}
+
+/// A knob keeps what the pointer set, even where the saved value was.
+#[test]
+fn f1028_a_drag_back_to_the_saved_value_leaves_that_value() {
+    for (card, track, saved, caught) in automated_cards() {
+        let mut cards = Cards::new(track);
+        let default = match card {
+            "Velocity" => ndms_midi_effects::MidiEffectKind::Velocity
+                .param(5)
+                .unwrap()
+                .default
+                .into(),
+            "Compressor threshold" => ndms_effects::builtin_parameters(1).unwrap()[0]
+                .default
+                .into(),
+            _ => 0.,
+        };
+        let value = |cards: &Cards| cards.heard(saved).unwrap_or(default);
+        let before = value(&cards);
+        // The first control of the threshold is a graph, which jumps to the pointer.
+        let at = cards.automated()[usize::from(card.starts_with("Comp"))];
+        cards.time += 1.;
+        cards.button(at, true);
+        cards.frame(vec![Event::PointerMoved(at + vec2(0., -30.))]);
+        cards.frame(vec![Event::PointerMoved(at + vec2(0., -30.))]);
+        cards.frame(vec![Event::PointerMoved(at)]);
+        cards.button(at, false);
+        assert!(cards.session().has_automation_overrides(), "{card}");
+        assert!(before != caught, "{card}");
+        assert_eq!(value(&cards), before, "{card}");
+    }
 }

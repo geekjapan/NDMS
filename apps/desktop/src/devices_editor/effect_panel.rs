@@ -412,10 +412,14 @@ impl Panel<'_> {
                 return value;
             }
         }
+        if value as f32 != self.value(index) as f32 || gesture.start != gesture.at {
+            self.audition.moved(&self.ctx, index, value);
+            if !gesture.commit {
+                self.preview(index, value);
+            }
+        }
         if gesture.commit {
             self.set(index, value);
-        } else {
-            self.preview(index, value);
         }
         value
     }

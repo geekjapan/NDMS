@@ -444,9 +444,16 @@ impl<'a> RackEditor<'a> {
         )
     }
 
-    /// A press on a control that a curve plays takes over from the curve, moved or not.
-    pub(super) fn press(&self, ui: &Ui, response: &egui::Response, edit: RackEdit) {
-        let held = control_automation::Press::Value(self.command(edit));
+    /// A press on a macro that a curve plays takes over from the curve, moved or not.
+    pub(super) fn press_macro(&self, ui: &Ui, response: &egui::Response, index: usize) {
+        let edit = self.command(RackEdit::SetMacro {
+            index,
+            value: Some(0.),
+            name: None,
+        });
+        let target = self.held(RackControl::Macro).target;
+        let target = target.map(|target| (target, index as u32));
+        let held = control_automation::Press::Value(edit.into(), target);
         control_automation::press(ui, response, self.stamp, held);
     }
 

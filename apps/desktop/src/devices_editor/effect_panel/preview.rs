@@ -54,7 +54,7 @@ pub(in crate::devices_editor) struct Audition {
     stamp: Stamp,
     /// The track device whose automation lane a held control may record.
     device: Option<DeviceId>,
-    target: Option<EffectTarget>,
+    pub(in crate::devices_editor) target: Option<EffectTarget>,
 }
 
 impl Audition {
@@ -158,6 +158,7 @@ impl Audition {
         value: f64,
         released: bool,
     ) {
+        self.moved(ctx, index, value);
         if let Some(device) = self.device
             && crate::record::parameters::graph_recording(ctx, self.stamp)
         {
@@ -173,6 +174,14 @@ impl Audition {
             );
         } else if !released {
             self.preview(ctx, index, value);
+        }
+    }
+
+    /// A press that a curve plays under leaves this value, even when no edit follows.
+    pub(super) fn moved(self, ctx: &Context, index: usize, value: f64) {
+        if let Some(target) = self.target {
+            let touch = (target, index as u32, value as f32);
+            crate::control_automation::moved(ctx, self.stamp, touch);
         }
     }
 

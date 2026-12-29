@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{self, Context, Id, Popup, Response, SetOpenCommand, Stroke, Ui, vec2};
+use ndms_engine::{EffectTarget, EffectTouch};
 use ndms_session::{
     AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit, Command, ProjectSession, Stamp,
     TrackId,
@@ -16,6 +17,7 @@ use crate::{
 
 const REQUEST: &str = "control-automation-request";
 const PRESS: &str = "control-automation-press";
+const MOVED: &str = "control-automation-moved";
 
 #[derive(Clone)]
 pub(crate) enum Request {
@@ -31,8 +33,9 @@ pub(crate) enum Request {
 /// (EffectCardEditing.cs:42-46, InstrumentCardEditing.cs:62, PluginCard.cs:446).
 #[derive(Clone)]
 pub(crate) enum Press {
-    /// Sets the parameter. Its value is replaced by the curve's at the press.
-    Value(Command),
+    /// Sets the parameter. Its value is replaced by the curve's at the press, which the playing
+    /// effect then holds.
+    Value(Box<Command>, Option<(EffectTarget, u32)>),
     Hosted(HostedFocus),
 }
 
@@ -49,6 +52,15 @@ pub(crate) fn press(ui: &Ui, response: &Response, stamp: Stamp, press: Press) {
 
 pub(crate) fn take_press(ctx: &Context) -> Option<(Stamp, Id, Press)> {
     ctx.data_mut(|data| data.remove_temp::<Option<_>>(Id::new(PRESS)).flatten())
+}
+
+/// Remember where a drag holds an effect control, even back at the saved value.
+pub(crate) fn moved(ctx: &Context, stamp: Stamp, touch: EffectTouch) {
+    ctx.data_mut(|data| data.insert_temp(Id::new(MOVED), Some((stamp, touch))));
+}
+
+pub(crate) fn take_moved(ctx: &Context) -> Option<(Stamp, EffectTouch)> {
+    ctx.data_mut(|data| data.remove_temp::<Option<_>>(Id::new(MOVED)).flatten())
 }
 
 pub(crate) fn post(ctx: &Context, stamp: Stamp, request: Request) {
@@ -122,11 +134,16 @@ impl Control<'_> {
             }) else {
                 return;
             };
-            if matches!(
-                self.reset,
-                Command::SetDeviceParameter { .. } | Command::SetCustomDeviceParameter { .. }
-            ) {
-                let held = Press::Value(self.reset.clone());
+            let held = match self.reset {
+                Command::SetDeviceParameter { device, index, .. } => Some(
+                    crate::devices_editor::insert_id(self.session, device)
+                        .map(|insert| (EffectTarget::Insert(insert), index as u32)),
+                ),
+                Command::SetCustomDeviceParameter { .. } => Some(None),
+                _ => None,
+            };
+            if let Some(target) = held {
+                let held = Press::Value(self.reset.clone().into(), target);
                 press(ui, response, self.session.stamp(), held);
             }
             let delete = lane.map(|index| {

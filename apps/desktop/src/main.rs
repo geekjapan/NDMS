@@ -6414,11 +6414,7 @@ impl WindowApp for Desktop {
                 &previews,
                 recorded_master_pan.or(master_pan),
             );
-            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
-            if self.device_editing_blocked() {
-                effects.clear();
-            }
-            effects.extend(self.parameter_recording.effect_previews(&workspace.session));
+            let effects = self.effect_touches(ctx, &workspace.session);
             self.playback
                 .apply_effect_parameter_previews(&workspace.session, &effects);
         }
