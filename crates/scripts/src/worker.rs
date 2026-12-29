@@ -216,6 +216,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     }
     let mut state = state.borrow_mut();
     if let Some(reason) = state.rejected {
+        if state.local_run
+            && state.project.patch_diagnostics
+            && let Err(Failure::Source(mut diagnostic)) = result
+            && diagnostic.message == reason
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+            return Err(Failure::Source(diagnostic));
+        }
         return Err(reason.into());
     }
     if (state.history.is_some() || state.transport_action.is_some())
@@ -265,7 +273,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if state.project.can_annotate_versions && !state.edits.is_empty() {
         return Err("a version request must be the only edit in a run".into());
     }
-    let result = result?;
+    let result = result.map_err(|mut failure| {
+        if state.local_run
+            && let Failure::Source(diagnostic) = &mut failure
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+        }
+        failure
+    })?;
     let result = if state.theme_action.is_some() || state.host_request.is_some() {
         serde_json::Value::Null
     } else {

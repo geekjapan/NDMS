@@ -22,6 +22,7 @@ use crate::theme;
 mod appearance;
 mod authoring;
 mod code_editor;
+mod console;
 mod event_watch;
 pub(crate) use event_watch::ListenerPlayback;
 mod host_tools;
@@ -60,9 +61,11 @@ pub(crate) struct ScriptPanel {
     host_job: Option<host_tools::Running>,
     watch: Option<event_watch::EventWatch>,
     feedback: Option<Result<Completion, String>>,
+    console: console::Console,
     draft: Option<authoring::Draft>,
     source_editor: Option<egui::Id>,
     library: library::Library,
+    search: String,
     mcp_draft: Option<authoring::McpDraft>,
     authoring_notice: Option<&'static str>,
     last_polled: Option<Stamp>,
@@ -144,6 +147,7 @@ impl ScriptAction {
 
 enum Intent {
     New,
+    NewPatch,
     Edit(usize),
     Import(PathBuf),
     RefreshLibrary,
@@ -158,6 +162,7 @@ enum Intent {
     DiscardMcpDraft,
     DiscardDraft,
     SaveDraft,
+    ContinueDraft,
     RemoveDraft,
     Review(usize),
     ReviewLibrary(library::Entry),
@@ -214,6 +219,7 @@ struct Review {
     library_checked: Option<std::time::Instant>,
     page: usize,
     source_error: Option<SourceErrorMark>,
+    failed_block: Option<String>,
     arguments: String,
     approval: Option<ScriptHost>,
     inspection: Option<ScriptInspection>,
@@ -570,6 +576,7 @@ impl Review {
             library_checked: None,
             page: 0,
             source_error: None,
+            failed_block: None,
             arguments: "{}".into(),
             approval: None,
             inspection: None,
@@ -752,16 +759,16 @@ pub(crate) fn installed_worker() -> Result<PathBuf, String> {
     Ok(executable)
 }
 
-fn spawn_approval_check<T: Send + 'static>(
+fn spawn_check<T: Send + 'static>(
     ctx: &Context,
-    verify_worker: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<mpsc::Receiver<Result<T, String>>, String> {
+    check: impl FnOnce() -> T + Send + 'static,
+) -> Result<mpsc::Receiver<T>, String> {
     let (sender, result) = mpsc::channel();
     let wake = ctx.clone();
     std::thread::Builder::new()
-        .name("ndms-script-approval".into())
+        .name("ndms-script-check".into())
         .spawn(move || {
-            let _ = sender.send(verify_worker());
+            let _ = sender.send(check());
             wake.request_repaint();
         })
         .map_err(|error| error.to_string())?;
@@ -1587,13 +1594,22 @@ impl ScriptPanel {
                 match key {
                     egui::Key::S if self.draft.is_some() => {
                         if !repeat {
-                            intent = Some(Intent::SaveDraft);
+                            intent = Some(if self.has_manual_editor() {
+                                Intent::ContinueDraft
+                            } else {
+                                Intent::SaveDraft
+                            });
                         }
                     }
-                    egui::Key::Enter if self.draft.is_none() => {
+                    egui::Key::Enter if self.draft.is_none() || self.has_manual_editor() => {
                         if !repeat {
                             if self.pending.as_ref().is_some_and(Pending::can_stop_script) {
                                 intent = Some(Intent::Cancel);
+                            } else if !self.busy()
+                                && self.has_manual_editor()
+                                && !self.reviewing_editor()
+                            {
+                                intent = Some(Intent::ContinueDraft);
                             } else if !self.busy()
                                 && self.review.as_ref().is_some_and(|review| {
                                     review.approval.is_some()
@@ -1613,6 +1629,190 @@ impl ScriptPanel {
             stamp: session.stamp(),
             intent,
         })
+    }
+
+    fn show_picker(&mut self, ui: &mut Ui, scripts: &[Value], busy: bool) -> Option<Intent> {
+        let mut intent = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, theme::quiet_button("New script or tool"))
+                .clicked()
+            {
+                intent = Some(Intent::New);
+            }
+            if ui
+                .add_enabled(!busy, theme::quiet_button("New tool patch"))
+                .clicked()
+            {
+                intent = Some(Intent::NewPatch);
+            }
+            if ui
+                .add_enabled(!busy, theme::quiet_button("Import .notatool…"))
+                .clicked()
+                && let Some(path) = crate::chooser::FileDialog::new()
+                    .set_title("Import a Nota tool")
+                    .add_filter("Nota tool", &["notatool"])
+                    .pick_file()
+            {
+                intent = Some(Intent::Import(path));
+            }
+            if let Some(notice) = self.authoring_notice {
+                ui.colored_label(theme::GREEN, notice);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Find scripts")
+                    .desired_width(165.),
+            );
+            if !self.search.is_empty() && ui.button("Clear search").clicked() {
+                self.search.clear();
+            }
+        });
+        let query = self.search.trim().to_lowercase();
+        self.library
+            .show(ui, busy, &query, self.review.as_ref(), &mut intent);
+        ui.label(theme::secondary(
+            "Approve the source before running an embedded script. Individual approval ends with its review unless you keep the tool on local MCP.",
+        ));
+        if scripts.is_empty() {
+            ui.label("This project has no embedded scripts.");
+        } else {
+            if ui
+                .add_enabled(!busy, theme::quiet_button("Review project scripts"))
+                .clicked()
+            {
+                intent = Some(Intent::ReviewProject);
+            }
+            let mut filtered: Vec<_> = scripts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let name = Entry(item).label().to_lowercase();
+                    name.contains(&query).then_some((name, index))
+                })
+                .collect();
+            filtered.sort_unstable();
+            if filtered.is_empty() {
+                ui.label("No matching project scripts.");
+            }
+            theme::panel(theme::WELL, 8, 4).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt("embedded-scripts")
+                    .max_height(110.0)
+                    .show_rows(ui, 30.0, filtered.len(), |ui, rows| {
+                        for (_, index) in &filtered[rows] {
+                            let index = *index;
+                            let entry = Entry(&scripts[index]);
+                            let supported = entry.kind();
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    let selected = self.review.as_ref().is_some_and(|review| {
+                                        review.bundle.project_index() == Some(index)
+                                    });
+                                    let verb = if selected { "Reload" } else { "Review" };
+                                    let label = format!("{verb} {}", entry.label());
+                                    let response = ui
+                                        .add_enabled(
+                                            self.pending.is_none()
+                                                && self.confirmation.is_none()
+                                                && self.watch.is_none()
+                                                && supported.is_ok(),
+                                            theme::quiet_button(verb),
+                                        )
+                                        .on_hover_text(&label);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            response.enabled(),
+                                            &label,
+                                        )
+                                    });
+                                    if response.clicked() {
+                                        intent = Some(Intent::Review(index));
+                                    }
+                                    if authoring::has_editable_id(entry.0)
+                                        && ui
+                                            .add_enabled(
+                                                !busy && supported.is_ok(),
+                                                theme::quiet_button("Edit"),
+                                            )
+                                            .on_hover_text(format!("Edit {}", entry.label()))
+                                            .clicked()
+                                    {
+                                        intent = Some(Intent::Edit(index));
+                                    }
+                                    let status = self.row_status(entry, index);
+                                    let label = format!(
+                                        "{} · {status} · {}",
+                                        entry.label(),
+                                        supported.unwrap_or("Unsupported")
+                                    );
+                                    ui.add(egui::Label::new(theme::strong(label, 13.0)).truncate());
+                                });
+                            });
+                        }
+                    });
+            });
+        }
+        intent
+    }
+
+    fn row_status(&self, entry: Entry<'_>, index: usize) -> &'static str {
+        if let Err(reason) = entry.kind() {
+            return reason;
+        }
+        if entry.0["id"]
+            .as_str()
+            .is_some_and(|id| self.has_mcp_draft(id))
+        {
+            return "Draft";
+        }
+        if !entry.enabled() {
+            return "Disabled";
+        }
+        if let Some(review) = self
+            .review
+            .as_ref()
+            .filter(|review| review.bundle.project_index() == Some(index))
+        {
+            if self.watch.is_some() {
+                return "Listening";
+            }
+            if self.confirmation.is_some() {
+                return "Confirm";
+            }
+            if self.pending.is_some() {
+                return "Running";
+            }
+            if review.validation_error.is_some()
+                || review.source_error.is_some()
+                || review.failed_block.is_some()
+            {
+                return "Error";
+            }
+            if let Some(inspection) = &review.inspection {
+                if inspection
+                    .tool
+                    .as_ref()
+                    .is_some_and(|t| t.can == ToolAccess::Destroy)
+                {
+                    return "Destructive";
+                }
+                if !inspection.listeners.is_empty() {
+                    return "Listens";
+                }
+            }
+            if review.approval.is_some() {
+                return "Approved";
+            }
+        }
+        if self.project_trust.approved(index) {
+            return "Approved";
+        }
+        "Not approved"
     }
 
     pub(crate) fn show(
@@ -1673,125 +1873,45 @@ impl ScriptPanel {
         }
         let mut intent = None;
         self.show_mcp_draft(ui, session, &mut intent);
-        if let Some(draft) = &mut self.draft {
-            let intent = draft
-                .show(
-                    ui,
-                    self.library.available(),
-                    session,
-                    &self.script_calls,
-                    &mut self.source_editor,
-                )
-                .or(intent);
-            if let Some(Err(error)) = &self.feedback {
-                ui.colored_label(theme::DANGER, display_source(error));
-            }
-            if let Some(notice) = self.authoring_notice {
-                ui.colored_label(theme::GREEN, notice);
-            }
-            return intent.map(|intent| ScriptAction {
-                stamp: session.stamp(),
-                intent,
-            });
-        }
         let busy = self.busy();
         let scripts = entries(session.document());
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!busy, theme::quiet_button("New script or tool"))
-                .clicked()
-            {
-                intent = Some(Intent::New);
-            }
-            if ui
-                .add_enabled(!busy, theme::quiet_button("Import .notatool…"))
-                .clicked()
-                && let Some(path) = crate::chooser::FileDialog::new()
-                    .set_title("Import a Nota tool")
-                    .add_filter("Nota tool", &["notatool"])
-                    .pick_file()
-            {
-                intent = Some(Intent::Import(path));
-            }
+        if let Some(draft) = &mut self.draft {
+            intent = ui
+                .add_enabled_ui(!busy, |ui| {
+                    draft.show(
+                        ui,
+                        self.library.available(),
+                        session,
+                        &self.script_calls,
+                        &mut self.source_editor,
+                    )
+                })
+                .inner
+                .or(intent);
+            self.invalidate_edited_review();
             if let Some(notice) = self.authoring_notice {
                 ui.colored_label(theme::GREEN, notice);
             }
-        });
-        self.library.show(ui, busy, &mut intent);
-        ui.label(theme::secondary(
-            "Approve the source before running an embedded script. Individual approval ends with its review unless you keep the tool on local MCP.",
-        ));
-        if scripts.is_empty() {
-            ui.label("This project has no embedded scripts.");
-        } else {
-            if ui
-                .add_enabled(!busy, theme::quiet_button("Review project scripts"))
-                .clicked()
-            {
-                intent = Some(Intent::ReviewProject);
+            if !self.reviewing_editor() {
+                self.console.show(ui);
+                if let Some(Err(error)) = &self.feedback {
+                    ui.colored_label(theme::DANGER, display_source(error));
+                }
+                return intent.map(|intent| ScriptAction {
+                    stamp: session.stamp(),
+                    intent,
+                });
             }
-            theme::panel(theme::WELL, 8, 4).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ScrollArea::vertical()
-                    .id_salt("embedded-scripts")
-                    .max_height(110.0)
-                    .show_rows(ui, 30.0, scripts.len(), |ui, rows| {
-                        for index in rows {
-                            let entry = Entry(&scripts[index]);
-                            let supported = entry.kind();
-                            ui.push_id(index, |ui| {
-                                ui.horizontal(|ui| {
-                                    let selected = self.review.as_ref().is_some_and(|review| {
-                                        review.bundle.project_index() == Some(index)
-                                    });
-                                    let verb = if selected { "Reload" } else { "Review" };
-                                    let label = format!("{verb} {}", entry.label());
-                                    let response = ui
-                                        .add_enabled(
-                                            self.pending.is_none()
-                                                && self.confirmation.is_none()
-                                                && self.watch.is_none()
-                                                && supported.is_ok(),
-                                            theme::quiet_button(verb),
-                                        )
-                                        .on_hover_text(&label);
-                                    response.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            response.enabled(),
-                                            &label,
-                                        )
-                                    });
-                                    if response.clicked() {
-                                        intent = Some(Intent::Review(index));
-                                    }
-                                    if authoring::has_editable_id(entry.0)
-                                        && ui
-                                            .add_enabled(
-                                                !busy && supported.is_ok(),
-                                                theme::quiet_button("Edit"),
-                                            )
-                                            .on_hover_text(format!("Edit {}", entry.label()))
-                                            .clicked()
-                                    {
-                                        intent = Some(Intent::Edit(index));
-                                    }
-                                    let label = match supported {
-                                        Err(reason) => format!("{} · {reason}", entry.label()),
-                                        Ok(_) if !entry.enabled() => {
-                                            format!("{} · Disabled", entry.label())
-                                        }
-                                        Ok(kind) => format!("{} · {kind}", entry.label()),
-                                    };
-                                    ui.add(egui::Label::new(theme::strong(label, 13.0)).truncate());
-                                });
-                            });
-                        }
-                    });
-            });
+        } else {
+            intent = self.show_picker(ui, scripts, busy).or(intent);
         }
         if let Some(review) = &mut self.review {
-            self.source_editor = Some(review.show_source(ui));
+            if self.draft.is_none() {
+                self.source_editor = Some(review.show_source(ui));
+            } else if review.approval.is_none() {
+                ui.label("Review the saved bytes before approval");
+                review.show_source(ui);
+            }
             let enabled = review.run_enabled(scripts);
             if let Some(error) = &review.validation_error {
                 ui.colored_label(theme::DANGER, error);
@@ -2386,25 +2506,15 @@ impl ScriptPanel {
                 } else {
                     let result = &completion.outcome.result;
                     samples::show_multisample_proposal(ui, result);
-                    ui.label("Console");
-                    ScrollArea::vertical()
-                        .id_salt("script-console")
-                        .max_height(96.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            let outcome = &completion.outcome;
-                            let logs = outcome.log.join("\n");
-                            let text = format!("{result}\n{logs}");
-                            let end = text.floor_char_boundary(text.len().min(OUTPUT_LIMIT));
-                            ui.monospace(display_source(&text[..end]));
-                            if end < text.len() {
-                                ui.label(theme::secondary("Output shortened to 8 KiB."));
-                            }
-                        });
+                    if !self.console.displayed {
+                        self.console
+                            .record(&completion.outcome.log, &result.to_string(), false);
+                    }
                 }
             }
             None => {}
         }
+        self.console.show(ui);
         intent.map(|intent| ScriptAction {
             stamp: session.stamp(),
             intent,
@@ -2492,6 +2602,7 @@ impl ScriptPanel {
             return false;
         }
         let previous = session.stamp();
+        self.console.displayed = false;
         self.feedback = None;
         self.authoring_notice = None;
         let grant_count = self.script_calls.len();
@@ -2525,8 +2636,15 @@ impl ScriptPanel {
         transport: ScriptTransport,
         capture: impl FnOnce(&ProjectSession) -> RunInputs,
     ) -> Result<(), String> {
+        if self.draft.is_some()
+            && matches!(intent, Intent::Run | Intent::Inspect | Intent::Approve)
+            && !self.reviewing_editor()
+        {
+            return Err("Save and review the current source first.".into());
+        }
         match intent {
             Intent::New
+            | Intent::NewPatch
             | Intent::Edit(_)
             | Intent::Import(_)
             | Intent::RefreshLibrary
@@ -2541,6 +2659,7 @@ impl ScriptPanel {
             | Intent::DiscardMcpDraft
             | Intent::DiscardDraft
             | Intent::SaveDraft
+            | Intent::ContinueDraft
             | Intent::RemoveDraft => {
                 self.author(intent, session)?;
             }
@@ -2791,6 +2910,10 @@ impl ScriptPanel {
                 let can_draft = matches!(intent, Intent::Run | Intent::RunWithSources(_));
                 if let Some(review) = &mut self.review {
                     review.source_error = None;
+                    review.failed_block = None;
+                }
+                if let Some(draft) = &mut self.draft {
+                    draft.clear_error();
                 }
                 let state_device = if let Intent::RunWithPluginState(device) = intent {
                     Some(device)
@@ -2994,7 +3117,7 @@ impl ScriptPanel {
         if review.approval.is_some() {
             return Err("These bytes are already approved.".into());
         }
-        let result = spawn_approval_check(ctx, verify_worker)?;
+        let result = spawn_check(ctx, verify_worker)?;
         self.pending_approval = Some(PendingApproval {
             stamp: session.stamp(),
             cancelled: false,
@@ -3293,6 +3416,9 @@ impl ScriptPanel {
         }
         let stamp = session.stamp();
         let project_changed = self.last_polled.replace(stamp) != Some(stamp);
+        if project_changed {
+            self.project_trust.recheck_all(session);
+        }
         if let Some(review) = &mut self.review
             && let Some(error) = review.approval_error(session, project_changed, ctx)
         {
@@ -3371,22 +3497,52 @@ impl ScriptPanel {
             Purpose::Midi(active) => Some(active.clone()),
             _ => None,
         };
+        self.console.displayed = false;
         let outcome = result
             .map_err(|error| {
                 let ScriptError::Source(diagnostic) = error else {
-                    return error.to_string();
+                    let message = error.to_string();
+                    if matches!(pending.purpose, Purpose::Run | Purpose::Inspect)
+                        && !pending.cancel.is_cancelled()
+                    {
+                        self.console.record(&[], &message, true);
+                    }
+                    return message;
                 };
                 if pending.cancel.is_cancelled() {
                     return "Script run cancelled.".into();
                 }
+                let line = diagnostic.line.get() as usize;
                 if matches!(
                     pending.purpose,
                     Purpose::Run | Purpose::Inspect | Purpose::Annotation(_)
                 ) && let Ok(review) = self.verified_review(session)
-                    && review.bundle.kind() == BundleScriptKind::JavaScript
-                    && review.mark_source_error(diagnostic.line.get() as usize)
                 {
-                    return ScriptError::Source(diagnostic).to_string();
+                    if review.bundle.kind() == BundleScriptKind::ToolPatch {
+                        // The reported line belongs to generated JavaScript, never to the JSON.
+                        let bundle = review.bundle.clone();
+                        let tools = self.tools_for(&bundle);
+                        if let Some(id) =
+                            ndms_scripts::tool_patch_block_at(bundle.source(), &tools, line)
+                        {
+                            let message =
+                                format!("Failed block {id} (generated JavaScript {diagnostic})");
+                            self.console.record(&diagnostic.log, &message, true);
+                            self.review.as_mut().expect("verified review").failed_block =
+                                Some(id.clone());
+                            if let Some(draft) = &mut self.draft {
+                                draft.mark_failed_block(id);
+                            }
+                            return message;
+                        }
+                    } else if review.mark_source_error(line) {
+                        self.console
+                            .record(&diagnostic.log, &diagnostic.to_string(), true);
+                        if let Some(draft) = &mut self.draft {
+                            draft.mark_error(line);
+                        }
+                        return ScriptError::Source(diagnostic).to_string();
+                    }
                 }
                 ScriptError::Rejected(diagnostic.message).to_string()
             })

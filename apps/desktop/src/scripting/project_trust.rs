@@ -54,6 +54,13 @@ impl ProjectTrust {
         self.view = None;
     }
 
+    pub(super) fn approved(&self, index: usize) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.bundle.project_index() == Some(index)
+                && grant.host.is_approved(grant.bundle.fingerprint())
+        })
+    }
+
     pub(super) fn approval(&self, bundle: &BundleScript) -> Option<ScriptHost> {
         self.grants
             .iter()
@@ -63,6 +70,13 @@ impl ProjectTrust {
 
     pub(super) fn revoke(&mut self, bundle: &BundleScript) {
         self.grants.retain(|grant| grant.bundle != *bundle);
+    }
+
+    pub(super) fn recheck_all(&mut self, session: &ProjectSession) {
+        self.grants.retain(|grant| {
+            grant.host.is_approved(grant.bundle.fingerprint())
+                && grant.bundle.verify_session(session).is_ok()
+        });
     }
 
     pub(super) fn recheck(&mut self, session: &ProjectSession, index: usize) {
@@ -256,7 +270,7 @@ impl ScriptPanel {
             return Err(error);
         }
         let count = bundles.len();
-        let result = spawn_approval_check(ctx, move || verify_worker(count))?;
+        let result = spawn_check(ctx, move || verify_worker(count))?;
         self.project_trust.view = Some(View::Checking {
             stamp,
             bundles,

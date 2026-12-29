@@ -25,9 +25,10 @@ mod mosaic;
 mod patch;
 mod plugin_edits;
 pub use patch::{
-    MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolPatchPorts, preview_tool_patch,
-    preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
-    tool_patch_value_wire_error, validate_reviewable_tool_patch, validate_tool_patch,
+    MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, PatchValueKind, ToolPatchPorts,
+    preview_tool_patch, preview_tool_patch_with_tools, tool_patch_block_at, tool_patch_block_kinds,
+    tool_patch_ports, tool_patch_value_wire_error, validate_reviewable_tool_patch,
+    validate_tool_patch,
 };
 mod process;
 #[cfg(all(windows, feature = "worker"))]
@@ -166,6 +167,8 @@ pub struct SourceDiagnostic {
     pub line: std::num::NonZeroU32,
     pub column: Option<std::num::NonZeroU32>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<String>,
 }
 
 impl std::fmt::Display for SourceDiagnostic {
@@ -296,6 +299,19 @@ impl ScriptHost {
         source: String,
         cancel: &Cancellation,
     ) -> Result<CheckedJavaScript, ScriptError> {
+        self.check_javascript_with_source_diagnostics(source, cancel)
+            .map_err(|error| match error {
+                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.to_string()),
+                other => other,
+            })
+    }
+
+    /// Check the exact editor text without evaluating it or changing approval.
+    pub fn check_javascript_with_source_diagnostics(
+        &self,
+        source: String,
+        cancel: &Cancellation,
+    ) -> Result<CheckedJavaScript, ScriptError> {
         Fingerprint::of(&source)?;
         if cancel.is_cancelled() {
             return Err(ScriptError::Cancelled);
@@ -317,10 +333,7 @@ impl ScriptHost {
             }
         })?;
         let output = result.map_err(|failure| {
-            match failure.into_error(javascript_line_breaks(&request.source).count() + 1) {
-                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.to_string()),
-                error => error,
-            }
+            failure.into_error(javascript_line_breaks(&request.source).count() + 1)
         })?;
         if !output.result.is_null()
             || !output.edits.is_empty()
@@ -887,6 +900,9 @@ impl ScriptHost {
                     sample_infos,
                     shared_versions: None,
                     can_annotate_versions: false,
+                    patch_diagnostics: review
+                        .as_ref()
+                        .is_some_and(|bundle| bundle.kind() == BundleScriptKind::ToolPatch),
                     can_copy_versions: false,
                     draft_id: None,
                     history_actions: None,

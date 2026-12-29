@@ -34,6 +34,8 @@ pub(super) struct Entry {
     name: String,
     kind: BundleScriptKind,
     digest: [u8; 32],
+    enabled: bool,
+    fingerprint: ndms_scripts::Fingerprint,
     directory: LibraryDirectoryIdentity,
     format: Format,
     legacy_has_split: bool,
@@ -143,7 +145,14 @@ impl Library {
         Ok(())
     }
 
-    pub(super) fn show(&self, ui: &mut Ui, busy: bool, intent: &mut Option<Intent>) {
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        busy: bool,
+        query: &str,
+        review: Option<&super::Review>,
+        intent: &mut Option<Intent>,
+    ) {
         if !self.available() {
             return;
         }
@@ -169,8 +178,15 @@ impl Library {
                 *intent = Some(Intent::CloseLibrary);
             }
         });
+        let filtered: Vec<_> = listing
+            .entries
+            .iter()
+            .filter(|entry| entry.name.to_lowercase().contains(query))
+            .collect();
         if listing.entries.is_empty() {
             ui.label("No scripts or patches in the library.");
+        } else if filtered.is_empty() {
+            ui.label("No matching library scripts.");
         }
         if listing.unreadable != 0 {
             ui.label(format!(
@@ -181,26 +197,42 @@ impl Library {
         ScrollArea::vertical()
             .id_salt("user-script-library")
             .max_height(150.0)
-            .show_rows(ui, 70.0, listing.entries.len(), |ui, rows| {
+            .show_rows(ui, 70.0, filtered.len(), |ui, rows| {
                 for index in rows {
-                    let entry = &listing.entries[index];
+                    let entry = filtered[index];
                     ui.push_id((&entry.id, entry.format == Format::Legacy), |ui| {
                         let kind = match entry.kind {
                             BundleScriptKind::JavaScript => "Script",
                             BundleScriptKind::ToolPatch => "Tool patch",
                         };
-                        ui.add(
-                            Label::new(format!(
-                                "{}{kind} · {}",
-                                if entry.format == Format::Legacy {
-                                    "Legacy file · "
-                                } else {
-                                    ""
-                                },
-                                display_source(&entry.name)
-                            ))
-                            .truncate(),
-                        );
+                        let status = if !entry.enabled {
+                            "Disabled"
+                        } else if entry.format == Format::Split
+                            && review.is_some_and(|r| {
+                                r.bundle.reference() == format!("library/{}.tool.json", entry.id)
+                                    && r.bundle.fingerprint() == entry.fingerprint
+                                    && r.approval.is_some()
+                            })
+                        {
+                            "Approved"
+                        } else {
+                            "Not approved"
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(theme::secondary(status));
+                            ui.add(
+                                Label::new(format!(
+                                    "{}{kind} · {}",
+                                    if entry.format == Format::Legacy {
+                                        "Legacy file · "
+                                    } else {
+                                        ""
+                                    },
+                                    display_source(&entry.name)
+                                ))
+                                .truncate(),
+                            );
+                        });
                         let action = if entry.format == Format::Legacy {
                             "Open legacy copy"
                         } else {
@@ -451,12 +483,21 @@ fn load(
     id: &str,
     format: Format,
 ) -> Result<(Entry, ImportedTool), String> {
-    let (tool, digest) = match format {
-        Format::Split => ImportedTool::open_library_with_metadata_in(directory, id)
-            .map(|(tool, digest, _)| (tool, digest)),
-        Format::Legacy => ImportedTool::open_snapshot_in(directory, id),
-    }
-    .map_err(|error| error.to_string())?;
+    let (tool, digest, enabled) = match format {
+        Format::Split => {
+            let (tool, digest, metadata) =
+                ImportedTool::open_library_with_metadata_in(directory, id)
+                    .map_err(|error| error.to_string())?;
+            let meta: Value = serde_json::from_str(metadata.trim_start_matches('\u{feff}'))
+                .map_err(|e| e.to_string())?;
+            (tool, digest, meta.get("enabled").is_none_or(|v| v == true))
+        }
+        Format::Legacy => {
+            let (tool, digest) =
+                ImportedTool::open_snapshot_in(directory, id).map_err(|e| e.to_string())?;
+            (tool, digest, true)
+        }
+    };
     if !tool.id().eq_ignore_ascii_case(id) {
         return Err("The library tool ID does not match its filename.".into());
     }
@@ -467,6 +508,8 @@ fn load(
         id: id.to_owned(),
         name: tool.name().to_owned(),
         kind: tool.kind(),
+        enabled,
+        fingerprint: tool.fingerprint(),
         digest,
         directory: directory.identity(),
         format,
