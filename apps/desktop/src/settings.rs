@@ -495,6 +495,9 @@ impl Language {
             "Finish the automation recording before redoing a project edit." => {
                 "オートメーションの録音を終了してから、操作をやり直してください。"
             }
+            "Wait for the plug-in control move to finish and retry." => {
+                "プラグインの操作が確定するまで待って、もう一度実行してください。"
+            }
             "Show Arrangement to find the playhead." => {
                 "アレンジを表示すると、再生ヘッドを確認できます。"
             }

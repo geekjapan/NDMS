@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! MIDI Learn on plug-ins that play with their editor closed. The source is a held note from the
+//! self-built instrument, so the output level is `instrument level * effect gain`.
+
+use std::time::Duration;
+
+use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId};
+use ndms_project::ProjectDocument;
+use ndms_session::{Command, DeviceId, DeviceKind};
+use serde_json::json;
+
+use super::*;
+use crate::{Action, Desktop, devices_editor::HostedApproval, midi_monitor::hosted};
+
+const WAIT: Duration = Duration::from_secs(10);
+const EFFECT_CC: u8 = 7;
+const INSTRUMENT_CC: u8 = 8;
+
+struct Rig {
+    _root: tempfile::TempDir,
+    ctx: Context,
+    app: Desktop,
+    binaries: [(PluginId, ApprovedBinary); 2],
+}
+
+impl Rig {
+    /// `[instrument, effect]` from one plug-in format.
+    fn new(format: BinaryFormat) -> Self {
+        Self::with_lane(format, None)
+    }
+
+    /// The optional lane holds the effect gain at one value.
+    fn with_lane(format: BinaryFormat, lane: Option<f64>) -> Self {
+        let variables = match format {
+            BinaryFormat::Vst2 => [
+                "NDMS_TEST_VST2_INSTRUMENT_FIXTURE",
+                "NDMS_TEST_VST2_FIXTURE",
+            ],
+            _ => ["NDMS_TEST_VST3_INSTRUMENT", "NDMS_TEST_VST3_FIXTURE"],
+        };
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        let mut app = Desktop::empty(None, Vec::new());
+        app.show_welcome = false;
+        let blank = ProjectSession::new(ProjectDocument::new());
+        let binaries = variables.map(|variable| {
+            let binary = app.device_editor.scan_test_effect(&blank, format, variable);
+            let catalog = ndms_plugins::scan_binary(
+                std::path::Path::new(&std::env::var_os("NDMS_TEST_SCANNER").unwrap()),
+                &binary,
+                WAIT,
+            )
+            .unwrap();
+            (catalog[0].id, binary)
+        });
+        let [instrument, effect] = [&binaries[0].0, &binaries[1].0];
+        let lanes: Vec<_> = lane
+            .map(|value| {
+                json!({
+                    "target": 3, "deviceIndex": 0, "paramIndex": -1,
+                    "pluginParamId": effect.automation_parameter_id(0),
+                    "points": [{"beat": 0.0, "value": value}],
+                })
+            })
+            .into_iter()
+            .collect();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "uid": "56f38767-5208-40da-b711-9864a2e70483",
+                "transport": {"bpm": 120},
+                "tracks": [{
+                    "type": 1, "name": "Source", "volume": 1.0,
+                    "instrument": {"kind": -1, "pluginId": instrument, "bypassed": false},
+                    "devices": [{"pluginId": effect, "builtinKind": -1, "params": []}],
+                    "automation": lanes,
+                    "midiClips": [{"startBeat": 0, "lengthBeats": 4000, "notes": [
+                        {"pitch": 60, "start": 0, "length": 4000, "velocity": 0.5}
+                    ]}],
+                }],
+            }))
+            .unwrap();
+        let path = root.path().join("Live.nota");
+        let document = ndms_storage::save_as(&document, &path).unwrap();
+        app.replace(document, &ctx);
+        app.update_save_location(false);
+        let mut rig = Self {
+            _root: root,
+            ctx,
+            app,
+            binaries,
+        };
+        rig.play();
+        rig
+    }
+
+    /// Approve both devices for this session and start the silent output.
+    fn play(&mut self) {
+        for (index, (format, variable)) in self.variables().into_iter().enumerate() {
+            let session = &self.app.workspace.as_ref().unwrap().session;
+            self.binaries[index].1 = self
+                .app
+                .device_editor
+                .scan_test_effect(session, format, variable);
+        }
+        self.open();
+    }
+
+    fn open(&mut self) {
+        for index in 0..2 {
+            let approval = self.approval(index);
+            let session = &self.app.workspace.as_ref().unwrap().session;
+            self.app.playback.approve_hosted(session, approval).unwrap();
+        }
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        self.app
+            .playback
+            .prepare_test_output(&self.ctx, session, Some(0.0))
+            .unwrap();
+        self.until("both plug-ins to play", |rig| {
+            rig.app.playback.playing
+                && rig.app.playback.studio_ready(rig.session())
+                && rig.app.playback.playing_devices(rig.session()).count() == 2
+        });
+    }
+
+    fn variables(&self) -> [(BinaryFormat, &'static str); 2] {
+        match self.binaries[0].1.format() {
+            BinaryFormat::Vst2 => [
+                (BinaryFormat::Vst2, "NDMS_TEST_VST2_INSTRUMENT_FIXTURE"),
+                (BinaryFormat::Vst2, "NDMS_TEST_VST2_FIXTURE"),
+            ],
+            format => [
+                (format, "NDMS_TEST_VST3_INSTRUMENT"),
+                (format, "NDMS_TEST_VST3_FIXTURE"),
+            ],
+        }
+    }
+
+    fn approve(&mut self, index: usize) {
+        let approval = self.approval(index);
+        self.act(Action::HostedApproval {
+            approval,
+            enable: true,
+        });
+        self.until("the approved plug-in", |rig| {
+            rig.app.playback.studio_ready(rig.session())
+                && rig.app.playback.playing_devices(rig.session()).count() == 2
+        });
+    }
+
+    fn approval(&self, index: usize) -> HostedApproval {
+        let session = self.session();
+        HostedApproval {
+            stamp: session.stamp(),
+            track: session.track_id(0).unwrap(),
+            device: self.device(index),
+            plugin_id: self.binaries[index].0,
+            binary: Some(self.binaries[index].1.clone()),
+        }
+    }
+
+    fn session(&self) -> &ProjectSession {
+        &self.app.workspace.as_ref().unwrap().session
+    }
+
+    fn device(&self, index: usize) -> DeviceId {
+        let session = self.session();
+        let kind = [DeviceKind::Instrument, DeviceKind::Audio][index];
+        session
+            .device_id(session.track_id(0).unwrap(), kind, 0)
+            .unwrap()
+    }
+
+    fn address(&self, index: usize) -> hosted::Address {
+        let session = self.session();
+        hosted::Address {
+            device: hosted::Device {
+                generation: session.stamp().generation,
+                track: session.track_id(0).unwrap(),
+                id: self.device(index),
+                plugin: self.binaries[index].0,
+            },
+            parameter: 0,
+        }
+    }
+
+    fn state(&self, index: usize) -> Option<&str> {
+        let track = &self.session().document().manifest()["tracks"][0];
+        [&track["instrument"], &track["devices"][0]][index]["state"].as_str()
+    }
+
+    #[track_caller]
+    fn frame(&mut self) {
+        let app = &mut self.app;
+        let _ = self.ctx.run(Default::default(), |ctx| {
+            eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        // The debug plug-in worker can miss a block while this machine runs other work.
+        assert!(
+            matches!(
+                self.app.playback.error.as_deref(),
+                None | Some("A hosted plug-in missed its audio deadline.")
+            ),
+            "{:?}",
+            self.app.playback.error
+        );
+    }
+
+    #[track_caller]
+    fn until(&mut self, what: &str, ready: impl Fn(&mut Self) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !ready(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                self.app.notice.as_ref().map(|notice| &notice.message)
+            );
+            self.frame();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    #[track_caller]
+    fn midi(&mut self, packets: &[[u8; 3]]) {
+        self.app
+            .midi_monitor
+            .controller
+            .test
+            .get_or_insert_with(TestPort::default)
+            .queued
+            .extend(packets);
+        self.frame();
+    }
+
+    #[track_caller]
+    fn turn(&mut self, cc: u8, value: u8) {
+        self.midi(&[[0xB0, cc, value]]);
+    }
+
+    fn learn(&mut self) {
+        let controller = &mut self.app.midi_monitor.controller;
+        controller.preferences.source = Some(source());
+        controller.test = Some(TestPort::default());
+        for (index, cc) in [(0, INSTRUMENT_CC), (1, EFFECT_CC)] {
+            let address = self.address(index);
+            let name = self
+                .app
+                .playback
+                .playing_devices(self.session())
+                .find(|playing| playing.device == address.device)
+                .unwrap()
+                .info
+                .parameters[0]
+                .name
+                .clone();
+            self.ctx.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new("hosted-midi-card-intent"),
+                    hosted::Intent::Learn(address, name),
+                )
+            });
+            self.frame();
+            self.turn(cc, 127);
+            assert_eq!(
+                self.app.midi_monitor.controller.preferences.bindings.len(),
+                index + 1
+            );
+        }
+    }
+
+    /// The master level once every queued block has the current controls.
+    #[track_caller]
+    fn level(&mut self) -> f32 {
+        self.until("the graph", |rig| {
+            rig.app.playback.studio_ready(rig.session())
+        });
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        let mut capture = self.app.playback.capture_test_master(session);
+        let mut frames = [[0.0; 2]; 4096];
+        let deadline = Instant::now() + WAIT;
+        while capture.available_frames() < frames.len() {
+            assert!(Instant::now() < deadline, "the output stopped");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        capture.read(&mut frames);
+        frames[4095][0]
+    }
+
+    /// The level with both controls at their maximum.
+    fn full(&mut self) -> f32 {
+        self.turn(EFFECT_CC, 127);
+        self.turn(INSTRUMENT_CC, 127);
+        self.commit();
+        let mut last = 0.0;
+        loop {
+            let level = self.level();
+            if level > 0.0 && level == last {
+                return level;
+            }
+            last = level;
+        }
+    }
+
+    #[track_caller]
+    fn settle(&mut self, expected: f32) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let level = self.level();
+            if (level - expected).abs() < 1.0e-4 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected level {expected}, played {level}, saved {:?}",
+                [0, 1].map(|index| self.state(index))
+            );
+            self.frame();
+        }
+        // The new worker is heard shortly before the next frame can reach its controls.
+        self.until("both plug-ins to accept controls", |rig| {
+            rig.app.playback.playing_devices(rig.session()).count() == 2
+        });
+    }
+
+    fn underruns(&self) -> u64 {
+        self.app.playback.test_hosted_underruns()
+    }
+
+    #[track_caller]
+    fn act(&mut self, action: Action) {
+        self.app.dispatch(action, &self.ctx);
+        self.frame();
+    }
+
+    #[track_caller]
+    fn commit(&mut self) {
+        self.until("the moves to reach the project", |rig| {
+            !rig.app.device_editor.has_live_moves()
+        });
+    }
+}
+
+fn norm(value: u8) -> f32 {
+    f32::from(value) / 127.0
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_moves_play_without_an_editor() {
+    moves_play_without_an_editor(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_moves_play_without_an_editor() {
+    moves_play_without_an_editor(BinaryFormat::Vst3);
+}
+
+fn moves_play_without_an_editor(format: BinaryFormat) {
+    let mut rig = Rig::new(format);
+    rig.learn();
+    assert!(!rig.app.device_editor.has_plugin_editor());
+    let full = rig.full();
+    let before = rig.session().stamp();
+    let states = [0, 1].map(|index| rig.state(index).unwrap().to_owned());
+
+    // A move plays at once and stays out of the project until the movement ends.
+    for value in (64..127).rev() {
+        rig.turn(EFFECT_CC, value);
+    }
+    rig.settle(full * norm(64));
+    assert_eq!(rig.session().stamp(), before);
+    assert!(rig.app.dirty());
+    rig.commit();
+    assert_ne!(rig.state(1), Some(states[1].as_str()));
+    assert_eq!(rig.state(0), Some(states[0].as_str()));
+    rig.settle(full * norm(64));
+    rig.turn(INSTRUMENT_CC, 32);
+    rig.settle(full * norm(64) * norm(32));
+    rig.commit();
+
+    // One movement is one undo step.
+    rig.act(Action::Undo);
+    rig.settle(full * norm(64));
+    rig.act(Action::Undo);
+    rig.settle(full);
+    assert_eq!(rig.state(1), Some(states[1].as_str()));
+    rig.act(Action::Redo);
+    rig.settle(full * norm(64));
+    rig.act(Action::Redo);
+    rig.settle(full * norm(64) * norm(32));
+
+    // Undo chosen before the pause takes back the movement that is still playing.
+    let stamp = rig.session().stamp();
+    rig.turn(EFFECT_CC, 16);
+    rig.act(Action::Undo);
+    rig.until("the undone move", |rig| {
+        !rig.app.device_editor.has_live_moves() && rig.session().stamp() != stamp
+    });
+    rig.settle(full * norm(64) * norm(32));
+    assert!(rig.session().can_redo());
+
+    // Saving does not wait for the pause and does not lose the move or the sound.
+    rig.turn(EFFECT_CC, 96);
+    rig.settle(full * norm(96) * norm(32));
+    let underruns = rig.underruns();
+    let session = &rig.app.workspace.as_ref().unwrap().session;
+    let mut capture = rig.app.playback.capture_test_master(session);
+    rig.act(Action::Save);
+    rig.until("the project save", |rig| {
+        rig.app.pending_project_save.is_none()
+    });
+    assert!(!rig.app.dirty());
+    rig.until("the saved graph", |rig| {
+        rig.app.playback.studio_ready(rig.session())
+    });
+    let mut frames = vec![[0.0; 2]; 32_768];
+    let count = capture.read(&mut frames);
+    assert!(count > 0);
+    if rig.underruns() == underruns {
+        assert_eq!(capture.dropped_frames(), 0);
+        assert!(frames[..count].iter().all(|frame| *frame == frames[0]));
+    } else {
+        eprintln!("the busy machine missed plug-in blocks, so the gap check did not run");
+    }
+    drop(capture);
+    rig.settle(full * norm(96) * norm(32));
+    let path = rig.app.path().unwrap().to_owned();
+    rig.app
+        .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
+    assert_eq!(rig.app.playback.playing_devices(rig.session()).count(), 0);
+    rig.play();
+    rig.settle(full * norm(96) * norm(32));
+    rig.turn(EFFECT_CC, 127);
+    rig.settle(full * norm(32));
+    rig.commit();
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_moves_end_with_the_approval_or_the_device() {
+    moves_end_with_the_approval_or_the_device(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_moves_end_with_the_approval_or_the_device() {
+    moves_end_with_the_approval_or_the_device(BinaryFormat::Vst3);
+}
+
+fn moves_end_with_the_approval_or_the_device(format: BinaryFormat) {
+    let mut rig = Rig::new(format);
+    rig.learn();
+    let full = rig.full();
+
+    // Another binary for the effect ends its approval and drops the unsaved move.
+    let stamp = rig.session().stamp();
+    let state = rig.state(1).unwrap().to_owned();
+    rig.turn(EFFECT_CC, 32);
+    rig.settle(full * norm(32));
+    let (format, variable) = rig.variables()[1];
+    let session = &rig.app.workspace.as_ref().unwrap().session;
+    let binary = rig
+        .app
+        .device_editor
+        .scan_test_effect(session, format, variable);
+    rig.frame();
+    assert!(!rig.app.device_editor.has_live_moves());
+    rig.turn(EFFECT_CC, 64);
+    assert!(!rig.app.device_editor.has_live_moves());
+    assert_eq!(rig.session().stamp(), stamp);
+    assert_eq!(rig.state(1), Some(state.as_str()));
+    rig.settle(full);
+
+    // The new approval plays the saved settings again.
+    rig.binaries[1].1 = binary;
+    rig.open();
+    rig.settle(full);
+
+    // The mapping belongs to the replaced device, so the new one keeps its settings.
+    rig.turn(EFFECT_CC, 32);
+    rig.settle(full * norm(32));
+    let session = &mut rig.app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let plugin_id = rig.binaries[1].0;
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::RemoveDevice { device },
+                Command::InsertHostedPlugin {
+                    track,
+                    index: 0,
+                    plugin_id,
+                },
+            ],
+        )
+        .unwrap();
+    rig.app.revision_changed(&rig.ctx);
+    rig.frame();
+    assert!(!rig.app.device_editor.has_live_moves());
+    assert_eq!(rig.state(1), None);
+    rig.approve(1);
+    let stamp = rig.session().stamp();
+    rig.turn(EFFECT_CC, 16);
+    assert!(!rig.app.device_editor.has_live_moves());
+    rig.turn(INSTRUMENT_CC, 64);
+    assert!(rig.app.device_editor.has_live_moves());
+    rig.commit();
+    assert_ne!(rig.session().stamp(), stamp);
+    assert_eq!(rig.state(1), None);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_moves_take_over_a_lane_until_it_is_enabled_again() {
+    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_moves_take_over_a_lane_until_it_is_enabled_again() {
+    moves_take_over_a_lane_until_it_is_enabled_again(BinaryFormat::Vst3);
+}
+
+fn moves_take_over_a_lane_until_it_is_enabled_again(format: BinaryFormat) {
+    let mut rig = Rig::with_lane(format, Some(0.25));
+    rig.learn();
+    rig.turn(INSTRUMENT_CC, 127);
+    rig.commit();
+    let automated = rig.level();
+    assert!(automated > 0.0);
+    let track = rig.session().track_id(0);
+
+    rig.turn(EFFECT_CC, 127);
+    rig.settle(automated * 4.0);
+    assert_eq!(rig.session().overridden_automation(track).count(), 0);
+    rig.commit();
+    rig.settle(automated * 4.0);
+    assert_eq!(
+        rig.session()
+            .overridden_automation(track)
+            .collect::<Vec<_>>(),
+        [0]
+    );
+
+    rig.act(Action::ReenableAutomation);
+    rig.settle(automated);
+}

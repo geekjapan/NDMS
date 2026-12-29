@@ -90,17 +90,11 @@ impl ParameterCard {
     }
 
     pub(super) fn stage_midi(&mut self, device: hosted::Device, edit: hosted::Edit) {
-        let Some(surface) = self.midi_surface(device) else {
-            return;
-        };
-        let Some(parameter) = surface.parameter(edit.address) else {
-            return;
-        };
-        let min = f64::from(parameter.min);
-        let max = f64::from(parameter.max);
-        if (0.0..=1.0).contains(&edit.normalized) {
-            self.held_midi
-                .insert(parameter.id, (min + edit.normalized * (max - min)) as f32);
+        if let Some((parameter, value)) = self
+            .midi_surface(device)
+            .and_then(|surface| surface.value(&edit))
+        {
+            self.held_midi.insert(parameter, value);
         }
     }
 

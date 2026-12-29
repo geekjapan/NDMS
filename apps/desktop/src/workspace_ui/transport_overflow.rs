@@ -857,7 +857,7 @@ impl Bar<'_> {
                 }
             }
             History => {
-                let writing = self.app.parameter_recording_pending();
+                let writing = self.app.uncommitted_moves();
                 for (glyph, label, shortcut, enabled, action) in [
                     (
                         "↶",

@@ -25,6 +25,7 @@ use crate::{
 
 mod binaries;
 mod card;
+mod live;
 mod mcp;
 mod picture;
 mod project_save;
@@ -52,6 +53,7 @@ pub(super) struct PluginInspector {
     editor: Option<ActiveEditor>,
     parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
+    live: live::Live,
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<(HostedApproval, bool)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
@@ -311,6 +313,10 @@ impl super::DeviceEditor {
         session: &ProjectSession,
         edits: Vec<hosted::Edit>,
     ) {
+        let now = Instant::now();
+        for edit in &edits {
+            self.move_playing(edit, now);
+        }
         let Some(editor) = self.plugins.editor.as_mut().filter(|editor| {
             editor.midi_enabled()
                 && editor.target.matches(
@@ -678,7 +684,9 @@ impl PluginInspector {
                     .matches(session, &self.binaries, &self.rack_approved)
             })
         });
-        if let Some((target, native_first)) = self.pending_open.take()
+        if let Some((target, native_first)) = self
+            .pending_open
+            .take_if(|(target, _)| !self.live.moved(target.device))
             && self.editor.is_none()
             && let Some(session) = session
                 .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
@@ -1101,7 +1109,7 @@ impl PluginInspector {
             } else {
                 if view.full {
                     ui.label(theme::secondary(
-                        "Load plug-in parameters to use MIDI Learn mappings for this device.",
+                        "Load plug-in parameters to learn MIDI controls. Learned controls also work while the plug-in plays without its editor.",
                     ));
                 }
                 let parameters = view.full && ui.button("Load plug-in parameters").clicked();

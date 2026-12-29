@@ -301,6 +301,12 @@ impl DeviceEditor {
         false
     }
 
+    pub(crate) fn has_live_moves(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn undo_live_moves(&mut self) {}
+
     pub(crate) fn begin_project_snapshot(
         &mut self,
         _session: &ProjectSession,

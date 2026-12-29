@@ -377,12 +377,15 @@ impl StandardCommand {
             return Err("Close the export result before running this command.");
         }
         Ok(match self {
-            Self::Undo if workspace.session.can_undo() || desktop.parameter_recording_pending() => {
+            Self::Undo if workspace.session.can_undo() || desktop.uncommitted_moves() => {
                 Action::Undo
             }
             Self::Undo => return Err("Nothing to undo"),
             Self::Redo if desktop.parameter_recording_pending() => {
                 return Err("Finish the automation recording before redoing a project edit.");
+            }
+            Self::Redo if desktop.device_editor.has_live_moves() => {
+                return Err("Wait for the plug-in control move to finish and retry.");
             }
             Self::Redo if workspace.session.can_redo() => Action::Redo,
             Self::Redo => return Err("Nothing to redo"),

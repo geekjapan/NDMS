@@ -226,6 +226,7 @@ fn project_tab_renders_and_remembers_sort_and_preserves_unsaved_switches() {
     app.pending_project_save = Some(PendingProjectSave {
         generation: app.workspace.as_ref().unwrap().session.stamp().generation,
         source: current.clone(),
+        capturing: false,
         cancelled: false,
         destination: SaveDestination::Copy {
             path: copy.clone(),

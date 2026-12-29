@@ -38,7 +38,7 @@ pub(super) struct Readback<'a> {
     pub device: Option<&'a str>,
     pub device_id: Option<DeviceId>,
     pub knobs: &'a [DeviceKnob],
-    pub hosted: Option<&'a hosted::Surface<'a>>,
+    pub hosted: Option<&'a hosted::Surfaces<'a>>,
     pub latches: &'a [(AutomationTarget, f64)],
     pub playing: bool,
     pub recording: bool,
@@ -74,9 +74,9 @@ impl Readback<'_> {
             requested: Some(requested),
         } = movement
         {
-            let actual = self
-                .hosted
-                .and_then(|surface| surface.normalized(surface.mapped_parameter(*address, name)?));
+            let actual = self.hosted.and_then(|surface| {
+                surface.normalized(*address, surface.mapped_parameter(*address, name)?)
+            });
             (*requested - *before).abs() > 1e-6
                 && actual.is_none_or(|value| (value - *before).abs() <= 1e-6)
         } else {
@@ -137,7 +137,11 @@ impl Readback<'_> {
             Movement::Hosted { address, name, .. } => {
                 let surface = self.hosted?;
                 let parameter = surface.mapped_parameter(address, &name)?;
-                (parameter.name.clone(), "", surface.normalized(parameter)?)
+                (
+                    parameter.name.clone(),
+                    "",
+                    surface.normalized(address, parameter)?,
+                )
             }
             Movement::Knob(key, name) => {
                 let knob = self
@@ -530,11 +534,11 @@ mod tests {
         let mut update = |at, value, movement| {
             let readings =
                 HashMap::from([(7, Some(hosted::ParameterReading { value, text: None }))]);
-            let hosted = hosted::Surface {
+            let hosted = hosted::Surfaces::new([hosted::Surface {
                 device,
                 info: &info,
                 readings: &readings,
-            };
+            }]);
             let mut messages = Vec::new();
             feedback.update(
                 Readback {
@@ -543,7 +547,7 @@ mod tests {
                     device: Some("Synthetic FX"),
                     device_id: Some(id),
                     knobs: &[],
-                    hosted: Some(&hosted),
+                    hosted: hosted.as_ref(),
                     latches: &[],
                     playing: false,
                     recording: false,

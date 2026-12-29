@@ -9,10 +9,26 @@ mod device_actions;
 mod dsp_monitor;
 mod external_midi;
 #[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod hosted_live;
+#[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(crate) use hosted_live::PlayingDevice;
 mod mapped_session;
 mod mcp;
 mod output_routing;
@@ -335,6 +351,8 @@ impl LiveHostedPlan {
 struct HostedWorker {
     binding: HostedBinding,
     automation: Option<ndms_mcp::ApprovedHostedAutomation>,
+    info: Arc<PluginInfo>,
+    touches: ndms_plugins::ParameterTouches,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }
@@ -1104,9 +1122,15 @@ impl HostedPlan {
                 }
                 .map_err(|error| error.to_string())?;
                 let info = wait_ready(&mut control, binding.id, cancelled)?;
+                if let Some(current) = current {
+                    control
+                        .continue_touches(&current.touches)
+                        .map_err(|_| "The plug-in did not accept its live controls.".to_owned())?;
+                }
                 (control, effect, info)
             };
             let automation = automation::approved_parameters(&binding, &info);
+            let touches = control.touches().clone();
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
             let insert = match (binding.rack_address(), binding.slot) {
@@ -1145,6 +1169,8 @@ impl HostedPlan {
             workers.push(HostedWorker {
                 binding,
                 automation,
+                info: Arc::new(info),
+                touches,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
             });

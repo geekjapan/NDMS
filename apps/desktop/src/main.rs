@@ -272,6 +272,8 @@ enum SaveDestination {
 struct PendingProjectSave {
     generation: u64,
     source: PathBuf,
+    /// The open plug-in editor is returning its settings.
+    capturing: bool,
     cancelled: bool,
     destination: SaveDestination,
     transition: Option<Transition>,
@@ -866,7 +868,12 @@ impl Desktop {
         self.workspace
             .as_ref()
             .is_some_and(|workspace| workspace.session.is_dirty())
-            || self.parameter_recording_pending()
+            || self.uncommitted_moves()
+    }
+
+    /// Control moves that already play and become a project edit later.
+    fn uncommitted_moves(&self) -> bool {
+        self.parameter_recording_pending() || self.device_editor.has_live_moves()
     }
 
     fn path(&self) -> Option<&Path> {
@@ -1300,15 +1307,30 @@ impl Desktop {
         let save = PendingProjectSave {
             generation: workspace.session.stamp().generation,
             source: workspace.session.document().root().to_owned(),
+            capturing: false,
             cancelled: false,
             destination,
             transition,
+        };
+        if self.device_editor.has_live_moves() {
+            self.pending_project_save = Some(save);
+            self.status("Waiting for plug-in settings before saving…");
+            ctx.request_repaint();
+            return false;
+        }
+        self.capture_editor_for_save(ctx, save)
+    }
+
+    fn capture_editor_for_save(&mut self, ctx: &Context, mut save: PendingProjectSave) -> bool {
+        let Some(workspace) = &self.workspace else {
+            return self.complete_project_save(ctx, save, Ok(None));
         };
         match self
             .device_editor
             .begin_project_snapshot(&workspace.session)
         {
             Ok(true) => {
+                save.capturing = true;
                 self.pending_project_save = Some(save);
                 self.status("Waiting for plug-in settings before saving…");
                 ctx.request_repaint();
@@ -1323,6 +1345,19 @@ impl Desktop {
         let Some(save) = self.pending_project_save.as_ref() else {
             return;
         };
+        if !save.capturing {
+            // tick_live_plugin_moves turns the last control moves into an edit first.
+            if (save.cancelled || !self.device_editor.has_live_moves())
+                && let Some(save) = self.pending_project_save.take()
+            {
+                if save.cancelled {
+                    self.complete_project_save(ctx, save, Ok(None));
+                } else {
+                    self.capture_editor_for_save(ctx, save);
+                }
+            }
+            return;
+        }
         let session = self
             .workspace
             .as_mut()
@@ -1535,7 +1570,7 @@ impl Desktop {
         if self.device_editor.has_plugin_editor() {
             return Err("Save the plug-in settings and close its editor before copying a version.");
         }
-        if self.parameter_recording_pending() || self.strata_busy() {
+        if self.uncommitted_moves() || self.strata_busy() {
             return Err("Finish editing before copying a version.");
         }
         Ok(())
@@ -2097,6 +2132,9 @@ impl Desktop {
         };
         if self.operation_modal_active() {
             return Ok(false);
+        }
+        if self.device_editor.has_live_moves() {
+            return Err("Wait for the plug-in control move to finish and retry.".into());
         }
         let options = draft.options_at(&workspace.song.tempo);
         let language = self.settings.preview().ui_language();
@@ -3488,10 +3526,7 @@ impl Desktop {
                 }
                 let confirming_history = self.scripts.confirming_history(&action);
                 if confirming_history {
-                    if !confirmation_allowed
-                        || self.parameter_recording_pending()
-                        || self.strata_busy()
-                    {
+                    if !confirmation_allowed || self.uncommitted_moves() || self.strata_busy() {
                         self.scripts.discard_history();
                         return;
                     }
@@ -3761,6 +3796,10 @@ impl Desktop {
                     if self.workspace.as_ref().map(|ws| ws.session.stamp()) == before {
                         return;
                     }
+                } else if self.device_editor.has_live_moves() {
+                    self.device_editor.undo_live_moves();
+                    ctx.request_repaint();
+                    return;
                 }
                 if self
                     .workspace
@@ -3774,6 +3813,10 @@ impl Desktop {
                 self.assistant.cancel_turn();
                 if self.parameter_recording_pending() {
                     self.status("Finish the automation recording before redoing a project edit.");
+                    return;
+                }
+                if self.device_editor.has_live_moves() {
+                    self.status("Wait for the plug-in control move to finish and retry.");
                     return;
                 }
                 if self
@@ -5533,6 +5576,14 @@ impl eframe::App for Desktop {
         if self.exit_approved {
             return;
         }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        self.tick_live_plugin_moves(ctx);
         if !self.recording.capturing() && !self.strata_busy() && !self.exit_approved {
             if let Some(action) = self.device_editor.poll_custom_action() {
                 let result = self.apply_custom_device_action(action, ctx);

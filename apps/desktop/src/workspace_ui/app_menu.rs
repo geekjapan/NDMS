@@ -463,7 +463,7 @@ impl Desktop {
             )
             .on_hover_text(tr("Time signature track"));
         }
-        let writing = self.parameter_recording_pending();
+        let writing = self.uncommitted_moves();
         if let Some(workspace) = &self.workspace
             && !self.show_welcome
         {

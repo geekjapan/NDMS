@@ -1538,7 +1538,7 @@ impl Controller {
         ctx: &Context,
         project: (Option<&ProjectSession>, Option<TrackId>),
         enabled: (bool, bool),
-        surface: (Option<&hosted::Surface<'_>>, Option<hosted::Intent>),
+        surface: (Option<&hosted::Surfaces<'_>>, Option<hosted::Intent>),
         incoming: &mut impl FnMut(bool, u8, u8, u8),
         live: Option<(&[LaunchTarget], &mut usize)>,
     ) -> (
@@ -1564,7 +1564,7 @@ impl Controller {
         ctx: &Context,
         (session, selected): (Option<&ProjectSession>, Option<TrackId>),
         (enabled, writing_parameters): (bool, bool),
-        (surface, intent): (Option<&hosted::Surface<'_>>, Option<hosted::Intent>),
+        (surface, intent): (Option<&hosted::Surfaces<'_>>, Option<hosted::Intent>),
         incoming: &mut impl FnMut(bool, u8, u8, u8),
         live: Option<(&[LaunchTarget], &mut usize, Option<PeerPacket>)>,
     ) -> (
@@ -1613,7 +1613,7 @@ impl Controller {
             {
                 self.learn_target(LearnTarget::Tool(pick));
             }
-            if let Some(surface) = surface {
+            for surface in surface.iter().flat_map(|surfaces| surfaces.iter()) {
                 self.preferences.observe_hosted(session, surface);
             }
             if let Some(LearnTarget::Hosted(target, name)) = self.pending.as_ref()
@@ -2633,6 +2633,8 @@ mod tests {
     mod feedback;
     mod gamepad_learn;
     mod hosted_learn;
+    #[cfg(target_os = "linux")]
+    mod hosted_live;
     mod port_profiles;
     mod rack_learn;
     mod song;

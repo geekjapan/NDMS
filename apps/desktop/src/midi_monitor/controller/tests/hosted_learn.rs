@@ -95,11 +95,12 @@ fn simulate(
         .get_or_insert_with(TestPort::default)
         .queued
         .extend(packets);
+    let surfaces = surface.and_then(|surface| hosted::Surfaces::new([*surface]));
     let (commands, edits, _, _) = controller.poll_with_hosted(
         &Context::default(),
         (Some(session), session.track_id(1)),
         (true, false),
-        (surface, intent),
+        (surfaces.as_ref(), intent),
         &mut |_, _, _, _| {},
         None,
     );
