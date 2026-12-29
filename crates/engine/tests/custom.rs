@@ -800,7 +800,7 @@ fn automation_project(lane: Value) -> (Value, CustomPrograms) {
     );
     let mut lane = lane;
     lane["points"] = json!([{"beat":0.0,"value":0.25},{"beat":0.02,"value":1.0}]);
-    let manifest = json!({"formatVersion":39,"transport":{"tempo":120.0},"tracks":[{
+    let manifest = json!({"formatVersion":39,"transport":{"bpm":120.0},"tracks":[{
         "type":1, "volume":1.0,"pan":0.0, "instrument":voice,
         "midiEffects":[{"kind":1,"bypassed":true}, midi],
         "devices":[audio], "automation":[lane],
@@ -902,8 +902,11 @@ fn custom_rack_project(
         "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"velocity":1.0,"start":0,"length":0.5}]}],
         "automation":[{"target":2,"chain":0,"slot":0,"paramIndex":0,"points":[{"beat":0,"value":0.25}]}]
     });
-    if kind == RackKind::Instrument {
+    if matches!(kind, RackKind::Instrument | RackKind::Drum) {
         chain.instrument.kind = 0;
+        if kind == RackKind::Drum {
+            chain.trigger = 60;
+        }
     }
     rack.chains.push(chain);
     let (doc, path) = ProjectDocument::new()
@@ -914,7 +917,8 @@ fn custom_rack_project(
         track["devices"] = json!([{"builtinKind":5,"state":path}]);
         track["automation"][0]["deviceIndex"] = json!(0);
     } else {
-        track["instrument"] = json!({"kind":3,"state":path});
+        let instrument = if kind == RackKind::Drum { 4 } else { 3 };
+        track["instrument"] = json!({"kind":instrument,"state":path});
         track["automation"][0]["deviceIndex"] = json!(-1);
     }
     (
@@ -950,6 +954,38 @@ fn f2372_audio_rack_keeps_unapproved_custom_lanes_dormant() {
 #[test]
 fn f2372_instrument_rack_keeps_unapproved_custom_lanes_dormant() {
     check_inactive_rack_automation(ndms_racks::RackKind::Instrument);
+}
+
+#[test]
+fn f2372_drum_rack_keeps_unapproved_custom_lanes_dormant() {
+    check_inactive_rack_automation(ndms_racks::RackKind::Drum);
+}
+
+#[test]
+fn f2372_midi_and_instrument_custom_programs_remain_track_only() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    let mut midi = RackState::empty(RackKind::Midi);
+    midi.chains.push(Chain {
+        midi: vec![Child {
+            kind: 7,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    assert!(midi.encode().is_err());
+    midi.chains[0].midi[0].kind = 1;
+    assert!(midi.encode().is_ok());
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 20,
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    assert!(rack.encode().is_err());
+    rack.chains[0].instrument.kind = 0;
+    assert!(rack.encode().is_ok());
 }
 
 #[test]

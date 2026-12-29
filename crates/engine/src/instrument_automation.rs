@@ -696,9 +696,9 @@ pub(crate) fn mixer_document(
             matches!(track, Some(TrackSource::Instrument(source)) if source.automation.owns_lanes);
         let mut rack = None;
         for (i, lane) in lanes.iter().enumerate() {
-            if !(owns && instrument_lane(lane))
-                && !inactive_custom_effect(document, owner, lane, &mut rack)?
-            {
+            let skip = (owns && instrument_lane(lane))
+                || inactive_custom_effect(document, owner, lane, &mut rack)?;
+            if !skip {
                 continue;
             }
             let manifest = projection.get_or_insert_with(|| root.clone());
