@@ -350,6 +350,22 @@ impl HeldAtBoundary {
     }
 }
 
+/// Bound on the last release and the longest note reaching the next effect.
+#[derive(Clone, Copy)]
+pub struct MidiTail {
+    pub frames: u64,
+    pub note_beats: f64,
+}
+
+impl MidiTail {
+    pub fn new(note_beats: f64) -> Self {
+        Self {
+            frames: 0,
+            note_beats,
+        }
+    }
+}
+
 /// A prepared MIDI effects chain for one track. Input uses block-relative offsets
 /// and is ordered by frame, with all-notes-off events first at a shared frame.
 pub struct MidiChain {
@@ -445,65 +461,46 @@ impl MidiChain {
     /// Conservative post-roll after the last input note-off. Pass an upper bound on
     /// authored note duration in beats. Arp Hold can keep playing until transport stops.
     pub fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
-        self.tail_frames_with_arp_rate(max_note_beats, None)
+        self.tail_with_automation(MidiTail::new(max_note_beats), |_, _| None)
+            .map(|tail| tail.frames)
     }
 
-    /// Include the slowest authored rate on an automated Arp.
-    pub fn tail_frames_with_arp_rate(
+    /// Resolve each parameter against the lane that drives this device.
+    pub fn tail_with_automation(
         &self,
-        max_note_beats: f64,
-        minimum_rate: Option<f32>,
-    ) -> Option<u64> {
-        self.tail_frames_with_arp_bounds(max_note_beats, minimum_rate, None)
-    }
-
-    /// Include the slowest rate and longest gate reached by an Arp's lanes.
-    pub fn tail_frames_with_arp_bounds(
-        &self,
-        mut max_note_beats: f64,
-        minimum_rate: Option<f32>,
-        maximum_gate: Option<f32>,
-    ) -> Option<u64> {
-        if !max_note_beats.is_finite() || max_note_beats < 0.0 {
+        mut tail: MidiTail,
+        bounds: impl Fn(usize, usize) -> Option<[f32; 2]>,
+    ) -> Option<MidiTail> {
+        if !tail.note_beats.is_finite() || tail.note_beats < 0.0 {
             return None;
         }
-        let sample_rate = self.sample_rate;
-        let spb = sample_rate * 60.0 / self.tempo.bpm_at(0.0);
-        let mut frames = 0_u64;
-        for device in &self.devices {
+        let rate = self.sample_rate;
+        let spb = rate * 60.0 / self.tempo.bpm_at(0.0);
+        for (slot, device) in self.devices.iter().enumerate() {
             if device.settings.bypassed {
                 continue;
             }
-            let p = &device.settings.params;
+            let range = |index| bounds(slot, index).unwrap_or([device.settings.params[index]; 2]);
             let extra = match device.settings.kind {
                 MidiEffectKind::Arpeggiator => {
-                    let mut adjusted = [0.0; 127];
-                    let arp = if minimum_rate.is_some() || maximum_gate.is_some() {
-                        adjusted.copy_from_slice(p);
-                        adjusted[0] = minimum_rate.map_or(p[0], |rate| rate.min(p[0]));
-                        adjusted[3] = maximum_gate.map_or(p[3], |gate| gate.max(p[3]));
-                        &adjusted[..]
-                    } else {
-                        p
-                    };
-                    let (tail, length) = arp::tail_beats(arp, sample_rate, spb)?;
-                    max_note_beats = length;
-                    tail * spb
+                    let (extra, length) = arp::tail_beats(range, rate, spb)?;
+                    tail.note_beats = length;
+                    extra * spb
                 }
-                MidiEffectKind::Chord => f64::from(p[6].clamp(0.0, 200.0)) * 0.006 * sample_rate,
+                MidiEffectKind::Chord => f64::from(range(6)[1].clamp(0.0, 200.0)) * 0.006 * rate,
                 MidiEffectKind::NoteLength => {
-                    let (tail, length) = length::tail_beats(p, max_note_beats, sample_rate, spb);
-                    max_note_beats = length;
-                    tail * spb
+                    let (extra, length) = length::tail_beats(range, tail.note_beats, rate, spb);
+                    tail.note_beats = length;
+                    extra * spb
                 }
-                MidiEffectKind::Random if p[0] > 0.0 => {
-                    f64::from(p[3].clamp(0.0, 1.0)) * 0.1 * sample_rate
+                MidiEffectKind::Random if range(0)[1] > 0.0 => {
+                    f64::from(range(3)[1].clamp(0.0, 1.0)) * 0.1 * rate
                 }
                 _ => 0.0,
             };
-            frames = frames.saturating_add(extra.ceil() as u64);
+            tail.frames = tail.frames.checked_add(extra.ceil() as u64)?;
         }
-        Some(frames)
+        Some(tail)
     }
 
     /// Capture note ownership across each processor boundary for offline graph edits.

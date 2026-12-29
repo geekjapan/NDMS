@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 use crate::{Block, Note, Output, Settings};
 
+const DIVISIONS: [f64; 8] = [4.0, 2.0, 1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125];
 const MAX_HELD: usize = 32;
 const MAX_SEQUENCE: usize = 256;
 const MAX_REPEATS: usize = MAX_SEQUENCE * 8;
@@ -394,7 +395,6 @@ fn sequence_index(i: usize, range: usize, order: i32) -> usize {
 }
 
 fn step_length(p: &[f32], sample_rate: f64, spb: f64) -> f64 {
-    const DIVISIONS: [f64; 8] = [4.0, 2.0, 1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125];
     if p[1] > 0.5 {
         DIVISIONS[(p[0].round() as i32).clamp(0, 7) as usize]
     } else {
@@ -402,24 +402,38 @@ fn step_length(p: &[f32], sample_rate: f64, spb: f64) -> f64 {
     }
 }
 
-pub(crate) fn tail_beats(p: &[f32], sample_rate: f64, spb: f64) -> Option<(f64, f64)> {
-    let step = step_length(p, sample_rate, spb);
-    let gate = f64::from(p[3].clamp(0.0, 2.0));
+pub(crate) fn tail_beats(
+    range: impl Fn(usize) -> [f32; 2],
+    sample_rate: f64,
+    spb: f64,
+) -> Option<(f64, f64)> {
+    let [sync_min, sync_max] = range(1);
+    let mut step: f64 = 0.0;
+    if sync_max > 0.5 {
+        step = DIVISIONS[range(0)[0].round().clamp(0., 7.) as usize];
+    }
+    if sync_min <= 0.5 {
+        step = step.max(sample_rate / f64::from(range(2)[0].max(0.1)) / spb.max(1.0));
+    }
+    let gate = f64::from(range(3)[1].clamp(0.0, 2.0));
     let mut tail: f64 = 0.0;
     let mut length: f64 = 0.0;
-    let loop_len = (p[11].round() as usize).clamp(1, 16);
+    let loop_len = (range(11)[1].round() as usize).clamp(1, 16);
     for i in 0..loop_len {
-        if p[13 + 5 * 16 + i] < 0.5 || p[13 + 2 * 16 + i] <= 0.0 {
+        if range(93 + i)[1] < 0.5 || range(45 + i)[1] <= 0.0 {
             continue;
         }
-        if p[8] > 0.5 {
+        if range(8)[1] > 0.5 {
             return None;
         }
-        let ratchets = f64::from(p[13 + 3 * 16 + i].round().clamp(1.0, 8.0));
-        let substep = step / ratchets;
-        let duration = f64::from(p[13 + 16 + i].clamp(0.0, 2.0)).max(0.05) * gate * substep;
-        tail = tail.max(step - substep + duration);
-        length = length.max(duration);
+        let len = f64::from(range(29 + i)[1].clamp(0.05, 2.0));
+        // Longer gates favour fewer repeats. Short gates can end later with more repeats.
+        for ratchets in range(61 + i) {
+            let substep = step / f64::from(ratchets.round().clamp(1.0, 8.0));
+            let duration = len * gate * substep;
+            tail = tail.max(step - substep + duration);
+            length = length.max(duration);
+        }
     }
     Some((tail, length))
 }

@@ -266,38 +266,49 @@ impl Length {
     }
 }
 
-pub(crate) fn tail_beats(p: &[f32], max_note: f64, sample_rate: f64, spb: f64) -> (f64, f64) {
-    let mode = (p[2].round() as i32).clamp(0, 2);
-    let clipping = p[10] >= 0.5;
-    let on_release = p[5] >= 0.5;
-    if p[9] >= 0.5 {
+pub(crate) fn tail_beats(
+    range: impl Fn(usize) -> [f32; 2],
+    max_note: f64,
+    sample_rate: f64,
+    spb: f64,
+) -> (f64, f64) {
+    let [legato_min, legato_max] = range(9);
+    if legato_min >= 0.5 {
         return (4.0, 4.0);
     }
-    let velocity = f64::from(p[6].clamp(-1.0, 1.0));
-    let velocity_factor = (1.0 - velocity).max(1.0 + velocity * 63.0 / 64.0);
-    let pitch = f64::from(p[7].clamp(-1.0, 1.0));
-    let pitch_factor = (1.0 + pitch * 60.0 / 24.0).max(1.0 - pitch * 67.0 / 24.0);
-    let factor = velocity_factor * pitch_factor * (1.0 + f64::from(p[8].clamp(0.0, 1.0)));
-    let gate_ratio = f64::from(p[4].clamp(1.0, 200.0)) / 100.0 * factor;
-    let mut duration = match mode {
-        2 => max_note * gate_ratio,
-        1 => f64::from(p[3].clamp(1.0, 2000.0)) / 1000.0 * sample_rate / spb * factor,
-        _ => {
-            DIVISIONS[(p[11].round() as i32).clamp(0, 7) as usize]
-                * f64::from(p[1].clamp(0.05, 2.0))
-                * factor
+    let [vel_lo, vel_hi] = range(6).map(|v| f64::from(v.clamp(-1., 1.)));
+    let [key_lo, key_hi] = range(7).map(|v| f64::from(v.clamp(-1., 1.)));
+    let factor = (1.0 - vel_lo).max(1.0 + vel_hi * 63.0 / 64.0)
+        * (1.0 + key_hi * 60.0 / 24.0).max(1.0 - key_lo * 67.0 / 24.0)
+        * (1.0 + f64::from(range(8)[1].clamp(0., 1.)));
+    let ratio = f64::from(range(4)[1].clamp(1., 200.)) / 100.0 * factor;
+    let [first, last] = range(2).map(|v| v.round().clamp(0., 2.) as usize);
+    let mut tail: f64 = if legato_max >= 0.5 { 4.0 } else { 0.0 };
+    let mut longest = tail;
+    for mode in first..=last {
+        let mut length = match mode {
+            2 => max_note * ratio,
+            1 => f64::from(range(3)[1].clamp(1., 2000.)) / 1000.0 * sample_rate / spb * factor,
+            _ => {
+                // Division 5 is a full bar, followed by dotted and triplet choices.
+                let [lo, hi] = range(11).map(|v| v.round().clamp(0., 7.) as usize);
+                let beats = DIVISIONS[lo..=hi].iter().copied().fold(0., f64::max);
+                beats * f64::from(range(1)[1].clamp(0.05, 2.)) * factor
+            }
+        };
+        if range(10)[0] >= 0.5 {
+            length = length.min(4.0);
         }
-    };
-    if clipping {
-        duration = duration.min(4.0);
+        length = length.max(MIN_LENGTH);
+        longest = longest.max(length);
+        let extra = if mode == 2 && range(5)[1] < 0.5 {
+            (max_note * (ratio - 1.0)).clamp(MIN_LENGTH, length)
+        } else {
+            length
+        };
+        tail = tail.max(extra);
     }
-    duration = duration.max(MIN_LENGTH);
-    let tail = if mode == 2 && !on_release {
-        (max_note * (gate_ratio - 1.0)).clamp(MIN_LENGTH, duration)
-    } else {
-        duration
-    };
-    (tail, duration)
+    (tail, longest)
 }
 
 fn bar_end(beat: f64) -> f64 {

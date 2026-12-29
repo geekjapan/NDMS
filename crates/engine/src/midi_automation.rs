@@ -124,7 +124,7 @@ impl MidiAutomation {
                 Some(6) if child.is_none() => parameter < 8,
                 Some(kind) => MidiEffectKind::ALL
                     .get(kind as usize)
-                    .is_some_and(|kind| kind.automation_parameter_supported(parameter)),
+                    .is_some_and(|kind| kind.automation_parameter_playable(parameter)),
                 None => false,
             };
             if !within_device {
@@ -169,19 +169,16 @@ impl MidiAutomation {
             .any(|lane| lane.child.is_none() && lane.parameter == parameter)
     }
 
-    pub(crate) fn bound(
+    pub(crate) fn bounds(
         &self,
+        child: Option<(usize, usize)>,
         parameter: usize,
-        select: impl FnMut(f32, f32) -> f32,
-    ) -> Option<f32> {
-        self.0
+    ) -> Option<[f32; 2]> {
+        let lane = self
+            .0
             .iter()
-            .find(|lane| lane.child.is_none() && lane.parameter == parameter)?
-            .curve
-            .points()
-            .iter()
-            .map(|point| point.value)
-            .reduce(select)
+            .find(|lane| lane.child == child && lane.parameter == parameter)?;
+        Some(curve_bounds(&lane.curve))
     }
 
     pub(crate) fn driven_by_cv(&mut self, child: Option<(usize, usize)>, parameter: usize) {
@@ -217,4 +214,13 @@ impl MidiAutomation {
             set(lane.child, lane.parameter, value);
         }
     }
+}
+
+pub(crate) fn curve_bounds(curve: &Automation) -> [f32; 2] {
+    curve
+        .points()
+        .iter()
+        .fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], point| {
+            [lo.min(point.value), hi.max(point.value)]
+        })
 }

@@ -920,23 +920,25 @@ impl TrackMidi {
     }
 
     pub(crate) fn tail_frames(&self, max_note_beats: f64) -> Option<u64> {
-        let mut sum = 0_u64;
+        let mut tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         for stage in &self.stages {
-            let tail = match stage {
+            match stage {
                 MidiStage::Leaf(index, chain) => {
-                    let automation = self.automation.get(*index);
-                    chain.tail_frames_with_arp_bounds(
-                        max_note_beats,
-                        automation.and_then(|lanes| lanes.bound(0, f32::min)),
-                        automation.and_then(|lanes| lanes.bound(3, f32::max)),
-                    )
+                    tail = chain.tail_with_automation(tail, |slot, parameter| {
+                        self.automation.get(index + slot)?.bounds(None, parameter)
+                    })?;
                 }
-                MidiStage::Custom(_, custom) => Some(custom.tail_frames()),
-                MidiStage::Rack(_, rack) => rack.tail_frames(max_note_beats),
-            }?;
-            sum = sum.checked_add(tail)?;
+                MidiStage::Custom(_, custom) => {
+                    tail.frames = tail.frames.checked_add(custom.tail_frames())?
+                }
+                MidiStage::Rack(_, rack) => {
+                    tail.frames = tail
+                        .frames
+                        .checked_add(rack.tail_frames(tail.note_beats)?)?
+                }
+            }
         }
-        Some(sum)
+        Some(tail.frames)
     }
 
     pub(crate) fn reset(&mut self) {
