@@ -206,3 +206,232 @@ fn controller_input_bound_and_invalid_duplicate_are_atomic() {
     session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
 }
+
+fn tempo_session() -> ProjectSession {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    manifest["tracks"] = json!([
+        {"type":0,"audioClips":[{"startBeat":8.0,"lengthFrames":48000},
+            {"startBeat":8.0,"lengthFrames":48000,"warpEnabled":true}]},
+        {"type":1,"midiClips":[{"startBeat":8.0,"lengthBeats":1}]}
+    ]);
+    ProjectSession::new(doc.with_manifest(manifest).unwrap())
+}
+
+fn write_tempo(client: Client, points: &Value) -> Value {
+    client.tool(
+        "set_automation_points",
+        json!({"trackId":0,"laneIndex":0,"points":points}),
+        None,
+    )
+}
+
+#[test]
+fn tempo_jump_replaces_both_sides_and_reprojects_natural_audio_once() {
+    let mut session = tempo_session();
+    let original = session.document().manifest().clone();
+    let mut server = McpServer::start(0).unwrap();
+    let edited = owner(&mut server, &mut session, |client| {
+        let read = || {
+            result(&client.tool(
+                "get_automation_points",
+                json!({"trackId":0,"laneIndex":0}),
+                None,
+            ))
+        };
+        let raw = json!([{"beat":2,"value":120,"curve":0.5},{"beat":4,"value":60,"curve":0},
+            {"beat":2,"value":90,"curve":0},{"beat":0,"value":120,"curve":0},{"beat":2,"value":60,"curve":0}]);
+        result(&write_tempo(client, &raw));
+        let jump = read();
+        assert_eq!(jump.as_array().unwrap().len(), 5);
+        assert_eq!(jump[1], json!({"beat":2.0,"value":120.0,"curve":0.5}));
+        assert_eq!(jump[2]["value"], 90.);
+        assert_eq!(jump[3]["value"], 60.);
+        result(&write_tempo(client, &json!([])));
+        assert_eq!(read(), json!([]));
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(read(), jump);
+        jump
+    });
+    let timeline = session.playback_tempo().unwrap();
+    assert_eq!(timeline.bpm_before(2.), 120.);
+    assert_eq!(timeline.bpm_at(2.), 60.);
+    assert_eq!(timeline.seconds_at(4.), 3.);
+    assert_eq!(timeline.beat_at_seconds(4.), 5.);
+    let after = session.document().manifest().clone();
+    assert_eq!(after["tracks"][0]["audioClips"][0]["startBeat"], 5.);
+    assert_eq!(after["tracks"][0]["audioClips"][1]["startBeat"], 8.);
+    assert_eq!(after["tracks"][1]["midiClips"][0]["startBeat"], 8.);
+    assert_eq!(after["master"]["automation"][0]["points"], edited);
+    let undone = session.undo(session.stamp()).unwrap();
+    assert_eq!(&original, session.document().manifest());
+    assert!(!session.can_undo());
+    session.redo(undone).unwrap();
+    assert_eq!(&after, session.document().manifest());
+    owner(&mut server, &mut session, |client| {
+        result(&client.tool(
+            "remove_automation_lane",
+            json!({"trackId":0,"laneIndex":0}),
+            None,
+        ));
+    });
+    assert_eq!(session.document().manifest()["tracks"], original["tracks"]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(&after, session.document().manifest());
+}
+
+#[test]
+fn compiled_tempo_budget_includes_the_implicit_zero_but_allows_jump_pairs() {
+    let mut session = tempo_session();
+    let stamp = session.stamp();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let mut points = (1..=4096)
+            .map(|beat| json!({"beat":beat,"value":120,"curve":0}))
+            .collect::<Vec<_>>();
+        let failed = write_tempo(client, &json!(points));
+        assert_eq!(failed["result"]["isError"], true);
+        assert_eq!(recent(&failed), &json!(stamp));
+        points.pop();
+        points.push(json!({"beat":4095,"value":60,"curve":0}));
+        points.push(json!({"beat":-1,"value":500,"curve":0}));
+        result(&write_tempo(client, &json!(points)));
+        let lanes = result(&client.tool("list_automation", json!({"trackId":0}), None));
+        assert_eq!(lanes[0]["pointCount"], 4097);
+    });
+    let map = session.playback_tempo().unwrap();
+    assert_eq!(map.bpm_at(0.), 300.);
+    assert_eq!(map.bpm_before(4095.), 120.);
+    assert_eq!(map.bpm_at(4095.), 60.);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn dense_automation_preserves_jump_order_extensions_and_audio_levels() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    let mut previous = (1..=9000)
+        .map(|beat| json!({"beat":beat,"value":1.}))
+        .collect::<Vec<_>>();
+    previous.splice(
+        0..0,
+        [
+            json!({"beat":0.125,"value":0.5,"tag":"in"}),
+            json!({"beat":0.125,"value":0.6,"tag":"out"}),
+        ],
+    );
+    let pan = json!({"target":1,"points":[{"beat":0,"value":0}]});
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":6},
+        "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":1,"velocity":0.75}]}],
+        "automation":[{"target":0,"tag":"level","points":previous},pan]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let write = |points: &[Value]| {
+            client.tool(
+                "set_automation_points",
+                json!({"trackId":track,"laneIndex":0,"points":points}),
+                None,
+            )
+        };
+        let mut points = (1..=300)
+            .rev()
+            .map(|beat| json!({"beat":beat,"value":1,"curve":0}))
+            .collect::<Vec<_>>();
+        points.extend([
+            json!({"beat":0.125,"value":0,"curve":-0.5}),
+            json!({"beat":0,"value":0,"curve":0}),
+            json!({"beat":0.125,"value":1,"curve":0.75}),
+        ]);
+        let updated = write(&points);
+        result(&updated);
+        let read = || {
+            result(&client.tool(
+                "get_automation_points",
+                json!({"trackId":track,"laneIndex":0}),
+                None,
+            ))
+        };
+        let edited = read();
+        assert_eq!(edited.as_array().unwrap().len(), 303);
+        assert_eq!(edited[1], json!({"beat":0.125,"value":0.0,"curve":-0.5}));
+        assert_eq!(edited[2], json!({"beat":0.125,"value":1.0,"curve":0.75}));
+        points.last_mut().unwrap()["value"] = json!(3);
+        let invalid = write(&points);
+        assert_eq!(invalid["result"]["isError"], true);
+        assert_eq!(recent(&invalid), recent(&updated));
+        assert_eq!(read(), edited);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(read().as_array().unwrap().len(), 9002);
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        assert_eq!(read(), edited);
+    });
+    let lanes = &session.document().manifest()["tracks"][0]["automation"];
+    assert_eq!(lanes[1], pan);
+    assert_eq!(lanes[0]["tag"], "level");
+    assert_eq!(lanes[0]["points"][1]["tag"], "in");
+    assert_eq!(lanes[0]["points"][2]["tag"], "out");
+    let mut frames = vec![[0.; 2]; 4096];
+    assert!(
+        ndms_engine::Renderer::render_audition(session.document(), 48000, &mut frames, || false)
+            .unwrap()
+    );
+    assert!(frames[..3000].iter().all(|f| *f == [0.; 2]));
+    assert!(frames[3000..].iter().any(|f| f[0].abs() > 0.001));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(&before, session.document().manifest());
+}
+
+#[test]
+fn lane_limit_rejects_overflow_without_losing_redo() {
+    let mut session = tempo_session();
+    let mut server = McpServer::start(0).unwrap();
+    let track = session.track_id(1).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let add = client.tool(
+            "add_automation_lane",
+            json!({"trackId":track,"target":"midi_cc","ctl":"mod"}),
+            None,
+        );
+        assert_eq!(result(&add), 0);
+        let schema = Toolsets::default()
+            .definition("set_automation_points")
+            .unwrap();
+        assert_eq!(
+            schema["inputSchema"]["properties"]["points"]["maxItems"],
+            8192
+        );
+        let write = |points| {
+            client.tool(
+                "set_automation_points",
+                json!({"trackId":track,"laneIndex":0,"points":points}),
+                None,
+            )
+        };
+        let p = json!({"beat":0,"value":0,"curve":0});
+        let mut dense = vec![p; 8192];
+        dense.last_mut().unwrap()["value"] = json!(1);
+        result(&write(json!(dense)));
+        let undone = client.tool("undo", json!({}), None);
+        assert_eq!(result(&undone), true);
+        dense.push(json!({"beat":0,"value":1,"curve":0}));
+        assert_eq!(write(json!(dense))["result"]["isError"], true);
+        let bad = write(json!([{"beat":1,"value":0.5,"curve":0},{"beat":1,"value":1,"curve":2}]));
+        assert_eq!(bad["result"]["isError"], true);
+        assert_eq!(recent(&bad), recent(&undone));
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        let read = result(&client.tool(
+            "get_automation_points",
+            json!({"trackId":track,"laneIndex":0}),
+            None,
+        ));
+        assert_eq!(read.as_array().unwrap().len(), 8192);
+        assert_eq!(read[0]["value"], 0.);
+        assert_eq!(read[8191]["value"], 1.);
+    });
+}

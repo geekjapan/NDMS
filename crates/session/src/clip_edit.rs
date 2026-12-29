@@ -211,7 +211,7 @@ pub(crate) fn trim_arrangement(
 // The command carries only the three editable numbers. Keep the original
 // row when editing levels or bends in place, including either side of a jump.
 // For a move, unchanged neighbours may fall between the moved points.
-fn saved_envelope(
+pub(crate) fn saved_envelope(
     previous: Option<&Value>,
     points: &[ClipEnvelopePoint],
 ) -> Result<Vec<Value>, SessionError> {

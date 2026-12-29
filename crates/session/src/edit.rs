@@ -931,6 +931,11 @@ impl<'a> Candidate<'a> {
             | SetCustomDeviceSample { .. }
             | PutScript { .. }
             | RemoveScript { .. } => crate::program_authoring::apply(self, command)?,
+            ReplaceAutomationPoints {
+                target,
+                index,
+                points,
+            } => crate::curves::replace_automation(self, *target, *index, points)?,
             SetAutomationPoint {
                 target,
                 beat,

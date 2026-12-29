@@ -52,7 +52,7 @@ const GROUPS: &[&str] = &[
 ];
 const MAX_EDITS: usize = 256;
 const MAX_NOTES: usize = 4096;
-const MAX_CURVE_POINTS: usize = 8192;
+const MAX_CURVE_POINTS: usize = 2 * ndms_transport::TempoMap::MAX_POINTS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Toolsets(u16);
@@ -255,7 +255,7 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         },"required":["beat","value"],"additionalProperties":false}})
         }
         "points" => {
-            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            json!({"type":"array","maxItems":MAX_CURVE_POINTS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"},"curve":{"type":"number"}
         },"required":["beat","value","curve"],"additionalProperties":false}})
         }
@@ -334,11 +334,11 @@ impl Tool {
                 "notes" => value
                     .as_array()
                     .is_some_and(|notes| notes.len() <= MAX_NOTES),
-                "controller_points" => value
+                "points" | "controller_points" => value
                     .as_array()
                     .is_some_and(|points| points.len() <= MAX_CURVE_POINTS),
-                "array" | "raw" | "points" | "sections" | "edits" | "track_ids"
-                | "group_track_ids" | "download_ids" => value
+                "array" | "raw" | "sections" | "edits" | "track_ids" | "group_track_ids"
+                | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "preview_surfaces" => value.as_array().is_some_and(|names| {
@@ -875,7 +875,7 @@ static TOOLS: &[Tool] = &[
     tool!("reenable_automation", ["arrangement"], AutomationChange, "Resume playback of overridden automation on one lane or all lanes of the track. Returns how many lanes were re-enabled.", "trackId":"integer","laneIndex":"integer?" = -1),
     tool!("list_automation", ["arrangement"], Read, "List track automation lanes.", "trackId":"integer"),
     tool!("get_automation_points", ["arrangement"], Read, "Read an automation lane's points.", "trackId":"integer", "laneIndex":"integer"),
-    tool!("set_automation_points", ["arrangement"], Change, "Replace a supported existing automation lane's breakpoints atomically.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
+    tool!("set_automation_points", ["arrangement"], Change, "Replace one automation lane in one undo step. Equal-beat points form a jump in input order. Tempo allows 4096 distinct beats including beat zero.", "trackId":"integer", "laneIndex":"integer", "points":"points"),
     tool!("set_track_group", ["arrangement"], Change, "Move a track into a group. Use -1 for top level.", "trackId":"integer", "groupId":"integer"),
     tool!("set_send", ["mixer"], Change, "Set a track's send level to a return bus. Levels clamp to 0..1.", "trackId":"integer", "returnBus":"integer", "level":"number"),
     tool!("search_manual", ["ai"], Reference, "Search the bundled manual offline.", "query":"string", "limit":"integer?"),

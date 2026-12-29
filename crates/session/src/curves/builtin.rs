@@ -407,7 +407,10 @@ pub(crate) fn apply(
     Ok(())
 }
 
-fn keep_unwarped_starts(manifest: &mut Value, from: &TempoMap) -> Result<(), SessionError> {
+pub(super) fn keep_unwarped_starts(
+    manifest: &mut Value,
+    from: &TempoMap,
+) -> Result<(), SessionError> {
     let to = TempoMap::from_manifest(manifest)?;
     if *from == to {
         return Ok(());
