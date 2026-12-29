@@ -204,16 +204,19 @@ fn f1760_the_presets_that_the_window_creates_join_the_packs_and_the_card() {
     let labels = bank.packs(|labels| !labels.is_empty());
     assert_eq!(labels, ["Grand Piano / Bell", "Grand Piano / Piano"]);
 
-    // The card of the new track names its preset, and the next one down the list is the last.
+    // The card of the new track names its preset, and steps to the one before it.
     let track = bank.fonts.track(5);
     let app = &mut bank.fonts.app;
     app.inspector = crate::Inspector::Devices;
+    app.show_mixer = false;
     app.dispatch(crate::Action::SelectTrack(track), &bank.fonts.ctx);
+    bank.wait_for("Mosaic");
+    bank.click("Mosaic");
     bank.wait_for("Grand Piano / Piano");
     let before = bank.fonts.manifest();
     bank.click("Grand Piano / Piano");
-    bank.wait_for("Grand Piano / Bell");
-    bank.click("Grand Piano / Bell");
+    bank.wait_for("Previous preset");
+    bank.click("Previous preset");
     let old = bank.fonts.session().stamp();
     bank.fonts
         .wait(|app| app.workspace.as_ref().unwrap().session.stamp() != old);
