@@ -202,13 +202,21 @@ pub(super) fn run_model(
         job.cancellation.check()?;
         return Ok(super::mcp::tests::synthetic_output(model, audio));
     }
-    let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
-    let runtime = OnnxRuntime::load_pinned(&pinned_file(folder, runtime)?, job)?;
-    let mut session = runtime.open_pinned(model, &pinned_file(folder, model.pin())?, 1, job)?;
+    let mut session = open_model(model, folder, job)?;
     match model {
         Model::BasicPitch => transcribe(audio, &mut session, job).map(Output::Midi),
         Model::HtDemucs => separate(audio, &mut session, job).map(Output::Stems),
     }
+}
+
+pub(super) fn open_model(
+    model: Model,
+    folder: &Path,
+    job: &mut Job<'_>,
+) -> Result<OnnxSession, AnalysisError> {
+    let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
+    let runtime = OnnxRuntime::load_pinned(&pinned_file(folder, runtime)?, job)?;
+    runtime.open_pinned(model, &pinned_file(folder, model.pin())?, 1, job)
 }
 
 fn audio_path(path: &Path) -> Result<PathBuf, AnalysisError> {

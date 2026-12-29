@@ -541,7 +541,12 @@ fn separated_take_stems_can_be_copied_without_changing_the_source_comp() {
     let work = session
         .prepare_audio_clip_analysis(session.stamp(), source, 0)
         .unwrap();
-    let stems = std::array::from_fn(|_| PreparedAudio::stage(audio.clone(), 2).unwrap());
+    let stems = std::array::from_fn(|_| {
+        PreparedAudio::stage(audio.clone(), 2)
+            .unwrap()
+            .streamed()
+            .unwrap()
+    });
     let result = work.prepare_stems(stems).unwrap();
     let AudioAnalysisReceipt::Stems { tracks, .. } = result.receipt() else {
         unreachable!()

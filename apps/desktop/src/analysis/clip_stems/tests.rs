@@ -10,8 +10,9 @@ use std::{
 use eframe::egui::{
     self, Context, Event, FullOutput, Modifiers, PointerButton, RawInput, accesskit,
 };
-use ndms_analysis::{AssetStatus, Cancellation};
+use ndms_analysis::{AssetStatus, Cancellation, Stem, Stems, fit_stem};
 use ndms_engine::Renderer;
+use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use ndms_session::{AudioAnalysisReceipt, Command, ProjectSession};
 use serde_json::{Value, json};
@@ -107,6 +108,33 @@ pub(in crate::analysis) fn synthetic_stems(input: &Audio) -> Stems {
                 .collect(),
         }),
     }
+}
+
+pub(super) fn prepare_clip_stems(
+    source: AudioClipAnalysis,
+    job: &mut Job<'_>,
+    model: impl FnOnce(&Audio, &mut Job<'_>) -> Result<Stems, AnalysisError>,
+) -> Result<AudioAnalysisEdit, ClipError> {
+    use std::io::{Seek, SeekFrom};
+    process_region(source, job, |reader, range, job| {
+        let audio = crate::analysis::mcp::read_clip_frames(reader, range.clone(), job)?;
+        let stems = model(&audio, job)?;
+        let mut assets = Vec::new();
+        for stem in Stem::ALL {
+            let block = fit_stem(&stems, stem, job.cancellation)
+                .map_err(|_| AnalysisError::Audio("invalid stem result"))?;
+            let asset = StreamedAudio::stage_wav_with(|file| -> Result<_, OutputError> {
+                Audio::write_wav_header(&mut *file, audio.sample_rate, reader.len(), 2)?;
+                file.set_len(44 + reader.len() as u64 * 8)?;
+                file.seek(SeekFrom::Start(44 + range.start as u64 * 8))?;
+                block.write_wav_pcm(file, 2)?;
+                Ok(())
+            })
+            .unwrap();
+            assets.push(asset);
+        }
+        Ok(assets.try_into().unwrap())
+    })
 }
 
 fn edit(
@@ -357,36 +385,122 @@ fn f0938_bad_model_result_and_stale_preview_leave_source_and_history_unchanged()
     assert_eq!(fs::read(&sample).unwrap(), bytes);
 }
 
-#[test]
-fn f0938_rejects_a_trim_whose_full_stems_would_exceed_the_asset_limit() {
+fn extend_wav(path: &Path, frames: usize) {
     use std::io::{Seek, SeekFrom, Write};
-
-    let (scratch, session, _) = fixture(8000, |_| {});
-    let path = scratch.path().join("mix.wav");
     let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    let data_bytes = ((PreparedAudio::MAX_VERIFIED_FRAMES + 1) * 8) as u32;
+    let data_bytes = u32::try_from(frames * 8).unwrap();
     file.seek(SeekFrom::Start(4)).unwrap();
     file.write_all(&(data_bytes + 36).to_le_bytes()).unwrap();
     file.seek(SeekFrom::Start(40)).unwrap();
     file.write_all(&data_bytes.to_le_bytes()).unwrap();
     file.set_len(u64::from(data_bytes) + 44).unwrap();
-    drop(file);
+}
 
-    let outcome = prepare_clip_stems(
-        source(&session),
-        &mut Job {
-            cancellation: &Cancellation::default(),
-            progress: &mut |_| {
-                panic!("an oversized asset should be rejected before audio preparation")
+#[test]
+fn f0938_uses_the_processed_range_including_context_for_the_ten_minute_limit() {
+    const RATE: usize = 44100;
+    for (seconds, start, length, warp, accepted) in [
+        (30, 0, 0, false, true),
+        (31, 0, 0, false, true),
+        (600, 0, 0, false, true),
+        (601, 0, 0, false, false),
+        (700, 50, 598 * RATE, false, true),
+        (700, 50, 598 * RATE + 1, false, false),
+        (700, 50, RATE, true, false),
+    ] {
+        let (scratch, session, _) = fixture(RATE as u32, |clip| {
+            clip["sourceOffsetFrames"] = json!(start * RATE);
+            clip["lengthFrames"] = json!(length);
+            if warp {
+                clip["warpEnabled"] = json!(1);
+                clip["warpBeats"] = json!(10);
+            }
+        });
+        extend_wav(&scratch.path().join("mix.wav"), seconds * RATE);
+        let cancellation = Cancellation::default();
+        let mut requested = None;
+        let result = prepare_clip_stems(
+            source(&session),
+            &mut Job {
+                cancellation: &cancellation,
+                progress: &mut |p| {
+                    requested = Some(p.total);
+                    cancellation.cancel();
+                },
             },
-        },
-        |_, _| panic!("an oversized asset should not run the model"),
+            |_, _| panic!("cancelled before model loading"),
+        );
+        if accepted {
+            assert_eq!(
+                requested,
+                Some((seconds.min(600) * RATE) as u64),
+                "{seconds}s"
+            );
+            assert!(matches!(
+                result,
+                Err(ClipError::Analysis(AnalysisError::Cancelled))
+            ));
+        } else {
+            assert!(requested.is_none());
+            assert!(matches!(result, Err(ClipError::InvalidInput(_))));
+        }
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn f0938_six_minute_source_keeps_full_length_silent_edges_and_a_ten_second_trim() {
+    const RATE: usize = 48_000;
+    const TOTAL: usize = RATE * 360;
+    let (scratch, mut session, _) = fixture(RATE as u32, |clip| {
+        clip["sourceOffsetFrames"] = json!(2 * RATE);
+        clip["lengthFrames"] = json!(10 * RATE);
+    });
+    let path = scratch.path().join("mix.wav");
+    extend_wav(&path, TOTAL);
+    let original = session.document().manifest().clone();
+    let change = edit(source(&session), &Cancellation::default(), |input| {
+        assert_eq!(input.frames.len(), 12 * RATE);
+        synthetic_stems(input)
+    });
+    change.commit(&mut session).unwrap();
+    let saved =
+        ndms_storage::save_as(session.document(), &scratch.path().join("trim.nota")).unwrap();
+    for doc in [session.document(), &saved] {
+        for track in &doc.manifest()["tracks"].as_array().unwrap()[3..7] {
+            let clip = &track["audioClips"][0];
+            assert_eq!(clip["sourceOffsetFrames"], 2 * RATE);
+            assert_eq!(clip["lengthFrames"], 10 * RATE);
+            let file = doc
+                .resolve_sample(clip["sample"].as_str().unwrap())
+                .unwrap();
+            if std::ptr::eq(doc, session.document()) {
+                assert!(doc.streamed_sample(&file).is_some());
+            }
+            let mut reader = ndms_media::WavReader::open(fs::File::open(file).unwrap()).unwrap();
+            assert_eq!(reader.sample_rate(), RATE as u32);
+            assert_eq!(reader.len(), TOTAL);
+            let mut block = [[0.0; 2]; 256];
+            for position in [RATE - 256, 2 * RATE, 13 * RATE, TOTAL - 256] {
+                assert_eq!(
+                    reader.read_frames(position, &mut block).unwrap(),
+                    block.len()
+                );
+                assert_eq!(block.iter().any(|f| *f != [0.0; 2]), position == 2 * RATE);
+            }
+        }
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
     );
-    assert!(matches!(
-        outcome,
-        Err(ClipError::Analysis(AnalysisError::TooLarge))
-    ));
-    assert!(!session.can_undo());
+    assert_eq!(fs::metadata(path).unwrap().len(), (TOTAL * 8 + 44) as u64);
 }
 
 fn desktop(session: &ProjectSession) -> (Desktop, Context) {
