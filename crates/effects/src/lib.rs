@@ -22,6 +22,7 @@ mod eq;
 pub use eq::{EqAnnotations, EqBandResponse};
 mod eq3;
 pub use eq3::eq3_summary;
+mod idle;
 mod metadata;
 mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};

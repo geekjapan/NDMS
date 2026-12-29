@@ -5,6 +5,7 @@
 use std::f64::consts::PI;
 
 use super::{Biquad, Delay, Param, PeakWindow, fast_gain, initial, param, parameter_index, retain};
+use crate::idle::QuietFrames;
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 
 const PARAMS: [Param; 11] = [
@@ -156,6 +157,7 @@ impl Limiter {
 }
 
 pub(super) struct AutoGain {
+    quiet: QuietFrames,
     rate: f64,
     params: [f32; PARAMS.len()],
     coefficients: [Biquad; 2],
@@ -170,6 +172,7 @@ pub(super) struct AutoGain {
 impl AutoGain {
     pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
         Ok(Self {
+            quiet: QuietFrames::default(),
             rate,
             params: initial(state, &PARAMS)?,
             coefficients: k_weighting(rate),
@@ -184,6 +187,13 @@ impl AutoGain {
 }
 
 impl Processor for AutoGain {
+    fn is_idle(&self) -> bool {
+        self.quiet.elapsed(0)
+            && self.meter.silent
+            && self.input.momentary < GATE
+            && self.meter.output[0] < GATE
+    }
+
     fn device_text(&self, id: i32) -> Option<String> {
         use std::fmt::Write;
         if id != 0 {
@@ -304,6 +314,8 @@ impl Processor for AutoGain {
         let key = context
             .sidechain
             .filter(|key| key.frames.len() >= frames.len());
+        let silent = crate::quiet_audio(frames)
+            && key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
         if key.is_none() {
             self.reference.primed = false;
         }
@@ -412,6 +424,8 @@ impl Processor for AutoGain {
             }
         }
         self.meter.limiter_now = limiter_now;
+        self.quiet
+            .observe(frames.len(), silent && crate::quiet_audio(frames));
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -512,6 +526,7 @@ impl Processor for AutoGain {
     }
 
     fn reset(&mut self) {
+        self.quiet = QuietFrames::default();
         self.meter = LevelMeter::default();
         self.input = Level::default();
         self.reference = Level::default();
@@ -528,6 +543,7 @@ impl Processor for AutoGain {
         let index = index as usize;
         if let Some(spec) = PARAMS.get(index) {
             self.params[index] = spec.clamp(value);
+            self.quiet = QuietFrames::default();
         }
     }
 

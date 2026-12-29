@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use super::{
     Biquad, Delay, Param, PeakWindow, Ramp, follow, initial, param, parameter_index, retain,
 };
+use crate::idle::QuietFrames;
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 
 mod observation;
@@ -82,6 +83,7 @@ impl Biquad {
 }
 
 pub(super) struct Ceiling {
+    quiet: QuietFrames,
     rate: f64,
     params: [f32; PARAMS.len()],
     envelope: f32,
@@ -105,6 +107,7 @@ impl Ceiling {
     pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
         let capacity = ((rate * 0.010) as usize + 2).max(PROTECTION + 1);
         Ok(Self {
+            quiet: QuietFrames::default(),
             rate,
             params: initial(state, &PARAMS)?,
             envelope: 1.0,
@@ -127,6 +130,10 @@ impl Ceiling {
 }
 
 impl Processor for Ceiling {
+    fn is_idle(&self) -> bool {
+        self.quiet.elapsed(0)
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
@@ -170,6 +177,8 @@ impl Processor for Ceiling {
         let key = context
             .sidechain
             .filter(|key| key.frames.len() >= frames.len());
+        let silent = crate::quiet_audio(frames)
+            && key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
         let key_gain = key.map_or(1.0, |key| db_gain(key.gain_db));
         self.ramp.begin(db_gain(gain), frames.len());
         let required = |peak: f32| if peak > ceiling { ceiling / peak } else { 1.0 };
@@ -269,6 +278,8 @@ impl Processor for Ceiling {
         if let Some(meter) = &mut self.meter {
             meter.end(self.block_reduction);
         }
+        self.quiet
+            .observe(frames.len(), silent && crate::quiet_audio(frames));
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -399,6 +410,7 @@ impl Processor for Ceiling {
     }
 
     fn reset(&mut self) {
+        self.quiet = QuietFrames::default();
         if let Some(meter) = &mut self.meter {
             meter.reset();
         }
@@ -425,6 +437,7 @@ impl Processor for Ceiling {
         let index = index as usize;
         if let Some(spec) = PARAMS.get(index) {
             self.params[index] = spec.clamp(value);
+            self.quiet = QuietFrames::default();
         }
     }
 
