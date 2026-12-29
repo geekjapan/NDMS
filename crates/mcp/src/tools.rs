@@ -471,7 +471,7 @@ static TOOLS: &[Tool] = &[
         UserPresetView,
         "List owner-approved Browser presets. Use the returned opaque path value with apply_user_preset."
     ),
-    tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track and effects append to targetTrackId. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
+    tool!("apply_user_preset", ["library"], UserPresetChange, "Apply an approved Browser preset. Instruments create a new track. Effects append to targetTrackId, which can be the overview's masterTrackId for an audio effect. Returns an empty string on success or a warning.", "path":"string","targetTrackId":"integer"),
     tool!("save_preset", ["library"], HostDestroy, "Ask the desktop owner to save a device, rack or hosted plug-in as a new Browser preset. Use deviceIndex -1 for the instrument or -1000 minus index for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","displayName":"string"),
     tool!("search_samples", ["library"], Samples, "Search the approved local sample index by names, kind, tempo, and key. Returns opaque sample references.", "kind":"string?", "bpmMin":"number?" = 0, "bpmMax":"number?" = 0, "key":"string?", "text":"string?", "limit":"integer?" = 50),
     tool!("get_sample_info", ["library"], Samples, "Read metadata for an approved sample reference returned by search_samples.", "path":"string"),
