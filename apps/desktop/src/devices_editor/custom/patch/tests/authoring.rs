@@ -382,3 +382,31 @@ fn f2379_drop_on_an_empty_board_then_add_and_remove_io_without_touching_extras()
     ui.click("Undo patch edit");
     assert_eq!(ui.graph(), connected);
 }
+
+#[test]
+fn f2379_clear_instrument_voices_omits_the_key_and_restores_the_default() {
+    use eframe::egui::{Key, Modifiers};
+    let mut ui = Headless::new(crate::devices_editor::custom::starter(Kind::Instrument));
+    ui.kind = Kind::Instrument;
+    ui.click("Start a patch");
+    let original = ui.graph();
+    ui.replace("Patch voices", "16");
+    let changed = ui.graph();
+    assert_eq!(changed["voices"], 16);
+    ui.click("Convert to code");
+    assert!(ui.draft().source.contains("voices: 16,"));
+    ui.click("Back to the patch");
+    ui.replace("Patch voices", "65");
+    assert_eq!(ui.graph(), changed);
+    ui.click("Patch voices");
+    ui.key(Key::A, Modifiers::COMMAND);
+    ui.key(Key::Backspace, Modifiers::NONE);
+    ui.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(ui.graph(), original);
+    ui.click("Undo patch edit");
+    assert_eq!(ui.graph(), changed);
+    ui.click("Redo patch edit");
+    assert_eq!(ui.graph(), original);
+    ui.click("Convert to code");
+    assert!(ui.draft().source.contains("voices: 8,"));
+}

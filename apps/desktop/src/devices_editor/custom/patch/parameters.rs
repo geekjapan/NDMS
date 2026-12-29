@@ -12,6 +12,7 @@ use super::{
 };
 
 pub(super) enum ParameterEdit {
+    Voices(String),
     Add,
     Remove(usize),
     Set {
@@ -24,6 +25,18 @@ pub(super) enum ParameterEdit {
 pub(super) fn show(ui: &mut Ui, document: &Value) -> Option<ParameterEdit> {
     let mut edit = None;
     ui.horizontal_wrapped(|ui| {
+        if document["kind"] == "instrument" {
+            ui.label("Voices")
+                .on_hover_text("1 to 64. Leave blank for 8.");
+            let voices = document["voices"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            if let Some(text) = field(ui, "Patch voices", &voices, "8", 50.0) {
+                edit = Some(ParameterEdit::Voices(text));
+            }
+            ui.separator();
+        }
         ui.strong("Parameters");
         let add = ui.button("Add parameter");
         if project_focus(ui, add).clicked() {
@@ -86,9 +99,20 @@ pub(super) fn show(ui: &mut Ui, document: &Value) -> Option<ParameterEdit> {
 
 impl ParameterEdit {
     pub(super) fn apply(self, doc: &mut Value) -> Result<(), String> {
-        let params = array(&mut doc["params"]);
         match self {
+            Self::Voices(text) if text.is_empty() => {
+                doc.as_object_mut().unwrap().remove("voices");
+            }
+            Self::Voices(text) => {
+                let voices = text
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or("Voices must be between 1 and 64, or blank for the default.")?;
+                doc["voices"] = voices.into();
+            }
             Self::Add => {
+                let params = array(&mut doc["params"]);
                 let id = (1..)
                     .map(|n| format!("p{n}"))
                     .find(|name| !params.iter().any(|p| p["id"] == *name))
@@ -100,6 +124,7 @@ impl ParameterEdit {
                 key: "id",
                 text,
             } => {
+                let params = array(&mut doc["params"]);
                 let old = params[index]["id"].as_str().unwrap().to_owned();
                 if old == text {
                     return Ok(());
@@ -114,6 +139,7 @@ impl ParameterEdit {
                 references(doc, &old, Some(&text));
             }
             Self::Set { index, key, text } => {
+                let params = array(&mut doc["params"]);
                 params[index][key] = if key == "unit" {
                     text.into()
                 } else {
@@ -125,6 +151,7 @@ impl ParameterEdit {
                 };
             }
             Self::Remove(index) => {
+                let params = array(&mut doc["params"]);
                 let removed = params.remove(index);
                 let old = removed["id"].as_str().unwrap();
                 if !params.iter().any(|p| p["id"] == old) {
