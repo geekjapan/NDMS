@@ -289,6 +289,8 @@ impl Source {
 
     pub(super) fn close_track(&mut self, track: usize, generation: u64, frame: u64) {
         self.virtual_routes.remove(&track);
+        self.virtual_events
+            .retain(|(_, event)| event.track != track);
         self.gamepad.tracks.retain(|&(id, _)| id != track);
         self.hardware.retain_mut(|(_, routes)| {
             routes.tracks.retain(|&(id, _)| id != track);
@@ -439,6 +441,7 @@ impl Source {
         rate: u32,
         generation: u64,
         stop: Option<u64>,
+        punch_in: Option<u64>,
         punch_out: Option<u64>,
     ) -> Result<(), String> {
         let rolling = self
@@ -493,7 +496,10 @@ impl Source {
                 VirtualTime::Held {
                     pressed_while_playing,
                 } => {
-                    if rolling && let Some(at) = pressed_while_playing {
+                    if rolling
+                        && punch_in.is_none_or(|frame| frame == clock.frame)
+                        && let Some(at) = pressed_while_playing
+                    {
                         let before = ndms_io::midi_host_delta_frames(at, clock.host_time, rate)
                             .map_err(|error| error.to_string())?;
                         if before > 0 {
@@ -862,14 +868,14 @@ mod tests {
         send(&surface, 0, 0x2090_3c7f);
         send(&keyboard, 0, 0x2090_407f);
         capture
-            .poll(None, rate, stamp.generation, None, None)
+            .poll(None, rate, stamp.generation, None, None, None)
             .unwrap();
 
         surface.claim_at_for_test(origin + 20_000_000);
         send(&surface, 21_000_000, 0x2090_5e7f);
         send(&keyboard, 40_000_000, 0x2080_4000);
         capture
-            .poll(None, rate, stamp.generation, None, None)
+            .poll(None, rate, stamp.generation, None, None, None)
             .unwrap();
         drop(capture);
 
@@ -926,7 +932,7 @@ mod tests {
                     ndms_io::MidiEvent::new(origin + offset, &[word]).unwrap(),
                 );
                 capture
-                    .poll(None, rate, stamp.generation, None, None)
+                    .poll(None, rate, stamp.generation, None, None, None)
                     .unwrap();
             }
             if loss == MidiInputPoll::Overrun {
@@ -935,7 +941,7 @@ mod tests {
 
             keyboard.queue_poll_for_test(loss);
             assert_eq!(
-                capture.poll(None, rate, stamp.generation, None, None),
+                capture.poll(None, rate, stamp.generation, None, None, None),
                 Err(expected_error.into()),
             );
             drop(capture);

@@ -1728,9 +1728,17 @@ impl Capture {
             let status = self.input.as_ref().map(Input::status);
             let generation = self.origin.stamp.generation;
             let frame = self.current_frame();
+            let ready = !self.rolling() || self.recorder.rolling_ready();
             let midi = self.midi.as_mut().unwrap();
-            if let Err(problem) =
-                midi.poll(status, self.rate, generation, None, self.span.punch_out)
+            if ready
+                && let Err(problem) = midi.poll(
+                    status,
+                    self.rate,
+                    generation,
+                    None,
+                    self.span.punch_in,
+                    self.span.punch_out,
+                )
             {
                 self.report.problem.get_or_insert(problem);
             }
@@ -2136,6 +2144,12 @@ impl Capture {
 
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(midi) = &mut self.midi {
+            if self.rolling.is_some()
+                && !self.recorder.rolling_ready()
+                && !self.recorder.writer_failed()
+            {
+                return false;
+            }
             if status.is_none() && self.bus.is_none() {
                 match midi.now(self.rate) {
                     Ok(frame) => self.now = frame,
@@ -2149,6 +2163,7 @@ impl Capture {
                 self.rate,
                 self.origin.stamp.generation,
                 self.stop.map(|(frame, _)| frame),
+                self.span.punch_in,
                 self.span.punch_out,
             ) {
                 self.report.problem.get_or_insert(error);
