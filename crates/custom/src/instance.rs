@@ -4,7 +4,7 @@
 
 use crate::format::{Image, Kind, MAX_PARAMETERS, MAX_SAMPLES, Role};
 use crate::intrinsics::{self, SampleView};
-use crate::midi::{Midi, Timing};
+use crate::midi::{Midi, PassedNotes, Timing};
 use crate::verify::{self, MAX_BLOCK_COST, MAX_COST_PER_ENTRY};
 use crate::vm::{self, Machine, Signal, VoiceMemory};
 use crate::{Error, Frame, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, Program, SavedState};
@@ -973,6 +973,20 @@ impl Instance {
             self.fault = true;
         }
         result
+    }
+
+    /// Take the place of a playing MIDI effect. Only the notes that it left sounding end.
+    pub fn end_midi_notes_of(&mut self, old: &mut Self) {
+        if let (Some(midi), Some(old)) = (&mut self.midi, &mut old.midi) {
+            midi.end_first(old.sounding());
+        }
+    }
+
+    /// Start where notes passed without a program. Only those that still sound end.
+    pub fn end_passed_midi_notes(&mut self, passed: &mut PassedNotes) {
+        if let Some(midi) = &mut self.midi {
+            midi.end_first(passed.notes());
+        }
     }
 
     pub fn stop_midi(&mut self, emit: impl FnMut(MidiEvent)) -> Result<(), Error> {

@@ -22,6 +22,7 @@ use thiserror::Error;
 
 pub use format::{Curve, Kind, MAX_PARAMETERS, Parameter, SourceLocation};
 pub use instance::{Instance, MAX_MIDI_NOTES_PER_BLOCK, ProcessContext};
+pub use midi::PassedNotes;
 pub use state::SavedState;
 
 pub type Frame = [f32; 2];

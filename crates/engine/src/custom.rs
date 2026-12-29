@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use crate::EffectId;
-use ndms_custom::{Approval, Instance, Kind, Parameter, Program, ProgramDigest, SavedState};
+use ndms_custom::{
+    Approval, Instance, Kind, Parameter, PassedNotes, Program, ProgramDigest, SavedState,
+};
 use ndms_effects::{ProcessContext as AudioContext, Processor};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -220,12 +222,7 @@ impl CustomPrograms {
     /// Pin the outgoing grant for one staged live edit. Identical program bytes alone
     /// do not authorize a swap against a later approval of the same device.
     pub fn expect_predecessor(&mut self, instance: u64, old: &Approval) -> Result<(), CustomError> {
-        if self.predecessor.is_some()
-            || !self
-                .entries
-                .get(&instance)
-                .is_some_and(|entry| entry.program.kind() != Kind::Midi)
-        {
+        if self.predecessor.is_some() || !self.entries.contains_key(&instance) {
             return Err(CustomError::Invalid("invalid replacement target"));
         }
         self.predecessor = Some((instance, old.clone()));
@@ -610,6 +607,19 @@ impl CustomDevice {
                 || (old.is_approved()
                     && self.id == old.id
                     && self.latency_frames() == old.latency_frames()))
+    }
+
+    /// Start after the MIDI effect that `old` ran, or after notes that passed without one.
+    pub(crate) fn end_midi_notes_of(&mut self, old: &mut Self) {
+        if let (Some(next), Some(old)) = (&mut self.runtime, &mut old.runtime) {
+            next.end_midi_notes_of(old);
+        }
+    }
+
+    pub(crate) fn end_passed_midi_notes(&mut self, passed: &mut PassedNotes) {
+        if let Some(next) = &mut self.runtime {
+            next.end_passed_midi_notes(passed);
+        }
     }
 
     pub(crate) fn fade_in_after_approval(&mut self) {

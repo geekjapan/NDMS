@@ -98,6 +98,18 @@ impl Midi {
         }
     }
 
+    /// End the notes that another program or no program at all left sounding here.
+    pub(crate) fn end_first(&mut self, notes: &mut Vec<MidiEvent>) {
+        self.sounding.clear();
+        let room = notes.len().min(MAX_SOUNDING);
+        self.sounding.extend(notes.drain(..).take(room));
+        self.reset = true;
+    }
+
+    pub(crate) fn sounding(&mut self) -> &mut Vec<MidiEvent> {
+        &mut self.sounding
+    }
+
     fn begin_block(
         &mut self,
         start: u64,
@@ -503,6 +515,45 @@ impl Midi {
         self.block.clear();
         self.sent = count_sent(&self.sounding, &self.pending);
         Ok(())
+    }
+}
+
+/// The notes that pass an effect without a running program. The program ends them when it
+/// starts (CustomMidiEffectDsp.cpp:32-41, 325-330).
+pub struct PassedNotes(Vec<MidiEvent>);
+
+impl Default for PassedNotes {
+    fn default() -> Self {
+        Self(Vec::with_capacity(MAX_SOUNDING))
+    }
+}
+
+impl PassedNotes {
+    pub fn pass(&mut self, event: MidiEvent, track_panic: bool) {
+        match event.kind {
+            MidiEventKind::AllNotesOff => self
+                .0
+                .retain(|note| !track_panic && note.channel != event.channel),
+            _ if is_on(event) => {
+                if self.0.len() < MAX_SOUNDING {
+                    self.0.push(event);
+                }
+            }
+            MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. } => {
+                if let Some(index) = find(&self.0, event, false) {
+                    self.0.remove(index);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn notes(&mut self) -> &mut Vec<MidiEvent> {
+        &mut self.0
     }
 }
 
