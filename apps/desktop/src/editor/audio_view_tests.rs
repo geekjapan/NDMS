@@ -114,7 +114,7 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
                 Shape::LineSegment {
                     points: [a, b],
                     stroke,
-                } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+                } if stroke.color == color(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1174,7 +1174,7 @@ fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
             Shape::LineSegment {
                 points: [a, b],
                 stroke,
-            } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+            } if stroke.color == color(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1372,7 +1372,7 @@ fn wave_rect(output: &FullOutput) -> Rect {
         .iter()
         .find_map(|entry| match &entry.shape {
             Shape::Rect(shape)
-                if shape.fill == WELL
+                if shape.fill == color(WELL)
                     && shape.rect.width() > 400.0
                     && shape.rect.height() > 80.0 =>
             {
@@ -1443,7 +1443,7 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             let (preview, edits) = draw(vec![Event::PointerMoved(end)]);
             assert!(edits.is_empty());
             assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==INK)));
+                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==color(INK))));
             if cancel {
                 assert!(
                     draw(vec![envelope_key(Key::Escape, Modifiers::NONE)])
@@ -2326,19 +2326,19 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.25), vec2(0., 1.), true));
         assert!(commands.is_empty());
-        assert!(has_line(&output, INK, 0.25));
-        assert!(has_line(&output, INK, 0.85));
+        assert!(has_line(&output, color(INK), 0.25));
+        assert!(has_line(&output, color(INK), 0.85));
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.4), vec2(-1., 0.), false));
         assert!(commands.is_empty());
-        assert!(has_line(&output, INK, 0.13));
+        assert!(has_line(&output, color(INK), 0.13));
         if warp {
-            assert!(has_line(&output, AMBER, 0.43));
+            assert!(has_line(&output, color(AMBER), 0.43));
         }
         let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
-        assert!(has_line(&output, SUBTLE, 0.0));
+        assert!(has_line(&output, color(SUBTLE), 0.0));
         let (output, _) = view.click(&session, 0, 4., &output, "Sample");
-        assert!(has_line(&output, INK, 0.13));
+        assert!(has_line(&output, color(INK), 0.13));
         let start = at(0.13);
         let end = at(0.43);
         view.draw(
@@ -2591,7 +2591,7 @@ fn loop_playhead_folds_back_to_material_and_split_uses_the_ruler_in_play_order()
                 )
             };
             let line = |output: &FullOutput, at: Pos2| {
-                output.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==SUBTLE && (a.x-at.x).abs()<0.7 && (a.y-b.y).abs()>70.))
+                output.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(SUBTLE) && (a.x-at.x).abs()<0.7 && (a.y-b.y).abs()>70.))
             };
             assert!(line(&output, at(1.25)));
             let ruler = pos2(at(2.).x, rect.top() + 4.);
@@ -2684,7 +2684,7 @@ fn zoomed_loop_marker_drag_only_commits_on_release_and_preserves_the_source_phas
         );
         let (preview, commands) = view.draw(&session, 0, 8., vec![Event::PointerMoved(to)]);
         assert!(commands.is_empty());
-        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==SUBTLE && (a.x-to.x).abs()<0.5)));
+        assert!(preview.shapes.iter().any(|s|matches!(&s.shape,Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && stroke.color==color(SUBTLE) && (a.x-to.x).abs()<0.5)));
         let mut events = vec![button(to, false)];
         if cancel {
             events.push(envelope_key(Key::Escape, Modifiers::NONE));

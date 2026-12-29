@@ -5,7 +5,7 @@
 use eframe::egui::{self, Align2, ComboBox, FontId, Rect, Stroke, Ui};
 
 use super::{Panel, physical::Dial, tabs_with_default};
-use crate::theme::{AMBER, AMBER_WELL, GRID, INK, MUTED, SOLO};
+use crate::theme::{AMBER, AMBER_WELL, GRID, INK, MUTED, SOLO, color as themed};
 
 pub(super) const NOTES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
@@ -323,7 +323,14 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
         ))
     };
     if let Some(best) = result(16) {
-        let label = ui.colored_label(if active > 0.5 { AMBER } else { MUTED }, best);
+        let label = ui.colored_label(
+            if active > 0.5 {
+                themed(AMBER)
+            } else {
+                themed(MUTED)
+            },
+            best,
+        );
         if let Some(next) = result(19) {
             label.on_hover_text(format!("Next {next}"));
         }
@@ -529,11 +536,11 @@ fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
         let x = rect.left() + w * (i as f32 + 0.5);
         let selected = mask & (1 << i) != 0;
         let color = if i == key && selected {
-            AMBER
+            themed(AMBER)
         } else if selected {
-            INK
+            themed(INK)
         } else {
-            SOLO
+            themed(SOLO)
         };
         let base = rect.bottom() - 18.0;
         if selected {
@@ -556,7 +563,7 @@ fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
                 Align2::CENTER_BOTTOM,
                 name,
                 FontId::monospace(9.0),
-                if selected { color } else { MUTED },
+                if selected { color } else { themed(MUTED) },
             );
         }
     }
@@ -648,13 +655,20 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
                     egui::pos2(rect.right(), at + lane_height / 2.0),
                 ),
                 0.0,
-                AMBER_WELL,
+                themed(AMBER_WELL),
             );
         }
         painter.hline(
             rect.x_range(),
             at,
-            Stroke::new(1.0, if targeted { AMBER } else { GRID }),
+            Stroke::new(
+                1.0,
+                if targeted {
+                    themed(AMBER)
+                } else {
+                    themed(GRID)
+                },
+            ),
         );
         if label_space > 0.0 {
             painter.text(
@@ -662,12 +676,20 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
                 Align2::LEFT_CENTER,
                 note_name(note),
                 FontId::monospace(9.0),
-                if targeted { AMBER } else { MUTED },
+                if targeted {
+                    themed(AMBER)
+                } else {
+                    themed(MUTED)
+                },
             );
         }
     }
     for i in 1..4 {
-        painter.vline(x(i * HISTORY / 4), rect.y_range(), Stroke::new(1.0, GRID));
+        painter.vline(
+            x(i * HISTORY / 4),
+            rect.y_range(),
+            Stroke::new(1.0, themed(GRID)),
+        );
     }
 
     if midi {
@@ -688,14 +710,14 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
             painter.rect_filled(
                 Rect::from_min_max(egui::pos2(x1, y - 4.0), egui::pos2(x2, y + 4.0)),
                 1.5,
-                AMBER.gamma_multiply(0.48),
+                themed(AMBER).gamma_multiply(0.48),
             );
             start += len;
         }
     }
     for (i, &note) in history(DETECTED).iter().enumerate().step_by(2) {
         if valid_pitch(note) {
-            painter.circle_filled(egui::pos2(x(i), pitch_y(note)), 1.2, SOLO);
+            painter.circle_filled(egui::pos2(x(i), pitch_y(note)), 1.2, themed(SOLO));
         }
     }
     for (i, pair) in after.windows(2).enumerate() {
@@ -705,12 +727,12 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
                     egui::pos2(x(i), pitch_y(pair[0])),
                     egui::pos2(x(i + 1), pitch_y(pair[1])),
                 ],
-                Stroke::new(1.5, INK),
+                Stroke::new(1.5, themed(INK)),
             );
         }
     }
     if let Some(&note) = after.last().filter(|&&note| valid_pitch(note)) {
-        painter.circle_filled(egui::pos2(x(HISTORY - 1), pitch_y(note)), 2.5, INK);
+        painter.circle_filled(egui::pos2(x(HISTORY - 1), pitch_y(note)), 2.5, themed(INK));
     }
     if let Some(seconds) = scope_value(scope, 24).filter(|&s| s > 0.0)
         && rect.width() >= 100.0
@@ -720,7 +742,7 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
             Align2::RIGHT_BOTTOM,
             format!("{seconds:.1} s"),
             FontId::monospace(9.0),
-            MUTED,
+            themed(MUTED),
         );
     }
 
@@ -730,11 +752,11 @@ fn trace(ui: &mut Ui, panel: &Panel<'_>, mask: u16, midi: bool) {
         ui.horizontal_wrapped(|ui| {
             let cents = (input - input.round()) * 100.0;
             ui.colored_label(
-                SOLO,
+                themed(SOLO),
                 format!("Input {} {cents:+.0} ¢", note_name(input.round() as i32)),
             );
             if let Some(note) = target_note {
-                ui.colored_label(AMBER, format!("Target {}", note_name(note)));
+                ui.colored_label(themed(AMBER), format!("Target {}", note_name(note)));
             }
             if let Some(output) = scope_value(scope, 2).filter(|&n| valid_pitch(n)) {
                 ui.label(format!("Output {}", note_name(output.round() as i32)));

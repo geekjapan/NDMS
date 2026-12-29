@@ -7,7 +7,7 @@ use ndms_effects::{EffectObserver, ParameterInfo};
 use ndms_session::{Command, Stamp};
 
 use super::{Card, kind, parameters::Parameter};
-use crate::theme::{LINE, WELL};
+use crate::theme::{LINE, WELL, color, role_color};
 
 mod auto_filter;
 mod auto_shift;
@@ -392,8 +392,13 @@ impl Panel<'_> {
         let response = response
             .on_hover_cursor(egui::CursorIcon::Crosshair)
             .on_hover_text(label);
-        ui.painter()
-            .rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            3,
+            color(WELL),
+            Stroke::new(1.0, role_color("GraphBorder", color(LINE))),
+            StrokeKind::Inside,
+        );
         Some(Plot {
             rect,
             response,
