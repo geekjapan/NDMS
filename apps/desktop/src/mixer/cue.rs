@@ -104,13 +104,14 @@ pub(super) fn strip(
 
             let (text, hint) = match output {
                 Output::Disabled => (
-                    secondary("No Cue output").color(WARNING),
+                    secondary("No Cue output").color(crate::theme::role("Warning")),
                     "Set a separate Cue pair in audio output settings.".to_owned(),
                 ),
                 Output::Unavailable(pair) => {
                     let pair = crate::playback::channel_label(*pair);
                     (
-                        secondary(format!("{pair} unavailable")).color(WARNING),
+                        secondary(format!("{pair} unavailable"))
+                            .color(crate::theme::role("Warning")),
                         format!("Cue output {pair} is configured but unavailable."),
                     )
                 }

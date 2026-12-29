@@ -1046,10 +1046,18 @@ impl Controller {
             )));
         }
         if let Some(error) = &devices.error {
-            ui.label(RichText::new(error).size(12.0).color(DANGER));
+            ui.label(
+                RichText::new(error)
+                    .size(12.0)
+                    .color(crate::theme::role("Danger")),
+            );
         }
         if let Some(error) = &self.error {
-            ui.label(RichText::new(error).size(12.0).color(DANGER));
+            ui.label(
+                RichText::new(error)
+                    .size(12.0)
+                    .color(crate::theme::role("Danger")),
+            );
         }
     }
 
@@ -1245,7 +1253,11 @@ impl Controller {
             }
         }
         if let Some(error) = self.learn_error {
-            ui.label(RichText::new(error).size(12.0).color(DANGER));
+            ui.label(
+                RichText::new(error)
+                    .size(12.0)
+                    .color(crate::theme::role("Danger")),
+            );
         }
         {
             let source = self.preferences.source.as_ref();

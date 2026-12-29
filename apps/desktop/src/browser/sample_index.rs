@@ -409,7 +409,7 @@ impl Index {
 
     pub(super) fn status(&self, ui: &mut Ui) {
         if let Some(error) = self.error {
-            ui.label(theme::secondary(error).color(theme::WARNING));
+            ui.label(theme::secondary(error).color(theme::role("Warning")));
         }
         if let Some(pending) = &self.ranking {
             ui.label(theme::secondary(format!(

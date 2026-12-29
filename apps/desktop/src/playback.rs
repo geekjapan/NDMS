@@ -4422,7 +4422,7 @@ impl Playback {
 
     pub fn device_details(&self, ui: &mut Ui) {
         if let Some(message) = self.silent_output_message() {
-            ui.label(RichText::new(message).color(WARNING));
+            ui.label(RichText::new(message).color(crate::theme::role("Warning")));
             return;
         }
         let Some(output) = &self.output else {
@@ -4441,7 +4441,7 @@ impl Playback {
         if output.asio().is_none() {
             ui.label(secondary(self.route.mode.wasapi_label()));
             if let OutputMode::WasapiSharedFallback(reason) = &self.route.mode {
-                ui.label(RichText::new(reason).color(WARNING));
+                ui.label(RichText::new(reason).color(crate::theme::role("Warning")));
             }
         }
         let buffer = status.callback_frames.or(cfg.buffer_frames);

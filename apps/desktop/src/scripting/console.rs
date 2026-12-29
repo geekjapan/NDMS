@@ -68,7 +68,7 @@ impl Console {
                 for (line, error) in &self.rows {
                     let label = RichText::new(line).monospace();
                     ui.label(if *error {
-                        label.color(theme::DANGER)
+                        label.color(theme::role("Danger"))
                     } else {
                         label
                     });
