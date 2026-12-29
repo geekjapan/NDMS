@@ -414,7 +414,7 @@ impl Desktop {
             if let Some(source) = crate::browser::mosaic::Instrument::take(ctx)
                 && self.pending_project_save.is_none()
                 && !self.recording.busy()
-                && self.browser.in_approved_folder(&source.path)
+                && (!source.from_library || self.browser.in_approved_folder(&source.path))
                 && self
                     .workspace
                     .as_ref()
@@ -422,7 +422,7 @@ impl Desktop {
             {
                 self.browser.stop_sample_player();
                 self.mosaic_import
-                    .open_local(source.stamp, source.path, true);
+                    .open_local(source.stamp, source.path, source.from_library);
             }
             if self.pending_project_save.is_none()
                 && !self.settings.is_open()

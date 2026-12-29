@@ -11,13 +11,23 @@ pub(crate) fn supported(path: &Path) -> bool {
 pub(crate) struct Instrument {
     pub path: PathBuf,
     pub stamp: Stamp,
+    pub from_library: bool,
 }
 
 impl Instrument {
-    pub(super) fn new(path: &Path, stamp: Stamp) -> Self {
+    pub(crate) fn new(path: &Path, stamp: Stamp) -> Self {
         Self {
             path: path.into(),
             stamp,
+            from_library: true,
+        }
+    }
+
+    pub(super) fn external(path: PathBuf, stamp: Stamp) -> Self {
+        Self {
+            path,
+            stamp,
+            from_library: false,
         }
     }
 
@@ -43,6 +53,27 @@ impl Instrument {
         }
         egui::DragAndDrop::clear_payload(ui.ctx());
         Some((*source).clone())
+    }
+
+    pub(super) fn drop_to_new_track(ui: &Ui, rect: egui::Rect, stamp: Stamp) -> bool {
+        if let Some(source) = Self::drop_on(ui, rect, stamp) {
+            source.queue(ui.ctx());
+            return true;
+        }
+        if !ui.is_enabled() || !ui.input(|i| {
+            matches!(i.raw.dropped_files.as_slice(), [file] if file.path.as_deref().is_some_and(supported))
+        }) {
+            return false;
+        }
+        if let Some(point) = crate::midi_drop::external_drop_position(ui)
+            && ui.clip_rect().intersect(rect).contains(point)
+            && ui.ctx().layer_id_at(point) == Some(ui.layer_id())
+            && let Some(path) = ui.input_mut(|i| i.raw.dropped_files.pop()?.path)
+        {
+            Self::external(path, stamp).queue(ui.ctx());
+            return true;
+        }
+        false
     }
 }
 

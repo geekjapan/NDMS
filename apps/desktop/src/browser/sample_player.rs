@@ -232,7 +232,7 @@ pub(super) struct Sample {
 
 impl Sample {
     #[cfg(test)]
-    fn decode(source: PathBuf, cancelled: &AtomicBool) -> Result<Self, String> {
+    pub(super) fn decode(source: PathBuf, cancelled: &AtomicBool) -> Result<Self, String> {
         Self::load(source, cancelled, |_| {})
     }
 

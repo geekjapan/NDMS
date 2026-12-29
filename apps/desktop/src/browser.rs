@@ -1253,6 +1253,10 @@ impl BrowserState {
             if self.tab == Tab::Files {
                 files.retain(|path| !is_midi(path));
                 match files.len() {
+                    1 if mosaic::supported(&files[0]) => {
+                        mosaic::Instrument::external(files.remove(0), session.stamp())
+                            .queue(ui.ctx());
+                    }
                     1 => {
                         self.requests.push(Request::Prepare {
                             source: files.pop().expect("one dropped file"),

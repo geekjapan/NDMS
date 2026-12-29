@@ -105,16 +105,17 @@ fn f1273_browser_preview_uses_the_first_playable_zone_and_rejects_escaped_depend
     audio.write_wav(&root.join("tone.wav")).unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     for file in [&sf2, &sfz] {
-        let preview = audition::render_mosaic(file, &cancel).unwrap();
-        assert_eq!(preview.frames.len(), 48_000);
+        let preview = sample_player::Sample::decode(file.clone(), &cancel).unwrap();
+        assert_eq!(preview.rate, 48_000);
+        assert_eq!(preview.samples.len(), 48_000);
         assert!(
-            preview.frames[..2400]
+            preview.samples[..2400]
                 .iter()
                 .flatten()
                 .any(|s| s.abs() > 0.001)
         );
         assert!(
-            preview.frames[4800..]
+            preview.samples[4800..]
                 .iter()
                 .flatten()
                 .all(|s| s.abs() < 0.00001)
@@ -129,4 +130,78 @@ fn f1273_browser_preview_uses_the_first_playable_zone_and_rejects_escaped_depend
         fs::write(&sfz, "<region> sample=alias/outside.wav key=60").unwrap();
         assert!(audition::render_mosaic(&sfz, &cancel).is_err());
     }
+}
+
+#[test]
+fn f1273_external_track_drop_opens_a_local_picker_without_folder_access() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let sfz = dir.path().canonicalize().unwrap().join("Outside.sfz");
+    fs::write(&sfz, "<region> sample=neighbor.wav key=60").unwrap();
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 1024],
+    }
+    .write_wav(&sfz.with_file_name("neighbor.wav"))
+    .unwrap();
+    let session = ProjectSession::new(ProjectDocument::new());
+    let point = egui::pos2(80., 80.);
+    let drop_file = |path| {
+        let mut received = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(path),
+                    ..Default::default()
+                }],
+                events: vec![egui::Event::PointerMoved(point)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    received |= device_drop::drop_on(
+                        ui,
+                        ui.max_rect(),
+                        &session,
+                        device_drop::Target::NewTrack {
+                            beat: 0.,
+                            after: None,
+                        },
+                        None,
+                        None,
+                    );
+                });
+            },
+        );
+        received
+    };
+    assert!(!drop_file(sfz.with_file_name("neighbor.wav")));
+    assert!(mosaic::Instrument::take(&ctx).is_none());
+    assert!(drop_file(sfz.clone()));
+    let request = mosaic::Instrument::take(&ctx).unwrap();
+    assert_eq!(request.stamp, session.stamp());
+    assert_eq!(request.path, sfz);
+    assert!(!request.from_library);
+    let mut draft = crate::devices_editor::MosaicFileImport::new(
+        request.stamp,
+        request.path,
+        request.from_library,
+    );
+    let mut project = session;
+    let mut result = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let frame = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draft.review(ui, &mut project, &mut result);
+            });
+        });
+        if label_position(&frame, "Select the referenced file · neighbor.wav").is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(result.is_none());
+    assert!(project.track_id(0).is_none());
 }

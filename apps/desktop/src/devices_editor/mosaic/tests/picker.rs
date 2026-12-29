@@ -365,10 +365,7 @@ fn f1273_browser_drag_replaces_only_the_confirmed_card_and_checks_the_stamp() {
         h.frame(vec![Event::PointerMoved(point), button(point, true)]);
         egui::DragAndDrop::set_payload(
             &h.ctx,
-            crate::browser::mosaic::Instrument {
-                path: path.clone(),
-                stamp,
-            },
+            crate::browser::mosaic::Instrument::new(&path, stamp),
         );
         h.frame(vec![button(point, false)]);
     };
