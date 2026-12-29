@@ -546,6 +546,10 @@ impl PlaybackWorker {
             host.restore_state(&state)?;
         }
         host.set_request_timeout(config.timeout)?;
+        #[cfg(unix)]
+        if !host.supports_au_workgroup {
+            self.workgroup = None;
+        }
         let mut revision = 1;
         self.status
             .latency_frames

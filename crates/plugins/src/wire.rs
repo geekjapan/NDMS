@@ -101,6 +101,18 @@ pub enum Request {
     Close,
 }
 
+/// Capabilities are negotiated once at open. Legacy v3 clients ignore extra info fields.
+#[derive(Serialize, Deserialize)]
+pub struct OpenInfo {
+    #[serde(flatten)]
+    pub info: PluginInfo,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_au_workgroup: bool,
+}
+
+pub type Reply = Response<PluginInfo>;
+pub type OpenReply = Response<OpenInfo>;
+
 #[derive(Serialize, Deserialize)]
 #[serde(
     tag = "result",
@@ -108,9 +120,9 @@ pub enum Request {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-pub enum Reply {
+pub enum Response<I> {
     Catalog(Vec<PluginDescriptor>),
-    Info(PluginInfo),
+    Info(I),
     Audio(Vec<[f32; 2]>),
     Parameter(f32),
     ParameterText(String),
@@ -327,6 +339,16 @@ mod tests {
         });
         let bytes = serde_json::to_string(&info).unwrap();
         assert!(bytes.contains(r#""sample_rate":48000,"#));
+        let OpenReply::Info(mut opened) = serde_json::from_str(&bytes).unwrap() else {
+            panic!("expected legacy information");
+        };
+        assert!(!opened.supports_au_workgroup);
+        opened.supports_au_workgroup = true;
+        let current = serde_json::to_string(&OpenReply::Info(opened)).unwrap();
+        let Reply::Info(legacy) = serde_json::from_str(&current).unwrap() else {
+            panic!("old client could not read new information");
+        };
+        assert_eq!(serde_json::to_string(&Reply::Info(legacy)).unwrap(), bytes);
     }
 
     #[test]

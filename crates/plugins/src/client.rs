@@ -27,7 +27,9 @@ use crate::{
     ApprovedBinary, AudioBlock, EditorInfo, EditorKeyEvent, MAX_EDITOR_KEYS, MidiEvent,
     ParameterEvent, ParameterTiming, PluginDescriptor, PluginError, PluginId, PluginInfo,
     PluginState, ProcessingObserver, ProcessingStatus,
-    wire::{self, MAX_EVENTS, MAX_MIDI_EVENTS, Reply, Request, WORKER_ARGUMENT},
+    wire::{
+        self, MAX_EVENTS, MAX_MIDI_EVENTS, OpenReply, Reply, Request, Response, WORKER_ARGUMENT,
+    },
 };
 
 /// Runs discovery in the scanner worker for the approved set only.
@@ -215,6 +217,8 @@ impl OpenCancellation {
 pub struct PluginHost {
     process: Worker,
     info: PluginInfo,
+    #[cfg(unix)]
+    pub(crate) supports_au_workgroup: bool,
     offline: bool,
     processing_observer: Option<ProcessingObserver>,
 }
@@ -373,9 +377,10 @@ impl PluginHost {
         if let Some(cancellation) = cancellation {
             cancellation.register(&process)?;
         }
-        let Reply::Info(info) = process.request(&request)? else {
+        let OpenReply::Info(opened) = process.request_with_timeout(&request, timeout)? else {
             return Err(PluginError::Protocol("expected plugin information"));
         };
+        let info = opened.info;
         if let Some(cancellation) = cancellation {
             let mut state = cancellation.0.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(*state, Opening::Running(_)) {
@@ -391,6 +396,8 @@ impl PluginHost {
         Ok(Self {
             process,
             info,
+            #[cfg(unix)]
+            supports_au_workgroup: opened.supports_au_workgroup,
             offline: false,
             processing_observer: None,
         })
@@ -773,11 +780,11 @@ impl Worker {
         self.request_with_timeout(request, self.timeout)
     }
 
-    fn request_with_timeout(
+    fn request_with_timeout<I: serde::de::DeserializeOwned>(
         &mut self,
         request: &Request,
         timeout: Duration,
-    ) -> Result<Reply, PluginError> {
+    ) -> Result<Response<I>, PluginError> {
         let deadline = Instant::now() + timeout.min(self.timeout);
         #[cfg(unix)]
         let mut socket = DeadlineSocket {
@@ -788,11 +795,11 @@ impl Worker {
         let mut socket = self.socket.deadline(deadline);
         let result = wire::write(&mut socket, request).and_then(|()| wire::read(&mut socket));
         match result {
-            Ok(Some(Reply::Error(message))) => {
+            Ok(Some(Response::Error(message))) => {
                 self.finish()?;
                 Err(PluginError::Worker(message))
             }
-            Ok(Some(Reply::Rejected(message))) => Err(PluginError::Rejected(message)),
+            Ok(Some(Response::Rejected(message))) => Err(PluginError::Rejected(message)),
             Ok(Some(reply)) => Ok(reply),
             Err(PluginError::Io(ref error))
                 if matches!(
@@ -834,7 +841,7 @@ impl Worker {
         }
     }
 
-    fn disconnected(&mut self, error: PluginError) -> Result<Reply, PluginError> {
+    fn disconnected<T>(&mut self, error: PluginError) -> Result<T, PluginError> {
         // EOF may arrive before waitpid can observe the exit status.
         match self.finish() {
             Err(PluginError::WorkerExit(status)) => Err(PluginError::WorkerExit(status)),

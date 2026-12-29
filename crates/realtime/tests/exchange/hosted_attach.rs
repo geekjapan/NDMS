@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use ndms_engine::{HostedNode, PreparedHostedInsert};
-use ndms_plugins::wire::{self, Reply, Request};
+use ndms_plugins::wire::{self, OpenInfo, OpenReply as Reply, Request};
 use ndms_plugins::{
     ParameterTiming, PlaybackConfig, PluginDescriptor, PluginEvent, PluginId, PluginInfo,
     start_playback_for_callback,
@@ -24,22 +24,28 @@ fn synthetic_host() {
     while let Some(request) = wire::read(&mut socket).unwrap() {
         let close = matches!(request, Request::Close);
         let reply = match request {
-            Request::Open { id, sample_rate } => Reply::Info(PluginInfo {
-                descriptor: PluginDescriptor {
+            Request::Open { id, sample_rate } => {
+                let info = PluginInfo {
+                    descriptor: PluginDescriptor {
+                        instrument: false,
+                        id,
+                        name: "Synthetic wet output".into(),
+                        vendor: None,
+                        category: None,
+                        version: 1,
+                    },
+                    sample_rate,
+                    latency_frames: 0,
+                    parameter_timing: ParameterTiming::BlockStart,
+                    supports_offline_info: false,
                     instrument: false,
-                    id,
-                    name: "Synthetic wet output".into(),
-                    vendor: None,
-                    category: None,
-                    version: 1,
-                },
-                sample_rate,
-                latency_frames: 0,
-                parameter_timing: ParameterTiming::BlockStart,
-                supports_offline_info: false,
-                instrument: false,
-                parameters: vec![],
-            }),
+                    parameters: vec![],
+                };
+                Reply::Info(OpenInfo {
+                    info,
+                    supports_au_workgroup: true,
+                })
+            }
             Request::SetAudioWorkgroup { device_uid } => {
                 assert_ne!(attached, device_uid.is_some());
                 if let Some(uid) = &device_uid {
