@@ -1725,6 +1725,26 @@ fn ordinary_sends_reach_the_return_after_the_direct_pulse_unless_main_aligns_the
 }
 
 #[test]
+fn unsaved_freeze_uses_the_same_routing_delay_as_its_saved_print_at_a_new_rate() {
+    let root = TempDir::new().unwrap();
+    let doc = ordinary_sends_project(root.path(), 257);
+    let print = ndms_export::freeze_track(&doc, 0, 512, RATE, &AtomicBool::new(false)).unwrap();
+    let mut replay = print.prepare(96_000).unwrap();
+    let (saved, state) = doc
+        .with_plugin_state(print.into_state().unwrap().bytes())
+        .unwrap();
+    let mut manifest = saved.manifest().clone();
+    manifest["tracks"][0]["frozenState"] = json!(state);
+    let mut saved = Renderer::prepare(&saved.with_manifest(manifest).unwrap(), 96_000).unwrap();
+    for renderer in [&mut saved, &mut replay] {
+        let pcm = renderer.render(768, 53).unwrap().frames;
+        assert_eq!(pcm[546], [0.125, 0.0]);
+        assert_eq!(pcm[578], [0.0625, 0.0]);
+        assert_eq!(renderer.track_tap_latency(0), Some(32));
+    }
+}
+
+#[test]
 fn whole_mix_keeps_the_last_sample_through_two_ordinary_groups_and_a_return() {
     let root = TempDir::new().unwrap();
     let doc = ordinary_sends_project(root.path(), 511);
