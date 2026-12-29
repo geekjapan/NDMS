@@ -637,3 +637,41 @@ fn release_trigger_in_an_instrument_branch_ignores_notes_outside_its_zone() {
     assert!(pcm[720..1200].iter().any(|f| f[0].abs() > 0.01));
     match_pcm(&pcm, &render(&admitted, 256));
 }
+
+#[test]
+fn automated_arp_rate_and_gate_match_nota_0641_note_edges() {
+    // Original MidiDevice::processWithAutomation -> Arpeggiator with a single
+    // 7200-sample input at 120 BPM and 48 kHz. All three block sizes produced
+    // the same attacks (0, 3000, 6000) and releases (1500, 4500, 7500).
+    let doc = ProjectDocument::new();
+    let mut manifest = fixture(
+        &doc,
+        json!([{"kind":0}]),
+        json!([
+            constant_lane(0, 7.),
+            constant_lane(3, 0.5),
+            constant_lane(110, 127.),
+            constant_lane(125, 0.)
+        ]),
+        64,
+    )
+    .manifest()
+    .clone();
+    manifest["tracks"][0]["midiClips"][0]["notes"] = json!([
+        {"pitch":61,"start":0.,"length":0.30,"velocity":1.}
+    ]);
+    let automated = doc.with_manifest(manifest.clone()).unwrap();
+    let track = &mut manifest["tracks"][0];
+    track["automation"] = json!([]);
+    track["midiEffects"] = json!([]);
+    track["midiClips"][0]["notes"] = json!([
+        {"pitch":61,"start":0.,"length":0.0625,"velocity":1.},
+        {"pitch":61,"start":0.125,"length":0.0625,"velocity":1.},
+        {"pitch":61,"start":0.25,"length":0.0625,"velocity":1.}
+    ]);
+    let reference = render(&doc.with_manifest(manifest).unwrap(), 128);
+    assert!(reference[6100..6500].iter().any(|f| f[0].abs() > 0.01));
+    for block in [23, 128, 257] {
+        match_pcm(&render(&automated, block), &reference);
+    }
+}
