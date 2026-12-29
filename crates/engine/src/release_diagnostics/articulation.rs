@@ -856,14 +856,8 @@ fn rack_cases() -> Result<(), i32> {
                             _ => None,
                         })
                         .eq([
-                            MidiEventKind::ControlChange {
-                                controller: cc,
-                                value: 127,
-                            },
-                            MidiEventKind::ControlChange {
-                                controller: cc,
-                                value: 0,
-                            },
+                            MidiEventKind::controller(cc, 1.0),
+                            MidiEventKind::controller(cc, 0.0),
                         ]),
                     40,
                 )?;

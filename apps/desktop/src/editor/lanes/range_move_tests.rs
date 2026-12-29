@@ -384,7 +384,7 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
                 if let MidiEventKind::ControlChange {
                     controller: 64,
                     value,
-                } = event.kind
+                } = event.kind.with_wire_controller()
                 {
                     self.0.store(value, Ordering::Relaxed);
                 }
@@ -414,9 +414,10 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
     .unwrap();
     let mut events = Vec::new();
     running.arrangement_events(0, 65_537, |event| {
-        if let MidiEventKind::ControlChange {
+        if let MidiEventKind::Controller {
             controller: 64,
             value,
+            ..
         } = event.kind
         {
             assert_eq!((event.track, event.channel), (0, 0));
@@ -426,12 +427,12 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
     assert_eq!(
         events,
         [
-            (0, 32),
-            (16_368, 32),
-            (16_384, 127),
-            (49_152, 127),
-            (49_168, 32),
-            (65_536, 95),
+            (0, 0.25),
+            (16_368, 0.25),
+            (16_384, 1.0),
+            (49_152, 1.0),
+            (49_168, 0.25),
+            (65_536, 0.75),
         ]
     );
     harness.session.undo(harness.stamp()).unwrap();

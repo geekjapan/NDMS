@@ -480,9 +480,10 @@ fn midi_replace_keeps_base_notes_and_last_pass_overdub_keeps_both() {
         assert!(events.iter().any(|event| event.frame_offset == 128
             && matches!(
                 event.kind,
-                MidiEventKind::ControlChange {
+                MidiEventKind::Controller {
                     controller: 64,
-                    value: 0
+                    value: 0.0,
+                    ..
                 }
             )));
     }

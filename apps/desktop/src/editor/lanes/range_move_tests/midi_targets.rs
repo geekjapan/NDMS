@@ -44,17 +44,23 @@ fn editing_an_unnamed_cc_preserves_the_other_lanes_on_save_and_undo() {
     .unwrap();
     let mut cc = Vec::new();
     timeline.arrangement_events(0, 65_537, |event| {
-        if let MidiEventKind::ControlChange { controller, value } = event.kind {
+        if let MidiEventKind::Controller {
+            controller, value, ..
+        } = event.kind
+        {
             assert_eq!(controller, 3);
             cc.push((event.frame_offset, value));
         }
     });
-    assert_eq!(cc.first(), Some(&(0, 0)));
-    assert!(cc.contains(&(32_768, 95)));
-    assert_eq!(cc.last(), Some(&(65_536, 127)));
+    assert_eq!(cc.first(), Some(&(0, 0.0)));
     assert!(
         cc.iter()
-            .any(|&(frame, value)| frame < 32_768 && (1..95).contains(&value))
+            .any(|&(frame, value)| frame == 32_768 && (value - 0.75).abs() < 1e-6)
+    );
+    assert_eq!(cc.last(), Some(&(65_536, 1.0)));
+    assert!(
+        cc.iter()
+            .any(|&(frame, value)| frame < 32_768 && value > 0.0 && value < 0.75)
     );
 
     harness.session.undo(harness.stamp()).unwrap();
@@ -78,11 +84,19 @@ fn channel_pressure_creates_a_track_lane_and_schedules_pressure() {
     .unwrap();
     let mut pressure = Vec::new();
     timeline.arrangement_events(0, 32_769, |event| {
-        if let MidiEventKind::ChannelPressure { value } = event.kind {
+        if let MidiEventKind::Controller {
+            controller: 129,
+            value,
+            ..
+        } = event.kind
+        {
             pressure.push((event.frame_offset, value));
         }
     });
-    assert_eq!(pressure, [(0, 32), (32_768, 32)]);
+    let [(0, start), (32_768, end)] = pressure[..] else {
+        panic!("{pressure:?}");
+    };
+    assert!(start == end && (start - 0.25).abs() < 1e-6, "{pressure:?}");
 }
 
 #[test]

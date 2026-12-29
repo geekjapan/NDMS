@@ -365,20 +365,8 @@ mod tests {
                         Delivery::Render(_) => None,
                     })
                     .eq([
-                        (
-                            0,
-                            MidiEventKind::ControlChange {
-                                controller,
-                                value: 127
-                            }
-                        ),
-                        (
-                            1,
-                            MidiEventKind::ControlChange {
-                                controller,
-                                value: 0
-                            }
-                        ),
+                        (0, MidiEventKind::controller(controller, 1.0)),
+                        (1, MidiEventKind::controller(controller, 0.0)),
                     ])
             );
         }
@@ -543,14 +531,8 @@ fn default_and_addressed_channel_one_hold_one_physical_pedal_until_both_release(
                     Delivery::Render(_) => None,
                 })
                 .eq([
-                    MidiEventKind::ControlChange {
-                        controller,
-                        value: 127
-                    },
-                    MidiEventKind::ControlChange {
-                        controller,
-                        value: 0
-                    },
+                    MidiEventKind::controller(controller, 1.0),
+                    MidiEventKind::controller(controller, 0.0),
                 ])
         );
     }
