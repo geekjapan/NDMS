@@ -516,6 +516,14 @@ pub enum Command {
         index: usize,
         section: Section,
     },
+    #[serde(skip)]
+    DeleteSectionMarker {
+        index: usize,
+    },
+    #[serde(skip)]
+    DuplicateEmptySection {
+        index: usize,
+    },
     SetGridAccents {
         bar: u32,
         count: u8,

@@ -325,7 +325,9 @@ impl<'a> Candidate<'a> {
             UpdateSectionMarker { index, section } => {
                 crate::section_edit::update_marker(self, *index, section)?;
             }
-            MoveSectionWithContent { .. }
+            DeleteSectionMarker { index } => crate::section_edit::delete_marker(self, *index)?,
+            DuplicateEmptySection { .. }
+            | MoveSectionWithContent { .. }
             | DuplicateSectionWithContent { .. }
             | DeleteSectionWithContent { .. } => crate::section_edit::apply(self, command)?,
             InsertArrangementTime {

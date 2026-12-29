@@ -190,6 +190,7 @@ fn plan(spans: &[Section], index: usize, command: &Command) -> Result<Remap, Ses
                 )
             }
         }
+        Command::DuplicateEmptySection { .. } => (b, END, vec![Region::new(b, END, length)]),
         Command::DuplicateSectionWithContent { .. } => (
             b,
             END,
@@ -235,9 +236,21 @@ pub(crate) fn update_marker(
     Ok(())
 }
 
+pub(crate) fn delete_marker(edit: &mut Candidate<'_>, index: usize) -> Result<(), SessionError> {
+    let mut rows = ordered(&edit.manifest)?;
+    if index >= rows.len() {
+        return Err(SessionError::InvalidEdit("section index is out of range"));
+    }
+    rows.remove(index);
+    edit.manifest["sections"] =
+        Value::Array(rows.into_iter().map(|(_, row)| row.clone()).collect());
+    Ok(())
+}
+
 pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), SessionError> {
     let index = match *command {
         Command::MoveSectionWithContent { index, .. }
+        | Command::DuplicateEmptySection { index }
         | Command::DuplicateSectionWithContent { index }
         | Command::DeleteSectionWithContent { index } => index,
         _ => unreachable!(),
@@ -263,7 +276,12 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         if position != start {
             section["start"] = json!(position);
         }
-        if i == index && matches!(command, Command::DuplicateSectionWithContent { .. }) {
+        if i == index
+            && matches!(
+                command,
+                Command::DuplicateSectionWithContent { .. } | Command::DuplicateEmptySection { .. }
+            )
+        {
             validate_span(b, length)?;
             if b + length <= b {
                 return Err(SessionError::InvalidEdit(
@@ -279,7 +297,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
     next.sort_by(|left, right| left.0.total_cmp(&right.0));
 
     clips::apply(edit, &remap, true)?;
-    lanes::apply(&mut edit.manifest, &remap)?;
+    if matches!(command, Command::DuplicateEmptySection { .. }) {
+        lanes::insert_time(&mut edit.manifest, b, length, false)?;
+    } else {
+        lanes::apply(&mut edit.manifest, &remap)?;
+    }
     edit.manifest["sections"] =
         Value::Array(next.into_iter().map(|(_, section)| section).collect());
     Ok(())
