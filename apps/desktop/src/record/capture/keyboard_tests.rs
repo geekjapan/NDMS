@@ -259,3 +259,65 @@ fn f0120_record_does_not_replace_a_missing_explicit_input_or_arm_for_session_lau
         assert!(app.recording.message.is_some());
     }
 }
+
+fn until_audio(app: &mut Desktop, ctx: &Context, ready: impl Fn(&mut Desktop) -> bool) {
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        let workspace = app.workspace.as_mut().unwrap();
+        app.playback.tick(
+            ctx,
+            &mut workspace.session,
+            &workspace.song.tempo,
+            16.,
+            crate::playback::RecordingActivity {
+                transport: app.recording.holds_transport(),
+                strata: false,
+            },
+            |_| {},
+        );
+        app.recording_tick(ctx);
+        if ready(app) {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "recording {:?}, playback {:?}",
+            app.recording.message,
+            app.playback.error
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn f0120_record_waits_for_the_armed_renderer_and_f0691_plays_on_that_track() {
+    let (ctx, mut app, _root) = fixture(json!([
+        {"type":1,"instrument":{"kind":0}},
+        {"type":1,"instrument":{"kind":0}}
+    ]));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let target = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    app.playback.connect_recording_test_clock(session);
+    until_audio(&mut app, &ctx, |app| {
+        app.playback
+            .studio_ready(&app.workspace.as_ref().unwrap().session)
+    });
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    until_audio(&mut app, &ctx, |app| app.recording.accepts_live_input());
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    until_audio(&mut app, &ctx, |app| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(app.playback.pressed_pitches(session, other), Some(0));
+        app.playback.pressed_pitches(session, target) == Some(1 << 60)
+    });
+    frame(&mut app, &ctx, vec![key(Key::A, false)]);
+    until_audio(&mut app, &ctx, |app| {
+        app.playback
+            .pressed_pitches(&app.workspace.as_ref().unwrap().session, target)
+            == Some(0)
+    });
+    let saved = finish(app, &ctx);
+    assert_eq!(saved["tracks"][0]["midiClips"][0]["notes"][0]["pitch"], 60);
+    assert!(saved["tracks"][1]["midiClips"].is_null());
+}
