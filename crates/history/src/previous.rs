@@ -401,3 +401,6 @@ fn saved_uid(bundle: &Path) -> Option<String> {
     let identity: Identity = serde_json::from_reader(reader).ok()?;
     identity.uid.filter(|uid| !uid.is_empty())
 }
+
+#[cfg(test)]
+mod tests;

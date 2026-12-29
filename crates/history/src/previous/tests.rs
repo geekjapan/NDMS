@@ -1,5 +1,3 @@
-EOF
-mkdir -p crates/history/src/previous; cat > crates/history/src/previous/tests.rs <<'EOF'
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
@@ -33,12 +31,7 @@ fn with_script(doc: &ProjectDocument, source: &str) -> ProjectDocument {
 
 /// A song with a recorded version, a note from its owner and a nested asset.
 fn song(dir: &Path, name: &str, bpm: u32) -> ProjectDocument {
-    let saved = save_version(
-        &change(&ProjectDocument::new(), bpm),
-        &dir.join(name),
-        None,
-    )
-    .unwrap();
+    let saved = save_version(&change(&ProjectDocument::new(), bpm), &dir.join(name), None).unwrap();
     fs::write(saved.root().join("Lyrics.txt"), b"first verse").unwrap();
     fs::create_dir_all(saved.root().join("sketches")).unwrap();
     fs::write(saved.root().join("sketches/idea.bin"), [7; 4096]).unwrap();
@@ -116,10 +109,7 @@ fn a_copy_with_anything_that_is_not_kept_elsewhere_stays() {
             .iter()
             .map(|copy| (copy.path.clone(), copy.kind))
             .collect::<Vec<_>>(),
-        [
-            (newest, RetainedKind::Saved),
-            (script, RetainedKind::Saved)
-        ]
+        [(newest, RetainedKind::Saved), (script, RetainedKind::Saved)]
     );
 
     // Clearing the versions leaves them only in the copy.
@@ -151,7 +141,10 @@ fn extra_files_keep_a_copy_until_the_project_holds_them() {
     for bpm in [131, 132, 133] {
         doc = save_and_settle(&change(&doc, bpm), false).0;
     }
-    assert_eq!(fs::read(previous.join("Lyrics.txt")).unwrap(), b"first verse");
+    assert_eq!(
+        fs::read(previous.join("Lyrics.txt")).unwrap(),
+        b"first verse"
+    );
 
     // The note differs in the new project.
     let (copy, saved, previous) = save(&change(&doc, 140), true);
@@ -235,7 +228,13 @@ fn copies_from_an_earlier_ndms_are_listed_and_never_removed() {
         earlier.push((bundle.clone(), tree(&bundle)));
     }
     let mut doc = doc;
-    for (bpm, record) in [(121, true), (122, false), (123, false), (124, false), (125, true)] {
+    for (bpm, record) in [
+        (121, true),
+        (122, false),
+        (123, false),
+        (124, false),
+        (125, true),
+    ] {
         doc = save_and_settle(&change(&doc, bpm), record).0;
         for (path, contents) in &earlier {
             assert_eq!(&tree(path), contents);
@@ -245,7 +244,10 @@ fn copies_from_an_earlier_ndms_are_listed_and_never_removed() {
     assert_eq!(listed.len(), 3);
     assert_eq!(listed[0].kind, RetainedKind::Saved);
     for copy in &listed[1..] {
-        assert_eq!((copy.kind, &copy.created_at), (RetainedKind::Unrecorded, &None));
+        assert_eq!(
+            (copy.kind, &copy.created_at),
+            (RetainedKind::Unrecorded, &None)
+        );
         assert!(earlier[..2].iter().any(|(path, _)| *path == copy.path));
     }
 }
@@ -266,11 +268,17 @@ fn unrecorded_saves_keep_only_the_newest_copy() {
         assert_eq!(self::bpm(&kept), u64::from(bpm) - 1);
         let listed = retained(&saved);
         assert_eq!(listed.len(), 1);
-        assert_eq!((&listed[0].path, listed[0].kind), (&kept, RetainedKind::Saved));
+        assert_eq!(
+            (&listed[0].path, listed[0].kind),
+            (&kept, RetainedKind::Saved)
+        );
         assert!(listed[0].created_at.is_some());
         doc = saved;
     }
-    assert!(other_copy.unwrap().exists(), "another song's copy is not counted");
+    assert!(
+        other_copy.unwrap().exists(),
+        "another song's copy is not counted"
+    );
 }
 
 #[test]
@@ -282,7 +290,9 @@ fn a_replaced_project_stays_beside_the_new_one() {
 
     let review = Replacement::review(other.root()).unwrap();
     assert_eq!(review.root(), other.root());
-    let (saved, previous) = review.save(&change(&doc, 130), true, Some("moved")).unwrap();
+    let (saved, previous) = review
+        .save(&change(&doc, 130), true, Some("moved"))
+        .unwrap();
     assert_eq!((saved.root(), bpm(saved.root())), (other.root(), 130));
     assert_eq!(saved.manifest()["uid"], doc.manifest()["uid"]);
     assert_eq!(bpm(doc.root()), 120);
@@ -362,7 +372,10 @@ fn a_stop_at_any_stage_keeps_the_project_and_what_only_the_copy_holds() {
         let start = Instant::now();
         while !temp.path().join("ready").exists() {
             assert!(child.try_wait().unwrap().is_none(), "exited at {step}");
-            assert!(start.elapsed() < Duration::from_secs(30), "timeout at {step}");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "timeout at {step}"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         child.kill().unwrap();
@@ -437,6 +450,14 @@ fn a_shared_folder_becomes_private_before_its_versions_are_switched() {
 
     let (switched, previous) = copy.switch_version(&index, &first).unwrap();
     assert_eq!(bpm(switched.root()), 120);
-    assert_eq!(copy.settle_previous(&previous).unwrap(), None);
-    assert!(retained(&switched).is_empty());
+    // The note came after the first version. Only the copy has it in a project now, so it stays.
+    assert!(!root.join("Lyrics.txt").exists());
+    assert!(root.join("sketches/idea.bin").exists());
+    assert_eq!(copy.settle_previous(&previous).unwrap(), Some(previous));
+    let [kept] = &retained(&switched)[..] else {
+        panic!("one copy stays");
+    };
+    assert_eq!(kept.kind, RetainedKind::Saved);
+    let lyrics = fs::read(kept.path.join("Lyrics.txt")).unwrap();
+    assert_eq!(lyrics, b"first verse");
 }
