@@ -187,12 +187,7 @@ impl Panel<'_> {
                         f64::from(response.drag_delta().y) / if fine { 1400. } else { 140. };
                     value = (value - delta).clamp(0., 1.);
                 }
-                let color = if matches!(scale, units::Scale::Fine) {
-                    theme::SOLO
-                } else {
-                    theme::AMBER
-                };
-                draw_knob(ui, rect, scale.snap(value) as f32, color);
+                draw_knob(ui, rect, scale.snap(value) as f32);
                 response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
             }
             Control::Slider | Control::Mod => {
@@ -648,15 +643,19 @@ fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn draw_knob(ui: &Ui, rect: Rect, value: f32, color: egui::Color32) {
+fn draw_knob(ui: &Ui, rect: Rect, value: f32) {
     let painter = ui.painter_at(rect);
     let center = rect.center();
     let dir = |t| egui::Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t));
-    for (end, color) in [(1., theme::GRID), (value, color)] {
+    // Knob.cs:30-31,288
+    for (end, color) in [
+        (1., theme::role("KnobTrack")),
+        (value, theme::role("Accent")),
+    ] {
         let arc = (0..=24)
             .map(|i| center + dir(i as f32 / 24. * end) * 10.)
             .collect();
-        painter.add(egui::Shape::line(arc, Stroke::new(2., theme::color(color))));
+        painter.add(egui::Shape::line(arc, Stroke::new(2., color)));
     }
     painter.line_segment(
         [center, center + dir(value) * 7.],
