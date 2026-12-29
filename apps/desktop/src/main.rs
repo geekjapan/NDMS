@@ -642,8 +642,7 @@ struct Desktop {
     recovery_offer: Option<RecoveryInfo>,
     dirty_since: Option<Instant>,
     autosave_at: Option<Instant>,
-    recent: Vec<workspace_ui::RecentProject>,
-    recent_selection: usize,
+    recent: workspace_ui::RecentProjects,
     modal: Option<Modal>,
     inspector: Inspector,
     articulation: editor::articulation::Panel,
@@ -872,11 +871,7 @@ impl Desktop {
             recovery_offer: None,
             dirty_since: None,
             autosave_at: None,
-            recent: recent
-                .into_iter()
-                .map(workspace_ui::RecentProject::new)
-                .collect(),
-            recent_selection: 0,
+            recent: workspace_ui::RecentProjects::read(recent),
             modal: None,
             inspector: Inspector::default(),
             articulation: Default::default(),
@@ -978,11 +973,7 @@ impl Desktop {
     }
 
     fn remember(&mut self, path: PathBuf) {
-        self.recent.retain(|entry| entry.path != path);
-        self.recent
-            .insert(0, workspace_ui::RecentProject::new(path));
-        self.recent.truncate(10);
-        self.recent_selection = 0;
+        self.recent.record(path);
         self.browser.refresh_projects();
     }
 
@@ -1162,8 +1153,7 @@ impl Desktop {
     ) -> Result<std::fs::File, &'static str> {
         let original = target.original_path();
         let source = original.as_deref().unwrap_or(&target.path);
-        let known =
-            self.recent.iter().any(|entry| entry.path == source) || self.path() == Some(source);
+        let known = self.recent.contains(source) || self.path() == Some(source);
         self.browser.validate_project_target(target, known)
     }
 
@@ -1202,8 +1192,7 @@ impl Desktop {
         match attempt {
             Ok(()) => {
                 self.browser.project_location_changed(&target.path);
-                self.recent.retain(|entry| entry.path != target.path);
-                self.recent_selection = 0;
+                self.recent.forget(&target.path);
                 self.status(format!(
                     "Moved {} to Project Trash.",
                     files::title(&target.path)
@@ -1228,7 +1217,10 @@ impl Desktop {
                     }
                 }
             }
-            Err(error) => self.error("Could not open project", error),
+            Err(error) => {
+                self.recent.refresh();
+                self.error("Could not open project", error);
+            }
         }
     }
 
@@ -3237,7 +3229,7 @@ impl Desktop {
             }
             Action::OpenBrowserProject(path) => {
                 if self.can_open_browser_project(ctx) && self.path() != Some(path.as_path()) {
-                    let known = self.recent.iter().any(|entry| entry.path == path);
+                    let known = self.recent.contains(&path);
                     if self.browser.can_open_project(&path, known) {
                         self.request_transition(
                             Transition::BrowserOpen {
@@ -6028,7 +6020,10 @@ impl WindowApp for Desktop {
                 Ok(prepared) => self.finish_startup(prepared, launch.state_root, ctx),
                 Err(error) => {
                     self.finish_startup(
-                        startup::Prepared::read(Vec::new(), None),
+                        startup::Prepared {
+                            recent: workspace_ui::RecentProjects::unchecked(launch.recent),
+                            project: None,
+                        },
                         launch.state_root,
                         ctx,
                     );
@@ -6244,7 +6239,7 @@ impl eframe::App for Desktop {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.startup.is_none() {
-            let recent: Vec<_> = self.recent.iter().map(|project| &project.path).collect();
+            let recent: Vec<_> = self.recent.paths().collect();
             eframe::set_value(storage, "recent", &recent);
         }
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;

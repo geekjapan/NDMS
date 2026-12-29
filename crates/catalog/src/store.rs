@@ -601,7 +601,7 @@ impl Store {
         Ok(snapshot.installed)
     }
 
-    fn lock(&self) -> Result<File, Error> {
+    fn lock(&self) -> Result<StoreLock, Error> {
         fs::create_dir_all(&self.root)?;
         if !fs::symlink_metadata(&self.root)?.is_dir() {
             return Err(Error::Invalid("Catalog storage must be a directory"));
@@ -621,7 +621,7 @@ impl Store {
         }
         let file = options.open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(StoreLock(file)),
             Err(TryLockError::WouldBlock) => Err(Error::Busy),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }
@@ -730,6 +730,17 @@ impl Store {
     }
 }
 
+/// The same guard as `ndms_project::LockedFile`. This crate depends on no other NDMS crate.
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Closing the file alone leaves the lock with any process that was
+        // launched meanwhile and still shares the open file until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 fn selection(keys: &[Key]) -> Result<BTreeSet<&Key>, Error> {
     let selected: BTreeSet<_> = keys.iter().collect();
     if keys.is_empty()
@@ -778,4 +789,17 @@ fn retired_theme_directories_require_a_new_snapshot() {
     assert!(!store.has_directory(&before.installed[0]));
     assert!(matches!(store.read_themes(&before), Err(Error::Busy)));
     assert!(store.theme_snapshot().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finished_change_releases_the_store_while_another_process_inherits_it() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("store"));
+    let lock = store.lock().unwrap();
+    // A process launched during the change shares its open file until exec.
+    let _inherited = lock.0.try_clone().unwrap();
+    assert!(matches!(store.lock(), Err(Error::Busy)));
+    drop(lock);
+    store.lock().unwrap();
 }

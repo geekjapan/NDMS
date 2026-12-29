@@ -181,10 +181,10 @@ impl Hosts {
                 Some((ack, unit.cancellation))
             })
             .collect();
-        let deadline = Instant::now() + super::SHUTDOWN_GRACE;
+        let sent = Instant::now();
         for (ack, cancellation) in pending {
             if ack
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .recv_timeout(cancellation.shutdown_grace().saturating_sub(sent.elapsed()))
                 .is_err()
             {
                 cancellation.terminate_stalled_au();

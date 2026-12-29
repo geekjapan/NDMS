@@ -464,7 +464,7 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
     let modal = wait(&mut app, &ctx, "Move project to Trash?");
     let trashed = trash::stored_path(&target).unwrap();
     click(&mut app, &ctx, &modal, "Move to Trash");
-    assert!(!app.recent.iter().any(|entry| entry.path == target));
+    assert!(!app.recent.contains(&target));
     let after = frame(&mut app, &ctx, None);
     assert!(node(&after, &title).is_none());
     assert!(current.exists() && open.exists() && !target.exists());
@@ -549,6 +549,45 @@ fn f1839_system_trash_requires_an_unchanged_project_and_recovery_receipt() {
     assert!(target.lock_for_system_trash().is_err());
     assert!(local.join("project.json").is_file());
     assert!(!original.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn f1839_a_finished_move_releases_the_project_while_another_process_inherits_it() {
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let target = bundle(&root, "Inherited", 100, 1_100_000_000);
+    let stored = trash::stored_path(&target).unwrap();
+    // A process launched during the move shares every open file until exec.
+    let inherit = |path: &Path| -> Vec<OwnedFd> {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|entry| fs::read_link(entry.path()).is_ok_and(|open| open == path))
+            .map(|entry| {
+                let fd = entry.file_name().to_str().unwrap().parse().unwrap();
+                // SAFETY: Only this test opens the bundle, and it stays open during the call.
+                let open = unsafe { BorrowedFd::borrow_raw(fd) };
+                open.as_fd().try_clone_to_owned().unwrap()
+            })
+            .collect()
+    };
+    let mut inherited = Vec::new();
+    let refused = trash::relocate_unix(&snapshot(&target), &stored, true, |_, _, _| {
+        inherited = inherit(&target);
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(!inherited.is_empty());
+    trash::store(&snapshot(&target)).unwrap();
+
+    let trashed = snapshot(&stored);
+    let lock = trashed.lock_for_system_trash().unwrap();
+    inherited.push(lock.try_clone().unwrap().into());
+    assert!(trashed.lock_for_system_trash().is_err());
+    drop(lock);
+    trashed.lock_for_system_trash().unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -12,6 +12,17 @@ use ndms_recording::MidiInput as RecordingMidiInput;
 use crate::midi_inputs::{Delivery, Subscription};
 use crate::settings::MpeInputPreferences;
 
+#[cfg(test)]
+thread_local! {
+    static INPUT_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Put live input on a stepped transport's frame instead of the host clock.
+#[cfg(test)]
+pub(crate) fn set_input_frame(frame: Option<u64>) {
+    INPUT_FRAME.set(frame);
+}
+
 pub(super) struct Plan {
     pub mpe: MpeInputPreferences,
     pub ports: Vec<(i32, Vec<(usize, u16)>)>,
@@ -415,6 +426,10 @@ impl Source {
         let Some(clock) = self.clock() else {
             return Ok(self.started.frame);
         };
+        #[cfg(test)]
+        if let Some(frame) = INPUT_FRAME.get() {
+            return Ok(frame);
+        }
         let elapsed =
             ndms_io::midi_host_delta_frames(clock.host_time, ndms_io::midi_host_time(), rate)?;
         Ok(clock.frame.saturating_add_signed(

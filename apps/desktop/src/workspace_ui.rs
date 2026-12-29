@@ -39,6 +39,8 @@ pub(crate) mod metronome;
 mod project_key;
 #[cfg(test)]
 mod quit_dialog_tests;
+mod recent_projects;
+pub(crate) use recent_projects::RecentProjects;
 mod right_dock;
 pub(crate) use right_dock::review_custom_source;
 #[cfg(test)]
@@ -56,22 +58,6 @@ pub(crate) use theme_offscreen::{Canvas, PreviewScene, ScriptPreviews, render_th
 const INITIAL_SCENE_ROWS: usize = 8;
 
 pub(crate) const PLAYING_BEAT_ID: &str = "playing-beat";
-
-pub(super) struct RecentProject {
-    pub(super) path: PathBuf,
-    title: String,
-    modified: Option<String>,
-}
-
-impl RecentProject {
-    pub(super) fn new(path: PathBuf) -> Self {
-        Self {
-            title: files::title(&path),
-            modified: ndms_history::project_modified_date(&path),
-            path,
-        }
-    }
-}
 
 enum QuitChoice {
     Save,
@@ -324,10 +310,8 @@ impl Desktop {
             self.right_dock(ctx, actions);
             if self.browser_visible && !maximized {
                 let interactive = self.browser_project_controls_available();
-                self.browser.set_known_projects(
-                    self.recent.iter().map(|entry| entry.path.as_path()),
-                    interactive,
-                );
+                self.browser
+                    .set_known_projects(self.recent.paths(), interactive);
                 self.browser_panel(ctx, actions);
                 if let Some(action) = self.browser.take_project_action() {
                     actions.push(Action::BrowserProject(action));
@@ -541,7 +525,7 @@ impl Desktop {
         }
     }
 
-    fn file_menu(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn file_menu(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let ctx = &ui.ctx().clone();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
@@ -562,12 +546,19 @@ impl Desktop {
             actions,
         );
         let recent = ui.menu_button(tr("Open recent"), |ui| {
-            if self.recent.is_empty() {
+            let layer = ui.layer_id();
+            if !ctx.memory(|memory| memory.areas().visible_last_frame(&layer)) {
+                self.recent.refresh();
+            }
+            self.recent.poll(ctx);
+            if self.recent.available().next().is_none() {
                 ui.add_enabled(false, Button::new(tr("No recent projects")));
             }
-            for project in &self.recent {
+            for project in self.recent.available() {
+                let row = egui::UiBuilder::new().id(("open-recent-project", &project.path));
                 let response = ui
-                    .button(&project.title)
+                    .scope_builder(row, |ui| ui.button(&project.title))
+                    .inner
                     .on_hover_text(project.path.to_string_lossy());
                 if project_focus(ui, response).clicked() {
                     actions.push(Action::Transition(Transition::Open(project.path.clone())));
@@ -2845,6 +2836,7 @@ impl Desktop {
     }
 
     fn welcome(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.recent.poll(ctx);
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         egui::CentralPanel::default()
@@ -2858,7 +2850,7 @@ impl Desktop {
                 let width = frame.width().min(1000.0);
                 let offset = (frame.width() - width) * 0.5;
                 let body = frame.shrink2(vec2(offset + 28.0, 0.0));
-                let split = !self.recent.is_empty();
+                let split = self.recent.available().next().is_some();
                 let top = frame.top() + (frame.height() * 0.24).clamp(55.0, 190.0);
                 let left_width = if split {
                     body.width() * 0.57
@@ -2965,9 +2957,15 @@ impl Desktop {
         let ctx = ui.ctx();
         let interactive =
             self.modal.is_none() && !self.settings.is_open() && !egui::Popup::is_any_open(ctx);
-        let row_id = |index| egui::Id::new(("welcome-recent-project", index));
+        let projects: Vec<_> = self.recent.available().collect();
+        let row_id =
+            |index: usize| egui::Id::new(("welcome-recent-project", &projects[index].path));
+        let previous_selection = projects
+            .iter()
+            .position(|project| self.recent.is_selected(project));
+        let mut chosen = None;
         let focused = ui.memory(|memory| memory.focused());
-        let list_has_focus = (0..self.recent.len()).any(|index| focused == Some(row_id(index)));
+        let list_has_focus = (0..projects.len()).any(|index| focused == Some(row_id(index)));
         let mut open = None;
         if interactive && (focused.is_none() || list_has_focus) {
             let direction = ui.input_mut(|input| {
@@ -2980,32 +2978,33 @@ impl Desktop {
                 }
             });
             if direction != 0 {
-                self.recent_selection = self
-                    .recent_selection
-                    .saturating_add_signed(direction)
-                    .min(self.recent.len() - 1);
+                let index = previous_selection.map_or(0, |index| {
+                    index
+                        .saturating_add_signed(direction)
+                        .min(projects.len() - 1)
+                });
+                chosen = Some(index);
                 ui.memory_mut(|memory| {
                     memory.move_focus(egui::FocusDirection::None);
-                    memory.request_focus(row_id(self.recent_selection));
+                    memory.request_focus(row_id(index));
                 });
             }
             if focused.is_none()
                 && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter))
             {
-                open = Some(self.recent_selection);
+                chosen = chosen.or(previous_selection);
+                open = chosen;
             }
         }
 
-        let rows: Vec<_> = self
-            .recent
+        let rows: Vec<_> = projects
             .iter()
             .enumerate()
             .map(|(index, project)| {
-                let date = project.modified.as_deref().unwrap_or_default();
                 egui::AtomLayout::new((
                     strong(&project.title, 14.0),
                     egui::Atom::grow(),
-                    secondary(date).monospace(),
+                    secondary(project.modified()).monospace(),
                 ))
                 .id(row_id(index))
                 .sense(Sense::click())
@@ -3016,11 +3015,10 @@ impl Desktop {
             })
             .collect();
         if interactive {
-            let previous_selection = self.recent_selection;
             for (index, row) in rows.iter().enumerate() {
                 let response = &row.response;
                 if response.clicked_by(egui::PointerButton::Primary) {
-                    if response.double_clicked() && previous_selection == index {
+                    if response.double_clicked() && previous_selection == Some(index) {
                         open = Some(index);
                     }
                     response.request_focus();
@@ -3028,18 +3026,19 @@ impl Desktop {
                     open = Some(index);
                 }
                 if response.has_focus() {
-                    self.recent_selection = index;
+                    chosen = Some(index);
                 }
                 if response.gained_focus() {
                     response.scroll_to_me(None);
                 }
             }
         }
-        for (index, (project, mut row)) in self.recent.iter().zip(rows).enumerate() {
+        let selection = chosen.or(previous_selection);
+        for (index, (project, mut row)) in projects.iter().zip(rows).enumerate() {
             let full = project.path.to_string_lossy();
-            let date = project.modified.as_deref().unwrap_or_default();
+            let date = project.modified();
             let response = row.response.clone().on_hover_text(full.as_ref());
-            let selected = self.recent_selection == index;
+            let selected = selection == Some(index);
             let visuals = ui.style().interact_selectable(&response, selected);
             row.frame = row.frame.fill(visuals.weak_bg_fill).corner_radius(4.0);
             row.paint(ui);
@@ -3071,8 +3070,12 @@ impl Desktop {
 
         if let Some(index) = open {
             actions.push(Action::Transition(Transition::Open(
-                self.recent[index].path.clone(),
+                projects[index].path.clone(),
             )));
+        }
+        if let Some(index) = chosen {
+            let path = projects[index].path.clone();
+            self.recent.select(path);
         }
     }
 
