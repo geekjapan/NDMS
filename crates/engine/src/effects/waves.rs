@@ -65,9 +65,13 @@ impl Drop for Transfer {
 }
 
 #[derive(Default)]
-pub(crate) struct Mailbox {
+struct Slot {
     request: Transfer,
     response: Transfer,
+}
+
+pub(crate) struct Mailbox {
+    slots: Box<[Slot]>,
     listening: AtomicBool,
     pub(crate) worker: std::sync::OnceLock<std::thread::Thread>,
 }
@@ -77,10 +81,16 @@ impl Mailbox {
         self.listening.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn assist(&self, last: &mut Option<Instant>) -> bool {
-        let Some(mut job) = self.request.take() else {
+    pub(crate) fn assist(&self, last: &mut Option<Instant>, stopped: &AtomicBool) -> bool {
+        let mut requests = self
+            .slots
+            .iter()
+            .take_while(|_| !stopped.load(Ordering::Acquire))
+            .filter_map(|slot| slot.request.take().map(|job| (slot, job)))
+            .peekable();
+        if requests.peek().is_none() {
             return false;
-        };
+        }
         // AudioThreadPool.h:127-138,200-201. Only the worker lingers, and
         // only between closely spaced jobs. Device callbacks can be far apart.
         let linger = last
@@ -89,17 +99,19 @@ impl Mailbox {
             .map_or(Duration::ZERO, |gap| {
                 (2 * gap).min(Duration::from_micros(40))
             });
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
-        job.failed = result.is_err();
-        self.response.put(job);
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
+        for (slot, mut job) in requests {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
+            job.failed = result.is_err();
+            slot.response.put(job);
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
         }
         let end = Instant::now();
         *last = Some(end);
         // AudioThreadPool.cpp:291-351 checks the clock every 16 pauses.
         let mut pauses = 0;
-        while self.listening() && self.request.0.load(Ordering::Relaxed).is_null() {
+        while self.listening() && self.slots[0].request.0.load(Ordering::Relaxed).is_null() {
             if pauses >= 64 && pauses % 16 == 0 && end.elapsed() >= linger {
                 break;
             }
@@ -163,7 +175,7 @@ impl Job {
 
 struct Lane {
     mail: Arc<Mailbox>,
-    state: State,
+    states: Box<[State]>,
 }
 
 enum State {
@@ -265,9 +277,17 @@ impl Waves {
             return None;
         }
         let lanes = (0..limit.min(width - 1))
-            .map(|_| Lane {
-                mail: Arc::default(),
-                state: State::Idle(Job::new()),
+            .map(|i| {
+                // Lane i first participates with i + 1 helpers, its deepest queue.
+                let count = Schedule::queue_depth(width, i + 1);
+                Lane {
+                    mail: Arc::new(Mailbox {
+                        slots: (0..count).map(|_| Slot::default()).collect(),
+                        listening: AtomicBool::new(false),
+                        worker: Default::default(),
+                    }),
+                    states: (0..count).map(|_| State::Idle(Job::new())).collect(),
+                }
             })
             .collect();
         let dry = effects
@@ -400,49 +420,28 @@ impl Waves {
     // input was missed in between, discard the discontinuous history too.
     pub(crate) fn reclaim(&mut self, effects: &mut Effects) {
         for lane in &mut self.lanes {
-            if let State::Pending { id, .. } = lane.state
-                && let Some(job) = lane
-                    .mail
-                    .response
-                    .take()
-                    .or_else(|| lane.mail.request.take())
-            {
-                if job.failed
-                    && let NodeId::Track(track) = id.node
+            for (state, slot) in lane.states.iter_mut().zip(&lane.mail.slots) {
+                if let State::Pending { id, .. } = *state
+                    && let Some(job) = slot.response.take().or_else(|| slot.request.take())
                 {
-                    let dry = &mut self.dry[track][id.slot.unwrap()];
-                    dry.warming = dry.ring.len();
+                    if job.failed
+                        && let NodeId::Track(track) = id.node
+                    {
+                        let dry = &mut self.dry[track][id.slot.unwrap()];
+                        dry.warming = dry.ring.len();
+                    }
+                    state.restore(effects, id, job);
                 }
-                lane.restore(effects, id, job);
             }
         }
     }
 
-    fn collect(&mut self, index: usize, effects: &mut Effects, batch: &mut InsertBatch<'_>) {
-        let lane = &mut self.lanes[index];
-        let State::Pending { id, output } = lane.state else {
-            return;
-        };
-        if let Some(mut job) = lane.mail.request.take() {
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
-            {
-                lane.restore(effects, id, job);
-                std::panic::resume_unwind(payload);
-            }
-            self.timing.task(job.elapsed);
-            batch
-                .get(output)
-                .1
-                .copy_from_slice(&job.audio[..job.frames]);
-            lane.restore(effects, id, job);
-            return;
-        }
+    fn wait(&mut self, index: usize, offset: usize) -> Option<Box<Job>> {
         let began = Instant::now();
         let left = self.left();
-        let lane = &mut self.lanes[index];
+        let response = &self.lanes[index].mail.slots[offset].response;
         let result = loop {
-            if let Some(job) = lane.mail.response.take() {
+            if let Some(job) = response.take() {
                 break Some(job);
             }
             if began.elapsed() >= left {
@@ -459,26 +458,53 @@ impl Waves {
         if let Some(hosted) = &self.hosted {
             hosted.charge_insert_wait(waited);
         }
-        if let Some(job) = result {
-            if !job.failed {
-                self.timing.task(job.elapsed);
-                batch
-                    .get(output)
-                    .1
-                    .copy_from_slice(&job.audio[..job.frames]);
-                self.stats.completed.fetch_add(1, Ordering::Relaxed);
-            } else {
-                if let NodeId::Track(track) = id.node {
-                    let dry = &mut self.dry[track][id.slot.unwrap()];
-                    dry.warming = dry.ring.len();
-                }
-                self.stats.late.fetch_add(1, Ordering::Relaxed);
+        result
+    }
+
+    fn collect(
+        &mut self,
+        index: usize,
+        offset: usize,
+        effects: &mut Effects,
+        batch: &mut InsertBatch<'_>,
+    ) {
+        let lane = &mut self.lanes[index];
+        let State::Pending { id, output } = lane.states[offset] else {
+            return;
+        };
+        let slot = &lane.mail.slots[offset];
+        let job = if let Some(mut job) = slot.request.take() {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()))
+            {
+                lane.states[offset].restore(effects, id, job);
+                std::panic::resume_unwind(payload);
             }
-            lane.restore(effects, id, job);
+            job
+        } else if let Some(job) = slot.response.take().or_else(|| self.wait(index, offset)) {
+            if !job.failed {
+                self.stats.completed.fetch_add(1, Ordering::Relaxed);
+            }
+            job
         } else {
             self.stats.late.fetch_add(1, Ordering::Relaxed);
             self.cooldown = 8;
+            return;
+        };
+        if job.failed {
+            if let NodeId::Track(track) = id.node {
+                let dry = &mut self.dry[track][id.slot.unwrap()];
+                dry.warming = dry.ring.len();
+            }
+            self.stats.late.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.timing.task(job.elapsed);
+            batch
+                .get(output)
+                .1
+                .copy_from_slice(&job.audio[..job.frames]);
         }
+        self.lanes[index].states[offset].restore(effects, id, job);
     }
 
     pub(crate) fn process(
@@ -513,10 +539,16 @@ impl Waves {
                     .store(index < helpers, Ordering::Relaxed);
             }
         }
-        for first in (0..batch.len()).step_by(helpers + 1) {
-            let end = (first + helpers + 1).min(batch.len());
+        let chunk = if helpers == 0 {
+            batch.len()
+        } else {
+            Schedule::queue_depth(batch.len(), helpers) * (helpers + 1)
+        };
+        for first in (0..batch.len()).step_by(chunk) {
+            let end = (first + chunk).min(batch.len());
             let mut offered = 0;
-            let can_offer = helpers > 0 && self.cooldown == 0 && !self.left().is_zero();
+            let caller_start = end - (end - first).div_ceil(helpers + 1);
+            let mut can_offer = helpers != 0 && self.cooldown == 0 && !self.left().is_zero();
             for index in first..end {
                 let (id, frames, key, params) = batch.get(index);
                 let NodeId::Track(track) = id.node else {
@@ -532,10 +564,11 @@ impl Waves {
                     self.stats.late.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                if index + 1 < end
-                    && can_offer
+                if can_offer
+                    && index < caller_start
                     && dry.warming == 0
-                    && matches!(self.lanes[offered].state, State::Idle(_))
+                    && let lane = &mut self.lanes[offered % helpers]
+                    && matches!(lane.states[offered / helpers], State::Idle(_))
                     && key.part.is_none()
                     && params.addressed_lanes().next().is_none()
                     && routes[track].is_empty()
@@ -549,7 +582,7 @@ impl Waves {
                     && let Some(Insert::Leaf(leaf)) = &effects.tracks[track][slot]
                     && leaf.action_sender().is_none()
                 {
-                    self.lanes[offered].dispatch(effects, id, index, start, frames, key);
+                    lane.dispatch(offered / helpers, effects, id, index, start, (frames, key));
                     dry.advance(frames, true);
                     offered += 1;
                 } else {
@@ -568,10 +601,13 @@ impl Waves {
                         self.timing.task(began.elapsed());
                     }
                     frames[..warm].copy_from_slice(bridge);
+                    if can_offer && index + 1 < caller_start {
+                        can_offer = !self.left().is_zero();
+                    }
                 }
             }
             for index in 0..offered {
-                self.collect(index, effects, batch);
+                self.collect(index % helpers, index / helpers, effects, batch);
             }
         }
         if let Some(phase) = phase {
@@ -584,12 +620,12 @@ impl Waves {
 impl Lane {
     fn dispatch(
         &mut self,
+        offset: usize,
         effects: &mut Effects,
         id: EffectId,
         output: usize,
         start: u64,
-        frames: &[Frame],
-        key: MixerSidechain<'_>,
+        (frames, key): (&[Frame], MixerSidechain<'_>),
     ) {
         let NodeId::Track(track) = id.node else {
             unreachable!()
@@ -600,9 +636,9 @@ impl Lane {
         let context = clock.context(start, beat, (frames.len(), true), None, None);
         let latency = effects.latency(id);
         let State::Idle(mut job) =
-            std::mem::replace(&mut self.state, State::Pending { id, output })
+            std::mem::replace(&mut self.states[offset], State::Pending { id, output })
         else {
-            unreachable!("one job per helper")
+            unreachable!("one job per slot")
         };
         let Some(Insert::Leaf(effect)) = effects.tracks[track][slot].replace(Insert::OnWorker {
             latency,
@@ -622,12 +658,16 @@ impl Lane {
             job.key[..frames.len()].copy_from_slice(key.frames);
         }
         job.clock = context;
-        self.mail.request.put(job);
-        if let Some(worker) = self.mail.worker.get() {
+        self.mail.slots[offset].request.put(job);
+        if offset == 0
+            && let Some(worker) = self.mail.worker.get()
+        {
             worker.unpark();
         }
     }
+}
 
+impl State {
     fn restore(&mut self, effects: &mut Effects, id: EffectId, mut job: Box<Job>) {
         let insert = effects.insert_mut(id).expect("prepared insert");
         let Insert::OnWorker { reset, .. } = insert else {
@@ -639,7 +679,7 @@ impl Lane {
             job.failed = false;
         }
         *insert = Insert::Leaf(effect);
-        self.state = State::Idle(job);
+        *self = State::Idle(job);
     }
 }
 
@@ -831,14 +871,68 @@ mod tests {
         assert_eq!(cue.iter().filter(|s| **s != [0.0; 2]).count(), 1);
     }
 
+    fn queued_inserts() -> ProjectDocument {
+        let mut tracks = vec![
+            json!({
+                "devices":[{"builtinKind":1,"params":[-25,8,0.1,20,0,0,100,2]}]
+            });
+            8
+        ];
+        tracks[0] = json!({
+            "cue":true, "mainOutput":-1,
+            "devices":[{"builtinKind":1,"params":[-25,8,0.1,20,0,0,100,1]}]
+        });
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
+            .unwrap()
+    }
+
+    #[test]
+    fn stopping_discards_unread_pcm_and_recovers_unstarted_processors() {
+        let doc = queued_inserts();
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        let mut waves =
+            Waves::prepare(&mut renderer.mixer, &renderer.effects, &renderer.tracks, 1).unwrap();
+        let lane = &mut waves.lanes[0];
+        let mail = Arc::downgrade(&lane.mail);
+        renderer.mixer.process_insert_waves(
+            0,
+            &mut [[0.0; 2]; 128],
+            (None, None),
+            (&mut (), |_, _, _, frames, _, _| frames.fill([0.5; 2])),
+            |_, start, mut batch| {
+                for index in 0..2 {
+                    let (id, frames, key, _) = batch.get(index);
+                    lane.dispatch(
+                        index,
+                        &mut renderer.effects,
+                        id,
+                        index,
+                        start,
+                        (frames, key),
+                    );
+                }
+                let first = &lane.mail.slots[0];
+                let mut done = first.request.take().unwrap();
+                done.run();
+                first.response.put(done);
+                assert!(!lane.mail.assist(&mut None, &AtomicBool::new(true)));
+            },
+            (|_, _, _| {}, |_, _, _| {}, |_, _| {}),
+        );
+        let stats = waves.statistics();
+        renderer.insert_waves = Some(waves);
+        renderer.disable_device_hybrid();
+        assert!(mail.upgrade().is_none());
+        assert_eq!(stats.completed.load(Ordering::Relaxed), 0);
+        renderer.seek(0);
+        let mut fresh = Renderer::prepare(&doc, 48_000).unwrap();
+        assert_eq!(render(&mut renderer, 0.2), render(&mut fresh, 0.2));
+    }
+
     #[test]
     fn late_wet_is_discarded_and_only_the_busy_insert_uses_its_own_dry_delay() {
-        let doc = ProjectDocument::new().with_manifest(json!({
-            "formatVersion":39,"tracks":[
-                {"cue":true,"mainOutput":-1,"devices":[{"builtinKind":1,"params":[-25,8,0.1,20,0,0,100,1]}]},
-                {"devices":[{"builtinKind":1,"params":[-25,8,0.1,20,0,0,100,2]}]}
-            ]
-        })).unwrap();
+        let doc = queued_inserts();
         let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
         let mut waves =
             Waves::prepare(&mut renderer.mixer, &renderer.effects, &renderer.tracks, 1).unwrap();
@@ -848,9 +942,9 @@ mod tests {
         let mut main = [[0.0; 2]; 128];
         let mut cue = main;
         let mut expected = Renderer::prepare(&doc, 48_000).unwrap();
-        let input = |_: usize, start: u64, frames: &mut [Frame]| {
+        let input = |track: usize, start: u64, frames: &mut [Frame]| {
             frames.fill([0.0; 2]);
-            if start == 0 {
+            if start == 0 && track < 2 {
                 frames[3] = [0.5; 2];
                 frames[112] = [-0.25; 2];
             }
@@ -864,18 +958,35 @@ mod tests {
                 input(track, start, frames)
             }),
             |_, start, mut batch| {
-                let (id, frames, key, _) = batch.get(0);
-                waves.lanes[0].dispatch(&mut renderer.effects, id, 0, start, frames, key);
-                waves.dry[0][0].advance(frames, true);
-                held = waves.lanes[0].mail.request.take();
-                let (id, frames, key, params) = batch.get(1);
-                renderer
-                    .effects
-                    .process(id, start, frames, key, params, (&renderer.tracks, &[]));
+                for index in 0..2 {
+                    let (id, frames, key, _) = batch.get(index);
+                    waves.lanes[0].dispatch(
+                        index,
+                        &mut renderer.effects,
+                        id,
+                        index,
+                        start,
+                        (frames, key),
+                    );
+                    waves.dry[index][0].advance(frames, true);
+                }
+                held = waves.lanes[0].mail.slots[0].request.take();
+                for index in 2..batch.len() {
+                    let (id, frames, key, params) = batch.get(index);
+                    renderer.effects.process(
+                        id,
+                        start,
+                        frames,
+                        key,
+                        params,
+                        (&renderer.tracks, &[]),
+                    );
+                }
                 // Simulate a preempted owner and an already spent callback grant.
                 waves.waited = waves.period;
                 assert!(waves.left().is_zero());
-                waves.collect(0, &mut renderer.effects, &mut batch);
+                waves.collect(0, 0, &mut renderer.effects, &mut batch);
+                waves.collect(0, 1, &mut renderer.effects, &mut batch);
             },
             (|_, _, _| {}, |_, _, _| {}, |_, _| {}),
         );
@@ -902,7 +1013,7 @@ mod tests {
         assert_ne!(main[99], [0.0; 2]);
         let mut returned = held.unwrap();
         returned.run();
-        waves.lanes[0].mail.response.put(returned);
+        waves.lanes[0].mail.slots[0].response.put(returned);
         renderer.insert_waves = Some(waves);
         renderer.position = 128;
         for (graph, output, cue) in [

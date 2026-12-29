@@ -673,7 +673,7 @@ fn run_worker_with_instruments(
             {
                 worker.follow(device);
             }
-            if mailbox.is_some_and(|mail| mail.assist(&mut last_insert)) {
+            if mailbox.is_some_and(|mail| mail.assist(&mut last_insert, &shared.stopped)) {
                 continue;
             }
             let mut worked = shared.callback.assist(shared, tracks);
