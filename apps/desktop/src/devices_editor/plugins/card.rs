@@ -452,3 +452,44 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+
+#[test]
+fn f1706_prepared_card_reports_real_zero_parameters_and_uses_the_native_rate() {
+    let prepared = PluginInfo {
+        descriptor: PluginDescriptor {
+            id: PluginId::Vst2(42),
+            name: "Delay".into(),
+            vendor: Some("Synthetic".into()),
+            version: 1,
+            category: None,
+            instrument: false,
+        },
+        sample_rate: 44_100.,
+        latency_frames: 441,
+        parameter_timing: ndms_plugins::ParameterTiming::BlockStart,
+        supports_offline_info: false,
+        instrument: false,
+        parameters: vec![],
+    };
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            info(
+                ui,
+                prepared.descriptor.id,
+                Some(&prepared.descriptor),
+                Some((&prepared).into()),
+            );
+        });
+    });
+    let tree = frame.platform_output.accesskit_update.unwrap();
+    for text in ["Synthetic · VST2", "0 parameters · 10.0 ms latency"] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label().or(node.value()) == Some(text)),
+            "{text}"
+        );
+    }
+}

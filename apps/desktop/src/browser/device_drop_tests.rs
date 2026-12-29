@@ -1058,3 +1058,73 @@ fn f0463_arp_header_transfer_preserves_steps_and_detaches_only_the_old_local_tar
         );
     }
 }
+
+#[test]
+fn f1706_dragging_a_reopened_plugin_preset_appends_to_the_target_without_enabling_it() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":0,"name":"Current"},
+                {"type":0,"name":"Preset destination","devices":[{"builtinKind":0}]}
+            ]
+        }),
+        Tab::Presets,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = PluginId::Vst2(0x4e444732);
+    let state = ndms_plugins::PluginState::from_bytes(plugin, vec![0, 255, 2]).unwrap();
+    app.browser.configure(Some(dir.path().into()));
+    app.browser
+        .save_plugin_preset(
+            "Drop fixture",
+            DeviceKind::Audio,
+            "Gain".into(),
+            state.clone(),
+        )
+        .unwrap();
+    app.browser.configure(Some(dir.path().into()));
+    app.browser.tab = Tab::Presets;
+    app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+        id: plugin,
+        name: "Gain".into(),
+        vendor: None,
+        category: None,
+        version: 1,
+        instrument: false,
+    }];
+    let before = session(&app).document().manifest().clone();
+    let destination = session(&app).track_id(1).unwrap();
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    drop(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Drop fixture").unwrap(),
+        bounds(&frame, "Preset destination arrangement lane").center(),
+    );
+    let landed = session(&app);
+    assert_eq!(kinds(landed, 1), [0, -1]);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(destination)
+    );
+    let id = landed.device_id(destination, DeviceKind::Audio, 1).unwrap();
+    let (_, node) = landed.hosted_device(destination, id, plugin).unwrap();
+    assert_eq!(node["bypassed"], true);
+    assert_eq!(node["preset"]["name"], "Drop fixture");
+    let recalled = ndms_session::read_hosted_plugin_state(
+        landed.document(),
+        plugin,
+        node["state"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recalled.as_bytes(), state.as_bytes());
+    let after = landed.document().manifest().clone();
+    assert_eq!(before["tracks"][0], after["tracks"][0]);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
