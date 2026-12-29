@@ -1049,3 +1049,91 @@ fn track_mode_preference_round_trip_and_one_clip_use_the_arrangement_axis() {
             .any(|(_, node)| node.label() == Some("Piano roll"))
     );
 }
+
+#[test]
+fn strip_cycles_overlapping_clips_and_shades_only_uncovered_beats() {
+    let mut roll = roll_with_clips(false, false, |manifest| {
+        manifest["tracks"][0]["midiClips"][1]["startBeat"] = json!(3.0);
+        [(0, 1), (1, 0)]
+    });
+    let (canvas, shapes) = grid(&mut roll);
+    let on_roll = |beat| at(canvas, beat, 60);
+    for (beat, shaded) in [
+        (1., true),
+        (2.5, false),
+        (4., false),
+        (6.5, false),
+        (7.5, true),
+        (8.5, false),
+    ] {
+        assert_eq!(shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(rect)
+            if rect.fill == egui::Color32::from_black_alpha(76) && rect.rect.contains(on_roll(beat)))),shaded,"beat {beat}");
+    }
+    let point = pos2(on_roll(4.0).x, canvas.top() - 30.);
+    assert!(
+        shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape,Shape::Text(text)
+        if text.galley.text()=="2" && (text.visual_bounding_rect().center().y-point.y).abs()<6.))
+    );
+    for index in [1, 0, 1] {
+        assert!(roll.click(point, Modifiers::NONE).is_empty());
+        roll.frame(vec![]);
+        assert_eq!(
+            roll.editor.multi_clip.active,
+            roll.session
+                .clip_id(roll.selection.track, ClipKind::Midi, index)
+        );
+    }
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
+fn strip_overflow_toggles_reference_tracks_and_gutter_menu_reveals_a_clip_by_bar() {
+    let mut roll = roll_with_clips(false, false, |manifest| {
+        let tracks = manifest["tracks"].as_array_mut().unwrap();
+        tracks.truncate(2);
+        for name in ["Third", "Fourth", "Fifth"] {
+            tracks.push(json!({"type":1,"name":name,"midiClips":[{"name":name,"startBeat":0,"lengthBeats":2,"notes":[{"pitch":61,"start":1,"length":0.25}]}]}));
+        }
+        [(0, 1), (1, 0)]
+    });
+    for number in 2..5 {
+        let track = roll.session.track_id(number).unwrap();
+        let clip = roll.session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        roll.editor.reference_clips.push((
+            clip,
+            Selection {
+                track,
+                clip: Some(0),
+            },
+        ));
+    }
+    let output = roll.frame(Vec::new()).0;
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape,Shape::Text(text) if text.galley.text()=="+2"))
+    );
+    let fourth = roll.session.track_id(3).unwrap();
+    for hidden in [true, false] {
+        assert!(roll.control("More reference tracks").1.is_empty());
+        assert!(roll.control("Fourth references").1.is_empty());
+        assert_eq!(
+            roll.editor.multi_clip.hidden_tracks.contains(&fourth),
+            hidden
+        );
+    }
+    roll.editor.zoom = 400.;
+    assert!(roll.control("Go to a clip").1.is_empty());
+    assert!(roll.control("Other track / Second · bar 3").1.is_empty());
+    roll.frame(vec![]);
+    assert_eq!(
+        roll.editor.multi_clip.active,
+        roll.session
+            .clip_id(roll.session.track_id(1).unwrap(), ClipKind::Midi, 0)
+    );
+    assert_eq!(roll.editor.first, 8.);
+    assert!(!roll.session.can_undo());
+}

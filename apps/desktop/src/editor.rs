@@ -1722,6 +1722,7 @@ impl Editor {
             self.grid_settings,
             self.show_time,
         );
+        clips.paint_gaps(&body, grid, canvas);
         let arrangement_axis = follow || !clips.references.is_empty();
         let cursor = if arrangement_axis || clips.multi() {
             position - clips.origin
