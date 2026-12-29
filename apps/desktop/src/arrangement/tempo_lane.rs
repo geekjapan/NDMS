@@ -12,7 +12,7 @@ const EPSILON: f64 = 1e-6;
 #[derive(Default)]
 pub(super) struct TempoLane {
     target: Option<LaneKind>,
-    range: Option<[f64; 2]>,
+    pub(super) range: Option<[f64; 2]>,
     drag: Option<(Stamp, Gesture)>,
     selection: Option<[f64; 2]>,
 }
@@ -283,22 +283,15 @@ impl Arrangement {
                     if let Some([mut low, mut high]) = ranges.filter(|_| header.height() >= 54.0) {
                         ui.horizontal(|ui| {
                             let low_edit = ui
-                                .add(
-                                    egui::DragValue::new(&mut low)
-                                        .range(20.0..=(high - 1.0))
-                                        .max_decimals(0),
-                                )
+                                .add(tempo_bound(&mut low, 20.0..=(high - 1.0)))
                                 .on_hover_text("Tempo lane minimum BPM");
                             let high_edit = ui
-                                .add(
-                                    egui::DragValue::new(&mut high)
-                                        .range((low + 1.0)..=300.0)
-                                        .max_decimals(0),
-                                )
+                                .add(tempo_bound(&mut high, (low + 1.0)..=300.0))
                                 .on_hover_text("Tempo lane maximum BPM");
                             ui.label("BPM");
                             if low_edit.changed() || high_edit.changed() {
-                                self.tempo_lane.range = Some([low.round(), high.round()]);
+                                self.tempo_lane.range = Some([low, high]);
+                                self.sizing.changed = true;
                             }
                         });
                     }
@@ -378,6 +371,11 @@ impl Arrangement {
             ui.painter()
                 .with_clip_rect(canvas)
                 .vline(x, canvas.y_range(), Stroke::new(1.0, AMBER));
+        }
+        if target == LaneKind::Tempo
+            && let Some(range) = &mut self.tempo_lane.range
+        {
+            self.sizing.changed |= tempo_range_labels(ui, canvas, range);
         }
     }
 
@@ -557,6 +555,49 @@ impl Arrangement {
             session.tempo_overridden(),
         );
     }
+}
+
+fn tempo_bound(value: &mut f64, limits: std::ops::RangeInclusive<f64>) -> egui::DragValue<'_> {
+    egui::DragValue::new(value)
+        .range(limits)
+        .max_decimals(0)
+        .update_while_editing(false)
+        .custom_parser(|text| {
+            let bpm = text.trim().parse::<f64>().ok()?;
+            bpm.is_finite().then(|| bpm.round())
+        })
+}
+
+fn tempo_range_labels(ui: &mut Ui, canvas: Rect, range: &mut [f64; 2]) -> bool {
+    if canvas.width() < 76. || canvas.height() < 30. {
+        return false;
+    }
+    let height = (canvas.height() * 0.5 - 3.).min(14.);
+    let before = *range;
+    for (index, label, top) in [
+        (1, "Tempo lane maximum BPM", canvas.top() + 3.),
+        (0, "Tempo lane minimum BPM", canvas.bottom() - 3. - height),
+    ] {
+        let rect = Rect::from_min_size(pos2(canvas.right() - 70., top), vec2(64., height));
+        let mut field = ui.new_child(egui::UiBuilder::new().id_salt(label).max_rect(rect));
+        field.set_clip_rect(ui.clip_rect().intersect(rect));
+        field.spacing_mut().interact_size = rect.size();
+        field.spacing_mut().button_padding = vec2(2., 0.);
+        field.style_mut().drag_value_text_style = egui::TextStyle::Small;
+        field
+            .style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Small, readable(9.));
+        let limits = if index == 1 {
+            range[0] + 1.0..=300.
+        } else {
+            20.0..=range[1] - 1.
+        };
+        let response = field.place(rect, tempo_bound(&mut range[index], limits).suffix(" BPM"));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_label(label));
+    }
+    *range != before
 }
 
 impl TempoLane {

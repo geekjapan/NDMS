@@ -151,6 +151,85 @@ fn position(ui: &Harness, canvas: Rect, beat: f64, bpm: f32) -> Pos2 {
 }
 
 #[test]
+fn tempo_range_labels_edit_only_the_scale_and_survive_reopen_on_a_compact_row() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    let canvas = ui.canvas();
+    let edge = canvas.center_bottom() - vec2(0., 1.);
+    ui.double_click(edge);
+    let small = ui.canvas();
+    assert_eq!(small.height(), 30.);
+    let labels = |ui: &mut Harness| {
+        let frame = ui.frame(vec![], Modifiers::NONE);
+        let low = rect(&frame, "Tempo lane minimum BPM");
+        let high = rect(&frame, "Tempo lane maximum BPM");
+        assert!(small.contains_rect(low) && small.contains_rect(high));
+        assert!(low.top() >= high.bottom());
+        [low.center(), high.center()]
+    };
+    let entry = |ui: &mut Harness, at, text: &str, key| {
+        ui.click(at, PointerButton::Primary);
+        ui.frame(vec![Event::Text(text.into())], Modifiers::NONE);
+        for pressed in [true, false] {
+            ui.frame(
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        }
+    };
+    let stamp = ui.session().stamp();
+    let [low, high] = labels(&mut ui);
+    entry(&mut ui, high, "200", egui::Key::Enter);
+    entry(&mut ui, low, "100", egui::Key::Enter);
+    entry(&mut ui, high, "155", egui::Key::Escape);
+    entry(&mut ui, low, "NaN", egui::Key::Enter);
+    assert_eq!(ui.session().stamp(), stamp);
+    assert!(!ui.session().can_undo());
+    assert!(ui.tempo_points().is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Scale.nota");
+    assert!(ui.app.save_to(&ui.ctx, &bundle, false));
+    let mut reopened = Harness::new(ProjectDocument::open(&bundle).unwrap());
+    assert_eq!(labels(&mut reopened), [low, high]);
+    reopened.double_click(small.center());
+    let bpm = reopened.tempo_points()[0]["value"].as_f64().unwrap();
+    assert!((bpm - 150.).abs() < 0.1, "got {bpm}");
+    reopened.app.dispatch(Action::Undo, &reopened.ctx);
+    assert!(reopened.tempo_points().is_empty());
+    reopened.app.dispatch(Action::Redo, &reopened.ctx);
+    assert_eq!(reopened.tempo_points()[0]["value"], bpm);
+}
+
+#[test]
+fn tempo_range_reads_the_original_track_view_and_ignores_invalid_bounds() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Legacy.nota");
+    ndms_storage::save_as(&doc.with_manifest(manifest).unwrap(), &bundle).unwrap();
+    for (low, high, expected) in [(50, 160, 105.), (250, 100, 120.), (15, 160, 120.)] {
+        let view = json!({"tempoLaneMin":low,"tempoLaneMax":high}).to_string();
+        let path = bundle.join("track-view.json");
+        std::fs::write(&path, &view).unwrap();
+        let mut ui = Harness::new(ProjectDocument::open(&bundle).unwrap());
+        let canvas = ui.canvas();
+        ui.double_click(canvas.center());
+        let bpm = ui.tempo_points()[0]["value"].as_f64().unwrap();
+        assert!((bpm - expected).abs() < 0.1, "got {bpm}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), view);
+    }
+}
+
+#[test]
 fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
     let mut ui = Harness::new(ProjectDocument::new());
     let initial = ui.frame(vec![], Modifiers::NONE);
