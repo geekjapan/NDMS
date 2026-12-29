@@ -77,7 +77,41 @@ pub(crate) fn effect_at<'a>(
         .then_some((track, index, node))
 }
 
+pub(crate) fn automation_at<'a>(
+    manifest: &'a Value,
+    ids: &Identities,
+    device: DeviceId,
+    plugin: PluginId,
+) -> Option<(Option<usize>, Option<usize>, &'a Value)> {
+    if let Some(index) = ids.master_audio_device_index(device) {
+        let (_, _, node) = effect_at(manifest, ids, HostedEffect::Master(index), plugin)?;
+        return Some((None, Some(index), node));
+    }
+    let pos = ids.device_position(device)?;
+    let node = device::node(manifest, pos);
+    if !supports(node, pos.kind, plugin) || id(node).ok()?? != plugin {
+        return None;
+    }
+    let slot = (pos.kind == DeviceKind::Audio).then_some(pos.index);
+    Some((Some(pos.track), slot, node))
+}
+
 impl crate::ProjectSession {
+    /// Master has no track ID. A track instrument has no insert slot.
+    pub fn hosted_automation_device(
+        &self,
+        device: DeviceId,
+        plugin: PluginId,
+    ) -> Option<(Option<TrackId>, Option<usize>, &Value)> {
+        let (track, slot, node) = automation_at(
+            self.document().manifest(),
+            &self.current.ids,
+            device,
+            plugin,
+        )?;
+        Some((track.and_then(|index| self.track_id(index)), slot, node))
+    }
+
     pub fn hosted_effect(
         &self,
         effect: HostedEffect,
@@ -99,15 +133,8 @@ impl crate::ProjectSession {
         device: DeviceId,
         plugin: PluginId,
     ) -> Option<(Option<usize>, &Value)> {
-        let pos = self.current.ids.device_position(device)?;
-        if self.track_index(track)? != pos.track {
-            return None;
-        }
-        let node = device::node(self.document().manifest(), pos);
-        if !supports(node, pos.kind, plugin) || id(node).ok()?? != plugin {
-            return None;
-        }
-        Some(((pos.kind == DeviceKind::Audio).then_some(pos.index), node))
+        let (owner, slot, node) = self.hosted_automation_device(device, plugin)?;
+        (owner == Some(track)).then_some((slot, node))
     }
 }
 
