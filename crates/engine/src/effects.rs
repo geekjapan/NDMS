@@ -178,7 +178,8 @@ pub(crate) struct Effects {
     master: Vec<Option<Insert>>,
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
-    preview: bool,
+    held_beat: Option<f64>,
+    pub(crate) offline: bool,
     pub(crate) sleep_inhibited: Option<Arc<AtomicBool>>,
     tail: u64,
     applied_rack_parameters: Vec<AppliedRackParameter>,
@@ -615,7 +616,8 @@ impl Effects {
             master,
             clock,
             tails,
-            preview: false,
+            held_beat: None,
+            offline: false,
             sleep_inhibited: None,
             tail,
             applied_rack_parameters,
@@ -763,18 +765,29 @@ impl Effects {
             })
     }
 
-    pub(crate) fn set_preview(&mut self, preview: bool) {
-        self.preview = preview;
+    pub(crate) fn set_render_mode(&mut self, preview_position: Option<u64>, offline: bool) {
+        self.held_beat = preview_position.map(|frame| {
+            self.clock
+                .tempo
+                .frame_to_beat(frame, self.clock.sample_rate)
+        });
+        self.offline = offline;
     }
 
-    pub(crate) fn needs_stopped_idle_render(&self, track: usize) -> bool {
-        self.tracks[track]
+    pub(crate) fn needs_stopped_idle_render(&self, tracks: &[crate::TrackSource]) -> bool {
+        self.tracks
             .iter()
-            .flatten()
-            .any(|insert| match insert {
-                Insert::Leaf(effect) => effect.needs_stopped_idle_render(),
-                Insert::Rack(rack) => rack.needs_stopped_idle_render(),
-                _ => false,
+            .zip(tracks)
+            .map(|(strip, track)| (strip, matches!(track, crate::TrackSource::Instrument(_))))
+            .chain([(&self.master, false)])
+            .any(|(strip, instrument)| {
+                strip.iter().flatten().any(|insert| match insert {
+                    Insert::Leaf(effect) if instrument => effect.needs_stopped_idle_render(),
+                    Insert::Rack(rack) if instrument => rack.needs_stopped_idle_render(),
+                    Insert::Leaf(effect) => effect.has_pending_update(),
+                    Insert::Rack(rack) => rack.has_pending_update(),
+                    _ => false,
+                })
             })
     }
 
@@ -1056,7 +1069,8 @@ impl Effects {
             NodeId::Track(index) => &mut self.tracks[index],
             NodeId::Master => &mut self.master,
         };
-        if !self.preview
+        let preview = self.held_beat.is_some();
+        if !preview
             && !self
                 .sleep_inhibited
                 .as_ref()
@@ -1086,10 +1100,10 @@ impl Effects {
             NodeId::Master => self.tails.len() - 1,
         };
         let tail = &mut self.tails[tail_index][slot];
-        if !matches!(tail, Tail::Untracked) && (self.preview || !matches!(tail, Tail::Fed)) {
+        if !matches!(tail, Tail::Untracked) && (preview || !matches!(tail, Tail::Fed)) {
             if frames.iter().any(|frame| *frame != [0.0; 2]) {
                 *tail = Tail::Fed;
-            } else if self.preview {
+            } else if preview {
                 let remaining = match *tail {
                     Tail::Fed => effect
                         .tail_frames()
@@ -1169,13 +1183,17 @@ impl Effects {
                 if child.is_none() && touched(parameter) {
                     continue;
                 }
-                let value = lane.sample_piece(
-                    frame,
-                    beat,
-                    |grid| self.clock.tempo.frame_to_beat(grid, self.clock.sample_rate),
-                    |beat| self.clock.tempo.sample_at(beat, self.clock.sample_rate),
-                    &mut span,
-                );
+                let value = if let Some(held) = self.held_beat {
+                    lane.value_at(held)
+                } else {
+                    lane.sample_piece(
+                        frame,
+                        beat,
+                        |grid| self.clock.tempo.frame_to_beat(grid, self.clock.sample_rate),
+                        |beat| self.clock.tempo.sample_at(beat, self.clock.sample_rate),
+                        &mut span,
+                    )
+                };
                 if let Some(child) = child {
                     let Insert::Rack(rack) = effect else {
                         unreachable!("validated rack automation")
@@ -1217,11 +1235,18 @@ impl Effects {
                     _ => {}
                 }
             }
+            if self.offline {
+                match effect {
+                    Insert::Leaf(leaf) => leaf.prepare_offline_span(&mut span),
+                    Insert::Rack(rack) => rack.prepare_offline_span(&mut span),
+                    _ => {}
+                }
+            }
             let end = offset + span;
             let key = effect_sidechain(tracks, key, offset, end);
             let context = self
                 .clock
-                .context(frame, beat, (span, !self.preview), meter, key);
+                .context(frame, beat, (span, !preview), meter, key);
             let block = &mut frames[offset..end];
             match effect {
                 Insert::Rack(rack) => rack.process_with_sidechains(block, context, |path| {

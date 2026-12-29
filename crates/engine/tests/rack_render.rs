@@ -271,6 +271,135 @@ fn intrinsic_instrument_rack_delay_compensates_parallel_and_routed_sources() {
 }
 
 #[test]
+fn offline_chamber_ramp_matches_the_direct_insert_even_when_rendering_pauses() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    ndms_media::Audio {
+        sample_rate: RATE,
+        frames: (0..12_288)
+            .map(|i| [0.2 * ((i % 17) as f32 / 17.0 - 0.5); 2])
+            .collect(),
+    }
+    .write_wav(&root.join("input.wav"))
+    .unwrap();
+    let mut params: Vec<_> = ndms_effects::builtin_parameters(20)
+        .unwrap()
+        .iter()
+        .map(|p| p.default)
+        .collect();
+    for (index, value) in [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)] {
+        params[index] = value;
+    }
+    let mut response = vec![[0.0; 4]; 8192];
+    response[0][0] = 1.0;
+    response[3500][0] = 0.5;
+    let ir = ndms_effects::encode_chamber_ir("test", &response, RATE, 1).unwrap();
+    let mut track = json!({
+        "audioClips":[{"sample":"input.wav"}],
+        "devices":[{"builtinKind":20, "params":params, "state":"plugin-states/ir.bin"}]
+    });
+    let render = |doc: ProjectDocument, pause: bool| {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut pcm = vec![[0.0; 2]; 12_288];
+        for (index, block) in pcm.chunks_mut(512).enumerate() {
+            if pause && index % 4 == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
+            renderer.process_offline(block).unwrap();
+        }
+        pcm
+    };
+    let fixed = render(project(root, json!([track]), &[("ir.bin", &ir)]), false);
+    track["automation"] = json!([{
+        "target":2,"deviceIndex":0,"paramIndex":8,
+        "points":[{"beat":0,"value":1},{"beat":0.5,"value":0.25}]
+    }]);
+    let direct = render(project(root, json!([track]), &[("ir.bin", &ir)]), false);
+    assert!(
+        direct[..6000] != fixed[..6000],
+        "the ramp had no audible effect"
+    );
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            kind: 20,
+            params,
+            payload: Payload::Bytes(ir),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    track["devices"] = json!([{"builtinKind":5,"state":"plugin-states/rack.bin"}]);
+    track["automation"][0]["chain"] = json!(0);
+    track["automation"][0]["slot"] = json!(0);
+    let doc = project(
+        root,
+        json!([track]),
+        &[("rack.bin", &rack.encode().unwrap())],
+    );
+    for pause in [false, true] {
+        let actual = render(doc.clone(), pause);
+        assert_eq!(actual.iter().zip(&direct).position(|(a, b)| a != b), None);
+    }
+}
+
+#[test]
+fn chamber_macro_reaches_rack_inserts_before_serial_and_parallel_rendering() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut rack = RackState::empty(RackKind::Instrument);
+    let voice = Child {
+        kind: 6,
+        ..Child::default()
+    };
+    rack.chains.push(Chain {
+        instrument: voice.clone(),
+        effects: vec![Child {
+            kind: 20,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    rack.chains.push(Chain {
+        instrument: voice,
+        ..Chain::default()
+    });
+    rack.mappings.push(ndms_racks::MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: 0,
+        parameter: 6,
+        min: 0.0,
+        max: 1.0,
+        curve: 0,
+    });
+    let mut track = instrument(3, "rack.bin", json!([note(60, 90, 1, 640)]));
+    track["automation"] = json!([{
+        "target":3, "deviceIndex":-1, "pluginParamId":"macro1",
+        "points":[{"beat":0,"value":0.375}]
+    }]);
+    let doc = project(
+        folder.path(),
+        json!([track]),
+        &[("rack.bin", &rack.encode().unwrap())],
+    );
+    let render = |count| {
+        let mut workers = ndms_engine::RenderWorkers::new(count).unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let readback = renderer.observe_instrument_racks().remove(0).readback;
+        let mut pcm = [[0.0; 2]; 1024];
+        workers
+            .process_offline_observed(&mut renderer, &mut pcm, None, |_, _, _| {}, |_| {})
+            .unwrap();
+        let mut scope = [0.0; 22];
+        assert_eq!(readback.effect(0, 0).unwrap().read_scope(&mut scope), 22);
+        assert_eq!((scope[8], scope[12]), (0.0, 0.8));
+        assert!(pcm.iter().flatten().any(|&x| x != 0.0));
+        pcm
+    };
+    assert_eq!(render(0), render(2));
+}
+
+#[test]
 fn cv_drives_audio_rack_children_and_observes_their_live_parameter() {
     let folder = tempfile::tempdir().unwrap();
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/impulse.wav");

@@ -798,7 +798,7 @@ impl Renderer {
         ),
         emit: impl SessionObserver,
     ) {
-        self.process_segments(output, cue, observers, emit, false, (None, false));
+        self.process_segments(output, cue, observers, emit, None, (None, false));
     }
 
     fn process_segments(
@@ -810,15 +810,16 @@ impl Renderer {
             impl FnMut(NodeId, u64, &[Frame]),
         ),
         mut emit: impl SessionObserver,
-        preview: bool,
-        (mut monitor, offline_streaming): (Option<&mut MonitorSource<'_>>, bool),
+        preview_position: Option<u64>,
+        (mut monitor, offline): (Option<&mut MonitorSource<'_>>, bool),
     ) {
+        let preview = preview_position.is_some();
         if !preview {
             self.preview_frame = None;
             self.mixer.hold_automation_at(None);
         }
         self.custom_fault = false;
-        self.effects.set_preview(preview);
+        self.effects.set_render_mode(preview_position, offline);
         if !output.is_empty()
             && let Some(track) = self.bypass_fade_track.take()
             && let TrackSource::Instrument(source) = &mut self.tracks[track]
@@ -877,7 +878,7 @@ impl Renderer {
             {
                 midi.update_articulation_gates(&self.mixer);
                 self.faulted |= !midi.schedule(self.position, frames as u32, &mut emit);
-                if offline_streaming
+                if offline
                     && let (Some(streams), Some(slots)) = (&self.streams, &self.session_audio)
                 {
                     self.faulted |= midi.preload_slot_audio(streams, slots).is_err();
@@ -1061,6 +1062,7 @@ impl Renderer {
                     &mut effects.midi_keys,
                 );
             }
+            let offline = effects.offline;
             mixer.process_observed_rack_keyed_sources(
                 start,
                 output,
@@ -1081,6 +1083,7 @@ impl Renderer {
                         let (track, mut keys) =
                             keyed_source(tracks, index, instrument_key, rack_keys, start);
                         keys.stopped = preview;
+                        keys.offline = offline;
                         if keys.direct.is_none()
                             && rack_keys.is_empty()
                             && let Some(pool) = offline_pool.as_ref()
@@ -2314,8 +2317,8 @@ impl Renderer {
             Some(cue),
             (|_, _, _| {}, emit_meter),
             emit_session,
-            true,
-            (Some(&mut monitor), false),
+            Some(position),
+            (Some(&mut monitor), true),
         );
         self.position = position;
         self.check_fault()
@@ -2339,8 +2342,8 @@ impl Renderer {
                 cue,
                 (tap, emit_meter),
                 emit_session,
-                false,
-                (monitor, false),
+                None,
+                (monitor, true),
             );
             return self.check_fault();
         }
@@ -2367,7 +2370,7 @@ impl Renderer {
                 block_cue,
                 (&mut tap, &mut emit_meter),
                 &mut emit_session,
-                false,
+                None,
                 (monitor.as_deref_mut(), true),
             );
             self.check_fault()?;
@@ -2444,6 +2447,7 @@ pub(crate) struct InstrumentKeys<'a> {
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
     pub stopped: bool,
+    pub offline: bool,
     pub rack_replays: &'a [LiveMidiEvent],
     pub external_replays: &'a [LiveMidiEvent],
     pub direct: Option<&'a [Frame]>,
@@ -2548,6 +2552,7 @@ fn keyed_source<'a>(
             pool: None,
             prepared: None,
             stopped: false,
+            offline: false,
             rack_replays: &[],
             external_replays: &[],
             direct,

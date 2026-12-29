@@ -196,6 +196,10 @@ pub enum MidiKey {
 }
 
 pub trait Processor: Send + std::any::Any {
+    /// Finish deferred changes or shorten the span to the next handoff.
+    /// Offline only. May block and allocate.
+    fn prepare_offline_span(&mut self, _span: &mut usize) {}
+
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
@@ -248,6 +252,11 @@ pub trait Processor: Send + std::any::Any {
 
     /// Whether an idle stopped instrument should keep running this insert.
     fn needs_stopped_idle_render(&self) -> bool {
+        self.has_pending_update()
+    }
+
+    /// A finite update that must complete even on a silent audio or master strip.
+    fn has_pending_update(&self) -> bool {
         false
     }
 
@@ -610,6 +619,12 @@ impl Effect {
             .is_some_and(Processor::needs_stopped_idle_render)
     }
 
+    pub fn has_pending_update(&self) -> bool {
+        self.processor
+            .as_deref()
+            .is_some_and(Processor::has_pending_update)
+    }
+
     pub fn supports_parameter(&self, index: u32) -> bool {
         self.processor
             .as_deref()
@@ -641,6 +656,13 @@ impl Effect {
     pub fn set_midi_key(&mut self, key: MidiKey) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_midi_key(key);
+        }
+    }
+
+    /// Call after applying automation and only on an offline renderer.
+    pub fn prepare_offline_span(&mut self, span: &mut usize) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.prepare_offline_span(span);
         }
     }
 

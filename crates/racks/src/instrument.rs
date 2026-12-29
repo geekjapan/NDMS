@@ -348,6 +348,20 @@ impl InstrumentRack {
         self.branches.iter().all(Branch::is_builtin)
     }
 
+    /// Resolve pending insert changes before dispatching offline branch rendering.
+    pub fn prepare_offline_inserts(&mut self, span: &mut usize) {
+        for branch in &mut self.branches {
+            if let Some(Source::Drum(nested)) = &mut branch.source {
+                nested.prepare_offline_inserts(span);
+            }
+            if branch.processes_inserts() {
+                for effect in &mut branch.effects {
+                    effect.prepare_offline_span(span);
+                }
+            }
+        }
+    }
+
     pub fn needs_stopped_idle_render(&self) -> bool {
         self.branches.iter().any(|branch| {
             let source = match &branch.source {

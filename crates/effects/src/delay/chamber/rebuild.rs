@@ -5,7 +5,7 @@
 use std::{
     ptr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{
             AtomicBool, AtomicPtr, AtomicU64,
             Ordering::{AcqRel, Acquire, Release},
@@ -63,7 +63,7 @@ impl Slot {
         self.0.load(Acquire).is_null()
     }
 
-    // Each slot has exactly one writer. Only the reader removes a published box.
+    // Producers serialize publication. Each swap transfers a box to one reader.
     fn publish(&self, value: Box<Prepared>) {
         debug_assert!(self.empty());
         self.0.store(Box::into_raw(value), Release);
@@ -90,6 +90,8 @@ struct Shared {
     ready: Slot,
     retired: [Slot; 4],
     stop: AtomicBool,
+    // The live callback only consumes ready. Offline rendering can also build.
+    builder: Mutex<()>,
     // Only the builder and GUI acquire this lock. The render thread publishes
     // the selection by storing the installed key.
     waves: RwLock<[(u64, Arc<ChamberWaves>); 2]>,
@@ -100,9 +102,7 @@ impl Shared {
         let mut earliest = Instant::now();
         while !self.stop.load(Acquire) {
             thread::park_timeout(Duration::from_millis(10));
-            for slot in &self.retired {
-                drop(slot.take());
-            }
+            self.drain_retired();
             let key = self.requested.load(Acquire);
             if self.stop.load(Acquire)
                 || key == self.installed.load(Acquire)
@@ -112,23 +112,43 @@ impl Shared {
             {
                 continue;
             }
-            let result = build(&parameters(key), rate, user.clone());
+            self.rebuild(rate, user.clone(), false);
             earliest = Instant::now() + Duration::from_millis(25);
-            if self.requested.load(Acquire) != key {
-                continue;
-            }
-            let Ok(next) = result else {
-                self.failed.store(key, Release);
-                continue;
-            };
-            let mut waves = self.waves.write().unwrap();
-            if waves[1].0 == self.installed.load(Acquire) {
-                waves.swap(0, 1);
-            }
-            waves[1] = (key, next.waves.clone());
-            self.ready.publish(next);
         }
         drop(self.ready.take());
+        self.drain_retired();
+    }
+
+    fn rebuild(&self, rate: f64, user: Option<Arc<ir::Source>>, offline: bool) {
+        let _builder = self.builder.lock().unwrap();
+        let key = self.requested.load(Acquire);
+        if key == self.installed.load(Acquire) || key == self.failed.load(Acquire) {
+            return;
+        }
+        if offline {
+            // The offline caller also owns the consumer. Reuse only an exact match.
+            if let Some(next) = self.ready.take()
+                && next.key == key
+            {
+                self.ready.publish(next);
+                return;
+            }
+        } else if !self.ready.empty() {
+            return;
+        }
+        let Ok(next) = build(&parameters(key), rate, user) else {
+            self.failed.store(key, Release);
+            return;
+        };
+        let mut waves = self.waves.write().unwrap();
+        if waves[1].0 == self.installed.load(Acquire) {
+            waves.swap(0, 1);
+        }
+        waves[1] = (key, next.waves.clone());
+        self.ready.publish(next);
+    }
+
+    fn drain_retired(&self) {
         for slot in &self.retired {
             drop(slot.take());
         }
@@ -148,7 +168,7 @@ impl Shared {
 pub(super) struct Convolution {
     pub current: Box<Prepared>,
     shared: Arc<Shared>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: thread::JoinHandle<()>,
     morph: Option<Box<Prepared>>,
     fade: Option<Box<Prepared>>,
     ramp: Option<Box<Prepared>>,
@@ -159,10 +179,9 @@ pub(super) struct Convolution {
 impl Drop for Convolution {
     fn drop(&mut self) {
         self.shared.stop.store(true, Release);
-        if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
+        // Detach on graph disposal. The worker owns its source and an Arc to
+        // Shared until it has finished the current build and drained the slots.
+        self.worker.thread().unpark();
     }
 }
 
@@ -181,6 +200,7 @@ impl Convolution {
             ready: Slot::default(),
             retired: Default::default(),
             stop: AtomicBool::new(false),
+            builder: Mutex::new(()),
             waves: RwLock::new(std::array::from_fn(|_| (key, current.waves.clone()))),
         });
         let builder = shared.clone();
@@ -191,7 +211,7 @@ impl Convolution {
         Ok(Self {
             current,
             shared,
-            worker: Some(worker),
+            worker,
             morph: None,
             fade: None,
             ramp: None,
@@ -223,6 +243,19 @@ impl Convolution {
         key != self.current.key && key != self.shared.failed.load(Acquire)
     }
 
+    pub fn prepare_offline_span(&mut self, rate: f64, span: &mut usize) {
+        if !self.pending() {
+            return;
+        }
+        if self.morph.is_some() {
+            *span = (*span).min((CROSSFADE as isize - self.morph_pos) as usize);
+        } else {
+            self.shared.drain_retired();
+            self.shared
+                .rebuild(rate, self.current.waves.user_ir.clone(), true);
+        }
+    }
+
     pub fn install(&mut self, active: bool) -> bool {
         if self.morph.is_some()
             || self.shared.ready.empty()
@@ -233,7 +266,9 @@ impl Convolution {
         let Some(mut next) = self.shared.ready.take() else {
             return false;
         };
-        if next.key != self.shared.requested.load(Acquire) || next.key == self.current.key {
+        // A moving lane can advance many times during one build. Use the completed
+        // step unless the edit was cancelled or this kernel is already installed.
+        if next.key == self.current.key || !self.pending() {
             self.shared.retire(next);
             return false;
         }
@@ -241,7 +276,7 @@ impl Convolution {
             self.reset();
             self.shared
                 .retire(std::mem::replace(&mut self.current, next));
-        } else if let Some(warmup) = next.kernel.transplant(&self.current.kernel) {
+        } else if let Some(warmup) = next.kernel.transplant(&mut self.current.kernel) {
             self.morph_pos = -(warmup as isize);
             self.morph = Some(std::mem::replace(&mut self.current, next));
         } else {
@@ -291,7 +326,7 @@ impl Convolution {
     pub fn tick(&mut self, input: Frame) -> Frame {
         let mut out = self.current.kernel.tick(input);
         if let Some(old) = &mut self.morph {
-            let previous = old.kernel.tick(input);
+            let previous = old.kernel.tick_morph(input, &self.current.kernel);
             let phase = self.morph_pos.max(0) as f32 / CROSSFADE as f32;
             let (new_gain, old_gain) = (phase * std::f32::consts::FRAC_PI_2).sin_cos();
             out = std::array::from_fn(|i| out[i] * new_gain + previous[i] * old_gain);
@@ -317,5 +352,128 @@ impl Convolution {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_chamber_stays_schedulable_until_the_ir_is_installed() {
+        let mut effect =
+            crate::Effect::prepare(&serde_json::json!({"builtinKind":20}), 48_000, 128).unwrap();
+        let processor = effect.processor.as_deref().unwrap() as &dyn std::any::Any;
+        let chamber = processor.downcast_ref::<super::super::Chamber>().unwrap();
+        let shared = chamber.convolution.shared.clone();
+        let context = crate::ProcessContext {
+            start_frame: 0,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: false,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        };
+        let builder = shared.builder.lock().unwrap();
+        effect.set_parameter(6, 0.375);
+        for _ in 0..750 {
+            effect.process(&mut [[0.0; 2]; 128], context);
+            assert!(!effect.is_idle(), "the builder still has the requested IR");
+        }
+        assert!(effect.has_pending_update());
+        drop(builder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effect.is_idle() {
+            assert!(Instant::now() < deadline, "the silent insert never slept");
+            effect.process(&mut [[0.0; 2]; 128], context);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!effect.has_pending_update());
+        assert_eq!(
+            shared.installed.load(Acquire),
+            shared.requested.load(Acquire)
+        );
+    }
+
+    #[test]
+    fn chamber_crossfade_matches_two_independent_histories_across_a_wrap() {
+        let rate = 48_000.0;
+        let mut rng = ir::Rng(317);
+        let user = Some(Arc::new(ir::Source {
+            name: "test".into(),
+            rate,
+            channels: (0..4)
+                .map(|_| (0..6144).map(|_| rng.unit() - 0.5).collect())
+                .collect(),
+        }));
+        for zero_latency in [0.0, 1.0] {
+            let mut params = super::super::DEFAULTS;
+            params[6] = 1.0;
+            params[44] = zero_latency;
+            let mut live = Convolution::new(&params, rate, user.clone()).unwrap();
+            let mut old = build(&params, rate, user.clone()).unwrap().kernel;
+            params[13] = 1.0;
+            let mut new = build(&params, rate, user.clone()).unwrap().kernel;
+            let mut input = || [rng.unit() - 0.5, rng.unit() - 0.5];
+            for _ in 0..13_337 {
+                let frame = input();
+                live.tick(frame);
+                old.tick(frame);
+                new.tick(frame);
+            }
+            live.request(&params);
+            let mut span = 6144;
+            live.prepare_offline_span(rate, &mut span);
+            assert_eq!(span, 6144);
+            assert!(live.install(true));
+            for i in 0..6144_usize {
+                let frame = input();
+                let a = old.tick(frame);
+                let b = new.tick(frame);
+                let expected = if i < 2048 {
+                    a
+                } else if i < 2048 + CROSSFADE {
+                    let phase = (i - 2048) as f32 / CROSSFADE as f32;
+                    let (wet, dry) = (phase * std::f32::consts::FRAC_PI_2).sin_cos();
+                    std::array::from_fn(|ch| b[ch] * wet + a[ch] * dry)
+                } else {
+                    b
+                };
+                assert_eq!(live.tick(frame), expected, "sample {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_chamber_does_not_wait_for_waveform_publication() {
+        let mut params = super::super::DEFAULTS;
+        let convolution = Convolution::new(&params, 8_000.0, None).unwrap();
+        let shared = convolution.shared.clone();
+        let observer = shared.waves.read().unwrap();
+        params[6] = 0.375;
+        convolution.request(&params);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.builder.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "IR builder did not start");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let control = thread::spawn(move || {
+            drop(convolution);
+            done.send(()).unwrap();
+        });
+        let result = wait.recv_timeout(Duration::from_secs(2));
+        drop(observer);
+        control.join().unwrap();
+        result.expect("dropping the graph blocked on its IR builder");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&shared) != 1 {
+            assert!(
+                Instant::now() < deadline,
+                "IR builder did not release the graph"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
