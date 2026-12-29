@@ -46,17 +46,22 @@ fn decodes_integer_and_ieee_samples_with_padding() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("format.wav");
     for (tag, channels, bits, data, expected) in [
+        (1, 2, 8, vec![0, 255], [-1.0, 127.0 / 128.0]),
+        (0xfffe, 2, 8, vec![128, 192], [0.0, 0.5]),
         (1, 1, 16, vec![0, 128], [-1.0, -1.0]),
         (1, 1, 24, vec![0, 0, 192], [-0.5, -0.5]),
         (1, 2, 24, vec![0, 0, 64, 0, 0, 128], [0.5, -1.0]),
         (1, 2, 32, vec![0, 0, 0, 128, 0, 0, 0, 64], [-1.0, 0.5]),
         (0xfffe, 2, 24, vec![0, 0, 64, 0, 0, 128], [0.5, -1.0]),
         (3, 1, 32, 1.5f32.to_le_bytes().to_vec(), [1.5, 1.5]),
+        (3, 1, 64, 1.5f64.to_le_bytes().to_vec(), [1.5, 1.5]),
     ] {
         fs::write(&path, fixture(tag, channels, bits, &data)).unwrap();
         let reader = WavReader::open(fs::File::open(&path).unwrap()).unwrap();
         let encoding = match (tag, bits) {
+            (_, 8) => WavEncoding::Pcm8,
             (3, 32) => WavEncoding::Float32,
+            (3, 64) => WavEncoding::Float64,
             (_, 16) => WavEncoding::Pcm16,
             (_, 24) => WavEncoding::Pcm24,
             (_, 32) => WavEncoding::Pcm32,
@@ -67,6 +72,42 @@ fn decodes_integer_and_ieee_samples_with_padding() {
         assert_eq!(original_channels, channels);
         assert_eq!(audio.sample_rate, 48000);
         assert_eq!(audio.frames, [expected]);
+    }
+}
+
+#[test]
+fn reads_unsigned_pcm8_and_float64_with_padding_and_range_seeks() {
+    let samples = [-1.0_f64, 0.0, 127.0 / 128.0];
+    let doubles = samples
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect::<Vec<_>>();
+    for (tag, bits, data) in [(1, 8, &[0, 128, 255][..]), (3, 64, doubles.as_slice())] {
+        let bytes = fixture(tag, 1, bits, data);
+        let expected = samples.map(|value| [value as f32; 2]);
+        let (audio, channels) = Audio::read_wav_bytes_with_decoded_limit(&bytes, 12).unwrap();
+        assert_eq!(channels, 1);
+        assert_eq!(audio.frames, expected);
+        assert!(matches!(
+            Audio::read_wav_bytes_with_decoded_limit(&bytes, 11),
+            Err(MediaError::TooLarge)
+        ));
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let mut reader = WavReader::open(file).unwrap();
+        let mut out = [[0.; 2]; 2];
+        assert_eq!(reader.read_frames(1, &mut out).unwrap(), 2);
+        assert_eq!(out, expected[1..]);
+    }
+    for value in [f64::INFINITY, f64::NAN, f64::MAX] {
+        let bytes = fixture(3, 1, 64, &value.to_le_bytes());
+        assert!(matches!(
+            Audio::read_wav_bytes_with_decoded_limit(&bytes, 4),
+            Err(MediaError::NonFiniteSample {
+                frame: 0,
+                channel: 0
+            })
+        ));
     }
 }
 

@@ -11,29 +11,35 @@ use crate::{Audio, MediaError, OutputFormat, allocate_frames, validate_frame};
 /// Sample representation in the WAV container, before conversion to float32.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
+    Pcm8,
     Pcm16,
     Pcm24,
     Pcm32,
     Float32,
+    Float64,
 }
 
 impl Encoding {
     fn bytes(self) -> u16 {
         match self {
+            Self::Pcm8 => 1,
             Self::Pcm16 => 2,
             Self::Pcm24 => 3,
             Self::Pcm32 | Self::Float32 => 4,
+            Self::Float64 => 8,
         }
     }
 
     fn decode(self, bytes: &[u8]) -> f32 {
         match self {
+            Self::Pcm8 => (f32::from(bytes[0]) - 128.0) / 128.0,
             Self::Pcm16 => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
             Self::Pcm24 => {
                 i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) as f32 / 2147483648.0
             }
             Self::Pcm32 => i32::from_le_bytes(bytes.try_into().unwrap()) as f32 / 2147483648.0,
             Self::Float32 => f32::from_le_bytes(bytes.try_into().unwrap()),
+            Self::Float64 => f64::from_le_bytes(bytes.try_into().unwrap()) as f32,
         }
     }
 }
@@ -102,10 +108,12 @@ impl WaveFormat {
         }
 
         let encoding = match (tag, bits) {
+            (1, 8) => Encoding::Pcm8,
             (1, 16) => Encoding::Pcm16,
             (1, 24) => Encoding::Pcm24,
             (1, 32) => Encoding::Pcm32,
             (3, 32) => Encoding::Float32,
+            (3, 64) => Encoding::Float64,
             _ => return Err(MediaError::UnsupportedWav("unknown encoding or bit depth")),
         };
         if block_align != channels * encoding.bytes()
@@ -365,7 +373,7 @@ impl DiskAudio {
 }
 
 impl Audio {
-    /// Read a little-endian RIFF WAV with 16/24/32-bit PCM or 32-bit IEEE float samples.
+    /// Read a little-endian WAV with 8/16/24/32-bit PCM or 32/64-bit IEEE float samples.
     pub fn read(path: &Path) -> Result<Self, MediaError> {
         Self::read_with_channels(path).map(|(audio, _)| audio)
     }

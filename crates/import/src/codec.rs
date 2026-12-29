@@ -6,10 +6,7 @@ use std::path::Path;
 
 use ndms_media::{Audio, WavEncoding, WavReader};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{
-    CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE,
-    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32LE, Decoder, DecoderOptions,
-};
+use symphonia::core::codecs::{CODEC_TYPE_FLAC, CODEC_TYPE_MP3, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as CodecError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
@@ -63,7 +60,7 @@ pub fn decode_chamber_ir(
     max_frames: usize,
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedChamberIr, ImportError> {
-    let blocks = AudioBlocks::open_channels(file, true)?;
+    let blocks = AudioBlocks::open_channels(file, true, true)?;
     let mut metadata = blocks.metadata();
     if metadata.channels != 4 {
         let decoded = decode_blocks(blocks, max_frames, cancelled)?;
@@ -299,10 +296,10 @@ enum BlockSource {
 
 impl AudioBlocks {
     pub(crate) fn open(file: File) -> Result<Self, ImportError> {
-        Self::open_channels(file, false)
+        Self::open_channels(file, false, true)
     }
 
-    fn open_channels(file: File, chamber: bool) -> Result<Self, ImportError> {
+    fn open_channels(file: File, chamber: bool, verify: bool) -> Result<Self, ImportError> {
         let (file, header) = probe_source(file)?;
         let (source, metadata) = match header {
             SourceHeader::Wav => {
@@ -330,7 +327,7 @@ impl AudioBlocks {
                 (BlockSource::Aiff(reader), metadata)
             }
             SourceHeader::Other => {
-                let stream = PacketStream::open(file, false, true, chamber)?;
+                let stream = PacketStream::open(file, verify, chamber)?;
                 let metadata = stream.metadata;
                 (BlockSource::Compressed(stream), metadata)
             }
@@ -418,34 +415,17 @@ fn read_pcm_blocks(
 /// Blocking, bounded-memory preview. Read windows from a worker, not an audio callback.
 /// WAV and AIFF support direct seeking. MP3 accurate seeks may scan compressed packets.
 pub struct Preview {
-    source: PreviewSource,
-}
-
-enum PreviewSource {
-    Aiff(AiffReader),
-    Packets(PacketStream),
+    blocks: AudioBlocks,
 }
 
 impl Preview {
     pub fn open(path: &Path) -> Result<Self, ImportError> {
-        let (file, header) = probe_source(open_file(path)?)?;
-        let source = match header {
-            SourceHeader::Aiff => PreviewSource::Aiff(AiffReader::open(file)?),
-            _ => PreviewSource::Packets(PacketStream::open(
-                file,
-                header == SourceHeader::Wav,
-                false,
-                false,
-            )?),
-        };
-        Ok(Self { source })
+        let blocks = AudioBlocks::open_channels(open_file(path)?, false, false)?;
+        Ok(Self { blocks })
     }
 
     pub fn metadata(&self) -> AudioMetadata {
-        match &self.source {
-            PreviewSource::Aiff(reader) => reader.metadata(),
-            PreviewSource::Packets(stream) => stream.metadata,
-        }
+        self.blocks.metadata()
     }
 
     /// Return up to `count` stereo frames starting at the gapless sample position `start`.
@@ -458,16 +438,29 @@ impl Preview {
         let count = metadata.frames.map_or(count, |total| {
             count.min(usize::try_from(total - start).unwrap_or(usize::MAX))
         });
-        let stream = match &mut self.source {
-            PreviewSource::Aiff(reader) => {
-                frames
-                    .try_reserve_exact(count)
-                    .map_err(|_| ImportError::TooLarge)?;
-                frames.resize(count, [0.0; 2]);
+        let pcm = || {
+            let mut frames = Vec::new();
+            frames
+                .try_reserve_exact(count)
+                .map_err(|_| ImportError::TooLarge)?;
+            frames.resize(count, [0.0; 2]);
+            Ok::<_, ImportError>(frames)
+        };
+        let stream = match &mut self.blocks.source {
+            BlockSource::Wav(reader) => {
+                let mut frames = pcm()?;
+                reader.read_frames(
+                    usize::try_from(start).map_err(|_| ImportError::TooLarge)?,
+                    &mut frames,
+                )?;
+                return Ok(frames);
+            }
+            BlockSource::Aiff(reader) => {
+                let mut frames = pcm()?;
                 reader.read_frames(start, &mut frames)?;
                 return Ok(frames);
             }
-            PreviewSource::Packets(stream) => stream,
+            BlockSource::Compressed(stream) => stream,
         };
         // Prime MP3's synthesis filter after reset, in addition to the decoder's bit reservoir.
         let seek_frame = if metadata.format == InputFormat::Mp3 {
@@ -526,7 +519,7 @@ struct PacketStream {
 }
 
 impl PacketStream {
-    fn open(file: File, wav: bool, verify: bool, chamber: bool) -> Result<Self, ImportError> {
+    fn open(file: File, verify: bool, chamber: bool) -> Result<Self, ImportError> {
         let source = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
         let format = symphonia::default::get_probe()
             .format(
@@ -541,14 +534,8 @@ impl PacketStream {
             .ok_or(ImportError::InvalidAudio("no audio track"))?;
         let params = &track.codec_params;
         let kind = match params.codec {
-            CODEC_TYPE_FLAC if !wav => InputFormat::Flac,
-            CODEC_TYPE_MP3 if !wav => InputFormat::Mp3,
-            CODEC_TYPE_PCM_S16LE | CODEC_TYPE_PCM_S24LE | CODEC_TYPE_PCM_S32LE
-            | CODEC_TYPE_PCM_F32LE
-                if wav =>
-            {
-                InputFormat::Wav
-            }
+            CODEC_TYPE_FLAC => InputFormat::Flac,
+            CODEC_TYPE_MP3 => InputFormat::Mp3,
             _ => return Err(ImportError::Unsupported("expected WAV, AIFF, FLAC or MP3")),
         };
         let sample_rate = params
