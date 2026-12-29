@@ -557,7 +557,7 @@ fn click(id: accesskit::NodeId) -> Event {
 fn open_context(app: &mut Desktop, ctx: &Context, view: &FullOutput, label: &str) -> FullOutput {
     let bounds = node(view, label).unwrap().1.bounds().unwrap();
     let pos = egui::pos2(
-        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.x0 + bounds.x1) / 2.0).min(bounds.x0 + 40.) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
     );
     let pointer = |pressed| Event::PointerButton {
@@ -609,6 +609,107 @@ fn wait_for_clip(app: &mut Desktop, ctx: &Context) {
         app.tick_clip_analysis(ctx);
         assert!(Instant::now() < deadline, "analysis worker did not finish");
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+#[ignore = "requires the approved local HTDemucs model and runtime"]
+fn f0938_context_menu_cancels_then_separates_a_long_trim_from_a_longer_source() {
+    const RATE: usize = MODEL_RATE as usize;
+    let folder = std::env::var_os("NDMS_TEST_ANALYSIS_ASSETS").unwrap();
+    let (scratch, seed, _) = fixture(MODEL_RATE, |clip| {
+        clip["sourceOffsetFrames"] = json!(2 * RATE);
+        clip["lengthFrames"] = json!(32 * RATE);
+    });
+    let path = scratch.path().join("mix.wav");
+    fs::remove_file(&path).unwrap();
+    crate::analysis::tests::tone(&path, 440., 36.);
+    extend_wav(&path, 700 * RATE);
+    let (mut app, ctx) = desktop(&seed);
+    app.analysis.assets = Some(
+        crate::analysis::jobs::checked_assets(
+            folder.into(),
+            &mut Job {
+                cancellation: &Cancellation::default(),
+                progress: &mut |_| {},
+            },
+        )
+        .unwrap(),
+    );
+
+    for cancel in [true, false] {
+        let view = frame(&mut app, &ctx, vec![]);
+        let menu = open_context(&mut app, &ctx, &view, "Mix");
+        frame(
+            &mut app,
+            &ctx,
+            vec![click(node(&menu, "Separate Stems").unwrap().0)],
+        );
+        assert!(app.analysis.converting());
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let mut cancelled = false;
+        while app.analysis.converting() {
+            assert!(Instant::now() < deadline, "stem analysis timed out");
+            app.tick_clip_analysis(&ctx);
+            if cancel
+                && !cancelled
+                && app.analysis.worker.as_ref().is_some_and(|worker| {
+                    worker.progress.lock().unwrap().is_some_and(|p| {
+                        p.stage == Stage::Inference && p.completed >= 1 && p.completed < p.total
+                    })
+                })
+            {
+                frame(&mut app, &ctx, vec![]);
+                let modal = frame(&mut app, &ctx, vec![]);
+                frame(
+                    &mut app,
+                    &ctx,
+                    vec![click(node(&modal, "Cancel operation").unwrap().0)],
+                );
+                cancelled = true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        if cancel {
+            assert!(cancelled);
+            assert_eq!(session.document().manifest(), seed.document().manifest());
+            assert!(!session.can_undo());
+            continue;
+        }
+        let manifest = session.document().manifest().clone();
+        assert_eq!(manifest["tracks"][1]["audioClips"][0]["active"], false);
+        for index in 3..7 {
+            let clip = &manifest["tracks"][index]["audioClips"][0];
+            assert_eq!(clip["sourceOffsetFrames"], 2 * RATE);
+            assert_eq!(clip["lengthFrames"], 32 * RATE);
+            assert_eq!(clip["startBeat"], 2.25);
+            assert_eq!(clip["reversed"], true);
+            let file = session
+                .document()
+                .resolve_sample(clip["sample"].as_str().unwrap())
+                .unwrap();
+            let mut reader = WavReader::open(fs::File::open(file).unwrap()).unwrap();
+            assert_eq!(reader.len(), 700 * RATE);
+            for (at, audible) in [
+                (RATE - 4096, false),
+                (33 * RATE, true),
+                (35 * RATE, false),
+                (700 * RATE - 4096, false),
+            ] {
+                let mut part = [[0.; 2]; 4096];
+                assert_eq!(reader.read_frames(at, &mut part).unwrap(), part.len());
+                assert_eq!(
+                    part.iter().flatten().any(|sample| *sample != 0.),
+                    audible,
+                    "{index} at {at}"
+                );
+            }
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), seed.document().manifest());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &manifest);
     }
 }
 

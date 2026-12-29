@@ -609,3 +609,57 @@ fn pitch_batches_match_resident_input_across_a_long_trim_and_cancel_between_batc
     ));
     assert_eq!(model.window, 8);
 }
+
+#[cfg(feature = "onnx")]
+#[test]
+#[ignore = "requires approved HTDemucs and ONNX Runtime files and runs all ten minutes"]
+fn pinned_demucs_separates_ten_minutes_of_synthetic_stereo() {
+    use ndms_analysis::{OnnxRuntime, runtime_pin, separate_wav};
+    use ndms_media::WavReader;
+    use std::io::Seek;
+
+    let folder = std::path::PathBuf::from(std::env::var_os("NDMS_TEST_ANALYSIS_ASSETS").unwrap());
+    let mut finished = 0;
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |p| {
+            if p.stage == Stage::Inference {
+                finished = p.completed;
+            }
+        },
+    };
+    let runtime =
+        OnnxRuntime::load_pinned(&folder.join(runtime_pin().unwrap().library.name), &mut job)
+            .unwrap();
+    let mut model = runtime
+        .open_pinned(
+            Model::HtDemucs,
+            &folder.join(Model::HtDemucs.pin().name),
+            1,
+            &mut job,
+        )
+        .unwrap();
+    let frames = 600 * 44100;
+    let mut file = tempfile::tempfile().unwrap();
+    Audio::write_wav_header(&mut file, 44100, frames, 2).unwrap();
+    let block = sine(44100, 44100, 220.);
+    for _ in 0..600 {
+        block.write_wav_pcm(&mut file, 2).unwrap();
+    }
+    file.rewind().unwrap();
+    let mut reader = WavReader::open(file).unwrap();
+    let files = separate_wav(&mut reader, 0..frames, &mut model, &mut job).unwrap();
+    assert_eq!(finished, 103);
+    for file in files {
+        assert_eq!(file.source().frames, frames);
+        assert_eq!(file.source().sample_rate, 44100);
+        for offset in [0, frames / 2, frames - 4096] {
+            let mut part = [[0.0; 2]; 4096];
+            assert_eq!(
+                file.source().read_frames(offset, &mut part).unwrap(),
+                part.len()
+            );
+            assert!(part.iter().flatten().any(|s| s.abs() > 1e-6));
+        }
+    }
+}
