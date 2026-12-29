@@ -21,6 +21,33 @@ const LEGACY: &[u8] = include_bytes!("mosaic/legacy-state.bin");
 const SOUNDFONT: &[u8] = include_bytes!("mosaic/oracle.sf2");
 const SF2_PROGRAM: &str = "mosaic 1\nfile oracle.sf2 sf2=0 pre=2 post=3\nzone f=0 root=60 klo=60 khi=60 s=2 e=1024 lm=2 ls=200 le=700\n";
 
+#[test]
+fn mosaic_layout_preserves_program_ordinals_without_resolving_files() {
+    let layout = ndms_instruments::MosaicLayout::read(
+        "mosaic 1\nname Test%20bank\nsource sf2 absent.sf2 1:7\npack test%2Dpack Test\n\
+         file absent.sf2 sf2=2\nfile absent.sf2 sf2=3 copy=bundleSample:4\nfile bundleSample:0\n\
+         group name=Held seq=2\ngroup name=Release\n\
+         zone f=2 seq=1 root=61 lm=2\nzone f=0 seq=2 root=61 lm=1\nzone f=1 g=1 trig=1 root=72 vlo=20\n"
+    ).unwrap();
+    assert_eq!(layout.name, "Test bank");
+    assert_eq!(layout.source_kind, "sf2");
+    assert_eq!(layout.source_preset, Some((1, 7)));
+    assert_eq!(layout.pack_id, "test-pack");
+    assert_eq!(layout.file_slots, [None, Some(4), Some(0)]);
+    assert_eq!(
+        layout
+            .zones
+            .iter()
+            .map(|z| (z.file, z.loop_mode))
+            .collect::<Vec<_>>(),
+        [(2, 2), (0, 1), (1, 0)]
+    );
+    assert_eq!(layout.summary.roots, 1);
+    assert_eq!(layout.summary.velocity_layers, 1);
+    assert_eq!(layout.summary.release_zones, 1);
+    assert_eq!(layout.summary.to_string(), "1 root · rr 2 · release 1");
+}
+
 fn state(parameters: &[f32], text: &str) -> Vec<u8> {
     let mut bytes = b"MOSC".to_vec();
     bytes.extend(1_u32.to_le_bytes());

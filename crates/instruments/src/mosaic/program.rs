@@ -75,11 +75,50 @@ impl Zone {
 }
 
 /// Editable group and zone settings, without opening the sample files.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct MosaicLayout {
+    pub name: String,
+    pub source_kind: String,
+    pub source_preset: Option<(u16, u16)>,
+    pub pack_id: String,
+    /// Project sample slot per file record. External files have no slot.
+    pub file_slots: Vec<Option<usize>>,
+    pub summary: MosaicSummary,
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
     soundfont: Option<relink::LinkedFont>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct MosaicSummary {
+    pub roots: usize,
+    pub velocity_layers: usize,
+    pub release_zones: usize,
+    steps: usize,
+}
+
+impl std::fmt::Display for MosaicSummary {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.roots == 0 && self.release_zones == 0 {
+            return out.write_str("no zones");
+        }
+        write!(
+            out,
+            "{} {}",
+            self.roots,
+            if self.roots == 1 { "root" } else { "roots" }
+        )?;
+        if self.velocity_layers > 1 {
+            write!(out, " × {} velocity layers", self.velocity_layers)?;
+        }
+        if self.steps > 1 {
+            write!(out, " · rr {}", self.steps)?;
+        }
+        if self.release_zones > 0 {
+            write!(out, " · release {}", self.release_zones)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -94,23 +133,33 @@ pub struct MosaicGroupLayout {
 impl MosaicLayout {
     pub fn read(text: &str) -> Result<Self, InstrumentError> {
         if text.is_empty() {
-            return Ok(Self {
-                groups: Vec::new(),
-                zones: Vec::new(),
-                soundfont: None,
-            });
+            return Ok(Self::default());
         }
         let (program, files) = Program::parse(text)?;
-        let mut names = text.lines().filter_map(|line| {
+        let mut layout = Self::default();
+        let mut names = Vec::new();
+        for line in text.lines() {
             let mut fields = line.split_ascii_whitespace();
-            (fields.next() == Some("group")).then(|| {
-                fields
-                    .find_map(|field| field.strip_prefix("name="))
-                    .and_then(|name| unescape(name).ok())
-                    .unwrap_or_default()
-            })
-        });
-        let groups = program
+            let label =
+                |value: Option<&str>| value.and_then(|s| unescape(s).ok()).unwrap_or_default();
+            match fields.next() {
+                Some("name") => layout.name = label(fields.next()),
+                Some("pack") => layout.pack_id = label(fields.next()),
+                Some("source") => {
+                    layout.source_kind = label(fields.next());
+                    layout.source_preset = fields.nth(1).and_then(|address| {
+                        let (bank, preset) = address.split_once(':')?;
+                        Some((bank.parse().ok()?, preset.parse().ok()?))
+                    });
+                }
+                Some("group") => {
+                    names.push(label(fields.find_map(|field| field.strip_prefix("name="))))
+                }
+                _ => {}
+            }
+        }
+        let mut names = names.into_iter();
+        layout.groups = program
             .groups
             .iter()
             .enumerate()
@@ -129,17 +178,25 @@ impl MosaicLayout {
                 }
             })
             .collect();
-        Ok(Self {
-            groups,
-            zones: program.zone_layout(),
-            soundfont: relink::LinkedFont::read(text, files),
-        })
+        layout.file_slots = files
+            .iter()
+            .map(|file| {
+                file.copy
+                    .or_else(|| bundle_sample_index(&file.reference).ok().flatten())
+            })
+            .collect();
+        layout.summary = program.describe();
+        layout.zones = program.zone_layout();
+        layout.soundfont = relink::LinkedFont::read(text, files);
+        Ok(layout)
     }
 }
 
 /// Editable zone values in program order, without loading samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MosaicZoneLayout {
+    pub file: usize,
+    pub loop_mode: u8,
     pub keys: [u8; 2],
     pub velocities: [u8; 2],
     pub velocity_fade_in: u32,
@@ -546,6 +603,8 @@ impl Program {
         self.zones
             .into_iter()
             .map(|zone| MosaicZoneLayout {
+                file: zone.file,
+                loop_mode: zone.loop_mode as u8,
                 keys: zone.keys,
                 velocities: zone.velocities,
                 velocity_fade_in: zone.velocity_fade[1]
@@ -566,31 +625,24 @@ impl Program {
 
     pub(super) fn summary(text: &str) -> Result<String, InstrumentError> {
         let (program, _) = Self::parse(text)?;
-        if program.zones.is_empty() {
-            return Ok("no zones".into());
-        }
-        let held = program.zones.iter().filter(|zone| !zone.release);
+        Ok(program.describe().to_string())
+    }
+
+    fn describe(&self) -> MosaicSummary {
+        let held = self.zones.iter().filter(|zone| !zone.release);
         let roots: BTreeSet<_> = held.clone().map(|zone| zone.root).collect();
         let layers: BTreeSet<_> = held.map(|zone| zone.velocities).collect();
-        let release = program.zones.iter().filter(|zone| zone.release).count();
-        let steps = program
-            .groups
-            .iter()
-            .map(|group| group.steps)
-            .max()
-            .unwrap_or(1);
-        let count = roots.len();
-        let mut summary = format!("{count} {}", if count == 1 { "root" } else { "roots" });
-        if layers.len() > 1 {
-            summary.push_str(&format!(" × {} velocity layers", layers.len()));
+        MosaicSummary {
+            roots: roots.len(),
+            velocity_layers: layers.len(),
+            release_zones: self.zones.iter().filter(|zone| zone.release).count(),
+            steps: self
+                .groups
+                .iter()
+                .map(|group| group.steps)
+                .max()
+                .unwrap_or(1),
         }
-        if steps > 1 {
-            summary.push_str(&format!(" · rr {steps}"));
-        }
-        if release > 0 {
-            summary.push_str(&format!(" · release {release}"));
-        }
-        Ok(summary)
     }
 
     pub fn read(
