@@ -2,6 +2,7 @@
 // Adapted from Nota's AutoPan.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::idle::DeviceCall;
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 const DEFAULTS: [f32; 9] = [0.6, 0.7, 0.0, 0.0, 0.5, 1.0, 0.0, 10.0 / 15.0, 0.0];
@@ -41,10 +42,12 @@ pub(crate) fn prepare(
             .map(|value| value.clamp(0.0, 1.0)),
         rate,
         slew: 1.0 - (-1.0 / (0.001 * rate as f32)).exp(),
-        position: 0.0,
+        position: Position::default(),
         next_frame: None,
         gains: None,
         restart_pending: false,
+        call: DeviceCall::default(),
+        silent_lead: None,
         meter: None,
     }))
 }
@@ -53,18 +56,91 @@ struct AutoPan {
     params: [f32; 9],
     rate: f64,
     slew: f32,
-    position: f64,
+    position: Position,
     next_frame: Option<u64>,
     gains: Option<Frame>,
     restart_pending: bool,
+    call: DeviceCall,
+    /// The position and the beat where the call began, until the call gets sound.
+    silent_lead: Option<(Position, f64)>,
     meter: Option<PanMeter>,
+}
+
+/// Whole LFO cycles and the phase within the cycle.
+#[derive(Clone, Copy, Default)]
+struct Position {
+    cycle: i64,
+    phase: f64,
+}
+
+impl Position {
+    fn at(cycles: f64) -> Self {
+        let whole = cycles.floor();
+        Self {
+            cycle: whole as i64,
+            phase: cycles - whole,
+        }
+    }
+
+    fn advanced(self, cycles: f64) -> Self {
+        let next = Self::at(self.phase + cycles);
+        Self {
+            cycle: self.cycle.wrapping_add(next.cycle),
+            ..next
+        }
+    }
+}
+
+struct Lfo {
+    waveform: usize,
+    shape: f32,
+    sharpness: f32,
+    inv_tanh: f32,
+    offsets: [f64; 2],
+    depth: f32,
+    locked: bool,
+    span: f64,
+    division: f64,
+    increment: f64,
+    beat_increment: f64,
+}
+
+impl Lfo {
+    /// Advance one frame. `beat` is the song position when the LFO is locked to it.
+    fn tick(&self, position: &mut Position, beat: f64) -> (Position, Frame) {
+        let now = if self.locked {
+            let spans = (beat / self.span).floor();
+            let local = Position::at((beat - spans * self.span) / self.division);
+            Position {
+                cycle: (spans as i64).wrapping_mul(4096).wrapping_add(local.cycle),
+                ..local
+            }
+        } else {
+            let now = *position;
+            *position = now.advanced(self.increment);
+            now
+        };
+        let gains = self.offsets.map(|offset| {
+            let at = now.advanced(offset);
+            let wave = lfo(
+                self.waveform,
+                self.shape,
+                at.cycle,
+                at.phase,
+                self.sharpness,
+                self.inv_tanh,
+            );
+            1.0 - self.depth * 0.5 * (1.0 - wave)
+        });
+        (now, gains)
+    }
 }
 
 #[derive(Default)]
 struct PanMeter {
     peaks: [f32; 3],
     gains: Option<Frame>,
-    position: (i64, f64),
+    position: Position,
     timing: [f32; 5],
 }
 
@@ -137,7 +213,10 @@ impl Processor for AutoPan {
         let Some(meter) = &self.meter else { return };
         let [left, right] = meter.gains.unwrap_or([1.0; 2]);
         let [rate, bpm, playing, locked, bar] = meter.timing;
-        let (cycle, fraction) = meter.position;
+        let Position {
+            cycle,
+            phase: fraction,
+        } = meter.position;
         let base = cycle - cycle.rem_euclid(2);
         let amount = self.params[1] * self.params[5];
         let wave = (self.params[2] * 4.0).round() as usize;
@@ -281,10 +360,10 @@ impl Processor for AutoPan {
     }
 
     fn observed_lfo(&self) -> Option<crate::LfoReadback> {
-        let (cycle, fraction) = self.meter.as_ref()?.position;
+        let Position { cycle, phase } = self.meter.as_ref()?.position;
         Some(crate::LfoReadback {
             cycle,
-            phase: fraction as f32,
+            phase: phase as f32,
             ..crate::LfoReadback::default()
         })
     }
@@ -298,10 +377,12 @@ impl Processor for AutoPan {
     }
 
     fn reset(&mut self) {
-        self.position = 0.0;
+        self.position = Position::default();
         self.next_frame = None;
         self.gains = None;
         self.restart_pending = false;
+        self.call = DeviceCall::default();
+        self.silent_lead = None;
         if let Some(meter) = &mut self.meter {
             *meter = PanMeter::default();
         }
@@ -328,7 +409,14 @@ impl Processor for AutoPan {
         true
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.call.announce(frames);
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
         let [
             rate,
             amount,
@@ -340,18 +428,27 @@ impl Processor for AutoPan {
             division,
             _view,
         ] = self.params;
-        let waveform = (waveform * 4.0).round() as usize;
         let division = DIVISIONS[(division * 15.0).round() as usize];
         let bar = context.beats_per_bar.clamp(0.5, 64.0);
-        let span = bar * (division / bar - 1e-9).ceil().max(1.0);
-        let beat_increment = context.bpm / (60.0 * self.rate);
-        let increment = 0.01 * 4000.0_f64.powf(f64::from(rate)) / self.rate;
+        let sharpness = 1.0 + shape * 12.0;
         let locked = sync >= 0.5;
+        let lfo = Lfo {
+            waveform: (waveform * 4.0).round() as usize,
+            shape,
+            sharpness,
+            inv_tanh: 1.0 / tanh_precise(sharpness),
+            offsets: [0.0, f64::from(phase)],
+            depth: mix * amount,
+            locked,
+            span: bar * (division / bar - 1e-9).ceil().max(1.0),
+            division,
+            increment: 0.01 * 4000.0_f64.powf(f64::from(rate)) / self.rate,
+            beat_increment: context.bpm / (60.0 * self.rate),
+        };
         if std::mem::take(&mut self.restart_pending) {
-            self.position = 0.0;
+            self.position = Position::default();
         } else if self.next_frame != Some(context.start_frame) {
-            self.position = context.start_frame as f64 * increment;
-            self.gains = None;
+            self.position = Position::at(context.start_frame as f64 * lfo.increment);
         }
         self.next_frame = Some(context.start_frame.saturating_add(frames.len() as u64));
         if let Some(meter) = &mut self.meter {
@@ -359,7 +456,7 @@ impl Processor for AutoPan {
                 (if locked {
                     context.bpm / (60.0 * division)
                 } else {
-                    increment * self.rate
+                    lfo.increment * self.rate
                 }) as f32,
                 context.bpm as f32,
                 f32::from(u8::from(context.beat.is_finite())),
@@ -367,76 +464,68 @@ impl Processor for AutoPan {
                 bar as f32,
             ];
         }
-        if frames.iter().flatten().all(|sample| sample.abs() <= 1.0e-5) {
+        let silent = crate::quiet_audio(frames);
+        self.call.enter(frames.len());
+        if self.call.starts() {
+            self.silent_lead = silent.then_some((self.position, context.beat));
+        }
+        if !silent && let Some((position, beat)) = self.silent_lead.take() {
+            // The gains move from the start of a call that has sound, as in Nota.
+            self.position = position;
+            for offset in 0..self.call.offset() {
+                let beat = beat + offset as f64 * lfo.beat_increment;
+                let (_, target) = lfo.tick(&mut self.position, beat);
+                follow(&mut self.gains, target, self.slew);
+            }
+        }
+        if let Some((position, _)) = self.silent_lead {
             if !locked {
-                self.position += increment * frames.len() as f64;
+                let frames = self.call.offset() + frames.len();
+                self.position = position.advanced(lfo.increment * frames as f64);
             }
             if let Some(meter) = &mut self.meter {
                 if !locked {
-                    let cycle = self.position.floor();
-                    meter.position = (cycle as i64, self.position - cycle);
+                    meter.position = self.position;
                 }
                 meter.hold([0.0; 3], frames.len() as f32 / self.rate as f32);
             }
-            self.gains = None;
+            if self.call.ends() {
+                self.gains = None;
+            }
             return;
         }
 
         let mut peaks = [0.0_f32; 3];
         let count = frames.len();
-        let sharpness = 1.0 + shape * 12.0;
-        let inv_tanh = 1.0 / tanh_precise(sharpness);
         for (offset, frame) in frames.iter_mut().enumerate() {
-            let (cycle, fraction) = if locked {
-                let beat = context.beat + offset as f64 * beat_increment;
-                let spans = (beat / span).floor();
-                let local = (beat - spans * span) / division;
-                let whole = local.floor();
-                (
-                    (spans as i64).wrapping_mul(4096).wrapping_add(whole as i64),
-                    local - whole,
-                )
-            } else {
-                let whole = self.position.floor();
-                let fraction = self.position - whole;
-                self.position += increment;
-                (whole as i64, fraction)
-            };
-            let target = [0.0, f64::from(phase)].map(|offset| {
-                let position = fraction + offset;
-                let step = position.floor();
-                let wave = lfo(
-                    waveform,
-                    shape,
-                    cycle.wrapping_add(step as i64),
-                    position - step,
-                    sharpness,
-                    inv_tanh,
-                );
-                1.0 - mix * amount * 0.5 * (1.0 - wave)
-            });
-            let gains = self.gains.get_or_insert(target);
+            let beat = context.beat + offset as f64 * lfo.beat_increment;
+            let (position, target) = lfo.tick(&mut self.position, beat);
+            let gains = follow(&mut self.gains, target, self.slew);
             let dry = *frame;
-            for channel in 0..2 {
-                gains[channel] += self.slew * (target[channel] - gains[channel]);
-                frame[channel] *= gains[channel];
-            }
+            *frame = [dry[0] * gains[0], dry[1] * gains[1]];
             if let Some(meter) = &mut self.meter {
                 peaks[0] = peaks[0].max(dry[0].abs()).max(dry[1].abs());
                 peaks[1] = peaks[1].max(frame[0].abs());
                 peaks[2] = peaks[2].max(frame[1].abs());
-                meter.position = (cycle, fraction);
+                meter.position = position;
             }
         }
         if let Some(meter) = &mut self.meter {
             if !locked {
-                let cycle = self.position.floor();
-                meter.position = (cycle as i64, self.position - cycle);
+                meter.position = self.position;
             }
             meter.gains = self.gains;
             meter.hold(peaks, count as f32 / self.rate as f32);
         }
     }
+}
+
+fn follow(gains: &mut Option<Frame>, target: Frame, slew: f32) -> Frame {
+    let gains = gains.get_or_insert(target);
+    for (gain, target) in gains.iter_mut().zip(target) {
+        *gain += slew * (target - *gain);
+    }
+    *gains
 }
 
 fn hash_bipolar(cycle: i64) -> f32 {
