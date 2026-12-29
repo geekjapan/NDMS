@@ -175,7 +175,7 @@ fn factory_preset_ids_apply_mosaic_sounds_with_their_samples() {
     let cancel = Cancellation::default();
     let source = r#"
         tool({can:'change', run() {
-            const sounds = nota.list_factory_presets().filter(row => row.builtinKind === 17);
+            const sounds = nota.list_factory_presets().filter(row => row.id.startsWith('mosaic/'));
             const replies = [nota.apply_factory_preset({id:'mosaic/Music Box'})];
             const trackId = nota.get_overview().tracks.at(-1).id;
             const device = {track:trackId, chain:'instrument'};
