@@ -434,9 +434,9 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "New tag…" => "新しいタグ…",
         "Favorites" => "お気に入り",
         "More tag filters" => "その他のタグ",
-        "Save tag" => "タグを保存",
         "Delete tag…" => "タグを削除…",
         "Delete this tag and clear its assignments?" => {
+        "New tag" => "新しいタグ",
             "このタグを削除し、割り当ても解除しますか？"
         }
         "Delete tag" => "タグを削除",
@@ -446,8 +446,6 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Cyan" => "水色",
         "Purple" => "紫",
         "Gray" => "灰",
-        "Enter a tag name." => "タグの名前を入力してください。",
-        "A tag with that name already exists." => "同じ名前のタグがあります。",
         "Select a track to inspect it." => "トラックを選択すると内容を表示します。",
         "Audio track" => "オーディオトラック",
         "Instrument track" => "楽器トラック",

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eframe::egui::{self, Button, Color32, RichText, Stroke, Ui};
+use eframe::egui::{self, Button, Color32, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 
 use super::library::normalize;
@@ -82,8 +82,15 @@ impl Library {
 
     #[cfg(test)]
     pub(super) fn tag_fixture(&mut self, key: &str, title: &str) {
-        let id = self.save_tag(None, title, PALETTE[0].1).unwrap();
+        let id = self.add(title);
         self.change_assignment(key, &id);
+    }
+
+    /// The ID, name and colour of each tag in the order of the editor.
+    #[cfg(test)]
+    pub(super) fn listed(&self) -> Vec<(String, String, [u8; 3])> {
+        let row = |(id, tag): (&str, &Tag)| (id.to_owned(), tag.title.clone(), tag.color);
+        self.choices().into_iter().map(row).collect()
     }
 
     pub(super) fn assigned_tags(&self, key: &str) -> impl Iterator<Item = (&str, Color32)> {
@@ -122,48 +129,37 @@ impl Library {
         }
     }
 
-    fn save_tag(
-        &mut self,
-        id: Option<&str>,
-        title: &str,
-        color: [u8; 3],
-    ) -> Result<String, &'static str> {
-        let title = title.trim();
-        let normalized = normalize(title);
-        if normalized.trim().is_empty() {
-            return Err("Enter a tag name.");
-        }
-        if self.tag_definitions.iter().any(|(key, other)| {
-            Some(key.as_str()) != id && normalize(&other.title).trim() == normalized.trim()
-        }) {
-            return Err("A tag with that name already exists.");
-        }
-        let id = id.map(str::to_owned).unwrap_or_else(|| {
-            (1..)
-                .map(|n| format!("tag-{n}"))
-                .find(|id| !self.tag_definitions.contains_key(id))
-                .expect("available tag ID")
-        });
-        let made = self.tag_definitions.get(&id).map_or_else(
-            || {
-                1 + self
-                    .tag_definitions
-                    .values()
-                    .map(|tag| tag.made)
-                    .max()
-                    .unwrap_or(0)
-            },
-            |tag| tag.made,
-        );
+    /// Tags may share a name (BrowserLibraryService.cs 75-81).
+    fn add(&mut self, title: &str) -> String {
+        let id = (1..)
+            .map(|n| format!("tag-{n}"))
+            .find(|id| !self.tag_definitions.contains_key(id))
+            .expect("available tag ID");
+        let newest = self.tag_definitions.values().map(|tag| tag.made).max();
         self.tag_definitions.insert(
             id.clone(),
             Tag {
                 title: title.into(),
-                color,
-                made,
+                color: PALETTE[0].1,
+                made: 1 + newest.unwrap_or(0),
             },
         );
-        Ok(id)
+        id
+    }
+
+    /// An empty name keeps the old one (TagEditorWindow.cs 95-99).
+    fn update(&mut self, id: &str, title: &str, color: [u8; 3]) -> bool {
+        let Some(tag) = self.tag_definitions.get_mut(id) else {
+            return false;
+        };
+        let title = match title.trim() {
+            "" => tag.title.clone(),
+            title => title.to_owned(),
+        };
+        let changed = tag.title != title || tag.color != color;
+        tag.title = title;
+        tag.color = color;
+        changed
     }
 
     fn delete(&mut self, id: &str) {
@@ -177,6 +173,7 @@ impl Library {
     pub(super) fn assignment_menu(&mut self, ui: &mut Ui, key: &str, editor: &mut Editor) -> bool {
         let tr = &Translation::shared(ui.ctx());
         let mut change = None;
+        let mut create = false;
         let menu = ui.menu_button(tr.text("Tags"), |ui| {
             egui::ScrollArea::vertical()
                 .max_height(220.0)
@@ -190,7 +187,7 @@ impl Library {
                     }
                 });
             if ui.button(tr.text("New tag…")).clicked() {
-                editor.open_for(key);
+                create = true;
                 ui.close();
             }
             if ui.button(tr.text("Edit Tags")).clicked() {
@@ -201,11 +198,15 @@ impl Library {
         project_focus(ui, menu.response).widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr.text("Tags"))
         });
-        if let Some(id) = change {
-            self.change_assignment(key, &id);
-            return true;
+        if create {
+            editor.open = true;
+            editor.assign_to = Some(key.into());
+            editor.create(tr.text("New tag"), self);
         }
-        false
+        if let Some(id) = &change {
+            self.change_assignment(key, id);
+        }
+        create || change.is_some()
     }
 }
 
@@ -347,41 +348,46 @@ fn tag_button(ui: &mut Ui, label: &str, color: Option<[u8; 3]>, selected: bool) 
     response
 }
 
+/// Every change is saved at once, as in Nota's TagEditorWindow.cs.
 #[derive(Default)]
 pub(super) struct Editor {
     pub(super) open: bool,
+    /// The device whose menu opened the editor. New tags are assigned to it.
+    assign_to: Option<String>,
     draft: Option<Draft>,
 }
 
 struct Draft {
-    id: Option<String>,
-    assign_to: Option<String>,
+    id: String,
     title: String,
     color: [u8; 3],
-    error: Option<&'static str>,
     confirm_delete: bool,
 }
 
-impl Default for Draft {
-    fn default() -> Self {
+impl Draft {
+    fn new(id: &str, tag: &Tag) -> Self {
         Self {
-            id: None,
-            assign_to: None,
-            title: String::new(),
-            color: PALETTE[0].1,
-            error: None,
+            id: id.into(),
+            title: tag.title.clone(),
+            color: tag.color,
             confirm_delete: false,
         }
     }
 }
 
 impl Editor {
-    fn open_for(&mut self, key: &str) {
-        self.open = true;
-        self.draft = Some(Draft {
-            assign_to: Some(key.into()),
-            ..Default::default()
-        });
+    fn create(&mut self, title: &str, library: &mut Library) {
+        let id = library.add(title);
+        if let Some(key) = &self.assign_to {
+            library.change_assignment(key, &id);
+        }
+        self.draft = Some(Draft::new(&id, &library.tag_definitions[&id]));
+    }
+
+    fn save(&self, library: &mut Library) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| library.update(&draft.id, &draft.title, draft.color))
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context, library: &mut Library) -> bool {
@@ -394,7 +400,7 @@ impl Editor {
             ui.set_width(360.0);
             ui.heading(tr.text("Edit Tags"));
             ui.add_space(4.0);
-            let selected = self.draft.as_ref().and_then(|draft| draft.id.as_deref());
+            let selected = self.draft.as_ref().map(|draft| draft.id.as_str());
             let mut edit = None;
             egui::ScrollArea::vertical()
                 .max_height(160.0)
@@ -403,20 +409,18 @@ impl Editor {
                         if tag_button(ui, &tag.title, Some(tag.color), Some(id) == selected)
                             .clicked()
                         {
-                            edit = Some(Draft {
-                                id: Some(id.into()),
-                                title: tag.title.clone(),
-                                color: tag.color,
-                                ..Default::default()
-                            });
+                            edit = Some(id.to_owned());
                         }
                     }
                 });
-            if ui.button(tr.text("Add tag")).clicked() {
-                edit = Some(Draft::default());
+            if let Some(id) = edit {
+                changed |= self.save(library);
+                self.draft = Some(Draft::new(&id, &library.tag_definitions[&id]));
             }
-            if let Some(edit) = edit {
-                self.draft = Some(edit);
+            if ui.button(tr.text("Add tag")).clicked() {
+                self.save(library);
+                self.create(tr.text("New tag"), library);
+                changed = true;
             }
             if let Some(draft) = &mut self.draft {
                 ui.separator();
@@ -426,8 +430,7 @@ impl Editor {
                     egui::TextEdit::singleline(&mut draft.title).desired_width(300.0),
                 )
                 .labelled_by(label.id);
-                let submit =
-                    name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let mut save = name.lost_focus();
                 project_focus(ui, name);
                 ui.label(tr.text("Color"));
                 ui.horizontal_wrapped(|ui| {
@@ -436,47 +439,30 @@ impl Editor {
                             tag_button(ui, tr.text(label), Some(color), draft.color == color);
                         if project_focus(ui, response).clicked() {
                             draft.color = color;
+                            save = true;
                         }
                     }
                 });
-                if let Some(error) = draft.error {
-                    ui.label(RichText::new(tr.text(error)).color(theme::WARNING));
+                if ui.button(tr.text("Delete tag…")).clicked() {
+                    draft.confirm_delete = true;
                 }
-                let mut finish = false;
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(tr.text("Save tag")).clicked() || submit {
-                        match library.save_tag(draft.id.as_deref(), &draft.title, draft.color) {
-                            Ok(id) => {
-                                if let Some(key) = &draft.assign_to {
-                                    library.change_assignment(key, &id);
-                                }
-                                changed = true;
-                                finish = true;
-                            }
-                            Err(error) => draft.error = Some(error),
-                        }
-                    }
-                    if draft.id.is_some() && ui.button(tr.text("Delete tag…")).clicked() {
-                        draft.confirm_delete = true;
-                    }
-                });
-                if draft.confirm_delete
-                    && let Some(id) = draft.id.as_deref()
-                {
+                let mut delete = false;
+                if draft.confirm_delete {
                     ui.label(tr.text("Delete this tag and clear its assignments?"));
-                    if ui.button(tr.text("Delete tag")).clicked() {
-                        library.delete(id);
-                        changed = true;
-                        finish = true;
-                    }
+                    delete = ui.button(tr.text("Delete tag")).clicked();
                 }
-                if finish {
+                if delete {
+                    library.delete(&draft.id);
                     self.draft = None;
+                    changed = true;
+                } else if save {
+                    changed |= self.save(library);
                 }
             }
             ui.button(tr.text("Close")).clicked()
         });
         if modal.inner || modal.should_close() {
+            changed |= self.save(library);
             *self = Self::default();
         }
         changed

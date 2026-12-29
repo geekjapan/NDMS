@@ -249,7 +249,7 @@ pub(super) struct Preferences {
     favorites_first: bool,
     favorites: BTreeSet<String>,
     #[serde(flatten)]
-    tags: tags::Library,
+    pub(super) tags: tags::Library,
 }
 
 impl Default for Preferences {
