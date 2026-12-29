@@ -379,6 +379,75 @@ fn check_rack_children(kind: RackKind, code: i32) {
     assert_eq!(value(&read(&mut app, &ctx, &note)), 0.125);
 }
 
+/// Nota opens its generic parameter window for a plug-in that has no window of its own.
+#[test]
+#[ignore = "requires self-built Linux VST3 instrument, scanner and host"]
+fn open_plugin_editor_shows_the_parameters_of_a_plugin_without_a_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":-1,"pluginId":NOTE,"bypassed":true}}]
+        }))
+        .unwrap();
+    let mut app = start(&ctx, temp.path(), "plugins", doc);
+    app.mcp.host.plugins.share_catalog = true;
+    app.mcp.host.plugins.permissions.editors = true;
+    approve_note(&mut app, &ctx);
+    let track = session(&app).track_id(0).unwrap();
+    let mut texts = Vec::new();
+    let mut request = |app: &mut Desktop, tool, open| {
+        let mut events = vec![];
+        let args = json!({"trackId":track,"deviceIndex":-1});
+        let reply = call(app, &ctx, tool, args, |app| {
+            let input = egui::RawInput {
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                app.poll_plugin_editor(ctx, &mut vec![]);
+                app.mcp_reviews(ctx);
+            });
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            texts = nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned))
+                .collect();
+            events.extend(
+                nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some("Approve"))
+                    .map(|&(target, _)| {
+                        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                            action: egui::accesskit::Action::Click,
+                            target,
+                            data: None,
+                        })
+                    }),
+            );
+        });
+        assert_eq!(result(&reply), Value::Null, "{tool}");
+        assert_eq!(app.device_editor.has_plugin_editor(), open, "{tool}");
+        for _ in 0..3 {
+            let output = ctx.run(Default::default(), |ctx| {
+                app.poll_plugin_editor(ctx, &mut vec![]);
+            });
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            texts = nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned))
+                .collect();
+        }
+        let shown = texts.iter().any(|text| text.contains("Linear gain"));
+        assert_eq!(shown, open, "{tool}: {texts:?}");
+    };
+    request(&mut app, "open_plugin_editor", true);
+    request(&mut app, "open_plugin_editor", true);
+    request(&mut app, "close_plugin_editor", false);
+}
+
 #[test]
 #[ignore = "requires self-built Linux VST3 instrument, scanner and host"]
 fn f2252_failed_restore_preserves_the_opaque_payload_and_history() {
