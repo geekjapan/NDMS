@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-use ndms_effects::{ParameterInfo, builtin_parameters};
+use ndms_effects::{ParameterInfo, builtin_cv_output, builtin_parameters};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_mixer::{
@@ -65,13 +65,54 @@ struct Address {
     parameter: u32,
 }
 
+impl Address {
+    fn output(self, effects: &Effects, tracks: &[TrackSource]) -> Option<f32> {
+        match self.endpoint {
+            Endpoint::Audio { insert, child } => effects.cv_output(insert, child, self.parameter),
+            Endpoint::InstrumentAudio {
+                track,
+                outer,
+                chain,
+                slot,
+            } => {
+                let TrackSource::Instrument(source) = tracks.get(track)? else {
+                    return None;
+                };
+                source
+                    .instrument
+                    .rack(outer)?
+                    .chain_cv_output(chain, slot, self.parameter)
+            }
+            _ => None,
+        }
+    }
+}
+
+enum Feed {
+    Parameter(Option<Automation>),
+    Output,
+}
+
 struct Port {
     address: Address,
     range: Parameter,
     initial: f32,
-    lane: Option<Automation>,
+    feed: Feed,
     mapped: Vec<(Address, MacroMapping)>,
     affected: Vec<(usize, MacroMapping)>,
+}
+
+impl Port {
+    fn output(address: Address) -> Self {
+        Self {
+            address,
+            range: Parameter { min: 0.0, max: 1.0 },
+            initial: 1.0,
+            feed: Feed::Output,
+            mapped: Vec::new(),
+            affected: Vec::new(),
+        }
+    }
 }
 
 /// Last rendered value of a top-level CV target. A missing slot denotes the instrument.
@@ -281,6 +322,18 @@ impl Modulation {
             }
         }
 
+        if links
+            .iter()
+            .any(|link| !matches!(ports[link.target].feed, Feed::Parameter(_)))
+        {
+            return Err(invalid("read-only CV output cannot be a target"));
+        }
+        links.retain(|link| match link.source {
+            Source::Parameter(index) if matches!(ports[index].feed, Feed::Output) => {
+                ports[index].address.output(effects, prepared).is_some()
+            }
+            _ => true,
+        });
         for link in &links {
             let Address {
                 endpoint,
@@ -453,8 +506,14 @@ impl Modulation {
         self.beat = control_beat;
         self.seconds = control_sec;
         for (value, port) in self.values.iter_mut().zip(&self.ports) {
-            if let Some(lane) = &port.lane {
-                *value = lane.value_at(beat).clamp(port.range.min, port.range.max);
+            match &port.feed {
+                Feed::Parameter(Some(lane)) => {
+                    *value = lane.value_at(beat).clamp(port.range.min, port.range.max);
+                }
+                Feed::Output if tick => {
+                    *value = port.address.output(effects, tracks).unwrap_or(port.initial);
+                }
+                _ => {}
             }
         }
         effects.clear_cv_writes();
@@ -878,6 +937,9 @@ impl PortResolver<'_> {
                     None if device["builtinKind"].is_null() => 0,
                     _ => return Err(invalid("invalid CV device kind")),
                 };
+                if builtin_cv_output(kind, parameter as usize) {
+                    return Ok(Port::output(address));
+                }
                 if device["bypassed"].as_bool() != Some(true)
                     && !self.effects.supports_cv(insert, None, parameter)
                 {
@@ -910,6 +972,9 @@ impl PortResolver<'_> {
                     .supports_cv(insert, Some((chain, slot)), parameter);
                 let state = self.rack_state(insert.node, insert.slot)?;
                 let device = child_audio(state, chain, slot)?;
+                if builtin_cv_output(device.kind as u32, parameter as usize) {
+                    return Ok(Port::output(address));
+                }
                 if !supported {
                     return Err(unsupported("non-modulatable audio rack child parameter"));
                 }
@@ -926,6 +991,9 @@ impl PortResolver<'_> {
                     .is_some_and(|rack| rack.supports_chain_parameter(chain, slot, parameter));
                 let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
                 let device = child_audio(state, chain, slot)?;
+                if builtin_cv_output(device.kind as u32, parameter as usize) {
+                    return Ok(Port::output(address));
+                }
                 if !supported {
                     return Err(unsupported(
                         "non-modulatable instrument rack child parameter",
@@ -1134,7 +1202,7 @@ impl PortResolver<'_> {
             address,
             range,
             initial,
-            lane,
+            feed: Feed::Parameter(lane),
             mapped,
             affected: Vec::new(),
         })

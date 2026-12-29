@@ -694,6 +694,21 @@ impl Effects {
         })
     }
 
+    pub(crate) fn cv_output(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        match (self.insert(id)?, child) {
+            (Insert::Leaf(effect), None) => effect.cv_output(parameter),
+            (Insert::Rack(rack), Some((chain, slot))) => {
+                rack.chain_cv_output(chain, slot, parameter)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn supports_cv(
         &self,
         id: EffectId,

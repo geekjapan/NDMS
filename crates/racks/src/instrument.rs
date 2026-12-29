@@ -847,6 +847,13 @@ impl InstrumentRack {
         }
     }
 
+    pub fn chain_cv_output(&self, chain: usize, slot: usize, parameter: u32) -> Option<f32> {
+        let AudioChild::Effect(effect) = self.branches.get(chain)?.effects.get(slot)? else {
+            return None;
+        };
+        effect.cv_output(parameter)
+    }
+
     pub fn supports_chain_parameter(&self, chain: usize, slot: usize, parameter: u32) -> bool {
         self.branches
             .get(chain)

@@ -366,6 +366,11 @@ pub fn builtin_id(kind: u32) -> Option<&'static str> {
     DEVICE_IDS.get(kind as usize).copied()
 }
 
+/// An output is a CV source only, even when its processor is bypassed.
+pub fn builtin_cv_output(kind: u32, parameter: usize) -> bool {
+    builtin_id(kind) == Some("shutter") && parameter == rhythmic::PATTERN_OUT
+}
+
 pub fn builtin_is_supported(kind: u32) -> bool {
     builtin_id(kind).and_then(factory).is_some()
 }
