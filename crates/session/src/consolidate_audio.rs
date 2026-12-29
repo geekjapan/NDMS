@@ -390,12 +390,11 @@ impl ProjectSession {
             if let Some((device, index)) = sampler
                 && let Some(SamplerWarp { regions, program }) = sampler_clip_warp(&row, geometry)?
                 && let Some(root) = sampler_clip_root(&document, index, &row)?
-                && (root == 60 && row["loop"].is_null()
-                    || program.supports_sync_tempo(
-                        geometry.sample_rate,
-                        warp_destination_tempos(&tempo, placement.start()..placement.end()),
-                    ))
             {
+                if !row["loopTiming"].is_null() || !row["retainedTiming"].is_null() {
+                    let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
+                    input.validated_warp_beats(&row, &clock)?;
+                }
                 assignment.root = root;
                 let (audio, channels) = input.read_regions(&regions)?;
                 let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
@@ -418,7 +417,7 @@ impl ProjectSession {
             {
                 let beats = input.validated_warp_beats(&row, &bounce.clock)?;
                 let region = sampler_source_region(&row, geometry, beats)?;
-                let (mut audio, channels) = input.read_regions(std::slice::from_ref(&region))?;
+                let (mut audio, channels) = input.read_regions(&[SampleRegion::Pcm(region)])?;
                 let program = if reversed {
                     audio.frames.reverse();
                     None
@@ -426,7 +425,7 @@ impl ProjectSession {
                     let start = number(&row, "warpPlayStart", 0.)?;
                     let end = number(&row, "warpPlayEnd", 0.)?;
                     let span = if end > start { end - start } else { beats };
-                    let duration = region.len() as f64 / f64::from(geometry.sample_rate);
+                    let duration = audio.frames.len() as f64 / f64::from(geometry.sample_rate);
                     let mut program = SamplerProgram::default();
                     program.source_bpm = (span * 60. / duration).clamp(20., 400.);
                     Some((device, program))
@@ -472,19 +471,6 @@ impl ProjectSession {
                 .map(|(preview, _)| preview)
         })
     }
-}
-
-fn warp_destination_tempos(tempo: &TempoMap, span: Range<f64>) -> std::ops::RangeInclusive<f64> {
-    let start = tempo.bpm_at(span.start);
-    let end = tempo.bpm_before(span.end);
-    let (min, max) = tempo
-        .change_beats()
-        .filter(|&beat| span.start < beat && beat < span.end)
-        .flat_map(|beat| [tempo.bpm_at(beat), tempo.bpm_before(beat)])
-        .fold((start.min(end), start.max(end)), |(min, max), bpm| {
-            (min.min(bpm), max.max(bpm))
-        });
-    min..=max
 }
 
 fn sampler_clip_root(
@@ -539,8 +525,13 @@ fn sampler_source_region(
     Ok(region)
 }
 
+enum SampleRegion {
+    Pcm(Range<usize>),
+    Silence(usize),
+}
+
 struct SamplerWarp {
-    regions: Vec<Range<usize>>,
+    regions: Vec<SampleRegion>,
     program: SamplerProgram,
 }
 
@@ -553,8 +544,6 @@ fn sampler_clip_warp(
         .as_i64()
         .is_none_or(|enabled| enabled == 0)
         || !(row["reversed"].is_null() || row["reversed"].as_bool() == Some(false))
-        || !row["loopTiming"].is_null()
-        || !row["retainedTiming"].is_null()
     {
         return Ok(None);
     }
@@ -592,6 +581,24 @@ fn sampler_clip_warp(
     let mut markers = vec![[0., 0.]];
     let mut frames = 0;
     for SamplerWindow { window, beat_start } in windows {
+        let beat_end = beat_start + (window.end - window.start);
+        if window.start >= end {
+            // A gap has no source rate. Give it the Sampler's default 120 BPM
+            // and anchor both sides so Sync follows the destination tempo.
+            let silence = ((window.end - window.start) * f64::from(geometry.sample_rate) / 2.)
+                .round_ties_even() as usize;
+            if silence == 0
+                || silence > MAX_BOUNCE_FRAMES - frames
+                || markers.len() >= MAX_SAMPLER_WARP_MARKERS
+                || markers[markers.len() - 1][1] >= beat_end
+            {
+                return Ok(None);
+            }
+            frames += silence;
+            markers.push([frames as f64, beat_end]);
+            regions.push(SampleRegion::Silence(silence));
+            continue;
+        }
         let first = sampler_warp_frame(&anchors, window.start).round_ties_even();
         let last = sampler_warp_frame(&anchors, window.end).round_ties_even();
         let region = first as usize..last as usize;
@@ -612,7 +619,6 @@ fn sampler_clip_warp(
                 }
             }
         }
-        let beat_end = beat_start + (window.end - window.start);
         if markers[markers.len() - 1][1] >= beat_end
             || looped && markers.len() == MAX_SAMPLER_WARP_MARKERS
         {
@@ -620,7 +626,7 @@ fn sampler_clip_warp(
         }
         markers.push([end_frame, beat_end]);
         frames += region.len();
-        regions.push(region);
+        regions.push(SampleRegion::Pcm(region));
     }
 
     let beats = markers[markers.len() - 1][1];
@@ -666,7 +672,7 @@ fn sampler_warp_windows(
     let begin = number(loop_, "begin", 0.)?;
     let end = number(loop_, "end", 0.)?;
     let duration = number(loop_, "duration", 0.)?;
-    if begin < 0. || end <= begin || end > play.end - play.start || duration <= 0. {
+    if begin < 0. || end <= begin || duration <= 0. {
         return Ok(None);
     }
     let period = end - begin;
@@ -678,9 +684,20 @@ fn sampler_warp_windows(
     };
     let mut windows = Vec::new();
     let mut elapsed = 0.;
+    let span = play.end - play.start;
     while elapsed < duration {
-        let length = (end - phase).min(duration - elapsed);
-        let window = (play.start + phase)..(play.start + phase + length).min(play.end);
+        let boundary = if phase < span { end.min(span) } else { end };
+        let length = (boundary - phase).min(duration - elapsed);
+        let start = if phase == span {
+            play.end
+        } else {
+            play.start + phase
+        };
+        let window = if phase < span {
+            start..(start + length).min(play.end)
+        } else {
+            start..start + length
+        };
         if window.is_empty() || windows.len() == MAX_SAMPLER_WARP_MARKERS - 1 {
             return Ok(None);
         }
@@ -689,7 +706,7 @@ fn sampler_warp_windows(
             beat_start: elapsed,
         });
         elapsed += length;
-        phase = begin;
+        phase = if boundary < end { boundary } else { begin };
     }
     Ok(Some(windows))
 }
@@ -803,32 +820,40 @@ impl Input {
             Self::Resident(audio, channels) => return Ok((Arc::clone(audio), *channels)),
             Self::Disk(disk) => disk,
         };
-        let (audio, channels) = self.read_regions(std::slice::from_ref(&(0..disk.frames)))?;
+        let (audio, channels) = self.read_regions(&[SampleRegion::Pcm(0..disk.frames)])?;
         Ok((Arc::new(audio), channels))
     }
 
-    fn read_regions(&self, regions: &[Range<usize>]) -> Result<(Audio, u16), SessionError> {
+    fn read_regions(&self, regions: &[SampleRegion]) -> Result<(Audio, u16), SessionError> {
+        let length = regions
+            .iter()
+            .map(|part| match part {
+                SampleRegion::Pcm(range) => range.len(),
+                SampleRegion::Silence(len) => *len,
+            })
+            .sum();
         let mut frames = Vec::new();
         frames
-            .try_reserve_exact(regions.iter().map(Range::len).sum())
+            .try_reserve_exact(length)
             .map_err(|_| ndms_media::MediaError::TooLarge)?;
-        let channels = match self {
-            Self::Resident(audio, channels) => {
-                for region in regions {
+        for part in regions {
+            match (part, self) {
+                (SampleRegion::Silence(length), _) => frames.resize(frames.len() + length, [0.; 2]),
+                (SampleRegion::Pcm(region), Self::Resident(audio, _)) => {
                     frames.extend_from_slice(&audio.frames[region.clone()]);
                 }
-                *channels
-            }
-            Self::Disk(disk) => {
-                for region in regions {
+                (SampleRegion::Pcm(region), Self::Disk(disk)) => {
                     let base = frames.len();
                     frames.resize(base + region.len(), [0.; 2]);
                     if disk.read_frames(region.start, &mut frames[base..])? != region.len() {
                         return Err(ndms_media::MediaError::FrameCountMismatch.into());
                     }
                 }
-                disk.channels
             }
+        }
+        let channels = match self {
+            Self::Resident(_, channels) => *channels,
+            Self::Disk(disk) => disk.channels,
         };
         let sample_rate = self.geometry().sample_rate;
         Ok((
