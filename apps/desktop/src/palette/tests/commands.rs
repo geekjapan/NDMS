@@ -102,3 +102,34 @@ fn f2043_view_without_default_binding_accepts_two_keys_and_keeps_text_and_ime_sa
         ),
     );
 }
+
+#[test]
+fn f1946_overview_and_clip_names_cycle_and_survive_reopening() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let overview = |app: &mut Desktop| {
+        frame(app, &ctx, vec![])
+            .0
+            .iter()
+            .any(|(_, node)| node.label() == Some("Scroll arrangement overview"))
+    };
+    assert!(overview(&mut app));
+    run(&mut app, &ctx, "view.toggleOverview");
+    assert!(!overview(&mut app));
+    run(&mut app, &ctx, "view.clipNames");
+    let json = serde_json::to_value(&app.settings.current).unwrap();
+    app.settings.current = serde_json::from_value(json).unwrap();
+    assert!(!overview(&mut app));
+    use crate::arrangement::ClipNames;
+    assert_eq!(
+        app.settings.current.arrangement_clip_names,
+        ClipNames::Named
+    );
+    for expected in [ClipNames::Every, ClipNames::RunStart] {
+        run(&mut app, &ctx, "view.clipNames");
+        assert_eq!(app.settings.current.arrangement_clip_names, expected);
+    }
+    run(&mut app, &ctx, "view.toggleOverview");
+    assert!(overview(&mut app));
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}

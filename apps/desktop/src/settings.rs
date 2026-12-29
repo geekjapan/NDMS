@@ -224,6 +224,10 @@ pub enum Shortcut {
     CheckUpdates,
     #[serde(rename = "help.about")]
     About,
+    #[serde(rename = "view.toggleOverview")]
+    ToggleOverview,
+    #[serde(rename = "view.clipNames")]
+    ClipNames,
     UserTool([u8; 16]),
 }
 
@@ -666,6 +670,11 @@ impl Language {
             "Settings: Layout" => "設定：レイアウト",
             "Settings: Language" => "設定：言語",
             "Settings: Editing" => "設定：編集",
+            "Arrangement overview" => "アレンジ概観",
+            "Cycle clip names" => "クリップ名の表示切替",
+            "Clip names: Every clip" => "クリップ名：すべて",
+            "Clip names: First in each run" => "クリップ名：連続部分の先頭",
+            "Clip names: Named clips only" => "クリップ名：名前付きのみ",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
@@ -1776,6 +1785,8 @@ pub struct Preferences {
     #[serde(skip)]
     graphics_options: graphics::Options,
     pub arrangement_show_sections: bool,
+    pub arrangement_show_overview: bool,
+    pub arrangement_clip_names: crate::arrangement::ClipNames,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1842,6 +1853,8 @@ impl Default for Preferences {
             show_graphics_fps: false,
             graphics_options: Default::default(),
             arrangement_show_sections: true,
+            arrangement_show_overview: true,
+            arrangement_clip_names: crate::arrangement::ClipNames::default(),
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,

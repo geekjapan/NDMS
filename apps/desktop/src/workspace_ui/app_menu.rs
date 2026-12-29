@@ -216,6 +216,44 @@ impl Desktop {
 }
 
 impl Desktop {
+    fn command_menu(
+        &self,
+        ui: &mut Ui,
+        id: Shortcut,
+        checked: Option<bool>,
+        actions: &mut Vec<Action>,
+    ) {
+        let (_, name, ..) = id.info().expect("menu command");
+        let tr = self.settings.preview().translation();
+        let title = tr.text(if id == Shortcut::ClipNames {
+            self.settings.current.arrangement_clip_names.label()
+        } else {
+            name
+        });
+        let key = self.settings.current.label(ui.ctx(), id);
+        let action = self.command_action(id, ui.ctx(), ViewportId::ROOT);
+        let response = if let Some(mut selected) = checked {
+            let label = if key.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{title}  {key}")
+            };
+            ui.add_enabled(action.is_ok(), egui::Checkbox::new(&mut selected, label))
+        } else {
+            ui.add_enabled(action.is_ok(), Button::new(title).shortcut_text(key))
+        };
+        match action {
+            Ok(action) if response.clicked() => {
+                actions.push(action);
+                ui.close();
+            }
+            Err(reason) => {
+                response.on_disabled_hover_text(tr.text(reason));
+            }
+            _ => (),
+        }
+    }
+
     pub(super) fn app_menus(
         &mut self,
         ui: &mut Ui,
@@ -224,7 +262,9 @@ impl Desktop {
         return_focus: Option<egui::Id>,
     ) {
         let ctx = &ui.ctx().clone();
-        let grid_target = self.grid_target(ctx);
+        let mut grid = self
+            .grid_target(ctx)
+            .map(|target| (target, *self.settings.current.grid_mut(target)));
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let before = actions.len();
@@ -243,22 +283,45 @@ impl Desktop {
         }
         let file = project_focus(ui, file.response);
         let view = ui.menu_button(tr("View"), |ui| {
-            if enabled(ctx)
-                && ui
-                    .checkbox(
-                        &mut self.settings.current.show_menu_bar,
-                        tr("Show menu bar"),
-                    )
-                    .changed()
-            {
-                ctx.request_repaint();
-                ui.close();
+            use Shortcut::*;
+            if self.workspace.is_some() && !self.show_welcome {
+                let mixer = self.show_mixer && (self.detached || !self.clip_maximized);
+                let routes = mixer
+                    && ctx.data_mut(|data| {
+                        data.get_persisted::<bool>(crate::mixer::routes_id())
+                            .unwrap_or_default()
+                    });
+                for (id, shown) in [
+                    (ShowArrangement, self.view == View::Arrangement),
+                    (ShowSession, self.view == View::Session),
+                    (ShowModular, self.view == View::Modular),
+                    (ShowMixer, mixer),
+                    (FloatMixer, self.detached),
+                    (MidiRoutes, routes),
+                    (ToggleBrowser, self.browser_visible && !self.clip_maximized),
+                ] {
+                    self.command_menu(ui, id, Some(shown), actions);
+                }
+                self.command_menu(ui, ConnectPhone, None, actions);
+                ui.separator();
+            }
+            if enabled(ctx) {
+                self.command_menu(
+                    ui,
+                    MenuBar,
+                    Some(self.settings.current.show_menu_bar),
+                    actions,
+                );
             }
             if let Some(workspace) = self.workspace.as_ref().filter(|_| !self.show_welcome) {
                 let mut following = workspace.arrangement.follow;
                 let suspended = workspace.arrangement.follow_suspended();
                 let label = if suspended { "Follow paused" } else { "Follow" };
-                if ui.checkbox(&mut following, tr(label)).changed() {
+                if ui
+                    .checkbox(&mut following, tr(label))
+                    .on_hover_text(self.settings.current.label(ctx, Follow))
+                    .changed()
+                {
                     actions.push(Action::ToggleFollowPlayhead);
                     ui.close();
                 }
@@ -280,53 +343,23 @@ impl Desktop {
                 actions,
             );
             use super::dock::TrackHeadersSide;
-            let mut headers_right =
-                self.settings.current.dock_placement.track_headers == TrackHeadersSide::Right;
-            if ui
-                .add_enabled(
-                    !self.settings.is_open(),
-                    egui::Checkbox::new(&mut headers_right, tr("Track headers on the right")),
-                )
-                .changed()
-            {
-                self.settings.current.dock_placement.track_headers = if headers_right {
-                    TrackHeadersSide::Right
-                } else {
-                    TrackHeadersSide::Left
-                };
-                ctx.request_repaint();
-                ui.close();
-            }
-            let mut maximized = self.clip_maximized;
-            if ui
-                .add_enabled(
-                    self.can_toggle_clip_maximized(ctx),
-                    egui::Checkbox::new(&mut maximized, tr("Clip editor fills the window")),
-                )
-                .on_hover_text(self.settings.current.label(ctx, Shortcut::MaximizeClip))
-                .changed()
-            {
-                actions.push(Action::ToggleClipMaximized);
-                ui.close();
-            }
-            ui.add_enabled_ui(self.workspace.is_some() && !self.show_welcome, |ui| {
-                let mut visible = self.detail_docked();
-                if ui.checkbox(&mut visible, tr("Detail panel")).changed() {
-                    if visible {
-                        self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
-                        if !self.editor_visible && !self.devices_detail_visible {
-                            self.show_devices_detail();
-                        }
-                    } else {
-                        self.close_detail_dock(ctx);
-                    }
-                    ui.close();
-                }
-                if ui.button(tr("Show devices")).clicked() {
-                    self.show_devices_detail();
-                    ctx.request_repaint();
-                    ui.close();
-                }
+            self.command_menu(
+                ui,
+                HeadersRight,
+                Some(self.settings.current.dock_placement.track_headers == TrackHeadersSide::Right),
+                actions,
+            );
+            self.command_menu(ui, MaximizeClip, Some(self.clip_maximized), actions);
+            if self.workspace.is_some() && !self.show_welcome {
+                self.command_menu(ui, ToggleDetail, Some(self.detail_docked()), actions);
+                self.command_menu(ui, ShowDevices, None, actions);
+                self.command_menu(
+                    ui,
+                    ToggleOverview,
+                    Some(self.settings.current.arrangement_show_overview),
+                    actions,
+                );
+                self.command_menu(ui, ClipNames, None, actions);
                 let mut sections = self.settings.current.arrangement_show_sections;
                 if ui.checkbox(&mut sections, tr("Sections")).changed() {
                     actions.push(Action::ArrangementCommand(
@@ -334,16 +367,13 @@ impl Desktop {
                     ));
                     ui.close();
                 }
-                if ui
-                    .checkbox(
-                        &mut self.settings.current.arrangement_show_meter_track,
-                        tr("Time signature track"),
-                    )
-                    .changed()
-                {
-                    ui.close();
-                }
-            });
+                self.command_menu(
+                    ui,
+                    ToggleMeterTrack,
+                    Some(self.settings.current.arrangement_show_meter_track),
+                    actions,
+                );
+            }
             let mut assistant = self.assistant_visible();
             if ui
                 .checkbox(&mut assistant, tr("Assistant"))
@@ -364,13 +394,8 @@ impl Desktop {
                 self.toggle_scripts_dock(ctx);
                 ui.close();
             }
-            if !self.show_welcome
-                && let Some(workspace) = &self.workspace
-                && ui.button(tr("Articulation maps…")).clicked()
-            {
-                self.articulation
-                    .open(&workspace.session, workspace.selected_track());
-                ui.close();
+            if !self.show_welcome && self.workspace.is_some() {
+                self.command_menu(ui, ArticulationMaps, None, actions);
             }
         });
         let tools = ui.menu_button(tr("Tools"), |ui| {
@@ -382,7 +407,13 @@ impl Desktop {
                 Action::TogglePalette,
                 actions,
             );
-            if ui.button(tr("Settings…")).clicked() {
+            if ui
+                .add(
+                    Button::new(tr("Settings…"))
+                        .shortcut_text(self.settings.current.label(ctx, Shortcut::SettingsOpen)),
+                )
+                .clicked()
+            {
                 self.settings.open();
                 ui.close();
             }
@@ -400,7 +431,13 @@ impl Desktop {
                 self.analysis_visible = true;
                 ui.close();
             }
-            if ui.button(tr("Downloads…")).clicked() {
+            if ui
+                .add(
+                    Button::new(tr("Downloads…"))
+                        .shortcut_text(self.settings.current.label(ctx, Shortcut::Downloads)),
+                )
+                .clicked()
+            {
                 self.downloads_visible = true;
                 ui.close();
             }
@@ -442,7 +479,13 @@ impl Desktop {
                 actions,
             );
         });
-        let help = help::menu(ui, &translation, actions, return_focus);
+        let help = help::menu(
+            ui,
+            &translation,
+            &self.settings.current,
+            actions,
+            return_focus,
+        );
         let mut categories = [
             file.id,
             view.response.id,
@@ -467,24 +510,19 @@ impl Desktop {
         if let Some(workspace) = &self.workspace
             && !self.show_welcome
         {
-            let can_play_pause = self.playback.playing || self.play_ready();
             let transport = ui.menu_button(tr("Transport"), |ui| {
-                menu(
-                    ui,
-                    tr("Play / Pause"),
-                    &self.settings.current.label(ctx, Shortcut::PlayPause),
-                    can_play_pause,
-                    Action::PlayPause,
-                    actions,
-                );
-                if ui
-                    .checkbox(
-                        &mut self.settings.current.arm_on_select,
-                        tr("Auto-arm selected track"),
-                    )
-                    .changed()
-                {
-                    ui.close();
+                use Shortcut::*;
+                let state = &workspace.session.document().manifest()["transport"];
+                for (id, checked) in [
+                    (Play, Some(self.playback.playing)),
+                    (PlayPause, None),
+                    (Stop, None),
+                    (Record, Some(self.recording.capturing())),
+                    (ArmOnSelect, Some(self.settings.current.arm_on_select)),
+                    (Loop, Some(state["loopOn"] == true)),
+                    (Metronome, Some(state["metronomeOn"] == true)),
+                ] {
+                    self.command_menu(ui, id, checked, actions);
                 }
                 menu(
                     ui,
@@ -523,6 +561,7 @@ impl Desktop {
                     Action::Redo,
                     actions,
                 );
+                self.command_menu(ui, Shortcut::InsertScene, None, actions);
                 if self.view == View::Arrangement && !self.clip_maximized {
                     ui.separator();
                     let mut locked = workspace.session.automation_locked();
@@ -561,12 +600,9 @@ impl Desktop {
                     );
                 }
                 ui.separator();
-                if let Some(target) = grid_target {
+                if let Some((target, grid)) = &mut grid {
                     ui.menu_button(tr("Grid"), |ui| {
-                        self.settings
-                            .current
-                            .grid_mut(target)
-                            .menu(ui, target == GridTarget::Clip);
+                        grid.menu(ui, *target == GridTarget::Clip);
                     });
                 }
                 menu(
@@ -578,6 +614,9 @@ impl Desktop {
                     actions,
                 );
             });
+            if let Some((target, grid)) = grid {
+                *self.settings.current.grid_mut(target) = grid;
+            }
             categories[4] = transport.response.id;
             categories[5] = edit.response.id;
             category_count = 6;
@@ -663,6 +702,8 @@ impl Desktop {
             ToggleMeterTrack => {
                 prefs.arrangement_show_meter_track = !prefs.arrangement_show_meter_track
             }
+            ToggleOverview => prefs.arrangement_show_overview = !prefs.arrangement_show_overview,
+            ClipNames => prefs.arrangement_clip_names = prefs.arrangement_clip_names.next(),
             MenuBar => prefs.show_menu_bar = !prefs.show_menu_bar,
             HeadersRight => {
                 prefs.dock_placement.track_headers = match prefs.dock_placement.track_headers {

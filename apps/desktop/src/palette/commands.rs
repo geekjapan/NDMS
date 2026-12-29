@@ -19,6 +19,8 @@ pub(crate) type Item = (
 
 #[rustfmt::skip]
 pub(crate) const CATALOG: &[Item] = &[
+    (ToggleOverview, "Arrangement overview", "View", "view.toggleOverview", "minimap アレンジ概観"),
+    (ClipNames, "Cycle clip names", "View", "view.clipNames", "labels クリップ名の表示切替"),
     (New, "New project", "File", "file.new", "create blank empty 新規プロジェクト"),
     (Open, "Open project…", "File", "file.open", "load プロジェクトを開く"),
     (Save, "Save", "File", "file.save", "store write 保存"),
@@ -201,11 +203,10 @@ impl Desktop {
             MenuBar if !workspace_ui::app_menu::enabled(ctx) => {
                 return Err("The system menu bar is always visible.");
             }
-            ShowMixer | FloatMixer | MidiRoutes | ToggleBrowser | ToggleDetail | ShowDevices
-            | ToggleMeterTrack | HeadersRight | MenuBar | ArmOnSelect | ArticulationMaps
-            | SettingsOpen | Downloads | Documentation | About | WhatsNew => {
-                Action::WindowCommand(id)
-            }
+            ToggleOverview | ClipNames | ShowMixer | FloatMixer | MidiRoutes | ToggleBrowser
+            | ToggleDetail | ShowDevices | ToggleMeterTrack | HeadersRight | MenuBar
+            | ArmOnSelect | ArticulationMaps | SettingsOpen | Downloads | Documentation | About
+            | WhatsNew => Action::WindowCommand(id),
             CheckUpdates => Action::OpenUpdates { check: true },
             Play | PlayPause if !self.playback.playing && !self.play_ready() => {
                 return Err("Playback is not ready.");

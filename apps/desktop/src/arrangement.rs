@@ -36,6 +36,8 @@ mod clip_fades;
 mod copy_drag;
 mod move_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
+mod labels;
+pub(crate) use labels::ClipNames;
 mod loop_brace;
 mod loop_outline;
 mod meter_track;
@@ -156,6 +158,9 @@ pub struct Arrangement {
     pub(crate) grid_settings: GridSettings,
     pub(crate) phrase_bars: PhraseBars,
     pub(crate) show_time: bool,
+    pub(crate) show_overview: bool,
+    pub(crate) clip_names: ClipNames,
+    labels: labels::Labels,
     pub(crate) track_headers: TrackHeadersSide,
     pub(crate) freeze_availability: crate::freeze::Availability,
     pub(crate) can_transcribe: bool,
@@ -173,6 +178,9 @@ impl Default for Arrangement {
     fn default() -> Self {
         Self {
             first_beat: 0.0,
+            show_overview: true,
+            clip_names: ClipNames::default(),
+            labels: labels::Labels::default(),
             pixels_per_beat: 28.0,
             follow: false,
             follow_suspended: false,
@@ -1186,6 +1194,10 @@ impl Arrangement {
         }
         let bounds = ui.available_rect_before_wrap();
         let width = bounds.width();
+        if self.clip_names == ClipNames::RunStart {
+            self.labels.refresh(session.stamp(), song);
+        }
+        let overview_height = if self.show_overview { OVERVIEW } else { 0.0 };
         let columns = self.columns(bounds);
         let (_, timeline) = columns.split(bounds);
         let origin = timeline.left();
@@ -1218,7 +1230,7 @@ impl Arrangement {
                     }
                 } else {
                     let over_strip =
-                        pointer.y < bounds.top() + OVERVIEW + self.sections.height() + RULER;
+                        pointer.y < bounds.top() + overview_height + self.sections.height() + RULER;
                     let distance = if scroll.x.abs() > scroll.y.abs() {
                         scroll.x
                     } else if shifted || over_strip {
@@ -1235,9 +1247,9 @@ impl Arrangement {
             }
         }
         ui.spacing_mut().item_spacing.y = 0.0;
-        let (overview, _) = ui.allocate_exact_size(vec2(width, OVERVIEW), Sense::hover());
+        let (overview, _) = ui.allocate_exact_size(vec2(width, overview_height), Sense::hover());
         let overview_canvas = columns.split(overview).1.shrink2(vec2(8.0, 5.0));
-        if !tempo_mapping.active() {
+        if self.show_overview && !tempo_mapping.active() {
             self.navigate_overview(ui, overview_canvas, song, timeline_width);
         }
         let gesturing = tempo_mapping.active()
@@ -1268,8 +1280,11 @@ impl Arrangement {
             .beat(-timeline_width)
             .max(0.0);
         self.first_beat = self.first_beat.clamp(0.0, max_start);
-        let body_height =
-            bounds.height() - OVERVIEW - self.sections.height() - RULER - self.meter_track.height();
+        let body_height = bounds.height()
+            - overview_height
+            - self.sections.height()
+            - RULER
+            - self.meter_track.height();
         let master_height = self.sizing.master_height(body_height);
         let footer = Rect::from_min_max(
             pos2(bounds.left(), bounds.bottom() - master_height),
@@ -1295,7 +1310,9 @@ impl Arrangement {
         );
         let preview = tempo_mapping.scale(initial);
         let right = preview.beat(timeline.right());
-        self.overview(ui, overview, columns, song, right, position);
+        if self.show_overview {
+            self.overview(ui, overview, columns, song, right, position);
+        }
         if self.sections.height() > 0. {
             let (row, _) = ui.allocate_exact_size(vec2(width, sections::HEIGHT), Sense::hover());
             let (header, lane) = columns.split(row);
@@ -1316,9 +1333,11 @@ impl Arrangement {
                 &mut result,
             );
         }
-        let header = columns.split(overview).0;
-        self.sections.toggle(ui, header, &mut result);
-        self.lock_envelopes(ui, header, session, &mut result.commands);
+        if self.show_overview {
+            let header = columns.split(overview).0;
+            self.sections.toggle(ui, header, &mut result);
+            self.lock_envelopes(ui, header, session, &mut result.commands);
+        }
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let (ruler_header, ruler_canvas) = columns.split(ruler);
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -3429,7 +3448,7 @@ impl Arrangement {
             painter
         };
         let compact_loop = joints.is_some() && rect.height() <= 30.;
-        if !compact_loop {
+        if !compact_loop && self.labels.visible(self.clip_names, track, index, authored) {
             let y = if joints.is_some() {
                 rect.top() + 11.
             } else {

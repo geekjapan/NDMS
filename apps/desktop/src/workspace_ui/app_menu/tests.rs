@@ -51,7 +51,10 @@ impl Harness {
             });
             self.app.settings_window(ctx, true, &mut self.actions);
             for action in std::mem::take(&mut self.actions) {
-                assert!(matches!(action, Action::ToggleFullscreen));
+                assert!(matches!(
+                    action,
+                    Action::ToggleFullscreen | Action::WindowCommand(_) | Action::ToggleMetronome
+                ));
                 self.app.dispatch(action, ctx);
             }
         });
@@ -306,4 +309,66 @@ fn f1946_keyboard_focus_alt_chords_and_ime_keep_text_editing() {
     ui.app.settings.open();
     ui.press(Key::F10);
     assert!(labeled(&ui.idle(), "File").is_none());
+}
+
+#[test]
+fn f1946_collapsed_and_full_menus_run_mixer_and_transport_and_reflect_the_state() {
+    for bar in [false, true] {
+        let mut ui = Harness::new();
+        ui.app.settings.current.show_menu_bar = bar;
+        ui.app.show_welcome = false;
+        ui.app.show_mixer = false;
+        let submenu = |ui: &mut Harness, name: &str| {
+            ui.idle();
+            if !bar {
+                ui.press(Key::F10);
+            }
+            let top = ui.idle();
+            ui.click(&top, name);
+            ui.idle()
+        };
+        let view = submenu(&mut ui, "View");
+        let mixer = format!(
+            "Show mixer  {}",
+            ui.app.settings.current.label(&ui.ctx, Shortcut::ShowMixer)
+        );
+        assert!(labeled(&view, "MIDI routes").is_some());
+        ui.click(&view, &mixer);
+        assert!(ui.app.show_mixer);
+        let transport = submenu(&mut ui, "Transport");
+        for (title, id) in [
+            ("Record", Shortcut::Record),
+            ("Loop", Shortcut::Loop),
+            ("Metronome", Shortcut::Metronome),
+        ] {
+            let label = format!("{title}  {}", ui.app.settings.current.label(&ui.ctx, id));
+            assert!(labeled(&transport, &label).is_some(), "{label}");
+        }
+        let click = format!(
+            "Metronome  {}",
+            ui.app.settings.current.label(&ui.ctx, Shortcut::Metronome)
+        );
+        ui.click(&transport, &click);
+        let manifest = |app: &Desktop| {
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["transport"]["metronomeOn"]
+                .as_bool()
+                .unwrap_or(false)
+        };
+        assert!(manifest(&ui.app));
+        let transport = submenu(&mut ui, "Transport");
+        assert_eq!(
+            labeled(&transport, &click).unwrap().1.toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        ui.press(Key::Escape);
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert!(!manifest(&ui.app));
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert!(manifest(&ui.app));
+    }
 }

@@ -518,7 +518,7 @@ impl Desktop {
         menu(
             ui,
             tr("Import audio…"),
-            "",
+            &self.settings.current.label(ctx, Shortcut::ImportAudio),
             self.workspace.is_some() && !self.show_welcome,
             Action::ImportAudio,
             actions,
@@ -552,7 +552,7 @@ impl Desktop {
         menu(
             ui,
             tr("Save version as…"),
-            "",
+            &self.settings.current.label(ctx, Shortcut::SaveVersion),
             self.workspace.is_some()
                 && !self.show_welcome
                 && self.settings.current.record_version_history,
@@ -562,7 +562,7 @@ impl Desktop {
         menu(
             ui,
             tr("Version history…"),
-            "",
+            &self.settings.current.label(ctx, Shortcut::History),
             self.path().is_some(),
             Action::History,
             actions,
@@ -1234,6 +1234,9 @@ impl Desktop {
                 workspace
                     .arrangement
                     .set_sections_visible(self.settings.current.arrangement_show_sections);
+                workspace.arrangement.show_overview =
+                    self.settings.current.arrangement_show_overview;
+                workspace.arrangement.clip_names = self.settings.current.arrangement_clip_names;
                 workspace.arrangement.grid_settings = self.settings.current.arrangement_grid;
                 workspace.arrangement.phrase_bars = self.settings.preview().phrase_bars;
                 workspace.arrangement.track_headers =
