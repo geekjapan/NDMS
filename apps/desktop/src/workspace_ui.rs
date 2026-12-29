@@ -1602,11 +1602,16 @@ impl Desktop {
         let edge = dock::Edge::Browser(side);
         let area = ctx.available_rect();
         let inspector_width = if self.show_inspector { 254.0 } else { 0.0 };
-        let width = edge.size(
-            ctx,
-            &mut self.settings.current.dock_sizes.browser,
-            (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
-        );
+        let folded = self.browser.folded();
+        let width = if folded {
+            crate::browser::FOLDED_WIDTH
+        } else {
+            edge.size(
+                ctx,
+                &mut self.settings.current.dock_sizes.browser,
+                (area.width() - inspector_width - 360.0).max(area.width().min(190.0)),
+            )
+        };
         let browser_panel = match side {
             dock::BrowserSide::Left => egui::SidePanel::left("sample-browser"),
             dock::BrowserSide::Right => egui::SidePanel::right("sample-browser"),
@@ -1654,15 +1659,17 @@ impl Desktop {
                     &content.response(),
                     "ui:browser",
                 );
-                edge.show(
-                    ui,
-                    area,
-                    width,
-                    self.settings
-                        .preview()
-                        .ui_language()
-                        .text("Reset browser width"),
-                );
+                if !folded {
+                    edge.show(
+                        ui,
+                        area,
+                        width,
+                        self.settings
+                            .preview()
+                            .ui_language()
+                            .text("Reset browser width"),
+                    );
+                }
                 commands
             })
             .inner;

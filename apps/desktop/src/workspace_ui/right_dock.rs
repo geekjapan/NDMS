@@ -221,6 +221,9 @@ impl Desktop {
                 | "ui:browser.collapse"
                 | "cmd:view.toggleBrowser" => {
                     self.browser_visible = true;
+                    if anchor == "ui:browser" {
+                        self.browser.set_folded(false, false);
+                    }
                     if anchor == "ui:browser.search" {
                         self.browser.reveal_manual_tab("ui:browser.tab.files");
                     }

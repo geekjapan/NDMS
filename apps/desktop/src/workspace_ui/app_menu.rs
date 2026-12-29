@@ -683,6 +683,7 @@ impl Desktop {
                     if !ws.editor.is_floating() {
                         let has_clip = if self.view == View::Session {
                             self.studio.selected_clip_slot(&ws.session).is_some()
+                self.browser.set_folded(false, true);
                         } else {
                             ws.arrangement.selection.is_some_and(|s| s.clip.is_some())
                         };
