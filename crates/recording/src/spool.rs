@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::preview::TakePreview;
 use crate::stream::{self, AudioWriter, wav_header};
-use crate::{CaptureStats, RecordingConfig, RecordingError};
+use crate::{CaptureStats, LoopClock, RecordingConfig, RecordingError};
 
 const AUDIO_BYTES: usize = 16;
 pub(crate) const MAX_TAKES: usize = 4096;
@@ -884,13 +884,23 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         });
     }
 
-    let passes = config.capture_passes();
-    let count = passes.pass_at(end - 1) + 1;
-    let largest_take = (end - begin).min(passes.capacity(0)).max(
-        end.saturating_sub(passes.capture_start(1).unwrap_or(end))
-            .min(passes.capacity(1)),
-    );
-    if count > MAX_TAKES as u64
+    // Audio laps keep the frames that they started with. The transport's follow every edit.
+    let clock = if config.project_loop.is_some() && config.audio.is_empty() {
+        let changes = events.iter().filter_map(|event| match event {
+            Event::ProjectTempo(change) => Some(change),
+            _ => None,
+        });
+        LoopClock::from_journal(&config, changes)?
+    } else {
+        LoopClock::new(config.capture_passes(), config.sample_rate)
+    };
+    let laps = clock.laps(end)?;
+    let largest_take = laps
+        .iter()
+        .map(|lap| lap.end - lap.start)
+        .max()
+        .unwrap_or(0);
+    if laps.is_empty()
         || config
             .audio
             .iter()
@@ -906,13 +916,10 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         assets
     };
 
-    let mut takes = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let capture_start = passes
-            .capture_start(index)
-            .ok_or(RecordingError::TakeSize)?;
-        let frame_count = (end - capture_start).min(passes.capacity(index));
-        let range = capture_start..capture_start + frame_count;
+    let mut takes = Vec::with_capacity(laps.len());
+    for (range, index) in laps.into_iter().zip(0..) {
+        let capture_start = range.start;
+        let frame_count = range.end - range.start;
         let mut takes_audio = Vec::with_capacity(config.audio.len());
         for (route_index, route) in config.audio.iter().enumerate() {
             let (path, missing_frames) = if streaming {
@@ -934,7 +941,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             });
         }
         takes.push(Take {
-            start_frame: passes.arrangement_start(index),
+            start_frame: clock.lap_position(index).ok_or(RecordingError::TakeSize)?,
             frame_count,
             audio: takes_audio,
             capture_start,

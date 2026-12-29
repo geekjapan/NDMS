@@ -13,7 +13,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::preview::TakePreview;
 use crate::spool::{AudioFrame, Event, LockedJournal, Spool, Stop, write_parameter_checkpoint};
-use crate::{CaptureStats, ProjectLoop, Recording, RecordingConfig, RecordingError};
+use crate::{CaptureStats, LoopClock, ProjectLoop, Recording, RecordingConfig, RecordingError};
 
 const STOPPED: u64 = 1 << 63;
 
@@ -29,7 +29,12 @@ pub struct RecordingSpan {
 
 struct RollingBounds {
     begin: u64,
-    midi_passes: Option<crate::passes::Passes>,
+    midi_laps: Option<LoopClock>,
+}
+
+fn configured_laps(config: &RecordingConfig) -> Option<LoopClock> {
+    (config.loop_frames.is_some() && !config.midi.is_empty())
+        .then(|| LoopClock::new(config.midi_passes(), config.sample_rate))
 }
 
 type ResolveSpan = dyn Fn() -> Option<Result<RecordingSpan, RecordingError>> + Send;
@@ -410,7 +415,7 @@ impl SessionInput {
 }
 
 pub struct Recorder {
-    midi_passes: Option<crate::passes::Passes>,
+    midi_laps: Option<LoopClock>,
     preview_modes: std::collections::BTreeMap<u64, bool>,
     control_events: Producer<Event>,
     directory: PathBuf,
@@ -440,11 +445,7 @@ impl Recorder {
 
     /// A stable playback snapshot. A missed UI poll leaves the current schedule playing.
     pub fn midi_replay(&self, now: u64) -> Option<crate::MidiReplay> {
-        let passes = self
-            .shared
-            .rolling
-            .get()
-            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        let laps = self.midi_laps()?;
         let previews = self.previews.as_ref()?.try_lock().ok()?;
         let lanes: Vec<_> = previews
             .iter()
@@ -456,10 +457,10 @@ impl Recorder {
             .iter()
             .flat_map(TakePreview::notes)
             .any(|n| n.start <= now && n.end.is_none_or(|end| end > now));
-        let last = passes.pass_at(if held { now } else { latest });
+        let last = laps.lap_at(if held { now } else { latest });
         Some(crate::MidiReplay {
             lanes,
-            passes,
+            laps: laps.clone(),
             last,
             latest,
             replace: self.preview_replace_start(&previews, now),
@@ -468,16 +469,12 @@ impl Recorder {
 
     /// A Replace pass only supersedes earlier passes once a key goes down on any armed lane.
     pub fn preview_replace_start(&self, previews: &[TakePreview], now: u64) -> Option<u64> {
-        let passes = self
-            .shared
-            .rolling
-            .get()
-            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        let laps = self.midi_laps()?;
         previews
             .iter()
             .flat_map(TakePreview::notes)
             .filter(|note| note.start <= now)
-            .filter_map(|note| passes.capture_start(passes.pass_at(note.start)))
+            .filter_map(|note| laps.lap_start(laps.lap_at(note.start)))
             .filter(|&frame| {
                 frame > self.shared.bounds().start
                     && self
@@ -508,26 +505,52 @@ impl Recorder {
         position: u64,
         replace: bool,
     ) -> Result<(), RecordingError> {
-        let passes = self
-            .shared
-            .rolling
-            .get()
-            .map_or(self.midi_passes, |rolling| rolling.midi_passes);
-        let Some(passes) = passes else {
+        let Some(laps) = self.midi_laps() else {
             return Ok(());
         };
         let begin = self.shared.bounds().start;
         let frame = if position < begin {
             begin
         } else {
-            passes
-                .capture_start(passes.pass_at(position).saturating_add(1))
+            laps.lap_start(laps.lap_at(position).saturating_add(1))
                 .ok_or(RecordingError::TakeSize)?
         };
+        self.queue_loop_mode(frame, replace)
+    }
+
+    fn queue_loop_mode(&mut self, frame: u64, replace: bool) -> Result<(), RecordingError> {
         self.control_events
             .push(Event::LoopMode { frame, replace })
             .map_err(|_| RecordingError::Worker)?;
         self.preview_modes.insert(frame, replace);
+        Ok(())
+    }
+
+    fn midi_laps(&self) -> Option<&LoopClock> {
+        (self.midi_laps.as_ref()).or_else(|| self.shared.rolling.get()?.midi_laps.as_ref())
+    }
+
+    /// Wrap the recorded notes at the loop end of an edited project tempo. A mode that waits for
+    /// the next lap waits for its new start.
+    pub fn follow_loop(&mut self, change: &crate::ProjectTempo) -> Result<(), RecordingError> {
+        let Some(mut laps) = self.midi_laps().cloned() else {
+            return Ok(());
+        };
+        laps.edit(change)?;
+        let waiting = self
+            .preview_modes
+            .split_off(&change.frame.saturating_add(1));
+        let next = [
+            Some(change.frame).filter(|&frame| laps.lap_start(laps.lap_at(frame)) == Some(frame)),
+            laps.lap_start(laps.lap_at(change.frame).saturating_add(1)),
+        ];
+        self.midi_laps = Some(laps);
+        if let (Some(replace), Some(frame)) = (
+            waiting.into_values().next_back(),
+            next.into_iter().flatten().next(),
+        ) {
+            self.queue_loop_mode(frame, replace)?;
+        }
         Ok(())
     }
 
@@ -747,10 +770,7 @@ fn open_with_span(
             enabled: config.session_slots,
         },
     };
-    let midi_passes = config
-        .loop_frames
-        .filter(|_| !config.midi.is_empty())
-        .map(|_| config.midi_passes());
+    let midi_laps = configured_laps(&config);
     let replace = config
         .midi
         .iter()
@@ -804,10 +824,7 @@ fn open_with_span(
                             writer_state.end.store(end, Ordering::Release);
                             let _ = writer_state.rolling.set(RollingBounds {
                                 begin: config.begin(),
-                                midi_passes: config
-                                    .loop_frames
-                                    .filter(|_| !config.midi.is_empty())
-                                    .map(|_| config.midi_passes()),
+                                midi_laps: configured_laps(&config),
                             });
                             resolve = None;
                         } else if stopped {
@@ -859,7 +876,7 @@ fn open_with_span(
             source,
         })?;
     let recorder = Recorder {
-        midi_passes,
+        midi_laps,
         preview_modes: [(0, replace)].into(),
         control_events,
         directory,

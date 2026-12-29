@@ -244,6 +244,7 @@ impl Capture {
             bpm,
             previous: first.previous,
             held: last.held,
+            region: None,
         };
         if self.tempo.slot.is_some() {
             self.write_slot_tempo(change);
