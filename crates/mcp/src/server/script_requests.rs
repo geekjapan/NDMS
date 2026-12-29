@@ -203,6 +203,7 @@ impl McpServer {
         let downloads = matches!(action, HostAction::Downloads(_));
         let (reply, mut receiver) = oneshot::channel();
         let request = HostRequest {
+            analysis: Default::default(),
             rpc_id: Value::Null,
             tool,
             action,

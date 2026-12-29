@@ -599,6 +599,7 @@ impl HostPublications {
 }
 
 pub struct HostRequest {
+    pub(crate) analysis: crate::server::AnalysisStart,
     pub(crate) rpc_id: Value,
     pub(crate) tool: &'static str,
     pub(crate) action: HostAction,

@@ -142,6 +142,10 @@ impl AnalysisPanel {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
         };
+        if !request.begin_audio_analysis() {
+            request.finish(Err(HostRequestError::Disconnected), stamp);
+            return;
+        }
         let folder = assets.folder.clone();
         self.start(ctx, Task::Convert, move |job| {
             let outcome = analyze_clip(source, kind, &folder, job);
