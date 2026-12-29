@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Expected numbers were printed by the engine built from Nota ea4778c2 for the same C ABI calls.
 
-use std::{f64::consts::TAU, ptr::null_mut};
+use std::{
+    f64::consts::TAU,
+    ptr::{null, null_mut},
+};
 
 use super::arrangement::{nota_clip_resize_audio, nota_clip_trim};
 use super::media::nota_clip_set_source_region;
@@ -12,6 +15,7 @@ use super::warp::{
     nota_clip_get_warp_markers, nota_clip_set_warp, nota_clip_set_warp_markers,
     nota_clip_set_warp_trim,
 };
+use crate::freeze::nota_track_paste_audio_frames;
 use crate::sections::nota_arrangement_insert_time;
 use crate::session::media::nota_session_add_audio_file;
 use crate::session::nota_session_slot_length;
@@ -124,6 +128,28 @@ fn authored_markers_return_with_the_region_they_were_placed_on() {
     rig.switch_warp(0, true);
     clips_near(&rig.clips(), &[[0.25, 6.0, 0.0, 578_099.0]]);
     rig.markers_near(0, &authored);
+}
+
+#[test]
+fn audio_pasted_over_an_unwarped_clip_leaves_its_markers_to_the_whole_region() {
+    let rig = pulse_clip();
+    rig.switch_warp(0, true);
+    rig.switch_warp(0, false);
+    let pcm = [[0.25_f32; 2]; 4_800];
+    let added = unsafe {
+        nota_track_paste_audio_frames(
+            rig.engine,
+            rig.track,
+            pcm.as_ptr().cast(),
+            pcm.len() as i64,
+            2.0,
+            null(),
+        )
+    };
+    assert_eq!(added, 2);
+    // The clip before it and the clip after it each play a part of what the markers were set on.
+    rig.markers_near(0, &[]);
+    rig.markers_near(1, &[]);
 }
 
 #[test]
