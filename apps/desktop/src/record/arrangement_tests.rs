@@ -385,6 +385,15 @@ fn verify_loop_replay(expressive: bool) {
         assert!(!session.can_undo());
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &recorded);
+        let saved = tmp.path().join("overdub.nota");
+        assert!(app.save_to(&ctx, &saved, false));
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        assert_eq!(&reopened.manifest()["tracks"][0]["midiClips"][0], clip);
+        let replayed = render(&reopened);
+        assert!(
+            replayed == reference,
+            "reopening changed the recorded performance"
+        );
     }
 }
 
