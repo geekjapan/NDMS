@@ -66,6 +66,8 @@ pub use routing_activity::{
     RoutingActivityRequest, RoutingEndpointSerials,
 };
 mod session_playback;
+mod track_map;
+pub use track_map::TrackMap;
 mod stereo_measure;
 pub use stereo_measure::{StereoMaster, StereoMeasure, StereoMeasureGate, StereoReadback};
 mod streaming;
