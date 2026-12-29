@@ -996,7 +996,7 @@ fn device_controls(
         .take(MAX_TRACKS)
         .enumerate()
         .filter_map(|(track_index, row)| {
-            if matches!(row["type"].as_i64(), Some(2 | 3)) {
+            if row["type"] == 2 {
                 return None;
             }
             let track = session.track_id(track_index)?;

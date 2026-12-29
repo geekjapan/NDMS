@@ -81,6 +81,23 @@ impl DeviceEditor {
         })
     }
 
+    pub(crate) fn select_remote_device(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        device: ndms_session::DeviceId,
+    ) -> bool {
+        let Some(index) = session.track_index(track) else {
+            return false;
+        };
+        let row = &session.document().manifest()["tracks"][index];
+        if super::find_card(session, track, row, device).is_none() {
+            return false;
+        }
+        self.select_palette_device(session.stamp(), track, device);
+        true
+    }
+
     pub(crate) fn hardware_focus_name(
         &self,
         session: &ProjectSession,
