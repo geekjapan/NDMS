@@ -194,13 +194,13 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>, midi: bool) {
             }
         }
     });
-    if midi {
-        ui.label(format!(
-            "Glide {:.0} ms · Bend ±{:.0} st",
-            2000.0 * panel.value(GLIDE).powi(2),
-            (24.0 * panel.value(BEND)).round(),
-        ));
-    }
+    panel.dials(
+        ui,
+        &[
+            Dial::new(GLIDE, "Glide").enabled(midi),
+            Dial::new(BEND, "Bend").enabled(midi),
+        ],
+    );
 }
 
 fn wave_controls(ui: &mut Ui, panel: &mut Panel<'_>, shape: usize) {

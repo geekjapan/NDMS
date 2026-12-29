@@ -264,6 +264,103 @@ fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
 }
 
 #[test]
+fn auto_shift_shows_controls_for_the_selected_view() {
+    let ctx = editor::test_context();
+    let mut song = session(10);
+    let labels = |song: &ProjectSession, expected: &[&str], next: &str| {
+        let output = frame(&ctx, song, vec![]).0;
+        for label in expected {
+            editor::text_position(&output.shapes, label);
+        }
+        let at = editor::text_position(&output.shapes, next);
+        frame(
+            &ctx,
+            song,
+            click(at, PointerButton::Primary, Modifiers::NONE),
+        )
+        .1
+    };
+    assert!(
+        labels(
+            &song,
+            &["Amount", "Speed", "Human", "Shift", "Formant"],
+            "Scale"
+        )
+        .is_empty()
+    );
+    let compact = labels(&song, &["Fine", "Range", "Dry/Wet"], "Compact");
+    song.apply(song.stamp(), &compact).unwrap();
+    labels(&song, &["Amount", "Speed", "Human", "Dry/Wet"], "Compact");
+}
+
+#[test]
+fn auto_shift_and_shifter_midi_dials_use_their_own_glide_and_bend_scales() {
+    for (kind, glide, expected, bend, amount) in [
+        (10, "320 ms", 64f64.ln() / 160f64.ln(), "3.5 st", 3.5 / 6.),
+        (30, "0.5 s", 0.5, "17 st", 17. / 24.),
+    ] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        let find = |song: &ProjectSession, text| {
+            editor::text_position(&frame(&ctx, song, vec![]).0.shapes, text)
+        };
+        let midi = find(&song, "MIDI");
+        frame(
+            &ctx,
+            &song,
+            click(midi, PointerButton::Primary, Modifiers::NONE),
+        );
+        if kind == 30 {
+            let control = find(&song, "MIDI control");
+            let edits = frame(
+                &ctx,
+                &song,
+                click(control, PointerButton::Primary, Modifiers::NONE),
+            )
+            .1;
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+        let initial = song.document().manifest().clone();
+        let at = find(&song, "Glide") + egui::vec2(0., 24.);
+        frame(
+            &ctx,
+            &song,
+            click(at, PointerButton::Primary, Modifiers::ALT),
+        );
+        let first = if kind == 10 { 33 } else { 34 };
+        for (input, target, raw, end) in [
+            (glide, first, expected, egui::Key::Tab),
+            (bend, first + 1, amount, egui::Key::Enter),
+        ] {
+            frame(&ctx, &song, vec![]);
+            assert!(ctx.wants_keyboard_input(), "{kind} {input}");
+            frame(&ctx, &song, vec![Event::Text(input.into())]);
+            let edits = frame(&ctx, &song, key(end, Modifiers::NONE)).1;
+            assert!(
+                matches!(&edits[..], [Command::SetDeviceParameter {index, value, ..}]
+                if *index == target && (*value - raw).abs() < 1e-6),
+                "{kind} {input} {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+        }
+        song.undo(song.stamp()).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), initial);
+        song.redo(song.stamp()).unwrap();
+        song.redo(song.stamp()).unwrap();
+        let reopened = reopen(&song);
+        let tab = find(&reopened, "MIDI");
+        frame(
+            &ctx,
+            &reopened,
+            click(tab, PointerButton::Primary, Modifiers::NONE),
+        );
+        find(&reopened, bend);
+        find(&reopened, if kind == 10 { "320.0 ms" } else { "500.00 ms" });
+    }
+}
+
+#[test]
 fn shifter_lfo_types_duty_phase_and_switches_rate_and_amount_with_mode() {
     let ctx = editor::test_context();
     let mut song = session(30);

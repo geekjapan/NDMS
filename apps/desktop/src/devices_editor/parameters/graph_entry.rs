@@ -34,6 +34,17 @@ pub(in crate::devices_editor) fn option_clicked(ui: &Ui, response: &Response) ->
         })
 }
 
+pub(super) fn select_all(ui: &Ui, field: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::default(),
+            egui::text::CCursor::new(text.chars().count()),
+        )));
+    state.store(ui.ctx(), field);
+}
+
 fn anchor(center: Pos2, visible: Rect) -> Option<Rect> {
     if visible.width() < 48.0 || visible.height() < 19.0 {
         return None;
@@ -107,14 +118,7 @@ pub(in crate::devices_editor) fn show(
         let initial = &description.initial;
         let mut draft = draft.unwrap_or_else(|| initial.clone());
         if starting {
-            let mut state = egui::text_edit::TextEditState::default();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(draft.chars().count()),
-                )));
-            state.store(ui.ctx(), field);
+            select_all(ui, field, &draft);
             ui.memory_mut(|memory| {
                 memory.request_focus(field);
                 memory.move_focus(egui::FocusDirection::None);

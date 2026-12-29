@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Align2, ComboBox, FontId, Rect, Stroke, Ui};
 
-use super::{Panel, tabs_with_default};
+use super::{Panel, physical::Dial, tabs_with_default};
 use crate::theme::{AMBER, AMBER_WELL, GRID, INK, MUTED, SOLO};
 
 pub(super) const NOTES: [&str; 12] = [
@@ -13,7 +13,16 @@ pub(super) const NOTES: [&str; 12] = [
 
 const KEY: usize = 0;
 const SCALE: usize = 1;
+const AMOUNT: usize = 2;
+const SPEED: usize = 3;
+const SHIFT: usize = 4;
+const MIX: usize = 5;
+const RANGE: usize = 6;
+const PRESERVE: usize = 7;
 const SOURCE: usize = 8;
+const HUMAN: usize = 10;
+const FINE: usize = 11;
+const FORMANT: usize = 12;
 const LOW: usize = 13;
 const HIGH: usize = 14;
 const CUSTOM: usize = 17;
@@ -131,11 +140,16 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         1 => {
             scale_controls(ui, panel, key, mask);
             histogram(ui, panel, key, mask);
+            panel.dials(ui, &[Dial::new(FINE, "Fine"), Dial::new(RANGE, "Range")]);
         }
         2 => {
             midi_controls(ui, panel);
             let target_mask = scope_value(panel.scope, 26).map_or(mask, |value| value as u16);
             trace(ui, panel, target_mask, true);
+            panel.dials(
+                ui,
+                &[Dial::new(GLIDE, "Glide"), Dial::new(BEND_RANGE, "Bend")],
+            );
         }
         _ => {
             let active_mask = scope_value(panel.scope, 26).map_or(mask, |value| value as u16);
@@ -145,7 +159,28 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             } else {
                 scale_controls(ui, panel, key, mask);
             }
+            let dials = [
+                Dial::new(AMOUNT, "Amount"),
+                Dial::new(SPEED, "Speed"),
+                Dial::new(HUMAN, "Human"),
+                Dial::new(MIX, "Dry/Wet"),
+            ];
+            panel.dials(ui, if compact { &dials } else { &dials[..3] });
         }
+    }
+    if !compact {
+        let mut preserve = panel.value(PRESERVE) >= 0.5;
+        if ui.checkbox(&mut preserve, "Preserve formants").changed() {
+            panel.set(PRESERVE, f64::from(preserve));
+        }
+        panel.dials(
+            ui,
+            &[
+                Dial::new(SHIFT, "Shift"),
+                Dial::new(MIX, "Dry/Wet"),
+                Dial::new(FORMANT, "Formant"),
+            ],
+        );
     }
 }
 
@@ -327,11 +362,6 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
         }
     });
-    ui.label(format!(
-        "Glide {:.0} ms · Bend ±{:.1} st",
-        5.0 * 160.0_f64.powf(panel.value(GLIDE)),
-        6.0 * panel.value(BEND_RANGE),
-    ));
 }
 
 fn histogram(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {

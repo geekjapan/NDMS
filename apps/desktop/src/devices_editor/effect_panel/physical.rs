@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Typed controls for Nota's Crush and Shifter cards at ea4778c2.
+// Typed controls for Nota's Crush, Auto Shift and Shifter cards at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Pos2, Sense, Shape, Stroke, Ui};
@@ -94,29 +94,22 @@ impl Panel<'_> {
             .filter(|d| d.enabled)
             .map(|d| d.index)
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            let numbers = Numbers::new(ui, Some(self.stamp), order);
-            let width = ui.max_rect().width();
-            let columns = ((width + ui.spacing().item_spacing.x) / 98.)
-                .floor()
-                .clamp(1., dials.len() as f32);
-            let cell = ((width + ui.spacing().item_spacing.x) / columns
-                - ui.spacing().item_spacing.x)
-                .min(106.);
-            for dial in dials {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(cell, 0.0),
-                    egui::Layout::top_down(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_width(cell);
+        let numbers = Numbers::new(ui, Some(self.stamp), order);
+        let columns = ((ui.available_width() + ui.spacing().item_spacing.x) / 98.)
+            .floor()
+            .clamp(1., dials.len() as f32) as usize;
+        for row in dials.chunks(columns) {
+            ui.columns(columns, |cells| {
+                for (cell, dial) in cells.iter_mut().zip(row) {
+                    cell.vertical_centered(|ui| {
                         if !dial.enabled {
                             ui.disable();
                         }
                         self.dial(ui, &controls, &numbers, dial);
-                    },
-                );
-            }
-        });
+                    });
+                }
+            });
+        }
     }
 
     fn dial(&mut self, ui: &mut Ui, controls: &Controls, numbers: &Numbers, dial: &Dial) {

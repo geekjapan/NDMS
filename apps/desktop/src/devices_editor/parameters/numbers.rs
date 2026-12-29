@@ -83,6 +83,11 @@ impl Numbers {
                 }
                 let mut value = ui.data(|d| d.get_temp::<f64>(preview)).unwrap_or(original);
                 let initial = quantity.format(original);
+                // A knob or menu can give the field focus after DragValue has already drawn.
+                if ui.memory(|m| m.has_focus(id)) && ui.data(|d| d.get_temp::<String>(id).is_none())
+                {
+                    graph_entry::select_all(ui, id, &initial);
+                }
                 let response = ui.add(
                     egui::DragValue::new(&mut value)
                         .range(0.0..=1.0)
