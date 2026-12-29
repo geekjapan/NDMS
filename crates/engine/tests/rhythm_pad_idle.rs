@@ -34,7 +34,7 @@ fn eq_snare_sleeps_after_both_hangovers_and_wakes_for_another_hit() {
     let readback = renderer.observe_instruments().unwrap().unwrap();
     let actions = readback.instrument_actions(0).unwrap();
     let mut audio = [[0.0; 2]; BLOCK];
-    for _ in 0..2 {
+    for hit in 0..2 {
         assert!(!renderer.has_live_preview());
         assert!(actions.enqueue(8, 1, 0.9));
         let mut blocks = 0;
@@ -52,6 +52,9 @@ fn eq_snare_sleeps_after_both_hangovers_and_wakes_for_another_hit() {
             !renderer.has_live_preview(),
             "EQ still rendering after {blocks} blocks, last audible at {last_loud}"
         );
+        if hit == 0 {
+            assert_eq!((last_loud, blocks), (56, 313));
+        }
         assert!((blocks - last_loud) * BLOCK > 2 * 16_384);
         assert_eq!(renderer.position(), 0);
     }
