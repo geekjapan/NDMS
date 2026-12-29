@@ -645,8 +645,8 @@ impl Clip {
                     end,
                     chase,
                 };
-                let source = if session {
-                    CurveSource::Session
+                let source = if session || controller.channel != 0 || dest.role != 0 {
+                    CurveSource::OtherClip
                 } else {
                     CurveSource::Arrangement
                 };
@@ -684,7 +684,7 @@ impl Clip {
 enum CurveSource {
     Track,
     Arrangement,
-    Session,
+    OtherClip,
 }
 
 struct CurveWindow<'a, 'window, 'events> {
@@ -775,7 +775,8 @@ impl CurveWindow<'_, '_, '_> {
             if frame >= end {
                 break;
             }
-            if !entry || frame != start {
+            // The recorded point is a separate event even when chased at this sample.
+            if source == CurveSource::Arrangement || !entry || frame != start {
                 put(frame, point.value)?;
             }
         }
