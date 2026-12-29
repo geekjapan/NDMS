@@ -217,7 +217,7 @@ fn curve_drag_targets_the_decay_bend_and_scope_draws_a_sustain_dot() {
 }
 
 #[test]
-fn bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
+fn volt_bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
     use ndms_engine::{LiveMidiEvent, Renderer};
     use ndms_midi::{MidiEvent, MidiEventKind};
 
@@ -225,6 +225,7 @@ fn bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
         assert!((actual - expected).abs() < 0.03, "{actual} != {expected}");
     };
     for (kind, max_attack, minimum_decay, [first, second]) in [
+        (6, 2.0_f64, 0.002_f64, ["", "f"]),
         (7, 2.0_f64, 0.002_f64, ["", "f"]),
         (13, 10.0, 0.004, ["f", "a"]),
     ] {
@@ -245,7 +246,7 @@ fn bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
                     value,
                 });
             }
-            if kind == 7 {
+            if kind != 13 {
                 commands.push(Command::SetDeviceParameter {
                     device,
                     index: parameter_index(kind, &format!("{prefix}release")),
@@ -286,19 +287,23 @@ fn bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
         let idle = draw();
         assert!(circles(&idle, 3.2).is_empty());
         let handles = circles(&idle, 3.5);
-        let attacks = [handles[0], handles[if kind == 7 { 3 } else { 2 }]];
-        let decays = [handles[1], handles[if kind == 7 { 4 } else { 3 }]];
-        let releases = if kind == 7 {
+        let attacks = [handles[0], handles[if kind != 13 { 3 } else { 2 }]];
+        let decays = [handles[1], handles[if kind != 13 { 4 } else { 3 }]];
+        let releases = if kind != 13 {
             [handles[2], handles[5]]
         } else {
             circles(&idle, 2.0).try_into().unwrap()
         };
         // The common time scale clamps these contours' span to 50 ms.
         assert!(0.040 + minimum_decay + 0.004 < 0.050);
-        let plot_width = 448.0;
+        let (plot_width, origins) = if kind == 6 {
+            (212.0, [16.0, 252.0])
+        } else {
+            (448.0, [16.0; 2])
+        };
         let pixels_per_second = plot_width * 0.82 / 0.050;
-        for (attack_node, time) in attacks.into_iter().zip([0.020, 0.040]) {
-            near(attack_node.x, 16.0 + time * pixels_per_second);
+        for ((attack_node, time), x) in attacks.into_iter().zip([0.020, 0.040]).zip(origins) {
+            near(attack_node.x, x + time * pixels_per_second);
         }
 
         queue(
@@ -315,9 +320,14 @@ fn bass_and_monolith_draw_live_voice_positions_from_synthesized_audio() {
             assert!(output.iter().flatten().any(|sample| sample.abs() > 1e-6));
             let dots = circles(&draw(), 3.2);
             assert_eq!(dots.len(), 2);
-            for ((dot, peak), time) in dots.into_iter().zip(attacks).zip([0.020, 0.040]) {
+            for (((dot, peak), time), x) in dots
+                .into_iter()
+                .zip(attacks)
+                .zip([0.020, 0.040])
+                .zip(origins)
+            {
                 let progress = (0.004 * block as f32) / time;
-                near(dot.x, 16.0 + time * pixels_per_second * progress);
+                near(dot.x, x + time * pixels_per_second * progress);
                 near(dot.y, peak.y + 68.0 * (1.0 - progress).powf(3.4));
             }
         }
