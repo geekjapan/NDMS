@@ -2265,3 +2265,34 @@ fn f1880_empty_device_palette_suggests_chain_effects_after_recent_items() {
     assert!(ui.app.palette.is_none());
     assert!(ui.app.palette_return_focus.is_none());
 }
+
+#[test]
+fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrolling() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.frame(raw(ROOT, true, vec![Event::Text(">settings audio".into())]));
+    ui.idle(ROOT);
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    assert!(ui.app.settings.is_open());
+    ui.frame(raw(ROOT, true, palette_chord()));
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    let pages = ui
+        .root
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(text)
+                if text.galley.text().starts_with("Settings: ")
+                    && text.galley.text().ends_with("   ·   Settings")
+                    && s.clip_rect.contains_rect(text.visual_bounding_rect()) =>
+            {
+                Some(text.galley.text())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), 4, "{pages:?}");
+}

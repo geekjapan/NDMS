@@ -21,12 +21,15 @@ pub(crate) fn modal(ctx: &Context) -> egui::Modal {
 }
 
 pub(crate) fn field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+    let padding = if ui.available_width() >= 410.0 { 10 } else { 6 };
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
         .stroke(ui.visuals().selection.stroke)
         .corner_radius(ui.visuals().widgets.inactive.corner_radius)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| super::text_edit(ui, edit.frame(false)))
+        .inner_margin(egui::Margin::symmetric(10, padding))
+        .show(ui, |ui| {
+            super::text_edit(ui, edit.frame(false).margin(egui::Margin::ZERO))
+        })
         .inner
 }
 
@@ -60,9 +63,12 @@ pub(crate) fn results(ui: &mut Ui) -> egui::ScrollArea {
         widget.corner_radius = egui::CornerRadius::same(radius(RadiusStep::Group, 3));
     }
     let bottom = ui.ctx().content_rect().bottom() - 12.0;
+    // An anchored Area remembers the previous result height, even after an
+    // empty query. Allow the list to grow again, then shrink to its content.
+    let height = (bottom - ui.next_widget_position().y).clamp(32.0, 404.0);
     egui::ScrollArea::vertical()
-        .min_scrolled_height(32.0)
-        .max_height((bottom - ui.next_widget_position().y).clamp(32.0, 404.0))
+        .min_scrolled_height(height)
+        .max_height(height)
 }
 
 pub(crate) fn selection_edge(ui: &Ui, rect: egui::Rect) {
