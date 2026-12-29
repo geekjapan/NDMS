@@ -1176,8 +1176,9 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
+                // PreviewPlayer.cs:1055.
                 egui::Shape::Rect(well)
-                    if well.fill == theme::WELL && well.rect.height() == 46. =>
+                    if well.fill == theme::role("BgSunken") && well.rect.height() == 46. =>
                 {
                     Some(well.rect)
                 }

@@ -602,7 +602,7 @@ impl Player {
             ui.label(theme::secondary(&sample.metadata));
         }
         if let Some(error) = &self.error {
-            ui.label(theme::secondary(error).color(theme::WARNING));
+            ui.label(theme::secondary(error).color(theme::role("Warning")));
         }
         dirty
     }
@@ -633,7 +633,8 @@ pub(super) fn waveform(
 ) -> Option<f64> {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, theme::WELL);
+    // PreviewPlayer.cs:1055-1135.
+    painter.rect_filled(rect, 4.0, theme::role("BgSunken"));
     let plot = rect.shrink2(vec2(4.0, 3.0));
     if !plot.is_positive() {
         return None;
@@ -650,7 +651,7 @@ pub(super) fn waveform(
             painter.hline(
                 plot.left()..=cursor,
                 plot.bottom(),
-                Stroke::new(1.5, theme::AMBER),
+                Stroke::new(1.5, theme::role("Accent")),
             );
         }
     } else {
@@ -663,9 +664,20 @@ pub(super) fn waveform(
             .iter()
             .find(|level| level.peaks.len() <= limit)?;
         let channel_height = plot.height() / f32::from(sample.channels);
+        let played = theme::role("Accent");
+        let ahead = theme::role("TextSecondary");
+        let rest = theme::role(if position.is_some() {
+            "TextMuted"
+        } else {
+            "TextFaint"
+        });
         for channel in 0..usize::from(sample.channels) {
             let middle = plot.top() + channel_height * (channel as f32 + 0.5);
-            painter.hline(plot.x_range(), middle, Stroke::new(0.5, theme::LINE));
+            painter.hline(
+                plot.x_range(),
+                middle,
+                Stroke::new(0.5, theme::role("GridBeat")),
+            );
             for (index, peak) in level.peaks.iter().enumerate() {
                 let start = level.frames_per_peak * index as u64;
                 let end = (start + level.frames_per_peak).min(sample.waveform.frame_count);
@@ -674,15 +686,11 @@ pub(super) fn waveform(
                 };
                 let center = (x(start) + x(end)) * 0.5;
                 let ink = if position.is_some() && center <= cursor {
-                    if channel == 0 {
-                        theme::AMBER
-                    } else {
-                        theme::SOLO
-                    }
+                    played
                 } else if hover.is_some_and(|x| center <= x) {
-                    theme::INK
+                    ahead
                 } else {
-                    theme::SUBTLE
+                    rest
                 };
                 let top = middle - peak.max[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
                 let bottom = middle - peak.min[channel].clamp(-1.0, 1.0) * channel_height * 0.5;
@@ -712,7 +720,11 @@ pub(super) fn waveform(
         }
     }
     if let Some(x) = hover {
-        painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::MUTED));
+        painter.vline(
+            x,
+            plot.y_range(),
+            Stroke::new(1.0, theme::role("TextTertiary")),
+        );
         response
             .clone()
             .on_hover_text(clock(sample.duration() * fraction(x)));
@@ -936,7 +948,8 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect) if rect.fill == theme::WELL => {
+                // PreviewPlayer.cs:1055.
+                Shape::Rect(rect) if rect.fill == theme::role("BgSunken") => {
                     Some(rect.rect.shrink2(vec2(4., 3.)))
                 }
                 _ => None,
@@ -1038,7 +1051,8 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect) if rect.fill == theme::WELL => Some(rect.rect),
+                // PreviewPlayer.cs:1055.
+                Shape::Rect(rect) if rect.fill == theme::role("BgSunken") => Some(rect.rect),
                 _ => None,
             })
             .expect("sample well");
@@ -1048,9 +1062,10 @@ mod tests {
             Shape::LineSegment { points, stroke }
             if *points == [pos2(cursor_x, plot.top()), pos2(cursor_x, plot.bottom())]
                 && stroke.color == ctx.style().visuals.strong_text_color())));
+        // PreviewPlayer.cs:1120.
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             Shape::LineSegment { points, stroke }
-            if points[0].y < points[1].y && stroke.color == theme::AMBER)));
+            if points[0].y < points[1].y && stroke.color == theme::role("Accent"))));
         let point = pos2(plot.left() + plot.width() * 0.75, plot.center().y);
         let click = |pressed| Event::PointerButton {
             pos: point,
@@ -1417,7 +1432,8 @@ mod tests {
             );
         }
         let progress = draw(Some(0.5), vec![]).0;
-        assert!(progress.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment{ points,stroke } if stroke.color == theme::AMBER && (points[1].x - 140.).abs()<0.1)));
+        // PreviewPlayer.cs:1098.
+        assert!(progress.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment{ points,stroke } if stroke.color == theme::role("Accent") && (points[1].x - 140.).abs()<0.1)));
         let click = |pressed| Event::PointerButton {
             pos: pos2(140., 25.),
             button: PointerButton::Primary,
