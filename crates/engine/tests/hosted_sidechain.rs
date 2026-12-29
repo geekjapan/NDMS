@@ -272,3 +272,49 @@ fn stale_routes_bypass_and_delayed_dry_mix_do_not_disturb_the_main_input() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires self-built VST key fixtures and worker"]
+fn reciprocal_keys_read_the_previous_callback_without_delaying_the_main_bus() {
+    for (format, variable, sign, latency) in [
+        (BinaryFormat::Vst2, "NDMS_TEST_VST2_KEY", 1., 64),
+        (BinaryFormat::Vst3, "NDMS_TEST_VST3_KEY", -1., 80),
+    ] {
+        let (worker, id, approval) = fixture(format, variable);
+        let temp = tempfile::tempdir().unwrap();
+        let doc = project(temp.path(), id);
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][1]["devices"] = json!([{
+            "builtinKind":-1, "pluginId":id, "sidechainSource":0, "sidechainTapPre":true
+        }]);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let inserts = (0..2)
+            .map(|track| {
+                let host = PluginHost::open_binary(&worker, id, &approval, RATE, TIMEOUT).unwrap();
+                PreparedOfflineHostedInsert::new(HostedNode::Track(track), 0, host).unwrap()
+            })
+            .collect();
+        let mut graph = HostedOfflineRenderer::prepare(&doc, RATE, inserts).unwrap();
+        assert_eq!(graph.prepare_track_capture(0).unwrap(), latency);
+        let mut tap = [[0.; 2]; FRAMES];
+        for block in tap.chunks_mut(BLOCK_FRAMES) {
+            graph
+                .process_freeze_tap(&mut [[0.; 2]; BLOCK_FRAMES], 0, block)
+                .unwrap();
+        }
+        let hits: Vec<_> = tap
+            .into_iter()
+            .enumerate()
+            .filter(|(_, frame)| *frame != [0.; 2])
+            .collect();
+        let hit = IMPULSE + latency;
+        assert_eq!(
+            hits,
+            [
+                (hit, MAIN.map(|value| value * sign * 0.5)),
+                (hit + BLOCK_FRAMES, KEY.map(|value| value * sign)),
+                (hit + BLOCK_FRAMES + 1, KEY.map(|value| value * sign)),
+            ]
+        );
+    }
+}

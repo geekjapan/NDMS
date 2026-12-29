@@ -1197,7 +1197,7 @@ fn remap_bus(
     Ok(())
 }
 
-fn hosted_sidechain(effect: &Value) -> bool {
+pub(super) fn hosted_sidechain(effect: &Value) -> bool {
     use ndms_plugins::PluginId;
     effect["builtinKind"] == -1
         && matches!(

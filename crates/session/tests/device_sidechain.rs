@@ -470,3 +470,85 @@ fn hosted_keys_round_trip_and_undo_without_touching_plugin_data() {
         assert_eq!(off["sidechainMix"], 0.25);
     }
 }
+
+#[test]
+fn reciprocal_hosted_track_keys_are_undoable_but_part_feedback_is_rejected() {
+    use ndms_session::DeviceKind;
+    let effect = json!({"builtinKind":-1,"pluginId":"vst2:4e444732"});
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":0,"devices":[effect]},
+                    {"type":1,"instrument":{"kind":12},"devices":[effect]}
+                ]
+            }))
+            .unwrap(),
+    );
+    let original = session.document().manifest().clone();
+    let first = session.track_id(0).unwrap();
+    let second = session.track_id(1).unwrap();
+    let key = |part| Command::SetTrackSidechain {
+        track: first,
+        device_index: Some(0),
+        source: Some(second),
+        part,
+        tap_pre: None,
+        gain_db: None,
+    };
+    let back = Command::SetDeviceSidechain {
+        device: session.device_id(second, DeviceKind::Audio, 0).unwrap(),
+        source: Some(first),
+    };
+    session.apply(session.stamp(), &[key(None), back]).unwrap();
+    assert!(session.apply(session.stamp(), &[key(Some(0))]).is_err());
+    let main = |track, target| Command::SetTrackOutput {
+        track,
+        output: ndms_session::TrackOutput::Track { track: target },
+    };
+    assert!(
+        session
+            .apply(session.stamp(), &[main(first, second), main(second, first)])
+            .is_err()
+    );
+    let both = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &both);
+}
+
+#[test]
+fn hosted_and_builtin_effects_share_the_sixteen_source_limit() {
+    use ndms_session::DeviceKind;
+    let mut tracks = vec![json!({"type":0}); 18];
+    let mut devices: Vec<_> = (1..=16)
+        .map(|source| {
+            json!({
+                "builtinKind":1,"sidechainSource":source
+            })
+        })
+        .collect();
+    devices.push(json!({"builtinKind":-1,"pluginId":"vst2:4e444732"}));
+    tracks[0]["devices"] = json!(devices);
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":tracks
+            }))
+            .unwrap(),
+    );
+    let device = session
+        .device_id_at_track_index(0, DeviceKind::Audio, 16)
+        .unwrap();
+    let route = |source| Command::SetDeviceSidechain { device, source };
+    assert!(
+        session
+            .apply(session.stamp(), &[route(session.track_id(17))])
+            .is_err()
+    );
+    session
+        .apply(session.stamp(), &[route(session.track_id(16))])
+        .unwrap();
+    assert_eq!(session.sidechain_routes().len(), 16);
+}
