@@ -87,7 +87,17 @@ fn scope_cursor_drag_reads_real_capture_commits_once_and_rejects_stale_release()
     }
     let live = Some((RATE, &observer));
     let first = frame_with_live(&ctx, &song, vec![], 265.0, live).0;
-    assert!(has_text(&first, "Δt") && has_text(&first, "Vpp"));
+    let mut scope = [0.; 22];
+    assert_eq!(observer.read_scope(&mut scope), 22);
+    assert!(has_text(&first, "Δt 2.005 ms"));
+    assert!(has_text(
+        &first,
+        &format!("ΔV {:+.3}", scope[17] - scope[16])
+    ));
+    assert!(has_text(
+        &first,
+        &format!("Vpp {:.3} · RMS {:.3}", scope[10], scope[11])
+    ));
     let graph = plot(&first).shrink(4.0);
     let start = egui::pos2(graph.left() + 0.25 * graph.width(), graph.center().y);
     let end = egui::pos2(graph.left() + 0.67 * graph.width(), graph.center().y);
@@ -289,4 +299,85 @@ fn f1490_lens_controls_follow_mode_and_keep_the_cursor_tools_together() {
         editor::text_position(&cursors.shapes, name);
     }
     assert!(!has_text(&cursors, "Holdoff ms"));
+}
+
+#[test]
+fn f1490_lens_units_edit_the_saved_scale_timebase_and_fft() {
+    use super::super::{color::tests::click, tests::reopen};
+    use egui::accesskit::{Action, ActionData, ActionRequest};
+    let ctx = editor::test_context();
+    ctx.enable_accesskit();
+    let mut song = session(22);
+    let original = song.document().manifest().clone();
+    let render = |song: &ProjectSession, events| frame_with_live(&ctx, song, events, 700., None);
+    let press = |song: &mut ProjectSession, label: &str| {
+        let frame = render(song, vec![]).0;
+        let edits = render(song, click(editor::text_position(&frame.shapes, label))).1;
+        assert_eq!(edits.len(), 1, "{label}");
+        song.apply(song.stamp(), &edits).unwrap();
+    };
+    let enter = |song: &mut ProjectSession, label: &str, amount: f64, index: usize, raw: f64| {
+        let frame = render(song, vec![]).0;
+        let target = frame
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.label() == Some(label) && n.supports_action(Action::SetValue))
+            .unwrap()
+            .0;
+        let edits = render(
+            song,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                target,
+                action: Action::SetValue,
+                data: Some(ActionData::NumericValue(amount)),
+            })],
+        )
+        .1;
+        assert!(
+            matches!(edits[..], [Command::SetDeviceParameter { index: i, value, .. }]
+                if i == index && (value - raw).abs() < 1e-5),
+            "{label}: {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    };
+    enter(&mut song, "Top dB", -21., 13, 0.75);
+    enter(&mut song, "Average", 13., 6, 0.8);
+    enter(&mut song, "Decay s", 0.05, 8, 0.);
+    press(&mut song, "Scope");
+    enter(&mut song, "Time/Div ms", 0.2, 15, 1. / 3.);
+    enter(&mut song, "Volt/Div", 0.2, 16, 0.5);
+    press(&mut song, "Cursors");
+    enter(&mut song, "B pos ms", 1.2, 27, 0.75);
+    press(&mut song, "Waterfall");
+    press(&mut song, "Blackman-Harris");
+    press(&mut song, "16384");
+    let saved = reopen(&song);
+    let row = &saved.document().manifest()["tracks"][0]["devices"][0];
+    assert_eq!(row["params"][0], 1.);
+    assert_eq!(row["params"][5], 0.5);
+    let mut lens = Effect::prepare(row, RATE, 256).unwrap();
+    let observer = lens.enable_observation().unwrap();
+    for block in 0..72 {
+        let mut frames =
+            std::array::from_fn::<_, 256, _>(|i| [((i + block * 256) % 80) as f32 / 100. - 0.4; 2]);
+        let original = frames;
+        lens.process(&mut frames, context((block * 256) as u64));
+        assert_eq!(frames, original);
+    }
+    let mut scope = [0.; 22];
+    assert_eq!(observer.read_scope(&mut scope), 22);
+    assert_eq!(scope[14], 16384.);
+    let output = frame_with_live(&ctx, &saved, vec![], 700., Some((RATE, &observer))).0;
+    assert!(has_text(&output, "256 bins") && has_text(&output, "Peak"));
+    for _ in 0..11 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &original);
+    for _ in 0..11 {
+        song.redo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest()["tracks"][0]["devices"][0], *row);
 }

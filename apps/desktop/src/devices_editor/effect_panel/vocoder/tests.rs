@@ -344,3 +344,38 @@ fn f1547_voice_controls_preserve_settings_across_carriers() {
     }
     assert_eq!(song.document().manifest(), &before);
 }
+
+#[test]
+fn f1547_carrier_menu_omits_ancestors_and_rejected_routes_leave_no_partial_edit() {
+    use crate::devices_editor::effect_panel::color::tests::click;
+    use ndms_session::ProjectSession;
+    let ctx = test_context();
+    let mut song = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({"formatVersion":39,"tracks":[
+                {"type":0,"groupId":1,"name":"Voice","devices":[{"builtinKind":26}]},
+                {"type":3,"groupId":2,"name":"Parent"},
+                {"type":3,"name":"Top"},
+                {"type":1,"name":"Drums","instrument":{"kind":12}}
+            ]}))
+            .unwrap(),
+    );
+    let initial = song.document().manifest().clone();
+    let card = frame(&ctx, &song, vec![]).0;
+    frame(&ctx, &song, click(text_position(&card.shapes, "None")));
+    let menu = frame(&ctx, &song, vec![]).0;
+    for hidden in ["Voice", "Parent", "Top"] {
+        assert!(find_text_position(&menu.shapes, hidden).is_none());
+    }
+    let mut edits = frame(&ctx, &song, click(text_position(&menu.shapes, "1 Kick"))).1;
+    for cmd in &mut edits {
+        if let Command::SetTrackSidechain { part, .. } = cmd {
+            *part = Some(127);
+        }
+    }
+    let stamp = song.stamp();
+    assert!(song.apply(stamp, &edits).is_err());
+    assert_eq!(song.stamp(), stamp);
+    assert_eq!(song.document().manifest(), &initial);
+    assert!(!song.can_undo());
+}
