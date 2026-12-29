@@ -197,6 +197,13 @@ impl Bar<'_> {
             let history = shed_order.iter().position(|part| *part == History).unwrap();
             shed_order[..=history].rotate_right(1);
         }
+        if self.app.tempo_recording.armed {
+            let auto = shed_order
+                .iter()
+                .position(|part| *part == AutomationRecord)
+                .unwrap();
+            shed_order[auto..].rotate_left(1);
+        }
         let mut remote_label = true;
         let mut shed = 0;
         let rows = loop {
@@ -308,7 +315,7 @@ impl Bar<'_> {
                 master_fader(ui, &mut volume, &translation, false);
             }
             Group::Optional(AutomationRecord) => {
-                ui.checkbox(&mut false, "AUTO REC");
+                automation_record(ui, app, &translation, false, false);
             }
             Group::Optional(Beat) => {
                 self.beat_control(ui, &translation);
@@ -746,22 +753,10 @@ impl Bar<'_> {
                 }
             }
             AutomationRecord => {
-                let mut armed = self.app.tempo_recording.armed;
-                let label = tr("Automation Record");
-                let toggle = ui.add_enabled(
-                    !self.blocked,
-                    egui::Checkbox::new(&mut armed, if menu_item { label } else { "AUTO REC" }),
-                );
-                toggle.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
-                        toggle.enabled(),
-                        armed,
-                        label,
-                    )
-                });
-                if toggle.changed() {
-                    actions.push(Action::ToggleTempoRecording);
+                if let Some(action) =
+                    automation_record(ui, self.app, &translation, menu_item, !self.blocked)
+                {
+                    actions.push(action);
                     if menu_item {
                         ui.close();
                     }
@@ -916,6 +911,41 @@ fn history_button(ui: &mut Ui, glyph: &str, label: &str, shortcut: &str, enabled
         egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
     });
     button.clicked()
+}
+
+fn automation_record(
+    ui: &mut Ui,
+    app: &Desktop,
+    translation: &Translation,
+    menu_item: bool,
+    enabled: bool,
+) -> Option<Action> {
+    let mut armed = app.tempo_recording.armed;
+    let label = translation.text("Automation Record");
+    let caption = if menu_item { label } else { "AUTO REC" };
+    let paused = app.tempo_recording.independent_paused();
+    let enabled = enabled && !app.recording.busy();
+    let toggle = ui
+        .add_enabled(enabled, egui::Checkbox::new(&mut armed, caption))
+        .on_hover_text(translation.text("Record automation during playback"));
+    toggle.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, toggle.enabled(), armed, label)
+    });
+    if toggle.changed() {
+        return Some(Action::ToggleTempoRecording);
+    }
+    if paused {
+        ui.label(translation.text("Paused"));
+        if ui
+            .add_enabled(enabled, Button::new(translation.text("Resume")))
+            .clicked()
+        {
+            return Some(Action::Recording(
+                crate::record::RecordingAction::ResumeAutomation,
+            ));
+        }
+    }
+    None
 }
 
 fn loop_record_mode<'a>(app: &Desktop, translation: &'a Translation) -> &'a str {

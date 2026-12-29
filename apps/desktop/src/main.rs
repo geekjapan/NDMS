@@ -2328,7 +2328,7 @@ impl Desktop {
                             }
                             match command {
                                 TransportCommand::Stop => {
-                                    tempo_recording.transport_armed = false;
+                                    tempo_recording.stop_transport();
                                     playback.stop();
                                 }
                                 TransportCommand::Seek { beat } => playback.seek(beat),
@@ -3803,7 +3803,7 @@ impl Desktop {
                         }
                         self.tempo_recording.cancel();
                     }
-                    self.tempo_recording.armed = !self.tempo_recording.armed;
+                    self.tempo_recording.toggle_independent();
                     ctx.request_repaint();
                 }
             }

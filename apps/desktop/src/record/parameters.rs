@@ -717,7 +717,7 @@ impl Desktop {
 
     pub(crate) fn finish_transport_automation(&mut self, ctx: &Context) -> bool {
         let finished = self.finish_parameter_recording(ctx);
-        self.tempo_recording.transport_armed = false;
+        self.tempo_recording.stop_transport();
         ctx.request_repaint();
         finished
     }

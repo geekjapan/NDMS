@@ -159,6 +159,7 @@ pub(crate) enum RecordingAction {
     Stop,
     StopSlot(TrackId),
     Toggle,
+    ResumeAutomation,
     RetryTake,
     SetLoopMode { replace: bool },
     SelectTake(usize),
@@ -491,6 +492,12 @@ impl Desktop {
             action => action,
         };
         match action {
+            RecordingAction::ResumeAutomation => {
+                if !self.recording.busy() && self.modal.is_none() && !self.settings.is_open() {
+                    self.tempo_recording.resume_independent();
+                    ctx.request_repaint();
+                }
+            }
             RecordingAction::ShowSession => {
                 self.recording.reveal();
                 if !self.recording.busy() {
@@ -518,6 +525,9 @@ impl Desktop {
                 ctx.request_repaint();
             }
             RecordingAction::Stop => {
+                if self.tempo_recording.write_armed() {
+                    self.finish_transport_automation(ctx);
+                }
                 self.end_slot_captures(None, false);
                 self.cancel_retry();
                 if matches!(self.recording.phase, Phase::Authorizing(..)) {
@@ -624,7 +634,9 @@ impl Desktop {
         if self.playback.connecting_output() {
             return Err("Wait for the audio output connection before recording.".into());
         }
-        if !self.finish_parameter_recording(ctx) {
+        let finished = self.finish_parameter_recording(ctx);
+        self.tempo_recording.end_recording();
+        if !finished {
             return Err("Finish the current automation pass before recording.".into());
         }
         self.recording.sync_asio_input(self.playback.asio_input());
@@ -663,12 +675,9 @@ impl Desktop {
         };
         self.midi_monitor.cancel_profile_setup();
         if !hardware {
-            self.start_intent(stamp, intent)?;
-            self.tempo_recording.transport_armed = false;
-            return Ok(());
+            return self.start_intent(stamp, intent);
         }
         let receive = self.request_recording_permission(ctx)?;
-        self.tempo_recording.transport_armed = false;
         self.recording.phase = Phase::Authorizing(receive, stamp, intent);
         Ok(())
     }

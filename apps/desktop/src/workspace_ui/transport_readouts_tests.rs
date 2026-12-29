@@ -756,12 +756,16 @@ fn f1022_record_off_stops_writes_until_explicit_resume() {
 }
 
 #[test]
-fn f1022_explicit_recording_does_not_restart_after_transport_interruption() {
+fn f1022_record_button_does_not_restart_writes_after_transport_interruption() {
     use ndms_session::Command;
 
     for stop in ["stop", "pause", "play-stop", "mcp", "output"] {
         let mut ui = Harness::new(ProjectDocument::new());
         ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+        ui.app.dispatch(
+            Action::Recording(crate::record::RecordingAction::Toggle),
+            &ui.ctx,
+        );
         ui.app.playback.playing = true;
         ui.app.playback.beat = 1.0;
         ui.app.dispatch(
@@ -804,4 +808,21 @@ fn f1022_explicit_recording_does_not_restart_after_transport_interruption() {
         );
         assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(0.0), 140.0);
     }
+}
+
+#[test]
+fn f1022_standalone_auto_rec_stays_visible_and_enabled_across_playback_restarts() {
+    use egui::accesskit::Toggled;
+    let mut ui = Harness::new(ProjectDocument::new());
+    ui.app.dispatch(Action::ToggleTempoRecording, &ui.ctx);
+    ui.app.playback.playing = true;
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+    ui.app.playback.playing = true;
+    ui.app.playback.beat = 5.0;
+    let playing = ui.frame(vec![]);
+    assert_eq!(node(&playing, TEMPO_ARM).1.toggled(), Some(Toggled::True));
+    assert_eq!(node(&playing, "Record").1.toggled(), Some(Toggled::False));
+    ui.drag(BPM, vec2(0.0, -40.0), 140.0);
+    assert!(ui.session().tempo_automated());
+    assert_eq!(ui.session().playback_tempo().unwrap().bpm_at(5.0), 140.0);
 }

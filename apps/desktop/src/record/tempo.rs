@@ -23,6 +23,7 @@ pub(crate) enum Gesture {
 pub(crate) struct TempoRecording {
     pub(crate) armed: bool,
     pub(crate) transport_armed: bool,
+    independent_paused: bool,
     drag: DragPass,
 }
 
@@ -202,7 +203,34 @@ impl Pass {
 
 impl TempoRecording {
     pub(crate) fn write_armed(&self) -> bool {
-        self.armed || self.transport_armed
+        self.transport_armed || (self.armed && !self.independent_paused)
+    }
+
+    pub(crate) fn independent_paused(&self) -> bool {
+        self.independent_paused && !self.transport_armed
+    }
+
+    pub(crate) fn toggle_independent(&mut self) {
+        self.armed = !self.armed;
+        self.independent_paused = false;
+    }
+
+    pub(super) fn resume_independent(&mut self) {
+        self.independent_paused = false;
+    }
+
+    pub(crate) fn stop_transport(&mut self) {
+        // An explicitly enabled standalone pass can span playback restarts.
+        if self.transport_armed {
+            self.end_recording();
+        }
+    }
+
+    pub(super) fn end_recording(&mut self) {
+        self.transport_armed = false;
+        // Keep the user's AUTO REC selection without restarting writes on the next Play.
+        self.independent_paused = self.armed;
+        self.cancel();
     }
 
     pub(crate) fn transport_drag_pending(&self) -> bool {
