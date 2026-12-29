@@ -38,7 +38,7 @@ pub(crate) fn capture(project: &ProjectView) -> std::io::Result<ApprovedSampleCa
                 return None;
             };
             Some(ApprovedSample {
-                id: format!("project-{track}-{:x}", info.sample_id),
+                id: format!("project-{track:010}-{:x}", info.sample_id),
                 name: info.name.clone(),
                 kind: SampleKind::Unknown,
                 bpm: 0.0,
@@ -63,4 +63,44 @@ pub(crate) fn query(
     }
     let args = serde_json::from_str(encoded).map_err(|_| "Expected sample metadata arguments")?;
     catalog.query_script_snapshot(name, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample_info::SampleInfo;
+
+    #[test]
+    fn project_sample_search_keeps_numeric_track_order_across_digit_boundaries() {
+        let mut project = ProjectView::default();
+        for id in [9, 10, 99, 100, 999_999_999, u32::MAX] {
+            project.sample_infos.insert(
+                id,
+                SampleSnapshot::Loaded {
+                    info: SampleInfo {
+                        name: format!("Sample {id}"),
+                        sample_id: u64::from(id),
+                        frames: 4800,
+                        sample_rate: 48000,
+                        channels: 1,
+                        has_sample: true,
+                        ..Default::default()
+                    },
+                    loop_from_params: false,
+                },
+            );
+        }
+        let catalog = capture(&project).unwrap();
+        let results = query(&catalog, "search_samples", r#"{"text":"sample","limit":4}"#).unwrap();
+        let rows = results["samples"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for (row, id) in rows.iter().zip([9, 10, 99, 100]) {
+            assert_eq!(row["name"], format!("Sample {id}"));
+            let lookup = serde_json::json!({"path":row["path"]});
+            assert_eq!(
+                &query(&catalog, "get_sample_info", &lookup.to_string()).unwrap(),
+                row
+            );
+        }
+    }
 }
