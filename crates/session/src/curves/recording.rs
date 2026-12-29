@@ -123,6 +123,12 @@ enum CheckpointTarget {
         index: usize,
         parameter: usize,
     },
+    Custom {
+        track: usize,
+        kind: DeviceKind,
+        index: usize,
+        parameter_id: u32,
+    },
     RhythmBank {
         track: usize,
         bank: u8,
@@ -194,6 +200,19 @@ impl CheckpointTarget {
         let (target, _) = snapshot.recordable_parameter(command)?;
         let row = |track| snapshot.ids.track_index(track);
         Some(match command {
+            Command::SetCustomDeviceParameter {
+                device,
+                parameter_id,
+                ..
+            } => {
+                let pos = snapshot.ids.device_position(*device)?;
+                Self::Custom {
+                    track: pos.track,
+                    kind: pos.kind,
+                    index: pos.index,
+                    parameter_id: *parameter_id,
+                }
+            }
             Command::EditRhythm {
                 track,
                 edit: crate::RhythmEdit::SelectBank { bank },
@@ -250,6 +269,16 @@ impl CheckpointTarget {
                 device: session.device_id_at_track_index(track, kind, index)?,
                 index: parameter,
                 value,
+            },
+            Self::Custom {
+                track,
+                kind,
+                index,
+                parameter_id,
+            } => Command::SetCustomDeviceParameter {
+                device: session.device_id_at_track_index(track, kind, index)?,
+                parameter_id,
+                normalized: value as f32,
             },
             Self::RhythmBank { track, bank } => Command::EditRhythm {
                 track: session.track_id(track)?,
@@ -362,6 +391,25 @@ impl CommandSnapshot {
 impl Snapshot {
     fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
         let (target, value) = match command {
+            Command::SetCustomDeviceParameter {
+                device,
+                parameter_id,
+                normalized,
+            } => {
+                let pos = self.ids.device_position(*device)?;
+                let manifest = self.document.manifest();
+                let row = device::node(manifest, pos);
+                let controls =
+                    super::CustomControls::read(&self.document, manifest, pos.kind, row).ok()?;
+                let parameter = controls.parameters.iter().find(|p| p.id == *parameter_id)?;
+                return Some((
+                    AutomationTarget::Device {
+                        device: *device,
+                        param: usize::from(parameter.slot),
+                    },
+                    f64::from(*normalized),
+                ));
+            }
             Command::EditRhythm { track, edit } => {
                 let (param, value) = device::rhythm::automation_value(edit)?;
                 let track = self.ids.track_index(*track)?;
@@ -406,14 +454,16 @@ impl Snapshot {
         &'a self,
         writes: &'a [(Command, Vec<AutomationBreakpoint>)],
     ) -> impl Iterator<Item = ManualTarget> + 'a {
-        writes
-            .iter()
-            .filter_map(|(command, _)| match self.recordable_parameter(command) {
-                Some((AutomationTarget::Device { device, param }, _)) => {
-                    Some(ManualTarget::Parameter(device, param))
-                }
-                _ => ManualTarget::from_command(command),
+        writes.iter().filter_map(|(command, _)| {
+            ManualTarget::from_command(command).or_else(|| {
+                let (AutomationTarget::Device { device, param }, _) =
+                    self.recordable_parameter(command)?
+                else {
+                    return None;
+                };
+                Some(ManualTarget::Parameter(device, param))
             })
+        })
     }
 
     fn preview_recorded_parameters(
@@ -478,6 +528,7 @@ fn record(
             .as_f64()
             .unwrap_or(1.0),
         MasterPan => edit.manifest["master"]["pan"].as_f64().unwrap_or(0.0),
+        Device { .. } if let Some(value) = address.as_ref().and_then(|a| a.custom_before) => value,
         Device { device, param } => {
             let position = device::position(edit, device)?;
             device::parameter_before_recording(edit, position, param)?

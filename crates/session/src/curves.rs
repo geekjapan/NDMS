@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_number, validate_number, validate_position};
 use crate::identity::items;
+use crate::program_authoring::{CustomControls, custom_kind};
 use crate::{
     AutomationPoint, AutomationTarget, ClipId, ClipKind, DeviceKind, SessionError, TrackId, device,
 };
@@ -21,25 +22,38 @@ struct LaneAddress {
     param: i64,
     parameter_id: Option<ParameterId>,
     range: (f64, f64),
+    custom_before: Option<f64>,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum ParameterId {
     Builtin(&'static str),
+    Custom {
+        parameters: Vec<ndms_custom::Parameter>,
+        index: usize,
+    },
     Plugin(crate::PluginId, u32),
 }
 
 impl ParameterId {
-    pub(crate) fn matches(self, lane: &Value) -> bool {
-        let id = lane["pluginParamId"].as_str();
+    fn matches(&self, lane: &Value) -> bool {
         let slot = &lane["slot"];
         (slot.is_null() || slot.as_i64() == Some(-1))
-            && match self {
-                Self::Builtin(name) => id == Some(name),
-                Self::Plugin(plugin, parameter) => {
-                    id.and_then(|id| plugin.automation_parameter_number(id)) == Some(parameter)
-                }
+            && lane["pluginParamId"]
+                .as_str()
+                .is_some_and(|id| self.matches_id(id))
+    }
+
+    fn matches_id(&self, id: &str) -> bool {
+        match self {
+            Self::Builtin(name) => id == *name,
+            Self::Custom { parameters, index } => {
+                ndms_custom::instrument_parameter_slot(parameters, id)
+                    == Some(usize::from(parameters[*index].slot))
             }
+            Self::Plugin(plugin, parameter) => {
+                plugin.automation_parameter_number(id) == Some(*parameter)
+            }
+        }
     }
 }
 
@@ -86,6 +100,9 @@ impl LaneAddress {
                 let node = edit.manifest["master"]["devices"]
                     .get(index)
                     .ok_or(SessionError::InvalidEdit("master device no longer exists"))?;
+                if custom_kind(DeviceKind::Audio, node).is_ok() {
+                    return Self::custom(edit, None, DeviceKind::Audio, index, param);
+                }
                 let range = device::parameter_range(node, DeviceKind::Audio, param)?;
                 (None, 2, index as i64, param as i64, range)
             }
@@ -111,6 +128,9 @@ impl LaneAddress {
             Device { device, param } => {
                 let pos = device::position(edit, device)?;
                 let node = device::get(edit, pos);
+                if custom_kind(pos.kind, node).is_ok() {
+                    return Self::custom(edit, Some(pos.track), pos.kind, pos.index, param);
+                }
                 let range = device::parameter_range(node, pos.kind, param)?;
                 let (kind, address) = match pos.kind {
                     DeviceKind::Instrument => {
@@ -144,6 +164,60 @@ impl LaneAddress {
             param,
             parameter_id,
             range,
+            custom_before: None,
+        })
+    }
+
+    fn custom(
+        edit: &Candidate<'_>,
+        track: Option<usize>,
+        stage: DeviceKind,
+        index: usize,
+        slot: usize,
+    ) -> Result<Self, SessionError> {
+        let owner = automation_owner(&edit.manifest, track);
+        let row = builtin::device_node(owner, stage, index);
+        let controls = CustomControls::read(&edit.document, &edit.manifest, stage, row)?;
+        Self::from_custom(track, stage, index, row, controls, slot)
+    }
+
+    fn from_custom(
+        track: Option<usize>,
+        stage: DeviceKind,
+        index: usize,
+        row: &Value,
+        controls: CustomControls,
+        slot: usize,
+    ) -> Result<Self, SessionError> {
+        let control = controls
+            .parameters
+            .iter()
+            .position(|p| usize::from(p.slot) == slot)
+            .ok_or(SessionError::InvalidEdit(
+                "custom automation slot is unavailable",
+            ))?;
+        let before = f64::from(controls.value(row, &controls.parameters[control]));
+        let (kind, device, param, parameter_id) = match stage {
+            DeviceKind::Audio => (2, index as i64, slot as i64, None),
+            DeviceKind::Midi => (4, index as i64, slot as i64, None),
+            DeviceKind::Instrument => (
+                3,
+                -1,
+                -1,
+                Some(ParameterId::Custom {
+                    parameters: controls.parameters,
+                    index: control,
+                }),
+            ),
+        };
+        Ok(Self {
+            track,
+            kind,
+            device,
+            param,
+            parameter_id,
+            range: (0., 1.),
+            custom_before: Some(before),
         })
     }
 
@@ -156,7 +230,7 @@ impl LaneAddress {
                     && lane["chain"].is_null()
                     && lane["target"].as_i64().unwrap_or(0) == self.kind
                     && lane["deviceIndex"].as_i64().unwrap_or(-1) == self.device
-                    && if let Some(id) = self.parameter_id {
+                    && if let Some(id) = &self.parameter_id {
                         id.matches(lane)
                     } else {
                         lane["slot"].is_null()
@@ -164,8 +238,11 @@ impl LaneAddress {
                     }
             });
         let first = matches.next();
-        if self.parameter_id.is_some()
-            && first.is_some_and(|(_, lane)| lane["suppressRead"] == true)
+        if (self.parameter_id.is_some() || self.custom_before.is_some())
+            && first.is_some_and(|(_, lane)| {
+                lane["suppressRead"] == true
+                    || (self.parameter_id.is_none() && !lane["pluginParamId"].is_null())
+            })
         {
             return Err(SessionError::InvalidEdit("automation lane is suppressed"));
         }
@@ -179,11 +256,12 @@ impl LaneAddress {
 
     fn new_row(&self) -> Value {
         let mut row = json!({"target":self.kind, "deviceIndex":self.device, "paramIndex":self.param, "points":[]});
-        if let Some(id) = self.parameter_id {
+        if let Some(id) = &self.parameter_id {
             row["pluginParamId"] = match id {
                 ParameterId::Builtin(id) => json!(id),
+                ParameterId::Custom { parameters, index } => json!(parameters[*index].name),
                 ParameterId::Plugin(plugin, parameter) => {
-                    json!(plugin.automation_parameter_id(parameter))
+                    json!(plugin.automation_parameter_id(*parameter))
                 }
             };
         }
