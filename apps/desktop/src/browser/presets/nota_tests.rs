@@ -1007,7 +1007,7 @@ fn plug_in_presets_wait_for_the_plug_in_that_nota_named() {
             assert!(preset.partial && preset.mcp_complete().is_none());
             assert!(preset.document(&folder.root).unwrap().is_none());
         }
-        preset.link_plugins(&[found.clone()]);
+        preset.link_plugins(std::slice::from_ref(&found));
         assert_eq!(settled(&reopen(&preset)), Some(found.id));
         assert!(!preset.partial && preset.mcp_complete().is_some());
         assert_eq!(preset.family.kind(), effect);

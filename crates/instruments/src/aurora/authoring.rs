@@ -444,8 +444,11 @@ fn read_mono(mut reader: WavReader) -> Result<Vec<f32>, InstrumentError> {
 pub const MAX_PRESET_BYTES: usize = 2 * MAX_FRAMES * SIZE * 4 + 4 * u16::MAX as usize + 64;
 
 #[derive(Clone, PartialEq)]
-pub struct PresetTables {
-    bytes: Arc<[u8]>,
+pub struct PresetTables(Arc<StoredTables>);
+
+#[derive(Clone, PartialEq)]
+struct StoredTables {
+    bytes: Vec<u8>,
     /// The names of the tables that the preset file holds but that could not be read.
     unreadable: [Option<String>; 2],
 }
@@ -453,8 +456,8 @@ pub struct PresetTables {
 impl std::fmt::Debug for PresetTables {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PresetTables")
-            .field("bytes", &self.bytes.len())
-            .field("unreadable", &self.unreadable)
+            .field("bytes", &self.0.bytes.len())
+            .field("unreadable", &self.0.unreadable)
             .finish()
     }
 }
@@ -474,10 +477,10 @@ impl PresetTables {
         {
             return Err(InstrumentError::Invalid("Aurora preset tables"));
         }
-        Ok(Self {
-            bytes: bytes.into(),
+        Ok(Self(Arc::new(StoredTables {
+            bytes,
             unreadable: [None, None],
-        })
+        })))
     }
 
     /// Build the tables of both oscillators. Each entry also says whether the table plays.
@@ -498,12 +501,12 @@ impl PresetTables {
 
     /// Name the tables that could not be read. Their oscillators keep the table that they have.
     pub fn with_unreadable(mut self, names: [Option<String>; 2]) -> Self {
-        self.unreadable = names;
+        Arc::make_mut(&mut self.0).unreadable = names;
         self
     }
 
     pub fn unreadable(&self) -> &[Option<String>; 2] {
-        &self.unreadable
+        &self.0.unreadable
     }
 
     /// The table trailer for a device that already has `state`.
@@ -513,15 +516,14 @@ impl PresetTables {
         instrument: &Value,
         state: &[u8],
     ) -> Result<Vec<u8>, InstrumentError> {
-        if self.unreadable.iter().all(Option::is_none) {
-            return Ok(self.bytes.to_vec());
+        let unreadable = self.unreadable();
+        if unreadable.iter().all(Option::is_none) {
+            return Ok(self.bytes().to_vec());
         }
         let current = portable_state(doc, instrument, state)?;
         let (_, current) = decode_state(&current)?;
-        let (_, mut slots) = decode_state(&self.bytes)?;
-        for (slot, (current, unreadable)) in
-            slots.iter_mut().zip(current.iter().zip(&self.unreadable))
-        {
+        let (_, mut slots) = decode_state(self.bytes())?;
+        for (slot, (current, unreadable)) in slots.iter_mut().zip(current.iter().zip(unreadable)) {
             if unreadable.is_some() {
                 *slot = *current;
             }
@@ -531,7 +533,7 @@ impl PresetTables {
 
     /// The table of each oscillator, with whether it plays. Preset files list them separately.
     pub fn tables(&self) -> [Option<PresetTable>; 2] {
-        let Ok((_, slots)) = decode_state(&self.bytes) else {
+        let Ok((_, slots)) = decode_state(self.bytes()) else {
             return [None, None];
         };
         slots.map(|slot| {
@@ -546,7 +548,7 @@ impl PresetTables {
 
     /// The portable table trailer has no references to source files.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.0.bytes
     }
 }
 
