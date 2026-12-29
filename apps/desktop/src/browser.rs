@@ -3899,15 +3899,19 @@ fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Op
     }
 }
 
-fn file_metadata(path: &Path, bytes: u64) -> [(egui::RichText, f32); 2] {
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    let size = if bytes < 1024 {
+pub(crate) fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    };
+    }
+}
+
+fn file_metadata(path: &Path, bytes: u64) -> [(egui::RichText, f32); 2] {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let size = format_size(bytes);
     [
         (theme::secondary(extension), 32.0),
         (theme::secondary(size), 66.0),

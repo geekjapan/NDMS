@@ -1221,6 +1221,7 @@ impl Desktop {
                                         .browser
                                         .arrangement_audio_imports(&workspace.session)
                                         .processing_tracks,
+                                    beat: self.playback.beat,
                                 }),
                                 shortcuts: modular_shortcuts.then_some(&self.settings.current),
                                 activity: self.playback.routing_activity(&workspace.session),
@@ -3862,7 +3863,11 @@ impl Desktop {
                         let cancel = project_focus(ui, cancel);
                         let discard = ui.add(quiet_button(tr("Discard changes")));
                         let discard = project_focus(ui, discard);
-                        let save = ui.add(primary_button(tr("Save as…")));
+                        let save = ui.add(primary_button(tr(if self.saves_in_place() {
+                            "Save"
+                        } else {
+                            "Save as…"
+                        })));
                         let save = project_focus(ui, save);
                         if cancel.clicked() {
                             Some(Decision::Cancel)
@@ -3878,12 +3883,61 @@ impl Desktop {
                 });
                 match result.inner {
                     Some(Decision::Save) => {
-                        self.save_as(ctx, false, Some(transition), None);
+                        self.save_project(ctx, Some(transition), None);
                     }
                     Some(Decision::Discard) => self.perform(transition, ctx),
                     Some(Decision::Cancel) => {}
                     None if result.should_close() => {}
                     None => self.modal = Some(Modal::Changes(transition)),
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Modal::ReplaceProject {
+                project,
+                version,
+                transition,
+                note,
+            } => {
+                let result = egui::Modal::new("replace-project".into()).show(ctx, |ui| {
+                    ui.set_width(415.0);
+                    ui.label(strong(tr("Replace this project?"), 21.0));
+                    ui.label(project.root().display().to_string());
+                    ui.label(secondary(tr("Another project is here. It will stay complete in a copy beside the new one.")));
+                    ui.add_space(9.0);
+                    ui.horizontal(|ui| {
+                        let cancel = ui.add(quiet_button(tr("Cancel")));
+                        if ui.memory(|memory| memory.top_modal_layer() != Some(ui.layer_id())) {
+                            cancel.request_focus();
+                        }
+                        let cancel = project_focus(ui, cancel);
+                        let replace = ui.add(primary_button(tr("Replace")));
+                        let replace = project_focus(ui, replace);
+                        if cancel.clicked() {
+                            Some(false)
+                        } else {
+                            replace.clicked().then_some(true)
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) => {
+                        let destination = crate::SaveDestination::Replace { project, version };
+                        self.begin_project_save(ctx, destination, transition, note);
+                    }
+                    None if !result.should_close() => {
+                        self.modal = Some(Modal::ReplaceProject {
+                            project,
+                            version,
+                            transition,
+                            note,
+                        });
+                    }
+                    _ => {
+                        if let Some(transition) = transition {
+                            self.finish_save_transition(transition, false, ctx);
+                        }
+                    }
                 }
             }
             Modal::Rename {

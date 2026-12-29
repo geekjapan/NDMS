@@ -63,16 +63,16 @@ fn shared_changes_compare_the_saved_parent_using_nota_categories() {
         summaries[second.as_str()],
         VersionChanges {
             track_count: 4,
-            tracks_added: 1,
-            tracks_removed: 1,
-            tracks_renamed: 1,
+            tracks_added: vec!["Added".into()],
+            tracks_removed: vec!["Removed".into()],
+            tracks_renamed: vec![("Old name".into(), "Renamed".into())],
             tempo_from: Some(120.0),
             tempo_to: Some(130.0),
             meter_from: Some((4, 4)),
             meter_to: Some((3, 4)),
-            edited: 2,
-            sound: 1,
-            mix: 2,
+            edited: vec!["Duplicate".into(), "Duplicate".into()],
+            sound: vec!["Master".into()],
+            mix: vec!["Duplicate".into(), "Master".into()],
             other: vec![VersionSidecar::Sections, VersionSidecar::MidiMap],
             ..Default::default()
         }

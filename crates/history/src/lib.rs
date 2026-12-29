@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod fs;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod previous;
 mod project_date;
 mod recovery;
 mod versions;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod working_copy;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use previous::{RetainedCopy, RetainedKind, retained_copies};
 pub use project_date::{format_project_modified_date, project_modified_date};
 pub use recovery::{RecoveryInfo, RecoverySession, RecoveryStore};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -14,10 +18,10 @@ pub use versions::annotate_version_pinned;
 pub use versions::{
     HistoryIndex, ReviewedHistory, Version, VersionAnnotation, VersionChanges, VersionSidecar,
     annotate_version, checkout_version, checkout_version_pinned, commit_version, read_history,
-    save_version, save_version_pinned,
+    remove_versions, save_version, save_version_pinned,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use working_copy::WorkingCopy;
+pub use working_copy::{Replacement, WorkingCopy};
 
 use std::io;
 use std::path::PathBuf;
@@ -57,8 +61,6 @@ pub enum HistoryError {
         #[source]
         source: Box<HistoryError>,
     },
-    #[error("version annotation is unsupported on this platform: {0}")]
-    UnsupportedAnnotation(PathBuf),
     #[error("invalid recovery state: {0}")]
     InvalidRecovery(String),
     #[error(transparent)]

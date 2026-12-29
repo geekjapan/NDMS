@@ -10,16 +10,18 @@ use rustix::fs::{RenameFlags, renameat_with};
 
 use crate::recovery::{FileStamp, stamp_directory};
 use crate::versions::{self, checkout_version_pinned};
-use crate::{HistoryError, HistoryIndex, VersionAnnotation, fs as io, read_history, save_version};
+use crate::{
+    HistoryError, HistoryIndex, VersionAnnotation, fs as io, previous, read_history, save_version,
+};
 
 #[derive(PartialEq, Eq)]
-struct Generation {
+pub(super) struct Generation {
     directory: (u64, u64, u32),
     contents: BTreeMap<PathBuf, FileStamp>,
 }
 
 impl Generation {
-    fn read(root: &Path) -> Result<Self, HistoryError> {
+    pub(super) fn read(root: &Path) -> Result<Self, HistoryError> {
         let dir = std::fs::symlink_metadata(root).map_err(|e| io::io_at(root, e))?;
         if !dir.is_dir() {
             return Err(HistoryError::UnsafePath(root.to_owned()));
@@ -41,43 +43,102 @@ impl Generation {
     }
 }
 
-/// A freshly saved copy the editor may update while its disk generation is unchanged.
+/// A project that the editor may update in place while its disk generation is unchanged.
 pub struct WorkingCopy {
     root: PathBuf,
-    uid: String,
+    uid: Option<String>,
     generation: Generation,
 }
 
+/// Another project that the owner agreed to replace, as it stood when they were asked.
+pub struct Replacement(WorkingCopy);
+
+fn uid_of(document: &ProjectDocument) -> Option<&str> {
+    document.manifest()["uid"]
+        .as_str()
+        .filter(|uid| !uid.is_empty())
+}
+
+impl Replacement {
+    /// Read the project at `path` for a later replacement. Nothing changes on disk.
+    pub fn review(path: &Path) -> Result<Self, HistoryError> {
+        WorkingCopy::open(path).map(|(_, copy)| Self(copy))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.0.root
+    }
+
+    /// Put a copy of `document` in the reviewed place. The replaced project stays complete at
+    /// the returned path, and no later save removes it.
+    pub fn save(
+        &self,
+        document: &ProjectDocument,
+        record: bool,
+        note: Option<&str>,
+    ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
+        let copy = &self.0;
+        // Neither project may hold the other, or the exchange would carry it away.
+        if document.root() == copy.root
+            || document.root().starts_with(&copy.root)
+            || copy.root.starts_with(document.root()) && !document.root().as_os_str().is_empty()
+        {
+            return Err(HistoryError::UnsafePath(copy.root.clone()));
+        }
+        copy.replace_with(|destination, _| {
+            previous::write_record(
+                destination.parent().expect("stage holds the bundle"),
+                previous::RetainedKind::Replaced,
+                &copy.root,
+                copy.uid.as_deref(),
+                None,
+            )?;
+            if record {
+                save_version(document, destination, note)
+            } else {
+                Ok(ndms_storage::save_as(document, destination)?)
+            }
+        })
+    }
+}
+
 impl WorkingCopy {
-    pub fn from_saved(document: &ProjectDocument) -> Result<Self, HistoryError> {
-        let root = io::real_dir(document.root())?;
-        let Some(uid) = document.manifest()["uid"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(HistoryError::UnsafePath(root));
-        };
-        if root != document.root()
-            || !root
-                .extension()
-                .is_some_and(|v| v.eq_ignore_ascii_case("nota"))
+    /// Read the project at `path` with the disk generation that a later save expects. A change
+    /// by anyone else after the first read makes that save stop.
+    pub fn open(path: &Path) -> Result<(ProjectDocument, Self), HistoryError> {
+        let root = io::real_dir(path)?;
+        if !root
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("nota"))
         {
             return Err(HistoryError::UnsafePath(root));
         }
         let generation = Generation::read(&root)?;
         read_history(&root)?;
-        let opened = ProjectDocument::open(&root)?;
-        if opened.manifest() != document.manifest()
-            || !opened.same_track_sidecars(document)
-            || generation != Generation::read(&root)?
-        {
+        let document = ProjectDocument::open(&root)?;
+        if document.root() != root || generation != Generation::read(&root)? {
             return Err(HistoryError::ChangedProject(root));
         }
-        Ok(Self {
-            root,
-            uid: uid.to_owned(),
-            generation,
-        })
+        let uid = uid_of(&document).map(str::to_owned);
+        Ok((
+            document,
+            Self {
+                root,
+                uid,
+                generation,
+            },
+        ))
+    }
+
+    pub fn from_saved(document: &ProjectDocument) -> Result<Self, HistoryError> {
+        let (opened, copy) = Self::open(document.root())?;
+        if copy.root != document.root() {
+            return Err(HistoryError::UnsafePath(copy.root));
+        }
+        if opened.manifest() != document.manifest() || !opened.same_track_sidecars(document) {
+            return Err(HistoryError::ChangedProject(copy.root));
+        }
+        Ok(copy)
     }
 
     fn verify(&self) -> Result<(), HistoryError> {
@@ -142,6 +203,28 @@ impl WorkingCopy {
         Ok(index)
     }
 
+    /// Take a project that others can read into a folder of its owner alone, as switching and
+    /// clearing versions require. Returns the previous copy if it has to stay.
+    pub fn make_private(&mut self) -> Result<Option<PathBuf>, HistoryError> {
+        if ndms_storage::private::verify_directory(&self.root).is_ok() {
+            return Ok(None);
+        }
+        let (document, _) = Self::open(&self.root)?;
+        let (saved, previous) = self.save_project(&document, false, None)?;
+        let kept = self.settle_previous(&previous).unwrap_or(Some(previous));
+        *self = Self::from_saved(&saved)?;
+        Ok(kept)
+    }
+
+    /// Decide about the previous tree that a save through this handle returned. It goes when
+    /// the project and its history hold every file of it. Otherwise it stays with a record, and
+    /// an earlier recorded copy that only held an unrecorded state goes. Call this once the
+    /// editor stopped reading the previous tree. Returns the copy that stays.
+    pub fn settle_previous(&self, previous: &Path) -> Result<Option<PathBuf>, HistoryError> {
+        let uid = uid_of(&ProjectDocument::open(&self.root)?).map(str::to_owned);
+        previous::settle(&self.root, uid.as_deref(), previous, &self.generation)
+    }
+
     /// Save a new history version and retain the complete previous tree beside the project.
     pub fn save(
         &self,
@@ -174,7 +257,7 @@ impl WorkingCopy {
         record: bool,
         note: Option<&str>,
     ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
-        if document.root() != self.root || document.manifest()["uid"].as_str() != Some(&self.uid) {
+        if document.root() != self.root || uid_of(document) != self.uid.as_deref() {
             return Err(HistoryError::ChangedProject(self.root.clone()));
         }
         self.replace_with(|destination, _| {
@@ -243,7 +326,7 @@ impl WorkingCopy {
                     identity,
                 }),
             )?;
-            if restored.manifest()["uid"].as_str() != Some(self.uid.as_str()) {
+            if uid_of(&restored) != self.uid.as_deref() {
                 return Err(HistoryError::ChangedProject(root.clone()));
             }
             Ok(restored)
@@ -260,11 +343,11 @@ impl WorkingCopy {
         let original = io::lock_directory(root)?;
         self.verify()?;
         let stage = ndms_storage::private::tempdir_in(
-            tempfile::Builder::new().prefix(".ndms-previous-"),
+            tempfile::Builder::new().prefix(previous::PREFIX),
             parent,
         )
         .map_err(|e| io::io_at(parent, e))?;
-        let previous = stage.path().join("project.nota");
+        let previous = stage.path().join(previous::BUNDLE);
         let prepared = prepare(&previous, &original)?;
         let folder = io::open_directory(stage.path())?;
         let replacement_lock = io::lock_directory(&previous)?;
@@ -284,7 +367,7 @@ impl WorkingCopy {
             &base,
             root.file_name().unwrap(),
             &folder,
-            "project.nota",
+            previous::BUNDLE,
             RenameFlags::EXCHANGE,
         )
         .map_err(|e| io::io_at(root, e.into()))?;
