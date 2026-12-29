@@ -3934,25 +3934,31 @@ fn rhythm_effects_use_stock_metadata_and_transactional_history() {
             result(&client.tool("get_rhythm_voice_fx", args.clone(), None))[0]["params"][0]["value"],
             4.
         );
-        let linked = client.tool(
-            "remove_rhythm_voice_fx",
-            json!({"trackId":track,"voice":"kick","index":0}),
-            None,
-        );
-        assert_eq!(linked["result"]["isError"], true);
-        assert_eq!(recent(&linked), recent(&macro_edit));
         let unmapped = client.tool(
             "unmap_rhythm_macro",
             json!({"trackId":track,"index":mapping}),
             None,
         );
         assert_eq!(result(&unmapped), 1);
+        // Removing an effect takes the mappings that target it along (RhythmMachine.cpp:310-324).
+        let map = client.tool("map_rhythm_macro", json!({
+            "trackId":track,"macro":0,"voice":"kick","param":"Gain","device":0,"rangeMin":0.,"rangeMax":8.
+        }), None);
+        assert!(map["result"]["isError"].as_bool() != Some(true), "{map}");
+        let targets = || {
+            result(&client.tool("get_rhythm_macros", json!({"trackId":track}), None))[0]["targets"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(targets(), 1);
         let removed = client.tool(
             "remove_rhythm_voice_fx",
             json!({"trackId":track,"voice":"kick","index":0}),
             None,
         );
         assert_eq!(result(&removed), true);
+        assert_eq!(targets(), 0);
         assert!(
             result(&client.tool("get_rhythm_voice_fx", args, None))
                 .as_array()
