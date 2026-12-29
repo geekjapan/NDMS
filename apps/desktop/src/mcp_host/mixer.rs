@@ -3,7 +3,7 @@
 use std::io;
 
 use eframe::egui;
-use ndms_mcp::{AudioInputView, McpServer};
+use ndms_mcp::{AudioInputView, McpServer, MeterView};
 use ndms_session::ProjectSession;
 
 use crate::{playback::Playback, record::RecordingState, settings::Preferences};
@@ -85,7 +85,12 @@ impl Grants {
 
         let meters = session
             .filter(|_| self.meters)
-            .and_then(|session| playback.mcp_mixer_levels(session));
+            // Nothing sounds without an output, or until it takes up an edit.
+            .map(|session| {
+                playback
+                    .mcp_mixer_levels(session)
+                    .unwrap_or_else(|| MeterView::silent(session.stamp()))
+            });
         server
             .set_meter_view(meters)
             .or_else(|_| server.set_meter_view(None))?;
