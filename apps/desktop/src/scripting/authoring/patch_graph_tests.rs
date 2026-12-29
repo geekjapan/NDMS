@@ -684,3 +684,23 @@ fn patch_choices_and_track_ids_round_trip_through_history_and_project_save() {
         saved.source()
     );
 }
+
+#[test]
+fn patch_operation_uses_the_published_boolean_type_without_running_the_tool() {
+    let mut app = Headless::new();
+    let patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[{"id":"start","type":"event.run"},
+            {"id":"mute","type":"op.set_track_mute","params":{"trackId":1,"mute":false}}],
+        "wires":[{"from":"start.fired","to":"mute.run"}]});
+    let before = app.session.stamp();
+    app.panel
+        .stage_mcp_patch(&app.session, None, &patch.to_string(), "Mute")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("mute\nop.set_track_mute");
+    app.click("Set mute");
+    app.click("Yes");
+    app.click("Show as script");
+    assert!(app.sees(r#"nota.set_track_mute({"trackId":1,"mute":true})"#));
+    assert_eq!(app.session.stamp(), before);
+}

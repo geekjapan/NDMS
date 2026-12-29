@@ -813,7 +813,19 @@ fn select_value(
         return selected;
     }
 
-    let boolean = parameter_kind == Some(ParameterKind::Bool)
+    let definition = kind
+        .strip_prefix("op.")
+        .and_then(|name| ndms_mcp::Toolsets::default().definition(name));
+    let schema = definition
+        .as_ref()
+        .map(|tool| &tool["inputSchema"]["properties"][field]);
+    let boolean = schema.is_some_and(|property| {
+        let kind = &property["type"];
+        kind == "boolean"
+            || kind
+                .as_array()
+                .is_some_and(|types| types.iter().any(|t| t == "boolean"))
+    }) || parameter_kind == Some(ParameterKind::Bool)
         || (kind == "value.yesNo" && field == "value")
         || (kind == "value.param" && field == "default" && block["params"]["kind"] == "yesNo")
         || (matches!(kind, "logic.and" | "logic.or" | "logic.not") && matches!(field, "a" | "b"));
@@ -828,7 +840,8 @@ fn select_value(
     let options = parameter
         .and_then(|p| p.options.as_deref())
         .unwrap_or_default();
-    if !boolean && choices.is_empty() && options.is_empty() {
+    let variants = schema.and_then(|p| p["enum"].as_array());
+    if !boolean && choices.is_empty() && options.is_empty() && variants.is_none() {
         return None;
     }
     ui.horizontal_wrapped(|ui| {
@@ -844,6 +857,7 @@ fn select_value(
             .iter()
             .copied()
             .chain(options.iter().map(String::as_str))
+            .chain(variants.into_iter().flatten().filter_map(Value::as_str))
         {
             if ui.selectable_label(current == choice, choice).clicked() {
                 selected = Some(json!(choice));
