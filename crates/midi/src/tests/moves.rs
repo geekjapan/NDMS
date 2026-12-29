@@ -197,3 +197,56 @@ fn events_go_after_those_of_the_same_frame_and_rank() {
     );
     assert!(!crate::insert_in_order(&mut events, event(5, bend(3.0))));
 }
+
+/// `NoteExpr::valueAt` takes the distance of two points in single precision and rounds the last
+/// product and sum once (MidiClip.cpp:21-37). The bits come from Nota's own code, built like its
+/// arm64 release.
+#[test]
+fn curves_have_the_last_digit_of_nota() {
+    let tracks = json!([{"type":1, "midiClips":[{"startBeat":0.1, "lengthBeats":2, "notes":[
+        {"pitch":57, "start":0.07, "length":1.1, "mpe":{
+            "bend":[0.1_f32, -3.3_f32, 0.7_f32, 5.9_f32, 0.9_f32, 1.2_f32]}}
+    ]}]}]);
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "tracks":tracks}))
+        .unwrap();
+    let tempo = TempoMap::constant(133.0).unwrap();
+    let midi = MidiTimeline::prepare(&doc, &tempo, 44_100).unwrap();
+    let mut found = Vec::new();
+    for call in [7000, 8000] {
+        midi.arrangement_moves(0, &[call], call..call + 1000, 0.0, |event| {
+            found.push((call + u64::from(event.frame_offset), event));
+        });
+    }
+    let expected: [(u64, u32); 24] = [
+        (7000, 3_221_413_956),
+        (7064, 3_221_188_662),
+        (7128, 3_220_774_883),
+        (7192, 3_220_361_104),
+        (7256, 3_219_947_326),
+        (7320, 3_219_533_547),
+        (7384, 3_219_119_768),
+        (7448, 3_218_705_989),
+        (7512, 3_218_292_210),
+        (7576, 3_217_878_431),
+        (7640, 3_217_464_653),
+        (7704, 3_217_050_874),
+        (7768, 3_216_637_095),
+        (7832, 3_216_223_316),
+        (7896, 3_215_809_537),
+        (7960, 3_215_395_758),
+        (8000, 3_215_137_147),
+        (8064, 3_214_723_368),
+        (8128, 3_214_309_589),
+        (8192, 3_213_895_810),
+        (8256, 3_213_482_031),
+        (8320, 3_213_068_253),
+        (8384, 3_212_472_083),
+        (8448, 3_211_644_526),
+    ];
+    let found = moves(found).into_iter();
+    let found: Vec<_> = found
+        .map(|(frame, value)| (frame, value.to_bits()))
+        .collect();
+    assert_eq!(found[..expected.len()], expected);
+}

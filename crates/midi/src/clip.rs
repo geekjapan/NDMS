@@ -243,6 +243,19 @@ pub(crate) fn value_at(points: &[Point], beat: f64, switch: bool) -> f32 {
     }
 }
 
+/// The value of a note's expression at a beat of the note, as `NoteExpr::valueAt` (MidiClip.cpp
+/// 21-37). Its points hold their beats in single precision.
+fn expression_value(points: &[Point], beat: f64) -> f32 {
+    let right = points.partition_point(|point| point.beat <= beat);
+    let (Some(left), Some(next)) = (right.checked_sub(1), points.get(right)) else {
+        return points[right.saturating_sub(1)].value;
+    };
+    let left = points[left];
+    let span = f64::from(next.beat as f32 - left.beat as f32);
+    let part = (beat - left.beat) / span;
+    f64::from(next.value - left.value).mul_add(part, f64::from(left.value)) as f32
+}
+
 impl Point {
     fn value_towards(self, next: Self, beat: f64) -> f32 {
         let t = (beat - self.beat) / (next.beat - self.beat);
@@ -545,7 +558,7 @@ impl Clip {
         let local = clock.beat(sample - clock.sample_offset(shift)) - origin;
         note.expressions
             .each_ref()
-            .map(|points| (!points.is_empty()).then(|| value_at(points, local, false).to_bits()))
+            .map(|points| (!points.is_empty()).then(|| expression_value(points, local).to_bits()))
     }
 
     pub fn schedule(
@@ -954,7 +967,7 @@ impl<'a> NoteClock<'a> {
                 self.clock.beat(sample) - self.origin
             }
         };
-        value_at(points, beat, false)
+        expression_value(points, beat)
     }
 
     /// Frames from the call that begins at `call` to a beat of the note.
