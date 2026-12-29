@@ -34,7 +34,7 @@ pub fn effect_uses_sidechain(track: &Value, stage: DeviceKind, slot: usize, sour
         })
 }
 
-fn effect_ids<'a>(
+pub(super) fn effect_ids<'a>(
     edit: &'a mut Candidate<'_>,
     owner: LinkOwner,
     kind: DeviceKind,

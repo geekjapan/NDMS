@@ -661,6 +661,9 @@ impl ProjectSession {
     }
 
     pub fn device_id(&self, track: TrackId, kind: DeviceKind, index: usize) -> Option<DeviceId> {
+        if track == TrackId::MASTER && kind == DeviceKind::Audio {
+            return self.master_audio_device_id(index);
+        }
         self.device_id_at_track_index(self.track_index(track)?, kind, index)
     }
 

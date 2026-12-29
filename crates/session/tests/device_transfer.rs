@@ -1092,3 +1092,42 @@ fn f0463_master_rack_layout_retains_the_unselected_header_identity_for_transfer(
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.master_audio_device_id(2), Some(untouched));
 }
+
+#[test]
+fn f0463_reordering_master_cards_keeps_local_and_remote_routes_on_their_devices() {
+    let mut session = fixture(
+        json!([{"type":0,"cvLinks":[{"sourceKind":0,"targetTrack":-2,"device":2}]}]),
+        json!({"devices":[{"builtinKind":4},{"builtinKind":3},{"builtinKind":1}],
+            "cvLinks":[{"sourceKind":1,"sourceDevice":0,"targetTrack":-1,"device":1}],
+            "automation":[{"target":2,"deviceIndex":0,"paramIndex":2,"points":[]},
+                          {"target":3,"deviceIndex":1,"paramIndex":0,"points":[]},
+                          {"target":6,"points":[]}]}),
+    );
+    let device = session.master_audio_device_id(2).unwrap();
+    let before = session.document().manifest().clone();
+    let cmd = Command::MoveMasterDeviceCard { device, index: 0 };
+    assert!(serde_json::to_value(&cmd).is_err());
+    session.apply(session.stamp(), &[cmd]).unwrap();
+    let after = session.document().manifest().clone();
+    assert_eq!(
+        session.device_id(TrackId::MASTER, DeviceKind::Audio, 0),
+        Some(device)
+    );
+    assert_eq!(
+        after["master"]["devices"][0],
+        before["master"]["devices"][2]
+    );
+    assert_eq!(after["tracks"][0]["cvLinks"][0]["device"], 0);
+    assert_eq!(after["master"]["cvLinks"][0]["sourceDevice"], 1);
+    assert_eq!(after["master"]["cvLinks"][0]["device"], 2);
+    assert_eq!(after["master"]["automation"][0]["deviceIndex"], 1);
+    assert_eq!(after["master"]["automation"][1]["deviceIndex"], 2);
+    assert_eq!(
+        after["master"]["automation"][2],
+        before["master"]["automation"][2]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}

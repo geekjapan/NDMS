@@ -1109,6 +1109,11 @@ pub enum Command {
         index: usize,
     },
     #[serde(skip)]
+    MoveMasterDeviceCard {
+        device: DeviceId,
+        index: usize,
+    },
+    #[serde(skip)]
     PasteDeviceClipboard {
         destination: crate::DeviceClipboardDestination,
         snapshot: crate::DeviceSnapshot,

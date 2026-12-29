@@ -59,33 +59,48 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             list(master, "devices")?.push(row);
             edit.ids.master_audio_devices_mut().push(DeviceId::new());
         }
-        MoveDevice { device, index } => {
-            let position = position(edit, *device)?;
-            let count = edit.ids.0[position.track].devices(position.kind).len();
+        MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
+            let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
+                let slot = edit
+                    .ids
+                    .master_audio_device_index(*device)
+                    .ok_or(SessionError::UnknownDevice(*device))?;
+                (
+                    LinkOwner::Master,
+                    DeviceKind::Audio,
+                    slot,
+                    edit.ids.master_audio_devices_mut().len(),
+                )
+            } else {
+                let pos = position(edit, *device)?;
+                (
+                    LinkOwner::Track(pos.track),
+                    pos.kind,
+                    pos.index,
+                    edit.ids.0[pos.track].devices(pos.kind).len(),
+                )
+            };
             if *index >= count {
                 return Err(SessionError::InvalidEdit(
                     "device destination is out of bounds",
                 ));
             }
-            if *index == position.index {
+            if *index == slot {
                 return Ok(());
             }
             let mut order: Vec<_> = (0..count).collect();
-            let from = order.remove(position.index);
+            let from = order.remove(slot);
             order.insert(*index, from);
             let mut mapping = vec![None; count];
             for (new, old) in order.into_iter().enumerate() {
                 mapping[old] = Some(new);
             }
-            remap(edit, position.track, position.kind, &mapping)?;
-            let devices = list(
-                &mut edit.manifest["tracks"][position.track],
-                field(position.kind),
-            )?;
-            let moved = devices.remove(position.index);
+            remap_bus(edit, owner, kind, &mapping)?;
+            let devices = list(bus_mut(&mut edit.manifest, owner), field(kind))?;
+            let moved = devices.remove(slot);
             devices.insert(*index, moved);
-            let ids = edit.ids.0[position.track].device_chain_mut(position.kind);
-            let moved = ids.remove(position.index);
+            let ids = transfer::effect_ids(edit, owner, kind);
+            let moved = ids.remove(slot);
             ids.insert(*index, moved);
         }
         PasteDeviceClipboard {
