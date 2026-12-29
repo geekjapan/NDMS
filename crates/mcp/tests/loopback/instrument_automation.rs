@@ -219,3 +219,91 @@ fn switching_instruments_rebinds_shared_ids_and_leaves_missing_ids_inactive() {
     });
     assert_eq!(session.document().manifest(), &before);
 }
+
+#[test]
+fn only_the_direct_instrument_can_claim_a_named_parameter() {
+    let plugin = ndms_session::PluginId::Vst2(77);
+    let mut session = session(json!([
+        {"type":1,"instrument":{"kind":6},"devices":[{"builtinKind":-1,"pluginId":plugin}],
+         "automation":[
+            {"target":3,"deviceIndex":0,"paramIndex":12,"pluginParamId":"osc1wave"},
+            {"target":3,"deviceIndex":-1,"paramIndex":13,"pluginParamId":"osc1wave","chain":0,"slot":-1},
+            {"target":3,"deviceIndex":-1,"paramIndex":14,"pluginParamId":"osc1wave","slot":0}
+        ]},
+        {"type":1,"instrument":{"kind":-1,"pluginId":plugin},"automation":[
+            {"target":3,"deviceIndex":-1,"paramIndex":15,"pluginParamId":"cutoff"}
+        ]},
+        {"type":1,"instrument":{"kind":3},"automation":[
+            {"target":3,"deviceIndex":-1,"paramIndex":16,"pluginParamId":"macro1"}
+        ]},
+        {"type":1,"automation":[{"target":3,"pluginParamId":"cutoff","points":[]}]}
+    ]));
+    let mut server = McpServer::start(0).unwrap();
+    let [volt, hosted, rack, synth] = std::array::from_fn(|i| session.track_id(i).unwrap());
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    owner(&mut server, &mut session, |client| {
+        let list = |track| result(&client.tool("list_automation", json!({"trackId":track}), None));
+        for (track, indices) in [(volt, &[12, 13, 14][..]), (hosted, &[15]), (rack, &[16])] {
+            let lanes = list(track);
+            for (index, param) in indices.iter().enumerate() {
+                assert_eq!(lanes[index]["paramIndex"], *param);
+                let denied = client.tool(
+                    "set_automation_points",
+                    json!({"trackId":track,"laneIndex":index,
+                        "points":[{"beat":0,"value":0.4,"curve":0}]}),
+                    None,
+                );
+                assert_eq!(denied["result"]["isError"], true);
+                assert_eq!(recent(&denied), &json!(stamp));
+            }
+        }
+        let add = |track, id| {
+            client.tool(
+                "add_instrument_param_automation",
+                json!({"trackId":track,"paramId":id}),
+                None,
+            )
+        };
+        assert_eq!(add(hosted, "cutoff")["result"]["isError"], true);
+        assert_eq!(add(rack, "macro1")["result"]["isError"], true);
+        assert_eq!(result(&add(synth, "cutoff")), 0);
+        assert_eq!(list(synth)[0]["paramIndex"], 5);
+        assert_eq!(result(&add(volt, "osc1wave")), 3);
+        assert_eq!(list(volt)[3]["paramIndex"], 0);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+    });
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn protected_or_ambiguous_named_curves_are_not_replaced() {
+    let dense: Vec<_> = (0..257)
+        .map(|beat| json!({"beat":beat,"value":0.1}))
+        .collect();
+    let mut session = session(json!([{"type":1,"instrument":{"kind":6},"automation":[
+        {"target":3,"pluginParamId":"osc1wave","points":dense},
+        {"target":3,"pluginParamId":"fil1freq","points":[],"suppressRead":true},
+        {"target":3,"pluginParamId":"volume","points":[]},
+        {"target":3,"pluginParamId":"volume","points":[]},
+        {"target":3,"pluginParamId":"unknown","paramIndex":0,"points":[]}
+    ]}]));
+    let mut server = McpServer::start(0).unwrap();
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    owner(&mut server, &mut session, |client| {
+        for index in 0..5 {
+            let edit = client.tool(
+                "set_automation_points",
+                json!({
+                    "trackId":track,"laneIndex":index,"points":[{"beat":0,"value":0.4,"curve":0}]
+                }),
+                None,
+            );
+            assert_eq!(edit["result"]["isError"], true, "lane {index}");
+            assert_eq!(recent(&edit), &json!(stamp));
+        }
+    });
+    assert_eq!(session.document().manifest(), &before);
+}
