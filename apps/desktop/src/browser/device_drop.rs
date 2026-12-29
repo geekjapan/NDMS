@@ -25,6 +25,12 @@ pub(crate) enum Source {
     Builtin(DeviceKind, i32),
     Rhythm(Arc<OnceLock<Result<PreparedFactoryKit, String>>>),
     Plugin(DeviceKind, PluginId, String),
+    PluginPreset {
+        stage: DeviceKind,
+        plugin_name: String,
+        preset_name: String,
+        state: Arc<ndms_plugins::PluginState>,
+    },
     Factory(&'static FactoryPreset),
     User(PresetPatch, String),
     SavedInstrument(crate::custom_devices::library::Drag),
@@ -49,7 +55,9 @@ impl Source {
 
     pub(crate) fn stage(&self) -> DeviceKind {
         match self {
-            Self::Builtin(stage, _) | Self::Plugin(stage, _, _) => *stage,
+            Self::Builtin(stage, _)
+            | Self::Plugin(stage, _, _)
+            | Self::PluginPreset { stage, .. } => *stage,
             Self::Factory(preset) => preset.kind,
             Self::User(patch, _) => patch.kind,
             Self::SavedInstrument(_) | Self::Rhythm(_) => DeviceKind::Instrument,
@@ -59,6 +67,7 @@ impl Source {
     pub(crate) fn plugin(&self) -> Option<PluginId> {
         match self {
             Self::Plugin(_, id, _) => Some(*id),
+            Self::PluginPreset { state, .. } => Some(state.plugin_id()),
             _ => None,
         }
     }
@@ -69,7 +78,7 @@ impl Source {
             Self::Rhythm(_) => Some(12),
             Self::Factory(preset) => Some(preset.builtin_kind),
             Self::User(patch, _) => Some(patch.builtin_kind),
-            Self::Plugin(..) | Self::SavedInstrument(_) => None,
+            Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
         }
     }
 
@@ -99,6 +108,20 @@ impl Source {
                 index: (*stage == DeviceKind::Audio).then_some(index),
                 plugin_id: *plugin_id,
                 name: name.clone(),
+            },
+            Self::PluginPreset {
+                stage,
+                plugin_name,
+                preset_name,
+                state,
+            } => Command::ApplyHostedPreset {
+                track,
+                index: (*stage == DeviceKind::Audio).then_some(index),
+                existing: None,
+                plugin_id: state.plugin_id(),
+                plugin_name: plugin_name.clone(),
+                preset_name: preset_name.clone(),
+                bytes: state.as_bytes().to_vec(),
             },
             Self::SavedInstrument(saved) => return saved.instrument_command(session, track),
             _ => Command::InsertDevice {
@@ -301,6 +324,11 @@ impl Request {
         self.source.plugin()
     }
 
+    pub(crate) fn matches_plugin(&self, item: &ndms_plugins::PluginDescriptor) -> bool {
+        self.plugin() == Some(item.id)
+            && crate::settings::plugin_visibility::plugin_stage(item) == Some(self.source.stage())
+    }
+
     pub(crate) fn places_instrument(&self) -> bool {
         self.source.stage() == DeviceKind::Instrument
             && matches!(self.target, Target::NewTrack { .. } | Target::Track { .. })
@@ -332,7 +360,10 @@ impl Request {
                 let reservation = session.reserve_track();
                 let track = reservation.id();
                 let name = match &self.source {
-                    Source::Plugin(_, _, name) => name.clone(),
+                    Source::Plugin(_, _, name)
+                    | Source::PluginPreset {
+                        plugin_name: name, ..
+                    } => name.clone(),
                     _ => TrackKind::DEFAULT_INSTRUMENT_NAME.to_owned(),
                 };
                 commands.push(Command::CreateReservedTrack {
@@ -342,7 +373,10 @@ impl Request {
                 });
                 commands.push(self.source.insert(session, track, 0)?);
                 self.apply_preset(track, 0, &mut commands)?;
-                if !matches!(self.source, Source::Factory(_) | Source::User(..)) {
+                if !matches!(
+                    self.source,
+                    Source::Factory(_) | Source::User(..) | Source::PluginPreset { .. }
+                ) {
                     commands.push(Command::CreateMidiClip {
                         track,
                         start_beat: beat,

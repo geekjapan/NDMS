@@ -1684,7 +1684,7 @@ impl Desktop {
                     .device_editor
                     .browser_plugin_catalog(workspace.session.stamp().generation)
                     .iter()
-                    .any(|descriptor| descriptor.id == id)
+                    .any(|descriptor| request.matches_plugin(descriptor))
         }) {
             self.status(
                 "The dropped plug-in is no longer available in the approved browser catalog.",
