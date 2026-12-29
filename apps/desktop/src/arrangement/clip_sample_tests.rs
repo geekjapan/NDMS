@@ -826,8 +826,7 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
         for bpm in [90, 180] {
             let output = render_sampler_drop(reopened.document(), bpm);
             let end = (1.25 * 48_000. * 60. / f64::from(bpm)) as usize;
-            let window = &output[end / 5..end * 2 / 5];
-            let magnitude = |hz: f64| {
+            let magnitude = |window: &[[f32; 2]], hz: f64| {
                 let [real, imaginary] =
                     window
                         .iter()
@@ -840,13 +839,24 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
                         });
                 real.hypot(imaginary)
             };
-            let hz = (80..=470)
-                .step_by(5)
-                .map(f64::from)
-                .map(|hz| (hz, magnitude(hz)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .unwrap()
-                .0;
+            let peak = |window: &[[f32; 2]]| {
+                (80..=470)
+                    .step_by(5)
+                    .map(f64::from)
+                    .map(|hz| (hz, magnitude(window, hz)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap()
+                    .0
+            };
+            // Native Complex Pro peaks at 120 Hz early in the -12 st segment.
+            let early = peak(&output[end / 5..end * 2 / 5]);
+            let native = match (pitch, bpm) {
+                (-12, _) => 120.,
+                (12, 90) => 435.,
+                _ => 440.,
+            };
+            assert_eq!(early, native, "{pitch} st, {bpm} BPM");
+            let hz = peak(&output[end / 5..end * 4 / 5]);
             assert!(
                 (hz - expected_hz).abs() < 10.,
                 "{pitch} st, {bpm} BPM: {hz} Hz"
@@ -1136,6 +1146,31 @@ fn f1136_sampler_crops_before_interpolating_native_warp_markers_and_bpm() {
         app.dispatch(Action::Undo, &ctx);
         assert_eq!(session(&app).document().manifest(), &before);
     }
+}
+
+#[test]
+fn f1136_sampler_does_not_copy_untrimmed_audio_from_outer_warp_anchors() {
+    let ctx = Context::default();
+    let (_temp, mut app) = project_with(&ctx, |manifest| {
+        warp_arrangement_clip(manifest);
+        let clip = &mut manifest["tracks"][0]["audioClips"][0];
+        clip["warpPlayStart"] = json!(0.);
+        clip["warpPlayEnd"] = json!(1.);
+        clip["warpMarkers"] = json!([
+            {"src":0,"beat":0.},{"src":12_000,"beat":0.25},{"src":24_000,"beat":1.}
+        ]);
+    });
+    drop_on_sampler(&mut app, &ctx);
+    let s = session(&app);
+    let (program, _) = s.sampler_editor_program(s.track_id(1).unwrap()).unwrap();
+    let source = Audio::read(&s.document().resolve_sample("samples/input.wav").unwrap()).unwrap();
+    let sample = assigned_sampler_audio(s);
+    assert_eq!(sample.frames.len(), 12_000);
+    assert!(sample.frames == source.frames[6_000..18_000]);
+    assert_eq!(
+        program.warp_markers(),
+        &[[0., 0.], [6_000., 0.125], [12_000., 0.5]]
+    );
 }
 
 #[test]

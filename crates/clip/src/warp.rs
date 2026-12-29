@@ -129,6 +129,37 @@ impl WarpRequest {
         self.plan.anchors.last().unwrap().position
     }
 
+    /// Rebase the saved warp to the integer PCM crop used by SamplerSliceProgram.FromClipWarp.
+    pub fn sampler_markers(&self, region: Range<usize>) -> Vec<[f64; 2]> {
+        let anchors = &self.plan.anchors;
+        let beat_at = |frame: usize| {
+            let frame = frame as f64;
+            let right = anchors
+                .partition_point(|a| a.source_frame < frame)
+                .clamp(1, anchors.len() - 1);
+            let a = anchors[right - 1];
+            let b = anchors[right];
+            let t = (frame - a.source_frame) / (b.source_frame - a.source_frame);
+            a.position + t * (b.position - a.position)
+        };
+        let start = beat_at(region.start);
+        let span = beat_at(region.end) - start;
+        if !span.is_finite() || span <= 0. {
+            return Vec::new();
+        }
+        let mut markers = vec![[0., 0.]];
+        for anchor in anchors {
+            let frame = anchor.source_frame.round_ties_even() - region.start as f64;
+            let beat = anchor.position - start;
+            let [previous, last_beat] = markers[markers.len() - 1];
+            if previous < frame && frame < region.len() as f64 && last_beat < beat && beat < span {
+                markers.push([frame, beat]);
+            }
+        }
+        markers.push([region.len() as f64, span]);
+        markers
+    }
+
     /// Check the stretch pitch without creating a cache or decoding PCM.
     pub fn validate_stretch_pitch(&self) -> Result<(), ClipError> {
         if self.mode.is_some() && self.frames() != 0 {
