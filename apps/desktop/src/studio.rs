@@ -502,6 +502,7 @@ impl StudioState {
                 Command::CopySessionSlot { track, scene, .. },
             ]
             | [Command::ClearSessionSlot { track, scene }]
+            | [Command::SetSessionSlotStopButton { track, scene, .. }]
             | [Command::CreateSessionMidiClip { track, scene, .. }] => {
                 if let Some(Command::CopySessionSlot {
                     source_track,
@@ -534,7 +535,10 @@ impl StudioState {
             }
             [Command::MoveSessionScene { to: scene, .. }]
             | [Command::InsertSessionScene { scene }]
-            | [Command::CaptureSessionScene { at: scene, .. }]
+            | [
+                Command::CaptureSessionScene { at: scene, .. },
+                Command::SetSessionScene { .. },
+            ]
             | [Command::DeleteSessionScene { scene }] => {
                 self.select_target(
                     session,

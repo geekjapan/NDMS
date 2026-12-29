@@ -257,6 +257,7 @@ fn slot_and_scene_context_actions_undo_without_losing_clips() {
         ("Lead · Keys · Scene 1", "Bypass follow actions"),
         ("Lead · Keys · Scene 1", "Duplicate below"),
         ("Edit slot on Keys in scene 3", "New MIDI clip"),
+        ("Edit slot on Keys in scene 3", "Remove stop button"),
         ("Edit scene 1", "Delete scene"),
         ("Edit scene 1", "Insert scene below"),
         ("Edit scene 1", "Duplicate scene"),
@@ -274,6 +275,7 @@ fn slot_and_scene_context_actions_undo_without_losing_clips() {
                 assert_eq!(slots[1]["name"], "Lead");
             }
             "New MIDI clip" => assert_eq!(slots[1]["scene"], 2),
+            "Remove stop button" => assert_eq!(after["tracks"][0]["sessionNoStop"], json!([2])),
             "Delete scene" => assert_eq!(after["sceneCount"], 2),
             "Insert scene below" => assert_eq!(after["tracks"][1]["sessionSlots"][0]["scene"], 2),
             "Duplicate scene" => assert_eq!(slots[1]["name"], "Lead"),

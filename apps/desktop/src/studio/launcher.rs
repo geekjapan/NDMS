@@ -1238,9 +1238,20 @@ impl GridControls<'_> {
                         )
                         .clicked()
                     {
-                        Command::CaptureSessionScene {
+                        self.input.commands.push(Command::CaptureSessionScene {
                             at: scene + 1,
                             active: active.to_vec(),
+                        });
+                        let name = match self.track_menu.language {
+                            Language::English => "Captured",
+                            Language::Japanese => "キャプチャ",
+                        };
+                        Command::SetSessionScene {
+                            scene: scene + 1,
+                            settings: SessionScenePatch {
+                                name: Some(name.into()),
+                                ..Default::default()
+                            },
                         }
                     } else if ui
                         .add_enabled(room, Button::new("Duplicate scene"))
@@ -1497,13 +1508,29 @@ impl GridControls<'_> {
                         }
                     }
                 }
-            } else if column.kind == TrackKind::Midi && ui.button("New MIDI clip").clicked() {
-                self.input.commands.push(Command::CreateSessionMidiClip {
-                    track,
-                    scene,
-                    length_beats: 4.,
-                });
-                ui.close();
+            } else {
+                if column.kind == TrackKind::Midi && ui.button("New MIDI clip").clicked() {
+                    self.input.commands.push(Command::CreateSessionMidiClip {
+                        track,
+                        scene,
+                        length_beats: 4.,
+                    });
+                    ui.close();
+                }
+                let enabled = column.no_stop.contains(&scene);
+                let name = if enabled {
+                    "Add stop button"
+                } else {
+                    "Remove stop button"
+                };
+                if ui.button(name).clicked() {
+                    self.input.commands.push(Command::SetSessionSlotStopButton {
+                        track,
+                        scene,
+                        enabled,
+                    });
+                    ui.close();
+                }
             }
             let paste = self.clipboard.filter(|clip| {
                 let source = clip.source;

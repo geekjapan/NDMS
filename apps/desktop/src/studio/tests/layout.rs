@@ -665,7 +665,7 @@ fn f2112_right_session_headers_keep_narrow_tracks_and_launch_controls_reachable(
     assert!(header.y1 <= launch.y0 && header.x1 > launch.x0 && header.x0 < launch.x1);
     assert_eq!(header.x0, launch.x0);
 
-    let point = length_position(&mut view, "Launch Held note on Bass in scene 1");
+    let point = session_point(&mut view, "Launch Held note on Bass in scene 1");
     view.frame(length_pointer(point, true, egui::Modifiers::NONE));
     let (input, _) = view.frame(length_pointer(point, false, egui::Modifiers::NONE));
     assert_eq!(
@@ -706,7 +706,7 @@ fn length_pointer(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) ->
     ]
 }
 
-fn length_position(view: &mut SessionView, label: &str) -> egui::Pos2 {
+fn session_point(view: &mut SessionView, label: &str) -> egui::Pos2 {
     let (_, tree) = view.frame(vec![]);
     let bounds = control(&tree, label).1.bounds().unwrap();
     assert!(bounds.x0 >= 0. && bounds.x1 <= f64::from(view.width));
@@ -744,7 +744,7 @@ fn session_inspector_length_drags_in_beats_and_shift_sixteenths_with_one_undo_ea
         ("Length · 0.4.0", egui::Modifiers::NONE, 6.),
         ("Length · 1.0.0", egui::Modifiers::SHIFT, 6.5),
     ] {
-        let from = length_position(&mut view, label);
+        let from = session_point(&mut view, label);
         assert!(
             view.frame_modified(length_pointer(from, true, modifier), modifier)
                 .0
@@ -795,7 +795,7 @@ fn session_inspector_length_accepts_keyboard_musical_input_and_uses_current_mete
     let input = view.key(egui::Key::Enter);
     apply_length(&mut view, track, input, 13.5);
 
-    let pos = length_position(&mut view, "Length · 2.1.2");
+    let pos = session_point(&mut view, "Length · 2.1.2");
     let alt = egui::Modifiers::ALT;
     view.frame_modified(length_pointer(pos, true, alt), alt);
     view.frame_modified(length_pointer(pos, false, alt), alt);
@@ -807,9 +807,9 @@ fn session_inspector_length_accepts_keyboard_musical_input_and_uses_current_mete
     view.key(egui::Key::Enter);
     view.frame(vec![egui::Event::Text("256.0.1".into())]);
     assert!(view.key(egui::Key::Enter).commands.is_empty());
-    length_position(&mut view, "Length · 0.2.1");
+    session_point(&mut view, "Length · 0.2.1");
 
-    let menu = length_position(&mut view, "Length presets");
+    let menu = session_point(&mut view, "Length presets");
     view.frame(length_pointer(menu, true, egui::Modifiers::NONE));
     view.frame(length_pointer(menu, false, egui::Modifiers::NONE));
     let input = view.click("64 bars");
@@ -861,7 +861,7 @@ fn session_inspector_length_double_click_edits_audio_without_rewriting_the_sourc
     view.preferences.session_grid = Across;
     let track = view.session.track_id(1).unwrap();
     view.studio.select_slot(view.session.stamp(), track, 1);
-    let pos = length_position(&mut view, "Length · 0.4.0");
+    let pos = session_point(&mut view, "Length · 0.4.0");
     for pressed in [true, false, true, false] {
         let input = view
             .frame(length_pointer(pos, pressed, egui::Modifiers::NONE))
@@ -1268,5 +1268,87 @@ fn f1992_launch_context_keeps_selection_and_slot_edit_selects_the_clips_track() 
         };
         assert_eq!(input.select_track, selected_track);
         assert_eq!(view.studio.session_selection(&view.session), Some(target));
+    }
+}
+
+#[test]
+fn scene_menu_captures_only_playing_clips_and_names_and_selects_the_new_row() {
+    let mut view = SessionView::new(940., session());
+    let bass = view.session.track_id(0).unwrap();
+    let slots = view
+        .runtime
+        .launch
+        .as_mut()
+        .unwrap()
+        .slots
+        .as_mut()
+        .unwrap();
+    slots.active.push((bass, 2));
+    slots.pending.push((bass, 0));
+    let pos = session_point(&mut view, "Edit scene 1");
+    for pressed in [true, false] {
+        view.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    let before = view.session.document().manifest().clone();
+    let stamp = view.session.stamp();
+    let input = view.click("Capture playing clips below");
+    view.session.apply_manual(stamp, &input.commands).unwrap();
+    view.studio
+        .keep_selection_after_edit(stamp, &view.session, &input.commands);
+    assert_eq!(
+        view.studio.session_selection(&view.session),
+        Some(SessionSelection::Scene(1))
+    );
+    let after = view.session.document().manifest();
+    let captured = array(&after["session"]["scenes"])
+        .iter()
+        .find(|row| row["index"] == 1)
+        .unwrap();
+    assert_eq!(captured["name"], "Captured");
+    assert_eq!(filled_slot(&view.session, bass, 1).unwrap()["name"], "Gate");
+    assert!(filled_slot(&view.session, view.session.track_id(1).unwrap(), 1).is_none());
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+}
+
+#[test]
+fn slot_drag_cannot_commit_after_a_revision_change_escape_or_start_of_recording() {
+    for cancel in ["revision", "escape", "record"] {
+        let mut view = SessionView::new(940., session());
+        let from = session_point(&mut view, "Held note · Bass · Scene 1");
+        let to = session_point(&mut view, "Gate · Bass · Scene 3");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        view.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        view.frame(vec![egui::Event::PointerMoved(to)]);
+        match cancel {
+            "revision" => {
+                view.session
+                    .apply_manual(
+                        view.session.stamp(),
+                        &[Command::InsertSessionScene { scene: 0 }],
+                    )
+                    .unwrap();
+            }
+            "escape" => {
+                view.key(egui::Key::Escape);
+            }
+            _ => view.runtime.session_recording = true,
+        }
+        let input = view.frame(vec![button(to, false)]).0;
+        assert!(input.commands.is_empty(), "{cancel}");
+        assert!(input.playback.is_none(), "{cancel}");
     }
 }
