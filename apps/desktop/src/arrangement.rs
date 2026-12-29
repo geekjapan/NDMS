@@ -359,21 +359,71 @@ impl Arrangement {
         else {
             return Vec::new();
         };
-        let mut scope = linked_targets(session, song, track, index, self.picked_alone);
-        for &(id, alone) in &self.additional {
-            if let Some((track, index)) = find_clip(session, song, id) {
-                for candidate in linked_targets(session, song, track, index, alone) {
-                    if let Some(existing) =
-                        scope.iter_mut().find(|target| target.id == candidate.id)
-                    {
-                        existing.partner &= candidate.partner;
-                    } else {
-                        scope.push(candidate);
-                    }
+        if self.additional.is_empty() {
+            return linked_targets(session, song, track, index, self.picked_alone);
+        }
+        let additional = self.resolve_additional(session, song);
+        // Select All already covers every partner. Preserve the pick order and
+        // avoid scanning linked lanes again for each of their clips.
+        let complete =
+            additional.len() + 1 == song.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+        let mut scope = linked_targets(session, song, track, index, self.picked_alone || complete);
+        if complete {
+            scope.extend(additional.into_iter().map(|(item, _)| item));
+            return scope;
+        }
+        let mut indices: std::collections::HashMap<_, _> =
+            scope.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        for (item, alone) in additional {
+            for candidate in linked_targets(session, song, item.track, item.index, alone) {
+                if let Some(&index) = indices.get(&candidate.id) {
+                    scope[index].partner &= candidate.partner;
+                } else {
+                    indices.insert(candidate.id, scope.len());
+                    scope.push(candidate);
                 }
             }
         }
         scope
+    }
+
+    fn resolve_additional<'a>(
+        &self,
+        session: &ProjectSession,
+        song: &'a Song,
+    ) -> Vec<(ClipTarget<'a>, bool)> {
+        if self.additional.is_empty() {
+            return Vec::new();
+        }
+        let mut wanted: std::collections::HashMap<_, _> = self
+            .additional
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, alone))| (id, (i, alone)))
+            .collect();
+        let mut found = vec![None; self.additional.len()];
+        'tracks: for track in &song.tracks {
+            for (index, clip) in track.clips.iter().enumerate() {
+                if let Some(id) = clip_id(session, track, index)
+                    && let Some((i, alone)) = wanted.remove(&id)
+                {
+                    found[i] = Some((
+                        ClipTarget {
+                            id,
+                            index,
+                            track,
+                            clip,
+                            partner: false,
+                        },
+                        alone,
+                    ));
+                    if wanted.is_empty() {
+                        break 'tracks;
+                    }
+                }
+            }
+        }
+        found.into_iter().flatten().collect()
     }
 
     pub(crate) fn selected_audio<'a>(
@@ -439,15 +489,14 @@ impl Arrangement {
         session: &ProjectSession,
         song: &Song,
     ) -> Vec<(ClipId, Selection)> {
-        self.additional
-            .iter()
-            .filter_map(|&(id, _)| {
-                let (track, index) = find_clip(session, song, id)?;
-                matches!(track.clips[index].content, ClipContent::Midi(_)).then_some((
-                    id,
+        self.resolve_additional(session, song)
+            .into_iter()
+            .filter_map(|(target, _)| {
+                matches!(target.clip.content, ClipContent::Midi(_)).then_some((
+                    target.id,
                     Selection {
-                        track: track.id,
-                        clip: Some(index),
+                        track: target.track.id,
+                        clip: Some(target.index),
                     },
                 ))
             })
@@ -1117,6 +1166,9 @@ impl Arrangement {
         {
             self.drag = None;
             self.clip_press = None;
+            if self.range_drag.take().is_some() {
+                self.time_range = None;
+            }
         }
         let bounds = ui.available_rect_before_wrap();
         let width = bounds.width();
@@ -1396,7 +1448,7 @@ impl Arrangement {
         ui.painter().rect_filled(body_header, 0.0, themed(PANEL));
         let mut drag_preview = Vec::new();
         let selection = self.selected_scope(session, song);
-        let selected_partners: Vec<_> = selection
+        let selected_partners: std::collections::HashSet<_> = selection
             .iter()
             .skip(1)
             .map(|candidate| candidate.id)
@@ -2763,7 +2815,7 @@ impl Arrangement {
         session: &ProjectSession,
         input: &mut ArrangementInput,
         drag_preview: &mut Vec<DragPreview<'a>>,
-        selected_partners: &[ClipId],
+        selected_partners: &std::collections::HashSet<ClipId>,
         over_new_rows: bool,
     ) {
         let commands = &mut input.commands;
@@ -2786,7 +2838,12 @@ impl Arrangement {
             });
         let response = ui.interact(shown, ui.id().with(("clip", id)), Sense::click_and_drag());
         response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &clip.title)
+            WidgetInfo::selected(
+                WidgetType::SelectableLabel,
+                true,
+                selected || selected_partners.contains(&id),
+                &clip.title,
+            )
         });
         let authored = clip_document(session, track, index);
         let adsr_frame = clip_adsr_frame(rect, clip.end - clip.start);

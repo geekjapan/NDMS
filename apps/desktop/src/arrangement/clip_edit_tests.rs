@@ -887,3 +887,46 @@ fn f0170_during_playback_clip_and_lane_clicks_select_without_seeking() {
     assert_eq!(ui.app.playback.beat, 2.25);
     assert!(ui.app.playback.playing);
 }
+
+#[test]
+fn f0170_all_across_linked_lanes_reports_each_member_once_and_moves_as_one_edit() {
+    let mut ui = linked();
+    let first = ui.frame(vec![]);
+    click_control(&mut ui, &first, "Source");
+    ui.chord(Modifiers::COMMAND, Key::A);
+    let before = ui.manifest().clone();
+    let display = ui.frame(vec![]);
+    for title in ["Source", "Matched", "Crossing", "Outside"] {
+        assert_eq!(
+            control(&display, title).1.toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "{title}"
+        );
+    }
+    assert_eq!(
+        ui.selected_titles(),
+        ["Source", "Matched", "Crossing", "Outside"]
+    );
+    ui.chord(Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(spans(&ui, 2), [(1.5, 5.5)]);
+    assert_eq!(spans(&ui, 3), [(1.5, 5.5)]);
+    assert_eq!(spans(&ui, 4), [(0.5, 6.5)]);
+    assert_eq!(spans(&ui, 5), [(0.5, 6.5)]);
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0170_cancelled_shift_band_leaves_no_editable_range() {
+    let mut ui = Harness::new(48.);
+    let p = bounds(control(&ui.frame(vec![]), "Phrase").1).center();
+    let end = p + vec2(60., 0.);
+    let before = ui.workspace().session.stamp();
+    clip_press(&mut ui, p, Modifiers::SHIFT);
+    ui.frame_with_modifiers(vec![Event::PointerMoved(end)], Modifiers::SHIFT);
+    assert!(ui.workspace().arrangement.has_time_selection());
+    ui.frame(vec![Event::WindowFocused(false)]);
+    ui.frame(vec![pointer(end, false)]);
+    assert!(!ui.workspace().arrangement.has_time_selection());
+    ui.chord(Modifiers::COMMAND | Modifiers::SHIFT, Key::I);
+    assert_eq!(ui.workspace().session.stamp(), before);
+}
