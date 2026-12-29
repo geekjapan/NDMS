@@ -165,6 +165,13 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         } => {
             preset::apply_rack(edit, *target, *kind, *builtin_kind, preset)?;
         }
+        ApplyCustomPreset {
+            target,
+            kind,
+            preset,
+        } => {
+            preset::apply_custom(edit, *target, *kind, preset)?;
+        }
         SetBuiltinDeviceParameters {
             track,
             chain,
