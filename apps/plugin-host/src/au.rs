@@ -42,29 +42,17 @@ fn status(operation: &str, value: i32) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn component_description(id: PluginId) -> AudioComponentDescription {
-    let (kind, subtype, manufacturer) = match id {
-        PluginId::AuInstrument {
-            subtype,
-            manufacturer,
-        } => (
-            kAudioUnitType_MusicDevice,
-            u32::from_be_bytes(subtype),
-            u32::from_be_bytes(manufacturer),
-        ),
-        _ => (
-            kAudioUnitType_Effect,
-            kAudioUnitSubType_LowPassFilter,
-            kAudioUnitManufacturer_Apple,
-        ),
-    };
-    AudioComponentDescription {
-        componentType: kind,
-        componentSubType: subtype,
-        componentManufacturer: manufacturer,
+fn component_description(id: PluginId) -> Result<AudioComponentDescription, PluginError> {
+    let [kind, subtype, manufacturer] = id
+        .audio_unit_codes()
+        .ok_or(PluginError::InvalidRequest("expected an Audio Unit ID"))?;
+    Ok(AudioComponentDescription {
+        componentType: u32::from_be_bytes(kind),
+        componentSubType: u32::from_be_bytes(subtype),
+        componentManufacturer: u32::from_be_bytes(manufacturer),
         componentFlags: 0,
         componentFlagsMask: 0,
-    }
+    })
 }
 
 pub(crate) fn scan_bundle(
@@ -75,7 +63,7 @@ pub(crate) fn scan_bundle(
 }
 
 fn find(id: PluginId) -> Result<Option<AudioComponent>, PluginError> {
-    let mut wanted = component_description(id);
+    let mut wanted = component_description(id)?;
     // Only query the exact approved type, subtype and manufacturer.
     let component = unsafe { AudioComponentFindNext(ptr::null_mut(), NonNull::from(&mut wanted)) };
     if component.is_null() {
@@ -409,26 +397,29 @@ impl Unit {
         let instance = Instance(handle);
         // Nota's AU wrapper captures the normalized parameter ranges before setting
         // the render format. The Low Pass cutoff range follows the AU's sample rate.
-        let parameter_ids = if instrument {
-            if !unsafe { AudioComponentInstanceCanDo(handle, MUSIC_DEVICE_MIDI_EVENT_SELECTOR) } {
+        let stock = descriptor.id == PluginId::AppleLowPass;
+        let parameter_ids = if stock {
+            vec![kLowPassParam_CutoffFrequency, kLowPassParam_Resonance]
+        } else {
+            if instrument
+                && !unsafe { AudioComponentInstanceCanDo(handle, MUSIC_DEVICE_MIDI_EVENT_SELECTOR) }
+            {
                 return Err(PluginError::Rejected(
                     "Audio Unit music device has no MIDI input".into(),
                 ));
             }
             if !unsafe { AudioComponentInstanceCanDo(handle, kAudioUnitRenderSelect as i16) } {
                 return Err(PluginError::Rejected(
-                    "Audio Unit music device has no audio render method".into(),
+                    "Audio Unit has no audio render method".into(),
                 ));
             }
             instance.parameter_ids()?
-        } else {
-            vec![kLowPassParam_CutoffFrequency, kLowPassParam_Resonance]
         };
         let mut parameters = Vec::new();
         for id in parameter_ids {
             let native: AudioUnitParameterInfo =
                 unsafe { instance.get(kAudioUnitProperty_ParameterInfo, GLOBAL, id)? };
-            let native_name = if instrument
+            let native_name = if !stock
                 && native
                     .flags
                     .contains(AudioUnitParameterOptions::Flag_HasCFNameString)
@@ -453,7 +444,7 @@ impl Unit {
                 AudioUnitParameterOptions::Flag_IsReadable
                     | AudioUnitParameterOptions::Flag_IsWritable,
             );
-            if instrument && !editable {
+            if !stock && !editable {
                 continue;
             }
             if !editable
@@ -465,7 +456,7 @@ impl Unit {
                     "invalid Audio Unit parameter metadata",
                 ));
             }
-            let name = if instrument {
+            let name = if !stock {
                 native_name.unwrap_or_else(|| {
                     let bytes: Vec<_> = native
                         .name
@@ -744,7 +735,7 @@ impl Unit {
         }
         .and_then(|object| object.downcast::<CFDictionary>().ok())
         .ok_or(PluginError::InvalidState)?;
-        let description = component_description(self.info.descriptor.id);
+        let description = component_description(self.info.descriptor.id)?;
         // A parsed property list has CF object values and CFString dictionary keys.
         let fields = unsafe { state.cast_unchecked::<CFString, CFType>() };
         for (key, expected) in [

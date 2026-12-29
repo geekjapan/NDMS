@@ -2,6 +2,9 @@
 
 #[cfg(target_os = "macos")]
 mod au;
+#[cfg(any(target_os = "macos", test))]
+#[path = "au/registry.rs"]
+mod au_registry;
 #[cfg(any(
     target_os = "macos",
     all(
