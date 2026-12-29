@@ -287,17 +287,17 @@ impl ParameterDevice<'_> {
             DeviceKind::Instrument => {
                 let entry = self.instrument()?;
                 let id = ndms_instruments::cv_parameter_id(entry.kind, index)?;
-                let name = match id {
-                    "fil1freq" | "cutoff" => "Cutoff",
-                    "bend" => "Bend",
-                    "bank" => "Bank",
-                    "bank_switch" => "Bank Switch",
-                    "volume" => "Volume",
-                    "sym" => "Pickup Symmetry",
-                    "dist" => "Pickup Distance",
-                    "tremdepth" => "Tremolo Depth",
-                    _ => id,
-                };
+                let name =
+                    ndms_instruments::parameter_name(entry.kind, index).unwrap_or(match id {
+                        "fil1freq" => "Cutoff",
+                        "bank" => "Bank",
+                        "bank_switch" => "Bank Switch",
+                        "volume" => "Volume",
+                        "sym" => "Pickup Symmetry",
+                        "dist" => "Pickup Distance",
+                        "tremdepth" => "Tremolo Depth",
+                        _ => id,
+                    });
                 Some(ParameterInfo {
                     name,
                     minimum: 0.0,
@@ -741,10 +741,15 @@ mod tests {
         };
         let drive = endpoint(DeviceKind::Midi, 0, 0);
         let cutoff = endpoint(DeviceKind::Instrument, 0, 16);
+        let view = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == 6)
+            .and_then(|entry| entry.parameters.iter().position(|p| p.id == "view"))
+            .unwrap();
         let unsupported = [
             endpoint(DeviceKind::Midi, 1, 0),
             endpoint(DeviceKind::Midi, 0, 8),
-            endpoint(DeviceKind::Instrument, 0, 15),
+            endpoint(DeviceKind::Instrument, 0, view),
         ];
         let connect = |target| Command::EditCv {
             edit: CvEdit::Connect {
@@ -862,6 +867,59 @@ mod tests {
         );
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.cv_link(owner, 0).unwrap().0, linked);
+    }
+
+    #[test]
+    fn every_instrument_control_but_the_card_size_is_a_named_target_that_undoes_and_reloads() {
+        for registration in ndms_instruments::REGISTRATIONS {
+            let project = ProjectDocument::new();
+            let mut manifest = project.manifest().clone();
+            manifest["tracks"] = json!([
+                {"type":1, "instrument":{"kind":registration.kind}, "modulators":[{"id":1,"kind":0}]}
+            ]);
+            let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+            let track = session.track_id(0).unwrap();
+            let device = CvDevice::Track {
+                id: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+            };
+            let owner = CvOwner::Track { track };
+            let offered: Vec<_> = session.cv_parameters(device).collect();
+            let expected: Vec<_> = (0..registration.parameters.len())
+                .filter(|&i| {
+                    ndms_instruments::named_automation_parameter(registration.kind, i).is_some()
+                })
+                .collect();
+            assert!(
+                offered.iter().map(|(index, _)| *index).eq(expected),
+                "kind {}",
+                registration.kind
+            );
+            let Some(&(parameter, info)) = offered.last() else {
+                panic!("kind {} has no CV target", registration.kind);
+            };
+            let connect = Command::EditCv {
+                edit: CvEdit::Connect {
+                    source: CvRouteSource::Modulator { owner, id: 1 },
+                    target: CvParameter { device, parameter },
+                },
+            };
+            session.apply(session.stamp(), &[connect]).unwrap();
+            let saved = session.document().manifest().clone();
+            assert_eq!(saved["tracks"][0]["cvLinks"][0]["param"], parameter);
+            session.undo(session.stamp()).unwrap();
+            assert!(session.cv_link(owner, 0).is_none());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &saved);
+
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().canonicalize().unwrap().join("Cables.nota");
+            ndms_storage::save_as(session.document(), &path).unwrap();
+            let reloaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+            let track = reloaded.track_id(0).unwrap();
+            let (link, reopened) = reloaded.cv_link(CvOwner::Track { track }, 0).unwrap();
+            assert_eq!(link.target().parameter, parameter);
+            assert_eq!(reopened.name, info.name);
+        }
     }
 
     #[test]

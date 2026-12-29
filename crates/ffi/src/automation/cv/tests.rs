@@ -396,7 +396,7 @@ fn nested_midi_moves_keep_the_surviving_cable_identity_on_undo() {
 }
 
 #[test]
-fn rack_cv_rejects_unavailable_volt_controls_and_keeps_pad_macros_distinct() {
+fn rack_cv_rejects_the_volt_card_size_and_keeps_pad_macros_distinct() {
     use crate::rack::{nota_rack_chain_instrument_param_set, nota_rack_macro_set};
     let e = nota_engine_create();
     let track = nota_engine_add_instrument_rack_track(e);
@@ -408,7 +408,12 @@ fn rack_cv_rejects_unavailable_volt_controls_and_keeps_pad_macros_distinct() {
             e, track, 0, lfo, -1, -1, -1, -1, 1, track, -1, chain, -1, param,
         )
     };
-    assert_eq!(nested(0, 15), -1);
+    let view = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 6)
+        .and_then(|entry| entry.parameters.iter().position(|p| p.id == "view"))
+        .unwrap();
+    assert_eq!(nested(0, view as i32), -1);
     assert_eq!(nested(1, 8), -1);
     assert_eq!(nested(1, 2), 0);
     assert_eq!(

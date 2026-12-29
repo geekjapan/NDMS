@@ -12,6 +12,8 @@ mod grain;
 mod keys;
 mod monolith;
 mod mosaic;
+mod names;
+pub use names::parameter_name;
 mod operator;
 pub use operator::{RATIOS as OPERATOR_RATIOS, preview_operator_modulation};
 mod pedals;
@@ -198,18 +200,9 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
     dsp::release_frames(dsp::rate(peak.clamp(0.0, 1.0), min, max, sample_rate))
 }
 
-/// Normalized CV targets with a voice-safe setter and a fixed render tail.
+/// Normalized CV targets. EngineCvTopology.cpp accepts every control except the saved card size.
 pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
-    named_automation_parameter(kind, index).filter(|id| {
-        matches!(
-            (kind, *id),
-            (5, "bend" | "cutoff")
-                | (6, "fil1freq")
-                | (12, "bank" | "bank_switch" | "volume")
-                | (18, _)
-                | (16, "sym" | "dist" | "tremdepth")
-        )
-    })
+    named_automation_parameter(kind, index)
 }
 
 pub(crate) trait VoiceEngine: Send {
