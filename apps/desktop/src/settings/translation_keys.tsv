@@ -120,6 +120,10 @@ browser.projects	Projects
 browser.projects_n	{0} projects	plural
 browser.remove_from_browser	Remove from browser
 browser.remove_from_favorites	Remove from Favorites
+browser.size_b	{0} B
+browser.size_gb	{0} GB
+browser.size_kb	{0} KB
+browser.size_mb	{0} MB
 browser.samples	{0} samples	plural
 browser.set_as_default	Set as default
 browser.show_similar_sounds	Show similar sounds

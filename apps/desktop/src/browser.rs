@@ -1860,7 +1860,7 @@ impl BrowserState {
                                     .truncate(),
                             );
                             if metadata {
-                                for (text, width) in file_metadata(row.path, file.bytes) {
+                                for (text, width) in file_metadata(tr, row.path, file.bytes) {
                                     ui.add_sized(
                                         [width, row_height],
                                         egui::Label::new(text).selectable(false).truncate(),
@@ -1994,7 +1994,7 @@ impl BrowserState {
                                         .atom_max_width(width),
                                 );
                             }
-                            for (text, width) in file_metadata(row.path, bytes) {
+                            for (text, width) in file_metadata(tr, row.path, bytes) {
                                 atoms.push_right(
                                     text.atom_size(vec2(width, height)).atom_max_width(width),
                                 );
@@ -2141,8 +2141,12 @@ impl BrowserState {
                                     insert = Some(entry.path.clone());
                                 }
                             }
+                            let mut heard = self.index.describe(row.path);
+                            if !heard.is_empty() {
+                                heard = format!("{title} · {heard}\n");
+                            }
                             response.on_hover_text(format!(
-                                "{}\n{}",
+                                "{heard}{}\n{}",
                                 entry.detail,
                                 file_path.unwrap_or(&entry.path).display()
                             ));
@@ -3928,18 +3932,30 @@ fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Op
     }
 }
 
-fn file_metadata(path: &Path, bytes: u64) -> [(egui::RichText, f32); 2] {
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-    let size = if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
+/// FileSize in BrowserView.cs:981-989.
+fn file_size(tr: &Translation, bytes: u64) -> String {
+    const K: f64 = 1024.0;
+    let size = bytes as f64;
+    let tenth = |n: f64| format!("{:.1}", (n * 10.0).round() / 10.0);
+    let (unit, number) = if size < K {
+        ("{0} B", bytes.to_string())
+    } else if size < K * K {
+        ("{0} KB", (size / K).round_ties_even().to_string())
+    } else if size < 10.0 * K * K {
+        ("{0} MB", tenth(size / (K * K)))
+    } else if size < K * K * K {
+        ("{0} MB", (size / (K * K)).round().to_string())
     } else {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+        ("{0} GB", tenth(size / (K * K * K)))
     };
+    tr.format(unit, &[&number])
+}
+
+fn file_metadata(tr: &Translation, path: &Path, bytes: u64) -> [(egui::RichText, f32); 2] {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     [
         (theme::secondary(extension), 32.0),
-        (theme::secondary(size), 66.0),
+        (theme::secondary(file_size(tr, bytes)), 66.0),
     ]
 }
 
@@ -4478,6 +4494,27 @@ mod tests {
     }
 
     #[test]
+    fn f1781_sizes_are_rounded_as_in_the_original_size_column() {
+        const K: u64 = 1024;
+        for (bytes, shown) in [
+            (0, "0 B"),
+            (K - 1, "1023 B"),
+            (K, "1 KB"),
+            (820 * K + 300, "820 KB"),
+            (2 * K + K / 2, "2 KB"),
+            (3 * K + K / 2, "4 KB"),
+            (K * K, "1.0 MB"),
+            (9 * K * K + K * K / 2, "9.5 MB"),
+            (12 * K * K + 500 * K, "12 MB"),
+            (12 * K * K + 512 * K, "13 MB"),
+            (K * K * K, "1.0 GB"),
+            (25 * K * K * K + 300 * K * K, "25.3 GB"),
+        ] {
+            assert_eq!(file_size(&Translation::default(), bytes), shown);
+        }
+    }
+
+    #[test]
     fn f1781_browse_shows_extension_and_size_from_the_approved_scan() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -4529,7 +4566,7 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.value() == Some("2 samples"))
         );
-        for (name, size) in [("Audio.WAV", "1.5 KiB"), ("Phrase.mid", "32 B")] {
+        for (name, size) in [("Audio.WAV", "2 KB"), ("Phrase.mid", "32 B")] {
             assert!(
                 nodes.iter().any(|(_, node)| {
                     node.label() == Some(name)
@@ -4544,7 +4581,7 @@ mod tests {
         for text in [
             "Audio.WAV",
             "WAV",
-            "1.5 KiB",
+            "2 KB",
             "Phrase.mid",
             "mid",
             "32 B",
