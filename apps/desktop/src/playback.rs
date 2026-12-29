@@ -97,7 +97,7 @@ use ndms_realtime::{
 use ndms_session::{DeviceId, HostedEffect, ProjectSession, TrackId};
 use ndms_transport::TempoMap;
 
-use self::graph_source::GraphSource;
+use self::graph_source::{GraphSource, LiveGraph};
 use crate::custom_devices;
 use crate::song::array;
 use crate::studio::{StudioLaunch, StudioPlayback, StudioRuntime, StudioSlots};
@@ -2839,6 +2839,19 @@ impl Playback {
         self.output.is_some() || self.playing
     }
 
+    fn live_graph(&mut self, session: &ProjectSession) -> Option<LiveGraph> {
+        let snapshot = self.snapshot?;
+        if snapshot.closed || snapshot.faulted || snapshot.render_faulted {
+            return None;
+        }
+        let ready = self.studio_ready(session);
+        let control = self.output.as_mut()?.control();
+        match &self.published {
+            Some(published) => published.live(control.requested_stamp(), session),
+            None => ready.then(|| LiveGraph::of(session)),
+        }
+    }
+
     fn advance_revision(&mut self, target: GraphStamp, presentation_only: bool) -> bool {
         let (Some(output), Some(old)) = (&mut self.output, self.graph_target) else {
             return false;
@@ -2866,9 +2879,9 @@ impl Playback {
             self.hosted_loads.advance_submitted(old, target);
         }
         self.graph_target = Some(target);
-        self.typing.advance_fold(old, target);
+        self.typing.follow(old, target, None);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        self.midi_input.advance_fold(old, target);
+        self.midi_input.follow(old, target, None);
         for stamp in [
             self.snapshot.as_mut().map(|v| &mut v.stamp),
             self.cv_monitors.as_mut().map(|v| &mut v.graph),
@@ -3492,6 +3505,10 @@ impl Playback {
                         stereo,
                         source,
                     };
+                    let previous = control.requested_stamp();
+                    let held_keys = (map.as_ref())
+                        .filter(|_| change.continues() && hosted_attach.is_none())
+                        .map(|map| map.tracks().clone());
                     let result = if let GraphDestination::Listener { .. } = destination {
                         control
                             .publish_listener_preview(
@@ -3556,6 +3573,15 @@ impl Playback {
                     };
                     match result {
                         Ok(None) => {
+                            if let Some(tracks) = &held_keys {
+                                self.typing.follow(previous, target, Some(tracks));
+                                #[cfg(any(
+                                    target_os = "macos",
+                                    target_os = "linux",
+                                    target_os = "windows"
+                                ))]
+                                self.midi_input.follow(previous, target, Some(tracks));
+                            }
                             if let Some(slots) = slots {
                                 // The answers arrive together with the new graph.
                                 for &track in slots.keys() {

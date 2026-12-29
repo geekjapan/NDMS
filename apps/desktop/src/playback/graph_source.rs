@@ -2,9 +2,35 @@
 
 use ndms_engine::{GraphMap, StripIds};
 use ndms_project::ProjectDocument;
+use ndms_realtime::GraphStamp;
 use ndms_session::{DeviceKind, ProjectSession, TrackId};
 
-use super::track_order;
+use super::{stamp, track_order};
+
+/// The graph that hears live input, and its row for each track of the project. An edit drops no
+/// key press (recording/EngineRecordingMidi.cpp 62-80), so this is the last published graph
+/// while a newer one is prepared.
+pub(super) struct LiveGraph {
+    pub(super) stamp: GraphStamp,
+    rows: Vec<Option<usize>>,
+}
+
+impl LiveGraph {
+    /// A graph with the tracks of the project where the project has them.
+    pub(super) fn of(session: &ProjectSession) -> Self {
+        Self {
+            stamp: stamp(session),
+            rows: (0..track_order(session).len()).map(Some).collect(),
+        }
+    }
+
+    /// Leaves out a track that the graph does not have yet.
+    pub(super) fn rows(&self, tracks: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        (tracks.into_iter())
+            .filter_map(|track| *self.rows.get(track)?)
+            .collect()
+    }
+}
 
 /// Plays a project and follows its edits as `Playback` does, without a device.
 #[cfg(test)]
@@ -94,6 +120,18 @@ impl GraphSource {
     /// Where the state of the previous graph goes, or `None` for another project.
     pub(super) fn after(&self, previous: &Self) -> Option<GraphMap> {
         (self.generation == previous.generation).then(|| self.graph.after(&previous.graph))
+    }
+
+    pub(super) fn live(&self, stamp: GraphStamp, session: &ProjectSession) -> Option<LiveGraph> {
+        (self.generation == session.stamp().generation).then(|| LiveGraph {
+            stamp,
+            rows: (track_order(session).into_iter())
+                .map(|track| {
+                    let id = u64::from(track);
+                    (self.graph.tracks.iter()).position(|strip| strip.id == id)
+                })
+                .collect(),
+        })
     }
 
     /// Whether the session still has the tracks and devices of this graph, in the same places.
