@@ -771,6 +771,95 @@ mod tests {
     }
 
     #[test]
+    fn f1669_track_activation_loads_only_the_selected_device_and_undo_keeps_bypass() {
+        use crate::{
+            Action, Desktop,
+            devices_editor::tests::{frame, test_context, text_position},
+        };
+        use ndms_session::DeviceKind;
+
+        let ctx = test_context();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.replace(crate::project_template::new(), &ctx);
+        let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+        let plugin = PluginId::Vst2(42);
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch
+            .path()
+            .join(if cfg!(windows) { "Gain.dll" } else { "Gain.so" });
+        std::fs::write(&path, b"synthetic binary identity").unwrap();
+        let binary = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let inspector = &mut app.device_editor.plugins.binaries;
+        inspector.generation = Some(session.stamp().generation);
+        inspector.approved.insert(
+            plugin,
+            (
+                PluginDescriptor {
+                    id: plugin,
+                    name: "Fixture".into(),
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                    instrument: false,
+                },
+                binary,
+            ),
+        );
+        let insert = |name: &str, index| Command::InsertNamedHostedPlugin {
+            track,
+            index: Some(index),
+            plugin_id: plugin,
+            name: name.into(),
+        };
+        app.dispatch(
+            Action::Commands(vec![insert("First", 0), insert("Second", 1)]),
+            &ctx,
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let check = |app: &Desktop, active: bool| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(
+                app.playback.hosted_plan(session).unwrap().is_active(),
+                active
+            );
+            let devices = &session.document().manifest()["tracks"][1]["devices"];
+            assert_eq!(devices[0]["bypassed"], !active);
+            assert_eq!(devices[1]["bypassed"], true);
+        };
+        check(&app, false);
+        for label in ["First", "Allow and enable this plug-in"] {
+            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+            let point = text_position(&shapes, label);
+            let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
+            assert!(commands.is_empty());
+        }
+        check(&app, false);
+        let mut actions = Vec::new();
+        app.poll_plugin_editor(&ctx, &mut actions);
+        app.dispatch_frame_actions(&ctx, actions);
+        check(&app, true);
+        app.dispatch(Action::Undo, &ctx);
+        check(&app, false);
+        app.dispatch(Action::Redo, &ctx);
+        check(&app, true);
+        app.dispatch(
+            Action::Commands(vec![Command::RemoveDevice { device }]),
+            &ctx,
+        );
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.device_editor
+            .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+        text_position(&shapes, "Allow this plug-in to process audio");
+    }
+
+    #[test]
     fn f1669_approving_a_rack_child_survives_the_desktop_graph_refresh() {
         use crate::devices_editor::RackHostedRequest;
         use ndms_racks::{Chain, Child, Payload, RackKind, RackState};

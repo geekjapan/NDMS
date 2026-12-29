@@ -52,10 +52,10 @@ pub(super) struct PluginInspector {
     editor: Option<ActiveEditor>,
     pending_open: Option<(Target, bool)>,
     pub(super) focus: Option<super::HostedFocus>,
-    approval: Option<HostedApproval>,
+    approval: Option<(HostedApproval, bool)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
     pub(super) rack_approved: HashMap<DeviceId, Option<ApprovedBinary>>,
-    allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
+    pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     pictures: picture::Cache,
     notice: Option<(DeviceId, String)>,
@@ -402,13 +402,22 @@ impl PluginInspector {
         }
     }
 
-    pub(super) fn take_approval(&mut self) -> Option<HostedApproval> {
-        self.approval.take()
+    pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, bool)> {
+        self.approval.take().filter(|(approval, _)| {
+            same_binary(
+                approval.binary.as_ref(),
+                self.binaries.approved(approval.plugin_id),
+            )
+        })
     }
 
     pub(super) fn confirm_processing(&mut self, approval: &HostedApproval) {
         self.allowed.insert(
-            (approval.stamp.generation, approval.device),
+            (
+                approval.stamp.generation,
+                approval.device,
+                approval.plugin_id,
+            ),
             approval.binary.clone(),
         );
     }
@@ -417,7 +426,9 @@ impl PluginInspector {
         let Some(plugin) = plugin_id(card) else {
             return false;
         };
-        let permission = self.allowed.get(&(session.stamp().generation, card.id));
+        let permission = self
+            .allowed
+            .get(&(session.stamp().generation, card.id, plugin));
         match (permission, self.binaries.approved(plugin)) {
             (Some(None), None) => plugin == APPROVED,
             (Some(Some(approved)), Some(current)) => approved.same_approval(current),
@@ -538,11 +549,11 @@ impl PluginInspector {
         }
         let generation = session.map(|session| session.stamp().generation);
         self.allowed
-            .retain(|(approved, _), _| Some(*approved) == generation);
+            .retain(|(approved, _, _), _| Some(*approved) == generation);
         if self
             .approval
             .as_ref()
-            .is_some_and(|approval| Some(approval.stamp.generation) != generation)
+            .is_some_and(|(approval, _)| Some(approval.stamp.generation) != generation)
         {
             self.approval = None;
         }
@@ -892,22 +903,32 @@ impl PluginInspector {
                 ui.label(theme::secondary(
                     "Processing allowed for this project session.",
                 ));
-            } else if ui
-                .button(if plugin == APPROVED {
-                    "Allow Apple Lowpass processing"
-                } else {
-                    "Allow this plug-in to process audio"
-                })
-                .clicked()
-            {
-                self.approval = Some(HostedApproval {
-                    stamp: session.stamp(),
-                    track,
-                    device: card.id,
-                    plugin_id: plugin,
-                    binary: binary.clone(),
-                });
-                ui.ctx().request_repaint();
+            } else {
+                let enable = card.value["bypassed"] == true
+                    && ui.button("Allow and enable this plug-in")
+                        .on_hover_text("Allow audio processing for this device in this project session and turn off bypass.")
+                        .clicked();
+                if enable
+                    || ui
+                        .button(if plugin == APPROVED {
+                            "Allow Apple Lowpass processing"
+                        } else {
+                            "Allow this plug-in to process audio"
+                        })
+                        .clicked()
+                {
+                    self.approval = Some((
+                        HostedApproval {
+                            stamp: session.stamp(),
+                            track,
+                            device: card.id,
+                            plugin_id: plugin,
+                            binary: binary.clone(),
+                        },
+                        enable,
+                    ));
+                    ui.ctx().request_repaint();
+                }
             }
             self.show_editor_notice(ui, card.id);
             if let Some(status) = self.playback_loads.get(&(track, card.id)) {

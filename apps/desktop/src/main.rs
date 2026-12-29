@@ -325,7 +325,10 @@ enum Action {
     TrackEdit(ndms_session::Stamp, arrangement::TrackEdit, Vec<TrackId>),
     ConsolidateClips,
     AnalyzeAudioClip(ndms_session::Stamp, TrackId, usize, analysis::ClipAnalysis),
-    HostedApproval(devices_editor::HostedApproval),
+    HostedApproval {
+        approval: devices_editor::HostedApproval,
+        enable: bool,
+    },
     #[cfg(any(
         target_os = "macos",
         all(
@@ -1842,6 +1845,9 @@ impl Desktop {
             Some(edit) => deferred.push(Action::DeviceEditorEdit(edit)),
             None => {}
         }
+        if let Some((approval, enable)) = self.device_editor.poll_runtime_approval() {
+            deferred.push(Action::HostedApproval { approval, enable });
+        }
     }
 
     fn dispatch_frame_actions(&mut self, ctx: &Context, actions: Vec<Action>) {
@@ -3081,7 +3087,18 @@ impl Desktop {
                 )
             ))]
             Action::RackHosted(request, binary) => self.set_rack_hosted(ctx, request, binary),
-            Action::HostedApproval(approval) => {
+            Action::HostedApproval { approval, enable } => {
+                if enable
+                    && (self.device_editing_blocked()
+                        || self.strata_busy()
+                        || self.recording.busy()
+                        || self.recording.holds_transport())
+                {
+                    self.status(
+                        "Finish recording or the current edit before enabling this plug-in.",
+                    );
+                    return;
+                }
                 if let Some(workspace) = &self.workspace {
                     let plugin = approval.plugin_id;
                     match self
@@ -3093,8 +3110,20 @@ impl Desktop {
                                 job.cancel();
                             }
                             self.device_editor.confirm_hosted_processing(&approval);
-                            self.playback.hosted_approved(ctx, &workspace.session);
-                            self.status(format!("Plug-in approved for this session: {plugin}"));
+                            if enable {
+                                self.edit(ctx, |session| {
+                                    session.apply_manual(
+                                        approval.stamp,
+                                        &[Command::SetDeviceBypass {
+                                            device: approval.device,
+                                            bypassed: false,
+                                        }],
+                                    )
+                                });
+                            } else {
+                                self.playback.hosted_approved(ctx, &workspace.session);
+                                self.status(format!("Plug-in approved for this session: {plugin}"));
+                            }
                         }
                         Err(error) => self.error("Could not approve plug-in playback", error),
                     }
@@ -5237,9 +5266,6 @@ impl eframe::App for Desktop {
                 self.device_editor.receive_custom_notice(result);
             }
             self.poll_plugin_editor(ctx, &mut deferred);
-            if let Some(approval) = self.device_editor.poll_runtime_approval() {
-                deferred.push(Action::HostedApproval(approval));
-            }
             #[cfg(any(
                 target_os = "macos",
                 all(

@@ -528,6 +528,12 @@ impl DeviceEditor {
             }
             playback.hosted_load_status(session)
         });
+        self.plugins.allowed.clear();
+        if let Some(session) = session {
+            self.plugins
+                .allowed
+                .extend(playback.track_hosted_approvals(session));
+        }
         self.plugins.rack_approved = session.map_or_else(Default::default, |session| {
             playback.rack_hosted_approvals(session)
         });
@@ -561,7 +567,7 @@ impl DeviceEditor {
         self.plugins.revoke_rack_editor(device);
     }
 
-    pub(crate) fn poll_runtime_approval(&mut self) -> Option<HostedApproval> {
+    pub(crate) fn poll_runtime_approval(&mut self) -> Option<(HostedApproval, bool)> {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -3198,7 +3204,8 @@ mod tests {
         let enable = text_position(&shapes, "Allow Apple Lowpass processing");
         let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(enable));
         assert!(commands.is_empty());
-        let approval = editor.poll_runtime_approval().unwrap();
+        let (approval, enable) = editor.poll_runtime_approval().unwrap();
+        assert!(!enable);
         assert_eq!(approval.stamp, session.stamp());
         assert_eq!(approval.track, track);
         assert_eq!(approval.device, device);
