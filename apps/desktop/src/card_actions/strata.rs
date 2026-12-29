@@ -64,7 +64,7 @@ impl Place {
         {
             return None;
         }
-        let node = crate::playback::node(session, target.track)?;
+        let node = crate::devices_editor::node_id(session, target.track)?;
         let manifest = session.document().manifest();
         let owner = match node {
             NodeId::Master => &manifest["master"],
@@ -112,6 +112,13 @@ impl Place {
     }
 }
 
+/// Tells one recorded loop from the next.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct StrataTake {
+    target: StrataTarget,
+    take: usize,
+}
+
 pub(crate) struct Capture {
     place: Place,
     /// Commands on a track have a receipt. A rack effect reports through its own status.
@@ -119,6 +126,7 @@ pub(crate) struct Capture {
     observer: EffectObserver,
     before: StrataStatus,
     first_pass: bool,
+    stopping: bool,
     meters: DeviceMeters,
     stalled_since: Option<Instant>,
 }
@@ -163,6 +171,29 @@ impl Desktop {
         }
     }
 
+    /// The loop being recorded, or `None` once only storing it remains.
+    pub(crate) fn strata_take(&self) -> Option<StrataTake> {
+        self.strata_capture
+            .as_ref()
+            .filter(|capture| {
+                self.strata_command_pending(capture)
+                    || capture
+                        .observer
+                        .strata_status()
+                        .is_none_or(|status| status.recording || status.queued)
+            })
+            .map(|capture| StrataTake {
+                target: capture.place.target,
+                take: capture.before.take,
+            })
+    }
+
+    fn strata_command_pending(&self, capture: &Capture) -> bool {
+        capture
+            .request
+            .is_some_and(|id| self.playback.card_action_pending(id))
+    }
+
     pub(super) fn strata_action(
         &mut self,
         ctx: &Context,
@@ -183,9 +214,7 @@ impl Desktop {
             || self.strata_capture.as_ref().is_some_and(|old| {
                 old.place.stamp != expected
                     || old.place.target != target
-                    || old
-                        .request
-                        .is_some_and(|id| self.playback.card_action_pending(id))
+                    || self.strata_command_pending(old)
             })
         {
             return Err("Finish the current device operation first.".into());
@@ -245,14 +274,9 @@ impl Desktop {
             }
             None
         } else {
-            let track = match place.effect.node {
-                NodeId::Track(track) => Some(track),
-                NodeId::Master => None,
-            };
-            let slot = place.effect.slot.ok_or("Select a Strata effect.")?;
             Some(
                 self.playback
-                    .submit_card_action(session, track, slot, 15, action)?,
+                    .submit_card_action(session, place.effect, 15, action)?,
             )
         };
         if before.recording || self.strata_capture.is_some() || !matches!(action.id, 2 | 3) {
@@ -265,6 +289,7 @@ impl Desktop {
                     .strata_capture
                     .as_ref()
                     .map_or(action.id <= 1 && before.layers == 0, |old| old.first_pass),
+                stopping: action.id == 3,
                 meters,
                 stalled_since: None,
             });
@@ -299,18 +324,31 @@ impl Desktop {
             && !capture.before.recording
             && !capture.before.queued
         {
+            self.recording.strata_settled();
             return;
         }
         let status = capture.observer.strata_status();
-        let pending = capture
-            .request
-            .is_some_and(|id| self.playback.card_action_pending(id));
+        let pending = self.strata_command_pending(&capture);
         let Some(status) = status
             .filter(|s| !pending && !s.recording && !s.queued && s.take != capture.before.take)
         else {
             // A take ends on a Strata command, even after the transport stops.
             if !pending && status.is_some_and(|s| s.recording || s.queued) {
                 capture.stalled_since = None;
+                if self.recording.stops_strata() && !capture.stopping {
+                    capture.stopping = true;
+                    let place = capture.place;
+                    self.strata_capture = Some(capture);
+                    let stop = DeviceAction {
+                        id: 3,
+                        index: 0,
+                        value: 0.0,
+                    };
+                    if let Err(error) = self.strata_action(ctx, place, stop) {
+                        self.error("Could not stop the Strata loop", error);
+                    }
+                    return;
+                }
             } else if capture
                 .stalled_since
                 .get_or_insert_with(Instant::now)

@@ -389,17 +389,11 @@ fn gain_match(
         .flatten()
 }
 
-fn reset_button(ui: &mut Ui) -> bool {
-    ui.button("Reset")
-        .on_hover_text("Return Gain to 0 dB and reset meters")
-        .clicked()
-}
-
-pub(in crate::devices_editor) fn master_levels(
+pub(in crate::devices_editor) fn master_gain_match(
     ui: &mut Ui,
     card: super::Card<'_>,
     observer: Option<&ndms_effects::EffectObserver>,
-) -> Option<super::Request> {
+) -> Option<ndms_effects::UtilityGain> {
     let info = ndms_effects::builtin_parameters(4)?;
     let value = |index: usize| {
         let p = info[index];
@@ -419,10 +413,8 @@ pub(in crate::devices_editor) fn master_levels(
             value(14).round() as usize,
             (value(12) >= 0.5).then(|| value(13)),
         );
-        let reset = reset_button(ui);
         ui.label(format!("Gain {:+.1} dB", value(0)));
-        gain.map(super::Request::MasterUtilityGain)
-            .or(reset.then_some(super::Request::MasterUtilityReset))
+        gain
     })
     .inner
 }
@@ -529,15 +521,22 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     let live = panel.observer.is_some() && panel.card.value["bypassed"] != true;
     ui.horizontal_wrapped(|ui| {
-        if let Some(gain) = gain_match(
-            ui,
-            if live { panel.scope } else { &[] },
-            mode,
-            target_mode.then(|| panel.value(13) as f32),
-        ) {
+        // The Master chain offers the match above its card, in every tab.
+        if panel.owner() != Some(ndms_session::TrackId::MASTER)
+            && let Some(gain) = gain_match(
+                ui,
+                if live { panel.scope } else { &[] },
+                mode,
+                target_mode.then(|| panel.value(13) as f32),
+            )
+        {
             panel.set(0, f64::from(gain.db()));
         }
-        if reset_button(ui) {
+        if ui
+            .button("Reset")
+            .on_hover_text("Return Gain to 0 dB and reset meters")
+            .clicked()
+        {
             if live {
                 panel.device_action(1, 0, 0.0);
             } else {
@@ -857,18 +856,7 @@ mod tests {
         let stale = press(&mut app, "Gain match").unwrap();
         app.card_request(&ctx, request).unwrap();
         assert!(app.card_request(&ctx, stale).is_err());
-        let stale = press(&mut app, "Reset").unwrap();
-        let reset = press(&mut app, "Reset").unwrap();
-        app.card_request(&ctx, reset).unwrap();
-        assert!(app.card_request(&ctx, stale).is_err());
         let session = &mut app.workspace.as_mut().unwrap().session;
-        let manifest = session.document().manifest();
-        assert_eq!(manifest["master"]["devices"][1]["params"][0], 0.0);
-        assert_eq!(
-            manifest["master"]["devices"][0],
-            before["master"]["devices"][0]
-        );
-        session.undo(session.stamp()).unwrap();
         let after = session.document().manifest().clone();
         let master = &after["master"]["devices"];
         assert_eq!(master[0], before["master"]["devices"][0]);
@@ -1056,6 +1044,9 @@ mod tests {
                 CentralPanel::default().show(ctx, |ui| {
                     let mut commands = Vec::new();
                     let mut panel = Panel {
+                        audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                            &song, card.id,
+                        ),
                         ctx: ui.ctx().clone(),
                         card,
                         stamp: song.stamp(),

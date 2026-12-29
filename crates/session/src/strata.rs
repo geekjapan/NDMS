@@ -8,13 +8,13 @@ use ndms_project::MAX_STRATA_STATE_BYTES;
 use ndms_racks::{Payload, RackState};
 use serde_json::{Value, json};
 
-use crate::device::Location;
 use crate::edit::{Candidate, object};
 use crate::identity::Identities;
 use crate::rack_edit::{self, EffectSlot};
 use crate::{
     Command, CommandSnapshot, DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError,
-    Stamp, device,
+    Stamp,
+    device::{self, Location},
 };
 
 const STRATA: i32 = 15;

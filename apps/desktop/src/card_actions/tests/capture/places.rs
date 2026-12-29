@@ -175,7 +175,15 @@ impl Place {
             Some(address) => meters.rack_effect(session, track, address, 0, SLOT)?.1,
         };
         let mut scope = [0.0; 35];
-        (observer.read_scope(&mut scope) == scope.len()).then_some(scope)
+        // A read gives up while the audio thread is suspended in the middle of a write.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observer.read_scope(&mut scope) != scope.len() {
+            if Instant::now() > deadline {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        Some(scope)
     }
 }
 

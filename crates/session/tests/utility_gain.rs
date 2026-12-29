@@ -2,7 +2,7 @@
 
 use ndms_effects::UtilityGain;
 use ndms_project::ProjectDocument;
-use ndms_session::{DeviceKind, ProjectSession};
+use ndms_session::{Command, DeviceKind, ProjectSession};
 use serde_json::json;
 
 #[test]
@@ -89,27 +89,17 @@ fn master_utility_reset_returns_only_gain_and_its_cv_base_to_zero_even_when_bypa
     let original = session.document().manifest().clone();
     let before = session.stamp();
     let device = session.master_audio_device_id(1).unwrap();
-    for other in [
-        session
-            .device_id(session.track_id(0).unwrap(), DeviceKind::Audio, 0)
-            .unwrap(),
-        session.master_audio_device_id(0).unwrap(),
-    ] {
-        assert!(session.reset_master_utility_gain(before, other).is_err());
-    }
-    let after = session.reset_master_utility_gain(before, device).unwrap();
+    let reset = |device| Command::SetDeviceParameter {
+        device,
+        index: 0,
+        value: 0.0,
+    };
+    let after = session.apply(before, &[reset(device)]).unwrap();
     let mut expected = original.clone();
     expected["master"]["devices"][1]["params"][0] = json!(0.0);
     expected["tracks"][0]["cvLinks"][0]["base"] = json!(0.0);
     assert_eq!(session.document().manifest(), &expected);
-    assert!(session.reset_master_utility_gain(before, device).is_err());
-    let untouched = session.master_audio_device_id(2).unwrap();
-    for device in [device, untouched] {
-        assert_eq!(
-            session.reset_master_utility_gain(after, device).unwrap(),
-            after
-        );
-    }
+    assert!(session.apply(before, &[reset(device)]).is_err());
     session.undo(after).unwrap();
     assert_eq!(session.document().manifest(), &original);
     session.redo(session.stamp()).unwrap();

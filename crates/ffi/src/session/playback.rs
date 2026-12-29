@@ -345,13 +345,10 @@ pub unsafe extern "C" fn nota_session_take_scene_tempo(
         return 0;
     }
     access(engine, 0, 0, |engine| {
-        if engine.cached_session_renderer().is_none() {
+        if engine.keep_scene_clock().is_err() {
             return 0;
         }
-        let Ok(renderer) = engine.session_renderer() else {
-            return 0;
-        };
-        let Some(change) = renderer.take_scene_clock_change() else {
+        let Some(change) = engine.take_scene_clock() else {
             return 0;
         };
         let (num, den) = change.meter.map_or((0, 0), |meter| {
@@ -364,4 +361,92 @@ pub unsafe extern "C" fn nota_session_take_scene_tempo(
         }
         1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::{
+        nota_engine_create, nota_engine_destroy, nota_engine_poll, nota_engine_render_offline,
+        nota_transport_bpm, nota_transport_stop,
+    };
+
+    use super::*;
+
+    fn landed(lane: bool) -> *mut NotaEngine {
+        let handle = nota_engine_create();
+        access(handle, (), (), |engine| {
+            engine.add_track().unwrap();
+            let edit = engine.edit_live_manifest(|manifest| {
+                manifest["session"]["scenes"] =
+                    json!([{"index": 0, "tempo": 90.0, "sigNum": 3, "sigDen": 4}]);
+                if lane {
+                    manifest["master"]["automation"] = json!([{"target": 6, "points": [
+                        {"beat": 0.0, "value": 110.0, "curve": 0.0}
+                    ]}]);
+                }
+                Ok(())
+            });
+            edit.unwrap();
+        });
+        assert_eq!(nota_session_launch_scene(handle, 0), NotaResult::Ok);
+        render(handle);
+        handle
+    }
+
+    fn render(handle: *mut NotaEngine) {
+        let mut audio = vec![0.0_f32; 2 * 4800];
+        let result = unsafe { nota_engine_render_offline(handle, audio.as_mut_ptr(), 4800) };
+        assert_eq!(result, NotaResult::Ok);
+    }
+
+    fn base(handle: *mut NotaEngine) -> [i64; 2] {
+        access(handle, [0; 2], [0; 2], |engine| {
+            let transport = &engine.document().manifest()["transport"];
+            ["timeSigNumerator", "timeSigDenominator"]
+                .map(|key| transport[key].as_i64().unwrap_or_default())
+        })
+    }
+
+    fn take(handle: *mut NotaEngine) -> Option<(f64, i32, i32)> {
+        let (mut bpm, mut num, mut den) = (0.0, 0, 0);
+        let taken = unsafe { nota_session_take_scene_tempo(handle, &mut bpm, &mut num, &mut den) };
+        (taken == 1).then_some((bpm, num, den))
+    }
+
+    /// EngineSessionScenes.cpp 371-380: a landed scene sets the engine's own tempo and
+    /// signature. They stay through later edits and Stop, and the UI reads them once.
+    #[test]
+    fn a_landed_scene_sets_the_base_clock() {
+        let handle = landed(false);
+        assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+        assert_eq!(base(handle), [3, 4]);
+        assert_eq!(nota_transport_bpm(handle), 90.0);
+        access(handle, (), (), |engine| {
+            engine.add_track().unwrap();
+        });
+        assert_eq!(nota_transport_bpm(handle), 90.0);
+        assert_eq!(take(handle), Some((90.0, 3, 4)));
+        assert_eq!(take(handle), None);
+        render(handle);
+        nota_transport_stop(handle);
+        render(handle);
+        assert_eq!(nota_transport_bpm(handle), 90.0);
+        assert_eq!(base(handle), [3, 4]);
+        nota_engine_destroy(handle);
+    }
+
+    /// EngineTransport.cpp 147: the Tempo lane leads, and the signature still changes.
+    #[test]
+    fn a_tempo_lane_leads_the_tempo_of_a_scene() {
+        let handle = landed(true);
+        assert_eq!(take(handle), Some((90.0, 3, 4)));
+        access(handle, (), (), |engine| {
+            engine.add_track().unwrap();
+        });
+        assert_eq!(nota_transport_bpm(handle), 110.0);
+        assert_eq!(base(handle), [3, 4]);
+        nota_engine_destroy(handle);
+    }
 }

@@ -403,6 +403,8 @@ pub(crate) struct SessionAudio {
     event_sequence: u64,
     capture_clock: Option<(GraphStamp, SessionRequestId)>,
     capture_wrap_offset: u64,
+    /// Frames removed from the transport by every song loop wrap so far.
+    pub looped_frames: u64,
 }
 
 pub(crate) fn connect() -> (SessionControl, SessionAudio) {
@@ -436,6 +438,7 @@ pub(crate) fn connect() -> (SessionControl, SessionAudio) {
             event_sequence: 0,
             capture_clock: None,
             capture_wrap_offset: 0,
+            looped_frames: 0,
         },
     )
 }
@@ -563,6 +566,7 @@ struct Performance<'a> {
 
 impl SessionObserver for Performance<'_> {
     fn wrapped(&mut self, end: u64, landing: u64) {
+        self.audio.looped_frames += end - landing;
         if let Some(stamp) = self.audio.recording_stamp() {
             self.audio.capture_wrap_offset += end - landing;
             self.audio

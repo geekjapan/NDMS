@@ -79,6 +79,7 @@ struct Strata {
     shared: Arc<StrataReadback>,
     params: [f32; 8],
     layers: [Layer; LAYERS],
+    held_gains: [Option<f32>; LAYERS],
     rate: f64,
     mode: Mode,
     command: Option<Command>,
@@ -90,6 +91,7 @@ struct Strata {
     count_left: f64,
     last_bpm: f64,
     last_beats: f64,
+    bar_numerator: Option<u32>,
     first_loop_tempo: u32,
     instance: u32,
     /// Opened from the project and not heard yet.
@@ -185,6 +187,7 @@ pub(super) fn prepare(
         quiet: QuietFrames::default(),
         params: DEFAULTS,
         layers,
+        held_gains: [None; LAYERS],
         shared,
         rate,
         mode: if count > 0 {
@@ -201,6 +204,7 @@ pub(super) fn prepare(
         count_left: 0.0,
         last_bpm: 120.0,
         last_beats: 4.0,
+        bar_numerator: None,
         first_loop_tempo: 0,
         instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
         fresh: true,
@@ -362,13 +366,18 @@ impl Strata {
     fn gains(&self) -> [f32; LAYERS] {
         let feedback = self.params[0] * 0.01;
         std::array::from_fn(|index| {
-            10.0_f32.powf(self.layers[index].gain / 20.0)
+            let gain = self.held_gains[index].unwrap_or(self.layers[index].gain);
+            10.0_f32.powf(gain / 20.0)
                 * feedback.powi(self.layer_count.saturating_sub(1 + index) as i32)
         })
     }
 }
 
 impl Processor for Strata {
+    fn set_bar_numerator(&mut self, numerator: u32) {
+        self.bar_numerator = Some(numerator);
+    }
+
     fn is_idle(&self) -> bool {
         self.quiet.elapsed(0)
     }
@@ -379,7 +388,11 @@ impl Processor for Strata {
         let gain = 10.0_f32.powf(self.params[1] / 20.0);
         let step = f64::from(self.params[2]) * if self.params[6] > 0.5 { -1.0 } else { 1.0 };
         let quantize = self.params[3].round() as u32;
-        let beats = context.beats_per_bar.max(1.0);
+        // Strata.cpp 57 and 114 at ea4778c2.
+        let beats = self
+            .bar_numerator
+            .map_or(context.beats_per_bar, f64::from)
+            .max(1.0);
         self.last_bpm = context.bpm;
         self.last_beats = beats;
         let bar = if context.bpm > 1.0 {
@@ -654,6 +667,12 @@ impl Processor for Strata {
         self.quiet = QuietFrames::default();
         self.shared.publish(self, false);
         true
+    }
+
+    fn hold_layer_gain(&mut self, layer: usize, gain_db: Option<f32>) {
+        if let Some(held) = self.held_gains.get_mut(layer) {
+            *held = gain_db;
+        }
     }
 
     fn parameter_count(&self) -> u32 {

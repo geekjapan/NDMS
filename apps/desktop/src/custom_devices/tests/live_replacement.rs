@@ -420,7 +420,9 @@ fn f2392_live_replacement_carries_channel_expression_into_fresh_notes() {
         control.enqueue_live_midi(TARGET, &[note(69)]).unwrap();
         without_heap(|| audio.process(&mut block));
         let scale = std::f32::consts::FRAC_1_SQRT_2;
-        let left = (2.0_f32.powf(1.0 / 12.0) / 2.0 + 0.25) * scale;
+        // The wheel reaches 4096 of its 8191 steps up, over two semitones (MpeInput.cpp:39).
+        let bend = 2.0 * 4096.0 / 8191.0;
+        let left = (2.0_f32.powf(bend / 12.0) / 2.0 + 0.25) * scale;
         let right = 0.25 * scale;
         assert!(
             block

@@ -18,6 +18,10 @@ pub(super) struct Capture<T> {
     pub requested: Option<T>,
 }
 
+pub(super) fn gesture_ended(last: u64, now: u64) -> bool {
+    ndms_io::midi_host_delta_frames(last, now, 1000).is_ok_and(|idle| idle >= GESTURE_IDLE_MS)
+}
+
 impl<T> Capture<T> {
     pub fn new(since: u64) -> Self {
         Self {
@@ -37,10 +41,7 @@ impl<T> Capture<T> {
         {
             return;
         }
-        if self.last.is_some_and(|last| {
-            ndms_io::midi_host_delta_frames(last, timestamp, 1000)
-                .is_ok_and(|elapsed| elapsed >= GESTURE_IDLE_MS)
-        }) {
+        if self.last.is_some_and(|last| gesture_ended(last, timestamp)) {
             if self.requested.is_some() {
                 self.interrupt();
                 return;
@@ -87,10 +88,7 @@ impl<T> Capture<T> {
     }
 
     pub fn settled(&self, now: u64) -> bool {
-        self.last.is_some_and(|last| {
-            ndms_io::midi_host_delta_frames(last, now, 1000)
-                .is_ok_and(|elapsed| elapsed >= GESTURE_IDLE_MS)
-        })
+        self.last.is_some_and(|last| gesture_ended(last, now))
     }
 
     pub fn candidate(&self, port: &str) -> Candidate {

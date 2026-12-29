@@ -267,21 +267,11 @@ impl Panel<'_> {
         }
         controls.automation(ui, self, index, &knob, Some(field.id));
         controls.automation(ui, self, index, &field, Some(field.id));
+        if !super::preview::valid_number_drag(&field, self.stamp) {
+            return;
+        }
         if let Some((value, released)) = touch {
-            let value = unit.parameter(value);
-            if !released {
-                self.preview(index, value);
-            }
-            crate::record::parameters::touch(
-                ui.ctx(),
-                self.stamp,
-                ndms_session::Command::SetDeviceParameter {
-                    device: self.card.id,
-                    index,
-                    value,
-                },
-                released,
-            );
+            self.number_touch(index, unit.parameter(value), released);
         }
         let value = commit.map(|v| unit.parameter(v));
         let value = if let Quantity::Compressor(index) = unit {

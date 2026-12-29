@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use eframe::egui::Context;
+use ndms_engine::{EffectId, NodeId};
 use ndms_media::Audio;
 use ndms_project::PreparedAudio;
 use ndms_session::{
@@ -23,7 +24,7 @@ use crate::{
 pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;
-pub(super) use strata::Capture;
+pub(super) use strata::{Capture, StrataTake};
 
 pub(super) struct Job {
     storing_loop: bool,
@@ -49,8 +50,7 @@ enum Completed {
 const DEVICE_FILE_BUSY: &str = "Another device file is still being processed.";
 
 impl EffectTarget {
-    /// The project track, or none for the Master, and the built-in device kind.
-    fn resolve(&self, session: &ProjectSession) -> Option<(Option<usize>, u32)> {
+    fn resolve(&self, session: &ProjectSession) -> Option<(EffectId, u32)> {
         let stage = if matches!(self.request, EffectRequest::LoadGrain(_)) {
             DeviceKind::Instrument
         } else {
@@ -61,20 +61,32 @@ impl EffectTarget {
         {
             return None;
         }
+        let owner = devices_editor::node_id(session, self.track)?;
         let manifest = session.document().manifest();
-        let (index, owner) = if self.track == ndms_session::TrackId::MASTER {
-            (None, &manifest["master"])
-        } else {
-            let index = session.track_index(self.track)?;
-            (Some(index), &manifest["tracks"][index])
+        let row = match owner {
+            NodeId::Track(index) => &manifest["tracks"][index],
+            NodeId::Master => &manifest["master"],
         };
-        let node = devices_editor::stage_values(owner, stage).get(self.slot)?;
+        let node = devices_editor::stage_values(row, stage).get(self.slot)?;
         if node["pluginId"].as_str().is_some_and(|id| !id.is_empty()) {
             return None;
         }
         let kind = devices_editor::builtin_kind(stage, node)?;
-        Some((index, u32::try_from(kind).ok()?))
+        let effect = EffectId {
+            node: owner,
+            slot: Some(self.slot),
+        };
+        Some((effect, u32::try_from(kind).ok()?))
     }
+}
+
+fn insert_row(session: &ProjectSession, effect: EffectId) -> &serde_json::Value {
+    let manifest = session.document().manifest();
+    let owner = match effect.node {
+        NodeId::Track(index) => &manifest["tracks"][index],
+        NodeId::Master => &manifest["master"],
+    };
+    &owner["devices"][effect.slot.unwrap_or_default()]
 }
 
 fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
@@ -453,35 +465,15 @@ impl Desktop {
             }
             return self.begin_chamber_ir(ctx, target.stamp, destination, slot, path);
         }
-        if let EffectRequest::MasterUtilityGain(_) | EffectRequest::MasterUtilityReset =
-            target.request
-        {
+        if let EffectRequest::MasterUtilityGain(gain) = target.request {
             if target.track != ndms_session::TrackId::MASTER
                 || target.stamp != session.stamp()
                 || session.master_audio_device_id(target.slot) != Some(target.device)
             {
                 return Err("The device changed. Select it again.".into());
             }
-            let bypassed =
-                session.document().manifest()["master"]["devices"][target.slot]["bypassed"] == true;
-            if matches!(target.request, EffectRequest::MasterUtilityReset)
-                && !bypassed
-                && self.playback.device_meters(session).is_some()
-            {
-                let action = ndms_effects::DeviceAction {
-                    id: 1,
-                    index: 0,
-                    value: 0.0,
-                };
-                self.playback
-                    .submit_card_action(session, None, target.slot, 4, action)
-                    .map_err(str::to_owned)?;
-            }
-            self.edit(ctx, |session| match target.request {
-                EffectRequest::MasterUtilityGain(gain) => {
-                    session.set_master_utility_gain(target.stamp, target.device, gain)
-                }
-                _ => session.reset_master_utility_gain(target.stamp, target.device),
+            self.edit(ctx, |session| {
+                session.set_master_utility_gain(target.stamp, target.device, gain)
             });
             return Ok(());
         }
@@ -502,7 +494,7 @@ impl Desktop {
                 })
             });
         }
-        let (track, kind) = target
+        let (effect, kind) = target
             .resolve(session)
             .ok_or("The device changed. Select it again.")?;
         if let EffectRequest::DeviceAction(action) = &target.request {
@@ -512,13 +504,11 @@ impl Desktop {
                 return self.strata_action(ctx, place, *action);
             }
             self.playback
-                .submit_card_action(session, track, target.slot, kind, *action)
+                .submit_card_action(session, effect, kind, *action)
                 .map_err(str::to_owned)?;
             // Queue the meter reset against the current graph before editing Gain changes its stamp.
-            if (kind, action.id) == (4, 1)
-                && let Some(track) = track
-            {
-                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
+            if (kind, action.id) == (4, 1) {
+                let row = insert_row(session, effect);
                 if row["params"][0].as_f64().unwrap_or_default() == 0.0 {
                     return Ok(());
                 }
@@ -618,10 +608,10 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let (rack_sample, storing_loop) = self
+        let (storing_loop, rack_sample) = self
             .card_job
             .take()
-            .map_or((None, false), |job| (job.rack_sample, job.storing_loop));
+            .map_or((false, None), |job| (job.storing_loop, job.rack_sample));
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -687,6 +677,9 @@ impl Desktop {
                                 change
                             };
                             self.revision_changed_for_graph(ctx, change);
+                        }
+                        if storing_loop {
+                            self.recording.strata_settled();
                         }
                         self.status(format!("Updated the {label}."));
                     }

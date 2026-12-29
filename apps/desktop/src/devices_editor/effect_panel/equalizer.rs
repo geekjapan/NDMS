@@ -310,14 +310,13 @@ pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&sup
     } else {
         EQ
     };
+    let placement = placement.filter(|view| !matches!(view, super::View::Child(_)));
     // The dock owns size changes. A detached editor stays expanded without mutating View.
     let view = match placement {
         Some(super::View::Xl(_)) => VIEW_XL,
         Some(super::View::Compact(true)) => VIEW_SMALL,
         Some(super::View::Compact(false)) => VIEW_LARGE,
-        Some(super::View::RackChamber(..) | super::View::RackStrata(_)) | None => {
-            choice(panel, layout.view)
-        }
+        _ => choice(panel, layout.view),
     };
     let height = match placement {
         Some(super::View::Xl(height)) => *height,
@@ -334,7 +333,7 @@ pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&sup
                 band: bands.iter().position(|b| b.on && b.has_gain()).unwrap_or(0),
                 group: 0,
             });
-        let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
+        let has_track_device = panel.owner().is_some();
         let mut plot = |ui: &mut Ui, panel: &mut Panel<'_>| {
             controls::header(ui, panel, layout, placement.is_none().then_some(view));
             let reference = (has_track_device && !layout.is_dynamic())
@@ -494,18 +493,25 @@ fn configure_band(
     band: Band,
     selection: &mut Selection,
 ) {
-    let base = b * layout.stride;
-    panel.set(base, f64::from(band.on));
-    panel.set(base + 1, band.shape as f64);
-    panel.set(base + 2, band.hz);
-    panel.set(base + 3, band.gain);
-    panel.set(base + 4, band.q);
-    panel.set(layout.slope + b, band.slope as f64);
-    panel.set(layout.channel + b, band.channel as f64);
-    if layout.is_dynamic() {
-        panel.set(base + 5, band.mode as f64);
+    for (index, value) in band_values(layout, b, band) {
+        panel.set(index, value);
     }
     selection.select(b);
+}
+
+fn band_values(layout: Layout, b: usize, band: Band) -> impl Iterator<Item = (usize, f64)> {
+    let base = b * layout.stride;
+    [
+        (base, f64::from(band.on)),
+        (base + 1, band.shape as f64),
+        (base + 2, band.hz),
+        (base + 3, band.gain),
+        (base + 4, band.q),
+        (layout.slope + b, band.slope as f64),
+        (layout.channel + b, band.channel as f64),
+    ]
+    .into_iter()
+    .chain(layout.is_dynamic().then_some((base + 5, band.mode as f64)))
 }
 
 fn edit_bands(

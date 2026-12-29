@@ -338,3 +338,42 @@ fn six_full_layers_at_192_khz_survive_copy_grouping_and_ungrouping() {
     let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
     assert!(session.strata_state(device).unwrap().unwrap() == expected);
 }
+
+#[test]
+fn a_master_loop_keeps_its_layers_through_edits_undo_and_reopen() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"type": 0, "devices": [{"builtinKind": 15}]}],
+                "master": {"devices": [{"builtinKind": 4}, {"builtinKind": 15}]}
+            }))
+            .unwrap(),
+    );
+    let gain = session.master_audio_device_id(0).unwrap();
+    let strata = session.master_audio_device_id(1).unwrap();
+    assert_eq!(session.strata_state(strata).unwrap(), None);
+    assert!(session.strata_state(gain).is_err());
+
+    let mut expected = captured();
+    session
+        .set_strata_state(session.stamp(), strata, Some(&expected))
+        .unwrap();
+    session
+        .set_strata_layer(session.stamp(), strata, 1, StrataLayerEdit::GainDb(-6.0))
+        .unwrap();
+    expected[32..36].copy_from_slice(&(-6.0_f32).to_le_bytes());
+    assert_eq!(session.strata_state(strata).unwrap().unwrap(), expected);
+    let manifest = session.document().manifest();
+    assert!(manifest["tracks"][0]["devices"][0]["state"].is_null());
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.strata_state(strata).unwrap().unwrap(), captured());
+    session.redo(session.stamp()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("master.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let strata = reopened.master_audio_device_id(1).unwrap();
+    assert_eq!(reopened.strata_state(strata).unwrap().unwrap(), expected);
+}

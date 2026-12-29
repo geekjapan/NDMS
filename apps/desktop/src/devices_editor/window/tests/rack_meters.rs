@@ -6,7 +6,7 @@ use eframe::egui::{self, Event, Modifiers, RawInput, Rect, epaint::ClippedShape}
 use ndms_engine::Renderer;
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Chain, Child, RackKind, RackState};
-use ndms_session::{DeviceKind, ProjectSession, TrackId};
+use ndms_session::{DeviceKind, ProjectSession};
 use serde_json::json;
 
 use super::super::{self as window, ChildAddress, ChildOpen, PageMode};
@@ -73,7 +73,6 @@ fn song(kind: i32, set: &[(usize, f32)]) -> ProjectSession {
 /// The window of the only effect in the rack, over a graph the test runs by hand.
 struct RackWindow {
     session: ProjectSession,
-    track: TrackId,
     ctx: egui::Context,
     editor: DeviceEditor,
     renderer: Renderer,
@@ -129,7 +128,6 @@ impl RackWindow {
         }
         let mut window = Self {
             session,
-            track,
             ctx,
             editor,
             renderer,

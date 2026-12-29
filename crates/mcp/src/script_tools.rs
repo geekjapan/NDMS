@@ -80,6 +80,94 @@ impl ScriptDraft {
     }
 }
 
+/// The proposal that waits beside a tool, and the reason its author gave.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserToolDraft {
+    pub source: String,
+    pub request: String,
+}
+
+impl UserToolDraft {
+    fn valid(&self) -> bool {
+        self.source.len() <= 256 * 1024
+            && !self.source.contains('\0')
+            && self.request.len() <= 4 * 1024
+    }
+}
+
+/// A proposal that MCP clients sent for a tool whose own source stays private.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingUserTool {
+    pub id: String,
+    pub name: String,
+    pub patch: bool,
+    /// Nothing is saved under this id yet.
+    pub new: bool,
+    pub draft: UserToolDraft,
+}
+
+impl PendingUserTool {
+    pub(crate) fn valid(&self) -> bool {
+        item_id(&self.id) && self.name.len() <= 256 && self.draft.valid()
+    }
+
+    fn list_entry(&self) -> Value {
+        json!({
+            "id": self.id, "name": self.name, "slug": null,
+            "kind": if self.patch { "toolPatch" } else { "script" },
+            "can": null, "enabled": true, "trust": "untrusted", "hasDraft": true
+        })
+    }
+
+    fn read(&self) -> Value {
+        json!({
+            "id": self.id, "name": self.name,
+            "source": if self.new { json!("") } else { Value::Null },
+            "draftSource": self.draft.source, "draftRequest": self.draft.request,
+            "declarationJson": null
+        })
+    }
+}
+
+/// Answer from the owner-shared tool and the proposals that the clients sent themselves.
+pub(crate) fn query(
+    approved: Option<&ApprovedUserToolSource>,
+    pending: &[PendingUserTool],
+    name: &str,
+    args: &Value,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    let shared = approved.filter(|tool| tool.stamp == stamp);
+    let others = || {
+        pending
+            .iter()
+            .filter(|item| shared.is_none_or(|tool| !tool.id.eq_ignore_ascii_case(&item.id)))
+    };
+    let id = args["id"].as_str().filter(|id| !id.is_empty());
+    match name {
+        "list_user_tools" if shared.is_some() || !pending.is_empty() => Ok(shared
+            .map(ApprovedUserToolSource::list_entry)
+            .into_iter()
+            .chain(others().map(PendingUserTool::list_entry))
+            .collect()),
+        "read_user_tool" if id.is_some() => {
+            let id = id.expect("checked id");
+            if let Some(tool) = shared.filter(|tool| tool.id.eq_ignore_ascii_case(id)) {
+                return Ok(tool.read());
+            }
+            others()
+                .find(|item| item.id.eq_ignore_ascii_case(id))
+                .map(PendingUserTool::read)
+                .ok_or_else(|| "No approved user tool source for this id".into())
+        }
+        "read_user_tool" => shared
+            .map(ApprovedUserToolSource::read)
+            .ok_or_else(|| "No approved user tool source for this project revision".into()),
+        "list_user_tools" => Err("No approved user tool source for this project revision".into()),
+        _ => Err("Unknown user tool source operation".into()),
+    }
+}
+
 /// The source of the single selected, approved tool explicitly shared by its owner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApprovedUserToolSource {
@@ -88,7 +176,7 @@ pub struct ApprovedUserToolSource {
     pub name: String,
     pub slug: String,
     pub patch: bool,
-    pub has_draft: bool,
+    pub draft: Option<UserToolDraft>,
     pub read_only: bool,
     pub source: String,
     pub declaration_json: String,
@@ -107,34 +195,26 @@ impl ApprovedUserToolSource {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             && self.source.len() <= 256 * 1024
             && !self.source.contains('\0')
+            && self.draft.as_ref().is_none_or(UserToolDraft::valid)
             && self.declaration_json.len() <= 32 * 1024
             && serde_json::from_str::<Value>(&self.declaration_json).is_ok_and(|v| v.is_object())
     }
 
-    pub(crate) fn query(&self, name: &str, args: &Value, stamp: Stamp) -> Result<Value, String> {
-        if self.stamp != stamp {
-            return Err("No approved user tool source for this project revision".into());
-        }
-        match name {
-            "list_user_tools" => Ok(json!([{
-                "id": self.id, "name": self.name, "slug": self.slug,
-                "kind": if self.patch { "toolPatch" } else { "script" },
-                "can": if self.read_only { "read" } else { "change" },
-                "enabled": true, "trust": "allowed", "hasDraft": self.has_draft
-            }])),
-            "read_user_tool" => {
-                if let Some(id) = args["id"].as_str().filter(|id| !id.is_empty())
-                    && (!item_id(id) || !id.eq_ignore_ascii_case(&self.id))
-                {
-                    return Err("No approved user tool source for this id".into());
-                }
-                Ok(json!({
-                    "id": self.id, "name": self.name, "source": self.source,
-                    "draftSource": null, "draftRequest": null,
-                    "declarationJson": self.declaration_json
-                }))
-            }
-            _ => Err("Unknown user tool source operation".into()),
-        }
+    fn list_entry(&self) -> Value {
+        json!({
+            "id": self.id, "name": self.name, "slug": self.slug,
+            "kind": if self.patch { "toolPatch" } else { "script" },
+            "can": if self.read_only { "read" } else { "change" },
+            "enabled": true, "trust": "allowed", "hasDraft": self.draft.is_some()
+        })
+    }
+
+    fn read(&self) -> Value {
+        json!({
+            "id": self.id, "name": self.name, "source": self.source,
+            "draftSource": self.draft.as_ref().map(|draft| &draft.source),
+            "draftRequest": self.draft.as_ref().map(|draft| &draft.request),
+            "declarationJson": self.declaration_json
+        })
     }
 }

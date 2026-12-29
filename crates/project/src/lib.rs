@@ -122,6 +122,7 @@ pub struct ProjectDocument {
     state_directory: Option<Arc<tempfile::TempDir>>,
     staged_scripts: BTreeMap<String, StagedState>,
     removed_script_items: BTreeSet<String>,
+    removed_meter_markers: Vec<Value>,
     manifest: note_starts::NoteManifest,
     pattern_rows: pattern_rows::PatternRows,
     freeze_links: freeze_links::FreezeSidecar,
@@ -216,6 +217,7 @@ impl ProjectDocument {
             state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
+            removed_meter_markers: Vec::new(),
             pattern_rows,
             freeze_links,
             midi_map,
@@ -574,12 +576,28 @@ impl ProjectDocument {
         document.prepared_audio.clone_from(&source.prepared_audio);
         document.staged_states.clone_from(&source.staged_states);
         document.state_directory.clone_from(&source.state_directory);
+        document
+            .removed_meter_markers
+            .clone_from(&source.removed_meter_markers);
         document.rebase_script_sidecars(source, rebase.as_deref_mut())?;
         document.validate()?;
         if previous.is_some() {
             document.reconcile_script_edits(self, source, rebase)?;
         }
         Ok(document)
+    }
+
+    /// Records an explicit deletion of a time-signature marker. Its unknown fields leave
+    /// the project with it, even when another marker takes its bar.
+    pub fn with_meter_marker_removal(&self, marker: Value) -> Self {
+        let mut document = self.clone();
+        document.removed_meter_markers.push(marker);
+        document
+    }
+
+    /// Lists explicit marker deletions for the save transaction.
+    pub fn removed_meter_markers(&self) -> &[Value] {
+        &self.removed_meter_markers
     }
 
     /// Attaches in-memory samples to a playback copy. Native project and rack
@@ -805,6 +823,7 @@ impl ProjectDocument {
             state_directory: self.state_directory.clone(),
             staged_scripts: self.staged_scripts.clone(),
             removed_script_items: self.removed_script_items.clone(),
+            removed_meter_markers: self.removed_meter_markers.clone(),
             manifest: note_starts::NoteManifest::new(manifest),
             pattern_rows: self.pattern_rows.clone(),
             freeze_links: self.freeze_links.clone(),
@@ -833,6 +852,7 @@ impl ProjectDocument {
             state_directory: None,
             staged_scripts: BTreeMap::new(),
             removed_script_items: BTreeSet::new(),
+            removed_meter_markers: Vec::new(),
             pattern_rows: Default::default(),
             freeze_links: Default::default(),
             midi_map: Default::default(),

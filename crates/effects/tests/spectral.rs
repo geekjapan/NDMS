@@ -716,6 +716,69 @@ fn fusion_spectral_modes_preserve_latency_and_hop_state() {
     }
 }
 
+/// Strata.cpp:77-79 stores a layer gain while its slider moves, and the next block plays it.
+#[test]
+fn a_held_strata_layer_gain_is_heard_but_not_saved() {
+    let mut state = Vec::new();
+    for word in [1_i32, 48_000, 4, 1, 2] {
+        state.extend_from_slice(&word.to_le_bytes());
+    }
+    for gain in [-6.0_f32, 0.] {
+        state.extend_from_slice(&gain.to_le_bytes());
+        state.extend_from_slice(&0_i32.to_le_bytes());
+        state.extend_from_slice(&0_i32.to_le_bytes());
+    }
+    for sample in [[0.5_f32; 8], [-0.125; 8]].into_iter().flatten() {
+        state.extend_from_slice(&sample.to_le_bytes());
+    }
+    let playing = || {
+        let node = json!({"builtinKind":15});
+        let mut effect = Effect::prepare_with_state(&node, Some(&state), 48_000, 64).unwrap();
+        assert!(effect.device_action(2, 0, 0.0));
+        render(&mut effect, &mut [[0.0; 2]; 8], 4, 48_000);
+        effect
+    };
+    let pcm = |effect: &mut Effect| {
+        let mut audio = [[0.0; 2]; 8];
+        render(effect, &mut audio, 4, 48_000);
+        audio
+    };
+    let controls: Vec<_> = playing()
+        .preview_controls()
+        .filter(|(index, _)| *index >= ndms_effects::STRATA_LAYER_GAIN)
+        .collect();
+    assert_eq!(controls.len(), 8);
+    let held = |layer: usize| controls[layer].0;
+    assert!(
+        controls
+            .iter()
+            .all(|(_, range)| *range == ndms_effects::STRATA_LAYER_GAIN_DB)
+    );
+
+    let mut effect = playing();
+    let saved = effect.save_state().unwrap();
+    let plain = pcm(&mut playing());
+    for (layer, gain) in [(0, 12.0), (0, -24.0), (1, 3.5)] {
+        effect.preview_parameter(held(layer), Some(gain));
+        let mut committed = playing();
+        assert!(committed.device_action(7, layer as i32, gain));
+        let expected = pcm(&mut committed);
+        assert_ne!(expected, plain);
+        assert_eq!(pcm(&mut effect), expected, "layer {layer} at {gain}");
+        assert_eq!(effect.save_state().unwrap(), saved);
+        effect.preview_parameter(held(layer), None);
+        assert_eq!(pcm(&mut effect), plain);
+    }
+
+    // A value saved under the hold is heard once the pointer lets go.
+    effect.preview_parameter(held(0), Some(12.0));
+    assert!(effect.device_action(7, 0, 0.0));
+    effect.preview_parameter(held(0), None);
+    let mut committed = playing();
+    assert!(committed.device_action(7, 0, 0.0));
+    assert_eq!(pcm(&mut effect), pcm(&mut committed));
+}
+
 #[test]
 fn strata_observer_rejects_active_takes_and_aligns_wrapped_partial_overdubs() {
     let mut effect = processor(15, 1000);

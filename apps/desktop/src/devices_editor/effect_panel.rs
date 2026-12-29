@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::{EffectObserver, ParameterInfo};
-use ndms_session::{Command, Stamp};
+use ndms_session::{Command, Stamp, TrackId};
 
 use super::{Card, kind, parameters::Parameter};
 use crate::theme::{LINE, WELL, color, role_color};
@@ -27,7 +27,7 @@ mod levels;
 mod modulation;
 mod orbit;
 mod physical;
-mod preview;
+pub(super) mod preview;
 pub(crate) use preview::take_effect_previews;
 mod prism;
 mod reverb;
@@ -44,7 +44,7 @@ mod vintage;
 mod vocoder;
 
 pub(super) use compact::view as compact_view;
-pub(super) use utility::master_levels;
+pub(super) use utility::master_gain_match;
 
 pub(super) fn supports_compact(kind: i32) -> bool {
     matches!(kind, 0 | 13) || u32::try_from(kind).ok().and_then(compact::layout).is_some()
@@ -62,7 +62,6 @@ pub(crate) enum Request {
     ExportMono(&'static str, u32, Vec<f32>),
     DeviceAction(ndms_effects::DeviceAction),
     MasterUtilityGain(ndms_effects::UtilityGain),
-    MasterUtilityReset,
     LoadIr(Option<std::path::PathBuf>),
     LoadRackIr(
         ndms_session::PreparedSampleTarget,
@@ -122,11 +121,14 @@ pub(super) enum View<'a> {
     RackChamber(
         ndms_session::PreparedSampleTarget,
         Option<&'a ndms_effects::ChamberIrPreview>,
+        preview::Audition,
     ),
     /// The loop stored in the rack, which has no project file of its own.
-    RackStrata(Option<&'a std::sync::Arc<[u8]>>),
+    RackStrata(Option<&'a std::sync::Arc<[u8]>>, preview::Audition),
     Compact(bool),
     Xl(f32),
+    /// A device inside another device, which has no track slot of its own.
+    Child(preview::Audition),
 }
 
 pub(super) fn show(
@@ -163,8 +165,17 @@ pub(super) fn show(
     } else {
         count
     };
+    let audition = match view {
+        Some(
+            View::Child(audition)
+            | View::RackChamber(_, _, audition)
+            | View::RackStrata(_, audition),
+        ) => audition,
+        _ => preview::Audition::insert(session, card.id),
+    };
     let mut panel = Panel {
         card,
+        audition,
         ctx: ui.ctx().clone(),
         session,
         stamp,
@@ -180,7 +191,7 @@ pub(super) fn show(
     let modular_small = match view {
         Some(View::Compact(small)) => Some(small),
         Some(View::Xl(_)) => Some(false),
-        Some(View::RackChamber(..) | View::RackStrata(_)) | None => None,
+        Some(View::RackChamber(..) | View::RackStrata(..) | View::Child(_)) | None => None,
     };
     let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
@@ -188,9 +199,9 @@ pub(super) fn show(
             .scope(|ui| {
                 if matches!(kind, 0 | 13) {
                     equalizer::show_as(ui, &mut panel, view.as_ref());
-                } else if let (20, Some(View::RackChamber(destination, ir))) = (kind, &view) {
+                } else if let (20, Some(View::RackChamber(destination, ir, _))) = (kind, &view) {
                     chamber::rack(ui, &mut panel, destination.clone(), *ir, compact);
-                } else if let (15, Some(View::RackStrata(state))) = (kind, &view) {
+                } else if let (15, Some(View::RackStrata(state, _))) = (kind, &view) {
                     strata::rack(ui, &mut panel, *state, compact);
                 } else if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
@@ -257,6 +268,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
 
 struct Panel<'a> {
     card: Card<'a>,
+    audition: preview::Audition,
     ctx: egui::Context,
     stamp: Stamp,
     session: &'a ndms_session::ProjectSession,
@@ -302,6 +314,18 @@ struct Gesture {
 }
 
 impl Panel<'_> {
+    /// The track or the Master that holds this card. A device inside another device has none.
+    fn owner(&self) -> Option<TrackId> {
+        let tracks = super::array(&self.session.document().manifest()["tracks"]).len();
+        let Card {
+            id, stage, slot, ..
+        } = self.card;
+        (0..tracks)
+            .filter_map(|index| self.session.track_id(index))
+            .chain([TrackId::MASTER])
+            .find(|&track| self.session.device_id(track, stage, slot) == Some(id))
+    }
+
     fn export_wave(&mut self, name: &'static str, audio: ndms_media::Audio) {
         self.request = Some(Request::ExportWave(name, audio));
     }
@@ -473,7 +497,8 @@ impl Panel<'_> {
             ui.data_mut(|data| data.remove::<(Stamp, Pos2)>(capture));
         }
         let dragged = response.dragged_by(primary);
-        let released = response.drag_stopped_by(primary);
+        let released =
+            response.drag_stopped_by(primary) && ui.input(|i| i.pointer.primary_released());
         let commit = released || response.clicked_by(primary);
         let gesture = ui
             .data(|d| d.get_temp::<(Stamp, Pos2)>(capture))
@@ -483,12 +508,7 @@ impl Panel<'_> {
                     start,
                     at: response.interact_pointer_pos()?,
                     commit,
-                    recording: (dragged || released).then(|| {
-                        (
-                            recorded,
-                            released && ui.input(|input| input.pointer.primary_released()),
-                        )
-                    }),
+                    recording: (dragged || released).then_some((recorded, released)),
                     reset: response.double_clicked_by(primary)
                         || (response.clicked_by(primary) && ui.input(|i| i.modifiers.alt)),
                 })

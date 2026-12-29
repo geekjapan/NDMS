@@ -1052,6 +1052,39 @@ pub(crate) fn parameter_range_for_code(
     Ok((f64::from(min), f64::from(max)))
 }
 
+pub(crate) fn is_rack(kind: DeviceKind, code: i32) -> bool {
+    matches!(
+        (kind, code),
+        (DeviceKind::Instrument, 3 | 4) | (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6)
+    )
+}
+
+/// The ID that a lane stores for a macro. A MIDI rack's lane counts it (IRackAccess.cs:142,391).
+pub(crate) fn rack_macro_id(kind: DeviceKind, code: i32, index: usize) -> Option<&'static str> {
+    (kind != DeviceKind::Midi && is_rack(kind, code))
+        .then(|| ndms_racks::MACRO_IDS.get(index).copied())?
+}
+
+/// The stable ID that names a lane of an instrument or of an effect rack.
+pub(crate) fn automation_id(kind: DeviceKind, code: i32, index: usize) -> Option<&'static str> {
+    rack_macro_id(kind, code, index).or_else(|| {
+        (kind == DeviceKind::Instrument)
+            .then(|| ndms_instruments::named_automation_parameter(code, index))?
+    })
+}
+
+/// A rack takes lanes for its macros, which are state and not parameters of the device row.
+pub(crate) fn automation_range(
+    kind: DeviceKind,
+    code: i32,
+    index: usize,
+) -> Result<(f64, f64), SessionError> {
+    if is_rack(kind, code) && index < ndms_racks::MACRO_IDS.len() {
+        return Ok((0., 1.));
+    }
+    parameter_range_for_code(kind, code, index)
+}
+
 pub(crate) fn parameter_before_recording(
     edit: &Candidate<'_>,
     location: Location,
@@ -1059,6 +1092,15 @@ pub(crate) fn parameter_before_recording(
 ) -> Result<f64, SessionError> {
     let node = location.node(&edit.manifest);
     let kind = location.kind();
+    if is_rack(kind, code(node, kind)?) {
+        let rack = crate::rack_edit::read_at(&edit.document, node, location)?;
+        return rack
+            .macro_values
+            .get(index)
+            .copied()
+            .map(f64::from)
+            .ok_or(SessionError::InvalidEdit("unknown rack macro"));
+    }
     let value = if kind == DeviceKind::Instrument && code(node, kind)? == 1 {
         let state = read_sampler_state(edit, node)?;
         if let Some(bytes) = state.as_deref().filter(|s| !s.is_empty()) {
@@ -1086,25 +1128,6 @@ impl ProjectSession {
         device: DeviceId,
         gain: ndms_effects::UtilityGain,
     ) -> Result<Stamp, SessionError> {
-        self.edit_master_utility_gain(expected, device, gain.db(), true)
-    }
-
-    /// Return Gain to 0 dB. Unlike a gain match, this needs no measurement and works while bypassed.
-    pub fn reset_master_utility_gain(
-        &mut self,
-        expected: Stamp,
-        device: DeviceId,
-    ) -> Result<Stamp, SessionError> {
-        self.edit_master_utility_gain(expected, device, 0.0, false)
-    }
-
-    fn edit_master_utility_gain(
-        &mut self,
-        expected: Stamp,
-        device: DeviceId,
-        gain: f32,
-        measured: bool,
-    ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let slot = self
             .current
@@ -1115,28 +1138,25 @@ impl ProjectSession {
             expected,
             |edit| {
                 let node = &mut edit.manifest["master"]["devices"][slot];
-                if code(node, DeviceKind::Audio)? != 4 {
-                    return Err(SessionError::InvalidEdit("expected a Master Utility"));
-                }
-                if measured && node["bypassed"] == true {
+                if code(node, DeviceKind::Audio)? != 4 || node["bypassed"] == true {
                     return Err(SessionError::InvalidEdit(
                         "expected an enabled Master Utility",
                     ));
                 }
-                if node["params"][0].as_f64().unwrap_or_default() as f32 == gain {
+                if node["params"][0].as_f64().unwrap_or_default() as f32 == gain.db() {
                     return Ok(());
                 }
                 let params = list(node, "params")?;
                 if let Some(first) = params.first_mut() {
-                    *first = json!(gain);
+                    *first = json!(gain.db());
                 } else {
-                    params.push(json!(gain));
+                    params.push(json!(gain.db()));
                 }
                 ndms_racks::links::CvTarget::Audio(slot).set_base(
                     &mut edit.manifest,
                     LinkOwner::Master,
                     0,
-                    gain,
+                    gain.db(),
                 );
                 Ok(())
             },
