@@ -368,3 +368,29 @@ fn routed_custom_replacement_distinguishes_source_release_from_destination_panic
     assert_eq!(HEAP_OPS.replace(None), Some(0));
     assert_eq!(block, [[0.0; 2]; 64]);
 }
+
+#[test]
+fn auto_shift_hears_scale_learn_in_stopped_live_input_without_a_note_sidechain() {
+    let mut params = vec![0; 20];
+    params[0] = 2;
+    params[19] = 1;
+    let mut player = renderer(json!([
+        {"type":0,"devices":[{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.3636,0,0.5,1]}]},
+        {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":params}]}
+    ]));
+    let observer = player.observe_effects().pop().unwrap().observer.unwrap();
+    assert!(player.midi_key_sources().next().is_none());
+    let mut mask = 0;
+    for pitch in [71, 64] {
+        player.queue_live_midi(&[key(1, pitch, true)]).unwrap();
+        HEAP_OPS.set(Some(0));
+        player.process_live_preview(&mut [[0.0; 2]; 512], None);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert!(!player.faulted());
+        mask |= 1 << (pitch % 12);
+        let mut scope = [0.; 1196];
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert_eq!((scope[27], scope[26]), (2., mask as f32));
+    }
+    assert_eq!(player.position(), 0);
+}
