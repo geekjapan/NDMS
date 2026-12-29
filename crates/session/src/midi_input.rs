@@ -109,8 +109,7 @@ impl MidiInputRouting {
         let valid = match self {
             Self::All(channels) => *channels != 0,
             Self::Ports(ports) => {
-                !ports.is_empty()
-                    && ports.len() <= 16
+                ports.len() <= 16
                     && ports.iter().enumerate().all(|(index, port)| {
                         port.channels != 0
                             && !port.uid.is_empty()
@@ -133,8 +132,21 @@ impl MidiInputRouting {
         match self {
             Self::All(channels) => Self::write_all_channels(row, *channels),
             Self::Ports(ports) => {
+                // An explicit empty list means no input. Keep project metadata on its UID.
+                let saved = row.get("midiInputs").and_then(Value::as_array);
+                let routes = ports
+                    .iter()
+                    .map(|port| {
+                        let mut route = saved
+                            .and_then(|rows| rows.iter().find(|entry| entry["uid"] == port.uid))
+                            .cloned()
+                            .unwrap_or_else(|| json!({"uid":port.uid}));
+                        route["channels"] = json!(port.channels);
+                        route
+                    })
+                    .collect();
                 Self::write_all_channels(row, u16::MAX);
-                row.insert("midiInputs".into(), json!(ports));
+                row.insert("midiInputs".into(), Value::Array(routes));
             }
         }
         Ok(())
@@ -145,6 +157,61 @@ impl MidiInputRouting {
 mod tests {
     use super::*;
     use ndms_project::ProjectDocument;
+
+    #[test]
+    fn editing_channels_keeps_each_ports_saved_name_and_unknown_fields_by_uid() {
+        let mut track = json!({"type":1,"midiInputs":[
+            {"uid":"a","name":"Keys","channels":1,"extra":{"version":3}},
+            {"uid":"b","name":"Pads","channels":2}
+        ]});
+        MidiInputRouting::Ports(vec![
+            MidiInputPort {
+                uid: "b".into(),
+                channels: 4,
+            },
+            MidiInputPort {
+                uid: "a".into(),
+                channels: 5,
+            },
+            MidiInputPort {
+                uid: "c".into(),
+                channels: 8,
+            },
+        ])
+        .apply(&mut track)
+        .unwrap();
+        assert_eq!(
+            track["midiInputs"],
+            json!([
+                {"uid":"b","name":"Pads","channels":4},
+                {"uid":"a","name":"Keys","channels":5,"extra":{"version":3}},
+                {"uid":"c","channels":8}
+            ])
+        );
+    }
+
+    #[test]
+    fn empty_ports_remain_silent_until_all_inputs_is_explicitly_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"midiInputUid":"keys","midiInputChannel":2}]}))
+            .unwrap();
+        for (file, route, expected) in [
+            ("off.nota", MidiInputRouting::Ports(Vec::new()), 0),
+            ("all.nota", MidiInputRouting::All(u16::MAX), u16::MAX),
+        ] {
+            let mut manifest = project.manifest().clone();
+            route.apply(&mut manifest["tracks"][0]).unwrap();
+            let path = dir.path().join(file);
+            ndms_storage::save_as(&project.with_manifest(manifest).unwrap(), &path).unwrap();
+            project = ProjectDocument::open(&path).unwrap();
+            let reopened = MidiInputRouting::from_track(&project.manifest()["tracks"][0]);
+            assert_eq!(reopened, route);
+            for uid in [Some("keys"), Some("other"), None] {
+                assert_eq!(reopened.channels_for(uid), expected);
+            }
+        }
+    }
 
     #[test]
     fn single_channel_and_mixed_masks_survive_subsequent_saves() {

@@ -594,6 +594,51 @@ mod tests {
     }
 
     #[test]
+    fn f2269_empty_ports_and_all_inputs_gate_live_packets_after_reload() {
+        use ndms_session::Command;
+        let (mut session, _, _) = setup();
+        let track = session.track_id(0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Preferences::default();
+        settings.set_performance_midi_input(-35, true);
+        for (file, input, expected) in [
+            ("off.nota", MidiInputRouting::Ports(vec![]), 0),
+            ("all.nota", MidiInputRouting::All(u16::MAX), 1 << 60),
+        ] {
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::SetTrackMidiInput { track, input }],
+                )
+                .unwrap();
+            let path = dir.path().join(file);
+            crate::files::save_copy(session.document(), &path, false).unwrap();
+            let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+            let graph = stamp(&reopened);
+            let (mut control, mut audio) = connect(
+                Renderer::prepare(reopened.document(), 48_000).unwrap(),
+                graph,
+            );
+            let keyboard = Subscription::synthetic_for_test();
+            keyboard.queue_packet_for_test(packet(0x91, 60, 96));
+            let error = Inputs::default().poll(
+                &Context::default(),
+                Some(&mut control),
+                Some(&reopened),
+                &settings,
+                |id| {
+                    assert_eq!(id, -35);
+                    Ok(keyboard.musical_peer_for_test())
+                },
+            );
+            assert_eq!(error, None);
+            audio.process(&mut [[0.; 2]; 128]);
+            assert_eq!(control.pressed_pitches(graph, 0), expected);
+            assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
+        }
+    }
+
+    #[test]
     fn f2269_multiple_physical_routes_reach_one_live_track_after_reload_and_undo() {
         use crate::record::midi_source_uid;
         use ndms_session::{Command, MidiInputPort};
