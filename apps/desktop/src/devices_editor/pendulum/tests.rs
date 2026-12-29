@@ -174,8 +174,7 @@ fn pendulum_card_opens_tabs_and_undo_restores_parameters() {
     assert_eq!(ui.values()[21], 0.0);
 }
 
-#[test]
-fn pendulum_recorded_reset_is_one_pulse_and_round_trips_without_latching() {
+fn recording_panel() -> (crate::Desktop, impl FnMut(&mut crate::Desktop, &str)) {
     use crate::{Action, Desktop, Workspace};
     let Harness {
         ctx,
@@ -183,7 +182,6 @@ fn pendulum_recorded_reset_is_one_pulse_and_round_trips_without_latching() {
         session,
         track,
     } = Harness::new();
-    let before = session.document().manifest().clone();
     let mut app = Desktop::empty(None, vec![]);
     let mut workspace = Workspace::new(session.document().clone(), &ctx, false);
     workspace.session = session;
@@ -192,20 +190,80 @@ fn pendulum_recorded_reset_is_one_pulse_and_round_trips_without_latching() {
     app.playback.playing = true;
     app.playback.beat = 0.25;
 
-    let mut press = |app: &mut Desktop, label| {
+    let mut press = move |app: &mut Desktop, label: &str| {
+        let ctx = &ctx;
         let session = &app.workspace.as_ref().unwrap().session;
         let stamp = session.stamp();
-        app.publish_graph_recording(&ctx);
-        let (shapes, _) = editor::frame(&ctx, &mut editor, session, track, None);
+        app.publish_graph_recording(ctx);
+        let (shapes, _) = editor::frame_at_height(ctx, &mut editor, session, track, None, 1600.);
         let at = editor::text_position(&shapes, label);
-        let (_, commands) = editor::frame(&ctx, &mut editor, session, track, Some(at));
-        app.record_parameter_drags(&ctx);
+        let (_, commands) =
+            editor::frame_at_height(ctx, &mut editor, session, track, Some(at), 1600.);
+        app.record_parameter_drags(ctx);
         if !commands.is_empty() {
-            app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+            app.dispatch(Action::PanelCommands(stamp, commands), ctx);
         }
-        app.finish_parameter_pointer(&ctx);
+        app.finish_parameter_pointer(ctx);
     };
     press(&mut app, "Pendulum");
+    (app, press)
+}
+
+#[test]
+fn pendulum_records_all_six_spread_defaults_in_one_edit() {
+    let (mut app, mut press) = recording_panel();
+    press(&mut app, "Voice");
+    press(&mut app, "Bell");
+    let before = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    press(&mut app, "Reset spread and scale");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.document().manifest().clone();
+    let lanes = after["tracks"][0]["automation"].as_array().unwrap();
+    assert_eq!(lanes.len(), 7);
+    for (name, expected) in [
+        ("spread", 0.25),
+        ("detune", 0.3),
+        ("panspread", 0.35),
+        ("humanize", 0.2),
+        ("root", 0.),
+        ("scalemode", 0.),
+        ("wave", 1.),
+    ] {
+        let lane = lanes
+            .iter()
+            .find(|lane| lane["pluginParamId"] == name)
+            .unwrap();
+        let point = lane["points"].as_array().unwrap().last().unwrap();
+        assert_eq!(point["beat"], 0.25);
+        assert!(
+            (point["value"].as_f64().unwrap() - expected).abs() < 1e-6,
+            "{name}"
+        );
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn pendulum_recorded_reset_is_one_pulse_and_round_trips_without_latching() {
+    let (mut app, mut press) = recording_panel();
+    let before = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
     press(&mut app, "Reset phase");
     let session = &mut app.workspace.as_mut().unwrap().session;
     let after = session.document().manifest().clone();
