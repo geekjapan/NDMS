@@ -9,9 +9,14 @@ use super::{SelectedClip, audio_view::primary_release, tools::Tool, *};
 
 mod commands;
 mod controls;
+mod detail;
 mod edits;
+mod material;
+mod points;
 mod trim;
+mod view;
 
+pub(super) use material::Material;
 pub(super) use trim::Window;
 
 pub(crate) use commands::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
@@ -38,6 +43,8 @@ enum Line {
 
 #[derive(Default)]
 pub(super) struct AudioTools {
+    pub(super) detail: detail::Detail,
+    pub(super) view: view::WaveView,
     primary: Tool,
     lane: Option<Lane>,
     last_lane: Option<Lane>,
@@ -62,10 +69,9 @@ pub(super) struct AudioTools {
 #[derive(Clone, Copy)]
 pub(super) struct Frame<'a> {
     pub(super) rect: Rect,
-    pub(super) origin: f64,
-    pub(super) length: f64,
+    pub(super) material: Material,
     pub(super) grid: EditGrid<'a>,
-    pub(super) clock: Option<&'a ndms_transport::TempoMap>,
+    pub(super) clock: Option<(&'a ndms_transport::TempoMap, f64)>,
 }
 
 struct Gesture {
@@ -125,6 +131,7 @@ impl AudioTools {
         let identity = (target.id, owner.1.generation);
         if self.target != Some(identity) {
             self.clear_target();
+            self.view = Default::default();
             self.target = Some(identity);
         }
         self.controls.begin_frame(owner);
@@ -143,15 +150,43 @@ impl AudioTools {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         section: side_panel::Section,
+        material: Material,
+        show_time: bool,
     ) {
         if let Some(lane) = self.lane {
             let bounds = Bounds {
                 lane,
-                length: target.clip.end - target.clip.start,
+                length: material.length,
             };
             let authored = read_points(target.data, lane);
             self.sync_selection(&authored, bounds);
             let items = self.items(&authored, bounds);
+            if section == side_panel::Section::EnvelopePoints {
+                let change = ui
+                    .push_id(lane.field(), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(ui.available_height())
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(self.held.is_none(), |ui| {
+                                    points::section(
+                                        ui,
+                                        target,
+                                        material,
+                                        show_time,
+                                        &items,
+                                        bounds,
+                                        self.controls.range,
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner
+                    })
+                    .inner;
+                self.controls
+                    .points((target.id, target.session.stamp()), change);
+                return;
+            }
             self.controls.panel_section(
                 ui,
                 section,
@@ -162,7 +197,13 @@ impl AudioTools {
         }
     }
 
-    pub(super) fn bar(&mut self, ui: &mut Ui, target: SelectedClip<'_>, out: &mut Vec<Command>) {
+    pub(super) fn bar(
+        &mut self,
+        ui: &mut Ui,
+        target: SelectedClip<'_>,
+        material: Material,
+        out: &mut Vec<Command>,
+    ) {
         let owner = (target.id, target.session.stamp());
         if target.session_slot.is_some() && self.primary == Tool::Split {
             self.primary = Tool::Select;
@@ -208,7 +249,7 @@ impl AudioTools {
             if let Some(lane) = self.lane {
                 let bounds = Bounds {
                     lane,
-                    length: target.clip.end - target.clip.start,
+                    length: material.length,
                 };
                 ui.add_enabled_ui(self.held.is_none() && bounds.length > 0.0, |ui| {
                     egui::containers::menu::MenuButton::new("Edit envelope")
@@ -331,10 +372,8 @@ impl AudioTools {
             }
             let ruler = pointer.y < response.rect.top() + TIME_HEADER;
             if !ruler {
-                let local = position - frame.origin;
-                if !(0.0..=frame.length).contains(&local)
-                    || (pointer.x - frame.x(local)).abs() > 4.0
-                {
+                let local = frame.material.position(position)?;
+                if (pointer.x - frame.x(local)).abs() > 4.0 {
                     return None;
                 }
                 if let Some(lane) = self.lane {
@@ -344,7 +383,7 @@ impl AudioTools {
                     let points = read_points(target.data, lane);
                     let bounds = Bounds {
                         lane,
-                        length: frame.length,
+                        length: frame.material.length,
                     };
                     let (point, curve) = frame.hits(&points, bounds, pointer);
                     if point.is_some()
@@ -387,7 +426,7 @@ impl AudioTools {
         let (Some(lane), rect) = (self.lane, frame.rect) else {
             return;
         };
-        if !rect.is_positive() || frame.length <= 0.0 {
+        if !rect.is_positive() || frame.material.length <= 0.0 {
             self.cancel();
             return;
         }
@@ -406,7 +445,7 @@ impl AudioTools {
         let authored = read_points(target.data, lane);
         let bounds = Bounds {
             lane,
-            length: frame.length,
+            length: frame.material.length,
         };
         self.sync_selection(&authored, bounds);
         self.controls.range = self
@@ -452,7 +491,7 @@ impl AudioTools {
             let at = frame.point(lane, pointer, mods.alt);
             let toggle = mods.command || mods.ctrl;
             if self.primary == Tool::Split {
-                split(target, frame.origin + at.beat, out);
+                split(target, frame.material.origin + at.beat, out);
             } else {
                 let before = (self.selected.clone(), self.controls.range);
                 let (nearest, curve) = frame.hits(&authored, bounds, pointer);
@@ -475,7 +514,8 @@ impl AudioTools {
                         if let Some(beat) = frame.fade_edge(pointer.x) {
                             start.beat = beat;
                         }
-                        if lane == Lane::Volume && (start.beat == 0.0 || start.beat == frame.length)
+                        if lane == Lane::Volume
+                            && (start.beat == 0.0 || start.beat == frame.material.length)
                         {
                             start.value = 0.0;
                         }
@@ -559,7 +599,7 @@ impl AudioTools {
                         if horizontal && delta.x.abs() > 3.0 {
                             beats = cursor.beat - origin.beat;
                             if !modifiers.alt {
-                                let beat = frame.origin + base[*index].beat;
+                                let beat = base[*index].beat;
                                 beats = frame.grid.snap(beat + beats) - beat;
                             }
                         }
@@ -798,7 +838,7 @@ impl AudioTools {
                         .filter_map(|(i, item)| item.selected.then_some(i))
                         .collect();
                     let mut points = before.clone();
-                    let step = frame.grid.step(frame.origin);
+                    let step = frame.grid.step(0.);
                     move_points(
                         &mut points,
                         &before,
@@ -820,7 +860,7 @@ impl AudioTools {
                 }
             }
             if visual.is_none()
-                && let Some((draft, live)) = self.controls.preview(&items, bounds)
+                && let Some((draft, live)) = self.controls.preview(&items, bounds, frame)
             {
                 let points = controls::points(&draft);
                 if points != authored {
@@ -1022,7 +1062,7 @@ impl AudioTools {
                     points,
                     Bounds {
                         lane,
-                        length: frame.length,
+                        length: frame.material.length,
                     },
                 ),
             )
@@ -1034,7 +1074,7 @@ impl AudioTools {
         }
         let bounds = Bounds {
             lane,
-            length: frame.length,
+            length: frame.material.length,
         };
         for (i, &point) in points.iter().enumerate() {
             if !bounds.shows(point.beat) {
@@ -1109,7 +1149,7 @@ fn paint_curve(
         let a = pair[0];
         let b = pair[1];
         let begin = a.beat.max(0.0);
-        let end = b.beat.min(frame.length);
+        let end = b.beat.min(frame.material.length);
         if end < begin {
             continue;
         }
@@ -1125,8 +1165,8 @@ fn paint_curve(
         line.push(frame.position(lane, *point));
     }
     line.push(pos2(
-        frame.x(frame.length),
-        frame.y(lane, value_at(&sorted, lane, frame.length)),
+        frame.x(frame.material.length),
+        frame.y(lane, value_at(&sorted, lane, frame.material.length)),
     ));
     painter.add(egui::Shape::line(line, stroke));
 }
@@ -1166,7 +1206,7 @@ fn paint_value(painter: &egui::Painter, frame: Frame<'_>, lane: Lane, point: Poi
 
 impl Frame<'_> {
     fn fade_edge(self, x: f32) -> Option<f64> {
-        [0.0, self.length]
+        [0.0, self.material.length]
             .into_iter()
             .find(|&beat| (x - self.x(beat)).abs() <= 2.0 * GRAB)
     }
@@ -1193,24 +1233,48 @@ impl Frame<'_> {
         (nearest, curve)
     }
 
+    pub(super) fn paint_grid(self, painter: &egui::Painter) {
+        let rect = self.rect.intersect(painter.clip_rect());
+        if !rect.is_positive() {
+            return;
+        }
+        let lines = self.grid.lines(
+            self.raw_beat(rect.left()),
+            self.raw_beat(rect.right()),
+            PhraseBars::Off,
+        );
+        for beat in lines
+            .subdivisions
+            .into_iter()
+            .chain(lines.bars.into_iter().map(|(_, beat)| beat))
+        {
+            if beat > 0. && beat < self.material.length {
+                painter.vline(self.x(beat), rect.y_range(), Stroke::new(1., GRID));
+            }
+        }
+    }
+
     pub(super) fn x(self, beat: f64) -> f32 {
-        let ratio = self.clock.map_or(beat / self.length, |clock| {
-            let start = clock.seconds_at(self.origin);
-            (clock.seconds_at(self.origin + beat) - start)
-                / (clock.seconds_at(self.origin + self.length) - start)
-        });
+        let ratio = self
+            .clock
+            .map_or(beat / self.material.length, |(clock, anchor)| {
+                let start = clock.seconds_at(anchor);
+                (clock.seconds_at(anchor + beat) - start)
+                    / (clock.seconds_at(anchor + self.material.length) - start)
+            });
         self.rect.left() + self.rect.width() * ratio as f32
     }
 
     pub(super) fn raw_beat(self, x: f32) -> f64 {
         let ratio = f64::from((x - self.rect.left()) / self.rect.width()).clamp(0.0, 1.0);
-        self.clock.map_or(ratio * self.length, |clock| {
-            let seconds = egui::lerp(
-                clock.seconds_at(self.origin)..=clock.seconds_at(self.origin + self.length),
-                ratio,
-            );
-            clock.beat_at_seconds(seconds) - self.origin
-        })
+        self.clock
+            .map_or(ratio * self.material.length, |(clock, anchor)| {
+                let seconds = egui::lerp(
+                    clock.seconds_at(anchor)..=clock.seconds_at(anchor + self.material.length),
+                    ratio,
+                );
+                clock.beat_at_seconds(seconds) - anchor
+            })
     }
 
     pub(super) fn beat(self, x: f32, free: bool) -> f64 {
@@ -1218,7 +1282,7 @@ impl Frame<'_> {
         if free {
             beat
         } else {
-            (self.grid.snap(self.origin + beat) - self.origin).clamp(0.0, self.length)
+            self.grid.snap(beat).clamp(0.0, self.material.length)
         }
     }
 
@@ -1242,6 +1306,19 @@ impl Frame<'_> {
     fn position(self, lane: Lane, point: Point) -> Pos2 {
         pos2(self.x(point.beat), self.y(lane, point.value))
     }
+}
+
+// Nota's grid starts at the first warp or envelope beat, regardless of
+// where the clip was placed. Ruler text still uses the song position.
+pub(super) fn local_meter(target: SelectedClip<'_>) -> ndms_transport::MeterMap {
+    let beats = target
+        .song
+        .meter
+        .at_beat(target.clip.start)
+        .marker
+        .numerator;
+    ndms_transport::MeterMap::new(&[ndms_transport::MeterMarker::new(0, beats, 4)])
+        .expect("validated clip meter")
 }
 
 pub(super) fn split(target: SelectedClip<'_>, beat: f64, out: &mut Vec<Command>) {
@@ -1373,7 +1450,7 @@ fn move_points(
     let Some((first, last, low, high)) = bounds else {
         return;
     };
-    let time = time.clamp((-first).min(0.0), (frame.length - last).max(0.0));
+    let time = time.clamp((-first).min(0.0), (frame.material.length - last).max(0.0));
     let level = level.clamp((minimum(lane) - low).min(0.0), (1.0 - high).max(0.0));
     points.copy_from_slice(before);
     for &i in selected {
@@ -1402,10 +1479,7 @@ fn ramp(
     let span = end.beat - start.beat;
     if span > 1e-9 {
         if line == Line::Steps {
-            let step = frame
-                .grid
-                .step(frame.origin + start.beat)
-                .max(span / 4096.0);
+            let step = frame.grid.step(start.beat).max(span / 4096.0);
             let count = (span / step - 1e-9).ceil().max(1.0) as usize;
             for i in 0..count {
                 let left = start.beat + i as f64 * step;

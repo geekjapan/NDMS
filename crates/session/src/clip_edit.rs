@@ -53,7 +53,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Midi)?;
             let clip = edit.clip_mut(pos)?;
             validate_span(clip["startBeat"].as_f64().unwrap_or(0.), *length_beats)?;
-            validate_midi_right_edge(clip, *length_beats)?;
+            // A right-edge resize changes playback only. Retain notes beyond
+            // the edge so extending the same clip reveals them again.
+            if !clip["loop"]["duration"].is_null() {
+                set_number(&mut clip["loop"], "duration", *length_beats, 0.)?;
+            }
             set_number(clip, "lengthBeats", *length_beats, 0.)?;
         }
         TrimMidiClipStart { clip, start_beat } => {
@@ -71,7 +75,8 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
             let clip = edit.clip_mut(pos)?;
-            ensure_simple(clip, WARP_TIMING_FIELDS)?;
+            ensure_material_editable(clip)?;
+            ensure_simple(clip, &["warpSourceWindow"])?;
             if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
                 return Err(SessionError::InvalidEdit("warped clips use a play window"));
             }
@@ -115,23 +120,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if points.is_empty() {
                 data.remove(field);
             } else {
-                let previous = data
-                    .get(field)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|row| {
-                        let point = ClipEnvelopePoint {
-                            beat: row["beat"].as_f64().unwrap_or(0.0),
-                            value: row["value"].as_f64()?,
-                            curve: row["curve"].as_f64().unwrap_or(0.0),
-                        };
-                        Some((point, row))
-                    });
-                let values = ClipEnvelopePoint::match_occurrences(points, previous)
-                    .zip(points)
-                    .map(|(row, point)| row.cloned().unwrap_or_else(|| json!(point)))
-                    .collect();
+                let values = saved_envelope(data.get(field), points)?;
                 data.insert(field.into(), Value::Array(values));
             }
         }
@@ -142,7 +131,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         SetAudioClipWarpMode { clip, mode } => {
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let clip = edit.clip_mut(pos)?;
-            ensure_simple(clip, WARP_TIMING_FIELDS)?;
+            ensure_material_editable(clip)?;
             if ClipWarpMode::from_clip(clip).ok() != Some(*mode) {
                 object(clip, "audio clip")?.insert("warpMode".into(), json!(*mode as u8));
             }
@@ -217,6 +206,102 @@ pub(crate) fn trim_arrangement(
         ClipKind::Midi => trim_midi(edit.clip_mut(pos)?, start, Some(length)),
         ClipKind::Audio => trim_audio(edit, pos, start, length),
     }
+}
+
+// The command carries only the three editable numbers. Keep the original
+// row when editing levels or bends in place, including either side of a jump.
+// For a move, unchanged neighbours may fall between the moved points.
+fn saved_envelope(
+    previous: Option<&Value>,
+    points: &[ClipEnvelopePoint],
+) -> Result<Vec<Value>, SessionError> {
+    let previous: Vec<_> = previous
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let point = ClipEnvelopePoint {
+                beat: row["beat"].as_f64().unwrap_or(0.0),
+                value: row["value"].as_f64()?,
+                curve: row["curve"].as_f64().unwrap_or(0.0),
+            };
+            Some((point, row))
+        })
+        .collect();
+    let mut rows = vec![None; points.len()];
+    if previous.len() == points.len()
+        && previous
+            .iter()
+            .zip(points)
+            .all(|((old, _), next)| old.beat == next.beat)
+    {
+        for (slot, (_, row)) in rows.iter_mut().zip(&previous) {
+            *slot = Some(*row);
+        }
+    } else {
+        let mut used = vec![false; previous.len()];
+        let originals = previous.iter().enumerate().map(|(i, (p, _))| (*p, i));
+        for (slot, found) in rows
+            .iter_mut()
+            .zip(ClipEnvelopePoint::match_occurrences(points, originals))
+        {
+            if let Some(i) = found {
+                *slot = Some(previous[i].1);
+                used[i] = true;
+            }
+        }
+        let remaining = previous
+            .iter()
+            .zip(used)
+            .filter_map(|(row, used)| (!used).then_some(row));
+        let indices = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.is_none().then_some(i))
+            .collect::<Vec<_>>();
+        // A group moves together and its relative order is stable. Do not
+        // attach a deleted point's extensions to a newly inserted copy.
+        if previous.len() == points.len()
+            && indices
+                .iter()
+                .zip(remaining.clone())
+                .all(|(&i, (p, _))| points[i].value == p.value && points[i].curve == p.curve)
+        {
+            for (i, (_, row)) in indices.into_iter().zip(remaining) {
+                rows[i] = Some(*row);
+            }
+        } else {
+            // Adding a step can also straighten the preceding bend.
+            let at = |beat| ClipEnvelopePoint {
+                beat,
+                value: 0.,
+                curve: 0.,
+            };
+            let beats = indices
+                .iter()
+                .map(|&i| at(points[i].beat))
+                .collect::<Vec<_>>();
+            let original = remaining.map(|(p, row)| (at(p.beat), *row));
+            for (i, row) in indices
+                .into_iter()
+                .zip(ClipEnvelopePoint::match_occurrences(&beats, original))
+            {
+                rows[i] = row;
+            }
+        }
+    }
+    rows.into_iter()
+        .zip(points)
+        .map(|(row, point)| {
+            let Some(mut row) = row.cloned() else {
+                return Ok(json!(point));
+            };
+            set_number(&mut row, "beat", point.beat, 0.)?;
+            set_number(&mut row, "value", point.value, 0.)?;
+            set_number(&mut row, "curve", point.curve, 0.)?;
+            Ok(row)
+        })
+        .collect()
 }
 
 fn validate_midi_right_edge(clip: &Value, length: f64) -> Result<(), SessionError> {
@@ -359,18 +444,7 @@ fn trim_audio(
                 let begin = begin + delta;
                 (begin, begin + length)
             };
-            let retained = &clip["warpSourceWindow"];
-            let (first, last) = if retained.is_null() {
-                (0., total)
-            } else {
-                let first = beat(retained, "playStart", -1.)?;
-                let last = beat(retained, "playEnd", -1.)?;
-                validate_span(first, last - first)?;
-                if last > total || beat(retained, "startBeat", -1.)? < 0. {
-                    return Err(SessionError::MalformedField("warpSourceWindow"));
-                }
-                (first, last)
-            };
+            let [first, last] = warp_bounds(clip, total)?;
             let minimum = total.min(1e-4);
             let rounding = 8. * f64::EPSILON * previous_start.max(start).max(total).max(1.);
             if begin < first - rounding
@@ -466,7 +540,9 @@ fn set_loop(
         if region.is_null() {
             *region = json!({});
         }
-        set_number(region, "begin", settings.begin, 0.)?;
+        // The editor recognises an authored loop by both endpoints, even
+        // when it starts at zero.
+        set_number(region, "begin", settings.begin, -1.)?;
         set_number(region, "end", settings.end, 0.)?;
         set_number(region, "offset", settings.offset, 0.)?;
         if let Some(duration) = settings.duration {
@@ -841,6 +917,62 @@ pub fn audio_warp_editable(clip: &Value) -> bool {
         .all(|field| clip[*field].is_null())
 }
 
+impl ClipLoop {
+    /// Audio loops repeat material over an independent arrangement duration.
+    pub fn audio(clip: &Value) -> Option<Self> {
+        let region = &clip["loop"];
+        let begin = beat(region, "begin", 0.).ok()?;
+        let end = beat(region, "end", 0.).ok()?;
+        let duration = beat(region, "duration", 0.).ok()?;
+        (begin >= 0. && end > begin && duration > 0.).then_some(Self {
+            begin,
+            end,
+            duration: Some(duration),
+            offset: beat(region, "offset", 0.).ok()?,
+        })
+    }
+}
+
+fn ensure_material_editable(clip: &Value) -> Result<(), SessionError> {
+    ensure_simple(clip, &["retainedTiming", "takeId"])?;
+    if clip["loop"].is_null() {
+        return ensure_simple(clip, &["loopTiming"]);
+    }
+    if ClipLoop::audio(clip).is_none() {
+        return Err(SessionError::MalformedField("loop"));
+    }
+    let timing = &clip["loopTiming"];
+    if !timing.is_null() {
+        beat(timing, "offset", 0.)?;
+        if beat(timing, "duration", 0.)? <= 0. {
+            return Err(SessionError::MalformedField("loopTiming"));
+        }
+    }
+    ensure_simple(clip, &["warpSourceWindow"])
+}
+
+fn warp_bounds(clip: &Value, total: f64) -> Result<[f64; 2], SessionError> {
+    let retained = &clip["warpSourceWindow"];
+    if retained.is_null() {
+        return Ok([0., total]);
+    }
+    let first = beat(retained, "playStart", -1.)?;
+    let last = beat(retained, "playEnd", -1.)?;
+    validate_span(first, last - first)?;
+    if last > total || beat(retained, "startBeat", -1.)? < 0. {
+        return Err(SessionError::MalformedField("warpSourceWindow"));
+    }
+    Ok([first, last])
+}
+
+impl ClipWarp {
+    /// Bounds in the full warp. A split keeps the pre-cut stretch grid.
+    pub fn edit_bounds(clip: &Value, total: f64) -> Option<[f64; 2]> {
+        ensure_material_editable(clip).ok()?;
+        warp_bounds(clip, total).ok()
+    }
+}
+
 impl ClipWarpMode {
     pub fn from_clip(clip: &Value) -> Result<Self, SessionError> {
         if clip["warpMode"].is_null() {
@@ -884,10 +1016,11 @@ pub(super) fn set_warp(
     warp: Option<&ClipWarp>,
     source_frames: Option<u64>,
 ) -> Result<(), SessionError> {
-    ensure_simple(clip, WARP_TIMING_FIELDS)?;
+    ensure_material_editable(clip)?;
     let enabled = clip["warpEnabled"].as_i64().unwrap_or(0) != 0;
     let mode = ClipWarpMode::from_clip(clip)? as u8;
     let Some(warp) = warp else {
+        ensure_simple(clip, &["warpSourceWindow"])?;
         if enabled {
             let data = object(clip, "audio clip")?;
             data.insert("warpEnabled".into(), json!(0));
@@ -896,6 +1029,17 @@ pub(super) fn set_warp(
         return Ok(());
     };
     validate_span(0., warp.beats)?;
+    if !clip["warpSourceWindow"].is_null() {
+        let [first, last] = warp_bounds(clip, warp.beats)?;
+        let begin = beat(clip, "warpPlayStart", 0.)?;
+        let end = beat(clip, "warpPlayEnd", 0.)?;
+        let end = if end == 0. { warp.beats } else { end };
+        if !enabled || begin < first || end > last || begin >= end {
+            return Err(SessionError::InvalidEdit(
+                "trim must stay within the warp span",
+            ));
+        }
+    }
     let maximum = source_frames.expect("enabled warp validates the sample") as f64;
     let valid_pair = |pair: &[crate::WarpMarker]| {
         pair[0].beat < pair[1].beat && pair[0].source_frame < pair[1].source_frame

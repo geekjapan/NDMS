@@ -231,3 +231,440 @@ fn f0661_audio_and_midi_share_the_panel_side_but_remember_separate_visibility() 
     assert!(notes.right() > view.size.x - 30.0);
     assert!(!view.session.can_undo());
 }
+
+fn begin_readout(view: &mut ClipView, label: &str, text: &str) {
+    let at = buttons(&view.idle(), label)
+        .next()
+        .unwrap_or_else(|| panic!("missing field {label}"))
+        .1
+        .center();
+    let alt = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::ALT,
+        pressed,
+    };
+    assert!(
+        view.frame(vec![Event::PointerMoved(at), alt(true)])
+            .1
+            .is_empty()
+    );
+    assert!(view.frame(vec![alt(false)]).1.is_empty());
+    view.idle();
+    assert!(view.frame(vec![Event::Text(text.to_string())]).1.is_empty());
+}
+
+fn typed_readout(view: &mut ClipView, label: &str, text: &str, key: Key) -> Vec<Command> {
+    begin_readout(view, label, text);
+    view.frame(vec![press(key)]).1
+}
+
+#[test]
+fn length_uses_bars_beats_sixteenths_and_refuses_overlap_without_changing_the_loop() {
+    let mut view = ClipView::new();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(3);
+    manifest["tracks"] = json!([{"type":1,"midiClips":[
+        {"startBeat":1.,"lengthBeats":4.,"loop":{"begin":0.25,"end":2.,"offset":0.5},"notes":[]},
+        {"startBeat":12.,"lengthBeats":4.,"notes":[]},
+        {"startBeat":6.25,"lengthBeats":2.,"notes":[]}
+    ]}]);
+    view.session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    view.selection.track = view.session.track_id(0).unwrap();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    assert!(painted(&view.idle(), "1.1.0"));
+    let before = view.session.document().manifest().clone();
+    for input in [
+        "1.3.0", "1.0.4", "0.0.0", "-1", "1.", "0.1.1.1", "2", "1:2:2", "1.1.0",
+    ] {
+        assert!(
+            typed_readout(&mut view, "Clip length", input, Key::Enter).is_empty(),
+            "{input}"
+        );
+    }
+    assert!(typed_readout(&mut view, "Clip length", "1.2", Key::Escape).is_empty());
+    assert!(!view.session.can_undo());
+    let commands = typed_readout(&mut view, "Clip length", "1:2:1", Key::Enter);
+    assert_eq!(commands.len(), 1);
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    assert!(painted(&view.idle(), "1.2.1"));
+    let after = view.session.document().manifest().clone();
+    let mut expected = before.clone();
+    expected["tracks"][0]["midiClips"][0]["lengthBeats"] = json!(5.25);
+    assert_eq!(after, expected);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &after);
+}
+
+#[test]
+fn length_drag_is_one_edit_and_escape_or_lost_focus_does_not_resize() {
+    let mut view = ClipView::new();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    let at = buttons(&view.idle(), "Clip length")
+        .next()
+        .unwrap()
+        .1
+        .center();
+    let to = at - vec2(0., 12.);
+    for cancel in [
+        Some(press(Key::Escape)),
+        Some(Event::WindowFocused(false)),
+        None,
+    ] {
+        assert!(
+            view.frame(vec![Event::PointerMoved(at), click(at, true)])
+                .1
+                .is_empty()
+        );
+        assert!(view.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        let mut events = vec![click(to, false)];
+        if let Some(cancel) = cancel {
+            events.push(cancel);
+            assert!(view.frame(events).1.is_empty());
+            view.frame(vec![Event::WindowFocused(true)]);
+        } else {
+            assert!(matches!(
+                view.frame(events).1.as_slice(),
+                [Command::ResizeMidiClip {
+                    length_beats: 6.,
+                    ..
+                }]
+            ));
+        }
+    }
+}
+
+fn points_view() -> ClipView {
+    let mut view = ClipView::new();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "sample":SAMPLE,"startBeat":4.,"lengthFrames":48000,"reversed":true,
+        "warpEnabled":1,"warpBeats":8.,"warpPlayStart":1.,"warpPlayEnd":5.,
+        "loop":{"begin":0.5,"end":2.5,"offset":2.25,"duration":8.},
+        "volumeEnvelope":[{"beat":0.75,"value":0.5},{"beat":1.75,"value":0.25},{"beat":4.5,"value":0.2,"extra":33}],
+        "panEnvelope":[{"beat":1.,"value":-0.25},{"beat":2.,"value":0.75}],"extra":42
+    }]}]);
+    view.session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    view.selection.track = view.session.track_id(0).unwrap();
+    assert!(buttons(&view.idle(), "Points").next().is_none());
+    assert!(view.click("Envelope").is_empty());
+    assert!(painted(&view.idle(), "Points"));
+    select_all_points(&mut view);
+    view
+}
+
+fn select_all_points(view: &mut ClipView) {
+    let target = view
+        .editor
+        .envelope_context(view.session.stamp())
+        .unwrap()
+        .target;
+    view.editor
+        .queue_envelope_command(target, EnvelopeCommand::SelectAll);
+    view.idle();
+    view.idle();
+}
+
+fn apply_points(
+    view: &mut ClipView,
+    commands: Vec<Command>,
+) -> Vec<ndms_session::ClipEnvelopePoint> {
+    let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
+        panic!("{commands:?}")
+    };
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    view.idle();
+    points.clone()
+}
+
+#[test]
+fn points_edit_position_decibels_bend_and_steps_on_the_selected_material_only() {
+    let mut view = points_view();
+    let before = view.session.document().manifest().clone();
+    assert!(painted(&view.idle(), "2.1.1 – 2.2.1"));
+    let commands = typed_readout(&mut view, "Position", "2.1.3", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].beat, p[1].beat, p[2].beat], [1.25, 2.25, 4.5]);
+    let commands = typed_readout(&mut view, "Value (dB)", "+6", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert!((p[0].value - 0.99763115748).abs() < 1e-9);
+    assert_eq!(p[0].value, 2. * p[1].value);
+    let commands = typed_readout(&mut view, "Value (dB)", "-20 dB", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].value, p[1].value], [0.1, 0.1]);
+    let commands = typed_readout(&mut view, "Curve (%)", "-35%", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].curve, p[1].curve], [-0.35, 0.]);
+    let commands = view.click("Step");
+    let p = apply_points(&mut view, commands);
+    assert_eq!(p.len(), 4);
+    assert_eq!(p[1].beat, 2.25 - 1. / 1024.);
+    assert_eq!(p[1].value, p[0].value);
+    assert_eq!(p[0].curve, 0.);
+    let step = view.session.document().manifest().clone();
+    let commands = view.click("Curve");
+    let p = apply_points(&mut view, commands);
+    assert_eq!(p.len(), 3);
+    assert_eq!(p[0].curve, 0.4);
+    let after = view.session.document().manifest().clone();
+    let clip = &after["tracks"][0]["audioClips"][0];
+    assert_eq!(
+        clip["volumeEnvelope"][2],
+        before["tracks"][0]["audioClips"][0]["volumeEnvelope"][2]
+    );
+    for key in [
+        "loop",
+        "warpPlayStart",
+        "warpPlayEnd",
+        "panEnvelope",
+        "extra",
+    ] {
+        assert_eq!(clip[key], before["tracks"][0]["audioClips"][0][key]);
+    }
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &step);
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &after);
+}
+
+#[test]
+fn points_drag_previews_then_cancels_or_commits_and_time_entry_moves_the_group() {
+    let mut view = points_view();
+    view.editor.show_time = true;
+    assert!(painted(&view.idle(), "0:02.000 – 0:02.500"));
+    assert!(typed_readout(&mut view, "Position", "0:62", Key::Enter).is_empty());
+    let commands = typed_readout(&mut view, "Position", "+0:00.25", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].beat, p[1].beat], [1.25, 2.25]);
+    let stamp = view.session.stamp();
+    let at = buttons(&view.idle(), "Value (dB)")
+        .next()
+        .unwrap()
+        .1
+        .center();
+    let to = at - vec2(0., 35.);
+    for cancel in [true, false] {
+        view.frame(vec![Event::PointerMoved(at), click(at, true)]);
+        assert!(view.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        let Some((_, _, Command::SetClipEnvelope { points, .. })) =
+            view.editor.clip_envelope_preview(stamp)
+        else {
+            panic!("missing preview")
+        };
+        assert_eq!([points[0].value, points[1].value], [0.75, 0.5]);
+        let mut events = vec![click(to, false)];
+        if cancel {
+            events.push(press(Key::Escape));
+        }
+        let commands = view.frame(events).1;
+        assert!(view.editor.clip_envelope_preview(stamp).is_none());
+        if cancel {
+            assert!(commands.is_empty());
+            assert_eq!(view.session.stamp(), stamp);
+        } else {
+            let p = apply_points(&mut view, commands);
+            assert_eq!([p[0].value, p[1].value], [0.75, 0.5]);
+        }
+    }
+}
+
+#[test]
+fn points_pan_and_position_stop_as_a_group_and_reject_invalid_readouts() {
+    let mut view = points_view();
+    for label in ["Volume", "Pan"] {
+        let at = view
+            .idle()
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert!(
+            view.frame(vec![Event::PointerMoved(at), click(at, true)])
+                .1
+                .is_empty()
+        );
+        assert!(view.frame(vec![click(at, false)]).1.is_empty());
+    }
+    select_all_points(&mut view);
+    assert!(painted(&view.idle(), "-25.0% – 75.0%"));
+    for input in ["NaN", "inf", "0 – 50", "abc", "10 dB"] {
+        assert!(typed_readout(&mut view, "Value (%)", input, Key::Enter).is_empty());
+    }
+    assert!(typed_readout(&mut view, "Value (%)", "-40", Key::Escape).is_empty());
+    assert!(!view.session.can_undo());
+    let commands = typed_readout(&mut view, "Value (%)", "+95%", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].value, p[1].value], [0., 1.]);
+    let commands = typed_readout(&mut view, "Value (%)", "+−50", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].value, p[1].value], [-0.5, 0.5]);
+    let commands = typed_readout(&mut view, "Position", "+1", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].beat, p[1].beat], [3., 4.]);
+    let commands = typed_readout(&mut view, "Position", "+-2", Key::Enter);
+    let p = apply_points(&mut view, commands);
+    assert_eq!([p[0].beat, p[1].beat], [0., 1.]);
+    assert!(typed_readout(&mut view, "Position", "+-1", Key::Enter).is_empty());
+    assert!(typed_readout(&mut view, "Position", "0.2.1", Key::Enter).is_empty());
+}
+
+#[test]
+fn shift_drag_changes_length_by_sixteenths_and_outside_click_discards_the_entry() {
+    let mut view = ClipView::new();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    begin_readout(&mut view, "Clip length", "2");
+    let outside = pos2(2., 2.);
+    assert!(
+        view.frame(vec![Event::PointerMoved(outside), click(outside, true)])
+            .1
+            .is_empty()
+    );
+    assert!(view.frame(vec![click(outside, false)]).1.is_empty());
+    assert!(painted(&view.idle(), "1.0.0"));
+    let at = buttons(&view.idle(), "Clip length")
+        .next()
+        .unwrap()
+        .1
+        .center();
+    let to = at + vec2(0., 12.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::SHIFT,
+    };
+    assert!(
+        view.frame(vec![Event::PointerMoved(at), button(at, true)])
+            .1
+            .is_empty()
+    );
+    assert!(view.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    let (_, edits) = view.frame(vec![button(to, false)]);
+    assert!(matches!(
+        &edits[..],
+        [Command::ResizeMidiClip {
+            length_beats: 3.5,
+            ..
+        }]
+    ));
+    assert!(!view.session.can_undo());
+}
+
+#[test]
+fn a_changed_revision_cancels_point_text_and_the_drag_preview_before_release() {
+    let mut view = points_view();
+    let clip = view
+        .editor
+        .envelope_context(view.session.stamp())
+        .unwrap()
+        .target
+        .clip;
+    let before =
+        view.session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"].clone();
+    begin_readout(&mut view, "Value (dB)", "-20");
+    view.session
+        .apply(
+            view.session.stamp(),
+            &[Command::SetClipGain { clip, gain: 0.5 }],
+        )
+        .unwrap();
+    assert!(view.frame(vec![press(Key::Enter)]).1.is_empty());
+    let at = buttons(&view.idle(), "Value (dB)")
+        .next()
+        .unwrap()
+        .1
+        .center();
+    let to = at - vec2(0., 35.);
+    view.frame(vec![Event::PointerMoved(at), click(at, true)]);
+    assert!(view.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+    assert!(
+        view.editor
+            .clip_envelope_preview(view.session.stamp())
+            .is_some()
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(view.frame(vec![click(to, false)]).1.is_empty());
+    assert!(
+        view.editor
+            .clip_envelope_preview(view.session.stamp())
+            .is_none()
+    );
+    assert_eq!(
+        view.session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        before
+    );
+    assert!(!view.session.can_undo());
+}
+
+#[test]
+fn short_midi_lengths_only_gate_playback_and_do_not_delete_notes_beyond_the_edge() {
+    let mut view = ClipView::new();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    let events = |doc: &ProjectDocument| {
+        use ndms_midi::{MidiEventKind, MidiTimeline};
+        let clock = ndms_transport::TempoMap::constant(120.).unwrap();
+        let timeline = MidiTimeline::prepare(doc, &clock, 48000).unwrap();
+        let mut frames = Vec::new();
+        timeline.arrangement_events(0, 96000, |event| {
+            if matches!(
+                event.kind,
+                MidiEventKind::NoteOn { .. } | MidiEventKind::NoteOff { .. }
+            ) {
+                frames.push(event.frame_offset);
+            }
+        });
+        frames
+    };
+    let before = view.session.document().manifest().clone();
+    assert_eq!(events(view.session.document()), [12000, 24000]);
+    for (typed, expected) in [
+        ("0.0.3", vec![12000, 18000]),
+        ("0.0.1", vec![]),
+        ("1", vec![12000, 24000]),
+    ] {
+        let commands = typed_readout(&mut view, "Clip length", typed, Key::Enter);
+        assert_eq!(commands.len(), 1);
+        view.session.apply(view.session.stamp(), &commands).unwrap();
+        assert_eq!(events(view.session.document()), expected);
+        assert_eq!(
+            view.session.document().manifest()["tracks"][0]["midiClips"][0]["notes"],
+            before["tracks"][0]["midiClips"][0]["notes"]
+        );
+    }
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(events(view.session.document()).is_empty());
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(events(view.session.document()), [12000, 24000]);
+}
+
+#[test]
+fn enabling_a_zero_start_loop_exposes_its_period_independently_of_clip_length() {
+    let mut view = ClipView::new();
+    view.editor.clip_panel.midi.picked = Section::Clip;
+    let commands = view.click("Loop source");
+    assert_eq!(commands.len(), 1);
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    assert!(painted(&view.idle(), "Loop length"));
+    let before = view.session.document().manifest().clone();
+    let commands = typed_readout(&mut view, "Loop length", "0.2.1", Key::Enter);
+    assert_eq!(commands.len(), 1);
+    view.session.apply(view.session.stamp(), &commands).unwrap();
+    let after = view.session.document().manifest().clone();
+    let clip = &after["tracks"][0]["midiClips"][0];
+    assert_eq!(clip["loop"]["begin"], 0.);
+    assert_eq!(clip["loop"]["end"], 2.25);
+    assert_eq!(clip["lengthBeats"], 4);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &after);
+}

@@ -22,6 +22,7 @@ pub(super) enum Action {
     Delete,
     ResetRange,
     Transform(Transform),
+    Points(super::points::Edit),
     Shape,
     Clean,
 }
@@ -65,6 +66,7 @@ enum Preview {
     Shape,
     Clean,
     Transform(Transform),
+    Points(super::points::Edit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +118,7 @@ impl Handle {
             if free || (at.x - from.x).abs() <= 3.0 {
                 beat
             } else {
-                frame.grid.snap(frame.origin + beat) - frame.origin
+                frame.grid.snap(beat)
             }
         };
         let db = db && lane == Lane::Volume;
@@ -606,8 +608,27 @@ impl Controls {
         }
     }
 
-    pub fn preview(&self, items: &[Item], bounds: Bounds) -> Option<(Vec<Item>, bool)> {
+    pub fn points(&mut self, owner: (ClipId, Stamp), input: Option<(super::points::Edit, bool)>) {
+        if let Some((edit, commit)) = input {
+            if commit {
+                self.pending = Some(Action::Points(edit));
+                self.amount_owner = None;
+            } else {
+                self.amount_owner = Some(owner);
+                self.amount_drawn = true;
+                self.view = Some(Preview::Points(edit));
+            }
+        }
+    }
+
+    pub fn preview(
+        &self,
+        items: &[Item],
+        bounds: Bounds,
+        frame: Frame<'_>,
+    ) -> Option<(Vec<Item>, bool)> {
         match self.view? {
+            Preview::Points(edit) => Some((edit.apply(items, self.range, bounds, frame), true)),
             Preview::Shape => Some((self.shape.insert(items, self.range, bounds), false)),
             Preview::Clean => Some((self.clean.apply(items, self.range, bounds), false)),
             Preview::Transform(transform) => Some((self.transform(transform, items, bounds), true)),
@@ -624,6 +645,7 @@ impl Controls {
     ) -> Vec<Item> {
         self.view = None;
         match action {
+            Action::Points(edit) => edit.apply(items, self.range, bounds, frame),
             Action::All | Action::Invert | Action::Clear => {
                 self.range = None;
                 items
@@ -657,7 +679,7 @@ impl Controls {
             }
             Action::Paste { between, at } => {
                 if let Some(copy) = &self.clipboard {
-                    let playhead = playhead - frame.origin;
+                    let playhead = frame.material.position(playhead).unwrap_or(-1.);
                     let at = self.range.map(|range| range.start).or(at).unwrap_or(
                         if (0.0..=bounds.length).contains(&playhead) {
                             playhead
@@ -675,10 +697,9 @@ impl Controls {
             Action::Duplicate => {
                 if let Some(copy) = CopiedEnvelope::new(items, self.range, bounds) {
                     let last = edits::span(items).map_or(0.0, |(_, last, _, _)| last.beat);
-                    let at = self.range.map_or_else(
-                        || last + frame.grid.step(frame.origin + last),
-                        |range| range.end,
-                    );
+                    let at = self
+                        .range
+                        .map_or_else(|| last + frame.grid.step(last), |range| range.end);
                     if at < bounds.length - 1e-6 {
                         let (result, range) = copy.paste(items, at, false, bounds);
                         self.range = range;

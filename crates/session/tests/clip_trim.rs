@@ -307,3 +307,215 @@ fn window_only_edits_keep_marker_extensions_but_replacing_a_marker_still_fails()
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &expected);
 }
+
+#[test]
+fn editing_the_material_keeps_loop_phase_split_timing_and_audio_across_history() {
+    for warped in [false, true] {
+        let mut extra = shaped();
+        extra["warpEnabled"] = json!(i32::from(warped));
+        extra["reversed"] = json!(true);
+        extra["loop"] = json!({"begin":0.125,"end":0.875,"duration":4.0,"offset":1.75,"custom":17});
+        let (root, mut session, clip) = fixture(extra);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SplitAudioClipAtBeat {
+                    clip,
+                    beat: 0.5,
+                    fade_at_cut: false,
+                }],
+            )
+            .unwrap();
+        let right = session
+            .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 1)
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let original = render(session.document());
+        let change = if warped {
+            Command::SetAudioClipWarpWindow {
+                clip: right,
+                warp: ndms_session::ClipWarp {
+                    beats: 4.,
+                    markers: [(0., 0.), (1.25, 20000.), (4., 48000.)]
+                        .map(|(beat, source_frame)| ndms_session::WarpMarker { beat, source_frame })
+                        .to_vec(),
+                },
+                play_window: [0.5, 3.5],
+            }
+        } else {
+            Command::SetAudioClipTrim {
+                clip: right,
+                source_offset_frames: 2400.,
+                length_frames: 42000,
+            }
+        };
+        session.apply(session.stamp(), &[change]).unwrap();
+        let after = session.document().manifest().clone();
+        let clips = &after["tracks"][0]["audioClips"];
+        let prior = &before["tracks"][0]["audioClips"];
+        assert_eq!(clips[0], prior[0]);
+        for key in [
+            "loop",
+            "loopTiming",
+            "adsr",
+            "panEnvelope",
+            "volumeEnvelope",
+            "extension",
+            "reversed",
+        ] {
+            assert_eq!(clips[1][key], prior[1][key]);
+        }
+        assert!(clips[1]["loopTiming"].is_object());
+        let changed = render(session.document());
+        assert_eq!(&changed[..12000], &original[..12000]);
+        assert!(changed[12000..] != original[12000..]);
+        let saved = root.path().join("loop.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        assert!(render(&ProjectDocument::open(&saved).unwrap()) == changed);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(render(session.document()) == original);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        assert!(render(session.document()) == changed);
+    }
+}
+
+#[test]
+fn editing_split_warp_markers_cannot_escape_the_retained_source_window() {
+    for reversed in [false, true] {
+        let (_root, mut session, clip) = fixture(json!({"warpEnabled":1,"reversed":reversed}));
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SplitAudioClipAtBeat {
+                    clip,
+                    beat: 1.,
+                    fade_at_cut: false,
+                }],
+            )
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let warp = ndms_session::ClipWarp {
+            beats: 4.,
+            markers: [(0., 0.), (1.25, 20000.), (4., 48000.)]
+                .map(|(beat, source_frame)| ndms_session::WarpMarker { beat, source_frame })
+                .to_vec(),
+        };
+        let trim = |play_window| Command::SetAudioClipWarpWindow {
+            clip,
+            warp: warp.clone(),
+            play_window,
+        };
+        for edit in [
+            trim([0., 1.]),
+            trim([0.5, 0.]),
+            Command::SetAudioClipWarp { clip, warp: None },
+        ] {
+            assert!(session.apply(session.stamp(), &[edit]).is_err());
+            assert_eq!(session.document().manifest(), &before);
+        }
+        session.apply(session.stamp(), &[trim([0.5, 3.5])]).unwrap();
+        let after = session.document().manifest().clone();
+        let edited = &after["tracks"][0]["audioClips"][0];
+        assert_eq!(edited["warpMarkers"][1]["beat"], 1.25);
+        assert_eq!(
+            edited["warpSourceWindow"],
+            before["tracks"][0]["audioClips"][0]["warpSourceWindow"]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn point_edits_keep_row_extensions_and_replay_the_saved_loop_after_undo_redo() {
+    use ndms_session::{ClipEnvelopeLane, ClipEnvelopePoint};
+    let mut extra = shaped();
+    extra["loop"] = json!({"begin":0.25,"end":1.75,"offset":0.125,"duration":4.});
+    let (root, mut session, clip) = fixture(extra);
+    let before = session.document().manifest().clone();
+    let sound = render(session.document());
+    let update = |beat, value, curve| Command::SetClipEnvelope {
+        clip,
+        lane: ClipEnvelopeLane::Volume,
+        points: vec![
+            ClipEnvelopePoint { beat, value, curve },
+            ClipEnvelopePoint {
+                beat: 2.,
+                value: 0.5,
+                curve: 0.,
+            },
+        ],
+    };
+    let mut history = vec![before];
+    for edit in [
+        update(0., 0.125, 0.1),
+        update(0., 0.125, -0.4),
+        update(0.25, 0.125, -0.4),
+    ] {
+        session.apply(session.stamp(), &[edit]).unwrap();
+        let manifest = session.document().manifest();
+        let rows = &manifest["tracks"][0]["audioClips"][0]["volumeEnvelope"];
+        assert_eq!(rows[0]["extension"], 9);
+        assert_eq!(rows[1], json!({"beat":2.0,"value":0.5}));
+        history.push(manifest.clone());
+    }
+    let saved = root.path().join("points.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let opened = ProjectDocument::open(&saved).unwrap();
+    let changed = render(&opened);
+    assert!(changed != sound);
+    assert_eq!(
+        opened.manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"],
+        history[3]["tracks"][0]["audioClips"][0]["volumeEnvelope"]
+    );
+    for expected in history[..3].iter().rev() {
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), expected);
+    }
+    assert!(render(session.document()) == sound);
+    for expected in &history[1..] {
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), expected);
+    }
+    assert!(render(session.document()) == changed);
+}
+
+#[test]
+fn moving_past_a_neighbour_and_inserting_a_step_never_duplicates_row_extensions() {
+    use ndms_session::{ClipEnvelopeLane, ClipEnvelopePoint};
+    let (_root, mut session, clip) = fixture(json!({"volumeEnvelope":[
+        {"beat":0., "value":0.25,"curve":0.4,"tag":"move"},
+        {"beat":0.5, "value":0.5,"tag":"fixed"},
+        {"beat":1.5, "value":0.75,"tag":"end"}
+    ]}));
+    let point = |beat, value, curve| ClipEnvelopePoint { beat, value, curve };
+    let update = |points| Command::SetClipEnvelope {
+        clip,
+        lane: ClipEnvelopeLane::Volume,
+        points,
+    };
+    let fixed = point(0.5, 0.5, 0.);
+    let end = point(1.5, 0.75, 0.);
+    let edit = update(vec![fixed, point(1., 0.25, 0.4), end]);
+    session.apply(session.stamp(), &[edit]).unwrap();
+    let first = &session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"];
+    assert_eq!(first[0]["tag"], "fixed");
+    assert_eq!(first[1]["tag"], "move");
+    let step = update(vec![
+        fixed,
+        point(1., 0.25, 0.),
+        point(1.5 - 1. / 1024., 0.25, 0.),
+        end,
+    ]);
+    session.apply(session.stamp(), &[step]).unwrap();
+    let final_rows = &session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"];
+    assert_eq!(final_rows[0]["tag"], "fixed");
+    assert_eq!(final_rows[1]["tag"], "move");
+    assert_eq!(final_rows[1]["curve"], 0.);
+    assert!(final_rows[2].get("tag").is_none());
+    assert_eq!(final_rows[3]["tag"], "end");
+}
