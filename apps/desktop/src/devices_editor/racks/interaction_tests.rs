@@ -1759,9 +1759,7 @@ fn f1669_detached_drum_card_routes_loading_controls_to_its_pad_instrument() {
     }
 }
 
-#[test]
-fn f0463_rack_headers_move_arp_and_audio_with_their_control_lanes() {
-    use crate::devices_editor::tests::frame_with_events_at_height;
+fn rack_header_document() -> (ProjectDocument, RackState) {
     let mut state = RackState::empty(RackKind::Instrument);
     let child = |kind| Child {
         kind,
@@ -1801,7 +1799,81 @@ fn f0463_rack_headers_move_arp_and_audio_with_their_control_lanes() {
          "cvLinks":[{"sourceKind":1,"sourceDevice":-1,"sourceChain":0,"sourceSlot":0,"sourceParam":0,
                      "device":-1,"targetKind":0,"targetChain":0,"targetSlot":1,"param":0}]},
         {"type":0,"cvLinks":[{"sourceKind":0,"source":1,"targetTrack":0,"targetKind":0,"device":-1,"targetChain":0,"targetSlot":0,"param":0}]}]);
-    let document = document.with_manifest(manifest).unwrap();
+    (document.with_manifest(manifest).unwrap(), state)
+}
+
+#[test]
+fn f0463_rack_headers_copy_arp_steps_without_moving_routes_or_automation() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+    let (document, state) = rack_header_document();
+    let mut session = ProjectSession::new(document.clone());
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..Default::default()
+    };
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "First lane").is_empty());
+    let mut paint =
+        |events| frame_with_events_at_height(&ctx, &mut editor, &session, track, events, 3000.);
+    for label in ["Arpeggiator", "Second lane"] {
+        let frame = paint(vec![]).0;
+        let pos = frame
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| find_text_position(std::slice::from_ref(shape), label))
+            .unwrap();
+        assert!(
+            paint(vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button(pos, true),
+                pointer_button(pos, false),
+            ])
+            .1
+            .is_empty()
+        );
+        if label == "Arpeggiator" {
+            assert!(paint(vec![egui::Event::Copy]).1.is_empty());
+        }
+    }
+    let commands = paint(vec![egui::Event::Paste(String::new())]).1;
+    assert_eq!(commands.len(), 1);
+    session.apply(session.stamp(), &commands).unwrap();
+    let mut expected = state.clone();
+    expected.chains[1]
+        .midi
+        .push(state.chains[0].midi[0].clone());
+    assert_eq!(session.rack_state(rack).unwrap(), expected);
+    let after = session.document().manifest().clone();
+    for key in ["automation", "nestedCcRoutes", "midiEffects", "cvLinks"] {
+        assert_eq!(
+            after["tracks"][0][key],
+            document.manifest()["tracks"][0][key]
+        );
+    }
+    assert_eq!(after["tracks"][1], document.manifest()["tracks"][1]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), document.manifest());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Copy.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(reopened.document().manifest()["tracks"], after["tracks"]);
+    let rack = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(rack).unwrap(), expected);
+}
+
+#[test]
+fn f0463_rack_headers_move_arp_and_audio_with_their_control_lanes() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+    let (document, state) = rack_header_document();
     for (from, to, midi, across) in [
         ("Arpeggiator", "Chord", true, false),
         ("Arpeggiator", "Second lane", true, true),
