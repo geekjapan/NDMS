@@ -399,6 +399,29 @@ pub(super) struct CaptureReport {
     pub(super) rolling_cancelled: bool,
 }
 
+impl CaptureReport {
+    // Incomplete takes are still available to review and save separately. In particular,
+    // silence inserted for lost frames must never punch out existing audio automatically.
+    fn can_apply(&self, take: &ndms_recording::Recording) -> bool {
+        let stats = take.stats();
+        self.problem.is_none()
+            && !self.count_in_cancelled
+            && !self.rolling_cancelled
+            && self.bus_dropped == 0
+            && self.device_lost == 0
+            && stats.dropped_audio_frames == 0
+            && stats.dropped_session_events == 0
+            && self.parameter_recovery_note.is_none()
+            && take.parameter_recovery_issue().is_none()
+            && !take.takes().is_empty()
+            && take
+                .takes()
+                .iter()
+                .flat_map(|pass| &pass.audio)
+                .all(|audio| audio.missing_frames == 0)
+    }
+}
+
 pub(super) struct Capture {
     origin: Origin,
     recorder: Recorder,
@@ -2241,14 +2264,7 @@ impl Finalize {
         let prepared = recording
             .as_ref()
             .ok()
-            .filter(|take| {
-                self.arrangement
-                    && self.report.problem.is_none()
-                    && !self.report.count_in_cancelled
-                    && !self.report.rolling_cancelled
-                    && !take.takes().is_empty()
-                    && take.stats().dropped_session_events == 0
-            })
+            .filter(|take| self.arrangement && self.report.can_apply(take))
             .map(|take| self.origin.prepare_edit(take));
         Finished {
             prepared,
@@ -3522,6 +3538,10 @@ mod tests {
         let finished = capture.stop_streams().finish();
         assert!(finished.report.problem.is_none());
         assert_eq!(finished.report.bus_dropped, 128);
+        assert!(
+            finished.prepared.is_none(),
+            "a dropout must be reviewed before replacing audio"
+        );
         let recording = finished.recording.unwrap();
         let [take] = recording.takes() else {
             panic!("expected one take");

@@ -1078,7 +1078,11 @@ impl Desktop {
                             Phase::Idle
                         }
                         Ok(recording) => {
-                            self.recording.message = finished.report.problem.clone();
+                            self.recording.message = finished.report.problem.clone().or_else(|| {
+                                finished.prepared.is_none().then(|| {
+                                    "The project is unchanged. Review the recording before saving it separately.".into()
+                                })
+                            });
                             let mut review = Box::new(Review {
                                 origin: finished.origin,
                                 recording,

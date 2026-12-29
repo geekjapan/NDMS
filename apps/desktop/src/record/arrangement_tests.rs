@@ -120,6 +120,61 @@ fn f0694_stop_lands_in_the_open_song_and_save_as_preserves_the_single_undo() {
 }
 
 #[test]
+fn f0694_a_stale_stop_preserves_the_edit_and_allows_a_separate_recovery_save() {
+    use super::live_midi::tests::{event, setup};
+    let ctx = Context::default();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut app = setup(&ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let stamp = session.stamp();
+    let track = session.track_id(0).unwrap();
+    let (mut capture, mut input) = Capture::synthetic_midi_preview(
+        scratch.path(),
+        session,
+        ndms_recording::RecordingSpan {
+            start: 0,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+        },
+        &[0],
+        true,
+    );
+    let journal = capture.directory().to_owned();
+    assert_eq!(input.push(stamp.generation, 1200, &[event(0, false)]), 1);
+    capture.preview_test_clock(12_000);
+    app.recording.phase = Phase::Capturing(Box::new(capture));
+    let changed = session
+        .apply(stamp, &[Command::SetVolume { track, value: 0.25 }])
+        .unwrap();
+    let edited = session.document().manifest().clone();
+    stop_take(&mut app, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), changed);
+    assert_eq!(session.document().manifest(), &edited);
+    assert_eq!(ndms_recording::recover(&journal).unwrap().takes().len(), 1);
+    let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
+        panic!()
+    };
+    assert!(review.applied.is_none());
+    let separate = scratch.path().join("separate.nota");
+    let document = review.save_to(&separate, false);
+    app.finish_recording_save(&ctx, Saved { review, document });
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), changed);
+    assert_eq!(session.document().manifest(), &edited);
+    let reopened = ProjectDocument::open(&separate).unwrap();
+    assert_eq!(
+        reopened.manifest()["tracks"][0]["midiClips"][0]["notes"][0]["pitch"],
+        61
+    );
+    assert_ne!(session.document().root(), reopened.root());
+    app.dispatch(Action::Undo, &ctx);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
 fn f0700_a_silent_second_lap_plays_the_first_take_before_stop() {
     use super::live_midi::tests::event;
     let ctx = Context::default();
@@ -232,7 +287,7 @@ fn f0889_silent_punch_replaces_only_the_recorded_range_after_reopen_and_undo() {
                     "startBeat":0,"sourceOffsetFrames":0,"lengthFrames":96000,"gain":0.75}]}]}))
             .unwrap();
         let before = render(&source);
-        let mut session = ProjectSession::new(source);
+        let mut session = ProjectSession::new(source.clone());
         let track = session.track_id(0).unwrap();
         let original = session.clip_id(track, ClipKind::Audio, 0).unwrap();
         let plan = RecordingConfig {
@@ -263,7 +318,7 @@ fn f0889_silent_punch_replaces_only_the_recorded_range_after_reopen_and_undo() {
         let (saved, pass) = recording
             .save_for_adoption(&session, session.stamp(), &path)
             .unwrap();
-        assert_eq!(render(session.document()), before);
+        assert!(render(session.document()) == before);
         let reopened = ProjectDocument::open(&path).unwrap();
         let pcm = render(&reopened);
         for i in (300..96_000).step_by(12_000) {
@@ -289,8 +344,60 @@ fn f0889_silent_punch_replaces_only_the_recorded_range_after_reopen_and_undo() {
             .unwrap();
         let undone = session.undo(stamp).unwrap();
         assert_eq!(session.clip_id(track, ClipKind::Audio, 0), Some(original));
-        assert_eq!(render(session.document()), before);
+        assert!(render(session.document()) == before);
         session.redo(undone).unwrap();
-        assert_eq!(render(session.document()), pcm);
+        assert!(render(session.document()) == pcm);
+
+        let ctx = Context::default();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(source, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let origin = Origin::from_session(session);
+        let (candidate, pass) = origin.prepare(&recording).unwrap();
+        let wrong_root = tempfile::tempdir().unwrap();
+        let snapshot = &origin.parameter_snapshot;
+        assert!(
+            snapshot
+                .preview_recording(&candidate, &pass, wrong_root.path())
+                .is_err()
+        );
+        let mut altered = candidate.manifest().clone();
+        altered["tracks"][0]["volume"] = json!(0.1);
+        let altered = candidate.with_session_manifest(altered).unwrap();
+        assert!(
+            snapshot
+                .preview_recording(&altered, &pass, recording.directory())
+                .is_err()
+        );
+        assert_eq!(session.stamp(), origin.stamp);
+        let prepared = origin.prepare_edit(&recording);
+        let mut review = Box::new(Review {
+            origin,
+            recording,
+            report: CaptureReport::default(),
+            applied: None,
+        });
+        app.apply_take(&ctx, &mut review, prepared);
+        assert!(review.applied.is_some(), "{:?}", app.recording.message);
+        app.recording.phase = Phase::Review(review);
+        let current_audio =
+            |app: &Desktop| render(app.workspace.as_ref().unwrap().session.document());
+        assert!(current_audio(&app) == pcm);
+        if take_count == 2 {
+            app.dispatch(Action::Recording(RecordingAction::SelectTake(1)), &ctx);
+            let partial = current_audio(&app);
+            assert_eq!(partial[24_300], [0.; 2]);
+            assert_eq!(partial[48_300], before[48_300]);
+            app.dispatch(Action::Recording(RecordingAction::SelectTake(0)), &ctx);
+            assert!(current_audio(&app) == pcm);
+        }
+        let copy = tmp.path().join("applied.nota");
+        assert!(app.save_to(&ctx, &copy, false));
+        assert!(render(&ProjectDocument::open(&copy).unwrap()) == pcm);
+        app.dispatch(Action::Undo, &ctx);
+        assert!(current_audio(&app) == before);
+        assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+        app.dispatch(Action::Redo, &ctx);
+        assert!(current_audio(&app) == pcm);
     }
 }

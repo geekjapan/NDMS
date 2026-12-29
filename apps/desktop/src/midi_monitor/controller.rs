@@ -3159,6 +3159,7 @@ mod tests {
         let session = &app.workspace.as_ref().unwrap().session;
         let track = session.track_id(0).unwrap();
         let before = session.stamp();
+        let original = ndms_session::ProjectSession::new(session.document().clone());
         let controller = &mut app.midi_monitor.controller;
         controller.sync_project(Some(session));
         controller.test = Some(TestPort::default());
@@ -3267,7 +3268,11 @@ mod tests {
         }
         let session = &app.workspace.as_ref().unwrap().session;
         let recording = ndms_recording::recover(&journal).unwrap();
-        let (candidate, _) = recording.prepare_for_adoption(session, before).unwrap();
+        let (candidate, _) = recording
+            .prepare_for_adoption(&original, original.stamp())
+            .unwrap();
+        assert!(session.is_dirty());
+        assert_eq!(session.document().manifest(), candidate.manifest());
         let row = &candidate.manifest()["tracks"][0];
         assert_eq!(row["volume"], 1.5);
         assert_eq!(
