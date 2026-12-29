@@ -1772,3 +1772,94 @@ fn f1659_review_replaces_only_owned_chain_mappings_through_save() {
         assert_eq!(session.rack_state(rack).unwrap(), incoming);
     }
 }
+
+#[test]
+fn f1659_grouped_cards_belong_to_the_old_rack_even_when_plugins_match() {
+    let root = tempfile::tempdir().unwrap();
+    let plugin = ndms_session::PluginId::Vst2(42).to_string();
+    let (document, reference) = ProjectDocument::new().with_plugin_state(&[4, 2]).unwrap();
+    let mut session = ProjectSession::new(
+        document
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[{"type":0,"devices":[
+                    {"builtinKind":-1, "pluginId":plugin, "state":reference,
+                     "pluginName":"Original", "preset":{"name":"Old"}},
+                    {"builtinKind":4}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::GroupDeviceCards {
+                track,
+                midi: (0, 0),
+                instrument: false,
+                effects: (0, 2),
+            }],
+        )
+        .unwrap();
+    let mut preset = preset::capture_rack(&session, track, DeviceKind::Audio, 0).unwrap();
+    let mut incoming = RackState::decode(RackKind::Audio, &preset.state).unwrap();
+    incoming.chains[0].effects[0].payload = Payload::Bytes(vec![5, 3]);
+    preset.state = incoming.encode().unwrap();
+    let source = root.path().join("grouped.nota");
+    let mut original = ndms_storage::save_as(session.document(), &source).unwrap();
+    let old = &original.manifest()["tracks"][0]["devices"][0]["ndmsGroupedCards"];
+    assert_eq!(old["devices"][0]["pluginName"], "Original");
+    let mut loaded = ProjectSession::new(original.clone());
+    let target = |s: &ProjectSession| {
+        s.device_id(s.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap()
+    };
+    let preview = |s: &ProjectSession| {
+        s.preview_rack_replacement(s.stamp(), target(s), DeviceKind::Audio, 5, &preset)
+    };
+    loaded.commit_preview(preview(&loaded).unwrap()).unwrap();
+    let copy = root.path().join("replaced.nota");
+    loaded
+        .mark_saved_as(ndms_storage::save_as(loaded.document(), &copy).unwrap())
+        .unwrap();
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&copy).unwrap());
+    let rack = target(&reopened);
+    reopened
+        .apply(reopened.stamp(), &[Command::UngroupDeviceCard { rack }])
+        .unwrap();
+    let new = &reopened.document().manifest()["tracks"][0]["devices"][0];
+    assert_eq!(new["pluginId"], plugin);
+    assert!(new["preset"].is_null() && new["pluginName"].is_null());
+    loaded.undo(loaded.stamp()).unwrap();
+    assert_eq!(
+        &loaded.document().manifest()["tracks"][0]["devices"][0]["ndmsGroupedCards"],
+        old
+    );
+    loaded.redo(loaded.stamp()).unwrap();
+    assert!(loaded.document().manifest()["tracks"][0]["devices"][0]["ndmsGroupedCards"].is_null());
+
+    let mut manifest = original.manifest().clone();
+    manifest["tracks"][0]["devices"][0]["ndmsGroupedCards"]["devices"][0]["future"] =
+        json!({"extra":true});
+    original = original.with_manifest(manifest).unwrap();
+    let future = root.path().join("future.nota");
+    let document = ndms_storage::save_as(&original, &future).unwrap();
+    let unknown = ProjectSession::new(document.clone());
+    assert!(preview(&unknown).is_err());
+    assert!(!unknown.can_undo());
+    assert_eq!(unknown.document().manifest(), document.manifest());
+    let mut missing = document.manifest().clone();
+    missing["tracks"][0]["devices"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("ndmsGroupedCards");
+    let invalid = document.with_manifest(missing).unwrap();
+    assert!(matches!(
+        ndms_storage::save_as(&invalid, &root.path().join("discard.nota")),
+        Err(ndms_storage::SaveError::Metadata(_))
+    ));
+    assert_eq!(
+        ProjectDocument::open(&future).unwrap().manifest(),
+        document.manifest()
+    );
+}

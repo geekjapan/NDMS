@@ -343,6 +343,11 @@ fn apply_preset(
             {
                 return Ok(());
             }
+            if !known_grouped_cards(&node[crate::rack_grouping::cards::FIELD]) {
+                return Err(SessionError::InvalidEdit(
+                    "rack has unknown grouped card data",
+                ));
+            }
             let old_samples: Vec<_> = ["mosaicSamples", "rackGrainSamples"]
                 .into_iter()
                 .filter_map(|field| node[field].as_array())
@@ -370,6 +375,8 @@ fn apply_preset(
     }
     rack_edit::stage(edit, position, &state)?;
     let row = crate::edit::object(device::get_mut(edit, position)?, "rack")?;
+    // Ungroup must not restore old labels, bypass settings or parameters by slot.
+    row.remove(crate::rack_grouping::cards::FIELD);
     row.insert("bypassed".into(), json!(preset.bypassed));
     if grains.is_empty() {
         row.remove("rackGrainSamples");
@@ -382,6 +389,43 @@ fn apply_preset(
         row.insert("mosaicSamples".into(), Value::Array(samples));
     }
     Ok(())
+}
+
+// Only discard the metadata that rack_grouping::cards can reconstruct.
+fn known_grouped_cards(group: &Value) -> bool {
+    let card = |value: &Value| {
+        value.is_null()
+            || value.as_object().is_some_and(|fields| {
+                fields.iter().all(|(key, value)| match key.as_str() {
+                    "kind" | "pluginId" | "pluginName" | "folded" | "bypassed" => {
+                        !value.is_object() && !value.is_array()
+                    }
+                    "params" => value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_number)),
+                    "preset" => value.as_object().is_some_and(|tag| {
+                        tag.iter().all(|(key, field)| match key.as_str() {
+                            "id" | "name" => field.is_string(),
+                            "loaded" => field
+                                .as_array()
+                                .is_some_and(|items| items.iter().all(Value::is_number)),
+                            _ => false,
+                        })
+                    }),
+                    _ => false,
+                })
+            })
+    };
+    group.is_null()
+        || group.as_object().is_some_and(|sections| {
+            sections.iter().all(|(key, value)| match key.as_str() {
+                "instrument" => card(value),
+                "devices" | "midiEffects" => {
+                    value.as_array().is_some_and(|items| items.iter().all(card))
+                }
+                _ => false,
+            })
+        })
 }
 
 // MidiLearn.cs stores chain gain/mute/solo by rack address, child parameters
