@@ -15,11 +15,19 @@ enum View {
     Checking {
         stamp: Stamp,
         bundles: Vec<BundleScript>,
+        mode: Mode,
         result: mpsc::Receiver<Result<Vec<ScriptHost>, String>>,
     },
 }
 
+enum Mode {
+    Session,
+    Remember,
+    Restore,
+}
+
 struct Batch {
+    remember: bool,
     stamp: Stamp,
     items: Vec<Item>,
     selected: usize,
@@ -50,6 +58,18 @@ impl ProjectTrust {
         matches!(self.view, Some(View::Checking { .. }))
     }
 
+    pub(super) fn suspend(&mut self) {
+        if !matches!(
+            self.view,
+            Some(View::Checking {
+                mode: Mode::Restore,
+                ..
+            })
+        ) {
+            self.close();
+        }
+    }
+
     pub(super) fn close(&mut self) {
         self.view = None;
     }
@@ -61,8 +81,14 @@ impl ProjectTrust {
             .map(|grant| grant.host.clone())
     }
 
+    pub(super) fn grant(&mut self, bundle: BundleScript, host: ScriptHost) {
+        self.grants.retain(|grant| !grant.bundle.same_item(&bundle));
+        host.approve(bundle.fingerprint());
+        self.grants.push(Grant { bundle, host });
+    }
+
     pub(super) fn revoke(&mut self, bundle: &BundleScript) {
-        self.grants.retain(|grant| grant.bundle != *bundle);
+        self.grants.retain(|grant| !grant.bundle.same_item(bundle));
     }
 
     pub(super) fn recheck(&mut self, session: &ProjectSession, index: usize) {
@@ -73,7 +99,13 @@ impl ProjectTrust {
         });
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, stamp: Stamp) -> Option<Intent> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        remembered: &remembered::Store,
+    ) -> Option<Intent> {
+        let stamp = session.stamp();
         let mut intent = None;
         ui.heading("Review project scripts");
         match self.view.as_mut()? {
@@ -114,7 +146,8 @@ impl ProjectTrust {
                     display_source(item.review.bundle.name())
                 ));
                 ui.push_id(("project-trust", batch.selected), |ui| {
-                    item.review.show_source(ui);
+                    item.review
+                        .show_source(ui, remembered.previous(session, &item.review.bundle));
                 });
                 if let Some(error) = &item.review.validation_error {
                     ui.colored_label(theme::DANGER, display_source(error));
@@ -134,8 +167,21 @@ impl ProjectTrust {
                     .clicked()
                 {
                     item.selected = !item.selected;
+                    batch.remember = false;
                 }
                 let partial = selected > 0 && selected < count;
+                if selected > 0
+                    && batch
+                        .items
+                        .iter()
+                        .filter(|item| item.selected)
+                        .all(|item| remembered.available(session, &item.review.bundle))
+                {
+                    ui.checkbox(&mut batch.remember, "Remember selected sources on this PC")
+                        .on_hover_text("Save the selected text locally and recheck it when this project opens.");
+                } else {
+                    batch.remember = false;
+                }
                 if ui
                     .add_enabled(
                         selected > 0,
@@ -178,7 +224,38 @@ fn verify_batch(
     Ok(())
 }
 
+pub(super) fn verify_hosts(count: usize) -> Result<Vec<ScriptHost>, String> {
+    let worker = installed_worker()?;
+    let hosts = (0..count)
+        .map(|_| ScriptHost::new(&worker).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    hosts
+        .first()
+        .ok_or("There are no reviewed scripts to approve.")?
+        .verify_sandbox()
+        .map_err(|error| error.to_string())?;
+    Ok(hosts)
+}
+
 impl ScriptPanel {
+    pub(super) fn restore_approvals(
+        &mut self,
+        session: &ProjectSession,
+        ctx: &Context,
+    ) -> Result<(), String> {
+        let bundles = self.remembered.candidates(session, &self.library);
+        let count = bundles.len();
+        if count != 0 {
+            self.project_trust.view = Some(View::Checking {
+                stamp: session.stamp(),
+                bundles,
+                mode: Mode::Restore,
+                result: spawn_approval_check(ctx, move || verify_hosts(count))?,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn review_project(&mut self, session: &ProjectSession) -> Result<(), String> {
         if self.busy() || self.draft.is_some() || self.project_trust.is_open() {
             return Err("Finish the current script operation first.".into());
@@ -225,6 +302,7 @@ impl ScriptPanel {
             stamp: session.stamp(),
             items,
             selected: 0,
+            remember: false,
         }));
         Ok(())
     }
@@ -260,6 +338,11 @@ impl ScriptPanel {
         self.project_trust.view = Some(View::Checking {
             stamp,
             bundles,
+            mode: if batch.remember {
+                Mode::Remember
+            } else {
+                Mode::Session
+            },
             result,
         });
         Ok(())
@@ -280,7 +363,13 @@ impl ScriptPanel {
                 }
             }
         };
-        let Some(View::Checking { stamp, bundles, .. }) = self.project_trust.view.take() else {
+        let Some(View::Checking {
+            stamp,
+            bundles,
+            mode,
+            ..
+        }) = self.project_trust.view.take()
+        else {
             unreachable!("completed group verification");
         };
         match result.and_then(|hosts| {
@@ -288,23 +377,38 @@ impl ScriptPanel {
             if hosts.len() != bundles.len() {
                 return Err("Sandbox verification did not produce a host for each script.".into());
             }
+            match mode {
+                Mode::Remember => self.remembered.remember(session, &self.library, &bundles)?,
+                Mode::Restore => {
+                    self.remembered.load()?;
+                    if !bundles
+                        .iter()
+                        .all(|bundle| self.remembered.matches(session, &self.library, bundle))
+                    {
+                        return Err(
+                            "Saved script approval changed. Review the source again.".into()
+                        );
+                    }
+                }
+                Mode::Session => {}
+            }
             for (bundle, host) in bundles.into_iter().zip(hosts) {
-                self.project_trust
-                    .grants
-                    .retain(|grant| grant.bundle.project_index() != bundle.project_index());
-                host.approve(bundle.fingerprint());
                 if let Some(review) = &mut self.review
                     && review.bundle == bundle
                 {
                     review.revoke();
                     review.approval = Some(host.clone());
                 }
-                self.project_trust.grants.push(Grant { bundle, host });
+                self.project_trust.grant(bundle, host);
             }
             Ok(())
         }) {
             Ok(()) => {
-                self.authoring_notice = Some("Reviewed scripts approved for this project session.")
+                self.authoring_notice = Some(match mode {
+                    Mode::Session => "Reviewed scripts approved for this project session.",
+                    Mode::Remember => "Reviewed scripts remembered on this PC.",
+                    Mode::Restore => "Rechecked saved script approvals.",
+                })
             }
             Err(error) => self.feedback = Some(Err(error)),
         }

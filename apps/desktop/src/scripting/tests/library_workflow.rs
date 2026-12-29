@@ -1029,3 +1029,6 @@ fn f2352_grouped_review_rejects_source_changes_and_io_without_partial_grants() {
         assert!(view.panel.review.as_ref().unwrap().approval.is_none());
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod remembered;

@@ -29,6 +29,7 @@ mod library;
 mod midi_runs;
 mod project_trust;
 mod recorder;
+mod remembered;
 mod samples;
 mod scene_capture;
 mod source_reads;
@@ -52,6 +53,7 @@ pub(crate) struct ScriptPanel {
     scope: Option<(u64, PathBuf)>,
     review: Option<Review>,
     project_trust: project_trust::ProjectTrust,
+    remembered: remembered::Store,
     kept: Vec<Arc<ScriptPublication>>,
     script_calls: Vec<Arc<CallableTool>>,
     pending_approval: Option<PendingApproval>,
@@ -165,6 +167,7 @@ enum Intent {
     ApproveProject,
     KeepProjectScriptsOff,
     Approve,
+    ApproveAndRemember,
     Revoke,
     Inspect,
     Publish,
@@ -305,6 +308,7 @@ struct RunConfirmation {
 }
 
 struct PendingApproval {
+    remember: bool,
     stamp: Stamp,
     cancelled: bool,
     result: mpsc::Receiver<Result<ScriptHost, String>>,
@@ -597,7 +601,15 @@ impl Review {
             })
     }
 
-    fn show_source(&mut self, ui: &mut Ui) -> egui::Id {
+    fn show_source(&mut self, ui: &mut Ui, previous: Option<&str>) -> egui::Id {
+        if let Some(previous) = previous.filter(|old| *old != self.bundle.source()) {
+            authoring::line_diff::show_changes(
+                ui,
+                "Changes since last approval on this PC",
+                previous,
+                self.bundle.source(),
+            );
+        }
         ui.label(theme::digits(display_source(self.bundle.reference()), 12.0));
         ui.label(theme::digits(
             format!("SHA-256  {}", self.bundle.fingerprint()),
@@ -1171,6 +1183,7 @@ impl ScriptPanel {
         library.close();
         *self = Self {
             library,
+            remembered: std::mem::take(&mut self.remembered),
             record_version_history: self.record_version_history,
             ..Self::default()
         };
@@ -1179,6 +1192,7 @@ impl ScriptPanel {
     pub(crate) fn with_state_root(root: Option<&std::path::Path>) -> Self {
         Self {
             library: library::Library::new(root),
+            remembered: remembered::Store::new(root),
             ..Self::default()
         }
     }
@@ -1194,6 +1208,11 @@ impl ScriptPanel {
         {
             self.reset();
             self.scope = Some((generation, root.to_path_buf()));
+            if let Err(error) = self.remembered.load() {
+                self.feedback = Some(Err(format!(
+                    "Could not read local script approvals. {error}"
+                )));
+            }
         }
         if let Some(review) = &mut self.review
             && review
@@ -1436,7 +1455,7 @@ impl ScriptPanel {
 
     pub(crate) fn suspend_for_capture(&mut self, keep_recorder: bool) {
         self.clear_host_tools();
-        self.project_trust.close();
+        self.project_trust.suspend();
         self.stop_event_watch();
         if !keep_recorder
             || !self.confirmation.as_ref().is_some_and(|confirmation| {
@@ -1629,7 +1648,7 @@ impl ScriptPanel {
         if self.project_trust.is_open() {
             return self
                 .project_trust
-                .show(ui, session.stamp())
+                .show(ui, session, &self.remembered)
                 .map(|intent| ScriptAction {
                     stamp: session.stamp(),
                     intent,
@@ -1719,7 +1738,7 @@ impl ScriptPanel {
         });
         self.library.show(ui, busy, &mut intent);
         ui.label(theme::secondary(
-            "Approve the source before running an embedded script. Individual approval ends with its review unless you keep the tool on local MCP.",
+            "Approve only code you trust. Remembering saves the reviewed text on this PC and rechecks it when you open the project or library. MCP sharing stays separate.",
         ));
         if scripts.is_empty() {
             ui.label("This project has no embedded scripts.");
@@ -1791,7 +1810,18 @@ impl ScriptPanel {
             });
         }
         if let Some(review) = &mut self.review {
-            self.source_editor = Some(review.show_source(ui));
+            let previous = self.remembered.previous(session, &review.bundle);
+            self.source_editor = Some(review.show_source(ui, previous));
+            if previous.is_some() {
+                if review.approval.is_some() && previous == Some(review.bundle.source()) {
+                    ui.label("Remembered on this PC");
+                } else if ui
+                    .add_enabled(!busy, theme::quiet_button("Forget saved approval"))
+                    .clicked()
+                {
+                    intent = Some(Intent::Revoke);
+                }
+            }
             let enabled = review.run_enabled(scripts);
             if let Some(error) = &review.validation_error {
                 ui.colored_label(theme::DANGER, error);
@@ -1935,6 +1965,18 @@ impl ScriptPanel {
                     .clicked()
                 {
                     intent = Some(Intent::Approve);
+                }
+                if review.approval.is_none()
+                    && self.pending_approval.is_none()
+                    && self.remembered.available(session, &review.bundle)
+                    && ui
+                        .add_enabled(
+                            enabled && !busy,
+                            theme::quiet_button("Approve and remember on this PC"),
+                        )
+                        .clicked()
+                {
+                    intent = Some(Intent::ApproveAndRemember);
                 }
             });
             if let Some(confirmation) = &self.confirmation
@@ -2545,18 +2587,9 @@ impl ScriptPanel {
                 self.author(intent, session)?;
             }
             Intent::ReviewProject => self.review_project(session)?,
-            Intent::ApproveProject => self.begin_project_approval(session, ctx, |count| {
-                let worker = installed_worker()?;
-                let hosts = (0..count)
-                    .map(|_| ScriptHost::new(&worker).map_err(|error| error.to_string()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                hosts
-                    .first()
-                    .ok_or("There are no reviewed scripts to approve.")?
-                    .verify_sandbox()
-                    .map_err(|error| error.to_string())?;
-                Ok(hosts)
-            })?,
+            Intent::ApproveProject => {
+                self.begin_project_approval(session, ctx, project_trust::verify_hosts)?
+            }
             Intent::KeepProjectScriptsOff => self.project_trust.close(),
             Intent::Review(_) | Intent::ReviewLibrary(_) => {
                 if self.draft.is_some()
@@ -2575,22 +2608,27 @@ impl ScriptPanel {
                 }
                 self.revoke_review();
                 self.review = None;
-                self.review = Some(match intent {
+                let mut review = match intent {
                     Intent::Review(index) => {
                         self.project_trust.recheck(session, index);
-                        let mut review = Review::load(session, index, &self.script_calls)?;
-                        if review.validation_error.is_none() {
-                            review.approval = self.project_trust.approval(&review.bundle);
-                        }
-                        review
+                        Review::load(session, index, &self.script_calls)?
                     }
                     Intent::ReviewLibrary(entry) => {
                         Review::new(self.library.review(session, &entry)?, &[])
                     }
                     _ => unreachable!(),
-                });
+                };
+                if review.validation_error.is_none() {
+                    review.approval = self.project_trust.approval(&review.bundle);
+                }
+                self.review = Some(review);
             }
-            Intent::Revoke => self.revoke_approval(),
+            Intent::Revoke => {
+                self.revoke_approval();
+                if let Some(review) = &self.review {
+                    self.remembered.forget(session, &review.bundle)?;
+                }
+            }
             Intent::StartWatch => self.start_event_watch(session)?,
             Intent::StopWatch => self.stop_event_watch(),
             Intent::Cancel => {
@@ -2734,12 +2772,16 @@ impl ScriptPanel {
                 }
                 self.review.as_mut().expect("verified review").publication = Some(publication);
             }
-            Intent::Approve => self.begin_approval(session, ctx, || {
-                let host =
-                    ScriptHost::new(&installed_worker()?).map_err(|error| error.to_string())?;
-                host.verify_sandbox().map_err(|error| error.to_string())?;
-                Ok(host)
-            })?,
+            Intent::Approve | Intent::ApproveAndRemember => {
+                self.begin_approval(session, ctx, || {
+                    let host =
+                        ScriptHost::new(&installed_worker()?).map_err(|error| error.to_string())?;
+                    host.verify_sandbox().map_err(|error| error.to_string())?;
+                    Ok(host)
+                })?;
+                self.pending_approval.as_mut().unwrap().remember =
+                    matches!(intent, Intent::ApproveAndRemember);
+            }
             Intent::RunKeptPalette { tool, arguments } => {
                 if self.busy() || self.has_manual_editor() {
                     return Err("Finish the current script operation first.".into());
@@ -2996,6 +3038,7 @@ impl ScriptPanel {
         }
         let result = spawn_approval_check(ctx, verify_worker)?;
         self.pending_approval = Some(PendingApproval {
+            remember: false,
             stamp: session.stamp(),
             cancelled: false,
             result,
@@ -3019,13 +3062,24 @@ impl ScriptPanel {
             }
         };
         let cancelled = approval.cancelled;
+        let remember = approval.remember;
         self.pending_approval = None;
         if !cancelled {
             self.feedback = result
                 .and_then(|host| {
                     let review = self.verified_review(session)?;
-                    host.approve(review.bundle.fingerprint());
-                    review.approval = Some(host);
+                    if remember {
+                        let bundle = review.bundle.clone();
+                        self.remembered.remember(
+                            session,
+                            &self.library,
+                            std::slice::from_ref(&bundle),
+                        )?;
+                        self.project_trust.grant(bundle, host.clone());
+                    } else {
+                        host.approve(review.bundle.fingerprint());
+                    }
+                    self.review.as_mut().unwrap().approval = Some(host);
                     Ok(())
                 })
                 .err()
@@ -3273,6 +3327,13 @@ impl ScriptPanel {
     ) -> bool {
         self.sync_project(session);
         self.poll_host(session, ctx);
+        if self.last_polled.is_none()
+            && !self.busy()
+            && !self.project_trust.is_open()
+            && let Err(error) = self.restore_approvals(session, ctx)
+        {
+            self.feedback = Some(Err(error));
+        }
         self.poll_approval(session, ctx);
         self.poll_project_approval(session, ctx);
         if let Some(Ok(completion)) = &mut self.feedback

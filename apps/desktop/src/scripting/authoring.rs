@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::{Intent, ScriptPanel, entries, library};
 use crate::theme;
 
-mod line_diff;
+pub(super) mod line_diff;
 mod patch_graph;
 #[cfg(test)]
 mod patch_graph_tests;
