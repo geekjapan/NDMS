@@ -294,6 +294,51 @@ fn large_file_search_previews_only_the_current_visible_selection() {
 }
 
 #[test]
+fn f1767_the_tree_lists_only_folders_that_lead_to_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("Fixture");
+    // Removing the last pack leaves its folder behind.
+    let folders = ["Downloaded", "Kits", "Kits/Deep", "Kits/Hollow"].map(|name| root.join(name));
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::create_dir(temp.path().join("Vacant")).unwrap();
+    let mut ui = DesktopBrowser::new(ProjectDocument::new());
+    ui.app.show_mixer = false;
+    let browser = &mut ui.app.browser;
+    browser.preferences.roots = vec![root.clone(), temp.path().join("Vacant")];
+    let loops = Entry::new(folders[2].join("Loop.wav"), "Synthetic audio".into());
+    browser.library.push(loops);
+    browser
+        .scanned_directories
+        .insert(root.clone(), folders.to_vec());
+    browser.files.expanded = [root.clone(), folders[1].clone(), folders[2].clone()].into();
+    browser.rebuild_files();
+    let output = ui.frame(vec![]);
+    for (name, listed) in [
+        ("Fixture", true),
+        ("Vacant", true),
+        ("Kits", true),
+        ("Deep", true),
+        ("Loop.wav", true),
+        ("Downloaded", false),
+        ("Hollow", false),
+    ] {
+        assert_eq!(visible_text(&output, name).is_some(), listed, "{name}");
+    }
+    // The two places, two folders, the file and the factory kits.
+    assert!(visible_text(&output, "6 samples").is_some());
+    let output = ui.query("Search files and tags", "Hollow");
+    assert!(visible_text(&output, "0 samples").is_some());
+    ui.clear_query();
+
+    ui.click("Browse");
+    ui.app.browser.files.go(Some(root));
+    let output = ui.frame(vec![]);
+    assert!(visible_text(&output, "▸ Downloaded").is_some());
+}
+
+#[test]
 fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable() {
     let mut ui = DesktopBrowser::new(ProjectDocument::new());
     let output = ui.frame(vec![]);

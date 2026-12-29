@@ -141,7 +141,8 @@ fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source(
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let samples = folder(&root, "SamplesRoot");
-    folder(&samples, "Subfolder");
+    // The tree lists a folder only once it holds a file (BrowserViewModel.cs:863-884).
+    fs::write(folder(&samples, "Subfolder").join("Inner.wav"), []).unwrap();
     let source = samples.join("Signal.wav");
     fs::write(&source, []).unwrap();
     let mut browser = Browser::open(&root.join("state"), Tab::Files);
