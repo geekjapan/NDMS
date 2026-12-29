@@ -22,6 +22,7 @@ pub(in crate::devices_editor) fn crush_rate(rate: f64) -> f64 {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::devices_editor) enum Quantity {
+    Compressor(usize),
     Native(&'static str, usize),
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
@@ -37,6 +38,49 @@ pub(in crate::devices_editor) enum Quantity {
 }
 
 impl Quantity {
+    // Compressor parameters are stored in engineering units. Its knobs and edit
+    // fields share a normalized position so typed, recorded and dragged values agree.
+    pub(in crate::devices_editor) fn position(self, value: f64) -> f64 {
+        let Self::Compressor(index) = self else {
+            return value;
+        };
+        let info = &ndms_effects::builtin_parameters(1).unwrap()[index];
+        let (lo, hi) = (f64::from(info.minimum), f64::from(info.maximum));
+        match index {
+            1..=3 | 13 | 14 | 18 => (value.clamp(lo, hi) / lo).ln() / (hi / lo).ln(),
+            17 => (value / hi).clamp(0., 1.).sqrt(),
+            11 if value >= 47.5 => 0.,
+            11 => ((48. - value) / 47.).clamp(0., 1.),
+            _ => ((value - lo) / (hi - lo)).clamp(0., 1.),
+        }
+    }
+
+    pub(in crate::devices_editor) fn parameter(self, position: f64) -> f64 {
+        let Self::Compressor(index) = self else {
+            return position;
+        };
+        let info = &ndms_effects::builtin_parameters(1).unwrap()[index];
+        let (lo, hi) = (f64::from(info.minimum), f64::from(info.maximum));
+        match index {
+            1..=3 | 13 | 14 | 18 => lo * (hi / lo).powf(position),
+            17 => hi * position * position,
+            11 if position <= 0.005 => 48.,
+            11 => 48. - 47. * position,
+            _ => lo + position * (hi - lo),
+        }
+    }
+
+    fn compressor_display(index: usize) -> Self {
+        match index {
+            1 => Self::Native("ratio", 1),
+            2 | 3 | 7 | 17 => Self::Native("ms", 1),
+            6 => Self::Native("%", 0),
+            13 | 14 => Self::Native("Hz", 0),
+            18 => Self::Native("", 2),
+            _ => Self::Native("dB", 1),
+        }
+    }
+
     pub(in crate::devices_editor) fn effect(kind: i32, index: usize, rate: f64) -> Option<Self> {
         use Quantity::*;
         Some(match (kind, index) {
@@ -149,6 +193,24 @@ impl Quantity {
             raw.clamp(0., 1.)
         };
         let (value, unit, places) = match self {
+            Self::Compressor(index) => {
+                let value = self.parameter(raw);
+                return match index {
+                    7 if value < 0.05 => "off".into(),
+                    11 if value >= 47.5 => "off".into(),
+                    13 if value <= 20.5 => "off".into(),
+                    14 if value >= 19999. => "off".into(),
+                    17 if value < 0.5 => "off".into(),
+                    1 if value >= 9.95 || (value - value.round()).abs() < 0.05 => {
+                        format!("{value:.0}:1")
+                    }
+                    2 | 3 | 17 if value >= 100. => format!("{value:.0} ms"),
+                    13 | 14 if value >= 1000. => format!("{:.1} kHz", value / 1000.),
+                    4 | 16 if value > 0. => format!("+{value:.1} dB"),
+                    11 => format!("{value:.0} dB"),
+                    _ => Self::compressor_display(index).format(value),
+                };
+            }
             Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
             Self::Native(u, p) => (raw, u, p),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
@@ -207,6 +269,16 @@ impl Quantity {
 
     pub(in crate::devices_editor) fn parse(self, text: &str) -> Option<f64> {
         let unit = match self {
+            Self::Compressor(index) => {
+                if text.trim().eq_ignore_ascii_case("off") {
+                    return match index {
+                        7 | 11 | 13 | 17 => Some(0.),
+                        14 => Some(1.),
+                        _ => None,
+                    };
+                }
+                return Some(self.position(Self::compressor_display(index).parse(text)?));
+            }
             Self::Native(u, _)
             | Self::Linear(_, _, u, _)
             | Self::Log(_, _, u, _)
@@ -287,7 +359,8 @@ impl Quantity {
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::VelocityCurve
+            Self::Compressor(_)
+            | Self::VelocityCurve
             | Self::AboveRatio
             | Self::BelowRatio
             | Self::Choices(_)

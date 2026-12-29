@@ -5,7 +5,7 @@
 use eframe::egui::{self, Sense, Shape, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, Scale};
-use super::{Panel, fraction, frequency, tabs};
+use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::spectrum_bands;
 use crate::theme::{AMBER, GRID, INK, LINE, SOLO, WELL};
 
@@ -13,7 +13,8 @@ const HEADER: usize = 14;
 const HISTORY: usize = 2048;
 const KEY: usize = HEADER + 2 * HISTORY;
 
-pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+const CHARACTERS: [&str; 5] = ["Clean", "Glue", "Punch", "Opto", "FET"];
+fn curve_view(ui: &mut Ui, panel: &mut Panel<'_>) {
     let history = panel.scope.get(HEADER + HISTORY..KEY).unwrap_or_default();
     if ui.available_width() >= 220.0 {
         ui.columns(2, |columns| {
@@ -24,13 +25,11 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         curve(ui, panel);
         gain_history(ui, history, 48.0);
     }
-    controls.segments(
-        ui,
-        panel,
-        12,
-        "Character",
-        &["Clean", "Glue", "Punch", "Opto", "FET"],
-    );
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    curve_view(ui, panel);
+    controls.segments(ui, panel, 12, "Character", &CHARACTERS);
     ui.horizontal_wrapped(|ui| {
         controls.number(ui, panel, 0, ("Thresh dB", "db"), Scale::Native, 1);
         controls.number(ui, panel, 1, ("Ratio ∶1", "ratio"), Scale::Native, 1);
@@ -40,14 +39,73 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    match tabs(ui, &["Curve", "Motion", "Sidechain"]) {
-        1 => motion(ui, panel),
-        2 => key(ui, panel),
-        _ => curve(ui, panel),
-    }
-    if let Some(db) = panel.scope.get(4) {
-        ui.label(format!("Reduction {db:.1} dB"));
-    }
+    let tab = tabs(ui, &["Curve", "Motion", "Sidechain"]);
+    let controls = Controls::new(panel);
+    panel.columns(
+        ui,
+        |ui, panel| match tab {
+            1 => {
+                motion(ui, panel);
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(2, "Attack"),
+                        Dial::new(3, "Release"),
+                        Dial::new(17, "Hold"),
+                    ],
+                );
+            }
+            2 => {
+                key(ui, panel);
+                panel.dials(
+                    ui,
+                    &[Dial::new(13, "HP"), Dial::new(14, "LP"), Dial::new(18, "Q")],
+                );
+            }
+            _ => {
+                curve_view(ui, panel);
+                controls.segments(ui, panel, 12, "Character", &CHARACTERS);
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(0, "Threshold"),
+                        Dial::new(1, "Ratio"),
+                        Dial::new(5, "Knee"),
+                    ],
+                );
+            }
+        },
+        |ui, panel| {
+            match tab {
+                1 => {
+                    ui.label("Timing");
+                    controls.toggle(ui, panel, 9, "Auto-release");
+                    panel.dials(ui, &[Dial::new(7, "Lookahead")]);
+                }
+                2 => {
+                    ui.label("Key");
+                    ui.horizontal_wrapped(|ui| {
+                        controls.toggle(ui, panel, 19, "External key");
+                        controls.toggle(ui, panel, 15, "Listen");
+                    });
+                    panel.dials(ui, &[Dial::new(16, "SC gain")]);
+                }
+                _ => {
+                    ui.label("Dynamics");
+                    controls.segments(ui, panel, 8, "Detection", &["Peak", "RMS", "Auto"]);
+                    ui.horizontal_wrapped(|ui| {
+                        controls.toggle(ui, panel, 10, "Auto gain");
+                        controls.toggle(ui, panel, 20, "Stereo link");
+                    });
+                    panel.dials(ui, &[Dial::new(11, "Range")]);
+                }
+            }
+            if let Some(db) = panel.scope.get(4) {
+                ui.label(format!("Reduction {db:.1} dB"));
+            }
+            panel.dials(ui, &[Dial::new(6, "Dry/wet"), Dial::new(4, "Makeup")]);
+        },
+    );
 }
 
 fn reduction(input: f64, threshold: f64, ratio: f64, knee: f64, range: f64) -> f64 {
@@ -206,7 +264,7 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
         let hz = frequency(f64::from((g.at.x - rect.left()) / rect.width()));
         cutoffs[near] = panel.edit(g, 13 + near, hz);
         let dy = g.start.y - g.at.y;
-        if g.reset || dy.abs() > 3.0 {
+        if !g.reset && dy.abs() > 3.0 {
             q = panel.edit(g, 18, q * (f64::from(dy) / 50.0).exp2());
         }
     }
@@ -275,3 +333,6 @@ fn transfer_preserves_unity_soft_knee_and_limited_reduction() {
     assert_eq!(reduction(-6.0, -18.0, 4.0, 6.0, 5.0), 5.0);
     assert_eq!(reduction(-6.0, -18.0, 1.0, 6.0, 48.0), 0.0);
 }
+
+#[cfg(test)]
+mod tests;

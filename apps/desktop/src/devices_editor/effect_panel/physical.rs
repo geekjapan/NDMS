@@ -196,9 +196,13 @@ impl Panel<'_> {
 
     fn dial(&mut self, ui: &mut Ui, controls: &Controls, numbers: &Scope, dial: &Dial) {
         let index = dial.index;
-        let unit = self.quantity(index);
+        let unit = if kind(self.card) == Some(1) {
+            Quantity::Compressor(index)
+        } else {
+            self.quantity(index)
+        };
         let label = self.info[index].name;
-        let mut raw = self.value(index);
+        let mut raw = unit.position(self.value(index));
         let color = if !dial.enabled {
             MUTED
         } else if dial.active {
@@ -216,7 +220,8 @@ impl Panel<'_> {
         {
             let fine = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
             let delta = f64::from(g.start.y - g.at.y) / if fine { 1400.0 } else { 140.0 };
-            raw = self.edit(g, index, unit.snap((raw + delta).clamp(0.0, 1.0)));
+            let value = unit.parameter(unit.snap((raw + delta).clamp(0.0, 1.0)));
+            raw = unit.position(self.edit(g, index, value));
         }
         let p = ui.painter_at(rect);
         let center = rect.center();
@@ -247,7 +252,7 @@ impl Panel<'_> {
             label,
             unit,
             raw,
-            f64::from(self.info[index].default),
+            unit.position(f64::from(self.info[index].default)),
         );
         if typing {
             field.request_focus();
@@ -255,6 +260,7 @@ impl Panel<'_> {
         controls.automation(ui, self, index, &knob, Some(field.id));
         controls.automation(ui, self, index, &field, Some(field.id));
         if let Some((value, released)) = touch {
+            let value = unit.parameter(value);
             if !released {
                 self.preview(index, value);
             }
@@ -270,7 +276,7 @@ impl Panel<'_> {
             );
         }
         if let Some(value) = commit {
-            self.set(index, value);
+            self.set(index, unit.parameter(value));
         }
     }
 }
