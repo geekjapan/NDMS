@@ -53,7 +53,7 @@ pub(super) const PROFILE: Profile = Profile {
 };
 
 fn read(p: &[f32], live: &Reading) -> Value {
-    let last=live.scope.get(..9).filter(|sc|sc[4]>=0.).map(|sc|{
+    let last = live.scope.get(..9).filter(|sc| sc[4] >= 0.).map(|sc| {
         json!({"inPitch":sc[4] as i32,"outPitch":sc[5] as i32,"inVelocity":sc[6],"outVelocity":sc[7],
             "delayMs":f64::from((sc[8]*10.).round_ties_even())/10.,"skipped":sc[5]<0.})
     });

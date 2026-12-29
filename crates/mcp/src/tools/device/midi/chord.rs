@@ -72,12 +72,19 @@ pub(super) const PROFILE: Profile = Profile {
 
 fn read(p: &[f32], live: &Reading) -> Value {
     let mut active = Vec::new();
-    let shifts=(0..6).map(|i|{
-        let on=p[16+i]>=0.5;
-        let semitones=p[i].round_ties_even() as i32;
-        if on {active.push(semitones);}
-        json!({"slot":i+1,"on":on,"semitones":semitones,"velocity":p[10+i].round_ties_even() as i32})
-    }).collect::<Vec<_>>();
+    let shifts = (0..6)
+        .map(|i| {
+            let on = p[16 + i] >= 0.5;
+            let semitones = p[i].round_ties_even() as i32;
+            if on {
+                active.push(semitones);
+            }
+            json!({
+                "slot": i + 1, "on": on, "semitones": semitones,
+                "velocity": p[10 + i].round_ties_even() as i32
+            })
+        })
+        .collect::<Vec<_>>();
     active.sort_unstable();
     let name = TYPES
         .iter()
@@ -89,28 +96,31 @@ fn read(p: &[f32], live: &Reading) -> Value {
 }
 
 fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {
-    let custom = v["shifts"].as_array();
-    let name = v["type"].as_str();
-    if custom.is_some() || name.is_some() {
-        let shifts = if let Some(shifts) = custom {
-            if shifts.len() > 6 {
+    let shifts = match (v["shifts"].as_array(), v["type"].as_str()) {
+        (Some(values), _) => {
+            if values.len() > 6 {
                 return Err("values.shifts: at most six shifts".into());
             }
-            shifts
-                .iter()
-                .map(|n| n.as_i64().unwrap() as i32)
-                .collect::<Vec<_>>()
-        } else {
-            let name = name.unwrap().trim();
+            Some(
+                values
+                    .iter()
+                    .map(|n| n.as_i64().unwrap() as i32)
+                    .collect::<Vec<_>>(),
+            )
+        }
+        (None, Some(name)) => {
             let (_, notes) = TYPES
                 .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name.trim()))
                 .ok_or("values.type: unknown chord type")?;
             for i in 0..6 {
                 p.set(10 + i, 0.);
             }
-            notes.to_vec()
-        };
+            Some(notes.to_vec())
+        }
+        (None, None) => None,
+    };
+    if let Some(shifts) = shifts {
         for i in 0..6 {
             p.set(i, shifts.get(i).copied().unwrap_or(0).clamp(-12, 12) as f32);
             p.set(16 + i, f32::from(i < shifts.len()));

@@ -137,10 +137,17 @@ impl Profile {
             .iter()
             .map(|(name, ty)| json!({"name":name,"type":ty.name()}))
             .collect::<Vec<_>>();
-        let parts = self.parts.iter().map(|part|json!({
-            "name":part.name,"count":part.count,"indexType":part.index.name(),"indexDescription":null,
-            "guide":part.guide,"values":specs(part.values,part.required)
-        })).collect::<Vec<_>>();
+        let parts = self
+            .parts
+            .iter()
+            .map(|part| {
+                json!({
+                    "name": part.name, "count": part.count, "indexType": part.index.name(),
+                    "indexDescription": null, "guide": part.guide,
+                    "values": specs(part.values, part.required)
+                })
+            })
+            .collect::<Vec<_>>();
         let actions = self
             .actions
             .iter()

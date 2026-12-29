@@ -235,7 +235,7 @@ fn chord_type_shift_and_slot_use_their_own_velocity_rules() {
             json!({"slot":6,"on":true,"semitones":-12,"velocity":63})
         );
         fx.undo_redo(&original, &slot);
-        let shifts=fx.edit(json!({"values":{"type":"maj7","shifts":[10,3,7],"strumMs":120,
+        let shifts = fx.edit(json!({"values":{"type":"maj7","shifts":[10,3,7],"strumMs":120,
             "spreadPercent":67,"fold":true,"foldKey":"f#","foldMode":"minor","keepRoot":false,"view":"S"}}));
         assert_eq!(shifts["readouts"]["type"], "min7");
         assert_eq!(shifts["readouts"]["foldKey"], "F#");
@@ -255,7 +255,7 @@ fn chord_type_shift_and_slot_use_their_own_velocity_rules() {
         let typed = fx.edit(json!({"values":{"type":"Power"}}));
         assert_eq!(typed["readouts"]["type"], "power");
         assert_eq!(typed["readouts"]["shifts"][5]["velocity"], 0);
-        let muted=fx.edit(json!({"part":"slot","partIndex":1,"values":{"semitones":11,"on":false,"velocity":-99}}));
+        let muted = fx.edit(json!({"part":"slot","partIndex":1,"values":{"semitones":11,"on":false,"velocity":-99}}));
         assert_eq!(
             muted["readouts"]["shifts"][0],
             json!({"slot":1,"on":false,"semitones":11,"velocity":-64})
@@ -335,7 +335,7 @@ fn scale_note_clones_the_active_mask_relative_to_root_and_survives_undo() {
 fn arp_lanes_use_display_units_and_step_edits_preserve_other_steps() {
     exercise(0, |fx| {
         let before = fx.state();
-        let global=fx.edit(json!({"values":{"order":"As Played","rate":"1/8t","freeMs":250,
+        let global = fx.edit(json!({"values":{"order":"As Played","rate":"1/8t","freeMs":250,
             "gatePercent":175,"swingPercent":25,"velAmtPercent":60,"octaves":12,"octaveMode":"up_down",
             "retrig":"beat","hold":true,"transpose":-12,"steps":3,"loopMode":"ping pong","view":"S"}}));
         let r = &global["readouts"];
@@ -376,7 +376,7 @@ fn arp_lanes_use_display_units_and_step_edits_preserve_other_steps() {
             );
             fx.undo_redo(&old, &lane);
         }
-        let cc=fx.edit(json!({"part":"LANE","partIndex":" CC ","values":{"values":(0..19).collect::<Vec<_>>()}}));
+        let cc = fx.edit(json!({"part":"LANE","partIndex":" CC ","values":{"values":(0..19).collect::<Vec<_>>()}}));
         assert_eq!(raw(&cc, 124), 15.);
         assert_eq!(raw(&cc, 125), 0.6);
         let step = fx.edit(
@@ -591,15 +591,22 @@ fn arp_lane_and_step_feed_chord_slot_and_scale_note_in_the_renderer() {
 #[test]
 fn midi_readings_follow_six_rendered_tracks_and_expire_with_diagnostics_or_revision() {
     use ndms_mcp::EngineDiagnosticsView;
-    let tracks=(0..6).map(|kind|{
-        let notes=if kind==4 {
-            (0..13).map(|i|json!({"pitch":48+i,"velocity":(40.+i as f64)/127.,"start":i as f64/100.,"length":0.25})).collect::<Vec<_>>()
-        }else{
-            vec![json!({"pitch":61,"start":0,"length":0.5,"velocity":0.5})]
-        };
-        json!({"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":kind}],
-            "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,"notes":notes}]})
-    }).collect::<Vec<_>>();
+    let tracks = (0..6)
+        .map(|kind| {
+            let notes = if kind == 4 {
+                (0..13)
+                    .map(|i| {
+                        json!({"pitch": 48 + i, "velocity": (40. + i as f64) / 127.,
+                            "start": i as f64 / 100., "length": 0.25})
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![json!({"pitch":61,"start":0,"length":0.5,"velocity":0.5})]
+            };
+            json!({"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":kind}],
+                "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,"notes":notes}]})
+        })
+        .collect::<Vec<_>>();
     let document = ProjectDocument::new()
         .with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks}))
         .unwrap();
@@ -677,7 +684,10 @@ fn midi_readings_follow_six_rendered_tracks_and_expire_with_diagnostics_or_revis
         assert_eq!(scale["lastIn"], 61);
         assert_eq!(scale["lastOut"], 74);
         let length = read(client, 3);
-        assert_eq!(length["lastNote"]["heldMs"], -1.0);
+        check_last(
+            length.clone(),
+            json!({"inPitch":61,"heldMs":-1.0,"outPitch":-1,"outMs":0.0}),
+        );
         assert_eq!(length["sounding"], 1);
         let random = read(client, 5);
         assert_eq!(random["notesIn"], 1);
