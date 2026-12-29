@@ -133,6 +133,7 @@ fn controls(
 
 fn layers(ui: &mut Ui, panel: &mut Panel<'_>, status: egui::Id) {
     if panel.observer.is_none() {
+        transport::show(ui, panel, false);
         let Some(reference) = panel.card.value["state"].as_str() else {
             ui.weak("No recorded layers");
             return;

@@ -250,7 +250,8 @@ fn small_strata_counts_in_cancels_and_shows_the_queued_transport() {
         };
         assert!(effect.device_action(action.id, action.index, action.value));
     };
-    press(&mut effect, "Record");
+    text_position(&draw(vec![]).0.shapes, "Overdub\nafter a count-in");
+    press(&mut effect, "Record\nafter a count-in");
     feed(&mut effect, 24_000, pulse);
     let count = draw(vec![]).0;
     text_position(&count.shapes, "−2");
@@ -258,22 +259,42 @@ fn small_strata_counts_in_cancels_and_shows_the_queued_transport() {
     assert!(find_text_position(&count.shapes, "Layer 1").is_none());
     let disabled = text_position(&count.shapes, "Play");
     assert!(draw(click(disabled, PointerButton::Primary)).2.is_none());
-    press(&mut effect, "Stop");
+    press(&mut effect, "Stop\ncancel count-in");
     feed(&mut effect, 1, pulse);
     assert_eq!(observer.strata_status().unwrap().layers, 0);
-    press(&mut effect, "Record");
+    press(&mut effect, "Record\nafter a count-in");
     feed(&mut effect, 72_000, |_| [0.0; 2]);
     feed(&mut effect, 1_000, pulse);
-    press(&mut effect, "Play");
+    text_position(&draw(vec![]).0.shapes, "Overdub\nclose, add layer 2");
+    press(&mut effect, "Play\nclose, then play");
     feed(&mut effect, 256, pulse);
-    text_position(&draw(vec![]).0.shapes, "Queued · Play");
+    text_position(&draw(vec![]).0.shapes, "Play\nwaiting");
     feed(&mut effect, 72_000 - 1_256 + 24_000, pulse);
-    text_position(&draw(vec![]).0.shapes, "1.2");
-    press(&mut effect, "Overdub");
+    let playing = draw(vec![]).0;
+    for text in ["1.2", "Record\nlayer 2 · loop top", "Play\nall layers"] {
+        text_position(&playing.shapes, text);
+    }
+    text_position(&playing.shapes, "Stop\nat the next bar");
+    press(&mut effect, "Overdub\nlayer 2 · next bar");
     feed(&mut effect, 48_000, pulse);
     let status = observer.strata_status().unwrap();
     assert!(status.recording);
     assert_eq!(status.layers, 2);
+    text_position(&draw(vec![]).0.shapes, "Overdub\nrecording");
+    for (quantize, stop) in [(0.0, "Stop\nnow"), (2.0, "Stop\nat the next beat")] {
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 3,
+                value: quantize,
+            }],
+        )
+        .unwrap();
+        let live = Some((48_000.0, &observer));
+        let (card, _, _) = frame_with_request(&ctx, &song, vec![], 146.0, live);
+        text_position(&card.shapes, stop);
+    }
 }
 
 #[test]
@@ -363,7 +384,11 @@ fn maximum_length_strata_take_and_overdub_reopen_with_the_same_reversed_mix() {
             Some((48_000.0, observer)),
         )
     };
-    let play = text_position(&draw(vec![]).0.shapes, "Play");
+    let stopped = draw(vec![]).0;
+    for text in ["Overdub\nlayer 3 · now", "Stop\nstopped"] {
+        text_position(&stopped.shapes, text);
+    }
+    let play = text_position(&stopped.shapes, "Play\nfrom the top");
     let Some(Request::DeviceAction(action)) = draw(click(play, PointerButton::Primary)).2 else {
         panic!("Play should resume the saved take")
     };
@@ -452,6 +477,27 @@ fn stratas_live_muted_layer_paints_its_wave_and_exports_original_stereo() {
         PointerButton::Primary,
     );
     assert!(run(&song, select).1.is_none());
+
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceBypass {
+            device: id,
+            bypassed: true,
+        }],
+    )
+    .unwrap();
+    let (bypassed, _) = run(&song, vec![]);
+    for (name, action) in [("Play", None), ("Undo layer", None), ("Clear", Some(5))] {
+        let press = click(
+            text_position(&bypassed.shapes, name),
+            PointerButton::Primary,
+        );
+        let id = run(&song, press).1.map(|request| match request {
+            Request::DeviceAction(action) => action.id,
+            _ => panic!("unexpected request for {name}"),
+        });
+        assert_eq!(id, action, "{name}");
+    }
 }
 
 #[test]
@@ -526,6 +572,14 @@ fn loop_export_uses_closed_snapshot_and_settings_at_selection() {
 #[test]
 fn saved_layer_previews_and_queues_without_live_audio() {
     let ctx = test_context();
+    let empty = session(15);
+    let (card, _) = frame(&ctx, &empty, vec![], None, &[]);
+    text_position(&card.shapes, "Start playback with Strata enabled");
+    let record = click(
+        text_position(&card.shapes, "Record"),
+        PointerButton::Primary,
+    );
+    assert!(frame(&ctx, &empty, record, None, &[]).1.is_none());
     let (doc, reference) = ndms_project::ProjectDocument::new()
         .with_plugin_state(&state_bytes())
         .unwrap();
@@ -549,6 +603,8 @@ fn saved_layer_previews_and_queues_without_live_audio() {
         std::thread::sleep(std::time::Duration::from_millis(1));
         latest = frame(&ctx, &song, vec![], None, &[]).0;
     };
+    text_position(&latest.shapes, "1.1");
+    text_position(&latest.shapes, "of 1 bar");
     let right_click = click(position, PointerButton::Secondary);
     assert!(frame(&ctx, &song, right_click, None, &[]).1.is_none());
     let (menu, _) = frame(&ctx, &song, vec![], None, &[]);

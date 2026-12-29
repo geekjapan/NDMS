@@ -2,9 +2,60 @@
 // Adapted from Nota StrataDeviceBody at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{AMBER, Button, DANGER, GRID, LAYERS, Panel, Sense, Ui, WELL, egui, saved};
+use eframe::egui::{Align, FontSelection, TextStyle, text::LayoutJob};
 
-const ACTIONS: [&str; 6] = ["Record", "Overdub", "Play", "Stop", "Undo layer", "Clear"];
+use super::{AMBER, Button, DANGER, GRID, LAYERS, Panel, RichText, Sense, Ui, WELL, egui, saved};
+
+const ACTIONS: [&str; 4] = ["Record", "Overdub", "Play", "Stop"];
+
+fn captions(panel: &Panel<'_>, mode: u32, count: usize, counting: bool) -> [String; 4] {
+    let next = count + 1;
+    let when = match panel.value(3).round() as u32 {
+        0 => "now",
+        1 => "next bar",
+        _ => "next beat",
+    };
+    let [record, overdub, play, stop] = if counting {
+        ["", "", "", "cancel count-in"]
+    } else if count == 0 {
+        let start = if panel.value(4) > 0.5 {
+            "after a count-in"
+        } else {
+            "start the loop"
+        };
+        [start, start, "", ""]
+    } else if mode == 1 {
+        [
+            "close, then play",
+            "close, add layer 2",
+            "close, then play",
+            "close, then stop",
+        ]
+    } else {
+        let [record, overdub] = if count >= LAYERS {
+            ["layers full"; 2].map(String::from)
+        } else if mode == 3 {
+            ["recording"; 2].map(String::from)
+        } else {
+            [
+                format!("layer {next} · loop top"),
+                format!("layer {next} · {when}"),
+            ]
+        };
+        let play = if mode == 4 {
+            "from the top"
+        } else {
+            "all layers"
+        };
+        let stop = match (mode, when) {
+            (4, _) => "stopped".into(),
+            (_, "now") => when.into(),
+            _ => format!("at the {when}"),
+        };
+        return [record, overdub, play.into(), stop];
+    };
+    [record, overdub, play, stop].map(String::from)
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
     let scope = panel.scope.get(..35);
@@ -79,30 +130,52 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
         !counting && add,
         !counting && count > 0 && mode != 2,
         count > 0 && mode != 4,
-        count > 0,
-        count > 0,
     ];
-    let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(0.0);
-    ui.horizontal_wrapped(|ui| {
-        for (id, name) in ACTIONS.iter().take(if small { 4 } else { 6 }).enumerate() {
-            let active = [1, 3, 2, 4].get(id) == Some(&mode);
-            let mut button = Button::new(*name).selected(active);
-            if small {
-                button = button.min_size(egui::vec2(width, 24.0));
+    let mut captions = if live {
+        captions(panel, mode, count, counting)
+    } else {
+        Default::default()
+    };
+    if let Some(caption) = pending.and_then(|id| captions.get_mut(id)) {
+        *caption = "waiting".into();
+    }
+    for row in [0, 2] {
+        ui.columns(2, |columns| {
+            for (id, ui) in (row..).zip(columns) {
+                let mut text = LayoutJob::default();
+                let font = || FontSelection::Style(TextStyle::Button);
+                RichText::new(ACTIONS[id]).append_to(&mut text, ui.style(), font(), Align::Center);
+                if !captions[id].is_empty() {
+                    RichText::new(format!("\n{}", captions[id]))
+                        .small()
+                        .append_to(&mut text, ui.style(), font(), Align::Center);
+                }
+                let mut button = Button::new(text)
+                    .selected([1, 3, 2, 4][id] == mode)
+                    .min_size(egui::vec2(ui.available_width(), 24.0))
+                    .wrap();
+                if pending == Some(id) {
+                    button = button.stroke((1.0, AMBER));
+                }
+                if ui.add_enabled(live && enabled[id], button).clicked() {
+                    panel.device_action(id as u32, 0, 0.0);
+                }
             }
-            if pending == Some(id) {
-                button = button.stroke((1.0, AMBER));
+        });
+    }
+    if scope.is_some() && !small {
+        ui.horizontal_wrapped(|ui| {
+            for (id, name, ready) in [(4, "Undo layer", live), (5, "Clear", true)] {
+                if ui
+                    .add_enabled(ready && count > 0, Button::new(name))
+                    .clicked()
+                {
+                    panel.device_action(id, 0, 0.0);
+                }
             }
-            if ui.add_enabled(live && enabled[id], button).clicked() {
-                panel.device_action(id as u32, 0, 0.0);
-            }
-        }
-    });
-    if let Some(name) = pending.and_then(|id| ACTIONS.get(id)) {
-        ui.weak(format!("Queued · {name}"));
-    } else if !live {
+        });
+    }
+    if !live {
         ui.weak("Start playback with Strata enabled");
-    } else if counting {
-        ui.weak("Stop to cancel count-in");
     }
 }
