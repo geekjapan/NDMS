@@ -42,29 +42,17 @@ fn status(operation: &str, value: i32) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn component_description(id: PluginId) -> AudioComponentDescription {
-    let (kind, subtype, manufacturer) = match id {
-        PluginId::AuInstrument {
-            subtype,
-            manufacturer,
-        } => (
-            kAudioUnitType_MusicDevice,
-            u32::from_be_bytes(subtype),
-            u32::from_be_bytes(manufacturer),
-        ),
-        _ => (
-            kAudioUnitType_Effect,
-            kAudioUnitSubType_LowPassFilter,
-            kAudioUnitManufacturer_Apple,
-        ),
-    };
-    AudioComponentDescription {
-        componentType: kind,
-        componentSubType: subtype,
-        componentManufacturer: manufacturer,
+fn component_description(id: PluginId) -> Result<AudioComponentDescription, PluginError> {
+    let [kind, subtype, manufacturer] = id
+        .audio_unit_codes()
+        .ok_or(PluginError::InvalidRequest("expected an Audio Unit ID"))?;
+    Ok(AudioComponentDescription {
+        componentType: u32::from_be_bytes(kind),
+        componentSubType: u32::from_be_bytes(subtype),
+        componentManufacturer: u32::from_be_bytes(manufacturer),
         componentFlags: 0,
         componentFlagsMask: 0,
-    }
+    })
 }
 
 pub(crate) fn scan_bundle(
@@ -75,7 +63,7 @@ pub(crate) fn scan_bundle(
 }
 
 fn find(id: PluginId) -> Result<Option<AudioComponent>, PluginError> {
-    let mut wanted = component_description(id);
+    let mut wanted = component_description(id)?;
     // Only query the exact approved type, subtype and manufacturer.
     let component = unsafe { AudioComponentFindNext(ptr::null_mut(), NonNull::from(&mut wanted)) };
     if component.is_null() {
@@ -120,6 +108,7 @@ fn descriptor(id: PluginId, component: AudioComponent) -> Result<PluginDescripto
         AudioComponentGetVersion(component, NonNull::from(&mut version))
     })?;
     Ok(PluginDescriptor {
+        sidechain: None,
         id,
         name,
         vendor: None,
@@ -352,6 +341,7 @@ pub struct Unit {
     workgroup: Option<workgroup::Workgroup>,
     gestures: Option<Gestures>,
     instance: Instance,
+    approved_bundle: Option<std::path::PathBuf>,
     context: Rc<RenderContext>,
     transport: Option<PluginTransport>,
     last_transport: Option<PluginTransport>,
@@ -379,7 +369,9 @@ impl Unit {
 
     pub fn open_bundle(path: &Path, id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
         let (component, descriptor) = bundle::open(path, id)?;
-        Self::open_component(component, descriptor, sample_rate)
+        let mut unit = Self::open_component(component, descriptor, sample_rate)?;
+        unit.approved_bundle = Some(path.to_owned());
+        Ok(unit)
     }
 
     fn open_component(
@@ -406,26 +398,29 @@ impl Unit {
         let instance = Instance(handle);
         // Nota's AU wrapper captures the normalized parameter ranges before setting
         // the render format. The Low Pass cutoff range follows the AU's sample rate.
-        let parameter_ids = if instrument {
-            if !unsafe { AudioComponentInstanceCanDo(handle, MUSIC_DEVICE_MIDI_EVENT_SELECTOR) } {
+        let stock = descriptor.id == PluginId::AppleLowPass;
+        let parameter_ids = if stock {
+            vec![kLowPassParam_CutoffFrequency, kLowPassParam_Resonance]
+        } else {
+            if instrument
+                && !unsafe { AudioComponentInstanceCanDo(handle, MUSIC_DEVICE_MIDI_EVENT_SELECTOR) }
+            {
                 return Err(PluginError::Rejected(
                     "Audio Unit music device has no MIDI input".into(),
                 ));
             }
             if !unsafe { AudioComponentInstanceCanDo(handle, kAudioUnitRenderSelect as i16) } {
                 return Err(PluginError::Rejected(
-                    "Audio Unit music device has no audio render method".into(),
+                    "Audio Unit has no audio render method".into(),
                 ));
             }
             instance.parameter_ids()?
-        } else {
-            vec![kLowPassParam_CutoffFrequency, kLowPassParam_Resonance]
         };
         let mut parameters = Vec::new();
         for id in parameter_ids {
             let native: AudioUnitParameterInfo =
                 unsafe { instance.get(kAudioUnitProperty_ParameterInfo, GLOBAL, id)? };
-            let native_name = if instrument
+            let native_name = if !stock
                 && native
                     .flags
                     .contains(AudioUnitParameterOptions::Flag_HasCFNameString)
@@ -450,7 +445,7 @@ impl Unit {
                 AudioUnitParameterOptions::Flag_IsReadable
                     | AudioUnitParameterOptions::Flag_IsWritable,
             );
-            if instrument && !editable {
+            if !stock && !editable {
                 continue;
             }
             if !editable
@@ -462,7 +457,7 @@ impl Unit {
                     "invalid Audio Unit parameter metadata",
                 ));
             }
-            let name = if instrument {
+            let name = if !stock {
                 native_name.unwrap_or_else(|| {
                     let bytes: Vec<_> = native
                         .name
@@ -561,6 +556,7 @@ impl Unit {
             workgroup: None,
             gestures,
             instance,
+            approved_bundle: None,
             context,
             transport: None,
             last_transport: None,
@@ -740,7 +736,7 @@ impl Unit {
         }
         .and_then(|object| object.downcast::<CFDictionary>().ok())
         .ok_or(PluginError::InvalidState)?;
-        let description = component_description(self.info.descriptor.id);
+        let description = component_description(self.info.descriptor.id)?;
         // A parsed property list has CF object values and CFString dictionary keys.
         let fields = unsafe { state.cast_unchecked::<CFString, CFType>() };
         for (key, expected) in [
@@ -920,14 +916,7 @@ impl crate::backend::PluginBackend for Unit {
     fn process(
         &mut self,
         input: &AudioBlock,
-        events: &[ParameterEvent],
-    ) -> Result<AudioBlock, PluginError> {
-        self.process_with_midi(input, events, &[])
-    }
-
-    fn process_with_midi(
-        &mut self,
-        input: &AudioBlock,
+        _sidechain: Option<&AudioBlock>,
         events: &[ParameterEvent],
         midi: &[MidiEvent],
     ) -> Result<AudioBlock, PluginError> {
@@ -1020,8 +1009,12 @@ impl crate::backend::PluginBackend for Unit {
     fn close(self: Box<Self>) -> Result<(), PluginError> {
         Unit::close(*self)
     }
-    fn editor_target(&self) -> Option<AudioUnit> {
-        Some(self.native_handle())
+    fn editor_target(&self) -> Option<(AudioUnit, &Path)> {
+        let root = match self.info.descriptor.id {
+            PluginId::AppleLowPass => Path::new("/System/Library"),
+            _ => self.approved_bundle.as_deref()?,
+        };
+        Some((self.native_handle(), root))
     }
     fn notify_editor(&self, id: Option<u32>) -> Result<(), PluginError> {
         Unit::notify_editor(self, id)
@@ -1072,19 +1065,19 @@ mod tests {
         assert!(unit.sleep_frames <= 480_000);
         let silent = [[0.; 2]; BLOCK_FRAMES];
         for _ in 0..=unit.sleep_frames.div_ceil(BLOCK_FRAMES as u64) {
-            PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+            PluginBackend::process(&mut unit, &silent, None, &[], &[]).unwrap();
         }
         let asleep = unit.quiet_frames;
-        PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+        PluginBackend::process(&mut unit, &silent, None, &[], &[]).unwrap();
         assert_eq!(unit.quiet_frames, asleep);
         let mut input = silent;
         input[0] = [0.5, 0.5];
-        let output = PluginBackend::process(&mut unit, &input, &[]).unwrap();
+        let output = PluginBackend::process(&mut unit, &input, None, &[], &[]).unwrap();
         assert!(output.iter().flatten().any(|&sample| sample != 0.0));
         assert_eq!(unit.quiet_frames, 0);
         unit.set_automatic_sleep(false).unwrap();
         unit.quiet_frames = unit.sleep_frames;
-        PluginBackend::process(&mut unit, &silent, &[]).unwrap();
+        PluginBackend::process(&mut unit, &silent, None, &[], &[]).unwrap();
         assert_ne!(unit.quiet_frames, unit.sleep_frames);
     }
 }

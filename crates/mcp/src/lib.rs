@@ -62,15 +62,17 @@ pub use host_request::{
     SessionActionKind, TakeRetryResult,
 };
 pub use local_catalog::{
-    ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
-    SamplePublication, TempoSource, Timbre,
+    ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleFolderIndex,
+    SampleKind, SamplePublication, TempoSource, Timbre,
 };
 pub use mosaic_import::{
     MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,
     MosaicImportRequest, MosaicImportWork, PreparedMosaicImport, prepare_desktop_mosaic_preset,
     prepare_local_mosaic_import, prepare_script_mosaic_import,
 };
-pub use plugin_tools::{ApprovedPlugin, PluginAddress, PluginEditorAction, PluginPermissions};
+pub use plugin_tools::{
+    ApprovedPlugin, PluginAddress, PluginEditorAction, PluginPermissions, ScriptPluginState,
+};
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryView, ProjectVersion, VersionChanges, VersionMetadata,
     VersionSidecar,
@@ -80,10 +82,12 @@ pub use server::McpServer;
 pub use theme_validation::{ThemeDraft, theme_template};
 pub use tools::device::{
     DeviceActionReadback, DeviceActionRequest, DeviceActionTarget, DeviceParameterEdit,
-    RackLayoutView, ScriptDeviceParameters, name_for as builtin_device_name,
+    PluginParameterHost, PluginParameterRequest, PreparedPluginParameters, RackLayoutView,
+    ScriptDeviceParameters, name_for as builtin_device_name,
 };
 pub use tools::midi_routes::{
-    MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,
+    MidiInputAvailability, MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,
+    midi_input_name,
 };
 pub use tools::rhythm::{
     ScriptRhythmControlQuery, bind_script_rhythm_pattern, parse_script_rhythm_audition,
@@ -99,7 +103,7 @@ pub use tools::{
     SessionSlotView, Toolsets,
 };
 pub use tools::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
-pub use tools::{BundledSkill, bundled_skills};
+pub use tools::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
 pub use user_tool::{UserTool, UserToolInvocation};
 
 #[derive(Clone, Copy, Debug, Default)]

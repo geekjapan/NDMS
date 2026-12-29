@@ -275,13 +275,30 @@ impl Controls {
             egui::lerp(min..=max, raw)
         };
         ui.horizontal(|ui| {
-            let (commit, response, touch) = crate::mixer::number_response_with_touch(
+            let scope = crate::devices_editor::parameters::focus::Scope::new(
+                ui,
+                panel.card.id,
+                panel.stamp,
+            );
+            let nav = scope.before_number(ui, ui.id().with(("shutter-number", index)));
+            let before = panel.commands.len();
+            let unit = if logarithmic && matches!(index, HP | LP) {
+                "hz"
+            } else if logarithmic {
+                "ms"
+            } else if title.ends_with('%') {
+                "%"
+            } else {
+                "db"
+            };
+            let (commit, response, touch) = crate::mixer::number_response_with_unit(
                 ui,
                 original,
                 min..=max,
                 (max - min) / 250.0,
                 decimals,
                 title,
+                Some(unit),
             );
             let label = ui.add(egui::Label::new(title).truncate());
             let response = response.labelled_by(label.id);
@@ -297,6 +314,9 @@ impl Controls {
             if let Some(value) = commit {
                 panel.set(index, normal(value));
             }
+            scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
+                format!("{original:.decimals$}")
+            });
         });
     }
 
@@ -425,10 +445,11 @@ fn pattern(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             base[origin.0],
         );
         steps = stroke.steps;
+        let stroke_gesture = super::Gesture { reset: false, ..g };
+        for (i, &step) in steps[..count].iter().enumerate() {
+            panel.edit(stroke_gesture, FIRST_STEP + i, f64::from(step));
+        }
         if g.commit {
-            for (i, &step) in steps[..count].iter().enumerate() {
-                panel.set(FIRST_STEP + i, f64::from(step));
-            }
             ui.data_mut(|d| d.remove::<PatternStroke>(id));
         } else {
             ui.data_mut(|d| d.insert_temp(id, stroke));
@@ -637,7 +658,7 @@ fn resample(source: &[f32], size: usize) -> Vec<f32> {
 }
 
 fn quantize(value: f32, levels: f32) -> f32 {
-    (value.clamp(0.0, 1.0) * levels).round() / levels
+    (value.clamp(0.0, 1.0) * levels).round_ties_even() / levels
 }
 
 fn paint(
@@ -699,6 +720,128 @@ mod tests {
         let (first, _) = frame(ctx, song, vec![]);
         let at = text_position(&first.shapes, name);
         frame(ctx, song, click(at));
+    }
+
+    #[test]
+    fn map_selects_the_pattern_output_in_one_edit() {
+        let ctx = test_context();
+        let mut song = session(19);
+        let before = song.document().manifest().clone();
+        tab(&ctx, &song, "Pattern");
+        let target = text_position(&frame(&ctx, &song, vec![]).0.shapes, "Off");
+        frame(&ctx, &song, click(target));
+        let map = text_position(&frame(&ctx, &song, vec![]).0.shapes, "Map");
+        let edits = frame(&ctx, &song, click(map)).1;
+        assert_eq!(changed(&edits, TARGET), 1.0);
+        song.apply_manual(song.stamp(), &edits).unwrap();
+        let after = song.document().manifest().clone();
+        assert_eq!(after["tracks"][0]["devices"][0]["params"][TARGET], 1.0);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &after);
+    }
+
+    #[test]
+    fn recording_a_pattern_stroke_keeps_intermediate_steps_in_one_undo() {
+        use crate::{Action, Desktop, Workspace};
+
+        let ctx = test_context();
+        let song = session(19);
+        let before = song.document().manifest().clone();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(song.document().clone(), &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        tab(&ctx, &app.workspace.as_ref().unwrap().session, "Pattern");
+        let mut stroke = |beat, events| {
+            app.playback.beat = beat;
+            let song = &app.workspace.as_ref().unwrap().session;
+            let stamp = song.stamp();
+            app.publish_graph_recording(&ctx);
+            let (output, commands) = frame(&ctx, song, events);
+            app.record_parameter_drags(&ctx);
+            if !commands.is_empty() {
+                app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+            }
+            app.finish_parameter_pointer(&ctx);
+            output
+        };
+        let rect = plot(&stroke(1.0, vec![]));
+        let point = |column: f32, value: f32| {
+            egui::pos2(
+                egui::lerp(rect.x_range(), (column + 0.5) / 16.0),
+                egui::lerp(rect.y_range(), 1.0 - value),
+            )
+        };
+        let start = point(0.0, 1.0);
+        let end = point(1.0, 0.5);
+        stroke(2.0, vec![Event::PointerMoved(start), button(start, true)]);
+        stroke(2.0, vec![Event::PointerMoved(point(0.0, 0.25))]);
+        stroke(3.0, vec![Event::PointerMoved(point(0.0, 0.75))]);
+        stroke(4.0, vec![Event::PointerMoved(end)]);
+        stroke(5.0, vec![button(end, false)]);
+        let document = || {
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()
+        };
+        let lanes = document()["tracks"][0]["automation"].as_array().unwrap();
+        assert_eq!(lanes.len(), 2);
+        let recorded = |index, beat, value| {
+            lanes.iter().any(|lane| {
+                lane["paramIndex"] == index
+                    && lane["points"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&serde_json::json!({"beat":beat, "value":value}))
+            })
+        };
+        assert!(recorded(28, 2.0, 0.25), "{lanes:?}");
+        assert!(recorded(28, 3.0, 0.75));
+        assert!(recorded(29, 4.0, 0.5));
+        let after = document().clone();
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &after
+        );
+    }
+
+    #[test]
+    fn line_rounds_half_levels_to_even_before_writing_the_pattern() {
+        let ctx = test_context();
+        let song = session(19);
+        tab(&ctx, &song, "Pattern");
+        tab(&ctx, &song, "Line");
+        let rect = plot(&frame(&ctx, &song, vec![]).0);
+        let point = |column: f32, value: f32| {
+            egui::pos2(
+                egui::lerp(rect.x_range(), (column + 0.5) / 16.0),
+                egui::lerp(rect.y_range(), 1.0 - value),
+            )
+        };
+        let edits = drag(&ctx, &song, point(0.0, 0.25), point(4.0, 0.5));
+        assert_eq!(changed(&edits[1..2], 29), 0.25);
+        assert_eq!(changed(&edits[3..4], 31), 0.5);
     }
 
     #[test]

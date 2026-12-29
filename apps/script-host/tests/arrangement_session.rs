@@ -370,7 +370,9 @@ fn audio_reads_staged_tempo_and_copies_only_existing_project_assets() {
         json!({"first":true,"second":true,"slots":[["Trimmed",0.375],["Warped",1.5]],"leaked":false})
     );
     let track = &session.document().manifest()["tracks"][0];
-    assert_eq!(track["audioClips"][0], sample);
+    let mut retimed = sample.clone();
+    retimed["startBeat"] = json!(6.0);
+    assert_eq!(track["audioClips"][0], retimed);
     let copied = &track["sessionSlots"][0];
     let mut region = sample.clone();
     let fields = region.as_object_mut().unwrap();
@@ -379,6 +381,7 @@ fn audio_reads_staged_tempo_and_copies_only_existing_project_assets() {
     assert_eq!(copied["audio"], region);
     assert_eq!(copied["lengthBeats"], 0.375);
     session.undo(output.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
     let unsafe_copy = source.replace("clipIndex:0", "clipIndex:2");
     assert!(matches!(
         stage(&host, &session, &unsafe_copy, &cancel),

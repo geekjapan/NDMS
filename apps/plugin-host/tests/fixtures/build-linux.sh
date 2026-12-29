@@ -4,10 +4,10 @@ set -eu
 
 feature=
 case ${1:-} in
-    --editor|--transport|--mode) feature=${1#--}; shift ;;
+    --editor|--transport|--mode|--sidechain|--mono) feature=${1#--}; shift ;;
 esac
 if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
-    echo 'usage: build-linux.sh [--editor | --transport | --mode] <existing empty scratch directory>' >&2
+    echo 'usage: build-linux.sh [--editor | --transport | --mode | --sidechain | --mono] <existing empty scratch directory>' >&2
     exit 2
 fi
 
@@ -33,7 +33,11 @@ done
 if [ "$feature" != mode ]; then
     build "$output_dir/vst2/Cargo.toml" "$output_dir/target" --features "$feature"
 fi
-build "$output_dir/vst3/Cargo.toml" "$output_dir/target" --features "$feature"
+vst3_feature=$feature
+if [ "$feature" = sidechain ] || [ "$feature" = mono ]; then
+    vst3_feature="$feature,mode"
+fi
+build "$output_dir/vst3/Cargo.toml" "$output_dir/target" --features "$vst3_feature"
 name="NDMS ゲイン"
 if [ "$feature" = transport ]; then
     name="NDMS Transport"
@@ -43,7 +47,7 @@ fi
 gain="$output_dir/$name.vst3"
 mkdir -p "$gain/Contents/$architecture-linux"
 cp "$output_dir/target/release/libndms_fixture_vst3.so" "$gain/Contents/$architecture-linux/$name.so"
-if [ "$feature" = transport ]; then
+if [ "$feature" = transport ] || [ "$feature" = sidechain ] || [ "$feature" = mono ]; then
     printf '%s\n' "$output_dir/target/release/libndms_fixture_vst2.so" "$gain"
     exit
 fi

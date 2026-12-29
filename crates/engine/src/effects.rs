@@ -38,7 +38,13 @@ use crate::{HostedTelemetry, hosted::HostedProcessor};
 const SAMPLE_TOLERANCE: f64 = 1e-7;
 const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
+pub(crate) mod waves;
+
 enum Insert {
+    OnWorker {
+        latency: usize,
+        reset: bool,
+    },
     Leaf(Effect),
     Rack(Box<AudioRack>),
     Custom(Box<CustomDevice>),
@@ -52,6 +58,7 @@ enum Insert {
 impl Insert {
     fn latency_frames(&self) -> usize {
         match self {
+            Self::OnWorker { latency, .. } => *latency,
             Self::Leaf(leaf) => leaf.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack) => rack.latency_frames(),
@@ -65,6 +72,7 @@ impl Insert {
 
     fn tail_frames(&self) -> u64 {
         match self {
+            Self::OnWorker { .. } => unreachable!("tail prepared before dispatch"),
             Self::Leaf(leaf) => leaf.tail_frames(),
             Self::Custom(custom) => {
                 tail_without_latency(custom.tail_frames(), custom.latency_frames())
@@ -80,6 +88,7 @@ impl Insert {
 
     fn supports_parameter(&self, index: u32) -> bool {
         match self {
+            Self::OnWorker { .. } => false,
             Self::Leaf(leaf) => leaf.supports_parameter(index),
             Self::Custom(custom) => custom.supports_parameter(index),
             Self::Rack(rack) => rack.supports_parameter(index),
@@ -93,6 +102,7 @@ impl Insert {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         match self {
+            Self::OnWorker { .. } => unreachable!("controls run on the caller"),
             Self::Leaf(leaf) => leaf.set_parameter(index, value),
             Self::Custom(custom) => custom.set_parameter(index, value),
             Self::Rack(rack) => rack.set_parameter(index, value),
@@ -106,6 +116,7 @@ impl Insert {
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         match self {
+            Self::OnWorker { .. } => unreachable!("busy insert uses delayed dry"),
             Self::Leaf(leaf) => leaf.process(frames, context),
             Self::Custom(custom) => custom.process(frames, context),
             Self::Rack(rack) => rack.process(frames, context),
@@ -113,12 +124,15 @@ impl Insert {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            Self::Hosted(hosted) => hosted.process(frames, context.start_frame, &[]),
+            Self::Hosted(hosted) => {
+                hosted.process_with_sidechain(frames, context.start_frame, &[], context.sidechain)
+            }
         }
     }
 
     fn reset(&mut self) {
         match self {
+            Self::OnWorker { reset, .. } => *reset = true,
             Self::Leaf(leaf) => leaf.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
@@ -488,6 +502,10 @@ impl Effects {
         effect.level_measurement()
     }
 
+    pub(crate) fn utility_gain_match(&self, id: EffectId) -> Option<ndms_effects::UtilityGain> {
+        self.leaf_effect(id)?.utility_gain_match()
+    }
+
     pub(crate) fn run_builtin_action(
         &mut self,
         id: EffectId,
@@ -680,6 +698,21 @@ impl Effects {
             active_parameter_previews,
             midi_keys,
         })
+    }
+
+    pub(crate) fn cv_output(
+        &self,
+        id: EffectId,
+        child: Option<(usize, usize)>,
+        parameter: u32,
+    ) -> Option<f32> {
+        match (self.insert(id)?, child) {
+            (Insert::Leaf(effect), None) => effect.cv_output(parameter),
+            (Insert::Rack(rack), Some((chain, slot))) => {
+                rack.chain_cv_output(chain, slot, parameter)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn supports_cv(
@@ -912,6 +945,9 @@ impl Effects {
                                     && next.is_approved()
                                     && next.latency_frames() == 0
                             }
+                            (Some(Insert::Leaf(next)), Some(Insert::OnWorker { latency, .. })) => {
+                                next.latency_frames() == *latency
+                            }
                             (Some(next), Some(old)) => {
                                 std::mem::discriminant(next) == std::mem::discriminant(old)
                             }
@@ -1123,7 +1159,7 @@ impl Effects {
             && let NodeId::Track(track) = id.node
             && !key.connected
             && automation.addressed_lanes().next().is_none()
-            && self.midi_keys.at(id).next().is_none()
+            && !self.midi_keys.connected(id)
             && !midi_cc
                 .iter()
                 .any(|route| route.insert_child(slot).is_some())
@@ -1135,6 +1171,11 @@ impl Effects {
                 if source.instrument.active_voices() == Some(0))
             && frames.iter().all(|frame| *frame == [0.0; 2])
         {
+            if self.offline
+                && let Some(Insert::Leaf(leaf)) = &mut strip[slot]
+            {
+                leaf.advance_offline_history(frames.len());
+            }
             return false;
         }
         let Some(effect) = strip[slot].as_mut() else {
@@ -1170,7 +1211,8 @@ impl Effects {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Insert::Hosted(hosted) = effect {
-            hosted.process(frames, start, &[]);
+            let key = effect_sidechain(tracks, key, 0, frames.len());
+            hosted.process_with_sidechain(frames, start, &[], key);
             return false;
         }
         let previews = self
@@ -1194,16 +1236,20 @@ impl Effects {
                 .tempo
                 .frame_to_beat(frame, self.clock.sample_rate);
             let mut span = self.clock.limit_span(frame, frames.len() - offset);
-            for route in self.midi_keys.at(id) {
-                let key = route.span(offset, &mut span);
-                match (&mut *effect, route.child) {
+            self.midi_keys.send(
+                id,
+                tracks,
+                offset,
+                frames.len() - offset,
+                &mut span,
+                |child, key| match (&mut *effect, child) {
                     (Insert::Leaf(leaf), None) => leaf.set_midi_key(key),
                     (Insert::Rack(rack), Some((chain, slot))) => {
                         rack.set_chain_midi_key(chain, slot, key);
                     }
                     _ => unreachable!("prepared MIDI key destination"),
-                }
-            }
+                },
+            );
             let next_meter = self
                 .clock
                 .session_meters
@@ -1270,7 +1316,11 @@ impl Effects {
                 .iter()
                 .filter_map(|route| Some((route, route.insert_child(slot)?)))
             {
-                match (route.value.get(), child, &mut *effect) {
+                let NodeId::Track(track) = id.node else {
+                    continue;
+                };
+                let value = route.insert_value(&tracks[track], frame, &mut span);
+                match (value, child, &mut *effect) {
                     (Some(value), None, effect) if !touched(route.parameter) => {
                         effect.set_parameter(route.parameter, value);
                     }
@@ -1304,6 +1354,7 @@ impl Effects {
             offset = end;
         }
         matches!(effect, Insert::Custom(custom) if custom.faulted())
+            || matches!(effect, Insert::Rack(rack) if rack.custom_faulted())
     }
 }
 
@@ -1530,6 +1581,7 @@ fn prepare_insert(
                 midi_keys.connect(id, Some((chain, child)), route, doc, mode)?;
             }
             if !leaf.bypassed
+                && !leaf.is_hosted_effect()
                 && ndms_effects::builtin_accepts_sidechain(leaf.kind as u32) != Some(true)
             {
                 return Err(unsupported(location, "rack child audio sidechain"));
@@ -1540,17 +1592,13 @@ fn prepare_insert(
                 let mode = ndms_effects::builtin_midi_key_mode(child.kind as u32, |index| {
                     child.params.get(index).copied()
                 });
-                if mode == Some(ndms_effects::MidiKeyMode::Trigger)
+                if let Some(
+                    mode @ (ndms_effects::MidiKeyMode::Trigger | ndms_effects::MidiKeyMode::Tuning),
+                ) = mode
                     && !child.bypassed
                     && !midi_keys.at(id).any(|key| key.child == Some((chain, slot)))
                 {
-                    midi_keys.connect(
-                        id,
-                        Some((chain, slot)),
-                        &Value::Null,
-                        doc,
-                        ndms_effects::MidiKeyMode::Trigger,
-                    )?;
+                    midi_keys.connect(id, Some((chain, slot)), &Value::Null, doc, mode)?;
                 }
             }
         }
@@ -1562,22 +1610,14 @@ fn prepare_insert(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
-        let hosts = {
-            let rack = _hosted.take_rack(id);
-            if !rack.instruments.is_empty() {
-                return Err(invalid(
-                    location,
-                    "hosted instrument in an audio effect rack",
-                ));
-            }
-            rack.effects
-        };
+        let mut hosts = _hosted.take_rack(id);
         #[cfg(not(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         )))]
-        let hosts = ndms_racks::HostedEffects::new();
-        let rack = AudioRack::prepare_with_hosted(&state, spec, hosts)
+        let mut hosts = ndms_racks::RackHosts::default();
+        custom.prepare_rack(id, &state, &mut hosts, sample_rate, location)?;
+        let rack = AudioRack::prepare_with_bindings(&state, spec, hosts)
             .map_err(|source| rack::error(location, source))?;
         return Ok(Some(Insert::Rack(Box::new(rack))));
     }
@@ -1693,6 +1733,8 @@ fn validate_automation(
             (Insert::Rack(rack), Some((chain, slot))) => {
                 rack.supports_chain_parameter(chain, slot, index)
             }
+            // A script edit can retire a slot. Its saved lane stays dormant.
+            (Insert::Custom(_), None) => (index as usize) < ndms_custom::MAX_PARAMETERS,
             (_, None) => effect.supports_parameter(index),
             _ => false,
         };

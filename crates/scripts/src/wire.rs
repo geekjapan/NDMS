@@ -41,8 +41,15 @@ pub(crate) enum RunMode {
 
 pub(crate) const WORKER_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[cfg(feature = "worker")]
 impl RunMode {
+    pub(crate) fn allows_user_tools(&self) -> bool {
+        matches!(
+            self,
+            Self::Run | Self::Published { .. } | Self::Event { .. }
+        )
+    }
+
+    #[cfg(feature = "worker")]
     pub(crate) fn execution_limit(&self) -> Duration {
         match self {
             Self::Event { .. } => Duration::from_millis(50),
@@ -125,6 +132,8 @@ pub(crate) struct Output {
     pub theme_action: Option<crate::theme::Action>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_request: Option<crate::host_tools::Request>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<crate::host_tools::Request>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_edits: Vec<GrantedEdit>,
     // An absent list requires retaining the entire original catalogue.
@@ -1875,6 +1884,21 @@ impl Edit {
             Self::RemoveAutomationLane { .. } => "remove_automation_lane",
             _ => return None,
         })
+    }
+
+    pub(crate) fn listener_edit(&self) -> bool {
+        matches!(
+            self,
+            Self::SetTrackVolume { .. }
+                | Self::SetTrackPan { .. }
+                | Self::SetTrackMute { .. }
+                | Self::SetTrackSolo { .. }
+                | Self::SetSend { .. }
+                | Self::SetTempo { .. }
+                | Self::SetLoop { .. }
+                | Self::SetTrackColor { .. }
+                | Self::RenameTrack { .. }
+        )
     }
 
     pub(crate) fn requires_change_tool(&self) -> bool {

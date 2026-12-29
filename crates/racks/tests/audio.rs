@@ -450,3 +450,46 @@ fn hosted_macro_survives_preset_and_remains_dry_without_a_host() {
     dry.set_parameter(0, 1.0);
     assert_eq!(render_one(&mut dry, [0.5, -0.25]), [0.5, -0.25]);
 }
+
+#[test]
+fn observed_chain_peaks_follow_the_mixed_stereo_samples_and_return_to_silence() {
+    for mode in [0, 1, 2] {
+        let mut state = RackState::empty(RackKind::Audio);
+        state.mode = mode;
+        state.chains = vec![
+            Chain {
+                gain: 0.5,
+                pan: -1.,
+                ..Default::default()
+            },
+            Chain {
+                gain: 0.25,
+                pan: 1.,
+                ..Default::default()
+            },
+            Chain {
+                mute: true,
+                ..Default::default()
+            },
+        ];
+        let mut control = AudioRack::prepare(&state, SPEC).unwrap();
+        let mut observed = AudioRack::prepare(&state, SPEC).unwrap();
+        let levels = observed.observe();
+        for (left, right) in [(1.0_f32, 0.5_f32), (0.25, 1.), (0., 0.)] {
+            let mut frames = [[-left, 0.], [0., right]];
+            let mut expected = frames;
+            control.process(&mut expected, context(0));
+            observed.process(&mut frames, context(0));
+            assert_eq!(frames, expected);
+            let peaks = if mode == 1 {
+                let first = left.max(right) * 0.5;
+                [first, first * 0.25]
+            } else {
+                [left * 0.5, right * 0.25]
+            };
+            assert_eq!(levels.chain_level(0), Some(peaks[0]));
+            assert_eq!(levels.chain_level(1), Some(peaks[1]));
+            assert_eq!(levels.chain_level(2), Some(0.));
+        }
+    }
+}

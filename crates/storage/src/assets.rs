@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
 
-use ndms_media::Audio;
+use ndms_media::{Audio, DiskAudio, WavReader};
 use ndms_project::{PreparedAudioInfo, ProjectDocument};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,20 +18,32 @@ use crate::filesystem::{Stage, relative_asset_path};
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Asset {
     Sample,
-    Wavetable,
+    Wavetable(TableScope),
     State,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum TableScope {
+    Other,
+    Aurora,
+    AuroraTable(u64),
 }
 
 impl Asset {
     fn content_name(self, digest: &[u8; 32]) -> String {
         match self {
-            Self::Sample | Self::Wavetable => ndms_project::sample_reference(digest),
+            Self::Sample | Self::Wavetable(_) => ndms_project::sample_reference(digest),
             Self::State => ndms_project::plugin_state_reference(digest),
         }
     }
 
-    fn read(self, path: &Path) -> Result<Content, SaveError> {
+    fn read(self, path: &Path, stage: Option<&Path>) -> Result<Content, SaveError> {
         let input = File::open(path).map_err(|error| SaveError::io(path, error))?;
+        if self == Self::Sample
+            && let Some(sample) = Content::large_wav(path, &input, stage)?
+        {
+            return Ok(sample);
+        }
         self.read_file(path, &input)
     }
 
@@ -55,7 +67,7 @@ impl Asset {
             if !read_any {
                 return Err(SaveError::Reference(path.display().to_string()));
             }
-            return Ok(Content {
+            return Ok(Content::Named {
                 digest: hash.finalize().into(),
                 wav: None,
             });
@@ -65,11 +77,20 @@ impl Asset {
             path: path.to_owned(),
             source,
         })?;
-        if audio.frames.is_empty() || (self == Self::Wavetable && channels != 1) {
+        if audio.frames.is_empty() {
             return Err(SaveError::Reference(path.display().to_string()));
         }
         if self == Self::Sample {
             return Content::sample(path, audio, channels);
+        }
+        if channels != 1 {
+            if let Self::Wavetable(TableScope::AuroraTable(frames @ 1..=256)) = self
+                && channels == 2
+                && audio.frames.len() == frames as usize * 2048
+            {
+                return Ok(Content::LegacyStereoTable);
+            }
+            return Err(SaveError::Reference(path.display().to_string()));
         }
         // Wavetable names use only mono PCM, without the sample metadata header.
         let mut bytes = [0_u8; 8192];
@@ -79,25 +100,64 @@ impl Asset {
             }
             hash.update(&bytes[..frames.len() * 4]);
         }
-        Ok(Content {
+        Ok(Content::Named {
             digest: hash.finalize().into(),
             wav: None,
         })
     }
 }
 
-struct Content {
-    digest: [u8; 32],
-    wav: Option<(Audio, u16)>,
+enum SampleData {
+    Decoded(Audio, u16),
+    Staged(tempfile::NamedTempFile),
+}
+
+enum Content {
+    Named {
+        digest: [u8; 32],
+        wav: Option<SampleData>,
+    },
+    LegacyStereoTable,
 }
 
 impl Content {
+    fn large_wav(
+        path: &Path,
+        mut input: &File,
+        stage: Option<&Path>,
+    ) -> Result<Option<Self>, SaveError> {
+        let failure = |error| SaveError::io(path, error);
+        if input.metadata().map_err(failure)?.len() <= 8 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let Ok(reader) = WavReader::open(input.try_clone().map_err(failure)?) else {
+            input.rewind().map_err(failure)?;
+            return Ok(None);
+        };
+        let mut copy = stage
+            .map(tempfile::NamedTempFile::new_in)
+            .transpose()
+            .map_err(failure)?;
+        let info = PreparedAudioInfo::from_disk(
+            &DiskAudio::new(reader),
+            copy.as_mut().map(|file| file.as_file_mut()),
+        )?;
+        Ok(Some(Self::Named {
+            digest: info.digest,
+            wav: copy.map(SampleData::Staged),
+        }))
+    }
+
+    fn matches_digest(&self, expected: &[u8; 32]) -> bool {
+        matches!(self, Self::Named { digest, .. } if digest == expected)
+    }
+
     fn sample(path: &Path, audio: Audio, channels: u16) -> Result<Self, SaveError> {
         let info = PreparedAudioInfo::from_pcm(&audio, channels)
             .ok_or_else(|| SaveError::Reference(path.display().to_string()))?;
-        Ok(Self {
+        Ok(Self::Named {
             digest: info.digest,
-            wav: Some((audio, channels)),
+            wav: Some(SampleData::Decoded(audio, channels)),
         })
     }
 }
@@ -127,7 +187,7 @@ pub(crate) fn prepare(
         stage,
         references: HashMap::new(),
     };
-    assets.walk(manifest, &mut String::new())
+    assets.walk(manifest, &mut String::new(), TableScope::Other)
 }
 
 pub(crate) fn apply_script_removals(
@@ -178,8 +238,13 @@ struct Assets<'a, 's> {
 }
 
 impl Assets<'_, '_> {
-    fn walk(&mut self, value: &mut Value, path: &mut String) -> Result<(), SaveError> {
-        if let Some(kind) = asset_kind(path) {
+    fn walk(
+        &mut self,
+        value: &mut Value,
+        path: &mut String,
+        mut scope: TableScope,
+    ) -> Result<(), SaveError> {
+        if let Some(kind) = asset_kind(path, scope) {
             let Some(reference) = value.as_str() else {
                 return if value.is_null()
                     && (kind == Asset::State
@@ -208,6 +273,17 @@ impl Assets<'_, '_> {
         match value {
             Value::Object(fields) => {
                 match path.as_str() {
+                    "/tracks[]/instrument"
+                        if fields.get("kind").and_then(Value::as_i64) == Some(5)
+                            && fields.get("pluginId").is_none_or(Value::is_null) =>
+                    {
+                        scope = TableScope::Aurora;
+                    }
+                    "/tracks[]/instrument/wavetables[]" if scope == TableScope::Aurora => {
+                        scope = TableScope::AuroraTable(
+                            fields.get("frames").and_then(Value::as_u64).unwrap_or(0),
+                        );
+                    }
                     "/tracks[]/audioClips[]"
                     | "/tracks[]/takes[]"
                     | "/tracks[]/sessionSlots[]/audio"
@@ -234,7 +310,7 @@ impl Assets<'_, '_> {
                             _ => path.push(c),
                         }
                     }
-                    self.walk(child, path)?;
+                    self.walk(child, path, scope)?;
                     path.truncate(length);
                 }
             }
@@ -242,7 +318,7 @@ impl Assets<'_, '_> {
                 let length = path.len();
                 path.push_str("[]");
                 for child in values {
-                    self.walk(child, path)?;
+                    self.walk(child, path, scope)?;
                 }
                 path.truncate(length);
             }
@@ -288,6 +364,9 @@ impl Assets<'_, '_> {
         let from = input.path();
         let content = if matches!(input, InputFile::GrantedSample(_)) {
             self.stage.read_external(from, |file| {
+                if let Some(sample) = Content::large_wav(from, file, Some(self.stage.path()))? {
+                    return Ok(sample);
+                }
                 let input = file
                     .try_clone()
                     .map_err(|error| SaveError::io(from, error))?;
@@ -299,11 +378,22 @@ impl Assets<'_, '_> {
                 Content::sample(from, audio, channels)
             })?
         } else {
-            kind.read(from)?
+            let copy = (!original_sample_name(&normalized)).then_some(self.stage.path());
+            kind.read(from, copy)?
+        };
+        let Content::Named { digest, wav } = content else {
+            // The bundle snapshot already contains the original stereo file. Never publish
+            // it as a newly imported mono table or reuse it for a content-name collision.
+            if !matches!(input, InputFile::Bundle(_)) {
+                return Err(SaveError::Reference(reference.into()));
+            }
+            relative_asset_path(&normalized)?;
+            self.references.insert(key, normalized.clone());
+            return Ok(normalized);
         };
         if kind == Asset::Sample
             && let Some(asset) = self.document.prepared_audio(Path::new(reference))
-            && content.digest != asset.info().digest
+            && digest != asset.info().digest
         {
             return Err(SaveError::InputChanged(asset.path().to_owned()));
         }
@@ -314,7 +404,7 @@ impl Assets<'_, '_> {
             // Nota seeds sample names from v39 bundles so an existing content name stays stable.
             normalized
         } else {
-            kind.content_name(&content.digest)
+            kind.content_name(&digest)
         };
         if let Some(path) = staged
             && name != reference
@@ -324,15 +414,18 @@ impl Assets<'_, '_> {
         let target = self.stage.path().join(&name);
         if target != from {
             match fs::symlink_metadata(&target) {
-                Ok(info) if info.is_file() && kind.read(&target)?.digest == content.digest => {}
-                Ok(_) => return Err(SaveError::AssetCollision(target)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if let Some((audio, channels)) = content.wav {
-                        self.stage.write_sample(&target, &audio, channels)?;
-                    } else {
-                        self.stage.copy_asset(from, &target)?;
-                    }
+                Ok(info) if info.is_file() && kind.read(&target, None)?.matches_digest(&digest) => {
                 }
+                Ok(_) => return Err(SaveError::AssetCollision(target)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => match wav {
+                    Some(SampleData::Decoded(audio, channels)) => {
+                        self.stage.write_sample(&target, &audio, channels)?
+                    }
+                    Some(SampleData::Staged(file)) => {
+                        self.stage.copy_asset(file.path(), &target)?
+                    }
+                    None => self.stage.copy_asset(from, &target)?,
+                },
                 Err(error) => return Err(SaveError::io(&target, error)),
             }
         }
@@ -485,7 +578,7 @@ fn original_sample_name(relative: &str) -> bool {
         })
 }
 
-fn asset_kind(path: &str) -> Option<Asset> {
+fn asset_kind(path: &str, scope: TableScope) -> Option<Asset> {
     match path {
         "/tracks[]/audioClips[]/sample"
         | "/tracks[]/takes[]/sample"
@@ -494,7 +587,7 @@ fn asset_kind(path: &str) -> Option<Asset> {
         | "/tracks[]/instrument/voiceSamples[]/sample"
         | "/tracks[]/instrument/mosaicSamples[]/sample"
         | "/tracks[]/instrument/rackGrainSamples[]/sample" => Some(Asset::Sample),
-        "/tracks[]/instrument/wavetables[]/sample" => Some(Asset::Wavetable),
+        "/tracks[]/instrument/wavetables[]/sample" => Some(Asset::Wavetable(scope)),
         "/tracks[]/instrument/state"
         | "/tracks[]/instrument/preview"
         | "/tracks[]/frozenState"

@@ -769,6 +769,7 @@ mod tests {
         }));
         let (reply, mut result) = tokio::sync::oneshot::channel();
         HostRequest {
+            analysis: Default::default(),
             rpc_id: json!(1),
             tool: "load_sampler_sample",
             action: HostAction::SampleLoad(sample),

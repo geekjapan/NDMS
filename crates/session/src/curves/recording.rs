@@ -117,11 +117,35 @@ enum CheckpointTarget {
     },
     MasterVolume,
     MasterPan,
+    MasterDevice {
+        index: usize,
+        parameter: usize,
+    },
     Device {
         track: usize,
         kind: DeviceKind,
         index: usize,
         parameter: usize,
+    },
+    Custom {
+        track: usize,
+        kind: DeviceKind,
+        index: usize,
+        parameter_id: u32,
+    },
+    RackMidi {
+        track: usize,
+        kind: DeviceKind,
+        index: usize,
+        chain: usize,
+        slot: usize,
+        param: usize,
+    },
+    RackCustom {
+        track: usize,
+        kind: DeviceKind,
+        index: usize,
+        control: crate::RackCustomParameter,
     },
     RhythmBank {
         track: usize,
@@ -194,6 +218,19 @@ impl CheckpointTarget {
         let (target, _) = snapshot.recordable_parameter(command)?;
         let row = |track| snapshot.ids.track_index(track);
         Some(match command {
+            Command::SetCustomDeviceParameter {
+                device,
+                parameter_id,
+                ..
+            } => {
+                let pos = snapshot.ids.device_position(*device)?;
+                Self::Custom {
+                    track: pos.track,
+                    kind: pos.kind,
+                    index: pos.index,
+                    parameter_id: *parameter_id,
+                }
+            }
             Command::EditRhythm {
                 track,
                 edit: crate::RhythmEdit::SelectBank { bank },
@@ -215,6 +252,35 @@ impl CheckpointTarget {
                 AutomationTarget::Pan { track } => Self::Pan { track: row(track)? },
                 AutomationTarget::MasterVolume => Self::MasterVolume,
                 AutomationTarget::MasterPan => Self::MasterPan,
+                AutomationTarget::RackMidi {
+                    rack,
+                    chain,
+                    slot,
+                    param,
+                } => {
+                    let pos = snapshot.ids.device_position(rack)?;
+                    Self::RackMidi {
+                        track: pos.track,
+                        kind: pos.kind,
+                        index: pos.index,
+                        chain,
+                        slot,
+                        param,
+                    }
+                }
+                AutomationTarget::RackCustom { rack, control } => {
+                    let pos = snapshot.ids.device_position(rack)?;
+                    Self::RackCustom {
+                        track: pos.track,
+                        kind: pos.kind,
+                        index: pos.index,
+                        control,
+                    }
+                }
+                AutomationTarget::MasterDevice { index, param } => Self::MasterDevice {
+                    index,
+                    parameter: param,
+                },
                 AutomationTarget::Device { device, param } => {
                     let position = snapshot.ids.device_position(device)?;
                     Self::Device {
@@ -241,6 +307,11 @@ impl CheckpointTarget {
             },
             Self::MasterVolume => Command::SetMasterVolume { volume: value },
             Self::MasterPan => Command::SetMasterPan { pan: value },
+            Self::MasterDevice { index, parameter } => Command::SetDeviceParameter {
+                device: session.master_audio_device_id(index)?,
+                index: parameter,
+                value,
+            },
             Self::Device {
                 track,
                 kind,
@@ -251,15 +322,47 @@ impl CheckpointTarget {
                 index: parameter,
                 value,
             },
+            Self::Custom {
+                track,
+                kind,
+                index,
+                parameter_id,
+            } => Command::SetCustomDeviceParameter {
+                device: session.device_id_at_track_index(track, kind, index)?,
+                parameter_id,
+                normalized: value as f32,
+            },
+            Self::RackMidi {
+                track,
+                kind,
+                index,
+                chain,
+                slot,
+                param,
+            } => Command::SetRackDeviceParameter {
+                rack: session.device_id_at_track_index(track, kind, index)?,
+                chain,
+                slot,
+                kind: DeviceKind::Midi,
+                index: param,
+                value,
+            },
+            Self::RackCustom {
+                track,
+                kind,
+                index,
+                control,
+            } => control.command(
+                session.device_id_at_track_index(track, kind, index)?,
+                value as f32,
+            ),
             Self::RhythmBank { track, bank } => Command::EditRhythm {
                 track: session.track_id(track)?,
                 edit: crate::RhythmEdit::SelectBank { bank },
             },
             Self::RhythmParameter { track, parameter } => Command::EditRhythm {
                 track: session.track_id(track)?,
-                edit: crate::RhythmEdit::SetParameters {
-                    values: vec![(parameter, value as f32)],
-                },
+                edit: device::rhythm::automation_edit(parameter, value as f32),
             },
         })
     }
@@ -361,20 +464,74 @@ impl CommandSnapshot {
 
 impl Snapshot {
     fn recordable_parameter(&self, command: &Command) -> Option<(AutomationTarget, f64)> {
+        if let Some((rack, control, value)) = command.custom_rack_parameter() {
+            LaneAddress::rack_custom(
+                &self.document,
+                self.document.manifest(),
+                &self.ids,
+                rack,
+                control,
+            )
+            .ok()?;
+            return Some((AutomationTarget::RackCustom { rack, control }, value.into()));
+        }
         let (target, value) = match command {
+            Command::SetCustomDeviceParameter {
+                device,
+                parameter_id,
+                normalized,
+            } => {
+                let pos = self.ids.device_position(*device)?;
+                let manifest = self.document.manifest();
+                let row = device::node(manifest, pos);
+                let controls =
+                    super::CustomControls::read(&self.document, manifest, pos.kind, row).ok()?;
+                let parameter = controls.parameters.iter().find(|p| p.id == *parameter_id)?;
+                return Some((
+                    AutomationTarget::Device {
+                        device: *device,
+                        param: usize::from(parameter.slot),
+                    },
+                    f64::from(*normalized),
+                ));
+            }
+            &Command::SetRackDeviceParameter {
+                rack,
+                chain,
+                kind: DeviceKind::Midi,
+                slot,
+                index: param,
+                value,
+            } => {
+                if !super::RackMidiLane::recordable(self, rack, chain, slot, param) {
+                    return None;
+                }
+                (
+                    AutomationTarget::RackMidi {
+                        rack,
+                        chain,
+                        slot,
+                        param,
+                    },
+                    value,
+                )
+            }
             Command::EditRhythm { track, edit } => {
                 let (param, value) = device::rhythm::automation_value(edit)?;
                 let track = self.ids.track_index(*track)?;
+                if self.document.manifest()["tracks"][track]["instrument"]["kind"] != 12 {
+                    return None;
+                }
                 let device = *self.ids.0[track].devices(DeviceKind::Instrument).first()?;
                 (AutomationTarget::Device { device, param }, value)
             }
             _ => change(command)?,
         };
         if let AutomationTarget::Device { device, param } = target {
-            let position = self.ids.device_position(device)?;
-            let node = device::node(self.document.manifest(), position);
-            let code = device::code(node, position.kind).ok()?;
-            match position.kind {
+            let location = device::Location::resolve(&self.ids, device).ok()?;
+            let node = location.node(self.document.manifest());
+            let code = device::code(node, location.kind()).ok()?;
+            match location.kind() {
                 DeviceKind::Audio => {
                     let parameter =
                         ndms_effects::builtin_parameters(u32::try_from(code).ok()?)?.get(param)?;
@@ -383,6 +540,9 @@ impl Snapshot {
                     {
                         return None;
                     }
+                    if let device::Location::Master(index) = location {
+                        return Some((AutomationTarget::MasterDevice { index, param }, value));
+                    }
                 }
                 DeviceKind::Instrument => {
                     ndms_instruments::named_automation_parameter(code, param)?;
@@ -390,10 +550,7 @@ impl Snapshot {
                 DeviceKind::Midi => {
                     let kind =
                         *ndms_midi_effects::MidiEffectKind::ALL.get(usize::try_from(code).ok()?)?;
-                    if !kind.automation_parameter_supported(param)
-                        || (kind == ndms_midi_effects::MidiEffectKind::Arpeggiator
-                            && matches!(param, 0 | 3))
-                    {
+                    if !kind.automation_parameter_supported(param) {
                         return None;
                     }
                 }
@@ -406,14 +563,16 @@ impl Snapshot {
         &'a self,
         writes: &'a [(Command, Vec<AutomationBreakpoint>)],
     ) -> impl Iterator<Item = ManualTarget> + 'a {
-        writes
-            .iter()
-            .filter_map(|(command, _)| match self.recordable_parameter(command) {
-                Some((AutomationTarget::Device { device, param }, _)) => {
-                    Some(ManualTarget::Parameter(device, param))
-                }
-                _ => ManualTarget::from_command(command),
+        writes.iter().filter_map(|(command, _)| {
+            ManualTarget::from_command(command).or_else(|| {
+                let (AutomationTarget::Device { device, param }, _) =
+                    self.recordable_parameter(command)?
+                else {
+                    return None;
+                };
+                Some(ManualTarget::Parameter(device, param))
             })
+        })
     }
 
     fn preview_recorded_parameters(
@@ -478,16 +637,24 @@ fn record(
             .as_f64()
             .unwrap_or(1.0),
         MasterPan => edit.manifest["master"]["pan"].as_f64().unwrap_or(0.0),
+        Device { .. } | RackCustom { .. }
+            if let Some(value) = address.as_ref().and_then(|a| a.custom_before) =>
+        {
+            value
+        }
+        RackMidi { .. } => {
+            address
+                .as_ref()
+                .and_then(|a| a.rack_midi.as_ref())
+                .ok_or(SessionError::InvalidEdit("unknown rack MIDI parameter"))?
+                .before
+        }
         Device { device, param } => {
             let position = device::position(edit, device)?;
-            let node = device::get(edit, position);
-            position
-                .kind
-                .builtin_parameter_values(&edit.document, node)
-                .and_then(|values| values.get(param).copied())
-                .ok_or(SessionError::InvalidEdit(
-                    "original device parameter value is unavailable",
-                ))?
+            device::parameter_before_recording(edit, position.into(), param)?
+        }
+        MasterDevice { index, param } => {
+            device::parameter_before_recording(edit, device::Location::Master(index), param)?
         }
         _ => {
             return Err(SessionError::InvalidEdit(

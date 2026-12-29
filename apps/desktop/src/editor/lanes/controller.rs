@@ -71,6 +71,16 @@ pub(in crate::editor) struct TimeView {
 }
 
 impl Lanes {
+    pub(super) fn line_shapes(&mut self, ui: &mut Ui) {
+        for (shape, label) in [
+            (LineShape::Line, "Line"),
+            (LineShape::Curve, "Curve"),
+            (LineShape::Steps, "Steps"),
+        ] {
+            ui.selectable_value(&mut self.cc_line_shape, shape, label);
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "shared MIDI lane layout and editing inputs"
@@ -108,15 +118,7 @@ impl Lanes {
                 .clicked();
         });
         if controls.tool == crate::editor::tools::Tool::Line {
-            ui.horizontal(|ui| {
-                for (shape, label) in [
-                    (LineShape::Line, "Line"),
-                    (LineShape::Curve, "Curve"),
-                    (LineShape::Steps, "Steps"),
-                ] {
-                    ui.selectable_value(&mut self.cc_line_shape, shape, label);
-                }
-            });
+            ui.horizontal(|ui| self.line_shapes(ui));
             controls.shape = self.cc_line_shape;
         }
         if add && let Some(cc) = available {
@@ -190,9 +192,6 @@ impl Lanes {
                             } else if chosen != cc {
                                 changes = Some((cc, Some(chosen)));
                             }
-                            if controller_automated(target, cc) {
-                                ui.label("Track automation");
-                            }
                         });
                         let gutter = view.map_or(33.0, |view| view.gutter);
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -201,8 +200,10 @@ impl Lanes {
                             let (scale, _) =
                                 ui.allocate_exact_size(vec2(gutter, height), Sense::hover());
                             let painter = ui.painter().with_clip_rect(scale);
-                            let values = if cc == 128 {
-                                ["1", "0", "−1"]
+                            let values = if gesture::pedal(cc) {
+                                ["On", "", "Off"]
+                            } else if cc == 128 {
+                                ["+1", "0", "−1"]
                             } else {
                                 ["127", "64", "0"]
                             };
@@ -211,6 +212,9 @@ impl Lanes {
                                 (values[1], scale.center().y, Align2::RIGHT_CENTER),
                                 (values[2], scale.bottom() - 3.0, Align2::RIGHT_BOTTOM),
                             ] {
+                                if name.is_empty() {
+                                    continue;
+                                }
                                 painter.text(
                                     pos2(scale.right() - 4.0, y),
                                     align,
@@ -379,7 +383,7 @@ fn points(target: SelectedClip<'_>, cc: u16) -> Vec<Point> {
     points
 }
 
-fn controller_automated(target: SelectedClip<'_>, cc: u16) -> bool {
+pub(super) fn controller_automated(target: SelectedClip<'_>, cc: u16) -> bool {
     array(&target.track_data["automation"]).iter().any(|lane| {
         lane["target"] == 7
             && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1

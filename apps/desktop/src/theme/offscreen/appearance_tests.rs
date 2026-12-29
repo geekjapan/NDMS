@@ -130,7 +130,7 @@ fn mcp_mixer_preview_fits_every_strip_and_label_and_wears_the_theme() {
         let draft = ThemeDraft::parse(&draft.to_string()).unwrap();
         let surface = ThemePreviewSurface::Mixer;
         let ctx = Context::default();
-        let image = render_surface(&ctx, surface, look, &draft, None, &|| false)
+        let image = render_surface(&ctx, surface, look, &draft, None, None, &|| false)
             .unwrap()
             .color_image();
         assert_eq!(image.size, [1200, 520]);
@@ -893,6 +893,7 @@ fn f1916_offscreen_preview_rasterizes_both_font_roles_and_scaled_and_explicit_ra
             AppearanceLook::New,
             &file,
             None,
+            None,
             &|| false,
         )
         .and_then(Canvas::png)
@@ -957,6 +958,7 @@ fn f1916_installed_fonts_change_the_offscreen_png_independently() {
             AppearanceLook::New,
             &file,
             None,
+            None,
             &|| false,
         )
         .and_then(Canvas::png)
@@ -967,4 +969,238 @@ fn f1916_installed_fonts_change_the_offscreen_png_independently() {
     let values = render(json!({"values":"DejaVu Sans Mono"}));
     assert!(both != body, "numeric readouts kept the default face");
     assert!(both != values, "body labels kept the default face");
+}
+
+#[test]
+fn f1984_settings_switch_uses_the_skin_for_both_positions() {
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut draft = theme::templates().studio.data().clone();
+    draft["id"] = json!("switch-preview");
+    draft["formatVersion"] = json!(3);
+    draft["colors"]["TextSecondary"] = json!("#BADACE");
+    draft["colors"]["SurfaceDeep"] = json!("#123456");
+    draft["colors"]["WellTrack"] = json!("#252627");
+    draft["colors"]["TextTertiary"] = json!("#D0D1D2");
+    draft["radius"]["steps"]["switch"] = json!(6);
+    draft["radius"]["steps"]["fine"] = json!(4);
+    let draft = ndms_mcp::theme_template(draft).unwrap();
+    let _skin = theme::SkinPreview::apply(&ctx, AppearanceLook::New, &draft, true).unwrap();
+    for (mut on, track, knob) in [
+        (false, [0x25, 0x26, 0x27], [0xd0, 0xd1, 0xd2]),
+        (true, [0xba, 0xda, 0xce], [0x12, 0x34, 0x56]),
+    ] {
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::settings::settings_switch(ui, &mut on, "Edited only");
+            });
+        });
+        for (size, [r, g, b], radius) in [(vec2(28., 16.), track, 6), (vec2(12., 12.), knob, 4)] {
+            assert!(painted(&output, |s| matches!(s, Shape::Rect(rect)
+                if rect.rect.size() == size && rect.fill == Color32::from_rgb(r,g,b)
+                && rect.corner_radius == egui::CornerRadius::same(radius))));
+        }
+    }
+}
+
+#[test]
+fn f1916_text_size_changes_editors_but_keeps_device_card_text_fixed() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = sample_desktop(false, ThemePreviewSurface::DeviceRack);
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(850., 1400.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::bottom("outside").show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut "Input".to_owned());
+                    ui.label(theme::digits("Readout", 12.));
+                });
+                draw(&mut app, ctx, ThemePreviewSurface::DeviceRack);
+            },
+        )
+    };
+    theme::install_offscreen(&ctx, false);
+    let closed = frame(vec![]);
+    frame(vec![widget(&closed, "Synth", Action::Click)]);
+    for (step, _) in theme::TEXT_STEPS {
+        theme::apply_appearance(
+            &ctx,
+            false,
+            theme::Appearance {
+                text_step: step,
+                ..Default::default()
+            },
+        );
+        let output = frame(vec![]);
+        assert_eq!(theme::numeric(12.).size, 12. + f32::from(step));
+        for (label, size) in [
+            ("Synth", 13.),
+            ("Remove", 13.),
+            ("Input", 13. + f32::from(step)),
+            ("Readout", 12. + f32::from(step)),
+        ] {
+            assert!(
+                painted(&output, |s| matches!(s, Shape::Text(text)
+                if text.galley.text() == label && text.galley.job.sections[0].format.font_id.size == size)),
+                "{label} should have size {size} at step {step}"
+            );
+        }
+    }
+}
+
+fn capture_theme(app: &Desktop, ctx: &Context, surfaces: &[&str]) -> Vec<Vec<u8>> {
+    use ndms_mcp::{HostAction, ThemeAction, parse_script_theme_action};
+    let args = json!({
+        "theme": theme::templates().studio.data().to_string(),
+        "surfaces": surfaces,
+    });
+    let HostAction::Theme(ThemeAction::Render(preview)) =
+        parse_script_theme_action("preview_theme", &args, None).unwrap()
+    else {
+        unreachable!()
+    };
+    let scene = app.theme_preview_scene(ctx, &preview);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| render_theme(&preview, scene, || false))
+            .join()
+            .unwrap()
+            .unwrap()
+    })
+}
+
+#[test]
+fn live_theme_preview_respects_window_size_and_the_browser_filter() {
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut app = sample_desktop(false, ThemePreviewSurface::Overview);
+    let frame = |app: &mut Desktop, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx, &mut Vec::new()),
+        )
+    };
+    frame(&mut app, vec![]);
+    let output = frame(&mut app, vec![]);
+    let images = capture_theme(&app, &ctx, &["overview", "top-bar", "browser"]);
+    let dimensions = |png: &[u8]| {
+        let reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    assert_eq!(dimensions(&images[0]), (1920, 1080));
+    for (id, image) in ["transport", "sample-browser"]
+        .into_iter()
+        .zip(&images[1..])
+    {
+        let rect = egui::panel::PanelState::load(&ctx, id.into()).unwrap().rect;
+        assert_eq!(
+            dimensions(image),
+            (rect.width().round() as u32, rect.height().round() as u32)
+        );
+    }
+    frame(&mut app, vec![widget(&output, "Loops", Action::Click)]);
+    let filtered = capture_theme(&app, &ctx, &["browser"]);
+    assert!(
+        images[2] != filtered[0],
+        "the sample filter must affect the browser preview"
+    );
+}
+
+#[test]
+fn theme_preview_reflects_the_open_workspace_without_editing_it_or_its_audio() {
+    use ndms_session::Command;
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "name":"Visible project track","type":1,"instrument":{"kind":0},
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,
+            "notes":[{"pitch":60,"start":0,"length":1,"velocity":0.7}]}]
+    }]);
+    app.workspace = Some(Workspace::new(
+        document.with_manifest(manifest).unwrap(),
+        &ctx,
+        false,
+    ));
+    app.browser_visible = true;
+    let audio = |app: &Desktop| {
+        ndms_engine::Renderer::prepare(app.workspace.as_ref().unwrap().session.document(), 48000)
+            .unwrap()
+            .render(1024, 128)
+            .unwrap()
+            .frames
+    };
+    let capture = |app: &Desktop| {
+        capture_theme(
+            app,
+            &ctx,
+            &["overview", "top-bar", "arrangement", "browser"],
+        )
+    };
+    let original = audio(&app);
+    assert!(original.iter().flatten().any(|s| *s != 0.));
+    let before = capture(&app);
+    let workspace = app.workspace.as_mut().unwrap();
+    let track = workspace.session.track_id(0).unwrap();
+    workspace
+        .session
+        .apply(
+            workspace.session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed project track".into(),
+            }],
+        )
+        .unwrap();
+    workspace.refresh();
+    let renamed = capture(&app);
+    assert!(
+        before[0] != renamed[0],
+        "overview must show the renamed track"
+    );
+    assert!(
+        before[2] == renamed[2],
+        "the arrangement sample stays deterministic"
+    );
+
+    app.playback.beat = 1.25;
+    app.browser.reveal_manual_tab("ui:browser.tab.instruments");
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let edited = session.document().manifest().clone();
+    let changed = capture(&app);
+    assert!(renamed[1] != changed[1], "transport position is visible");
+    assert!(renamed[3] != changed[3], "active browser tab is visible");
+    assert!(renamed[2] == changed[2]);
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &edited);
+    assert_eq!(audio(&app), original);
+    assert_eq!(app.playback.beat, 1.25);
+
+    let workspace = app.workspace.as_mut().unwrap();
+    let undone = workspace.session.undo(stamp).unwrap();
+    assert_eq!(
+        workspace.session.document().manifest()["tracks"][0]["name"],
+        "Visible project track"
+    );
+    let _ = capture(&app);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    assert_eq!(audio(&app), original);
 }

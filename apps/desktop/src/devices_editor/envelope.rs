@@ -5,7 +5,7 @@ use eframe::egui::{self, Align2, ComboBox, FontId, Pos2, Rect, Sense, Shape, Str
 use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::parameters::graph_entry::{self, Edit, Field};
-use super::{Card, builtin_kind, parameters::Parameter};
+use super::{Card, Chain, builtin_kind, parameters::Parameter};
 use crate::{mixer::parse_parameter_quantity, theme};
 
 const HOLD: f32 = 0.18;
@@ -192,7 +192,7 @@ impl Envelope {
                 14 => lookup("", "releaseon")?.1 <= 0.5,
                 _ => false,
             },
-            sustain_db: matches!(kind, 0 | 1 | 17),
+            sustain_db: matches!(kind, 0 | 1 | 9 | 17),
         };
         for (slot, id) in spec
             .ids
@@ -439,7 +439,7 @@ impl Drag {
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
-    stamp: Stamp,
+    chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
     scope: &[f32],
@@ -456,14 +456,14 @@ pub(super) fn show(
     else {
         return;
     };
-    if matches!(kind, 6 | 7 | 13) && scope.len() >= 4 {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(32));
-    }
+    let stamp = chain.session.stamp();
+    let mut selection = if kind == super::operator::KIND {
+        super::operator::envelope_target(ui)
+    } else {
+        0
+    };
     ui.push_id(("instrument-envelope", card.id, stamp.generation), |ui| {
-        let mut selection = 0;
         let options: &[&str] = match kind {
-            9 => &["Operator A", "Operator B", "Operator C", "Operator D"],
             18 => &["Lower A", "Lower B", "Upper A", "Upper B"],
             _ => &[],
         };
@@ -489,7 +489,7 @@ pub(super) fn show(
         let mut panel = |ui: &mut Ui, envelope: Envelope| {
             ui.push_id((selection, envelope.spec.title), |ui| {
                 let ctx = ui.ctx().clone();
-                draw(ui, envelope, span, stamp, scope, |slot, value, released| {
+                let mut edit = |slot: usize, value: f64, released: bool| {
                     let index = envelope.indices[slot];
                     let edit = Command::SetDeviceParameter {
                         device: card.id,
@@ -502,7 +502,27 @@ pub(super) fn show(
                     if released && envelope.values[slot] != value {
                         commands.push(edit);
                     }
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(envelope.spec.title);
+                    if !envelope.spec.ids[6].is_empty() {
+                        let exponential = envelope.values[6] >= 0.5;
+                        for (mode, label) in [(false, "Lin"), (true, "Exp")] {
+                            let response = ui.selectable_label(exponential == mode, label);
+                            super::parameters::instrument_control(
+                                ui,
+                                &response,
+                                card,
+                                chain,
+                                envelope.indices[6],
+                            );
+                            if response.clicked() && exponential != mode {
+                                edit(6, f64::from(mode), true);
+                            }
+                        }
+                    }
                 });
+                draw(ui, envelope, span, (card.id, stamp), scope, edit);
             });
         };
         if kind == 6 && envelopes.len() == 2 && ui.available_width() >= 340.0 {
@@ -519,15 +539,18 @@ pub(super) fn show(
     });
 }
 
+fn stage_slots(slot: usize) -> &'static [usize] {
+    [&[0][..], &[1, 2], &[2], &[3]][slot]
+}
+
 fn draw(
     ui: &mut Ui,
     envelope: Envelope,
     span: f64,
-    stamp: Stamp,
+    (device, stamp): (ndms_session::DeviceId, Stamp),
     scope: &[f32],
     mut edit: impl FnMut(usize, f64, bool),
 ) {
-    ui.label(envelope.spec.title);
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(32.0), 100.0),
         Sense::click_and_drag(),
@@ -545,15 +568,26 @@ fn draw(
         .filter(|drag| drag.stamp == stamp);
     let pointer = response.interact_pointer_pos();
     let mut preview = envelope;
+    let count = if envelope.release_locked || envelope.fixed_release {
+        3
+    } else {
+        4
+    };
+    let hit = pointer
+        .and_then(|p| plot.field_at(p))
+        .filter(|&slot| slot < count);
     if escape || graph_entry::option_clicked(ui, &response) {
         drag = None;
     } else if response.double_clicked_by(egui::PointerButton::Primary) {
-        if let Some(handle) = pointer.and_then(|pos| plot.hit(envelope, pos)) {
-            for &slot in handle.slots() {
-                preview.values[slot] = envelope.defaults[slot];
-                if preview.values[slot] != envelope.values[slot] {
-                    edit(slot, preview.values[slot], true);
-                }
+        let slots = pointer
+            .and_then(|pos| plot.hit(envelope, pos))
+            .map(Handle::slots)
+            .or_else(|| hit.map(stage_slots))
+            .unwrap_or_default();
+        for &slot in slots {
+            preview.values[slot] = envelope.defaults[slot];
+            if preview.values[slot] != envelope.values[slot] {
+                edit(slot, preview.values[slot], true);
             }
         }
     } else {
@@ -589,6 +623,13 @@ fn draw(
             data.remove::<Drag>(key);
         }
     });
+    let active = drag
+        .map(|drag| match drag.handle {
+            Handle::Attack => 0,
+            Handle::DecaySustain | Handle::DecayCurve => 1,
+            Handle::Release | Handle::ReleaseCurve => 3,
+        })
+        .or_else(|| response.hover_pos().and_then(|pos| plot.field_at(pos)));
     paint(
         ui,
         rect,
@@ -596,6 +637,7 @@ fn draw(
         preview,
         scope,
         drag.map_or(pps, |drag| drag.pps),
+        active,
     );
     let fields = [0, 1, 2, 3].map(|slot| Field {
         label: ["Attack", "Decay", "Sustain", "Release"][slot],
@@ -606,24 +648,23 @@ fn draw(
             _ => time_text(envelope.seconds(slot)),
         },
     });
-    let count = if envelope.release_locked || envelope.fixed_release {
-        3
-    } else {
-        4
-    };
-    let hit = pointer
-        .and_then(|p| plot.field_at(p))
-        .filter(|&slot| slot < count);
     graph_entry::show(
         ui,
         &response,
-        stamp,
+        (device, stamp),
         rect,
         &fields[..count],
         hit,
         |slot, change| {
             let value = match change {
-                Edit::Reset => Some(envelope.defaults[slot]),
+                Edit::Reset => {
+                    for &index in stage_slots(slot) {
+                        if envelope.defaults[index] != envelope.values[index] {
+                            edit(index, envelope.defaults[index], true);
+                        }
+                    }
+                    return false;
+                }
                 Edit::Type(text) => envelope.parse(slot, text),
             };
             if let Some(value) = value
@@ -655,7 +696,18 @@ fn time_text(seconds: f64) -> String {
     }
 }
 
-fn paint(ui: &Ui, rect: Rect, plot: Plot, envelope: Envelope, scope: &[f32], pps: f64) {
+fn paint(
+    ui: &Ui,
+    rect: Rect,
+    plot: Plot,
+    envelope: Envelope,
+    scope: &[f32],
+    pps: f64,
+    active: Option<usize>,
+) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
     let painter = ui.painter_at(rect);
     let panel = ui.visuals().extreme_bg_color;
     let grid = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -672,25 +724,87 @@ fn paint(ui: &Ui, rect: Rect, plot: Plot, envelope: Envelope, scope: &[f32], pps
         0.0,
         axis.gamma_multiply(0.13),
     );
-    let mut line = vec![plot.point(0, 0.0)];
+    let mut line = Vec::with_capacity(74);
+    line.push(plot.point(0, 0.0));
     for stage in 0..4 {
-        for step in 1..=24 {
-            line.push(plot.point(stage, step as f32 / 24.0));
+        let steps = if stage == 2 { 1 } else { 24 };
+        for step in 1..=steps {
+            line.push(plot.point(stage, step as f32 / steps as f32));
         }
-        if plot.x[stage + 1] - plot.x[stage] > 10.0 {
+        let bar = Rect::from_min_size(
+            egui::pos2(plot.x[stage] + 0.5, plot.bounds.bottom() + 3.0),
+            egui::vec2((plot.x[stage + 1] - plot.x[stage] - 1.).max(1.), 9.0),
+        );
+        let lit = active == Some(stage);
+        painter.rect_filled(
+            bar,
+            1.0,
+            if lit {
+                ink.gamma_multiply(0.30)
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            },
+        );
+        if bar.width() > 8.0 {
             painter.text(
-                egui::pos2(
-                    (plot.x[stage + 1] + plot.x[stage]) * 0.5,
-                    plot.bounds.bottom() + 3.0,
-                ),
-                Align2::CENTER_TOP,
+                bar.center(),
+                Align2::CENTER_CENTER,
                 ["A", "D", "S", "R"][stage],
                 font.clone(),
-                axis,
+                if lit { ui.visuals().text_color() } else { axis },
             );
         }
     }
+    // Pair each curve vertex with its projection on the baseline. The outline is not convex.
+    let mut area = egui::Mesh::default();
+    area.reserve_vertices(2 * line.len());
+    area.reserve_triangles(2 * (line.len() - 1));
+    let wash = ink.gamma_multiply(0.14);
+    for (index, &point) in line.iter().enumerate() {
+        area.colored_vertex(point, wash);
+        area.colored_vertex(egui::pos2(point.x, plot.bounds.bottom()), wash);
+        if index > 0 {
+            let i = (index * 2) as u32;
+            area.add_triangle(i - 2, i - 1, i);
+            area.add_triangle(i, i - 1, i + 1);
+        }
+    }
+    painter.add(area);
     painter.add(Shape::line(line, Stroke::new(1.5, ink)));
+
+    let level = painter.layout_no_wrap(envelope.sustain_text(), font.clone(), ink);
+    let size = level.size() + egui::vec2(6., 2.);
+    let hold = plot.point(2, 1.);
+    if size.x < rect.width() {
+        let left = rect.right() - size.x - 2.;
+        let mut top = hold.y - size.y * 0.5;
+        if left <= hold.x + 4. {
+            // Leave the sustain point and short release handles accessible on narrow cards.
+            top = if hold.y < plot.bounds.center().y {
+                hold.y + 6.
+            } else {
+                hold.y - size.y - 6.
+            };
+        }
+        let badge = Rect::from_min_size(
+            egui::pos2(
+                left,
+                top.clamp(rect.top() + 1., plot.bounds.bottom() + 1. - size.y),
+            ),
+            size,
+        );
+        if left > hold.x + 4. {
+            painter.extend(Shape::dashed_line(
+                &[hold, egui::pos2(left - 1., hold.y)],
+                Stroke::new(1., ink.gamma_multiply(0.56)),
+                3.,
+                3.,
+            ));
+        }
+        painter.rect_filled(badge, 2., panel);
+        painter.rect_filled(badge, 2., wash);
+        painter.galley(badge.min + egui::vec2(3., 1.), level, ink);
+    }
     for (handle, pos, enabled) in plot.handles(envelope) {
         if handle.curve() {
             if !enabled {
@@ -723,6 +837,8 @@ fn paint(ui: &Ui, rect: Rect, plot: Plot, envelope: Envelope, scope: &[f32], pps
         );
     }
     if let Some((stage, progress)) = envelope.progress(scope) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(32));
         painter.circle(
             plot.point(stage, progress),
             3.2,

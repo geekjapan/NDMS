@@ -26,11 +26,12 @@ mod live_midi;
 pub use instrument::{RoutedMidiCapture, RoutedMidiEvent};
 pub use live_midi::{
     ControllerReceipts, InstrumentReadback, LIVE_MIDI_CAPACITY, LiveMidiError, LiveMidiEvent,
-    LiveMidiKind, MidiWireEvent,
+    LiveMidiKind, MidiWireEvent, TwinInput,
 };
 mod midi_automation;
 mod midi_effects;
 mod midi_keys;
+pub use midi_keys::{ScaleSource, auto_shift_scale_source};
 mod midi_preview;
 pub use midi_effects::MidiEffectReadback;
 pub use midi_preview::MidiPreview;
@@ -38,11 +39,13 @@ pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod metronome;
 mod modulation;
 pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
+pub use modulation::CvParameterObserver;
 pub use ndms_transport::ClickAccent;
 pub mod system_usage;
 mod thread_clock;
 pub use thread_clock::thread_cpu_nanos;
 mod parallel;
+mod parallel_schedule;
 pub mod workgroup;
 pub use parallel::{
     AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
@@ -53,6 +56,7 @@ mod mixer_meter;
 pub use mixer_meter::{MixerLevel, MixerMeterReader};
 pub mod freeze_blob;
 mod prepare;
+pub use prepare::{FrozenPlaybackSource, FrozenPlaybackSources};
 mod rack;
 mod rack_observation;
 mod routing_activity;
@@ -132,6 +136,7 @@ pub use hosted::{
 use instrument::{MidiRender, PlayedInstrument, SessionClip};
 use ndms_instruments::InstrumentError;
 use ndms_media::{Audio, MediaError};
+pub use ndms_midi::BendRoute;
 use ndms_midi::MidiError;
 use ndms_midi_effects::MidiEffectError;
 use ndms_project::{ProjectDocument, ProjectError};
@@ -276,6 +281,7 @@ pub struct Renderer {
     silent_monitor_inputs: Vec<usize>,
     hardware_monitor_routes: Vec<(HardwareMonitorRoute, usize)>,
     hybrid: Option<parallel::HybridLease>,
+    insert_waves: Option<effects::waves::Waves>,
     mixer: Mixer,
     effects: Effects,
     midi_cc: Vec<Vec<midi_effects::CcRoute>>,
@@ -456,10 +462,11 @@ impl Renderer {
     }
 
     /// Prepare graph topology and clip geometry with externally managed warp caches.
+    /// Pass (track, PCM, latency in frames) tuples or saved [FrozenPlaybackSources].
     pub fn prepare_with_warp(
         doc: &ProjectDocument,
         sample_rate: impl Into<f64>,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl Into<FrozenPlaybackSources>,
         custom: &CustomPrograms,
         fallback: StreamingPolicy,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
@@ -468,7 +475,7 @@ impl Renderer {
         Self::prepare_sources(
             doc,
             sample_rate,
-            frozen,
+            frozen.into().0,
             custom,
             fallback,
             overrides,
@@ -476,10 +483,10 @@ impl Renderer {
         )
     }
 
-    fn prepare_sources(
+    fn prepare_sources<L: Into<Option<usize>>>(
         doc: &ProjectDocument,
         sample_rate: impl Into<f64>,
-        frozen: impl IntoIterator<Item = (usize, impl Into<prepare::FrozenAudio>, usize)>,
+        frozen: impl IntoIterator<Item = (usize, impl Into<prepare::FrozenAudio>, L)>,
         custom: &CustomPrograms,
         fallback: StreamingPolicy,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
@@ -612,7 +619,7 @@ impl Renderer {
         inserts: Vec<PreparedHostedInsert>,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl Into<FrozenPlaybackSources>,
     ) -> Result<Self, RenderError> {
         let hosted = HostedInserts::bind(doc, f64::from(rate), inserts)?;
         Self::prepare_hosted(doc, rate, hosted, custom, policy, frozen)
@@ -628,12 +635,12 @@ impl Renderer {
         hosted: HostedInserts,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl Into<FrozenPlaybackSources>,
     ) -> Result<Self, RenderError> {
         prepare::renderer(
             doc,
             rate,
-            prepare::frozen_tracks(frozen)?,
+            prepare::frozen_tracks(frozen.into().0)?,
             hosted,
             custom,
             StreamConfig {
@@ -709,10 +716,16 @@ impl Renderer {
         sample_rate: u32,
         frozen: impl IntoIterator<Item = (usize, Arc<Audio>)>,
     ) -> Result<Self, RenderError> {
-        Self::prepare_frozen_tracks_with_latency(
+        Self::prepare_sources(
             doc,
             sample_rate,
-            frozen.into_iter().map(|(track, audio)| (track, audio, 0)),
+            frozen
+                .into_iter()
+                .map(|(track, audio)| (track, audio, None)),
+            &CustomPrograms::default(),
+            StreamingPolicy::Memory,
+            &BTreeMap::new(),
+            None,
         )
     }
 
@@ -870,6 +883,9 @@ impl Renderer {
             .as_ref()
             .filter(|_| !offline && !output.is_empty())
             .and_then(|clock| clock.begin_span(output.len()));
+        if let Some(waves) = &mut self.insert_waves {
+            waves.span(output.len(), self.sample_rate);
+        }
         let preview = preview_position.is_some();
         if let Some(midi) = &mut self.midi {
             midi.begin_live_block(self.position, preview, &self.tracks);
@@ -996,7 +1012,7 @@ impl Renderer {
         let old_beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
         let phase = window.start_phase;
         if self.midi.as_mut().is_some_and(|midi| {
-            midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase)
+            midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase, self.position)
         }) {
             let jump = start_beat - old_beat;
             for track in &mut self.tracks {
@@ -1012,7 +1028,7 @@ impl Renderer {
                 }
             }
             if let Some(midi) = &mut self.midi {
-                midi.wrap_arrangement(start, phase, self.position);
+                midi.seek(start, phase, false, false);
             }
         }
         if let Some(modulation) = &mut self.modulation {
@@ -1077,6 +1093,10 @@ impl Renderer {
                 mixer_meter.begin(output.len(), *sample_rate);
             }
             let mut insert_fault = false;
+            let waves = &mut self.insert_waves;
+            if let Some(waves) = waves {
+                waves.reclaim(effects);
+            }
             if let Some(pool) = offline_pool.as_mut() {
                 let eligible =
                     !preview && monitor.is_none() && hybrid.is_none() && modulation.is_none();
@@ -1122,7 +1142,7 @@ impl Renderer {
                 );
             }
             let offline = effects.offline;
-            mixer.process_observed_rack_keyed_sources(
+            mixer.process_insert_waves(
                 start,
                 output,
                 (cue.as_deref_mut(), click),
@@ -1210,20 +1230,35 @@ impl Renderer {
                         }
                     },
                 ),
-                |tracks, id, start, frames, key, params| {
-                    let routes = match id.node {
-                        NodeId::Track(track) => midi_cc[track].as_slice(),
-                        NodeId::Master => &[],
-                    };
-                    insert_fault |=
-                        effects.process(id, start, frames, key, params, (tracks, routes));
-                    if let (Some(activity), Some(slot)) = (activity, id.slot) {
-                        activity.audio_effect(
-                            id.node,
-                            slot,
-                            frames,
-                            key.connected.then_some(key.frames),
-                        );
+                |tracks, start, mut batch| {
+                    if let Some(waves) = waves {
+                        let active =
+                            !preview && !offline && hybrid.as_ref().is_some_and(|h| h.running());
+                        insert_fault |=
+                            waves.process(effects, start, &mut batch, (tracks, midi_cc), active);
+                    } else {
+                        for index in 0..batch.len() {
+                            let (id, frames, key, params) = batch.get(index);
+                            let routes = match id.node {
+                                NodeId::Track(track) => midi_cc[track].as_slice(),
+                                NodeId::Master => &[],
+                            };
+                            insert_fault |=
+                                effects.process(id, start, frames, key, params, (tracks, routes));
+                        }
+                    }
+                    if let Some(activity) = activity {
+                        for index in 0..batch.len() {
+                            let (id, frames, key, _) = batch.get(index);
+                            if let Some(slot) = id.slot {
+                                activity.audio_effect(
+                                    id.node,
+                                    slot,
+                                    frames,
+                                    key.connected.then_some(key.frames),
+                                );
+                            }
+                        }
                     }
                 },
                 (
@@ -1256,6 +1291,9 @@ impl Renderer {
                     },
                 ),
             );
+            if let Some(waves) = waves {
+                waves.finish(output.len());
+            }
             *custom_fault |= insert_fault;
         }
         if let Some(midi) = &mut self.midi {
@@ -1336,6 +1374,12 @@ impl Renderer {
             })
     }
 
+    pub fn cv_parameter_observers(&self) -> impl Iterator<Item = &CvParameterObserver> {
+        self.modulation
+            .iter()
+            .flat_map(|modulation| modulation.targets.iter().map(|(_, target)| target))
+    }
+
     /// Rebind a Scope before graph installation. The previous graph must stop writing before
     /// this graph renders. The caller must match stable identities across any track reordering.
     pub fn bind_scope_history(&mut self, node: NodeId, id: i32, history: ScopeObserver) -> bool {
@@ -1397,9 +1441,18 @@ impl Renderer {
         child: Option<(usize, usize)>,
         parameter: u32,
     ) -> Option<f32> {
-        self.modulation
-            .as_ref()?
-            .audio_parameter(insert, child, parameter)
+        let output = match (insert.node, insert.slot, child) {
+            (NodeId::Track(track), None, Some((chain, slot))) => self
+                .tracks
+                .get(track)?
+                .rack_cv_output(None, chain, slot, parameter),
+            _ => self.effects.cv_output(insert, child, parameter),
+        };
+        output.or_else(|| {
+            self.modulation
+                .as_ref()?
+                .audio_parameter(insert, child, parameter)
+        })
     }
 
     pub fn cv_instrument_audio_parameter(
@@ -1410,9 +1463,14 @@ impl Renderer {
         slot: usize,
         parameter: u32,
     ) -> Option<f32> {
-        self.modulation
-            .as_ref()?
-            .instrument_audio_parameter(track, outer, chain, slot, parameter)
+        self.tracks
+            .get(track)?
+            .rack_cv_output(Some(outer), chain, slot, parameter)
+            .or_else(|| {
+                self.modulation
+                    .as_ref()?
+                    .instrument_audio_parameter(track, outer, chain, slot, parameter)
+            })
     }
 
     pub fn modulator_value(&self, node: NodeId, id: i32) -> Option<f32> {
@@ -1484,6 +1542,9 @@ impl Renderer {
     /// Keep one pan-law ramp and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
         self.begin_master_pan_callback(frames);
+        if let Some(waves) = &mut self.insert_waves {
+            waves.begin(frames, self.sample_rate);
+        }
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -1609,6 +1670,9 @@ impl Renderer {
         } else {
             self.preview_frame = None;
             self.effects.reset();
+            if let Some(waves) = &mut self.insert_waves {
+                waves.reset();
+            }
         }
         for (index, track) in self.tracks.iter_mut().enumerate() {
             if session_seek
@@ -1687,6 +1751,14 @@ impl Renderer {
         self.tempo.set_sample_phase(phase);
         self.mixer.set_sample_phase(phase);
         self.effects.set_sample_phase(phase);
+        for track in &mut self.tracks {
+            if let TrackSource::Instrument(source) = track {
+                source.chain.set_sample_phase(phase);
+                if let rack::TrackInstrument::Rack(rack, _) = &mut source.instrument {
+                    rack.midi_set_sample_phase(phase);
+                }
+            }
+        }
         if let Some(window) = &self.loop_window {
             self.loop_armed = self.position < window.end_frame(phase);
         }
@@ -1743,7 +1815,7 @@ impl Renderer {
         let source = match node {
             NodeId::Track(index) => match self.tracks.get(index)? {
                 TrackSource::Instrument(source) => source.instrument.latency_frames(),
-                TrackSource::Frozen { latency, .. } => return Some(*latency),
+                TrackSource::Frozen { latency, .. } => return Some(latency.frames()),
                 _ => 0,
             },
             NodeId::Master => 0,
@@ -1778,6 +1850,16 @@ impl Renderer {
         }
     }
 
+    fn continue_insert_audio(&mut self, previous: &mut Self) {
+        if let Some(old) = &mut previous.insert_waves {
+            old.reclaim(&mut previous.effects);
+            if let Some(next) = &mut self.insert_waves {
+                next.continue_from(old, &previous.effects);
+            }
+        }
+        self.effects.continue_unchanged(&mut previous.effects);
+    }
+
     /// Transfer audio state across a clip edit or a change to the instrument switch.
     /// Call only when the track layout and insert settings are unchanged.
     pub fn continue_sound_from(
@@ -1789,7 +1871,7 @@ impl Renderer {
         if self.sample_rate != previous.sample_rate || self.position != previous.position {
             return;
         }
-        self.effects.continue_unchanged(&mut previous.effects);
+        self.continue_insert_audio(previous);
         self.continue_live_preview(previous);
         if let Some(track) = bypassed_track
             && let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) =
@@ -1870,7 +1952,7 @@ impl Renderer {
             return false;
         }
         next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-        self.effects.continue_unchanged(&mut previous.effects);
+        self.continue_insert_audio(previous);
         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
             midi.continue_parameter_edit(old, edit.track);
         }
@@ -1996,6 +2078,10 @@ impl Renderer {
                 let old_chain = &mut old.chain;
                 match (&mut next.instrument, &mut old.instrument) {
                     (TrackInstrument::Rack(rack, _), TrackInstrument::Leaf(old)) => {
+                        if midi_count != 0 {
+                            let (chain, boundary) = old_chain.leaf_at(midi_first)?;
+                            rack.seed_grouped_midi_pitches(chain.held_pitch_mask_at(boundary)?);
+                        }
                         self.effects.continue_strip(
                             &mut previous.effects,
                             id,
@@ -2483,7 +2569,7 @@ enum TrackSource {
     ParallelAudio(parallel::Block),
     Frozen {
         audio: prepare::FrozenAudio,
-        latency: usize,
+        latency: ndms_mixer::SourceTiming,
     },
     Instrument(Box<PlayedInstrument>),
     Silent,
@@ -2509,6 +2595,7 @@ impl TrackSource {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstrumentKeys<'a> {
+    pub notes: ndms_racks::NoteTimelines<'a>,
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
     pub stopped: bool,
@@ -2614,6 +2701,7 @@ fn keyed_source<'a>(
     (
         target_track,
         InstrumentKeys {
+            notes: ndms_racks::NoteTimelines::default(),
             pool: None,
             prepared: None,
             stopped: false,

@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-use ndms_media::Audio;
+use ndms_instruments::aurora_authoring::{portable_state, store_track_state};
 use ndms_project::ProjectDocument;
 
 use super::{INVALID, copy_output, instrument_at, put_state, state, text};
@@ -273,42 +273,16 @@ struct State {
 impl State {
     fn read(document: &ProjectDocument, track: usize) -> Result<Self, NotaResult> {
         let instrument = instrument_at(document, track, 5)?;
-        let bytes = state(document, instrument)?;
+        let mut bytes = state(document, instrument)?;
+        if !instrument["wavetables"].is_null() {
+            bytes = portable_state(document, instrument, &bytes).map_err(|_| INVALID)?;
+        }
         let (prefix, trailer) = split_state(&bytes)?;
         let mut result = Self {
             slots: decode_slots(trailer)?.unwrap_or_default(),
             params: parameter_bytes(prefix)?,
         };
 
-        if let Some(entries) = instrument["wavetables"].as_array() {
-            for entry in entries {
-                let index = entry["osc"]
-                    .as_u64()
-                    .and_then(|index| usize::try_from(index).ok())
-                    .ok_or(INVALID)?;
-                let slot = result.slots.get_mut(index).ok_or(INVALID)?;
-                let name = entry["name"].as_str().unwrap_or_default();
-                slot.active = entry["useCustom"].as_bool().unwrap_or(false);
-                if entry["missing"].as_bool().unwrap_or(false) {
-                    slot.missing = name.to_owned();
-                    slot.active = false;
-                } else if let Some(path) = entry["sample"].as_str().filter(|path| !path.is_empty())
-                {
-                    let path = document.resolve_sample(path).map_err(|_| INVALID)?;
-                    let audio = Audio::read(&path).map_err(|_| INVALID)?;
-                    let samples = audio
-                        .frames
-                        .into_iter()
-                        .map(|[left, right]| (left + right) * 0.5)
-                        .collect::<Vec<_>>();
-                    if entry["frames"].as_u64() != Some((samples.len() / FRAME) as u64) {
-                        return Err(INVALID);
-                    }
-                    let origin = entry["origin"].as_i64().unwrap_or(0).clamp(0, 2) as i32;
-                    slot.table = Some(Arc::new(Table::new(samples, name, origin)?));
-                }
-            }
-        }
         if let Some(values) = instrument["auroraTableSerials"].as_array() {
             for (slot, serial) in result.slots.iter_mut().zip(values) {
                 if let Some((table, serial)) = slot.table.as_mut().zip(serial.as_u64()) {
@@ -329,13 +303,12 @@ impl State {
             .slots
             .each_ref()
             .map(|slot| slot.table.as_ref().map_or(0, |table| table.serial));
-        put_state(document, track, &bytes, |instrument| {
-            instrument
-                .as_object_mut()
-                .expect("instrument kind validated")
-                .remove("wavetables");
-            instrument["auroraTableSerials"] = serde_json::json!(serials);
-        })
+        let mut manifest = document.manifest().clone();
+        let mut document = document.clone();
+        let instrument = &mut manifest["tracks"][track]["instrument"];
+        store_track_state(&mut document, instrument, &bytes, None).map_err(|_| INVALID)?;
+        instrument["auroraTableSerials"] = serde_json::json!(serials);
+        document.with_manifest(manifest).map_err(|_| INVALID)
     }
 
     fn encode(&self, tables: bool) -> Vec<u8> {
@@ -357,10 +330,13 @@ impl State {
             put_string(&mut bytes, &slot.missing);
             if let Some(table) = table {
                 if index == 1 {
-                    let shared = self.slots[0]
-                        .table
-                        .as_ref()
-                        .is_some_and(|first| first.hash == table.hash);
+                    let shared = self.slots[0].table.as_ref().is_some_and(|first| {
+                        first.hash == table.hash
+                            && first.name == table.name
+                            && first.origin == table.origin
+                            && first.truncated_length == table.truncated_length
+                            && first.truncated_frames == table.truncated_frames
+                    });
                     bytes.push(u8::from(shared));
                     if shared {
                         continue;
@@ -756,6 +732,7 @@ pub unsafe extern "C" fn nota_track_aurora_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndms_media::Audio;
 
     #[test]
     fn imported_audio_table_survives_save_and_reopen() {
@@ -845,6 +822,9 @@ mod tests {
         std::fs::remove_file(source).unwrap();
 
         let reopened = ProjectDocument::open(&bundle).unwrap();
+        let entry = &reopened.manifest()["tracks"][0]["instrument"]["wavetables"][0];
+        assert!(entry["sample"].as_str().unwrap().starts_with("samples/"));
+        assert_eq!(entry["frames"], 2);
         let engine = nota_engine_create();
         let track = nota_engine_add_wavetable_synth_track(engine);
         assert!(access(engine, false, false, |engine| {
@@ -852,6 +832,151 @@ mod tests {
         }));
         read(engine, track);
         assert_eq!(play(engine, track), expected_audio);
+        nota_engine_destroy(engine);
+    }
+
+    fn install_square(
+        engine: *mut NotaEngine,
+        track: i32,
+        osc: i32,
+        name: &std::ffi::CStr,
+        checkpoint: i32,
+    ) {
+        let samples = (0..FRAME)
+            .map(|i| if i < FRAME / 2 { 0.5 } else { -0.5 })
+            .collect::<Vec<f32>>();
+        let mut table = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nota_aurora_table_from_frames(samples.as_ptr(), 1, name.as_ptr(), osc, &mut table)
+            },
+            0
+        );
+        assert_eq!(
+            nota_track_aurora_set_table(engine, track, osc, table, checkpoint),
+            1
+        );
+        nota_aurora_table_free(table);
+    }
+
+    #[test]
+    fn portable_plugin_state_and_compact_project_state_keep_both_oscillators() {
+        use crate::{
+            history::{nota_engine_redo, nota_engine_undo},
+            nota_engine_create, nota_engine_destroy,
+            plugin_host::device::{nota_plugin_get_state, nota_plugin_set_state},
+            track_instrument::nota_engine_add_wavetable_synth_track,
+        };
+        let engine = nota_engine_create();
+        let track = nota_engine_add_wavetable_synth_track(engine);
+        install_square(engine, track, 0, c"left", 1);
+        install_square(engine, track, 1, c"right", 1);
+        assert_eq!(nota_track_aurora_set_source(engine, track, 1, 0, 1), 1);
+        let info = |engine, track, osc| {
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_eq!(
+                unsafe { nota_track_aurora_table_info(engine, track, osc, out.as_mut_ptr()) },
+                1
+            );
+            unsafe { out.assume_init() }
+        };
+        let right = info(engine, track, 1);
+        assert_eq!(right.name, c_name("right"));
+        assert_eq!((right.origin, right.use_custom), (1, 0));
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        assert_eq!(info(engine, track, 1).use_custom, 1);
+        assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+        assert_eq!(info(engine, track, 1).serial, right.serial);
+        let size = unsafe { nota_plugin_get_state(engine, track, -1, ptr::null_mut(), 0) };
+        let mut portable = vec![0; size as usize];
+        assert_eq!(
+            unsafe { nota_plugin_get_state(engine, track, -1, portable.as_mut_ptr(), size) },
+            size
+        );
+        assert!(portable.len() > FRAME * 4);
+        let mut compact = vec![0; 1024];
+        let size = unsafe { nota_track_aurora_state(engine, track, 0, compact.as_mut_ptr(), 1024) };
+        assert!(size > 0 && size < 1024);
+        compact.truncate(size as usize);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("shared.nota");
+        assert!(access(engine, false, false, |engine| {
+            ndms_storage::save_as(engine.document(), &path).is_ok()
+        }));
+        nota_engine_destroy(engine);
+        let saved = ProjectDocument::open(&path).unwrap();
+        let inst = &saved.manifest()["tracks"][0]["instrument"];
+        assert_eq!(
+            inst["wavetables"][0]["sample"],
+            "samples/c77135cc006dd58093b2c5161418bae9.wav"
+        );
+        assert_eq!(
+            inst["wavetables"][0]["sample"],
+            inst["wavetables"][1]["sample"]
+        );
+        assert_eq!(state(&saved, inst).unwrap(), compact);
+        let engine = nota_engine_create();
+        let track = nota_engine_add_wavetable_synth_track(engine);
+        assert_eq!(
+            unsafe {
+                nota_plugin_set_state(engine, track, -1, portable.as_ptr(), portable.len() as i32)
+            },
+            NotaResult::Ok
+        );
+        assert_eq!(info(engine, track, 0).name, c_name("left"));
+        let second = info(engine, track, 1);
+        assert_eq!(second.name, c_name("right"));
+        assert_eq!(
+            (second.origin, second.use_custom, second.hash),
+            (1, 0, right.hash)
+        );
+        nota_engine_destroy(engine);
+    }
+
+    #[test]
+    fn uncheckpointed_import_survives_undo_of_another_tracks_edit() {
+        use crate::{
+            history::{nota_engine_redo, nota_engine_undo},
+            nota_engine_create, nota_engine_destroy,
+            track_instrument::nota_engine_add_wavetable_synth_track,
+        };
+        let engine = nota_engine_create();
+        let first = nota_engine_add_wavetable_synth_track(engine);
+        let second = nota_engine_add_wavetable_synth_track(engine);
+        install_square(engine, first, 0, c"checkpoint", 1);
+        install_square(engine, second, 0, c"loaded", 0);
+        assert_eq!(nota_engine_undo(engine), NotaResult::Ok);
+        let folder = tempfile::tempdir().unwrap();
+        let check = |name: &str, has_first| {
+            let mut samples = [0.; FRAME];
+            assert_eq!(
+                unsafe {
+                    nota_track_aurora_table_read(
+                        engine,
+                        second,
+                        0,
+                        samples.as_mut_ptr(),
+                        FRAME as i64,
+                    )
+                },
+                FRAME as i64
+            );
+            assert_eq!(samples[0], 0.5);
+            let path = folder.path().join(name);
+            assert!(access(engine, false, false, |engine| {
+                ndms_storage::save_as(engine.document(), &path).is_ok()
+            }));
+            let saved = ProjectDocument::open(&path).unwrap();
+            let tracks = &saved.manifest()["tracks"];
+            assert_eq!(tracks[0]["instrument"]["wavetables"].is_array(), has_first);
+            let restored = State::read(&saved, 1).unwrap();
+            let table = restored.slots[0].table.as_ref().unwrap();
+            assert_eq!(table.name, "loaded");
+            assert_eq!(table.samples, samples);
+        };
+        check("undo.nota", false);
+        assert_eq!(nota_engine_redo(engine), NotaResult::Ok);
+        check("redo.nota", true);
         nota_engine_destroy(engine);
     }
 

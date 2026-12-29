@@ -146,13 +146,14 @@ impl Edit {
 #[derive(Clone, Copy)]
 struct Ruler {
     origin: f64,
+    scale: f64,
     bar: u32,
     bpm: Option<f64>,
 }
 
 impl Ruler {
     fn format(self, beat: f64) -> String {
-        let song = self.origin + beat;
+        let song = self.origin + beat * self.scale;
         self.bpm.map_or_else(
             || Beats::Position.format(song, self.bar),
             |bpm| time_text(song * 60. / bpm, 3),
@@ -160,7 +161,7 @@ impl Ruler {
     }
 
     fn read(self, typed: &str, relative: bool) -> Option<f64> {
-        if let Some(bpm) = self.bpm {
+        let song = if let Some(bpm) = self.bpm {
             let (minutes, seconds) = match typed.split_once(':') {
                 Some((min, sec)) if min.bytes().all(|b| b.is_ascii_digit()) => {
                     (min.parse::<u32>().ok()?, sec)
@@ -175,16 +176,14 @@ impl Ruler {
             if typed.contains(':') && seconds >= 60. {
                 return None;
             }
-            let beats = (f64::from(minutes) * 60. + seconds) * bpm / 60.;
-            return beats
-                .is_finite()
-                .then_some(beats - if relative { 0. } else { self.origin });
-        }
-        if relative {
-            Beats::Duration.parse(typed, self.bar)
+            (f64::from(minutes) * 60. + seconds) * bpm / 60.
+        } else if relative {
+            Beats::Duration.parse(typed, self.bar)?
         } else {
-            Some(Beats::Position.parse(typed, self.bar)? - self.origin)
-        }
+            Beats::Position.parse(typed, self.bar)?
+        };
+        let beat = (song - if relative { 0. } else { self.origin }) / self.scale;
+        beat.is_finite().then_some(beat)
     }
 }
 
@@ -256,14 +255,12 @@ impl Reading {
 pub(super) fn section(
     ui: &mut Ui,
     target: SelectedClip<'_>,
-    material: Material,
+    material: Material<'_>,
     show_time: bool,
     items: &[Item],
     bounds: Bounds,
     range: Option<TimeRange>,
 ) -> Option<(Edit, bool)> {
-    let count = items.iter().filter(|i| i.selected).count();
-    ui.label(secondary(format!("{count} of {} selected", items.len())));
     let cut = range.map(|r| edits::cut(items, r, bounds));
     let items = cut.as_deref().unwrap_or(items);
     let Some((first, last, low, high)) = edits::span(items) else {
@@ -271,6 +268,7 @@ pub(super) fn section(
         return None;
     };
     let ruler = Ruler {
+        scale: material.song_scale(),
         origin: if target.session_slot.is_some() {
             0.
         } else {
@@ -345,25 +343,6 @@ pub(super) fn section(
         between(level(lane, low), level(lane, high)),
         true,
     ));
-    ui.add_enabled_ui(!segments.is_empty(), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (line, name) in [
-                (Line::Straight, "Straight"),
-                (Line::Curve, "Curve"),
-                (Line::Steps, "Step"),
-            ] {
-                if ui
-                    .selectable_label(
-                        !segments.is_empty() && segments.iter().all(|s| s.line == line),
-                        name,
-                    )
-                    .clicked()
-                {
-                    edits = Some((Edit::Line(line), true));
-                }
-            }
-        });
-    });
     let mut bends = segments
         .iter()
         .filter(|s| s.line != Line::Steps)
@@ -374,7 +353,35 @@ pub(super) fn section(
         Some(n) if bends.all(|b| b == n) => format!("{n:+.0}%"),
         _ => "Mixed".into(),
     };
-    edits.or(row(ui, Reading::Curve, curve, first.is_some()))
+    let line_rows = if ui.available_width() < 165. { 2. } else { 1. };
+    let extra = |ui: &mut Ui| {
+        ui.add_enabled_ui(!segments.is_empty(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (line, name) in [
+                    (Line::Straight, "Straight"),
+                    (Line::Curve, "Curve"),
+                    (Line::Steps, "Step"),
+                ] {
+                    if ui
+                        .selectable_label(
+                            !segments.is_empty() && segments.iter().all(|s| s.line == line),
+                            name,
+                        )
+                        .clicked()
+                    {
+                        edits = Some((Edit::Line(line), true));
+                    }
+                }
+            });
+        });
+        edits = edits.or(row(ui, Reading::Curve, curve, first.is_some()));
+    };
+    if side_panel::fits(ui, line_rows + 1.) {
+        extra(ui);
+    } else {
+        side_panel::more_menu(ui, extra);
+    }
+    edits
 }
 
 fn drag(dy: f64, mods: Modifiers) -> (f64, bool) {

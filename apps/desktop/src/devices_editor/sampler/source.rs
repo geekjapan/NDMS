@@ -127,6 +127,7 @@ pub(in crate::devices_editor) struct Sample {
     peaks: Vec<Vec<[f32; 2]>>,
     zeros: Vec<u32>,
     pub(super) pending: Option<super::slicing::Pending>,
+    pub(super) window: super::slicing::Window,
     pub(super) trim: Option<[usize; 2]>,
 }
 
@@ -220,6 +221,7 @@ impl Sample {
             peaks,
             zeros,
             pending: None,
+            window: Default::default(),
             trim,
         })
     }

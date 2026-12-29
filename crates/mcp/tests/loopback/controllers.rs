@@ -83,8 +83,12 @@ fn controller_tools_require_their_specific_owner_grants_and_validate_requests() 
 
     for arguments in [
         json!({"portName":"../../input","bytes":"90 01 7F"}),
+        json!({"portName":"dir/input","bytes":""}),
+        json!({"portName":"A".repeat(81),"bytes":""}),
         json!({"portName":"Test","bytes":"F0 00 01"}),
         json!({"portName":"Test","bytes":"90 01"}),
+        json!({"portName":"Test","bytes":"E0 00 80"}),
+        json!({"portName":"Test","bytes":"E0 7F"}),
     ] {
         assert_eq!(
             client.tool("controller_inject", arguments, None)["result"]["isError"],
@@ -110,7 +114,7 @@ fn controller_tools_require_their_specific_owner_grants_and_validate_requests() 
         let caller = scope.spawn(|| {
             client.tool(
                 "controller_inject",
-                json!({"portName":"Test","bytes":"B0,07,7F 90 01 40"}),
+                json!({"portName":"Test","bytes":"B0,07,7F 90 01 40 E7 7F 40"}),
                 None,
             )
         });
@@ -126,7 +130,7 @@ fn controller_tools_require_their_specific_owner_grants_and_validate_requests() 
                         request.action(),
                         &HostAction::Controller(ControllerAction::Inject {
                             port: "Test".into(),
-                            packets: vec![[0xB0, 7, 127], [0x90, 1, 64]],
+                            packets: vec![[0xB0, 7, 127], [0x90, 1, 64], [0xE7, 127, 64]],
                         })
                     );
                     request.finish(

@@ -5,18 +5,26 @@
 use eframe::egui::{
     self, Align2, FontId, Painter, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
+use ndms_instruments::keys_authoring::{MODELS, POSITIONS, Pickup};
 use ndms_session::{Command, Stamp};
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
+};
 use crate::{mixer, theme};
 
 pub(super) const KIND: i32 = 16;
-const MODELS: [&str; 4] = ["Tine", "Suitcase", "Reed", "Clav"];
-const POSITIONS: [&str; 3] = ["Upper", "Both", "Lower"];
+
 const PADDING: f32 = 8.0;
 const HEIGHT: f32 = 104.0;
 
+mod controls;
 mod fx;
+mod sound;
+
+use controls::PERCENT;
+pub(super) use controls::Scale;
 #[cfg(test)]
 mod tests;
 
@@ -26,13 +34,67 @@ struct Drag {
     last_frame: u64,
 }
 
+struct Panel<'a> {
+    card: Card<'a>,
+    chain: Chain<'a>,
+    definitions: &'a [ndms_instruments::Parameter],
+    params: &'a [Parameter],
+    dials: bool,
+    commands: &'a mut Vec<Command>,
+}
+
+impl Panel<'_> {
+    fn parameter(&self, id: &str) -> Option<(usize, f64)> {
+        let index = self.definitions.iter().position(|p| p.id == id)?;
+        let value = self.params.get(index)?.value();
+        value.is_finite().then_some((index, value.clamp(0.0, 1.0)))
+    }
+
+    fn value(&self, id: &str) -> f64 {
+        self.parameter(id).map_or(0.0, |(_, value)| value)
+    }
+
+    fn set(&mut self, id: &str, value: f64) {
+        if let Some((index, current)) = self.parameter(id)
+            && current as f32 != value as f32
+        {
+            self.commands.push(Command::SetDeviceParameter {
+                device: self.card.id,
+                index,
+                value,
+            });
+        }
+    }
+
+    fn models(&mut self, ui: &mut Ui, index: usize, current: usize, compact: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, model) in MODELS.iter().enumerate() {
+                let label = if compact && i == 1 {
+                    "Case"
+                } else {
+                    model.name
+                };
+                let response = ui.selectable_label(i == current, label);
+                instrument_control(ui, &response, self.card, self.chain, index);
+                if response.clicked() {
+                    self.set("model", i as f64 / 3.0);
+                    self.set("sym", model.symmetry);
+                    self.set("dist", model.distance);
+                    self.set("cab", model.cabinet);
+                }
+            }
+        });
+    }
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    live: Option<(&[f32], f64, &[f32])>,
+    scope: &[f32],
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -40,231 +102,186 @@ pub(super) fn show(
     else {
         return;
     };
-    let parameter = |id: &str| {
-        let index = registration.parameters.iter().position(|p| p.id == id)?;
-        let value = params.get(index)?.value();
-        value.is_finite().then_some((index, value.clamp(0.0, 1.0)))
+    let mut panel = Panel {
+        card,
+        chain,
+        definitions: registration.parameters,
+        params,
+        dials: ui.available_width() >= 556.,
+        commands,
     };
-    let Some((_, model)) = parameter("model") else {
-        return;
-    };
-    let Some((_, view)) = parameter("view") else {
+    let Some((model_index, model)) = panel.parameter("model") else {
         return;
     };
     let model = (model * 3.0).round() as usize;
-    let compact = view >= 0.5;
+    let compact = panel.value("view") >= 0.5;
+    panel.dials = compact || panel.dials;
     let stamp = chain.session.stamp();
-    if !compact {
-        let tab = ui.make_persistent_id(("keys-fx", card.id, stamp.generation));
-        let mut fx = ui.data(|data| data.get_temp::<bool>(tab).unwrap_or_default());
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut fx, false, "Sound");
-            ui.selectable_value(&mut fx, true, "FX");
-        });
-        ui.data_mut(|data| data.insert_temp(tab, fx));
-        if fx {
-            let phase = live.and_then(|(scope, _, _)| scope.get(5).copied());
-            ui.push_id((tab, stamp.revision), |ui| {
-                fx::Panel {
-                    card,
-                    chain,
-                    parameter: &parameter,
-                    commands,
-                }
-                .show(ui, phase);
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size = egui::vec2(28., 18.);
+        ui.spacing_mut().item_spacing = egui::vec2(4., 2.);
+        ui.spacing_mut().button_padding.x = 3.;
+        if !compact {
+            let tab = ui.make_persistent_id(("keys-fx", card.id, stamp.generation));
+            let mut fx = ui.data(|data| data.get_temp::<bool>(tab).unwrap_or_default());
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut fx, false, "Sound");
+                ui.selectable_value(&mut fx, true, "FX");
             });
-            return;
-        }
-    }
-    let mut edit = |index, value| {
-        commands.push(Command::SetDeviceParameter {
-            device: card.id,
-            index,
-            value,
-        });
-    };
-
-    ui.push_id(("keys-pickup", card.id, stamp.generation), |ui| {
-        ui.label(format!("Pickup · {}", MODELS[model]));
-        let height = if compact { 60.0 } else { HEIGHT };
-        let size = egui::vec2(ui.available_width(), height);
-        if model == 3 {
-            let Some((index, value)) = parameter("pupos") else {
+            ui.data_mut(|data| data.insert_temp(tab, fx));
+            if fx {
+                ui.push_id(tab, |ui| panel.fx(ui, scope.get(5).copied()));
                 return;
-            };
-            let selected = (value * 2.0).round() as usize;
-            let (bounds, _) = ui.allocate_exact_size(size, Sense::hover());
-            draw_string(ui, bounds, selected);
-            ui.horizontal_wrapped(|ui| {
-                for (position, name) in POSITIONS.into_iter().enumerate() {
-                    if ui.selectable_label(position == selected, name).clicked()
-                        && position != selected
-                    {
-                        edit(index, position as f64 / 2.0);
-                    }
-                }
-            });
-            return;
-        }
-
-        let (Some((sym, symmetry)), Some((dist, distance))) = (parameter("sym"), parameter("dist"))
-        else {
-            return;
-        };
-        let mut values = [symmetry, distance];
-        let (bounds, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-        let plot = bounds.shrink(PADDING);
-        let response =
-            response.on_hover_text("Drag horizontally for symmetry and vertically for distance");
-        super::parameters::cv_control_region(
-            ui,
-            &response,
-            sym,
-            Rect::from_min_max(plot.min, egui::pos2(plot.center().x, plot.bottom())),
-        );
-        super::parameters::cv_control_region(
-            ui,
-            &response,
-            dist,
-            Rect::from_min_max(egui::pos2(plot.center().x, plot.top()), plot.max),
-        );
-        let id = ui.id().with("pickup-drag");
-        let frame = ui.ctx().cumulative_frame_nr();
-        let primary = PointerButton::Primary;
-        let released = response.drag_stopped_by(primary) || response.clicked_by(primary);
-        let (pressed, down, cancelled) = ui.input(|input| {
-            (
-                input.pointer.primary_pressed(),
-                input.pointer.primary_down(),
-                !input.focused
-                    || input.key_pressed(egui::Key::Escape)
-                    || input.events.iter().any(|event| {
-                        matches!(event, egui::Event::WindowFocused(false))
-                            || (!released && matches!(event, egui::Event::PointerGone))
-                    }),
-            )
-        });
-        let held = down && response.is_pointer_button_down_on();
-        let available = ui.is_enabled() && ui.is_rect_visible(bounds) && plot.width() > 0.0;
-        let drag = ui.data(|data| data.get_temp::<Drag>(id));
-        let active = available
-            && !cancelled
-            && (held || released)
-            && (pressed
-                || drag.is_some_and(|drag| {
-                    drag.stamp == stamp && frame.saturating_sub(drag.last_frame) <= 1
-                }));
-
-        if active && let Some(point) = response.interact_pointer_pos() {
-            let fraction = |value: f32, start: f32, extent: f32| {
-                f64::from(((value - start) / extent).clamp(0.0, 1.0))
-            };
-            let next = [
-                fraction(point.x, plot.left(), plot.width()),
-                fraction(point.y, plot.top(), plot.height()),
-            ];
-            for (index, value) in [sym, dist].into_iter().zip(next) {
-                super::parameters::record_touch(ui, card, chain, index, Some((value, released)));
-            }
-            if released {
-                for ((index, current), value) in
-                    [(sym, symmetry), (dist, distance)].into_iter().zip(next)
-                {
-                    if (current - value).abs() > f64::from(f32::EPSILON) {
-                        edit(index, value);
-                    }
-                }
-            }
-            values = next;
-        }
-        ui.data_mut(|data| {
-            if active && held && !released {
-                data.insert_temp(
-                    id,
-                    Drag {
-                        stamp,
-                        last_frame: frame,
-                    },
-                );
-            } else {
-                data.remove::<Drag>(id);
-            }
-        });
-
-        if available {
-            let pickup = Pickup::new(model, values);
-            let harmonics = (!compact).then(|| pickup.harmonics());
-            draw_curve(ui, bounds, plot, pickup, harmonics, active);
-            let [symmetry, distance] = values;
-            ui.label(theme::secondary(format!(
-                "Sym {:+.0}% · Dist {:.0}%",
-                200.0 * (symmetry - 0.5),
-                100.0 * distance,
-            )));
-            if let Some([fundamental, second, ..]) = harmonics {
-                let bark = 20.0 * (second / fundamental.max(1e-9) + 1e-6).log10();
-                ui.label(theme::secondary(format!("Bark H2 {bark:.0} dB")));
             }
         }
-
-        ui.horizontal_wrapped(|ui| {
-            for (index, value, label) in [
-                (sym, symmetry, "Pickup symmetry"),
-                (dist, distance, "Pickup distance"),
-            ] {
-                let changed =
-                    super::parameters::instrument_number(ui, card, chain, index, value, label);
-                let caption = ui.label(label);
-                super::parameters::cv_control(ui, &caption, index);
-                if let Some(value) = changed {
-                    edit(index, value);
-                }
-            }
-        });
+        panel.models(ui, model_index, model, compact);
+        panel.sound(ui, model, compact, scope);
     });
 }
 
-#[derive(Clone, Copy)]
-struct Pickup {
-    values: [f64; 2],
-    compression: f64,
-    distortion: f64,
-    asymmetry: f64,
-}
+impl Panel<'_> {
+    fn pickup(&mut self, ui: &mut Ui, model: usize, compact: bool) {
+        let (card, chain) = (self.card, self.chain);
+        let stamp = chain.session.stamp();
 
-impl Pickup {
-    fn new(model: usize, values: [f64; 2]) -> Self {
-        let [symmetry, distance] = values;
-        let reed = model == 2;
-        let compression = 0.3 + (1.0 - distance) * 3.2;
-        Self {
-            values,
-            compression: if reed { compression * 0.6 } else { compression },
-            distortion: if reed { (1.0 - distance) * 0.8 } else { 0.0 },
-            asymmetry: (2.0 * symmetry - 1.0) * (if reed { 0.35 } else { 0.55 }) * (2.0 - distance),
-        }
-    }
+        ui.push_id(("keys-pickup", card.id, stamp.generation), |ui| {
+            ui.label(format!("Pickup · {}", MODELS[model].name));
+            let height = if compact { 60.0 } else { HEIGHT };
+            let size = egui::vec2(ui.available_width(), height);
+            if model == 3 {
+                let selected = (self.value("pupos") * 2.0).round() as usize;
+                let (bounds, _) = ui.allocate_exact_size(size, Sense::hover());
+                draw_string(ui, bounds, selected);
+                ui.horizontal_wrapped(|ui| self.choices(ui, "pupos", &POSITIONS));
+                return;
+            }
 
-    fn sample(self, x: f64) -> f64 {
-        let square = x * x;
-        x / (1.0 + self.compression * x.abs()) * (1.0 + self.distortion * square)
-            / (1.0 + self.distortion)
-            + self.asymmetry * square
-    }
-
-    fn harmonics(self) -> [f64; 8] {
-        let phase = |n| std::f64::consts::TAU * n as f64 / 128.0;
-        let samples: [f64; 128] = std::array::from_fn(|n| self.sample(0.72 * phase(n).sin()));
-        std::array::from_fn(|k| {
-            let (re, im) = samples
-                .iter()
-                .enumerate()
-                .fold((0.0, 0.0), |(re, im), (n, sample)| {
-                    let (sin, cos) = (phase(n) * (k + 1) as f64).sin_cos();
-                    (re + sample * cos, im + sample * sin)
+            let (Some((sym, symmetry)), Some((dist, distance))) =
+                (self.parameter("sym"), self.parameter("dist"))
+            else {
+                return;
+            };
+            let mut edit = |index, value| {
+                self.commands.push(Command::SetDeviceParameter {
+                    device: card.id,
+                    index,
+                    value,
                 });
-            re.hypot(im)
-        })
+            };
+            let mut values = [symmetry, distance];
+            let (bounds, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            let plot = bounds.shrink(PADDING);
+            let response = response
+                .on_hover_text("Drag horizontally for symmetry and vertically for distance");
+            let id = ui.id().with("pickup-drag");
+            let frame = ui.ctx().cumulative_frame_nr();
+            let primary = PointerButton::Primary;
+            let released = response.drag_stopped_by(primary) || response.clicked_by(primary);
+            let (pressed, down, cancelled) = ui.input(|input| {
+                (
+                    input.pointer.primary_pressed(),
+                    input.pointer.primary_down(),
+                    !input.focused
+                        || input.key_pressed(egui::Key::Escape)
+                        || input.events.iter().any(|event| {
+                            matches!(event, egui::Event::WindowFocused(false))
+                                || (!released && matches!(event, egui::Event::PointerGone))
+                        }),
+                )
+            });
+            let held = down && response.is_pointer_button_down_on();
+            let available = ui.is_enabled() && ui.is_rect_visible(bounds) && plot.width() > 0.0;
+            let drag = ui.data(|data| data.get_temp::<Drag>(id));
+            let active = available
+                && !cancelled
+                && !graph_entry::option_clicked(ui, &response)
+                && !response.double_clicked_by(primary)
+                && (held || released)
+                && (pressed
+                    || drag.is_some_and(|drag| {
+                        drag.stamp == stamp && frame.saturating_sub(drag.last_frame) <= 1
+                    }));
+
+            if active && let Some(point) = response.interact_pointer_pos() {
+                let fraction = |value: f32, start: f32, extent: f32| {
+                    f64::from(((value - start) / extent).clamp(0.0, 1.0))
+                };
+                let next = [
+                    fraction(point.x, plot.left(), plot.width()),
+                    fraction(point.y, plot.top(), plot.height()),
+                ];
+                let axes = [(sym, symmetry), (dist, distance)];
+                let changes =
+                    graph_entry::pad_drag(ui, &response, (card, chain), axes, next, released);
+                for ((index, _), change) in axes.into_iter().zip(changes) {
+                    if let Some(value) = change {
+                        edit(index, value);
+                    }
+                }
+                values = next;
+            }
+            ui.data_mut(|data| {
+                if active && held && !released {
+                    data.insert_temp(
+                        id,
+                        Drag {
+                            stamp,
+                            last_frame: frame,
+                        },
+                    );
+                } else {
+                    data.remove::<Drag>(id);
+                }
+            });
+
+            if available {
+                let pickup = Pickup::new(model, values);
+                let harmonics = (!compact).then(|| pickup.harmonics());
+                draw_curve(ui, bounds, plot, pickup, harmonics, active);
+                graph_entry::instrument_pad(
+                    ui,
+                    &response,
+                    plot,
+                    (card, chain),
+                    self.definitions,
+                    [
+                        (
+                            "Pickup symmetry",
+                            (sym, symmetry),
+                            Quantity::Linear(-100., 100., "%", 0),
+                        ),
+                        (
+                            "Pickup distance",
+                            (dist, distance),
+                            Quantity::Linear(0., 100., "%", 0),
+                        ),
+                    ],
+                    &mut edit,
+                );
+                let [symmetry, distance] = values;
+                ui.label(theme::secondary(format!(
+                    "Sym {:+.0}% · Dist {:.0}%",
+                    200.0 * (symmetry - 0.5),
+                    100.0 * distance,
+                )));
+                if let Some([fundamental, second, ..]) = harmonics {
+                    let bark = 20.0 * (second / fundamental.max(1e-9) + 1e-6).log10();
+                    ui.label(theme::secondary(format!("Bark H2 {bark:.0} dB")));
+                }
+            }
+
+            if !compact {
+                ui.horizontal_wrapped(|ui| {
+                    self.number(
+                        ui,
+                        "sym",
+                        "Pickup symmetry",
+                        Quantity::Linear(-100., 100., "%", 0),
+                    );
+                    self.number(ui, "dist", "Pickup distance", PERCENT);
+                });
+            }
+        });
     }
 }
 

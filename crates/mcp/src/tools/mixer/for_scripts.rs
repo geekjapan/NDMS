@@ -171,6 +171,15 @@ impl LiveReadPublication {
         session: &ProjectSession,
         device: ndms_session::DeviceId,
     ) -> Result<String, String> {
+        session.audio_device_slot(device).ok_or("Unknown insert")?;
+        Ok(self.selected_plugin_state(session, device)?.base64())
+    }
+
+    pub fn selected_plugin_state(
+        &self,
+        session: &ProjectSession,
+        device: ndms_session::DeviceId,
+    ) -> Result<crate::ScriptPluginState, String> {
         let denied = "No current permission to read this plug-in state";
         let grant = self
             .plugins
@@ -181,17 +190,38 @@ impl LiveReadPublication {
                     && self.is_current()
             })
             .ok_or(denied)?;
-        let (track, slot) = session.audio_device_slot(device).ok_or(denied)?;
-        let address = crate::PluginAddress {
-            track: session.track_id(track).ok_or(denied)?,
-            audio_index: Some(slot),
+        let address = if let Some((track, slot)) = session.audio_device_slot(device) {
+            crate::PluginAddress {
+                track: session.track_id(track).ok_or(denied)?,
+                audio_index: Some(slot),
+            }
+        } else {
+            let tracks = session.document().manifest()["tracks"]
+                .as_array()
+                .ok_or(denied)?;
+            let track = (0..tracks.len())
+                .find(|&i| {
+                    session.device_id_at_track_index(i, ndms_session::DeviceKind::Instrument, 0)
+                        == Some(device)
+                })
+                .and_then(|i| session.track_id(i))
+                .ok_or(denied)?;
+            crate::PluginAddress {
+                track,
+                audio_index: None,
+            }
         };
         let (current, plugin, node) = grant.target(address, session)?;
         if current != device {
             return Err(denied.into());
         }
         let bytes = crate::plugin_tools::saved_bytes(session, plugin, node)?;
-        Ok(crate::protocol::encode_base64(&bytes))
+        Ok(crate::ScriptPluginState {
+            lease: self.lease.clone(),
+            device,
+            plugin,
+            bytes,
+        })
     }
 
     pub fn snapshot(&self) -> Result<String, String> {
@@ -459,11 +489,12 @@ mod tests {
             Some(MidiRouteView {
                 generation,
                 selected_inputs: Vec::new(),
-                selected_output: Some(SelectedMidiOutput {
+                selected_outputs: vec![SelectedMidiOutput {
                     handle,
                     project_uid: "private-hardware-key".into(),
-                }),
-                allow_output_edit,
+                    name: String::new(),
+                    allow_edit: allow_output_edit,
+                }],
                 allow_input_edit: false,
                 allow_role_edit: false,
                 allow_role_delete: false,

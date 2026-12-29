@@ -120,6 +120,284 @@ fn keys() -> Vec<Key> {
 }
 
 #[test]
+fn desktop_packs_use_only_an_explicit_default_and_keep_existing_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let state = base.join("catalog");
+    let home = base.join("Samples");
+    let downloads = home.join("Downloaded");
+    let existing = downloads.join("試験ドラム");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("own.wav"), wav(123)).unwrap();
+    fs::write(downloads.join("試験ドラム (2)"), b"other").unwrap();
+    let mut store = Store::new(state.clone());
+    store.set_sample_folder(Some(&home));
+    let selected = &keys()[..1];
+    let cancel = Cancellation::default();
+    let catalog1 = catalog(&base, &local(&base, "1.0", None));
+    let plan = store.plan_desktop_install(&catalog1, selected).unwrap();
+    let expected = downloads.join("試験ドラム (3)");
+    assert!(!expected.exists());
+    let items = store.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+    assert_eq!(store.data_path(&items[0]), expected);
+    assert_eq!(fs::read(expected.join("打音.wav")).unwrap(), wav(100));
+    assert_eq!(fs::read(expected.join(".nota-pack")).unwrap(), b"kit");
+    assert!(!expected.join("setup.sh").exists());
+    assert_eq!(Store::new(state.clone()).installed().unwrap(), items);
+    assert!(store.plan_desktop_install(&catalog1, selected).is_err());
+    assert!(store.plan_remove(selected).is_err());
+    let next = catalog(&base, &local(&base, "2.0", None));
+    let update = store.plan_desktop_install(&next, selected).unwrap();
+    let other = base.join("Other");
+    fs::create_dir(&other).unwrap();
+    store.set_sample_folder(Some(&other));
+    assert!(store.apply(update, "INSTALL", &cancel, |_| {}).is_err());
+    assert!(store.plan_desktop_install(&next, selected).is_err());
+    assert!(store.plan_desktop_remove(selected).is_err());
+    assert!(!other.join("Downloaded").exists());
+
+    store.set_sample_folder(Some(&home));
+    let update = store.plan_desktop_install(&next, selected).unwrap();
+    let offline = base.join("offline");
+    fs::rename(&home, &offline).unwrap();
+    assert!(store.apply(update, "INSTALL", &cancel, |_| {}).is_err());
+    assert_eq!(store.installed().unwrap(), items);
+    assert!(!home.exists());
+    fs::rename(&offline, &home).unwrap();
+    let update = store.plan_desktop_install(&next, selected).unwrap();
+    let updated = store.apply(update, "INSTALL", &cancel, |_| {}).unwrap();
+    assert_eq!(store.data_path(&updated[0]), expected);
+    assert_eq!(fs::read(expected.join("打音.wav")).unwrap(), wav(0));
+
+    let remove = store.plan_desktop_remove(selected).unwrap();
+    fs::write(expected.join("打音.wav"), wav(2)).unwrap();
+    assert!(store.apply(remove, "REMOVE", &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(expected.join("打音.wav")).unwrap(), wav(2));
+    fs::write(expected.join("打音.wav"), wav(0)).unwrap();
+    let remove = store.plan_desktop_remove(selected).unwrap();
+    fs::write(expected.join("extra.wav"), wav(3)).unwrap();
+    assert!(store.apply(remove, "REMOVE", &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(expected.join("extra.wav")).unwrap(), wav(3));
+    assert_eq!(store.installed().unwrap(), updated);
+    fs::remove_file(expected.join("extra.wav")).unwrap();
+    let remove = store.plan_desktop_remove(selected).unwrap();
+    assert!(
+        store
+            .apply(remove, "REMOVE", &cancel, |_| {})
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!expected.exists());
+    let mut retired = fs::read_dir(&downloads)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ndms-retired-")
+        })
+        .map(|entry| fs::read(entry.path().join("打音.wav")).unwrap())
+        .collect::<Vec<_>>();
+    retired.sort();
+    assert_eq!(retired, vec![wav(0), wav(100)]);
+    assert_eq!(fs::read(existing.join("own.wav")).unwrap(), wav(123));
+    assert_eq!(
+        fs::read(downloads.join("試験ドラム (2)")).unwrap(),
+        b"other"
+    );
+}
+
+#[test]
+fn desktop_pack_keeps_a_missing_pack_path_reserved() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("Samples");
+    fs::create_dir(&home).unwrap();
+    let mut store = Store::new(base.join("catalog"));
+    store.set_sample_folder(Some(&home));
+    let mut index = local(&base, "1.0", None);
+    let mut key = keys().remove(0);
+    let cancel = Cancellation::default();
+    let plan = store
+        .plan_desktop_install(&catalog(&base, &index), std::slice::from_ref(&key))
+        .unwrap();
+    let items = store.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+    let original = store.data_path(&items[0]);
+    let outside = base.join("Temporarily away");
+    fs::rename(&original, &outside).unwrap();
+    index["packs"][0]["id"] = json!("kit2");
+    key.id = "kit2".into();
+    let plan = store
+        .plan_desktop_install(&catalog(&base, &index), &[key])
+        .unwrap();
+    let items = store.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+    assert_eq!(store.installed().unwrap(), items);
+    assert!(!original.exists());
+    fs::rename(outside, &original).unwrap();
+    assert_eq!(fs::read(original.join(".nota-pack")).unwrap(), b"kit");
+    assert_eq!(
+        fs::read(store.data_path(&items[1]).join(".nota-pack")).unwrap(),
+        b"kit2"
+    );
+}
+
+#[test]
+fn desktop_pack_reserved_names_do_not_invalidate_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("Samples");
+    fs::create_dir(&home).unwrap();
+    let mut store = Store::new(base.join("catalog"));
+    store.set_sample_folder(Some(&home));
+    let mut index = local(&base, "1.0", None);
+    index["packs"][0]["id"] = json!("aux");
+    index["packs"][0]["name"] = json!("NUL");
+    let mut key = keys().remove(0);
+    key.id = "aux".into();
+    let plan = store
+        .plan_desktop_install(&catalog(&base, &index), &[key])
+        .unwrap();
+    let items = store
+        .apply(plan, "INSTALL", &Cancellation::default(), |_| {})
+        .unwrap();
+    assert_eq!(store.installed().unwrap(), items);
+    assert_eq!(
+        fs::read(store.data_path(&items[0]).join(".nota-pack")).unwrap(),
+        b"aux"
+    );
+}
+
+#[test]
+fn desktop_pack_review_protects_late_collisions_and_legacy_installs() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let state = base.join("catalog");
+    let home = base.join("Samples");
+    let downloads = home.join("Downloaded");
+    fs::create_dir(&home).unwrap();
+    let mut store = Store::new(state.clone());
+    store.set_sample_folder(Some(&home));
+    let selected = &keys()[..1];
+    let catalog1 = catalog(&base, &local(&base, "1.0", None));
+    let cancel = Cancellation::default();
+    let review = store.plan_desktop_install(&catalog1, selected).unwrap();
+    assert!(!downloads.exists());
+    let colliding = downloads.join("試験ドラム");
+    fs::create_dir_all(&colliding).unwrap();
+    assert!(store.apply(review, "INSTALL", &cancel, |_| {}).is_err());
+    assert_eq!(fs::read_dir(&colliding).unwrap().count(), 0);
+    assert!(store.installed().unwrap().is_empty());
+    let old = Store::new(state.clone());
+    let plan = old.plan_desktop_install(&catalog1, selected).unwrap();
+    let legacy = old.apply(plan, "INSTALL", &cancel, |_| {}).unwrap();
+    assert!(store.data_path(&legacy[0]).starts_with(&state));
+    assert_eq!(store.installed().unwrap(), legacy);
+    let next = catalog(&base, &local(&base, "2.0", None));
+    let update = store.plan_desktop_install(&next, selected).unwrap();
+    let items = store.apply(update, "INSTALL", &cancel, |_| {}).unwrap();
+    assert!(store.data_path(&items[0]).starts_with(&state));
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+}
+
+#[test]
+fn desktop_pack_batch_rolls_back_on_cancel_and_preserves_a_late_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("Samples");
+    let downloads = home.join("Downloaded");
+    fs::create_dir_all(&downloads).unwrap();
+    let mut store = Store::new(base.join("catalog"));
+    store.set_sample_folder(Some(&home));
+    let mut index = local(&base, "1.0", None);
+    let mut second = index["packs"][0].clone();
+    second["id"] = json!("kit2");
+    index["packs"].as_array_mut().unwrap().push(second);
+    let catalog1 = catalog(&base, &index);
+    let picks = [
+        keys()[0].clone(),
+        Key {
+            kind: Kind::SamplePack,
+            id: "kit2".to_owned(),
+        },
+    ];
+    let first = downloads.join("試験ドラム");
+    let second = downloads.join("試験ドラム (2)");
+    let plan = store.plan_desktop_install(&catalog1, &picks).unwrap();
+    assert_eq!(plan.sample_path(&picks[0]), Some(first.as_path()));
+    assert_eq!(plan.sample_path(&picks[1]), Some(second.as_path()));
+    let cancel = Cancellation::default();
+    assert!(matches!(
+        store.apply(plan, "INSTALL", &cancel, |status| {
+            if status.position == 2 {
+                cancel.cancel();
+            }
+        }),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 0);
+    let plan = store.plan_desktop_install(&catalog1, &picks).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(second.join("keep.txt"), b"retained").unwrap();
+    assert!(
+        store
+            .apply(plan, "INSTALL", &Cancellation::default(), |_| {})
+            .is_err()
+    );
+    assert!(!first.exists());
+    assert_eq!(fs::read(second.join("keep.txt")).unwrap(), b"retained");
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+    assert!(store.installed().unwrap().is_empty());
+    fs::write(second.join(".nota-pack"), b"kit\n").unwrap();
+    assert!(store.plan_desktop_install(&catalog1, &picks[..1]).is_err());
+    assert_eq!(fs::read(second.join("keep.txt")).unwrap(), b"retained");
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_pack_does_not_follow_a_replaced_downloads_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let home = base.join("Samples");
+    let other = base.join("Other");
+    let downloads = home.join("Downloaded");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir(&other).unwrap();
+    let mut store = Store::new(base.join("catalog"));
+    store.set_sample_folder(Some(&home));
+    let catalog1 = catalog(&base, &local(&base, "1.0", None));
+    let plan = store.plan_desktop_install(&catalog1, &keys()[..1]).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let moved = home.join("moved");
+        let mut replaced = false;
+        let result = store.apply(plan, "INSTALL", &Cancellation::default(), |_| {
+            if !replaced {
+                fs::rename(&downloads, &moved).unwrap();
+                std::os::unix::fs::symlink(&other, &downloads).unwrap();
+                replaced = true;
+            }
+        });
+        assert!(replaced && result.is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+        fs::remove_file(&downloads).unwrap();
+        fs::rename(&moved, &downloads).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    let plan = store.plan_desktop_install(&catalog1, &keys()[..1]).unwrap();
+    fs::rename(&downloads, home.join("old")).unwrap();
+    std::os::unix::fs::symlink(&other, &downloads).unwrap();
+    assert!(
+        store
+            .apply(plan, "INSTALL", &Cancellation::default(), |_| {})
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    assert!(store.installed().unwrap().is_empty());
+}
+
+#[test]
 fn sample_revisions_reopen_without_guessing_update_order() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("catalog");

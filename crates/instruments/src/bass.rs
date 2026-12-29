@@ -122,6 +122,31 @@ pub(crate) struct Bass {
 }
 
 impl Bass {
+    fn amp_envelope(parameters: &[f32; 45], sample_rate: f64) -> Adsr {
+        use Param::*;
+        let get = |param| parameters[param as usize];
+        subtractive_env(
+            [Attack, Decay, Sustain, Release].map(get),
+            [DecayCurve, ReleaseCurve, EnvelopeExponential].map(get),
+            sample_rate,
+        )
+    }
+
+    fn filter_envelope(parameters: &[f32; 45], sample_rate: f64) -> Adsr {
+        use Param::*;
+        let get = |param| parameters[param as usize];
+        subtractive_env(
+            [FAttack, FDecay, FSustain, FRelease].map(get),
+            [
+                FilterDecayCurve,
+                FilterReleaseCurve,
+                FilterEnvelopeExponential,
+            ]
+            .map(get),
+            sample_rate,
+        )
+    }
+
     pub(crate) fn prepare(
         _: &ProjectDocument,
         _: &Value,
@@ -135,20 +160,8 @@ impl Bass {
         }
         let get = |param| parameters[param as usize];
         Ok(Self {
-            amp: subtractive_env(
-                [get(Attack), get(Decay), get(Sustain), get(Release)],
-                [get(DecayCurve), get(ReleaseCurve), get(EnvelopeExponential)],
-                sample_rate,
-            ),
-            filter: subtractive_env(
-                [get(FAttack), get(FDecay), get(FSustain), get(FRelease)],
-                [
-                    get(FilterDecayCurve),
-                    get(FilterReleaseCurve),
-                    get(FilterEnvelopeExponential),
-                ],
-                sample_rate,
-            ),
+            amp: Self::amp_envelope(&parameters, sample_rate),
+            filter: Self::filter_envelope(&parameters, sample_rate),
             bend: get(Bend),
             pitch_preview: None,
             mod_wheel: get(ModWheel),
@@ -241,15 +254,27 @@ impl Bass {
 }
 
 pub(super) fn automatable(index: usize) -> bool {
-    matches!(index, 0 | 1 | 4 | 7 | 10..=24 | 26..=32 | 34 | 36 | 37 | 39 | 40 | 42 | 43)
+    index < PARAMETERS.len()
 }
 
 impl VoiceEngine for Bass {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            Param::ReleaseCurve as usize,
+            [
+                self.parameters[Param::ReleaseCurve as usize],
+                self.parameters[Param::EnvelopeExponential as usize],
+            ],
+        )
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if !automatable(index) {
             return;
         }
-        self.parameters[index] = value;
+        let old = std::mem::replace(&mut self.parameters[index], value);
         match index {
             16..=19 => self
                 .filter
@@ -262,9 +287,15 @@ impl VoiceEngine for Bass {
             39 | 40 => self
                 .amp
                 .set_subtractive(index - 39 + 4, value, self.sample_rate),
+            41 if (old >= 0.5) != (value >= 0.5) => {
+                self.amp = Self::amp_envelope(&self.parameters, self.sample_rate);
+            }
             42 | 43 => self
                 .filter
                 .set_subtractive(index - 42 + 4, value, self.sample_rate),
+            44 if (old >= 0.5) != (value >= 0.5) => {
+                self.filter = Self::filter_envelope(&self.parameters, self.sample_rate);
+            }
             _ => {}
         }
     }
@@ -299,13 +330,12 @@ impl VoiceEngine for Bass {
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let key = key(note_id, pitch);
-                let sounding = if self.parameters[Param::Mono as usize] >= 0.5 {
-                    self.held.contains(key)
-                } else {
-                    self.voices
+                // The mode can change between note-on and note-off.
+                let sounding = self.held.contains(key)
+                    || self
+                        .voices
                         .iter()
-                        .any(|voice| voice.note == key && voice.amp.playing())
-                };
+                        .any(|voice| voice.note == key && voice.amp.playing());
                 if sounding && !self.sustain.defer(key) {
                     self.note_off(key);
                 }
@@ -478,9 +508,24 @@ impl VoiceEngine for Bass {
                 }
                 voice.control_count -= 1;
 
-                let mut signal = voice.coeffs.tick(&mut voice.states[0], signal, filter_type);
+                // Bass updates the output mix immediately, while the integrator
+                // coefficients follow the 16-sample control clock.
+                let filter = |state: &mut FilterState, input| {
+                    if !matches!(filter_type, 2 | 4) {
+                        return voice.coeffs.tick(state, input, filter_type);
+                    }
+                    let mut before = *state;
+                    let band = voice.coeffs.tick(state, input, 3);
+                    let notch = input - filter_k * band;
+                    if filter_type == 2 {
+                        notch - voice.coeffs.tick(&mut before, input, 1)
+                    } else {
+                        notch
+                    }
+                };
+                let mut signal = filter(&mut voice.states[0], signal);
                 if cascade {
-                    signal = voice.coeffs.tick(&mut voice.states[1], signal, filter_type);
+                    signal = filter(&mut voice.states[1], signal);
                 }
                 let amp = voice.amp.level * (1.0 - velocity_amp + velocity_amp * voice.velocity);
                 mono += signal as f32 * amp;

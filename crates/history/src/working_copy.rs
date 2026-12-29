@@ -156,12 +156,30 @@ impl WorkingCopy {
         document: &ProjectDocument,
         record: bool,
     ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
+        self.save_project(document, record, None)
+    }
+
+    /// Record a note with the new version, or append it to the unchanged head.
+    pub fn save_with_note(
+        &self,
+        document: &ProjectDocument,
+        note: &str,
+    ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
+        self.save_project(document, true, Some(note))
+    }
+
+    fn save_project(
+        &self,
+        document: &ProjectDocument,
+        record: bool,
+        note: Option<&str>,
+    ) -> Result<(ProjectDocument, PathBuf), HistoryError> {
         if document.root() != self.root || document.manifest()["uid"].as_str() != Some(&self.uid) {
             return Err(HistoryError::ChangedProject(self.root.clone()));
         }
         self.replace_with(|destination, _| {
             if record {
-                save_version(document, destination, None)
+                save_version(document, destination, note)
             } else {
                 Ok(ndms_storage::save_as(document, destination)?)
             }

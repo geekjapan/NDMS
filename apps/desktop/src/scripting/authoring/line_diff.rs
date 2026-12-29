@@ -88,7 +88,11 @@ fn changes<'a>(before: &'a str, after: &'a str) -> (Vec<Change<'a>>, bool) {
 }
 
 pub(super) fn show(ui: &mut Ui, original: &str, draft: &str) {
-    egui::CollapsingHeader::new("Changes from saved source")
+    show_changes(ui, "Changes from saved source", original, draft);
+}
+
+pub(in crate::scripting) fn show_changes(ui: &mut Ui, title: &str, original: &str, draft: &str) {
+    egui::CollapsingHeader::new(title)
         .default_open(true)
         .show(ui, |ui| {
             if original == draft {

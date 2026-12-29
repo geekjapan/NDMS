@@ -668,3 +668,188 @@ fn enabling_a_zero_start_loop_exposes_its_period_independently_of_clip_length() 
     view.session.redo(view.session.stamp()).unwrap();
     assert_eq!(view.session.document().manifest(), &after);
 }
+
+#[test]
+fn shapes_heading_tracks_the_inserted_span_and_leaving_envelope_restores_playback() {
+    let mut view = points_view();
+    let before = view.session.document().manifest().clone();
+    assert!(view.click("Sample").is_empty());
+    assert!(view.click("Playback").is_empty());
+    assert!(view.click("Envelope").is_empty());
+    assert!(view.click("Shapes").is_empty());
+    assert!(painted(&view.idle(), "Into clip"));
+    select_all_points(&mut view);
+    let selected = view.idle();
+    let label = |name| {
+        selected
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let title = label("Shapes");
+    let destination = label("Into selection");
+    assert!(destination.left() > title.right() && title.y_range().contains(destination.center().y));
+    assert_eq!(view.session.document().manifest(), &before);
+    let commands = view.click("Insert shape");
+    let points = apply_points(&mut view, commands);
+    assert!(points.iter().any(|p| p.beat == 0.75 && p.value == 0.2));
+    assert!(points.iter().any(|p| p.beat == 1.75 && p.value == 0.2));
+    let after = view.session.document().manifest().clone();
+    assert_eq!(
+        after["tracks"][0]["audioClips"][0]["volumeEnvelope"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["extra"],
+        33
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &after);
+
+    let stored = serde_json::to_value(view.editor.clip_panel).unwrap();
+    assert_eq!(stored["audio"]["picked"], "Playback");
+    assert!(view.click("Sample").is_empty());
+    view.size.y = 235.;
+    let sample = view.idle();
+    assert!(painted(&sample, "Reverse"));
+    assert!(!painted(&sample, "Shapes"));
+}
+
+#[test]
+fn short_shapes_panel_moves_optional_rows_to_more_and_keeps_their_values() {
+    let mut view = points_view();
+    assert!(view.click("Shapes").is_empty());
+    let tall = view.idle();
+    for name in ["Low / high", "Combine with envelope", "Insert shape"] {
+        assert!(painted(&tall, name), "{name}");
+    }
+    view.size = vec2(520., 180.);
+    let short = view.idle();
+    for name in ["Repeats", "Insert shape", "More…"] {
+        assert!(painted(&short, name), "{name}");
+    }
+    for name in ["Low / high", "Combine with envelope"] {
+        assert!(!painted(&short, name), "{name}");
+    }
+    assert!(view.click("More…").is_empty());
+    assert!(painted(&view.idle(), "Low / high"));
+    assert!(view.click("Combine with envelope").is_empty());
+    assert!(!view.session.can_undo());
+    view.size = vec2(940., 580.);
+    let tall = view.idle();
+    assert!(painted(&tall, "Low / high"));
+    assert!(
+        tall.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Combine with envelope")
+                && n.toggled() == Some(egui::accesskit::Toggled::True))
+    );
+    let edits = view.click("Insert shape");
+    let points = apply_points(&mut view, edits);
+    assert!(
+        points
+            .iter()
+            .any(|p| p.beat == 0.75 && (p.value - 0.1).abs() < 1e-6)
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(!view.session.can_undo());
+}
+
+#[test]
+fn short_points_panel_keeps_values_visible_and_applies_the_line_from_more() {
+    let mut view = points_view();
+    view.size = vec2(470., 168.);
+    let short = view.idle();
+    for label in ["Position", "Value (dB)", "More…"] {
+        assert!(painted(&short, label), "{label}");
+    }
+    assert!(!painted(&short, "Curve (%)"));
+    assert!(view.click("More…").is_empty());
+    let menu = view.idle();
+    assert!(painted(&menu, "Curve (%)"));
+    assert!(painted(&menu, "Step"));
+    let edits = view.click("Step");
+    let points = apply_points(&mut view, edits);
+    assert_eq!(points[1].beat, 1.75 - 1. / 1024.);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(!view.session.can_undo());
+    view.session.redo(view.session.stamp()).unwrap();
+    view.size = vec2(880., 460.);
+    assert!(painted(&view.idle(), "Curve (%)"));
+}
+
+#[test]
+fn envelope_panels_prioritize_the_primary_rows_at_intermediate_heights() {
+    let mut view = points_view();
+    assert!(view.click("Shapes").is_empty());
+    view.size = vec2(800., 190.);
+    let one_hidden = (180..=245).step_by(4).any(|height| {
+        view.size.y = height as f32;
+        let frame = view.idle();
+        painted(&frame, "Combine with envelope")
+            && !painted(&frame, "Low / high")
+            && painted(&frame, "Insert shape")
+            && painted(&frame, "More…")
+    });
+    assert!(one_hidden);
+    view.size = vec2(510., 180.);
+    assert!(view.click("Transform").is_empty());
+    assert!(!painted(&view.idle(), "Scale in dB"));
+    assert!(view.click("More…").is_empty());
+    let edits = view.click("Reverse time");
+    let points = apply_points(&mut view, edits);
+    assert_eq!([points[0].value, points[1].value], [0.25, 0.5]);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(view.click("Clean up").is_empty());
+    let short = view.idle();
+    assert!(painted(&short, "Apply clean up"));
+    assert!(!painted(&short, "Leave selected points"));
+    assert!(view.click("More…").is_empty());
+    assert!(painted(&view.idle(), "Leave selected points"));
+    assert!(!view.session.can_undo());
+}
+
+#[test]
+fn f0961_points_read_and_write_song_time_on_a_retained_clip() {
+    let mut view = ClipView::new();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "sample":SAMPLE,"startBeat":4.,"lengthFrames":48000,"reversed":true,
+        "retainedTiming":{"originalStartBeat":8,"flatBpm":240,"startSeconds":2.,"endSeconds":3.},
+        "volumeEnvelope":[{"beat":1.,"value":0.5},{"beat":2.,"value":0.25}]
+    }]}]);
+    view.session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = view.session.document().manifest().clone();
+    view.selection.track = view.session.track_id(0).unwrap();
+    assert!(view.click("Envelope").is_empty());
+    view.idle();
+    select_all_points(&mut view);
+    assert!(painted(&view.idle(), "2.1.3 – 2.2.1"));
+    view.editor.show_time = true;
+    assert!(painted(&view.idle(), "0:02.250 – 0:02.500"));
+    let commands = typed_readout(&mut view, "Position", "0:02.500", Key::Enter);
+    let points = apply_points(&mut view, commands);
+    assert_eq!([points[0].beat, points[1].beat], [2., 3.]);
+    let commands = typed_readout(&mut view, "Position", "+0:00.125", Key::Enter);
+    let points = apply_points(&mut view, commands);
+    assert_eq!([points[0].beat, points[1].beat], [2.5, 3.5]);
+    let after = view.session.document().manifest().clone();
+    for _ in 0..2 {
+        view.session.undo(view.session.stamp()).unwrap();
+    }
+    assert_eq!(view.session.document().manifest(), &before);
+    for _ in 0..2 {
+        view.session.redo(view.session.stamp()).unwrap();
+    }
+    assert_eq!(view.session.document().manifest(), &after);
+}

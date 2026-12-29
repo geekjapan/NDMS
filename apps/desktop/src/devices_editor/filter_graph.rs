@@ -9,7 +9,7 @@ use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::{
     Card, Chain, kind,
-    parameters::{Parameter, instrument_control, record_touch},
+    parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, WELL};
 
@@ -114,6 +114,10 @@ fn show_inner(
             if !ui.is_rect_visible(outer) || plot.width() < 16.0 {
                 return;
             }
+            let typed = matches!(
+                registration.slug,
+                "synth" | "volt" | "aurora" | "bass" | "operator" | "mosaic" | "consort"
+            );
             let capture = response.id.with("stamp");
             if (response.is_pointer_button_down_on() || response.clicked())
                 && ui.input(|input| input.pointer.primary_pressed())
@@ -126,17 +130,23 @@ fn show_inner(
             let stored = ui.data(|data| data.get_temp::<Stamp>(capture));
             let primary = egui::PointerButton::Primary;
             let committed = response.drag_stopped_by(primary) || response.clicked();
-            let active = stored == Some(stamp) && (response.dragged_by(primary) || committed);
+            let active = stored == Some(stamp)
+                && (response.dragged_by(primary) || committed)
+                && !(typed
+                    && (graph_entry::option_clicked(ui, &response)
+                        || response.double_clicked_by(primary)));
             if active && let Some(at) = response.interact_pointer_pos() {
                 let x = f64::from(((at.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
                 let y = f64::from(((plot.bottom() - at.y) / plot.height()).clamp(0.0, 1.0));
-                for ((index, value), next) in [(filter.cutoff, x), (filter.resonance, y)] {
-                    record_touch(ui, card, chain, index, Some((next, committed)));
-                    if committed && (value - next).abs() > f64::from(f32::EPSILON) {
+                let axes = [filter.cutoff, filter.resonance];
+                let changes =
+                    graph_entry::pad_drag(ui, &response, (card, chain), axes, [x, y], committed);
+                for ((index, _), change) in axes.into_iter().zip(changes) {
+                    if let Some(value) = change {
                         commands.push(Command::SetDeviceParameter {
                             device: card.id,
                             index,
-                            value: next,
+                            value,
                         });
                     }
                 }
@@ -151,7 +161,39 @@ fn show_inner(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             draw(ui, plot, &filter, hover, spectrum);
-            instrument_control(ui, &response, card, chain, filter.cutoff.0);
+            if typed {
+                let cutoff = Quantity::Log(filter.hz(0.), filter.hz(1.), "Hz", 0);
+                let reso = match registration.slug {
+                    "synth" => Quantity::Linear(0., 1., "", 2),
+                    "consort" => Quantity::Linear(0., 10., "", 1),
+                    _ => Quantity::Linear(0., 100., "%", 0),
+                };
+                let changed = graph_entry::instrument_pad(
+                    ui,
+                    &response,
+                    plot,
+                    (card, chain),
+                    registration.parameters,
+                    [
+                        ("Cutoff", filter.cutoff, cutoff),
+                        ("Reso", filter.resonance, reso),
+                    ],
+                    |index, value| {
+                        commands.push(Command::SetDeviceParameter {
+                            device: card.id,
+                            index,
+                            value,
+                        })
+                    },
+                );
+                if let Some(owner) = changed
+                    && response.is_pointer_button_down_on()
+                {
+                    ui.data_mut(|data| data.insert_temp(capture, owner));
+                }
+            } else {
+                instrument_control(ui, &response, card, chain, filter.cutoff.0);
+            }
         });
     });
 }

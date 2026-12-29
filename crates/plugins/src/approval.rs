@@ -15,6 +15,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
+#[cfg(all(test, target_os = "linux"))]
+mod au_effect;
+
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8_192;
 const MAX_DEPTH: usize = 24;
@@ -41,6 +44,24 @@ pub struct ApprovedBinary {
 }
 
 impl StagedBinary {
+    fn source_kind(format: BinaryFormat, source: &Path) -> Result<Kind, PluginError> {
+        Ok(match (format, source.extension().and_then(OsStr::to_str)) {
+            #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+            (BinaryFormat::Au, Some("component")) => Kind::Directory,
+            #[cfg(target_os = "macos")]
+            (BinaryFormat::Vst2, Some("vst")) => Kind::Directory,
+            (BinaryFormat::Vst3, Some("vst3")) => Kind::Directory,
+            (BinaryFormat::Vst2, Some("dylib" | "so" | "dll")) => Kind::File,
+            _ => return Err(invalid(INVALID_ARTIFACT)),
+        })
+    }
+
+    /// Recheck catalog metadata without copying the artifact or granting launch permission.
+    pub fn source_digest(format: BinaryFormat, source: &Path) -> Result<[u8; 32], PluginError> {
+        let kind = Self::source_kind(format, source)?;
+        Ok(inspect_path(source, kind, false)?.digest)
+    }
+
     /// Copies the selected artifact into a private read-only snapshot. This does not execute it.
     pub fn stage(format: BinaryFormat, path: &Path) -> Result<Self, PluginError> {
         let name = path.file_name().ok_or(invalid(INVALID_ARTIFACT))?;
@@ -54,15 +75,7 @@ impl StagedBinary {
         if source.to_str().is_none() {
             return Err(invalid("plugin path cannot be sent to the worker as UTF-8"));
         }
-        let kind = match (format, source.extension().and_then(OsStr::to_str)) {
-            #[cfg(target_os = "macos")]
-            (BinaryFormat::Au, Some("component")) | (BinaryFormat::Vst2, Some("vst")) => {
-                Kind::Directory
-            }
-            (BinaryFormat::Vst3, Some("vst3")) => Kind::Directory,
-            (BinaryFormat::Vst2, Some("dylib" | "so" | "dll")) => Kind::File,
-            _ => return Err(invalid(INVALID_ARTIFACT)),
-        };
+        let kind = Self::source_kind(format, &source)?;
         let parent = open_absolute_directory(source.parent().ok_or(invalid(INVALID_ARTIFACT))?)?;
         let (source_file, actual_kind) = open_entry(&parent, name)?;
         if kind != actual_kind {
@@ -138,6 +151,13 @@ impl ApprovedBinary {
 
     pub fn format(&self) -> BinaryFormat {
         self.selection.format
+    }
+
+    /// Matches the selected file identity and contents, independent of the approval session.
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.format() == other.format()
+            && self.source_path() == other.source_path()
+            && self.selection.selected == other.selection.selected
     }
 
     /// Compares approval sessions, even when separate selections have identical bytes.

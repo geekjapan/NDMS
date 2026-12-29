@@ -2,8 +2,9 @@
 // Graph value entry follows Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use super::{Card, Chain, focus};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
-use ndms_session::Stamp;
+use ndms_session::{DeviceId, Stamp};
 
 pub(in crate::devices_editor) struct Field {
     pub label: &'static str,
@@ -19,7 +20,7 @@ pub(in crate::devices_editor) enum Edit<'a> {
 #[derive(Clone)]
 struct Entry {
     handle: usize,
-    draft: Option<String>,
+    draft: Option<(String, String)>,
 }
 
 pub(in crate::devices_editor) fn option_clicked(ui: &Ui, response: &Response) -> bool {
@@ -59,33 +60,57 @@ fn anchor(center: Pos2, visible: Rect) -> Option<Rect> {
 pub(in crate::devices_editor) fn show(
     ui: &mut Ui,
     response: &Response,
-    stamp: Stamp,
+    owner: (DeviceId, Stamp),
     rect: Rect,
     fields: &[Field],
     hit: Option<usize>,
+    apply: impl FnMut(usize, Edit<'_>) -> bool,
+) -> Option<Stamp> {
+    show_with_menu(ui, response, owner, rect, fields, Menu::Handle(hit), apply)
+}
+
+pub(in crate::devices_editor) enum Menu<'a> {
+    WithActions(Option<usize>, &'a mut dyn FnMut(&mut Ui, usize)),
+    Handle(Option<usize>),
+    Pad(Card<'a>, Chain<'a>, usize),
+}
+
+pub(in crate::devices_editor) fn show_with_menu(
+    ui: &mut Ui,
+    response: &Response,
+    owner: (DeviceId, Stamp),
+    rect: Rect,
+    fields: &[Field],
+    menu: Menu<'_>,
     mut apply: impl FnMut(usize, Edit<'_>) -> bool,
 ) -> Option<Stamp> {
+    let (device, stamp) = owner;
+    let mut actions = None;
+    let (hit, automation) = match menu {
+        Menu::WithActions(hit, draw) => {
+            actions = Some(draw);
+            (hit, None)
+        }
+        Menu::Handle(hit) => (hit, None),
+        Menu::Pad(card, chain, index) => {
+            (Some(0), super::instrument_automation(card, chain, index))
+        }
+    };
+    let scope = focus::Scope::new(ui, device, stamp);
+    scope.register(ui, response.id, rect, fields.len());
     let mut open = if option_clicked(ui, response) {
         hit
     } else {
         None
     };
-    let target = response.id.with("parameter-menu");
-    if response.secondary_clicked() {
-        ui.data_mut(|data| data.insert_temp(target, (stamp, hit)));
-    }
-    response.context_menu(|ui| {
-        let Some((_, Some(handle))) = ui.data(|data| {
-            data.get_temp::<(Stamp, Option<usize>)>(target)
-                .filter(|(owner, _)| *owner == stamp)
-        }) else {
-            ui.close();
-            return;
-        };
+    let mut edit_menu = |ui: &mut Ui, handle: usize| {
         let Some(field) = fields.get(handle) else {
             ui.close();
             return;
         };
+        if let Some(draw) = &mut actions {
+            draw(ui, handle);
+        }
         ui.label(field.label);
         if ui.button("Type value…").clicked() {
             open = Some(handle);
@@ -95,7 +120,28 @@ pub(in crate::devices_editor) fn show(
             apply(handle, Edit::Reset);
             ui.close();
         }
-    });
+    };
+    match automation {
+        Some((control, name)) => {
+            control.named_graph(ui, response, name, &mut |ui| edit_menu(ui, 0));
+        }
+        None => {
+            let target = response.id.with("parameter-menu");
+            if response.secondary_clicked() {
+                ui.data_mut(|data| data.insert_temp(target, (stamp, hit)));
+            }
+            response.context_menu(|ui| {
+                let Some((_, Some(handle))) = ui.data(|data| {
+                    data.get_temp::<(Stamp, Option<usize>)>(target)
+                        .filter(|(owner, _)| *owner == stamp)
+                }) else {
+                    ui.close();
+                    return;
+                };
+                edit_menu(ui, handle);
+            });
+        }
+    }
 
     let key = response.id.with("parameter-entry");
     let field = key.with("field");
@@ -107,16 +153,28 @@ pub(in crate::devices_editor) fn show(
             previous
         })
         .filter(|(owner, shown, _)| *owner == stamp && frame.saturating_sub(*shown) <= 1)
-        .map(|(_, _, entry)| entry);
-    let (mut next, mut changed) = (open, false);
+        .map(|(_, _, entry)| entry)
+        .or_else(|| {
+            scope.focus(ui, response.id).map(|handle| {
+                response.scroll_to_me(None);
+                Entry {
+                    handle,
+                    draft: None,
+                }
+            })
+        });
+    let mut changed = false;
     if let Some(Entry { handle, draft }) = active
         && let Some(description) = fields.get(handle)
+        && draft
+            .as_ref()
+            .is_none_or(|(initial, _)| *initial == description.initial)
         && let Some(bounds) = anchor(description.center, rect.intersect(ui.clip_rect()))
         && ui.input(|input| input.focused && !input.key_pressed(Key::Escape))
     {
         let starting = draft.is_none();
         let initial = &description.initial;
-        let mut draft = draft.unwrap_or_else(|| initial.clone());
+        let mut draft = draft.map_or_else(|| initial.clone(), |(_, text)| text);
         if starting {
             select_all(ui, field, &draft);
             ui.memory_mut(|memory| {
@@ -142,13 +200,7 @@ pub(in crate::devices_editor) fn show(
         });
         let (enter, step, outside) = ui.input_mut(|input| {
             let enter = input.consume_key(Modifiers::NONE, Key::Enter);
-            let step = if input.consume_key(Modifiers::SHIFT, Key::Tab) {
-                Some(-1)
-            } else if input.consume_key(Modifiers::NONE, Key::Tab) {
-                Some(1)
-            } else {
-                None
-            };
+            let step = focus::direction(input);
             let outside = input.pointer.any_pressed()
                 && input
                     .pointer
@@ -159,7 +211,7 @@ pub(in crate::devices_editor) fn show(
         if enter || step.is_some() || outside || open.is_some() {
             changed = draft != *initial && apply(handle, Edit::Type(&draft));
             if let Some(step) = step {
-                next = Some((handle as isize + step).rem_euclid(fields.len() as isize) as usize);
+                scope.step(ui, response.id, handle, step, changed);
             }
         } else if text.has_focus() {
             ui.data_mut(|data| {
@@ -170,20 +222,23 @@ pub(in crate::devices_editor) fn show(
                         frame,
                         Entry {
                             handle,
-                            draft: Some(draft),
+                            draft: Some((initial.clone(), draft)),
                         },
                     ),
                 )
             });
             return None;
         }
+    } else {
+        // Reserve the overlay's child UI id so later DragValues keep theirs.
+        ui.skip_ahead_auto_ids(1);
     }
     ui.memory_mut(|memory| memory.surrender_focus(field));
     let owner = Stamp {
         revision: stamp.revision.saturating_add(u64::from(changed)),
         ..stamp
     };
-    if let Some(handle) = next {
+    if let Some(handle) = open {
         ui.data_mut(|data| {
             data.insert_temp(
                 key,
@@ -200,4 +255,109 @@ pub(in crate::devices_editor) fn show(
         ui.ctx().request_repaint();
     }
     changed.then_some(owner)
+}
+
+/// A two-axis pad has a single handle. Reset both axes, but type one at a time.
+pub(in crate::devices_editor) fn pad_drag(
+    ui: &Ui,
+    response: &Response,
+    (card, chain): (Card<'_>, Chain<'_>),
+    axes: [(usize, f64); 2],
+    values: [f64; 2],
+    released: bool,
+) -> [Option<f64>; 2] {
+    let stamp = chain.session.stamp();
+    let key = response
+        .id
+        .with(("pad-axes", card.id, stamp.generation, stamp.revision));
+    let primary = PointerButton::Primary;
+    let dragging = response.dragged_by(primary) || response.drag_stopped_by(primary);
+    let mut moved = if dragging && !response.drag_started_by(primary) {
+        ui.data(|data| data.get_temp::<[bool; 2]>(key))
+            .unwrap_or_default()
+    } else {
+        [false; 2]
+    };
+    let recording = crate::record::parameters::graph_recording(ui.ctx(), stamp);
+    let commits = std::array::from_fn(|i| {
+        let (index, current) = axes[i];
+        let changed = (current - values[i]).abs() > f64::from(f32::EPSILON);
+        moved[i] |= changed;
+        if dragging && moved[i] {
+            super::record_touch(ui, card, chain, index, Some((values[i], released)));
+        }
+        // A recorded axis that returned to its origin belongs to the same undo step.
+        (released && (changed || recording && moved[i])).then_some(values[i])
+    });
+    ui.data_mut(|data| {
+        if dragging && !released {
+            data.insert_temp(key, moved);
+        } else {
+            data.remove::<[bool; 2]>(key);
+        }
+    });
+    commits
+}
+
+pub(in crate::devices_editor) fn instrument_pad(
+    ui: &mut Ui,
+    response: &Response,
+    plot: Rect,
+    (card, chain): (Card<'_>, Chain<'_>),
+    definitions: &[ndms_instruments::Parameter],
+    axes: [(&'static str, (usize, f64), super::units::Quantity); 2],
+    mut set: impl FnMut(usize, f64),
+) -> Option<Stamp> {
+    let fields = axes.map(|(label, (_, raw), unit)| Field {
+        label,
+        center: response.rect.center_top() + egui::vec2(0., 14.),
+        initial: unit.format(raw),
+    });
+    let reset = |set: &mut dyn FnMut(usize, f64)| {
+        for (_, (index, current), _) in axes {
+            let default = definitions[index].default;
+            if current as f32 != default {
+                set(index, f64::from(default));
+            }
+        }
+    };
+    if response.double_clicked_by(PointerButton::Primary) && !option_clicked(ui, response) {
+        reset(&mut set);
+    }
+    let menu = if chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id) {
+        let mut left = plot;
+        let mut right = plot;
+        left.max.x = plot.center().x;
+        right.min.x = plot.center().x;
+        for ((_, (index, _), _), region) in axes.into_iter().zip([left, right]) {
+            super::cv_control_region(ui, response, index, region);
+        }
+        let (_, (first_index, _), _) = axes[0];
+        Menu::Pad(card, chain, first_index)
+    } else {
+        Menu::Handle(Some(0))
+    };
+    show_with_menu(
+        ui,
+        response,
+        (card.id, chain.session.stamp()),
+        response.rect,
+        &fields,
+        menu,
+        |slot, edit| {
+            let (_, (index, current), unit) = axes[slot];
+            match edit {
+                Edit::Reset => reset(&mut set),
+                Edit::Type(text) => {
+                    if let Some(value) = unit.parse(text)
+                        && current as f32 != value as f32
+                    {
+                        set(index, value);
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+    )
 }

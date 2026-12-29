@@ -10,7 +10,54 @@ use crate::editor::ClipPanelSide;
 
 pub(super) const MAIN_HEIGHT: f32 = 170.0;
 pub(super) const DETAIL_MAIN_HEIGHT: f32 = 224.0;
-pub(super) const MIXER_MIN_HEIGHT: f32 = 120.0;
+pub(super) const MIXER_HEADER: f32 = 32.;
+pub(super) const WINDOW_HEADER: f32 = 36.;
+
+pub(super) fn mixer_grip(ctx: &Context) -> i8 {
+    ctx.style().interaction.resize_grab_radius_side.ceil() as i8
+}
+
+pub(super) fn mixer_heights(ctx: &Context) -> crate::mixer::Heights {
+    let mut heights = crate::mixer::heights(ctx, ctx.viewport_id());
+    let chrome = MIXER_HEADER + 1. + 5. + ctx.style().spacing.item_spacing.y;
+    heights.minimum += chrome;
+    heights.natural += chrome;
+    heights
+}
+
+// The initial viewport in main.rs uses 940 x 620. Grow its lower limit only
+// while a docked mixer needs the extra space, and reset it when the mixer folds.
+pub(super) fn fit_main_window(ctx: &Context, mixer: bool, detail: bool) {
+    let minimum = if mixer {
+        let chrome = ctx.content_rect().height() - ctx.available_rect().height();
+        let other = if detail {
+            DETAIL_MAIN_HEIGHT + super::detail::Tab::MIN_HEIGHT
+        } else {
+            MAIN_HEIGHT
+        };
+        (chrome + other + mixer_grip(ctx) as f32 + mixer_heights(ctx).minimum)
+            .ceil()
+            .max(620.)
+    } else {
+        620.
+    };
+    // Viewport commands take logical points. Reissue after a scale change even
+    // when measurement in points was unchanged.
+    let id = Id::new("main-window-mixer-minimum");
+    let limit = (minimum, ctx.pixels_per_point());
+    let changed = ctx.data_mut(|data| {
+        if data.get_temp::<(f32, f32)>(id) == Some(limit) {
+            return false;
+        }
+        data.insert_temp(id, limit);
+        true
+    });
+    if changed {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::MinInnerSize(vec2(
+            940., minimum,
+        )));
+    }
+}
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum BrowserSide {
@@ -47,6 +94,8 @@ pub(crate) struct Placement {
 pub(crate) struct Sizes {
     pub(super) browser: Option<f32>,
     pub(super) mixer: Option<f32>,
+    pub(crate) mixer_hidden: bool,
+    pub(crate) mixer_floating: bool,
     pub(super) clip: Option<f32>,
     pub(super) devices_xl: Option<f32>,
     pub(super) scripts_split: Option<f32>,
@@ -58,7 +107,7 @@ pub(crate) struct Sizes {
 pub(super) enum Edge {
     Browser(BrowserSide),
     RightDock { scripts: bool },
-    Mixer,
+    Mixer(crate::mixer::Heights),
     Clip(super::detail::Tab),
     DevicesXl,
 }
@@ -71,7 +120,16 @@ impl Edge {
             Self::RightDock { scripts } => {
                 (360.0, if scripts { 320.0 } else { 280.0 }, cap.min(560.0))
             }
-            Self::Mixer => (220.0, MIXER_MIN_HEIGHT, cap),
+            Self::Mixer(heights) => {
+                if preferred.is_some_and(|height| !height.is_finite() || height <= 0.) {
+                    *preferred = None;
+                }
+                (
+                    heights.natural.min(rect.height() / 2.),
+                    heights.minimum,
+                    cap,
+                )
+            }
             Self::Clip(tab) => (tab.default_height(), super::detail::Tab::MIN_HEIGHT, cap),
             Self::DevicesXl => (
                 crate::devices_editor::DeviceEditor::XL_DOCK_HEIGHT,
@@ -94,7 +152,7 @@ impl Edge {
                     Self::Browser(BrowserSide::Right) | Self::RightDock { .. } => {
                         rect.right() - pointer.x
                     }
-                    Self::Mixer | Self::Clip(_) | Self::DevicesXl => rect.bottom() - pointer.y,
+                    Self::Mixer(_) | Self::Clip(_) | Self::DevicesXl => rect.bottom() - pointer.y,
                 }));
             }
         }
@@ -108,7 +166,7 @@ impl Edge {
             Self::Browser(BrowserSide::Left) => "resize-browser-left",
             Self::Browser(BrowserSide::Right) => "resize-browser-right",
             Self::RightDock { .. } => "resize-scripts-assistant-dock",
-            Self::Mixer => "resize-mixer-dock",
+            Self::Mixer(_) => "resize-mixer-dock",
             Self::Clip(_) => "resize-clip-dock",
             Self::DevicesXl => "resize-devices-xl-dock",
         })
@@ -127,7 +185,7 @@ impl Edge {
                 rect.min.x = rect.max.x - radius * 2.0;
                 (CursorIcon::ResizeHorizontal, false)
             }
-            Self::Mixer | Self::Clip(_) | Self::DevicesXl => {
+            Self::Mixer(_) | Self::Clip(_) | Self::DevicesXl => {
                 rect.max.y -= size - radius;
                 rect.min.y = rect.max.y - radius * 2.0;
                 (CursorIcon::ResizeVertical, true)

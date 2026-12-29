@@ -5,12 +5,17 @@
 use eframe::egui::{Align2, Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 
 use super::{Chain, Controls};
-use crate::theme::{self, AMBER, GREEN, GRID, MUTED, WELL};
+use crate::theme::{self, AMBER, GREEN, GRID, MUTED, PANEL, WELL};
 
 pub(super) const SHAPES: [&str; 5] = ["Sine", "Tri", "Saw", "Sqr", "S&H"];
 pub(super) const DIVISIONS: [&str; 8] = ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
 
-pub(super) fn show(ui: &mut Ui, chain: Chain<'_>, controls: Controls<'_>) {
+pub(super) fn show(
+    ui: &mut Ui,
+    chain: Chain<'_>,
+    controls: Controls<'_>,
+    live: Option<ndms_instruments::LfoPlayback>,
+) {
     let width = ui.available_width().max(1.);
     let stacked = width < 330.;
     let (rect, _) = ui.allocate_exact_size(
@@ -67,12 +72,12 @@ pub(super) fn show(ui: &mut Ui, chain: Chain<'_>, controls: Controls<'_>) {
     let params: Vec<_> = controls.params.iter().map(|param| param.value()).collect();
     let instrument = serde_json::json!({"kind":super::KIND,"sampler":{"params":params}});
     let mut samples = [0.; 128];
-    if let Ok((count, _)) = ndms_instruments::instrument_lfo_preview(
+    if let Ok((count, position)) = ndms_instruments::instrument_lfo_preview(
         chain.session.document(),
         &instrument,
         None,
         [0; 3],
-        None,
+        live,
         &mut samples,
     ) && count > 1
     {
@@ -87,6 +92,18 @@ pub(super) fn show(ui: &mut Ui, chain: Chain<'_>, controls: Controls<'_>) {
             })
             .collect();
         painter.add(Shape::line(points, Stroke::new(1.5, theme::color(GREEN))));
+        if position.phase >= 0. {
+            painter.circle(
+                pos2(
+                    plot.left() + plot.width() * position.phase,
+                    plot.center().y - position.value * plot.height() * 0.5,
+                ),
+                3.5,
+                theme::color(AMBER),
+                Stroke::new(1.5, theme::color(PANEL)),
+            );
+            ui.ctx().request_repaint();
+        }
     }
 
     let amount = (controls.value(40) - 0.5) * 96.;

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{
-    Panel, Plot,
+    Panel,
     compact::{Controls, PERCENT, Scale},
     fraction, frequency, tabs,
 };
@@ -248,13 +248,15 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
     });
 
-    let Some(Plot { rect, gesture, .. }) = panel.plot(
+    let Some(plot) = panel.plot(
         ui,
         96.0,
         "Impulse response · Drag to trim · Double-click to reset",
     ) else {
         return;
     };
+    let rect = plot.rect;
+    let gesture = plot.drag(ui);
     if has_track_device {
         ClipSample::drop_on(
             ui,
@@ -413,24 +415,26 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.small("Building IR…");
         }
     });
+    let edge = |v| egui::pos2(x_at(source_rect, v), source_rect.center().y);
+    let hit = plot
+        .response
+        .interact_pointer_pos()
+        .map(|at| usize::from((at.x - edge(end).x).abs() < (at.x - edge(start).x).abs()));
+    panel.graph_fields(ui, &plot, [(START, edge(start)), (END, edge(end))], hit);
 }
 
 const DECAY: [usize; 3] = [22, 16, 23];
 const LOW_EDGE: f64 = 250.0;
 
 fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let Some(Plot {
-        rect,
-        response,
-        gesture,
-    }) = panel.plot(
+    let Some(plot) = panel.plot(
         ui,
         96.0,
         "Decay time by frequency · Drag a band or the damping line",
-    )
-    else {
+    ) else {
         return;
     };
+    let rect = plot.rect;
     let graph = rect
         .shrink2(egui::vec2(6.0, 5.0))
         .with_max_y(rect.bottom() - 15.0);
@@ -457,7 +461,7 @@ fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
             egui::pos2(x_at(graph, fraction(hz)), graph.bottom() - 4.0),
         ]
     };
-    if let Some(g) = gesture.filter(|_| !frozen) {
+    if let Some(g) = plot.drag(ui).filter(|_| !frozen) {
         let points = handles(d, damping);
         let i = nearest(g.start, &points);
         if i == 3 {
@@ -495,7 +499,7 @@ fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
     if !frozen {
         cv_control_region(
             ui,
-            &response,
+            &plot.response,
             DAMPING,
             Rect::from_center_size(points[3], egui::vec2(14.0, 14.0)),
         );
@@ -528,6 +532,23 @@ fn decay(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.small("Frozen");
         }
     });
+    if !frozen {
+        let hit = plot
+            .response
+            .interact_pointer_pos()
+            .map(|at| nearest(at, &points));
+        panel.graph_fields(
+            ui,
+            &plot,
+            [
+                (DECAY[0], points[0]),
+                (DECAY[1], points[1]),
+                (DECAY[2], points[2]),
+                (DAMPING, points[3]),
+            ],
+            hit,
+        );
+    }
 }
 
 fn nearest<const N: usize>(at: Pos2, points: &[Pos2; N]) -> usize {
@@ -542,11 +563,10 @@ const EQ: [[usize; 2]; 2] = [[32, 33], [35, 34]];
 const CUTS: [(f64, f64); 2] = [(20.0, 2000.0), (1000.0, 20_000.0)];
 
 fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let Some(Plot { rect, gesture, .. }) =
-        panel.plot(ui, 96.0, "Tail EQ · Drag a handle to edit cut and shelf")
-    else {
+    let Some(plot) = panel.plot(ui, 96.0, "Tail EQ · Drag a handle to edit cut and shelf") else {
         return;
     };
+    let rect = plot.rect;
     let graph = rect
         .shrink2(egui::vec2(6.0, 5.0))
         .with_max_y(rect.bottom() - 15.0);
@@ -561,7 +581,7 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
             )
         })
     };
-    if let Some(g) = gesture {
+    if let Some(g) = plot.drag(ui) {
         let i = nearest(g.start, &points(bands));
         let (lo, hi) = CUTS[i];
         bands[i][0] = panel.edit(
@@ -592,6 +612,23 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
             }
         }
     });
+    let nodes = points(bands);
+    let hit = plot
+        .response
+        .interact_pointer_pos()
+        .map(|at| nearest(at, &nodes) * 2);
+    panel.handle_fields(
+        ui,
+        &plot,
+        [
+            (EQ[0][0], nodes[0]),
+            (EQ[0][1], nodes[0]),
+            (EQ[1][0], nodes[1]),
+            (EQ[1][1], nodes[1]),
+        ],
+        hit,
+        2,
+    );
 }
 
 #[allow(clippy::approx_constant)] // Chamber DSP uses the rounded Butterworth Q.

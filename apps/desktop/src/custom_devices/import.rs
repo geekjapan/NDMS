@@ -60,5 +60,11 @@ pub(crate) fn sample(path: &Path) -> Result<Vec<u8>, String> {
         ndms_custom::MAX_SAMPLE_SECONDS,
         ndms_custom::MAX_SAMPLE_PCM_BYTES,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| match error {
+        ndms_import::ImportError::TooLarge => format!(
+            "Could not fit the sample in memory. All slots share {} MiB of mono PCM. Shorten the sample or lower its sample rate.",
+            ndms_custom::MAX_SAMPLE_PCM_BYTES / (1024 * 1024)
+        ),
+        other => other.to_string(),
+    })
 }

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     f64::consts::TAU,
     sync::{Arc, mpsc},
     time::{SystemTime, UNIX_EPOCH},
@@ -18,7 +18,7 @@ use ndms_session::{ClipId, Command, NoteId, NoteLiltEdit, Stamp};
 
 use crate::{
     analysis::LiltModels,
-    editor::{SelectedClip, array, number},
+    editor::{ClipSet, SelectedClip, array, number},
 };
 
 pub(in crate::editor) struct Decoders {
@@ -51,7 +51,7 @@ struct Pending {
     selection: BTreeSet<NoteId>,
     cancel: Arc<Cancellation>,
     needs_models: bool,
-    result: mpsc::Receiver<Result<Command, String>>,
+    result: mpsc::Receiver<Result<Vec<Command>, String>>,
 }
 
 #[derive(Default)]
@@ -96,7 +96,7 @@ impl Lilt {
         target: SelectedClip<'_>,
         selected: &BTreeSet<NoteId>,
         accept: bool,
-    ) -> Option<Command> {
+    ) -> Option<Vec<Command>> {
         let pending = self.pending.as_ref()?;
         if pending.stamp != target.session.stamp()
             || pending.clip != target.id
@@ -116,9 +116,9 @@ impl Lilt {
         };
         self.pending = None;
         match result {
-            Ok(command) => {
+            Ok(commands) => {
                 self.message = None;
-                Some(command)
+                Some(commands)
             }
             Err(error) => {
                 self.message = Some(error);
@@ -130,7 +130,7 @@ impl Lilt {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        target: SelectedClip<'_>,
+        clips: &ClipSet<'_>,
         selected: &BTreeSet<NoteId>,
         existing: bool,
     ) -> bool {
@@ -201,7 +201,7 @@ impl Lilt {
             }
         });
         if let Some(action) = action {
-            self.message = self.start(ui.ctx(), target, selected, action).err();
+            self.message = self.start(ui.ctx(), clips, selected, action).err();
             return true;
         }
         false
@@ -225,7 +225,7 @@ impl Lilt {
     fn start(
         &mut self,
         ctx: &Context,
-        target: SelectedClip<'_>,
+        clips: &ClipSet<'_>,
         selection: &BTreeSet<NoteId>,
         action: Action,
     ) -> Result<(), String> {
@@ -237,7 +237,8 @@ impl Lilt {
         let models = self.models.clone();
         #[cfg(test)]
         let fixture = self.decoder;
-        let inputs = selected_takes(target, selection, action, self.controls)?;
+        let inputs = selected_takes(clips, selection, action, self.controls)?;
+        let target = clips.active.target;
         let snapshot = target.session.command_snapshot();
         let stamp = target.session.stamp();
         let clip = target.id;
@@ -268,11 +269,9 @@ impl Lilt {
                     })
                 };
                 let output =
-                    build_command(clip, inputs, action, open, &worker_cancel).and_then(|command| {
-                        snapshot
-                            .preview(std::slice::from_ref(&command))
-                            .map_err(|e| e.to_string())?;
-                        Ok(command)
+                    build_commands(inputs, action, open, &worker_cancel).and_then(|commands| {
+                        snapshot.preview(&commands).map_err(|e| e.to_string())?;
+                        Ok(commands)
                     });
                 let _ = send.send(output);
                 ctx.request_repaint();
@@ -291,6 +290,7 @@ impl Lilt {
 }
 
 struct InputTake {
+    clip: ClipId,
     id: NoteId,
     note: Note,
     length: f64,
@@ -301,16 +301,15 @@ struct InputTake {
 }
 
 fn selected_takes(
-    target: SelectedClip<'_>,
+    clips: &ClipSet<'_>,
     selection: &BTreeSet<NoteId>,
     action: Action,
     controls: Take,
 ) -> Result<Vec<InputTake>, String> {
+    let target = clips.active.target;
     let manifest = target.session.document().manifest();
     let bpm = number(&manifest["transport"]["bpm"], 120.0);
     let seconds_per_beat = 60.0 / bpm;
-    let ids = target.session.note_ids(target.id).unwrap_or_default();
-    let records = array(&target.data["notes"]);
     let mut seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -326,12 +325,9 @@ fn selected_takes(
     };
     let mut inputs = Vec::new();
     let mut duration = 0.0;
-    for (id, note) in ids
-        .iter()
-        .copied()
-        .zip(records)
-        .filter(|(id, _)| selection.contains(id))
-    {
+    for selected in super::selected(clips, selection) {
+        let id = selected.id;
+        let note = selected.data();
         if note["muted"].as_bool() == Some(true) {
             continue;
         }
@@ -395,6 +391,7 @@ fn selected_takes(
             return Err("The selected note has invalid MIDI pitch.".into());
         }
         inputs.push(InputTake {
+            clip: selected.clip.target.id,
             id,
             note: Note {
                 duration: seconds,
@@ -414,15 +411,14 @@ fn selected_takes(
     Ok(inputs)
 }
 
-fn build_command(
-    clip: ClipId,
+fn build_commands(
     inputs: Vec<InputTake>,
     action: Action,
     open: impl FnOnce() -> Result<Decoders, String>,
     cancel: &Cancellation,
-) -> Result<Command, String> {
+) -> Result<Vec<Command>, String> {
     let mut decoder = action.needs_models().then(open).transpose()?;
-    let mut takes = Vec::with_capacity(inputs.len());
+    let mut groups = BTreeMap::new();
     for input in inputs {
         let mut layers = [None, None, None, None];
         for layer in Layer::ALL {
@@ -458,12 +454,18 @@ fn build_command(
         fields[15] = input.route;
         fields[16] = f64::from(input.bypassed);
         fields[17] = input.take.phase;
-        takes.push(NoteLiltEdit {
-            note: input.id,
-            fields,
-            layers,
-        });
+        groups
+            .entry(input.clip)
+            .or_insert_with(Vec::new)
+            .push(NoteLiltEdit {
+                note: input.id,
+                fields,
+                layers,
+            });
     }
     cancel.check().map_err(|error| error.to_string())?;
-    Ok(Command::StoreNoteLilt { clip, takes })
+    Ok(groups
+        .into_iter()
+        .map(|(clip, takes)| Command::StoreNoteLilt { clip, takes })
+        .collect())
 }

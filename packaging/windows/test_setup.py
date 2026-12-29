@@ -18,7 +18,9 @@ class WineTest(unittest.TestCase):
     def setUpClass(cls):
         if os.name != "posix" or not Path(WINE).is_file():
             raise unittest.SkipTest("Requires Linux with wine64 and makensis")
-        scratch = tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="ndms-wine-")
+        target = ROOT / "target"
+        target.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=target, prefix="ndms-wine-")
         cls.addClassCleanup(scratch.cleanup)
         cls.base = Path(scratch.name)
         cls.prefix = cls.base / "wine"

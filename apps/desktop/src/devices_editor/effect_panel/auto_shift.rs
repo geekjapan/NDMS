@@ -20,11 +20,14 @@ const MIX: usize = 5;
 const RANGE: usize = 6;
 const PRESERVE: usize = 7;
 const SOURCE: usize = 8;
+const FOLLOW: usize = 9;
 const HUMAN: usize = 10;
 const FINE: usize = 11;
 const FORMANT: usize = 12;
 const LOW: usize = 13;
 const HIGH: usize = 14;
+const SENSITIVITY: usize = 15;
+const SKIP: usize = 16;
 const CUSTOM: usize = 17;
 const NOTE_C: usize = 18;
 const MIDI_MODE: usize = 30;
@@ -33,7 +36,6 @@ const OCTAVE: usize = 32;
 const GLIDE: usize = 33;
 const BEND_RANGE: usize = 34;
 const BEND: usize = 35;
-const VIEW: usize = 36;
 
 const TELEMETRY: usize = 32;
 const HISTOGRAM: usize = TELEMETRY;
@@ -119,69 +121,138 @@ fn scope_value(scope: &[f32], index: usize) -> Option<f32> {
     scope.get(index).copied().filter(|value| value.is_finite())
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+#[derive(Clone, Copy)]
+struct PitchView {
+    source: Option<ndms_engine::ScaleSource>,
+    key: usize,
+    mask: u16,
+}
+
+fn pitches(panel: &Panel<'_>) -> PitchView {
+    let following = panel.value(FOLLOW) >= 0.5;
+    let source = following
+        .then(|| panel.session.auto_shift_scale_source(panel.card.id))
+        .flatten();
+    let followed = source.and_then(|s| s.scale);
     let key = selected(panel, KEY, 11);
-    let mask = mask(panel, key);
-    let compact = panel.value(VIEW) >= 0.5;
-    if ui.selectable_label(compact, "Compact").clicked() {
-        panel.set(VIEW, if compact { 0.0 } else { 1.0 });
+    let (mut key, mut mask) = followed.map_or((key, mask(panel, key)), |s| {
+        (usize::from(s.root()), s.mask())
+    });
+    // The MIDI target mask belongs to held notes, never to the Scale editor.
+    if (following || panel.value(SOURCE) < 0.25)
+        && panel.value(SOURCE) < 0.75
+        && let Some(live) = scope_value(panel.scope, 26).filter(|n| (1.0..=4095.0).contains(n))
+        && let Some(root) = scope_value(panel.scope, 27).filter(|n| (0.0..=11.0).contains(n))
+    {
+        key = root as usize;
+        mask = live as u16;
     }
-    let tab = if !compact {
-        let default = if selected(panel, SOURCE, 2) == 2 {
-            2
-        } else {
-            0
-        };
-        tabs_with_default(ui, &["Trace", "Scale", "MIDI"], default)
+    PitchView { source, key, mask }
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, _: &super::compact::Controls) {
+    let view = pitches(panel);
+    let mask = scope_value(panel.scope, 26).map_or(view.mask, |n| n as u16);
+    trace(ui, panel, mask, false);
+    pitch_choices(ui, panel, view);
+    panel.dials(
+        ui,
+        &[
+            Dial::new(AMOUNT, "Amount"),
+            Dial::new(SPEED, "Speed"),
+            Dial::new(HUMAN, "Human"),
+            Dial::new(MIX, "Dry/Wet"),
+        ],
+    );
+}
+
+pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let view = pitches(panel);
+    let default = if selected(panel, SOURCE, 2) == 2 {
+        2
     } else {
         0
     };
-    match tab {
-        1 => {
-            scale_controls(ui, panel, key, mask);
-            histogram(ui, panel, key, mask);
-            panel.dials(ui, &[Dial::new(FINE, "Fine"), Dial::new(RANGE, "Range")]);
+    let tab = tabs_with_default(ui, &["Trace", "Scale", "MIDI"], default);
+    if ui.available_width() >= 592. {
+        ui.columns(2, |columns| {
+            graph(&mut columns[0], panel, view, tab);
+            controls(&mut columns[1], panel, view, tab);
+            output(&mut columns[1], panel);
+        });
+    } else {
+        if tab != 0 {
+            controls(ui, panel, view, tab);
         }
-        2 => {
-            midi_controls(ui, panel);
-            let target_mask = scope_value(panel.scope, 26).map_or(mask, |value| value as u16);
-            trace(ui, panel, target_mask, true);
+        graph(ui, panel, view, tab);
+        if tab == 0 {
+            controls(ui, panel, view, tab);
+        }
+        output(ui, panel);
+    }
+}
+
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView, tab: usize) {
+    if tab == 1 {
+        let editable = view.source.and_then(|s| s.scale).is_none();
+        ui.add_enabled_ui(editable, |ui| histogram(ui, panel, view.key, view.mask));
+        panel.dials(ui, &[Dial::new(FINE, "Fine"), Dial::new(RANGE, "Range")]);
+    } else {
+        let mask = scope_value(panel.scope, 26).map_or(view.mask, |v| v as u16);
+        trace(ui, panel, mask, tab == 2);
+        if tab == 2 {
             panel.dials(
                 ui,
                 &[Dial::new(GLIDE, "Glide"), Dial::new(BEND_RANGE, "Bend")],
             );
+        } else {
+            panel.dials(
+                ui,
+                &[
+                    Dial::new(AMOUNT, "Amount"),
+                    Dial::new(SPEED, "Speed"),
+                    Dial::new(HUMAN, "Human"),
+                ],
+            );
         }
+    }
+}
+
+fn controls(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView, tab: usize) {
+    match tab {
+        1 => scale_controls(ui, panel, view),
+        2 => midi_controls(ui, panel),
         _ => {
-            let active_mask = scope_value(panel.scope, 26).map_or(mask, |value| value as u16);
-            trace(ui, panel, active_mask, false);
-            if !compact {
-                voice_presets(ui, panel);
-            } else {
-                scale_controls(ui, panel, key, mask);
+            voice_presets(ui, panel);
+            panel.dials(
+                ui,
+                &[
+                    Dial::new(LOW, "Low"),
+                    Dial::new(HIGH, "High"),
+                    Dial::new(SENSITIVITY, "Sensitivity"),
+                ],
+            );
+            let mut skip = panel.value(SKIP) >= 0.5;
+            if ui.checkbox(&mut skip, "Skip sibilants").changed() {
+                panel.set(SKIP, f64::from(skip));
             }
-            let dials = [
-                Dial::new(AMOUNT, "Amount"),
-                Dial::new(SPEED, "Speed"),
-                Dial::new(HUMAN, "Human"),
-                Dial::new(MIX, "Dry/Wet"),
-            ];
-            panel.dials(ui, if compact { &dials } else { &dials[..3] });
         }
     }
-    if !compact {
-        let mut preserve = panel.value(PRESERVE) >= 0.5;
-        if ui.checkbox(&mut preserve, "Preserve formants").changed() {
-            panel.set(PRESERVE, f64::from(preserve));
-        }
-        panel.dials(
-            ui,
-            &[
-                Dial::new(SHIFT, "Shift"),
-                Dial::new(MIX, "Dry/Wet"),
-                Dial::new(FORMANT, "Formant"),
-            ],
-        );
+}
+
+fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let mut preserve = panel.value(PRESERVE) >= 0.5;
+    if ui.checkbox(&mut preserve, "Preserve formants").changed() {
+        panel.set(PRESERVE, f64::from(preserve));
     }
+    panel.dials(
+        ui,
+        &[
+            Dial::new(SHIFT, "Shift"),
+            Dial::new(MIX, "Dry/Wet"),
+            Dial::new(FORMANT, "Formant"),
+        ],
+    );
 }
 
 fn choose(
@@ -193,6 +264,8 @@ fn choose(
 ) -> Option<usize> {
     let mut picked = None;
     ComboBox::from_id_salt(id)
+        .height(350.)
+        .truncate()
         .selected_text(title)
         .width(ui.available_width().min(116.0))
         .show_ui(ui, |ui| {
@@ -295,45 +368,23 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
     }
 }
 
-fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
-    let custom = panel.value(CUSTOM) >= 0.5;
-    let active = if custom {
-        PRESETS
-            .iter()
-            .chain(&MODES)
-            .position(|&(_, preset)| rotate(preset, key as i32) == mask)
-    } else {
-        Some(selected(panel, SCALE, 4))
-    };
+fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, view: PitchView) {
     ui.horizontal_wrapped(|ui| {
-        if let Some(next) = choose(ui, "auto-shift-key", NOTES[key], NOTES, Some(key)) {
-            if custom && next != key {
-                set_custom(panel, rotate(mask, next as i32 - key as i32));
-            }
-            panel.set(KEY, next as f64 / 11.0);
-            if selected(panel, SOURCE, 2) == 0 {
-                panel.set(SOURCE, 0.5);
-            }
+        let mut follow = panel.value(FOLLOW) >= 0.5;
+        let tip = "Use the first Scale on this track, the MIDI source, or another track. Turn off to edit the key and notes.";
+        if ui.checkbox(&mut follow, "Follow Scale").on_hover_text(tip).changed() {
+            panel.set(FOLLOW, f64::from(follow));
         }
-
-        let scales = PRESETS.iter().chain(&MODES).map(|&(name, _)| name);
-        if let Some(i) = choose(
-            ui,
-            "auto-shift-scale",
-            active
-                .and_then(|i| scales.clone().nth(i))
-                .unwrap_or("Custom"),
-            scales,
-            active,
-        ) {
-            if let Some(&(_, preset)) = i.checked_sub(PRESETS.len()).and_then(|i| MODES.get(i)) {
-                set_custom(panel, rotate(preset, key as i32));
-            } else {
-                panel.set(SCALE, i as f64 / 4.0);
-                panel.set(CUSTOM, 0.0);
-            }
+        if follow {
+            let title = match view.source {
+                None => "No Scale device".to_owned(),
+                Some(s) if s.scale.is_none() => "Empty Scale".to_owned(),
+                Some(s) => super::super::track_name(&panel.session.document().manifest()["tracks"][s.track], s.track),
+            };
+            ui.add(egui::Label::new(title).truncate());
         }
     });
+    pitch_choices(ui, panel, view);
     let source = selected(panel, SOURCE, 2);
     ui.horizontal_wrapped(|ui| {
         for (i, title) in ["Auto", "Manual", "MIDI"].into_iter().enumerate() {
@@ -344,7 +395,99 @@ fn scale_controls(ui: &mut Ui, panel: &mut Panel<'_>, key: usize, mask: u16) {
     });
 }
 
+fn pitch_choices(ui: &mut Ui, panel: &mut Panel<'_>, PitchView { key, mask, source }: PitchView) {
+    let custom = panel.value(CUSTOM) >= 0.5;
+    let active = PRESETS
+        .iter()
+        .chain(&MODES)
+        .position(|&(_, preset)| rotate(preset, key as i32) == mask);
+    ui.add_enabled_ui(source.and_then(|s| s.scale).is_none(), |ui| {
+        ui.columns(2, |columns| {
+            if let Some(next) = choose(
+                &mut columns[0],
+                "auto-shift-key",
+                NOTES[key],
+                NOTES,
+                Some(key),
+            ) {
+                if custom && next != key {
+                    set_custom(panel, rotate(mask, next as i32 - key as i32));
+                }
+                panel.set(KEY, next as f64 / 11.0);
+                if selected(panel, SOURCE, 2) == 0 {
+                    panel.set(SOURCE, 0.5);
+                }
+            }
+
+            let scales = PRESETS
+                .iter()
+                .chain(&MODES)
+                .map(|&(name, _)| name)
+                .chain(["Custom"]);
+            if let Some(i) = choose(
+                &mut columns[1],
+                "auto-shift-scale",
+                active
+                    .and_then(|i| scales.clone().nth(i))
+                    .unwrap_or("Custom"),
+                scales,
+                active,
+            ) {
+                if i == PRESETS.len() + MODES.len() {
+                    set_custom(panel, mask);
+                } else if let Some(&(_, preset)) =
+                    i.checked_sub(PRESETS.len()).and_then(|i| MODES.get(i))
+                {
+                    set_custom(panel, rotate(preset, key as i32));
+                } else {
+                    panel.set(SCALE, i as f64 / 4.0);
+                    panel.set(CUSTOM, 0.0);
+                }
+            }
+        });
+    });
+}
+
 fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
+    if scope_value(panel.scope, 14).is_some_and(|v| v >= 0.5) && panel.value(SOURCE) >= 0.75 {
+        if let Some(note) = scope_value(panel.scope, 11).filter(|n| (0.0..=127.0).contains(n)) {
+            let vel = scope_value(panel.scope, 12).unwrap_or_default();
+            let held = scope_value(panel.scope, 13).unwrap_or_default();
+            ui.label(format!(
+                "{} · velocity {vel:.0} · {held:.0} held",
+                note_name(note as i32)
+            ));
+        } else {
+            ui.weak("No note held");
+        }
+    }
+    if let Some(track) = panel
+        .session
+        .audio_device_slot(panel.card.id)
+        .and_then(|(index, _)| panel.session.track_id(index))
+    {
+        let label = ui.label("MIDI from");
+        if let Some(command) = super::super::sidechain::effect(
+            ui,
+            panel.session,
+            track,
+            panel.card.id,
+            panel.card.slot,
+            panel.card.value,
+            (label.id, "No source"),
+        ) {
+            if matches!(
+                command,
+                ndms_session::Command::SetDeviceSidechain {
+                    source: Some(_),
+                    ..
+                }
+            ) {
+                panel.set(SOURCE, 1.);
+            }
+            panel.commands.push(command);
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         let enabled = selected(panel, SOURCE, 2) == 2;
         if ui
@@ -886,19 +1029,29 @@ pub(super) mod tests {
         let old = song.document().manifest().clone();
         let expanded = frame(&ctx, &song, vec![]).0;
         editor::text_position(&expanded.shapes, "MIDI");
-        let compact = editor::text_position(&expanded.shapes, "Compact");
-        let edits = click(&ctx, &song, compact);
-        assert!(matches!(
-            &edits[..],
-            [Command::SetDeviceParameter {
-                index: VIEW,
-                value: 1.0,
-                ..
-            }]
-        ));
-        song.apply(song.stamp(), &edits).unwrap();
-        let small = frame(&ctx, &song, vec![]).0;
+        let device = song
+            .device_id(
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 36,
+                value: 1.,
+            }],
+        )
+        .unwrap();
+        let saved = super::super::tests::reopen(&song);
+        let small = frame(&ctx, &saved, vec![]).0;
         assert!(editor::find_text_position(&small.shapes, "Trace").is_none());
+        for name in ["C", "Major", "Amount", "Speed", "Human", "Dry/Wet"] {
+            editor::text_position(&small.shapes, name);
+        }
+        assert!(plot(&small).width() <= 260.);
         song.undo(song.stamp()).unwrap();
         assert_eq!(song.document().manifest(), &old);
     }
@@ -921,5 +1074,146 @@ pub(super) mod tests {
         editor::text_position(&out.shapes, "Input A4 +20 ¢");
         editor::text_position(&out.shapes, "Target B4");
         editor::text_position(&out.shapes, "Output B4");
+    }
+
+    fn select(ctx: &Context, song: &ProjectSession, label: &str) -> Vec<Command> {
+        let output = frame(ctx, song, vec![]).0;
+        click(ctx, song, editor::text_position(&output.shapes, label))
+    }
+
+    #[test]
+    fn auto_shift_follow_shows_the_source_and_switches_to_midi_with_one_undo() {
+        let ctx = editor::test_context();
+        let manifest = serde_json::json!({
+            "formatVersion":39,"tracks":[
+                {"type":0,"name":"Lead","devices":[{"builtinKind":10}]},
+                {"type":0,"name":"Audio only"},
+                {"type":1,"name":"Guide","instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[2,3]}]}
+            ]
+        });
+        let mut song = ProjectSession::new(
+            ndms_project::ProjectDocument::new()
+                .with_manifest(manifest)
+                .unwrap(),
+        );
+        let initial = song.document().manifest().clone();
+        assert!(select(&ctx, &song, "Scale").is_empty());
+        let commands = select(&ctx, &song, "Follow Scale");
+        song.apply(song.stamp(), &commands).unwrap();
+        let followed = song.document().manifest().clone();
+        let labels = frame(&ctx, &song, vec![]).0;
+        for label in ["D", "Dorian", "Guide"] {
+            editor::text_position(&labels.shapes, label);
+        }
+        assert!(select(&ctx, &song, "MIDI").is_empty());
+        assert!(select(&ctx, &song, "No source").is_empty());
+        let popup = frame(&ctx, &song, vec![]).0;
+        for label in ["Lead", "Audio only"] {
+            assert!(editor::find_text_position(&popup.shapes, label).is_none());
+        }
+        let commands = select(&ctx, &song, "Guide");
+        song.apply(song.stamp(), &commands).unwrap();
+        let routed = song.document().manifest().clone();
+        let fx = &routed["tracks"][0]["devices"][0];
+        assert_eq!(fx["sidechainSource"], 2);
+        assert_eq!(fx["params"][SOURCE], 1.);
+        assert_eq!(fx["params"][9], 1.);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &followed);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &initial);
+        song.redo(song.stamp()).unwrap();
+        song.redo(song.stamp()).unwrap();
+        let loaded = super::super::tests::reopen(&song);
+        assert_eq!(loaded.document().manifest()["tracks"], routed["tracks"]);
+        let ctx = editor::test_context();
+        let labels = frame(&ctx, &loaded, vec![]).0;
+        editor::text_position(&labels.shapes, "Guide");
+        editor::text_position(&labels.shapes, "Scale target");
+    }
+
+    #[test]
+    fn auto_shift_detect_and_missing_scale_are_editable_without_an_observer() {
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let controls = frame(&ctx, &song, vec![]).0;
+        for label in ["Low", "High", "Sensitivity"] {
+            editor::text_position(&controls.shapes, label);
+        }
+        let commands = select(&ctx, &song, "Skip sibilants");
+        song.apply(song.stamp(), &commands).unwrap();
+        assert!(select(&ctx, &song, "Scale").is_empty());
+        let commands = select(&ctx, &song, "Follow Scale");
+        song.apply(song.stamp(), &commands).unwrap();
+        editor::text_position(&frame(&ctx, &song, vec![]).0.shapes, "No Scale device");
+        let p = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+        assert_eq!(p[16], 1.);
+        assert_eq!(p[9], 1.);
+        assert!(select(&ctx, &song, "Major").is_empty());
+        let commands = select(&ctx, &song, "Custom");
+        song.apply(song.stamp(), &commands).unwrap();
+        assert_eq!(
+            song.document().manifest()["tracks"][0]["devices"][0]["params"][CUSTOM],
+            1.
+        );
+    }
+
+    #[test]
+    fn auto_shift_voice_and_mode_menus_commit_atomic_edits() {
+        let mut song = session(10);
+        // A menu choice may leave trailing default parameters implicit.
+        let values = |song: &ProjectSession| {
+            ndms_session::preset::capture(
+                song,
+                song.track_id(0).unwrap(),
+                ndms_session::DeviceKind::Audio,
+                0,
+            )
+            .unwrap()
+            .1
+        };
+        let initial = song.document().manifest().clone();
+        for (name, lo, hi) in [
+            ("Voice · soprano", 57, 88),
+            ("Voice · alto", 52, 84),
+            ("Voice · tenor", 45, 76),
+            ("Voice · baritone", 40, 69),
+            ("Voice · bass", 36, 64),
+            ("Instrument", 28, 96),
+        ] {
+            let ctx = editor::test_context();
+            assert!(select(&ctx, &song, "Voice · all").is_empty());
+            let edits = select(&ctx, &song, name);
+            song.apply(song.stamp(), &edits).unwrap();
+            let p = values(&song);
+            for (index, midi) in [(LOW, lo), (HIGH, hi)] {
+                assert_eq!((p[index] * 72.).round() as i32 + 24, midi, "{name}");
+            }
+            song.undo(song.stamp()).unwrap();
+            assert_eq!(song.document().manifest(), &initial);
+        }
+        for (name, relative) in [
+            ("Harmonic Minor", 0x9ad),
+            ("Melodic Minor", 0xaad),
+            ("Dorian", 0x6ad),
+            ("Phrygian", 0x5ab),
+            ("Lydian", 0xad5),
+            ("Mixolydian", 0x6b5),
+            ("Blues", 0x4e9),
+            ("Whole Tone", 0x555),
+        ] {
+            let ctx = editor::test_context();
+            assert!(select(&ctx, &song, "Scale").is_empty());
+            assert!(select(&ctx, &song, "Major").is_empty());
+            let edits = select(&ctx, &song, name);
+            song.apply(song.stamp(), &edits).unwrap();
+            let p = values(&song);
+            assert_eq!(p[CUSTOM], 1.);
+            for i in 0..12 {
+                assert_eq!(p[NOTE_C + i], ((relative >> i) & 1) as f32, "{name} at {i}");
+            }
+            song.undo(song.stamp()).unwrap();
+            assert_eq!(song.document().manifest(), &initial);
+        }
     }
 }

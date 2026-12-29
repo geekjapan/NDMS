@@ -22,13 +22,13 @@ mod editor;
 mod feedback;
 mod functions;
 mod high_resolution;
-use high_resolution::Address;
+pub(super) use high_resolution::Address;
 mod runtime;
 mod wizard;
 pub(super) use arturia::{MINILAB_MAIN, MINILAB_MCU, minilab_main_output, paired_minilab};
 pub(super) use editor::{Editor, Overrides};
 pub(super) use feedback::Transport;
-pub(super) use runtime::{Pickup, Runtime, Target};
+pub(super) use runtime::{Pickup, ProfileInput, Runtime, Target};
 pub(super) use wizard::Wizard;
 
 pub(super) const MIXER_ID: &str = "midi-mixer";
@@ -177,6 +177,12 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    pub fn pinnable_controls(&self) -> impl Iterator<Item = Address> + '_ {
+        self.assignments()
+            .filter(|_| self.protocol.is_none())
+            .map(|(address, _)| address)
+    }
+
     pub fn has_editable_assignments(&self) -> bool {
         self.protocol.is_none()
             && (self.original_controls.is_some()
@@ -719,7 +725,6 @@ impl Catalog {
         &self,
         ui: &mut eframe::egui::Ui,
         runtime: &mut Runtime,
-        local: bool,
         port: Option<&Port>,
     ) {
         ui.horizontal_wrapped(|ui| {
@@ -736,9 +741,11 @@ impl Catalog {
                     ui.selectable_value(&mut runtime.choice, None, "Auto");
                     ui.selectable_value(&mut runtime.choice, Some("none".into()), "Plain MIDI");
                     ui.selectable_value(&mut runtime.choice, Some(MIXER_ID.into()), MIXER_NAME);
-                    for profile in self.profiles.iter().filter(|profile| {
-                        (local || profile.protocol.is_none()) && profile.available_on(port)
-                    }) {
+                    for profile in self
+                        .profiles
+                        .iter()
+                        .filter(|profile| profile.available_on(port))
+                    {
                         ui.selectable_value(
                             &mut runtime.choice,
                             Some(profile.id.clone()),

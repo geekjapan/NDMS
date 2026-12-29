@@ -113,6 +113,42 @@ fn compare(frames: &[[f32; 2]], expected: &[u8]) {
 }
 
 #[test]
+fn sampler_lfo_is_local_to_the_sounding_rack_pad() {
+    let mut state = RackState::empty(RackKind::Drum);
+    for trigger in [36, 37] {
+        state.chains.push(Chain {
+            trigger,
+            instrument: Child {
+                kind: 1,
+                ..Default::default()
+            },
+            sampler: Some(ndms_racks::EmbeddedSample {
+                channels: 1,
+                root: trigger,
+                loop_enabled: false,
+                frames: 512,
+                sample_rate: 48_000.,
+                samples: vec![0.25; 512],
+            }),
+            ..Default::default()
+        });
+    }
+    let mut rack = prepare(&state, 128);
+    let meters = rack.observe();
+    let mut frames = [[0.; 2]; 128];
+    let hit = [note(0, 37, 100)];
+    no_allocations(|| rack.process(&mut frames, &hit, context(0)));
+    assert_eq!(meters.sampler_lfo(0).unwrap().phase, -1.);
+    let live = meters.sampler_lfo(1).unwrap();
+    assert!(live.phase > 0.);
+    assert!((live.value - (std::f32::consts::TAU * live.phase).sin()).abs() < 1e-6);
+    for block in 1..=4 {
+        no_allocations(|| rack.process(&mut frames, &[], context(128 * block)));
+    }
+    assert_eq!(meters.sampler_lfo(1).unwrap().phase, -1.);
+}
+
+#[test]
 fn stopped_rack_advances_idle_sources_without_starting_rhythm() {
     let mut state = RackState::empty(RackKind::Instrument);
     for kind in [12, 11] {

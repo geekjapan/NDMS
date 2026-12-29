@@ -11,8 +11,10 @@ use crate::{Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument};
 
 mod pressed;
 mod scopes;
+mod twin_input;
 use pressed::{PitchMask, PressedKeys};
 use scopes::{GrainScope, LfoTap, OutputTap};
+pub use twin_input::TwinInput;
 
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
 const MIDI_PITCHES: usize = 128;
@@ -176,6 +178,7 @@ pub struct InstrumentReadback {
 }
 
 struct TrackReadback {
+    twin: std::sync::OnceLock<Arc<TwinInput>>,
     sounding: [AtomicU64; 2],
     playheads: [AtomicU32; SAMPLE_PLAYHEADS],
     active_voices: AtomicI32,
@@ -198,9 +201,11 @@ impl TrackReadback {
             .as_deref_mut()
             .and_then(TrackInstrument::instrument_actions);
         let instrument = instrument.as_deref();
+        let sampler_lfo = synth_scope.as_ref().and_then(|scope| scope.sampler_lfo());
         Self {
             synth_scope,
             actions,
+            twin: Default::default(),
             sounding: Default::default(),
             playheads: std::array::from_fn(|_| AtomicU32::new((-1.0_f32).to_bits())),
             active_voices: AtomicI32::new(
@@ -218,20 +223,29 @@ impl TrackReadback {
                 .and_then(TrackInstrument::mosaic_readback)
                 .cloned(),
             lfo: instrument
-                .filter(|instrument| instrument.supports_lfo_preview())
+                .filter(|instrument| sampler_lfo.is_none() && instrument.supports_lfo_preview())
                 .map(|_| Box::default()),
         }
     }
 }
 
 impl InstrumentReadback {
+    /// Start observing from the editor thread. The renderer only reads initialized slots.
+    pub fn twin_input(&self, track: usize) -> Option<&Arc<TwinInput>> {
+        Some(self.tracks.get(track)?.twin.get_or_init(Default::default))
+    }
+
     pub fn lfo_playback(
         &self,
         track: usize,
         part: usize,
         lfo: usize,
     ) -> Option<ndms_instruments::LfoPlayback> {
-        let tap = self.tracks.get(track)?.lfo.as_ref()?.get(part)?.get(lfo)?;
+        let track = self.tracks.get(track)?;
+        if part == 0 && lfo == 0 && track.lfo.is_none() {
+            return track.synth_scope.as_ref()?.sampler_lfo();
+        }
+        let tap = track.lfo.as_ref()?.get(part)?.get(lfo)?;
         Some(tap.read())
     }
 
@@ -241,6 +255,10 @@ impl InstrumentReadback {
 
     pub fn instrument_actions(&self, track: usize) -> Option<&ndms_effects::ActionSender> {
         self.tracks.get(track)?.actions.as_ref()
+    }
+
+    pub fn instrument_scope(&self, track: usize) -> Option<&ndms_instruments::InstrumentScope> {
+        self.tracks.get(track)?.synth_scope.as_ref()
     }
 
     pub fn scope(&self, track: usize, output: &mut [f32]) -> usize {
@@ -505,6 +523,12 @@ impl LiveMidi {
         if frames != 0 {
             for item in self.pending.drain(..std::mem::take(&mut self.block_len)) {
                 let event = item.event;
+                if !item.replayed
+                    && let Some(observer) = &self.instruments
+                    && let Some(input) = observer.shared.tracks[event.track].twin.get()
+                {
+                    input.publish(event.kind);
+                }
                 self.pressed[event.track].apply(
                     event,
                     item.revision,
@@ -528,6 +552,9 @@ impl LiveMidi {
         if let Some(observer) = &mut self.instruments {
             for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
                 *track = SoundingTrack::default();
+                if let Some(input) = readback.twin.get() {
+                    input.publish(MidiEventKind::AllNotesOff);
+                }
                 for word in &readback.sounding {
                     word.store(0, Relaxed);
                 }

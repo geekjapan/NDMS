@@ -65,6 +65,57 @@ impl ChildPath {
 }
 
 impl Target {
+    pub fn song_target(
+        self,
+        session: &ProjectSession,
+    ) -> Option<(ndms_session::SongMidiTarget, String)> {
+        let custom = match self.child {
+            Some(ChildPath::Custom(path)) => Some(path.stored()),
+            None if !self.is_hosted() => None,
+            _ => return None,
+        };
+        Some((
+            ndms_session::SongMidiTarget::Device {
+                device: self.id,
+                parameter: self.index,
+                custom,
+            },
+            self.parameter(session)?.name,
+        ))
+    }
+
+    pub fn from_song(
+        session: &ProjectSession,
+        id: DeviceId,
+        index: usize,
+        custom: Option<ndms_session::CustomMidiParameter>,
+        parameter_id: Option<&str>,
+    ) -> Option<Self> {
+        let (track, stage, code) = session.song_midi_device(id)?;
+        let mut target = Self {
+            track,
+            stage,
+            id,
+            index,
+            kind: Kind::Builtin(code),
+            child: None,
+        };
+        let (_, node) = target.slot(session)?;
+        match (crate::custom_devices::kind(stage, node), custom) {
+            (Some(_), Some(saved)) => {
+                target.child = Some(ChildPath::Custom(custom::Path::restore(stage, saved)))
+            }
+            (Some(_), None) => {
+                // Resolve a native Nota row without an NDMS program binding against
+                // the reviewed controls. Dispatch still requires the local grant.
+                return custom::from_nota(session, target, parameter_id);
+            }
+            (None, None) => {}
+            (None, Some(_)) => return None,
+        }
+        Some(target)
+    }
+
     pub fn for_midi(
         session: &ProjectSession,
         track: TrackId,
@@ -253,9 +304,7 @@ pub(in crate::midi_monitor) fn choices(
                 child: None,
                 index: 0,
             };
-            if matches!(stage, DeviceKind::Audio | DeviceKind::Instrument)
-                && crate::custom_devices::kind(stage, node).is_some()
-            {
+            if crate::custom_devices::kind(stage, node).is_some() {
                 custom::choices(session, host, slot, &mut choices);
                 continue;
             }

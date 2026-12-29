@@ -536,6 +536,22 @@ impl HistoryBrowser {
                 .max_height(56.0)
                 .show(ui, |ui| ui.label(note));
         }
+        if let Some(parent) = item.parent {
+            let before = &self.index.versions[self.graph.rows[parent].version];
+            for change in version.changed_sidecars(before) {
+                use ndms_history::VersionSidecar;
+                let label = match change {
+                    VersionSidecar::ControllerOverrides if language.uses_japanese() => {
+                        "コントローラーの割当"
+                    }
+                    VersionSidecar::ControllerOverrides => tr("Controller assignments"),
+                    VersionSidecar::MidiMap if language.uses_japanese() => "MIDI マップ",
+                    VersionSidecar::MidiMap => tr("MIDI map"),
+                    _ => continue,
+                };
+                ui.label(secondary(label));
+            }
+        }
         if let Some(parent) = item.parent
             && !self.starred_only
         {

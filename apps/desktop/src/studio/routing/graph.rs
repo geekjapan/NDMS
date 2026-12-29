@@ -10,6 +10,7 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 use super::{Strip, StudioInput};
 use crate::{devices_editor::ModularCardSize, settings::Language, theme};
 
+pub(crate) mod activity;
 mod cv;
 mod layout;
 mod midi;
@@ -40,6 +41,7 @@ pub(in crate::studio) struct Editor {
     layout: Option<Layout>,
     scope: Option<TrackId>,
     projection: Option<(Stamp, Graph)>,
+    approval_revision: u64,
     patch: Option<(Stamp, Port)>,
     cv: cv::Editor,
     cv_scopes: scope::Editor,
@@ -50,8 +52,49 @@ pub(in crate::studio) struct Editor {
     no_match: bool,
     signals: Signals,
     selected_paths: bool,
+    summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
     palette_node: Option<(NodeId, Option<Pos2>)>,
+}
+
+// Nota ModularView.IslandNode counts one source and one output per track.
+fn track_summary(strip: &Strip<'_>, language: Language) -> String {
+    use crate::song::array;
+    let data = strip.data;
+    let instrument = data["type"] == 1;
+    let midi = if instrument {
+        array(&data["midiEffects"]).len()
+    } else {
+        0
+    };
+    let devices = array(&data["devices"]).len();
+    let mods = array(&data["modulators"]).len();
+    let cv = array(&data["cvLinks"]).len();
+    let nodes = 2 + midi + devices + mods;
+    let source = if instrument {
+        super::label(&data["instrument"]["name"]).unwrap_or(match language {
+            Language::English => "Instrument",
+            Language::Japanese => "楽器",
+        })
+    } else {
+        match language {
+            Language::English => "Audio in",
+            Language::Japanese => "オーディオ入力",
+        }
+    };
+    let name = &strip.name;
+    match language {
+        Language::English => {
+            let mod_unit = if mods == 1 { "modulator" } else { "modulators" };
+            let unit = if devices == 1 { "device" } else { "devices" };
+            format!(
+                "{name} · {nodes} nodes · {midi} MIDI FX · {source} → {devices} {unit} → Out · {mods} {mod_unit} · {cv} CV"
+            )
+        }
+        Language::Japanese => format!(
+            "{name} · {nodes} ノード · MIDI FX {midi} · {source} → デバイス {devices} → 出力 · モジュレーター {mods} · CV {cv}"
+        ),
+    }
 }
 
 impl Editor {
@@ -95,6 +138,7 @@ impl Editor {
         if self.view == View::Routes {
             self.toggle(View::Track);
         }
+        self.summaries = false;
         self.signals.cv = true;
         self.selected_paths = false;
         let node = NodeId::Modulator(Some(track), id);
@@ -102,14 +146,14 @@ impl Editor {
         self.front = Some(node);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(in crate::studio) fn layout_changed(&self) -> bool {
         self.layout.as_ref().is_some_and(|layout| layout.changed)
     }
 
     pub(in crate::studio) fn load_layout(&mut self, session: &ProjectSession) {
         self.layout = Some(Layout::load(session.document().root(), || {
-            Graph::read(session, &super::strips(session))
+            Graph::read(session, &super::strips(session), None)
         }));
     }
 
@@ -123,7 +167,7 @@ impl Editor {
         }) {
             layout.save(
                 session.document().root(),
-                &Graph::read(session, &super::strips(session)),
+                &Graph::read(session, &super::strips(session), None),
             )?;
         }
         Ok(())
@@ -134,7 +178,7 @@ impl Editor {
         ui: &mut Ui,
         session: &ProjectSession,
         strips: &[Strip<'_>],
-        (selected, language): (Option<TrackId>, Language),
+        (selected, language, header_target): (Option<TrackId>, Language, Option<(TrackId, Rect)>),
         cards: &mut crate::studio::ModularCards<'_>,
         input: &mut StudioInput,
     ) {
@@ -143,6 +187,7 @@ impl Editor {
         let device_edits = cards.editable;
         let cv_readback = cards.cv_readback;
         let scope = selected.filter(|_| self.view == View::Track);
+        let view_changed = self.scope.is_some() != scope.is_some();
         let scope_changed = self.scope != scope;
         if scope_changed {
             self.scope = scope;
@@ -150,10 +195,13 @@ impl Editor {
             self.cv = cv::Editor::default();
             self.focused = None;
         }
-        let graph_changed = self
-            .projection
-            .as_ref()
-            .is_none_or(|(old, _)| *old != stamp);
+        let approval_revision = devices.plugin_approval_revision();
+        let graph_changed = view_changed
+            || self.approval_revision != approval_revision
+            || self
+                .projection
+                .as_ref()
+                .is_none_or(|(old, _)| *old != stamp);
         if graph_changed {
             if self
                 .projection
@@ -170,7 +218,8 @@ impl Editor {
             }
             self.patch = None;
             self.cv = cv::Editor::default();
-            let graph = Graph::read(session, strips);
+            let graph = Graph::project(session, strips, scope.is_none(), Some(devices));
+            self.approval_revision = approval_revision;
             self.cv_scopes.retain(&graph.nodes);
             self.projection = Some((stamp, graph));
         }
@@ -211,6 +260,20 @@ impl Editor {
             self.focused = Some(id);
         }
         ui.horizontal_wrapped(|ui| {
+            if self.view == View::Global {
+                let caption = match language {
+                    Language::English => "Track summaries",
+                    Language::Japanese => "トラックの要約",
+                };
+                if ui.checkbox(&mut self.summaries, caption).changed() {
+                    self.patch = None;
+                    self.cv = cv::Editor::default();
+                    self.viewport = None;
+                }
+                if self.summaries {
+                    return;
+                }
+            }
             let label = ui.label(find);
             let search = ui
                 .add(egui::TextEdit::singleline(&mut self.search).desired_width(155.0))
@@ -241,6 +304,27 @@ impl Editor {
             }
             self.cv.show_status(ui, language);
         });
+        if self.view == View::Global && self.summaries {
+            egui::ScrollArea::vertical()
+                .id_salt("track-summaries")
+                .show(ui, |ui| {
+                    for strip in strips {
+                        ui.push_id(strip.id, |ui| {
+                            let title = track_summary(strip, language);
+                            if ui
+                                .selectable_label(Some(strip.id) == selected, title)
+                                .clicked()
+                            {
+                                input.select_track = Some(strip.id);
+                            }
+                        });
+                    }
+                });
+            if input.select_track.is_some() {
+                self.show_track_diagram();
+            }
+            return;
+        }
         let focused = self
             .focused
             .filter(|id| graph.nodes.iter().any(|node| node.id == *id));
@@ -265,11 +349,15 @@ impl Editor {
                 .nodes
                 .iter()
                 .map(|node| {
-                    let placement = layout
+                    let mut placement = layout
                         .positions
                         .get(&node.id)
                         .copied()
                         .unwrap_or_else(|| Placement::default_for(node, node.row));
+                    if graph.rack_details.contains_key(&node.id) {
+                        let ports = node.inputs.len().max(node.outputs.len());
+                        placement.size.y = placement.size.y.max(HEADER + 21. * ports as f32 + 32.);
+                    }
                     (node, placement)
                 })
                 .collect()
@@ -339,14 +427,39 @@ impl Editor {
                     port_anchor(node, *rect, port.1, output)
                 };
 
+                let now = ui.input(|i| i.time);
+                if scope.is_none()
+                    && let Some(activity) = cards.activity
+                {
+                    activity.request();
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
                 for wire in &graph.wires {
                     if let (Some(from), Some(to)) =
                         (anchor(wire.from, true), anchor(wire.to, false))
                     {
-                        let color = if wire.editable || wire.from.1 == Jack::Cv {
+                        let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
+                            theme::DANGER
+                        } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain)
+                        {
                             wire.from.1.color()
                         } else {
                             theme::LINE
+                        };
+                        let color = if scope.is_none()
+                            && wire.from.1 != Jack::Cv
+                            && !matches!(wire.from.0, NodeId::MissingMidi(..))
+                        {
+                            color.gamma_multiply(activity::opacity(
+                                cards.activity,
+                                session,
+                                graph,
+                                wire,
+                                positioned[&wire.from.0].0.owner,
+                                now,
+                            ))
+                        } else {
+                            color
                         };
                         let mut width = 2.0;
                         if let NodeId::Modulator(track, id) = wire.from.0
@@ -377,13 +490,27 @@ impl Editor {
                     });
                     let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
                     let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
+                    let title_text = if matches!(node.id, NodeId::MissingMidi(..))
+                        && language == Language::Japanese
+                    {
+                        std::borrow::Cow::Owned(
+                            node.title
+                                .replace("Missing MIDI source", "不明な MIDI 送信元"),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(node.title.as_str())
+                    };
                     let header_response = ui.interact(
                         header,
                         ui.id().with((node.id, "header")),
                         Sense::click_and_drag(),
                     );
                     header_response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &node.title)
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            title_text.as_ref(),
+                        )
                     });
                     let grip_response = ui
                         .interact(grip, ui.id().with((node.id, "resize")), Sense::drag())
@@ -425,10 +552,22 @@ impl Editor {
                     text.text(
                         header.left_center() + egui::vec2(10.0, 0.0),
                         Align2::LEFT_CENTER,
-                        &node.title,
+                        title_text.as_ref(),
                         theme::readable(13.0),
                         theme::INK,
                     );
+                    if let Some(detail) = graph.rack_details.get(&node.id) {
+                        header_response
+                            .clone()
+                            .on_hover_text(format!("{} · {detail}", node.title));
+                        painter.with_clip_rect(rect.shrink(5.)).text(
+                            rect.left_bottom() + egui::vec2(9., -13.),
+                            Align2::LEFT_CENTER,
+                            detail,
+                            theme::readable(11.0),
+                            theme::MUTED,
+                        );
+                    }
                     for step in [5.0, 9.0, 13.0] {
                         painter.line_segment(
                             [
@@ -886,6 +1025,26 @@ impl Editor {
                             );
                         }
                         if !cancelled
+                            && let Some((id, rect)) = header_target
+                            && let (NodeId::Modulator(Some(source), _), Jack::Cv) = from
+                            && id != source
+                            && let Some(strip) = strips.iter().find(|s| s.id == id)
+                        {
+                            let overlay =
+                                ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(rect);
+                            if let Some(start) = anchor(from, true) {
+                                cable(&overlay, start, pointer, Stroke::new(2., Jack::Cv.color()));
+                            }
+                            overlay.rect_stroke(
+                                rect,
+                                2.,
+                                Stroke::new(2., Jack::Cv.color()),
+                                egui::StrokeKind::Inside,
+                            );
+                            if released {
+                                self.cv.drop_track(graph, from, strip);
+                            }
+                        } else if !cancelled
                             && (released || cv_control.is_some())
                             && ui.clip_rect().contains(pointer)
                             && let Some(to) = nodes.iter().rev().find_map(|(node, _)| {
@@ -937,6 +1096,27 @@ impl Editor {
                 origin
             });
         self.viewport = Some((stamp, self.view, scope, viewport.inner_rect, viewport.inner));
+        if device_edits
+            && let Some(track) = scope
+            && let Some(insert) =
+                egui::DragAndDrop::payload::<crate::browser::ModularInsert>(ui.ctx())
+            && insert.stamp == stamp
+            && insert.track == track
+            && ui.rect_contains_pointer(viewport.inner_rect)
+        {
+            ui.painter().rect_stroke(
+                viewport.inner_rect,
+                3.,
+                Stroke::new(2., theme::SOLO),
+                egui::StrokeKind::Inside,
+            );
+            if ui.input(|i| i.focused && i.pointer.primary_released()) {
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                input
+                    .window_actions
+                    .push(crate::Action::AddBrowserModulator(*insert));
+            }
+        }
         if let Some((id, position)) = palette_node
             && let Some((_, current)) = nodes.iter().find(|(node, _)| node.id == id)
         {
@@ -976,15 +1156,16 @@ impl Editor {
         stamp: Stamp,
         cv: Option<crate::playback::cv_monitors::CvReadback<'_>>,
         language: Language,
+        keys: &mut super::detached_keys::ModularKeys<'_>,
     ) -> bool {
         if let Some((current, graph)) = &self.projection
             && *current == stamp
             && let Some(layout) = &mut self.layout
         {
             self.cv_scopes.set_stream(cv);
-            let palette = self
-                .cv_scopes
-                .show_windows(ctx, graph, cv, language, stamp.generation);
+            let palette =
+                self.cv_scopes
+                    .show_windows(ctx, graph, cv, language, stamp.generation, keys);
             if !self.cv_scopes.changed_configs.is_empty() {
                 layout
                     .scope_configs

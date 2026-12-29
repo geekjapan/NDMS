@@ -11,6 +11,7 @@ use crate::{
     BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
 };
 
+pub(crate) mod auto_shift;
 pub(crate) mod clipboard;
 pub(crate) mod eq;
 mod instrument;
@@ -131,24 +132,26 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             )?;
         }
         RemoveDevice { device } => {
-            let position = position(edit, *device)?;
-            if position.kind == DeviceKind::Instrument {
-                require_unused_sidechain_part(&edit.manifest, position.track)?;
-            }
-            let count = edit.ids.0[position.track].devices(position.kind).len();
-            let mapping = (0..count)
-                .map(|old| (old != position.index).then(|| old - usize::from(old > position.index)))
-                .collect::<Vec<_>>();
-            remap(edit, position.track, position.kind, &mapping)?;
-            let node = &mut edit.manifest["tracks"][position.track];
-            if position.kind == DeviceKind::Instrument {
-                object(node, "track")?.insert("instrument".into(), json!({"kind":-2}));
-                edit.ids.0[position.track].instrument = None;
+            let location = Location::resolve(&edit.ids, *device)?;
+            let owner = location.owner();
+            let kind = location.kind();
+            let index = location.index();
+            if let Location::Track(pos) = location
+                && kind == DeviceKind::Instrument
+            {
+                require_unused_sidechain_part(&edit.manifest, pos.track)?;
+                remap(edit, pos.track, kind, &[None])?;
+                object(bus_mut(&mut edit.manifest, owner), "track")?
+                    .insert("instrument".into(), json!({"kind":-2}));
+                edit.ids.0[pos.track].instrument = None;
             } else {
-                list(node, field(position.kind))?.remove(position.index);
-                edit.ids.0[position.track]
-                    .device_chain_mut(position.kind)
-                    .remove(position.index);
+                let count = transfer::effect_ids(edit, owner, kind).len();
+                let mapping = (0..count)
+                    .map(|old| (old != index).then(|| old - usize::from(old > index)))
+                    .collect::<Vec<_>>();
+                remap_bus(edit, owner, kind, &mapping)?;
+                list(bus_mut(&mut edit.manifest, owner), field(kind))?.remove(index);
+                transfer::effect_ids(edit, owner, kind).remove(index);
             }
         }
         ApplyDevicePreset { target, patch, tag } => {
@@ -207,30 +210,28 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             index,
             value,
         } => {
-            let position = position(edit, *device)?;
-            set_parameter(edit, position, *index, *value)?;
+            let location = Location::resolve(&edit.ids, *device)?;
+            set_parameter(edit, location, *index, *value)?;
         }
         EditAuroraWavetable {
             device,
             osc,
             edit: change,
         } => {
-            use ndms_instruments::aurora_authoring::{KIND, edit_wavetable};
+            use ndms_instruments::aurora_authoring::{KIND, store_track_state};
 
             let pos = position(edit, *device)?;
             if pos.kind != DeviceKind::Instrument || code(get(edit, pos), pos.kind)? != KIND {
                 return Err(SessionError::InvalidEdit("device is not Aurora"));
             }
             let original = read_native_state(edit, pos)?.unwrap_or_default();
-            let instrument = get_mut(edit, pos)?;
-            if let Some(bytes) = edit_wavetable(&original, instrument, *osc, change)?
-                && bytes != original
-            {
-                ndms_instruments::parameter_values(KIND, Some(&bytes))?;
-                let (document, reference) = edit.document.with_plugin_state(&bytes)?;
-                edit.document = std::borrow::Cow::Owned(document);
-                get_mut(edit, pos)?["state"] = json!(reference);
-            }
+            let instrument = &mut edit.manifest["tracks"][pos.track]["instrument"];
+            store_track_state(
+                edit.document.to_mut(),
+                instrument,
+                &original,
+                Some((*osc, change)),
+            )?;
         }
         SetEqBandLabel {
             device,
@@ -238,7 +239,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             expected,
             label,
         } => {
-            let position = position(edit, *device)?;
+            let position = Location::resolve(&edit.ids, *device)?;
             eq::set_text(edit, position, *band, Some(expected), Some(label), None)?;
         }
         SetEqBandText {
@@ -247,7 +248,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             label,
             note,
         } => {
-            let position = position(edit, *device)?;
+            let position = Location::resolve(&edit.ids, *device)?;
             eq::set_text(
                 edit,
                 position,
@@ -258,12 +259,15 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             )?;
         }
         SetDeviceBypass { device, bypassed } => {
-            let position = position(edit, *device)?;
-            if position.kind == DeviceKind::Instrument && *bypassed {
-                require_unused_sidechain_part(&edit.manifest, position.track)?;
+            let location = Location::resolve(&edit.ids, *device)?;
+            if let Location::Track(pos) = location
+                && pos.kind == DeviceKind::Instrument
+                && *bypassed
+            {
+                require_unused_sidechain_part(&edit.manifest, pos.track)?;
             }
-            let node = get_mut(edit, position)?;
-            let validate = position.kind == DeviceKind::Instrument
+            let node = location.get_mut(edit)?;
+            let validate = location.kind() == DeviceKind::Instrument
                 && node["kind"].as_i64() == Some(11)
                 && node["sidechainSource"].as_u64().is_some()
                 && node["bypassed"].as_bool().unwrap_or(false) != *bypassed;
@@ -282,23 +286,29 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             tap_pre,
             gain_db,
         } => {
-            let track = edit.track_index(*track)?;
-            let (kind, index) = device_index.map_or((DeviceKind::Instrument, 0), |index| {
-                (DeviceKind::Audio, index)
-            });
-            if edit.ids.0[track].devices(kind).get(index).is_none() {
-                return Err(SessionError::InvalidEdit("unknown sidechain device"));
-            }
-            let position = DevicePosition { track, index, kind };
             let source = source.map(|id| edit.track_index(id)).transpose()?;
-            if kind == DeviceKind::Audio {
-                set_device_sidechain(edit, position, source, *part, *tap_pre, *gain_db)?;
+            if let Some(index) = *device_index {
+                let location = if *track == TrackId::MASTER {
+                    Location::Master(index)
+                } else {
+                    Location::Track(DevicePosition {
+                        track: edit.track_index(*track)?,
+                        index,
+                        kind: DeviceKind::Audio,
+                    })
+                };
+                set_device_sidechain(edit, location, source, *part, *tap_pre, *gain_db)?;
             } else {
                 if tap_pre.is_some() || gain_db.is_some() {
                     return Err(SessionError::InvalidEdit(
                         "instrument sidechain does not support tap or gain edits",
                     ));
                 }
+                let position = DevicePosition {
+                    track: edit.track_index(*track)?,
+                    index: 0,
+                    kind: DeviceKind::Instrument,
+                };
                 set_instrument_sidechain(edit, position, source, *part)?;
             }
         }
@@ -311,8 +321,24 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let source = source.map(|id| edit.track_index(id)).transpose()?;
             set_instrument_sidechain(edit, position, source, *part)?;
         }
+        SetHostedSidechainLevels {
+            device,
+            gain_db,
+            mix,
+        } => {
+            let target = position(edit, *device)?;
+            if target.kind != DeviceKind::Audio || !hosted_sidechain(get(edit, target)) {
+                return Err(SessionError::InvalidEdit("expected a hosted audio effect"));
+            }
+            if !gain_db.is_finite() || !mix.is_finite() {
+                return Err(SessionError::InvalidEdit("sidechain levels must be finite"));
+            }
+            let effect = get_mut(edit, target)?;
+            set_number(effect, "sidechainGain", gain_db.clamp(-24., 24.), 0.)?;
+            set_number(effect, "sidechainMix", mix.clamp(0., 1.), 1.)?;
+        }
         SetDeviceSidechain { device, source } => {
-            let position = position(edit, *device)?;
+            let position = Location::resolve(&edit.ids, *device)?;
             let source = source.map(|id| edit.track_index(id)).transpose()?;
             set_device_sidechain(edit, position, source, None, None, None)?;
         }
@@ -334,7 +360,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let instrument = native_sampler(edit, pos)?;
             if instrument["sampler"]["sample"].as_str() != Some(sample) {
                 edit.document.resolve_sample(sample)?;
-                let mut state = read_native_state_with_limit(&edit.document, instrument, 4096)?;
+                let mut state = read_sampler_state(edit, instrument)?;
                 if let Some(bytes) = state.as_mut().filter(|bytes| !bytes.is_empty())
                     && crate::prepared_sample::edit_sampler_program(bytes, false).0
                 {
@@ -354,7 +380,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         SetSamplerProgram { device, program } => {
             let pos = position(edit, *device)?;
             let instrument = native_sampler(edit, pos)?;
-            let state = read_native_state_with_limit(&edit.document, instrument, 4096)?;
+            let state = read_sampler_state(edit, instrument)?;
             let sampler = &instrument["sampler"];
             if ndms_instruments::sampler_editor_program(sampler, state.as_deref())? != *program {
                 let bytes =
@@ -376,6 +402,13 @@ fn native_sampler<'a>(
         return Err(SessionError::InvalidEdit("edit requires a native Sampler"));
     }
     Ok(instrument)
+}
+
+fn read_sampler_state(
+    edit: &Candidate<'_>,
+    instrument: &Value,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    read_native_state_with_limit(&edit.document, instrument, 4096)
 }
 
 fn store_sampler_state(
@@ -427,6 +460,80 @@ fn set_sample_root(
     }
     object(sampler, "sampler")?.insert("rootNote".into(), json!(root));
     Ok(())
+}
+
+/// Master inserts have stable identities but no row in the track array.
+#[derive(Clone, Copy)]
+pub(crate) enum Location {
+    Track(DevicePosition),
+    Master(usize),
+}
+
+impl From<DevicePosition> for Location {
+    fn from(position: DevicePosition) -> Self {
+        Self::Track(position)
+    }
+}
+
+impl Location {
+    pub(crate) fn node(self, manifest: &Value) -> &Value {
+        match self {
+            Self::Master(index) => &manifest["master"]["devices"][index],
+            Self::Track(pos) => node(manifest, pos),
+        }
+    }
+
+    pub(crate) fn resolve(
+        ids: &crate::identity::Identities,
+        device: DeviceId,
+    ) -> Result<Self, SessionError> {
+        ids.device_position(device)
+            .map(Self::Track)
+            .or_else(|| ids.master_audio_device_index(device).map(Self::Master))
+            .ok_or(SessionError::UnknownDevice(device))
+    }
+
+    pub(crate) fn track(self) -> Result<DevicePosition, SessionError> {
+        match self {
+            Self::Track(pos) => Ok(pos),
+            Self::Master(_) => Err(SessionError::InvalidEdit(
+                "operation requires a project track",
+            )),
+        }
+    }
+
+    pub(crate) fn owner(self) -> LinkOwner {
+        match self {
+            Self::Master(_) => LinkOwner::Master,
+            Self::Track(pos) => LinkOwner::Track(pos.track),
+        }
+    }
+
+    pub(crate) fn kind(self) -> DeviceKind {
+        match self {
+            Self::Master(_) => DeviceKind::Audio,
+            Self::Track(pos) => pos.kind,
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Master(index) => index,
+            Self::Track(pos) => pos.index,
+        }
+    }
+
+    pub(crate) fn get_mut<'a>(
+        self,
+        edit: &'a mut Candidate<'_>,
+    ) -> Result<&'a mut Value, SessionError> {
+        match self {
+            Self::Master(index) => list(&mut edit.manifest["master"], "devices")?
+                .get_mut(index)
+                .ok_or(SessionError::MalformedField("devices")),
+            Self::Track(pos) => get_mut(edit, pos),
+        }
+    }
 }
 
 pub(crate) fn position(
@@ -543,7 +650,19 @@ fn replace_builtin_instrument(
         return Err(SessionError::InvalidEdit("instrument kind is unavailable"));
     }
     let track = edit.track_index(track)?;
-    validate_builtin_instrument_replacement(edit, track)?;
+    let node = &edit.manifest["tracks"][track];
+    if let Some(plugin) = crate::hosted::id(&node["instrument"])? {
+        if node["type"] != 1
+            || !node["frozenState"].is_null() && node["frozenState"] != ""
+            || !crate::hosted::supports(&node["instrument"], DeviceKind::Instrument, plugin)
+        {
+            return Err(SessionError::InvalidEdit(
+                "cannot replace hosted instrument",
+            ));
+        }
+    } else {
+        validate_builtin_instrument_replacement(edit, track)?;
+    }
     if !edit.document.midi_map_rows().is_empty() {
         edit.sync_track_sidecars()?;
         crate::rack_transactions::midi_learn::remap_devices(
@@ -795,7 +914,11 @@ impl DeviceKind {
                 }
                 // shortcut: larger native states have no script snapshot until parameter-only decoding is available.
                 let state = read_native_state_with_limit(document, node, 256 * 1024).ok()?;
-                ndms_instruments::parameter_values(kind, state.as_deref()).ok()?
+                if kind == 10 {
+                    ndms_instruments::grain_controls(&node["sampler"], state.as_deref()).ok()?
+                } else {
+                    ndms_instruments::parameter_values(kind, state.as_deref()).ok()?
+                }
             }
         };
         Some(values.into_iter().map(f64::from).collect())
@@ -889,6 +1012,9 @@ pub(crate) fn parameter_range_for_code(
     let (min, max) = match kind {
         DeviceKind::Audio => {
             let kind = u32::try_from(code).map_err(|_| missing())?;
+            if ndms_effects::CvOutput::from_parameter(kind, index).is_some() {
+                return Err(SessionError::InvalidEdit("CV output is read-only"));
+            }
             let parameter = ndms_effects::builtin_parameters(kind)
                 .and_then(|params| params.get(index))
                 .ok_or_else(missing)?;
@@ -914,42 +1040,66 @@ pub(crate) fn parameter_range_for_code(
     Ok((f64::from(min), f64::from(max)))
 }
 
+pub(crate) fn parameter_before_recording(
+    edit: &Candidate<'_>,
+    location: Location,
+    index: usize,
+) -> Result<f64, SessionError> {
+    let node = location.node(&edit.manifest);
+    let kind = location.kind();
+    let value = if kind == DeviceKind::Instrument && code(node, kind)? == 1 {
+        let state = read_sampler_state(edit, node)?;
+        if let Some(bytes) = state.as_deref().filter(|s| !s.is_empty()) {
+            // A playback fallback is not an authored starting point for a recorded gesture.
+            ndms_instruments::SamplerProgram::validate_state(bytes)?;
+        }
+        ndms_instruments::sampler_controls(&node["sampler"], state.as_deref())?
+            .get(index)
+            .copied()
+            .map(f64::from)
+    } else {
+        kind.builtin_parameter_values(&edit.document, node)
+            .and_then(|values| values.get(index).copied())
+    };
+    value.ok_or(SessionError::InvalidEdit(
+        "original device parameter value is unavailable",
+    ))
+}
+
 fn set_parameter(
     edit: &mut Candidate<'_>,
-    pos: DevicePosition,
+    location: impl Into<Location>,
     index: usize,
     value: f64,
 ) -> Result<(), SessionError> {
-    use ndms_racks::links::{CvTarget, LinkOwner};
+    use ndms_racks::links::CvTarget;
 
-    if !write_parameter(edit, pos, index, value)? {
+    let location = location.into();
+    let kind = location.kind();
+    if !write_parameter(edit, location, index, value)? {
         return Ok(());
     }
-    let target = match pos.kind {
+    let target = match kind {
         DeviceKind::Instrument => CvTarget::Instrument,
-        DeviceKind::Audio => CvTarget::Audio(pos.index),
-        DeviceKind::Midi => CvTarget::Midi(pos.index),
+        DeviceKind::Audio => CvTarget::Audio(location.index()),
+        DeviceKind::Midi => CvTarget::Midi(location.index()),
     };
-    target.set_base(
-        &mut edit.manifest,
-        LinkOwner::Track(pos.track),
-        index,
-        value as f32,
-    );
+    target.set_base(&mut edit.manifest, location.owner(), index, value as f32);
     Ok(())
 }
 
 fn write_parameter(
     edit: &mut Candidate<'_>,
-    pos: DevicePosition,
+    location: Location,
     index: usize,
     value: f64,
 ) -> Result<bool, SessionError> {
-    let node = get(edit, pos);
-    let code = code(node, pos.kind)?;
-    let (min, max) = parameter_range(node, pos.kind, index)?;
+    let node = location.node(&edit.manifest);
+    let kind = location.kind();
+    let code = code(node, kind)?;
+    let (min, max) = parameter_range(node, kind, index)?;
     validate_number(value, min, max, "device parameter is outside its range")?;
-    if pos.kind == DeviceKind::Audio
+    if kind == DeviceKind::Audio
         && code == 19
         && node["sidechainPart"].as_u64().is_some()
         && !DeviceKind::builtin_sidechain_part(code, |control| {
@@ -964,11 +1114,31 @@ fn write_parameter(
             "MIDI sidechain keys require a whole track",
         ));
     }
+    if kind == DeviceKind::Audio {
+        return write_audio_parameter(location.get_mut(edit)?, code, index, value);
+    }
+    let pos = location.track()?;
     if pos.kind == DeviceKind::Instrument && code != 1 {
+        // A direct edit can move a macro target without moving the knob.
+        if code == 12
+            && let Some(request) = rhythm::macro_edit(index, value as f32)
+        {
+            let before = node["state"].clone();
+            rhythm::apply(edit, edit.ids.0[pos.track].id, &request)?;
+            return Ok(get(edit, pos)["state"] != before);
+        }
         let old_state = read_native_state(edit, pos)?;
-        let values = ndms_instruments::parameter_values(code, old_state.as_deref())?;
+        let values = if code == 10 {
+            ndms_instruments::grain_controls(&node["sampler"], old_state.as_deref())?
+        } else {
+            ndms_instruments::parameter_values(code, old_state.as_deref())?
+        };
         if values[index] == value as f32 {
             return Ok(false);
+        }
+        if code == 10 && node["sampler"]["params"].get(index).is_some() {
+            get_mut(edit, pos)?["sampler"]["params"][index] = json!(value);
+            return Ok(true);
         }
         let bytes = ndms_instruments::with_parameter_value(
             code,
@@ -988,28 +1158,33 @@ fn write_parameter(
         object(get_mut(edit, pos)?, "MIDI effect")?.insert("params".into(), json!(params));
         return Ok(true);
     }
-    if pos.kind == DeviceKind::Instrument {
-        if let Some(state) = read_native_state_with_limit(&edit.document, node, 4096)?
-            && !state.is_empty()
-        {
-            let sampler = &node["sampler"];
-            let controls = ndms_instruments::sampler_controls(sampler, Some(&state))?;
-            if controls[index] == value as f32 {
-                return Ok(false);
-            }
-            let bytes =
-                ndms_instruments::sampler_control_state(sampler, &state, index, value as f32)?;
-            store_sampler_state(edit, pos, &bytes)?;
-            return Ok(true);
+    if let Some(state) = read_sampler_state(edit, node)?
+        && !state.is_empty()
+    {
+        let sampler = &node["sampler"];
+        let controls = ndms_instruments::sampler_controls(sampler, Some(&state))?;
+        if controls[index] == value as f32 {
+            return Ok(false);
         }
-        return set_sampler_parameter(edit, pos, index, value);
+        let bytes = ndms_instruments::sampler_control_state(sampler, &state, index, value as f32)?;
+        store_sampler_state(edit, pos, &bytes)?;
+        return Ok(true);
     }
+    set_sampler_parameter(edit, pos, index, value)
+}
+
+fn write_audio_parameter(
+    node: &mut Value,
+    code: i32,
+    index: usize,
+    value: f64,
+) -> Result<bool, SessionError> {
     let params = &node["params"];
     let current = params.as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut defaults = defaults(pos.kind, code).ok_or(SessionError::InvalidEdit(
+    let mut defaults = defaults(DeviceKind::Audio, code).ok_or(SessionError::InvalidEdit(
         "device parameters are unavailable",
     ))?;
-    if pos.kind == DeviceKind::Audio && code == 16 && current.len() <= 10 && defaults.len() > 10 {
+    if code == 16 && current.len() <= 10 && defaults.len() > 10 {
         defaults[10] = 0.;
     }
     let current_value = current
@@ -1019,7 +1194,6 @@ fn write_parameter(
     if current_value == value {
         return Ok(false);
     }
-    let node = get_mut(edit, pos)?;
     let params = list(node, "params")?;
     for &default in &defaults[params.len().min(index + 1)..index + 1] {
         params.push(json!(default));
@@ -1088,7 +1262,7 @@ pub(crate) fn remap(
     remap_bus(edit, LinkOwner::Track(track), kind, mapping)
 }
 
-fn bus_mut(manifest: &mut Value, owner: LinkOwner) -> &mut Value {
+pub(crate) fn bus_mut(manifest: &mut Value, owner: LinkOwner) -> &mut Value {
     match owner {
         LinkOwner::Master => &mut manifest["master"],
         LinkOwner::Track(index) => &mut manifest["tracks"][index],
@@ -1150,35 +1324,53 @@ fn remap_bus(
     Ok(())
 }
 
+pub(super) fn hosted_sidechain(effect: &Value) -> bool {
+    use ndms_plugins::PluginId;
+    effect["builtinKind"] == -1
+        && matches!(
+            crate::hosted::id(effect),
+            Ok(Some(PluginId::Vst2(_) | PluginId::Vst3(_)))
+        )
+}
+
 fn set_device_sidechain(
     edit: &mut Candidate<'_>,
-    position: DevicePosition,
+    location: Location,
     source: Option<usize>,
     part: Option<u8>,
     tap_pre: Option<bool>,
     gain_db: Option<f64>,
 ) -> Result<(), SessionError> {
-    if source == Some(position.track) || position.kind != DeviceKind::Audio {
+    if source.map(LinkOwner::Track) == Some(location.owner())
+        || location.kind() != DeviceKind::Audio
+    {
         return Err(SessionError::InvalidEdit(
             "sidechain needs a different track and an audio effect",
         ));
     }
-    let effect = get(edit, position);
+    let effect = location.node(&edit.manifest);
+    if !effect.is_object() {
+        return Err(SessionError::InvalidEdit("unknown sidechain device"));
+    }
     let kind = code(effect, DeviceKind::Audio).ok();
-    if !effect["pluginId"].is_null()
-        || ((source.is_some() || tap_pre.is_some() || gain_db.is_some())
-            && !kind.is_some_and(DeviceKind::builtin_sidechain))
+    let hosted = hosted_sidechain(effect);
+    if !hosted
+        && (!effect["pluginId"].is_null()
+            || ((source.is_some() || tap_pre.is_some() || gain_db.is_some())
+                && !kind.is_some_and(DeviceKind::builtin_sidechain)))
     {
         return Err(SessionError::InvalidEdit(
             "effect does not support an editable sidechain",
         ));
     }
     if let Some(part) = part {
-        if !kind.is_some_and(|kind| {
-            DeviceKind::builtin_sidechain_part(kind, |index| {
-                effect["params"][index].as_f64().map(|value| value as f32)
+        if !hosted
+            && !kind.is_some_and(|kind| {
+                DeviceKind::builtin_sidechain_part(kind, |index| {
+                    effect["params"][index].as_f64().map(|value| value as f32)
+                })
             })
-        }) {
+        {
             return Err(SessionError::InvalidEdit(
                 "MIDI sidechain keys require a whole track",
             ));
@@ -1193,7 +1385,7 @@ fn set_device_sidechain(
     let next_part = part.map_or(-1, i64::from);
     let route_changed = effect["sidechainSource"].as_i64().unwrap_or(-1) != next_source
         || effect["sidechainPart"].as_i64().unwrap_or(-1) != next_part;
-    let effect = get_mut(edit, position)?;
+    let effect = location.get_mut(edit)?;
     if route_changed {
         let effect = object(effect, "device")?;
         effect.insert("sidechainSource".into(), json!(next_source));

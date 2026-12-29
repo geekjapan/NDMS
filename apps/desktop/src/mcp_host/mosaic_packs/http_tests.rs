@@ -88,3 +88,14 @@ fn scan_sample_packs_http_requires_two_grants_and_owner_approval() {
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &manifest);
 }
+
+impl Desktop {
+    pub(crate) fn share_script_pack_folders(&mut self, root: &std::path::Path) {
+        let mosaic = &mut self.mcp.host.mosaic;
+        mosaic.samples = Some(Arc::new(Directory::open(&root.join("Samples")).unwrap()));
+        mosaic.presets = Some(Arc::new(
+            Directory::open(&root.join("Mosaic Packs")).unwrap(),
+        ));
+        mosaic.share = true;
+    }
+}

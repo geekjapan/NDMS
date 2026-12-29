@@ -13,7 +13,7 @@ use std::sync::{
 
 use ndms_effects::{CpuReadback, CpuTimer, DeviceTelemetryPolicy, Frame};
 
-use crate::{PENDULUM_SCOPE_VALUES, VoiceEngine};
+use crate::{LfoPlayback, PENDULUM_SCOPE_VALUES, VoiceEngine};
 
 const SCALAR_SCOPE_VALUES: usize = 9;
 const TWIN_SCOPE_VALUES: usize = 38;
@@ -24,22 +24,16 @@ const MOSAIC_PEAK: usize = 6;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
+    Physical([f32; 22]),
     Mosaic,
     Pendulum,
     Sampler([f32; 10]),
     EnvelopePair([f32; 4]),
     Bass([f32; 6]),
+    Operator(f64),
     Twin([f32; TWIN_SCOPE_VALUES]),
-    Consort {
-        values: [f32; 29],
-        rate: f64,
-    },
-    Pentad {
-        polyphony: usize,
-        mix_peak: f32,
-        oversampling: usize,
-        rate: f64,
-    },
+    Consort { values: [f32; 29], rate: f64 },
+    Pentad { values: [f32; 28], rate: f64 },
     Rhythm([f32; RHYTHM_SCOPE_VALUES]),
     Aurora([f32; AURORA_SCOPE_VALUES]),
     Keys([f32; SCALAR_SCOPE_VALUES]),
@@ -55,8 +49,14 @@ impl SynthScope {
         [left, right]: Frame,
     ) {
         let mut consort;
-        let synth;
+        let mut pentad;
         let samples: &[f32] = match self {
+            Self::Operator(_) => {
+                if let Some(readback) = &state.operator {
+                    device.publish_operator_scope(readback);
+                }
+                return;
+            }
             Self::Twin(values) => {
                 let peak = left.max(right);
                 for (i, (slot, value)) in state.values.iter().zip(values).enumerate() {
@@ -73,6 +73,7 @@ impl SynthScope {
                 }
                 return;
             }
+            Self::Physical(values) => values,
             Self::Mosaic => {
                 if let Some(snapshot) = &state.snapshot {
                     let mut values = [0.0; MOSAIC_SCOPE_VALUES];
@@ -92,25 +93,16 @@ impl SynthScope {
                 consort[1..4].copy_from_slice(&[active, left, right]);
                 &consort
             }
-            Self::Pentad {
-                polyphony,
-                mix_peak,
-                oversampling,
-                rate,
-            } => {
-                synth = [
-                    *polyphony as f32,
-                    active,
-                    left,
-                    right,
-                    *mix_peak,
-                    0.0,
-                    *oversampling as f32,
-                    *rate as f32,
-                ];
-                &synth
+            Self::Pentad { values, .. } => {
+                pentad = *values;
+                pentad[1] = active;
+                &pentad
             }
             Self::Sampler(values) => {
+                if let Some(lfo) = &state.sampler_lfo {
+                    let live = device.lfo_playback(0, 0).unwrap_or_default();
+                    lfo.publish(&[live.phase, live.value, live.next], 0.0);
+                }
                 for (index, (&value, slot)) in values.iter().zip(&state.values).enumerate() {
                     if index == 6 {
                         slot.fetch_max(left.max(right).to_bits(), Relaxed);
@@ -126,13 +118,23 @@ impl SynthScope {
             Self::EnvelopePair(values) => values,
             Self::Bass(values) => values,
         };
+        if let Some(snapshot) = &state.snapshot {
+            snapshot.publish(samples, 0.);
+            return;
+        }
         for (slot, value) in state.values.iter().zip(samples) {
             slot.store(value.to_bits(), Relaxed);
         }
     }
 }
 
+enum SnapshotFormat {
+    Direct,
+    Physical,
+}
+
 struct SnapshotScope {
+    format: SnapshotFormat,
     revision: AtomicU32,
     peak: AtomicU32,
     values: Box<[AtomicU32]>,
@@ -142,6 +144,7 @@ struct SnapshotScope {
 impl SnapshotScope {
     fn new(length: usize, peak_index: Option<usize>) -> Self {
         Self {
+            format: SnapshotFormat::Direct,
             revision: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             values: (0..length).map(|_| AtomicU32::new(0)).collect(),
@@ -161,6 +164,19 @@ impl SnapshotScope {
     }
 
     fn read(&self, output: &mut [f32]) -> usize {
+        match self.format {
+            SnapshotFormat::Direct => self.read_values(output),
+            SnapshotFormat::Physical => {
+                let mut values = [0.; 22];
+                if self.read_values(&mut values) != values.len() {
+                    return 0;
+                }
+                crate::physical::read_scope(values, output)
+            }
+        }
+    }
+
+    fn read_values(&self, output: &mut [f32]) -> usize {
         let count = output.len().min(self.values.len());
         for _ in 0..3 {
             let before = self.revision.load(SeqCst);
@@ -183,11 +199,13 @@ impl SnapshotScope {
 }
 
 struct ScopeState {
+    kind: Option<i32>,
+    operator: Option<Box<crate::operator::Readback>>,
     cpu: Option<(usize, CpuReadback)>,
     length: usize,
     values: [AtomicU32; TWIN_SCOPE_VALUES],
     snapshot: Option<SnapshotScope>,
-    sampler: bool,
+    sampler_lfo: Option<SnapshotScope>,
 }
 
 /// Shared readback for a native synth's scope.
@@ -195,6 +213,25 @@ struct ScopeState {
 pub struct InstrumentScope(Arc<ScopeState>);
 
 impl InstrumentScope {
+    /// Registered kind of the instrument publishing here. Several kinds share a scope length.
+    pub fn kind(&self) -> Option<i32> {
+        self.0.kind
+    }
+
+    /// The Sampler's phase and held value belong to the same voice and block.
+    /// Reading them separately keeps the ten-value scope and its peak latch intact.
+    pub fn sampler_lfo(&self) -> Option<LfoPlayback> {
+        let mut values = [0.; 3];
+        let count = self.0.sampler_lfo.as_ref()?.read(&mut values);
+        let [phase, value, hold] = values;
+        (count == 3).then_some(LfoPlayback {
+            phase,
+            value,
+            previous: hold,
+            next: hold,
+        })
+    }
+
     pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
         if let Some((_, cpu)) = &self.0.cpu {
             cpu.bind(policy);
@@ -202,6 +239,9 @@ impl InstrumentScope {
     }
 
     pub fn read(&self, output: &mut [f32]) -> usize {
+        if let Some(readback) = &self.0.operator {
+            return readback.read(output);
+        }
         if let Some(snapshot) = &self.0.snapshot {
             return snapshot.read(output);
         }
@@ -209,7 +249,7 @@ impl InstrumentScope {
         for (out, value) in output[..count].iter_mut().zip(&self.0.values) {
             *out = f32::from_bits(value.load(Relaxed));
         }
-        if self.0.sampler && count > 6 {
+        if self.0.sampler_lfo.is_some() && count > 6 {
             output[6] = f32::from_bits(self.0.values[6].swap(0, Relaxed));
         }
         if let Some((index, cpu)) = &self.0.cpu
@@ -228,10 +268,11 @@ pub(crate) struct ScopeTiming {
 }
 
 impl ScopeTiming {
-    pub(crate) fn new(scope: SynthScope, device: &dyn VoiceEngine) -> Self {
+    pub(crate) fn new(kind: Option<i32>, scope: SynthScope, device: &dyn VoiceEngine) -> Self {
         let (length, cpu) = match scope {
             SynthScope::Consort { rate, values } => (values.len(), Some((4, rate))),
-            SynthScope::Pentad { rate, .. } => (8, Some((5, rate))),
+            SynthScope::Physical(values) => (values.len(), None),
+            SynthScope::Pentad { rate, values } => (values.len(), Some((5, rate))),
             SynthScope::Keys(_) | SynthScope::Flux(_) => (SCALAR_SCOPE_VALUES, None),
             SynthScope::Rhythm(_) => (RHYTHM_SCOPE_VALUES, None),
             SynthScope::Aurora(_) => (AURORA_SCOPE_VALUES, None),
@@ -240,18 +281,29 @@ impl ScopeTiming {
             SynthScope::Sampler(values) => (values.len(), None),
             SynthScope::EnvelopePair(values) => (values.len(), None),
             SynthScope::Bass(values) => (values.len(), None),
+            SynthScope::Operator(_) => (0, None),
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };
         let readback = InstrumentScope(Arc::new(ScopeState {
+            kind,
+            operator: match scope {
+                SynthScope::Operator(rate) => Some(Box::new(crate::operator::Readback::new(rate))),
+                _ => None,
+            },
             cpu: cpu.map(|(index, _)| (index, CpuReadback::default())),
             length,
             values: std::array::from_fn(|_| AtomicU32::new(0)),
             snapshot: match scope {
+                SynthScope::Physical(_) => Some(SnapshotScope {
+                    format: SnapshotFormat::Physical,
+                    ..SnapshotScope::new(length, None)
+                }),
                 SynthScope::Mosaic => Some(SnapshotScope::new(length, Some(MOSAIC_PEAK))),
                 SynthScope::Pendulum => Some(SnapshotScope::new(length, None)),
                 _ => None,
             },
-            sampler: matches!(scope, SynthScope::Sampler(_)),
+            sampler_lfo: matches!(scope, SynthScope::Sampler(_))
+                .then(|| SnapshotScope::new(3, None)),
         }));
         scope.publish(&readback.0, device, 0.0, [0.0; 2]);
         Self {
@@ -280,11 +332,13 @@ impl ScopeTiming {
             } else {
                 0.0
             };
-            let peaks = if self.timer.is_some()
-                || matches!(
-                    scope,
-                    SynthScope::Mosaic | SynthScope::Twin(_) | SynthScope::Sampler(_)
-                ) {
+            let peaks = if matches!(
+                scope,
+                SynthScope::Consort { .. }
+                    | SynthScope::Mosaic
+                    | SynthScope::Twin(_)
+                    | SynthScope::Sampler(_)
+            ) {
                 output.iter().fold([0.0_f32; 2], |[left, right], frame| {
                     [left.max(frame[0].abs()), right.max(frame[1].abs())]
                 })
@@ -303,7 +357,7 @@ impl ScopeTiming {
             if let Some(snapshot) = &self.readback.0.snapshot {
                 snapshot.peak.store(0, Relaxed);
             }
-            if self.readback.0.sampler {
+            if self.readback.0.sampler_lfo.is_some() {
                 self.readback.0.values[6].store(0, Relaxed);
             }
             scope.publish(&self.readback.0, device, 0.0, [0.0; 2]);
@@ -335,7 +389,7 @@ mod tests {
             let mut scope = [f32::NAN; 20];
 
             synth.process(black_box(&mut audio), &[]);
-            assert_eq!(readback.read(&mut scope), if kind == 15 { 20 } else { 8 });
+            assert_eq!(readback.read(&mut scope), scope.len());
             assert_eq!(scope[cpu_slot], 0.0);
             assert_eq!(scope[cpu_slot + 2], 48_000.0);
             synth.process(black_box(&mut audio), &[]);

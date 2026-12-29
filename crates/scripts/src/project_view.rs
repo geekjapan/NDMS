@@ -45,6 +45,9 @@ pub(crate) struct ProjectView {
     pub(crate) shared_versions: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) can_annotate_versions: bool,
+    /// Only generated patch actions need native rejection lines mapped back to boxes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) patch_diagnostics: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) can_copy_versions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +68,8 @@ pub(crate) struct ProjectView {
     pub(crate) theme_actions: Option<crate::theme::ActionOffer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) host_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) host_replies: Vec<crate::host_tools::Receipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +117,8 @@ pub(crate) struct Track {
     pub(crate) can_audition_rhythm: bool,
     pub(crate) editable_instrument: bool,
     pub(crate) parameter_instrument: Option<Device>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hosted_instrument: Option<DeviceId>,
     pub(crate) groupable_instrument: bool,
     pub(crate) midi_effects: DeviceChain,
     pub(crate) audio_devices: DeviceChain,
@@ -229,6 +236,7 @@ impl Track {
                         })
             }),
             parameter_instrument: None,
+            hosted_instrument: None,
             groupable_instrument: instrument.is_some_and(|node| {
                 node.is_object() && ndms_session::rack_layout::can_group_instrument(node)
             }),
@@ -320,6 +328,9 @@ impl Track {
                     });
                 }
             }
+        }
+        if self.kind == "instrument" && !track["instrument"]["pluginId"].is_null() {
+            self.hosted_instrument = session.device_id(track_id, DeviceKind::Instrument, 0);
         }
         if self.kind == "instrument" && self.editable_instrument {
             let node = &track["instrument"];

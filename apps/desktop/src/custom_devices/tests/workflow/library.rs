@@ -8,6 +8,7 @@ use ndms_session::{Command, ProjectSession, TrackKind};
 
 use crate::custom_devices::{
     Review,
+    export::Destination,
     library::{Card, Library},
 };
 
@@ -139,8 +140,8 @@ fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
         .unwrap();
     let saved = library.entries()[0].clone();
     let share = root.join("Shared.notadevice");
-    library.export(&share, &saved).unwrap();
-    assert!(library.export(&share, &saved).is_err());
+    library.export(&Destination::new(&share), &saved).unwrap();
+    assert!(library.export(&Destination::new(&share), &saved).is_err());
     let raw = fs::read_to_string(&share).unwrap();
     let mut original: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let id = original["id"].as_str().unwrap().to_owned();
@@ -221,7 +222,7 @@ fn f2402_device_library_rejects_stale_entries_and_roundtrips_samples() {
             .reviews(&receiver)
             .pending
             .iter()
-            .any(|target| target.location.approvable() == Some(inserted.into()))
+            .any(|target| target.location == inserted.into())
     );
     receiver.undo(receiver.stamp()).unwrap();
     assert!(receiver.track_id(0).is_none());
@@ -324,7 +325,9 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     let restored = reopened.entries()[0].clone();
 
     let exported = root.join("TenMinute.notadevice");
-    reopened.export(&exported, &restored).unwrap();
+    reopened
+        .export(&Destination::new(&exported), &restored)
+        .unwrap();
     let encoded = fs::metadata(&exported).unwrap().len();
     assert!(encoded > u64::from(pcm_bytes) * 4 / 3);
     if pcm_bytes >= 600 * 48_000 * 4 {
@@ -351,7 +354,7 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
             .reviews(&receiver)
             .pending
             .iter()
-            .any(|target| target.location.approvable() == Some(inserted.into()))
+            .any(|target| target.location == inserted.into())
     );
     receiver.undo(receiver.stamp()).unwrap();
     assert!(receiver.track_id(0).is_none());
@@ -424,7 +427,7 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     let corrupt_export = root.join("Corrupt.notadevice");
     assert!(
         reopened
-            .export(&corrupt_export, &restored)
+            .export(&Destination::new(&corrupt_export), &restored)
             .unwrap_err()
             .contains("fingerprint")
     );
@@ -452,7 +455,7 @@ fn f2402_library_trash_refuses_replaced_files_and_collisions_and_keeps_embedded_
         .unwrap();
     let entry = library.entries()[0].clone();
     let shared = root.join("Export.notadevice");
-    library.export(&shared, &entry).unwrap();
+    library.export(&Destination::new(&shared), &entry).unwrap();
     let bytes = fs::read(&shared).unwrap();
     let package: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let filename = format!("{}.notadevice", package["id"].as_str().unwrap());
@@ -849,7 +852,7 @@ fn f2402_system_trash_refusal_returns_the_intact_instrument_to_the_library() {
         .unwrap();
     let entry = library.entries()[0].clone();
     let shared = root.join("Before.notadevice");
-    library.export(&shared, &entry).unwrap();
+    library.export(&Destination::new(&shared), &entry).unwrap();
     for success_without_move in [false, true] {
         library.mock_system_trash = Some(if success_without_move {
             |_| true
@@ -861,11 +864,479 @@ fn f2402_system_trash_refusal_returns_the_intact_instrument_to_the_library() {
         assert!(library.trash_page(None).unwrap().entries.is_empty());
         assert_eq!(library.entries(), std::slice::from_ref(&entry));
         let after = root.join(format!("After{success_without_move}.notadevice"));
-        library.export(&after, &entry).unwrap();
+        library.export(&Destination::new(&after), &entry).unwrap();
         assert_eq!(fs::read(&shared).unwrap(), fs::read(after).unwrap());
     }
+    // An OS helper can move the file and then fail to report success. Recovery
+    // starts in System Trash and must still restore the embedded sample.
+    library.mock_system_trash = Some(|command| {
+        let file = std::path::Path::new(command.get_args().last().unwrap());
+        assert!(file.is_absolute());
+        let trash = file.parent().unwrap();
+        assert_eq!(trash.file_name().unwrap(), ".trash");
+        let system = trash.parent().unwrap().join("mock-system-trash");
+        fs::create_dir(&system).unwrap();
+        fs::rename(file, system.join(file.file_name().unwrap())).unwrap();
+        false
+    });
+    let failure = library.move_to_system_trash(&entry).unwrap_err();
+    assert!(failure.contains("Check System Trash and Library Trash"));
+    assert!(library.entries().is_empty());
+    assert!(library.trash_page(None).unwrap().entries.is_empty());
+    let system = library.path().unwrap().join("mock-system-trash");
+    let file = fs::read_dir(system).unwrap().next().unwrap().unwrap();
+    fs::rename(
+        file.path(),
+        library.trash_path().unwrap().join(file.file_name()),
+    )
+    .unwrap();
+    let restored = library.trash_page(None).unwrap().entries.pop().unwrap();
+    library.restore_from_trash(&restored).unwrap();
+    let after = root.join("Restored.notadevice");
+    library.export(&Destination::new(&after), &entry).unwrap();
+    assert_eq!(fs::read(&shared).unwrap(), fs::read(after).unwrap());
+
     library.move_to_trash(&entry).unwrap();
     library.mock_system_trash = Some(|_| panic!("A stale row must not reach the OS"));
     assert!(library.move_to_system_trash(&entry).is_err());
     assert_eq!(library.trash_page(None).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn f2402_only_remembered_content_runs_when_a_saved_device_is_added_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Local.nota");
+    project(&path);
+    let mut storage = super::MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&path, Some(&storage));
+    editor
+        .app
+        .browser
+        .saved_devices
+        .configure(Some(&root))
+        .unwrap();
+    let audio = DeviceKind::Audio;
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.click("Save");
+    editor.frame(vec![]);
+    let once = editor.render();
+    assert!(once[0][0] > 0.0);
+
+    let mut library = Library::default();
+    library.configure(Some(&root)).unwrap();
+    let entry = &library.entries()[0];
+    let add = |editor: &mut Editor| {
+        let session = editor.session();
+        let command = library
+            .activate(session, session.track_id(0), entry)
+            .unwrap();
+        editor
+            .app
+            .dispatch(crate::Action::Commands(vec![command]), &editor.ctx);
+    };
+    add(&mut editor);
+    assert!(!editor.approved(audio, 1));
+    assert_eq!(editor.render(), once);
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    editor.frame(vec![]);
+    editor.click("Approve and remember on this computer");
+    editor.frame(vec![]);
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    add(&mut editor);
+    assert!(editor.approved(audio, 1));
+    let twice = editor.render();
+    for (first, second) in once.into_iter().flatten().zip(twice.into_iter().flatten()) {
+        assert!((second - 0.5 * first).abs() < 1e-6);
+    }
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(editor.render(), once);
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert_eq!(editor.render(), twice);
+    assert!(!editor.app.playback.save_custom_approvals(&mut storage));
+
+    let mut editor = Editor::open_with_storage(&path, Some(&storage));
+    add(&mut editor);
+    assert!(editor.approved(audio, 1));
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Revoke approval");
+    editor.frame(vec![]);
+    assert!(!editor.approved(audio, 0));
+    assert!(!editor.approved(audio, 1));
+    add(&mut editor);
+    assert!(!editor.approved(audio, 2));
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    let mut reopened = Editor::open_with_storage(&path, Some(&storage));
+    add(&mut reopened);
+    assert!(!reopened.approved(audio, 1));
+}
+
+#[test]
+fn f2402_use_saved_restores_only_reviewed_source_and_sample_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Instrument.nota");
+    project(&path);
+    let mut storage = super::MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&path, Some(&storage));
+    editor
+        .app
+        .browser
+        .saved_devices
+        .configure(Some(&root))
+        .unwrap();
+    let stage = DeviceKind::Instrument;
+    let instrument = device(editor.session(), stage);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve and remember on this computer");
+    editor.click("Save");
+    editor.frame(vec![]);
+    let original = editor.render();
+    assert!(original[0][0] > 0.0);
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    // A trailing comment leaves the program fingerprint unchanged. The stored
+    // source at that address must stay intact, including for other instances.
+    let stamp = editor.session().stamp();
+    editor.app.dispatch(
+        crate::Action::Commands(vec![Command::SetCustomDeviceSource {
+            device: instrument.id,
+            source: format!("{}\n// external revision", super::super::INSTRUMENT),
+        }]),
+        &editor.ctx,
+    );
+    assert_eq!(editor.session().stamp(), stamp);
+    assert!(editor.approved(stage, 0));
+    assert_eq!(editor.render(), original);
+    let mut other = mono_wav();
+    other[44..48].copy_from_slice(&0.125_f32.to_le_bytes());
+    for edit in [
+        Command::SetCustomDeviceSample {
+            device: instrument.id,
+            slot: 0,
+            wav: Some(other),
+        },
+        Command::SetCustomDeviceSource {
+            device: instrument.id,
+            source: super::super::INSTRUMENT.replace("/ 127", "/ 254"),
+        },
+    ] {
+        let before = editor.session().stamp();
+        editor
+            .app
+            .dispatch(crate::Action::Commands(vec![edit]), &editor.ctx);
+        editor.frame(vec![]);
+        assert_ne!(editor.session().stamp(), before);
+        assert!(!editor.approved(stage, 0));
+        assert_eq!(editor.render(), [[0.0; 2]; 128]);
+        editor.click("Use the saved version");
+        editor.frame(vec![]);
+        assert!(editor.approved(stage, 0));
+        assert_eq!(editor.render(), original);
+        editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+        assert!(!editor.approved(stage, 0));
+        editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+        assert_eq!(editor.render(), original);
+    }
+    assert!(!editor.app.playback.save_custom_approvals(&mut storage));
+}
+
+#[test]
+fn f2402_matching_names_and_ids_never_grant_changed_imported_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("Local.nota");
+    super::super::project_with_effect(&path, FIRST);
+    let mut store = super::MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&path, Some(&store));
+    editor
+        .app
+        .browser
+        .saved_devices
+        .configure(Some(&root))
+        .unwrap();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve and remember on this computer");
+    editor.click("Save");
+    editor.frame(vec![]);
+    assert!(editor.app.playback.save_custom_approvals(&mut store));
+    let saved = &editor.app.browser.saved_devices;
+    let external = root.join("External.notadevice");
+    saved
+        .export(&Destination::new(&external), &saved.entries()[0])
+        .unwrap();
+    let mut package: serde_json::Value =
+        serde_json::from_slice(&fs::read(&external).unwrap()).unwrap();
+    package["source"] = SECOND.into();
+    package["approved"] = true.into();
+    fs::write(&external, package.to_string()).unwrap();
+    let mut imported = Library::default();
+    imported.configure(Some(&root.join("Incoming"))).unwrap();
+    imported.import(&external).unwrap();
+    imported.refresh().unwrap();
+    let session = editor.session();
+    let command = imported
+        .drag(&imported.entries()[0], session.stamp())
+        .unwrap()
+        .insert(session, session.track_id(0).unwrap())
+        .unwrap();
+    editor
+        .app
+        .dispatch(crate::Action::Commands(vec![command]), &editor.ctx);
+    assert!(editor.approved(DeviceKind::Audio, 0));
+    assert!(!editor.approved(DeviceKind::Audio, 1));
+    let copy = root.join("Reopened.nota");
+    assert!(editor.app.save_to(&editor.ctx, &copy, false));
+    let mut reopened = Editor::open_with_storage(&copy, Some(&store));
+    assert!(reopened.approved(DeviceKind::Audio, 0));
+    assert!(!reopened.approved(DeviceKind::Audio, 1));
+    assert!(!reopened.app.playback.save_custom_approvals(&mut store));
+}
+
+#[test]
+fn f2402_same_name_saves_only_the_selected_copy_and_rejects_external_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Duplicates.nota");
+    super::super::project_with_effect(&path, SECOND);
+    let mut editor = Editor::open(&path);
+    let library = &mut editor.app.browser.saved_devices;
+    library.configure(Some(&root)).unwrap();
+    let mut files = Vec::new();
+    let input = root.join("Input.notadevice");
+    for index in [1, 2] {
+        let id = format!("00000000-0000-4000-8000-{index:012}");
+        let item = serde_json::json!({
+            "format":"nota.device", "formatVersion":1, "id":id, "kind":"audioEffect",
+            "name":"Fixture", "source":FIRST, "author":format!("Author {index}"),
+            "description":format!("Version {index}")
+        });
+        fs::write(&input, item.to_string()).unwrap();
+        library.import(&input).unwrap();
+        files.push(library.path().unwrap().join(format!("{id}.notadevice")));
+    }
+    let first = fs::read(&files[0]).unwrap();
+    let second = fs::read(&files[1]).unwrap();
+    let before = editor.session().stamp();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Save");
+    editor.frame(vec![]);
+    assert_eq!(fs::read(&files[0]).unwrap(), first);
+    assert_eq!(fs::read(&files[1]).unwrap(), second);
+    let choose = |editor: &mut Editor, i: usize| {
+        editor.click("Choose saved copy…");
+        editor.click(files[i].file_name().unwrap().to_str().unwrap());
+    };
+    choose(&mut editor, 1);
+    editor.click("Save");
+    editor.frame(vec![]);
+    let updated: serde_json::Value = serde_json::from_slice(&fs::read(&files[1]).unwrap()).unwrap();
+    assert_eq!(updated["source"], SECOND);
+    assert_eq!(updated["author"], "Author 2");
+    assert_eq!(
+        updated["id"],
+        files[1].file_stem().unwrap().to_str().unwrap()
+    );
+    assert_eq!(fs::read(&files[0]).unwrap(), first);
+    choose(&mut editor, 0);
+    fs::write(&files[0], b"edited elsewhere").unwrap();
+    editor.click("Save");
+    editor.frame(vec![]);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"edited elsewhere");
+    assert_eq!(editor.session().stamp(), before);
+}
+
+#[test]
+fn f2402_library_roundtrips_inactive_source_and_unresolved_slots_without_running_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let input = root.join("Draft.notadevice");
+    let mut library = Library::default();
+    library.configure(Some(&root)).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Fixture".into(),
+            }],
+        )
+        .unwrap();
+    let stamp = session.stamp();
+    let hash = ProgramDigest::of(&mono_wav()).to_string();
+    for (i, (kind, source)) in [
+        (
+            "audioEffect",
+            "export default device({name:'Unfinished',process(l,r){return unknown(l);}});",
+        ),
+        ("instrument", super::super::INSTRUMENT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("00000000-0000-4000-8000-{:012}", i + 1);
+        let mut item = serde_json::json!({
+            "format":"nota.device","formatVersion":1,"id":id,"kind":kind,
+            "name":format!("Incomplete {i}"),"author":"Fixture","source":source
+        });
+        if i == 1 {
+            item["samples"] = serde_json::json!(["", hash]);
+        }
+        fs::write(&input, item.to_string()).unwrap();
+        library.import(&input).unwrap();
+        library.refresh().unwrap();
+        let entry = library.entries()[i].clone();
+        library.move_to_trash(&entry).unwrap();
+        let trash = library.trash_page(None).unwrap();
+        library.restore_from_trash(&trash.entries[0]).unwrap();
+        let output = root.join(format!("Copy{i}.notadevice"));
+        library
+            .export(&Destination::new(&output), &library.entries()[i])
+            .unwrap();
+        let exported: serde_json::Value =
+            serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        for field in [
+            "id",
+            "kind",
+            "name",
+            "author",
+            "source",
+            "samples",
+            "sampleData",
+        ] {
+            assert_eq!(exported[field], item[field], "{field}");
+        }
+        let add = library.activate(&session, session.track_id(0), &library.entries()[i]);
+        if i == 0 {
+            let error = session.apply_manual(stamp, &[add.unwrap()]).unwrap_err();
+            assert!(error.to_string().contains("unknown"), "{error}");
+        } else {
+            assert!(
+                add.err()
+                    .unwrap()
+                    .contains("missing the WAV for sample slot 2")
+            );
+        }
+        assert_eq!(session.stamp(), stamp);
+        item["kind"] = "midiEffect".into();
+        fs::write(&input, item.to_string()).unwrap();
+        assert!(library.import(&input).is_err());
+        assert_eq!(library.entries().len(), i + 1);
+    }
+}
+
+#[test]
+fn f2402_incomplete_devices_still_require_matching_kinds_and_valid_sample_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let input = root.join("Unfinished.notadevice");
+    let mut library = Library::default();
+    library.configure(Some(&root)).unwrap();
+    let hash = ProgramDigest::of(&mono_wav()).to_string();
+    let mut item = serde_json::json!({
+        "format":"nota.device","formatVersion":1,"id":"00000000-0000-4000-8000-000000000009",
+        "kind":"instrument","source": "export default device({kind : \"instrument\",",
+        "samples":[hash],
+    });
+    let import = |library: &mut Library, candidate: &serde_json::Value| {
+        fs::write(&input, candidate.to_string()).unwrap();
+        library.import(&input)
+    };
+    item["sampleData"] = serde_json::json!({(&hash):"malformed"});
+    assert!(import(&mut library, &item).unwrap_err().contains("base64"));
+    item["sampleData"] = serde_json::json!({(&hash):"AA=="});
+    assert!(
+        import(&mut library, &item)
+            .unwrap_err()
+            .contains("fingerprint")
+    );
+    item["sampleData"] = serde_json::json!({});
+    item["samples"] = serde_json::json!(["short"]);
+    assert!(import(&mut library, &item).unwrap_err().contains("slots"));
+    item["samples"] = serde_json::json!([]);
+    for source in [
+        "export default device({kind:'midi',",
+        "export default device({otherkind:'instrument',",
+        r#"{"format":"nota.patch","formatVersion":1,"kind":"audioEffect"}"#,
+    ] {
+        let mut wrong = item.clone();
+        wrong["source"] = source.into();
+        assert!(import(&mut library, &wrong).unwrap_err().contains("kind"));
+    }
+    library.refresh().unwrap();
+    assert!(library.entries().is_empty());
+    import(&mut library, &item).unwrap();
+    assert_eq!(library.entries()[0].kind, Kind::Instrument);
+}
+
+#[test]
+fn f2402_save_as_keeps_approvals_separate_across_undo_redo_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Source.nota");
+    super::super::project_with_effect(&path, FIRST);
+    let audio = DeviceKind::Audio;
+    let mut storage = super::MemoryStorage::default();
+    let mut editor = Editor::open_with_storage(&path, Some(&storage));
+    editor
+        .app
+        .browser
+        .saved_devices
+        .configure(Some(&root))
+        .unwrap();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve and remember on this computer");
+    editor.click("Save");
+    editor.frame(vec![]);
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    editor.click("Save as…");
+    editor.replace_text("Copy");
+    editor.click("Save copy");
+    editor.frame(vec![]);
+    assert!(!editor.approved(audio, 0));
+    assert!(!editor.app.playback.save_custom_approvals(&mut storage));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert!(editor.approved(audio, 0));
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert!(!editor.approved(audio, 0));
+    editor.frame(vec![]);
+    editor.click("Approve and remember on this computer");
+    editor.frame(vec![]);
+    assert!(editor.app.playback.save_custom_approvals(&mut storage));
+    let copy = root.join("Copy.nota");
+    assert!(editor.app.save_to(&editor.ctx, &copy, false));
+    let mut reopened = Editor::open_with_storage(&copy, Some(&storage));
+    assert!(reopened.approved(audio, 0));
+    let target = device(reopened.session(), audio);
+    let source = Review::read(reopened.session(), target)
+        .unwrap()
+        .source
+        .clone();
+    let mut saved = Library::default();
+    saved.configure(Some(&root)).unwrap();
+    assert_eq!(saved.entries().len(), 2);
+    let output = root.join("Copy.notadevice");
+    saved
+        .export(&Destination::new(&output), &saved.entries()[0])
+        .unwrap();
+    let package: serde_json::Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+    assert_eq!(package["name"], "Copy");
+    assert_eq!(package["source"], source);
+    reopened.click("Custom Audio Effect");
+    reopened.click("Inspect saved source");
+    reopened.click("Revoke approval");
+    reopened.frame(vec![]);
+    assert!(reopened.app.playback.save_custom_approvals(&mut storage));
+    assert!(!Editor::open_with_storage(&copy, Some(&storage)).approved(audio, 0));
+    assert!(Editor::open_with_storage(&path, Some(&storage)).approved(audio, 0));
 }

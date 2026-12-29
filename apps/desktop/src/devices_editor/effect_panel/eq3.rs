@@ -7,9 +7,12 @@ use std::f64::consts::PI;
 use eframe::egui::{self, Align2, Mesh, Pos2, Shape, Stroke, Ui};
 
 use super::{Panel, fraction, frequency};
-use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE, numeric};
+use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, SUBTLE, numeric};
 
+mod controls;
 mod entry;
+
+pub(super) use controls::{show, small};
 
 use entry::{GraphFields, Handle};
 
@@ -46,10 +49,10 @@ fn bands(warped: f64, cutoffs: [f64; 2], order: i32) -> [f64; 3] {
     ]
 }
 
-pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, offset: f64) {
     let Some(plot) = panel.plot(
         ui,
-        124.0,
+        height,
         "EQ-3 · Drag crossover handles sideways or drag a band vertically · Option-click to type · Double-click to reset",
     ) else {
         return;
@@ -58,8 +61,6 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let mut graph = rect;
     graph.max.y -= 17.0;
     let x = |hz| egui::lerp(graph.x_range(), fraction(hz) as f32);
-    let isolated = panel.value(10) >= 0.5;
-    let offset = if isolated { 24.0 } else { 15.0 };
     let mut band_db = [0, 1, 2].map(|i| panel.value(i).clamp(0.0, 1.0) * 30.0 - offset);
     let mut killed = [3, 4, 5].map(|i| panel.value(i) >= 0.5);
     let rate = panel.rate;
@@ -106,25 +107,8 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 cutoffs = effective_cutoffs(authored, rate);
             }
             Some(Handle::Band(band)) if g.reset || delta.y != 0.0 => {
-                let fine =
-                    ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
-                let step = if fine { 0.1 } else { 0.5 };
-                let drag =
-                    band_db[band] - f64::from(delta.y) / 140.0 * if fine { 6.0 } else { 30.0 };
-                let db = (drag / step).round() * step;
-                let db = if g.reset || (!fine && db.abs() < 0.75) {
-                    0.0
-                } else {
-                    db
-                };
-                band_db[band] = panel.edit(
-                    super::Gesture { reset: false, ..g },
-                    band,
-                    (db + offset) / 30.0,
-                ) * 30.0
-                    - offset;
+                band_db[band] = controls::edit_gain(ui, panel, band, offset, g);
                 if g.reset {
-                    panel.set(3 + band, 0.0);
                     killed[band] = false;
                 }
             }
@@ -237,21 +221,6 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         for (label, hz) in ["Low/Mid", "Mid/High"].into_iter().zip(cutoffs) {
             ui.label(format!("{label} {hz:.0} Hz"));
         }
-        ui.label(format!("{} dB/oct", order * 6));
-    });
-    ui.horizontal_wrapped(|ui| {
-        for (i, name) in ["Low", "Mid", "High"].into_iter().enumerate() {
-            let value = if killed[i] {
-                "KILL".into()
-            } else {
-                format!("{:+.1} dB", band_db[i])
-            };
-            ui.label(format!("{name} {value}"));
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(if isolated { "Isolator" } else { "Classic" });
-        ui.colored_label(INK, format!("Output {output_db:+.1} dB"));
     });
     fields.show(ui, panel, &plot);
 }
@@ -455,7 +424,14 @@ mod tests {
         let ctx = editor::test_context();
         let mut song = session(16);
         let render = |song: &ndms_session::ProjectSession, events| {
-            super::super::tests::frame_with_live(&ctx, song, events, 144.0, None)
+            let (output, commands, _) = super::super::tests::frame_in_viewport(
+                &ctx,
+                song,
+                events,
+                egui::vec2(144., 1100.),
+                None,
+            );
+            (output, commands)
         };
         let start = song.document().manifest().clone();
         let (before, _) = render(&song, vec![]);
@@ -475,7 +451,18 @@ mod tests {
         assert!(render(&song, key(Key::Tab, Modifiers::SHIFT)).1.is_empty());
         let (wrapped, _) = render(&song, vec![]);
         let gain = editor::text_position(&wrapped.shapes, "+9.0 dB");
-        assert!(bounds.contains(gain) && gain.y < bounds.center().y);
+        // Shift-Tab now wraps to the last strip, below the graph at this width.
+        assert!(gain.y > bounds.bottom());
+        for _ in 0..4 {
+            assert!(render(&song, key(Key::Tab, Modifiers::SHIFT)).1.is_empty());
+            render(&song, vec![]);
+        }
+        let high = editor::text_position(&render(&song, vec![]).0.shapes, "+9.0 dB");
+        assert!(bounds.contains(high) && high.y < bounds.center().y);
+        for _ in 0..4 {
+            assert!(render(&song, key(Key::Tab, Modifiers::NONE)).1.is_empty());
+            render(&song, vec![]);
+        }
         assert!(render(&song, key(Key::Tab, Modifiers::NONE)).1.is_empty());
         editor::text_position(&render(&song, vec![]).0.shapes, "250 Hz");
         assert!(render(&song, key(Key::Tab, Modifiers::NONE)).1.is_empty());
@@ -675,3 +662,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod controls_test;

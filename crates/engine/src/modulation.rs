@@ -3,8 +3,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
-use ndms_effects::{ParameterInfo, builtin_parameters};
+use ndms_effects::{CvOutput, ParameterInfo, builtin_parameters};
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_mixer::{
@@ -61,13 +65,130 @@ struct Address {
     parameter: u32,
 }
 
+impl TrackSource {
+    pub(super) fn rack_cv_output(
+        &self,
+        outer: Option<usize>,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        let Self::Instrument(source) = self else {
+            return None;
+        };
+        source
+            .instrument
+            .rack(outer)?
+            .chain_cv_output(chain, slot, parameter)
+    }
+}
+
+impl Address {
+    fn output(self, effects: &Effects, tracks: &[TrackSource]) -> Option<f32> {
+        match self.endpoint {
+            Endpoint::Audio { insert, child } => effects.cv_output(insert, child, self.parameter),
+            Endpoint::InstrumentAudio {
+                track,
+                outer,
+                chain,
+                slot,
+            } => tracks
+                .get(track)?
+                .rack_cv_output(outer, chain, slot, self.parameter),
+            _ => None,
+        }
+    }
+}
+
+enum Feed {
+    Parameter(Option<Automation>),
+    Output(CvOutput),
+}
+
 struct Port {
     address: Address,
     range: Parameter,
     initial: f32,
-    lane: Option<Automation>,
+    feed: Feed,
     mapped: Vec<(Address, MacroMapping)>,
     affected: Vec<(usize, MacroMapping)>,
+}
+
+impl Port {
+    fn output(address: Address, output: CvOutput) -> Self {
+        Self {
+            address,
+            range: Parameter { min: 0.0, max: 1.0 },
+            initial: 1.0,
+            feed: Feed::Output(output),
+            mapped: Vec::new(),
+            affected: Vec::new(),
+        }
+    }
+}
+
+fn check_output_cycles(ports: &[Port], links: &[Link]) -> Result<(), RenderError> {
+    let outputs: HashMap<_, _> = ports
+        .iter()
+        .enumerate()
+        .filter_map(|(index, port)| {
+            let Feed::Output(output) = port.feed else {
+                return None;
+            };
+            Some((port.address.endpoint, (index, output)))
+        })
+        .collect();
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let mut edges = vec![Vec::new(); ports.len()];
+    for link in links {
+        if let Source::Parameter(index) = link.source {
+            edges[index].push(link.target);
+        }
+    }
+    for (index, port) in ports.iter().enumerate() {
+        for address in
+            std::iter::once(port.address).chain(port.mapped.iter().map(|&(addr, _)| addr))
+        {
+            if let Some(&(out, output)) = outputs.get(&address.endpoint)
+                && output.depends_on(address.parameter as usize)
+            {
+                edges[index].push(out);
+            }
+        }
+    }
+    let mut visited = vec![None; ports.len()];
+    let mut pending = Vec::new();
+    for &(start, _) in outputs.values() {
+        pending.extend_from_slice(&edges[start]);
+        while let Some(index) = pending.pop() {
+            if index == start {
+                return Err(invalid("CV feedback into a device output"));
+            }
+            if visited[index] != Some(start) {
+                visited[index] = Some(start);
+                pending.extend_from_slice(&edges[index]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Last rendered value of a top-level CV target. A missing slot denotes the instrument.
+#[derive(Clone)]
+pub struct CvParameterObserver {
+    pub track: usize,
+    pub slot: Option<usize>,
+    pub parameter: u32,
+    value: Arc<AtomicU32>,
+}
+
+impl CvParameterObserver {
+    pub fn get(&self) -> Option<f32> {
+        let value = f32::from_bits(self.value.load(Ordering::Relaxed));
+        value.is_finite().then_some(value)
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +224,7 @@ pub(crate) struct Modulation {
     indices: HashMap<(usize, i32), usize>,
     ports: Vec<Port>,
     values: Vec<f32>,
+    pub(crate) targets: Vec<(usize, CvParameterObserver)>,
     timing: Timing,
     beat: f64,
     seconds: f64,
@@ -260,6 +382,19 @@ impl Modulation {
             }
         }
 
+        if links
+            .iter()
+            .any(|link| !matches!(ports[link.target].feed, Feed::Parameter(_)))
+        {
+            return Err(invalid("read-only CV output cannot be a target"));
+        }
+        check_output_cycles(&ports, &links)?;
+        links.retain(|link| match link.source {
+            Source::Parameter(index) if matches!(ports[index].feed, Feed::Output(_)) => {
+                ports[index].address.output(effects, prepared).is_some()
+            }
+            _ => true,
+        });
         for link in &links {
             let Address {
                 endpoint,
@@ -268,7 +403,11 @@ impl Modulation {
             match endpoint {
                 Endpoint::InstrumentParameter { track, outer: None } => {
                     if let TrackSource::Instrument(source) = &mut prepared[track]
-                        && matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
+                        && matches!(
+                            source.instrument,
+                            crate::rack::TrackInstrument::Leaf(_)
+                                | crate::rack::TrackInstrument::Custom(_)
+                        )
                     {
                         source.automation.driven_by_cv(parameter as usize);
                     }
@@ -316,6 +455,36 @@ impl Modulation {
                 })
                 .count(),
         );
+        let mut indices_to_watch: Vec<_> = links.iter().map(|link| link.target).collect();
+        indices_to_watch.sort_unstable();
+        indices_to_watch.dedup();
+        let targets = indices_to_watch
+            .into_iter()
+            .filter_map(|index| {
+                let address = ports[index].address;
+                let (track, slot) = match address.endpoint {
+                    Endpoint::Audio {
+                        insert:
+                            EffectId {
+                                node: NodeId::Track(track),
+                                slot: Some(slot),
+                            },
+                        child: None,
+                    } => (track, Some(slot)),
+                    Endpoint::InstrumentParameter { track, outer: None } => (track, None),
+                    _ => return None,
+                };
+                Some((
+                    index,
+                    CvParameterObserver {
+                        track,
+                        slot,
+                        parameter: address.parameter,
+                        value: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+                    },
+                ))
+            })
+            .collect();
         let values = ports.iter().map(|port| port.initial).collect();
         let program = Program::new(
             modulators,
@@ -328,6 +497,7 @@ impl Modulation {
             indices,
             ports,
             values,
+            targets,
             timing: Timing::default(),
             level,
             midi,
@@ -338,6 +508,9 @@ impl Modulation {
 
     pub(crate) fn chase(&mut self) {
         self.timing = Timing::default();
+        for (_, target) in &self.targets {
+            target.value.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        }
         for signal in self.midi.iter_mut().flatten() {
             *signal = MidiSignals::default();
         }
@@ -398,8 +571,14 @@ impl Modulation {
         self.beat = control_beat;
         self.seconds = control_sec;
         for (value, port) in self.values.iter_mut().zip(&self.ports) {
-            if let Some(lane) = &port.lane {
-                *value = lane.value_at(beat).clamp(port.range.min, port.range.max);
+            match &port.feed {
+                Feed::Parameter(Some(lane)) => {
+                    *value = lane.value_at(beat).clamp(port.range.min, port.range.max);
+                }
+                Feed::Output(_) if tick => {
+                    *value = port.address.output(effects, tracks).unwrap_or(port.initial);
+                }
+                _ => {}
             }
         }
         effects.clear_cv_writes();
@@ -478,6 +657,11 @@ impl Modulation {
                 },
             )
             .expect("one prepared value per CV parameter");
+        for (index, target) in &self.targets {
+            target
+                .value
+                .store(self.values[*index].to_bits(), Ordering::Relaxed);
+        }
         frames
     }
 
@@ -818,6 +1002,9 @@ impl PortResolver<'_> {
                     None if device["builtinKind"].is_null() => 0,
                     _ => return Err(invalid("invalid CV device kind")),
                 };
+                if let Some(output) = CvOutput::from_parameter(kind, parameter as usize) {
+                    return Ok(Port::output(address, output));
+                }
                 if device["bypassed"].as_bool() != Some(true)
                     && !self.effects.supports_cv(insert, None, parameter)
                 {
@@ -850,6 +1037,11 @@ impl PortResolver<'_> {
                     .supports_cv(insert, Some((chain, slot)), parameter);
                 let state = self.rack_state(insert.node, insert.slot)?;
                 let device = child_audio(state, chain, slot)?;
+                if let Some(output) =
+                    CvOutput::from_parameter(device.kind as u32, parameter as usize)
+                {
+                    return Ok(Port::output(address, output));
+                }
                 if !supported {
                     return Err(unsupported("non-modulatable audio rack child parameter"));
                 }
@@ -866,6 +1058,11 @@ impl PortResolver<'_> {
                     .is_some_and(|rack| rack.supports_chain_parameter(chain, slot, parameter));
                 let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
                 let device = child_audio(state, chain, slot)?;
+                if let Some(output) =
+                    CvOutput::from_parameter(device.kind as u32, parameter as usize)
+                {
+                    return Ok(Port::output(address, output));
+                }
                 if !supported {
                     return Err(unsupported(
                         "non-modulatable instrument rack child parameter",
@@ -1032,7 +1229,7 @@ impl PortResolver<'_> {
             Endpoint::InstrumentParameter { track, outer } => {
                 let supported = self
                     .instrument_rack(track, outer)
-                    .is_some_and(|rack| rack.supports_macro(parameter as usize));
+                    .is_some_and(|rack| rack.supports_cv_macro(parameter as usize));
                 let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
                 if !supported {
                     return Err(unsupported(
@@ -1074,7 +1271,7 @@ impl PortResolver<'_> {
             address,
             range,
             initial,
-            lane,
+            feed: Feed::Parameter(lane),
             mapped,
             affected: Vec::new(),
         })
@@ -1180,12 +1377,13 @@ fn lane(
     slot: usize,
     parameter: u32,
 ) -> Result<Option<Automation>, RenderError> {
+    let suppressible = target == 4 || node["devices"][slot]["builtinKind"] == 28;
     rows(node, "automation")?
         .iter()
         .rev()
         .find(|lane| {
             lane["target"].as_i64() == Some(target)
-                && (target != 4 || lane["suppressRead"].as_bool() != Some(true))
+                && (!suppressible || lane["suppressRead"].as_bool() != Some(true))
                 && lane["deviceIndex"].as_u64() == Some(slot as u64)
                 && lane["paramIndex"].as_u64() == Some(u64::from(parameter))
                 && lane["points"]

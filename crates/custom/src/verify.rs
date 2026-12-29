@@ -9,7 +9,7 @@ use crate::format::{
 use crate::intrinsics;
 
 const MAX_COST_PER_SAMPLE: usize = 4096;
-const MAX_COST_PER_ENTRY: usize = 65_536;
+pub(crate) const MAX_COST_PER_ENTRY: usize = 65_536;
 pub(crate) const MAX_BLOCK_COST: usize = 262_144;
 pub(crate) const MAX_LOOP_DEPTH: usize = 4;
 
@@ -203,9 +203,11 @@ impl Validator<'_> {
                         return Err(bad(pc, "loop bounds or nesting"));
                     }
                     let inner = self.block(pc + 1, body_end, depth + 1)?;
-                    cost = cost
-                        .saturating_add(inner.saturating_mul(count))
-                        .saturating_add(count);
+                    cost = cost.saturating_add(inner.saturating_mul(count));
+                    // MIDI precharges its entire worst-case path instead of metering repeats.
+                    if self.image.kind == Kind::Midi {
+                        cost = cost.saturating_add(count);
+                    }
                     pc = body_end;
                 }
                 Op::Jmpf | Op::Jz => {
@@ -283,6 +285,7 @@ impl Validator<'_> {
             return Err(bad(pc, "immediate or opcode is invalid for this entry"));
         }
         Ok(match instruction.op {
+            Nop if image.kind != Kind::Midi => 0,
             Div | Mod | Wrap | Fold | Sqrt | Tat | Tset => 2,
             Pow | Sin | Cos | Tan | Tanh | Exp | Log | Bread | Send => 4,
             _ => 1,

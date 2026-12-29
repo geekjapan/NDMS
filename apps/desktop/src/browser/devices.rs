@@ -7,10 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Button, RichText, Ui};
 use ndms_plugins::{PluginDescriptor, PluginId};
-use ndms_session::preset::{FactoryPreset, PresetTarget};
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{
     BrowserTarget,
@@ -22,8 +20,9 @@ use super::{
     library::normalize,
     results, tags,
 };
+use crate::custom_devices::export::{Confirmation, Destination as ExportDestination};
 use crate::custom_devices::library::{Entry as SavedEntry, Library as SavedLibrary, TrashPage};
-use crate::devices_editor::{available_devices, device_name, pristine_instrument, stage_values};
+use crate::devices_editor::{available_devices, device_name, stage_values};
 use crate::settings::plugin_visibility::{Format, Visibility, duplicate_key, known_vendor};
 use crate::theme;
 use crate::workspace_ui::project_focus;
@@ -101,7 +100,7 @@ fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
 
 pub(super) enum SavedAction {
     Import,
-    Export(SavedEntry),
+    Export(SavedEntry, ExportDestination),
     Refresh,
     LibraryPage(Option<String>),
     ConfirmTrash(SavedEntry),
@@ -114,14 +113,15 @@ pub(super) enum SavedAction {
 #[derive(Default)]
 pub(super) struct State {
     pages: [Page; 3],
+    last_instrument: Option<(u64, TrackId)>,
     notice: Option<String>,
     tag_editor: tags::Editor,
-    last_row_click: Option<(egui::Id, f64)>,
     confirm_trash: Option<SavedEntry>,
+    export: Option<Confirmation<SavedEntry>>,
     trash_page: Option<TrashPage>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Page {
     query: String,
     category: Option<&'static str>,
@@ -129,6 +129,7 @@ struct Page {
     plugins: PluginView,
 }
 
+#[derive(Clone)]
 struct PluginView {
     format: Option<Format>,
     vendor: Option<String>,
@@ -218,7 +219,7 @@ impl PluginView {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     type_tags: bool,
@@ -473,119 +474,61 @@ fn visible_rows(
     });
 }
 
-struct Destination<'a> {
-    track: TrackId,
-    index: usize,
-    node: &'a Value,
+impl super::BrowserState {
+    pub(crate) fn remember_instrument(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        commands: &[Command],
+    ) {
+        // An instrument dropped into a rack can resolve to a chain edit on the same track.
+        if commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::CreateReservedInstrumentTrack { .. }
+                    | Command::ReplaceBuiltinInstrument { .. }
+                    | Command::InsertDevice {
+                        kind: DeviceKind::Instrument,
+                        ..
+                    }
+                    | Command::InsertCustomDevice {
+                        kind: DeviceKind::Instrument,
+                        ..
+                    }
+                    | Command::InsertNamedHostedPlugin { index: None, .. }
+                    | Command::ApplyHostedPreset {
+                        index: None,
+                        existing: None,
+                        ..
+                    }
+            )
+        }) {
+            self.remember_instrument_track(session.stamp(), track);
+        }
+    }
+
+    pub(crate) fn remember_instrument_track(&mut self, stamp: ndms_session::Stamp, track: TrackId) {
+        self.devices.last_instrument = Some((stamp.generation, track));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_instrument(&self) -> Option<(u64, TrackId)> {
+        self.devices.last_instrument
+    }
 }
 
-impl<'a> Destination<'a> {
-    fn new(
-        session: &'a ProjectSession,
-        track: Option<TrackId>,
-        stage: DeviceKind,
-    ) -> Result<Self, &'static str> {
-        let Some((track, index)) =
-            track.and_then(|track| session.track_index(track).map(|index| (track, index)))
-        else {
-            return Err("Select a track to add a device.");
-        };
-        let node = &session.document().manifest()["tracks"][index];
-        if stage != DeviceKind::Audio && node["type"] != 1 {
-            return Err("Select an instrument track.");
-        }
-        if !node["frozenState"].is_null() && node["frozenState"] != "" {
-            return Err("Select an unfrozen track.");
-        }
-        let current = &node["instrument"];
-        if stage == DeviceKind::Instrument
-            && !(current.is_null()
-                || *current == serde_json::json!({"kind":-2})
-                || pristine_instrument(current))
-        {
-            return Err("Select a track with an empty instrument slot.");
-        }
-        Ok(Self { track, index, node })
+fn effect_destination(
+    session: &ProjectSession,
+    track: Option<TrackId>,
+    stage: DeviceKind,
+) -> Result<(TrackId, usize), &'static str> {
+    let track = track.ok_or("Select an instrument track.")?;
+    let node =
+        device_drop::unfrozen_track_node(session, track).ok_or("Select an unfrozen track.")?;
+    if stage == DeviceKind::Midi && node["type"] != 1 {
+        return Err("Select an instrument track.");
     }
-
-    fn command(
-        &self,
-        session: &ProjectSession,
-        stage: DeviceKind,
-        row: &Row,
-    ) -> Result<Command, String> {
-        let track = self.track;
-        let default_synth =
-            stage == DeviceKind::Instrument && pristine_instrument(&self.node["instrument"]);
-        let index = if stage == DeviceKind::Instrument {
-            0
-        } else {
-            stage_values(self.node, stage).len()
-        };
-        let command = match row.source {
-            Source::Builtin(kind) if default_synth && kind != 20 => {
-                Command::ReplaceBuiltinInstrument {
-                    track,
-                    kind: kind as u32,
-                }
-            }
-            Source::Builtin(builtin_kind) => Command::InsertDevice {
-                track,
-                kind: stage,
-                builtin_kind,
-                index,
-            },
-            Source::Plugin(plugin_id) => Command::InsertNamedHostedPlugin {
-                track,
-                index: (stage == DeviceKind::Audio).then_some(index),
-                plugin_id,
-                name: row.name.clone(),
-            },
-        };
-        if default_synth {
-            let preview = session
-                .preview(session.stamp(), std::slice::from_ref(&command))
-                .map_err(|error| error.to_string())?;
-            let mut expected = session.document().manifest().clone();
-            let after = preview.document().manifest();
-            expected["tracks"][self.index]["instrument"] =
-                after["tracks"][self.index]["instrument"].clone();
-            if expected != *after {
-                return Err(
-                    "The current instrument has edits or routes. Choose an empty instrument track."
-                        .into(),
-                );
-            }
-        }
-        Ok(command)
-    }
-
-    fn preset_commands(
-        &self,
-        session: &ProjectSession,
-        row: &Row,
-        preset: &FactoryPreset,
-    ) -> Result<[Command; 2], String> {
-        let stage = preset.kind;
-        let insert = self.command(session, stage, row)?;
-        let index = if stage == DeviceKind::Instrument {
-            0
-        } else {
-            stage_values(self.node, stage).len()
-        };
-        let patch = preset
-            .patch(false)
-            .ok_or("Factory preset is unavailable.")?;
-        let apply = Command::ApplyDevicePreset {
-            target: PresetTarget::InPlace {
-                track: self.track,
-                index,
-            },
-            patch,
-            tag: Some((preset.id.clone(), preset.name().into())),
-        };
-        Ok([insert, apply])
-    }
+    Ok((track, stage_values(node, stage).len()))
 }
 
 fn show_trash_path(ui: &mut Ui, library: &SavedLibrary) {
@@ -595,6 +538,13 @@ fn show_trash_path(ui: &mut Ui, library: &SavedLibrary) {
 }
 
 impl State {
+    pub(super) fn theme_preview(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -605,18 +555,6 @@ impl State {
         preview_rows: &mut Rows,
     ) -> (bool, Vec<Command>, Option<SavedAction>) {
         let mut saved_action = None;
-        let release = ui.input(|input| {
-            input.events.iter().rev().find_map(|event| match event {
-                egui::Event::PointerButton {
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers,
-                    ..
-                } => Some((input.time, modifiers.alt)),
-                _ => None,
-            })
-        });
-        let previous_click = release.and_then(|_| self.last_row_click.take());
         let (page, categories, title) = match stage {
             DeviceKind::Instrument => (&mut self.pages[0], INSTRUMENTS, "Instruments"),
             DeviceKind::Audio => (&mut self.pages[1], AUDIO, "Audio Effects"),
@@ -796,12 +734,32 @@ impl State {
                 ui.text_style_height(&egui::TextStyle::Body),
             ))
             .1;
+        self.last_instrument = self.last_instrument.filter(|&(generation, track)| {
+            generation == target.session.stamp().generation
+                && target.session.track_index(track).is_some()
+        });
+        let effect_track = target
+            .selected_track
+            .or(self.last_instrument.map(|(_, track)| track))
+            .filter(|_| !target.master_selected);
+        let new_audio = !target.blocked
+            && !target.master_selected
+            && stage == DeviceKind::Audio
+            && effect_track.is_none();
         let destination = if target.blocked {
             Err("Device editing is unavailable during the current operation.")
         } else {
-            Destination::new(target.session, target.selected_track, stage)
+            effect_destination(target.session, effect_track, stage)
         };
-        if stage != DeviceKind::Instrument || target.blocked {
+        if new_audio {
+            ui.label(theme::secondary(
+                "Activate an effect to add it on a new audio track.",
+            ));
+        } else if target.master_selected && stage == DeviceKind::Audio && !target.blocked {
+            ui.label(theme::secondary(
+                "Activate a built-in effect to add it to Master.",
+            ));
+        } else if stage != DeviceKind::Instrument || target.blocked {
             if let Err(reason) = destination {
                 ui.label(theme::secondary(reason));
             }
@@ -898,50 +856,19 @@ impl State {
                                 row.drag_source(stage)
                                     .start(&response, target.session.stamp());
                             }
-                            let activation = if stage != DeviceKind::Instrument {
-                                response.clicked().then_some(false)
-                            } else if response.clicked_by(egui::PointerButton::Primary)
-                                && let Some((now, alt)) = release
-                            {
-                                repeated_click(
-                                    &response,
-                                    now,
-                                    previous_click,
-                                    &mut self.last_row_click,
-                                )
-                                .then_some(alt)
-                            } else if response.clicked() {
-                                ui.input(|input| {
-                                    if input.has_accesskit_action_request(
-                                        response.id,
-                                        egui::accesskit::Action::Click,
-                                    ) {
-                                        return Some(false);
-                                    }
-                                    input.events.iter().find_map(|event| match event {
-                                        egui::Event::Key {
-                                            key: egui::Key::Enter | egui::Key::Space,
-                                            pressed: true,
-                                            repeat: false,
-                                            modifiers,
-                                            ..
-                                        } => Some(modifiers.alt),
-                                        _ => None,
-                                    })
-                                })
-                            } else {
-                                None
-                            };
-                            if let Some(alt) =
-                                activation.filter(|_| row.enabled(target.plugin_visibility))
+                            if let Some(modifiers) = preview_rows
+                                .activation(&response)
+                                .filter(|_| row.enabled(target.plugin_visibility))
                             {
                                 self.notice = None;
-                                self.last_row_click = None;
                                 if stage == DeviceKind::Instrument && !target.blocked {
                                     row.drag_source(stage).queue(
                                         ui.ctx(),
                                         target.session.stamp(),
-                                        device_drop::Target::instrument_activation(target, alt),
+                                        device_drop::Target::instrument_activation(
+                                            target,
+                                            modifiers.alt,
+                                        ),
                                     );
                                 } else if !target.blocked
                                     && target.master_selected
@@ -953,8 +880,18 @@ impl State {
                                         target.session.stamp(),
                                         device_drop::Target::Master,
                                     );
-                                } else if let Ok(destination) = &destination {
-                                    match destination.command(target.session, stage, row) {
+                                } else if new_audio {
+                                    row.drag_source(stage).queue(
+                                        ui.ctx(),
+                                        target.session.stamp(),
+                                        device_drop::Target::NewAudioTrack,
+                                    );
+                                } else if let Ok((track, index)) = destination {
+                                    match row.drag_source(stage).insert(
+                                        target.session,
+                                        track,
+                                        index,
+                                    ) {
                                         Ok(command) => commands.push(command),
                                         Err(error) => self.notice = Some(error),
                                     }
@@ -966,40 +903,7 @@ impl State {
                         };
                         if let Some(presets) = row.factory(stage) {
                             if presets.device_row(ui, &row.name, !terms.is_empty(), show_device) {
-                                preset_rows += presets.show(
-                                    ui,
-                                    device_terms,
-                                    destination.is_ok()
-                                        || !target.blocked
-                                            && target.master_selected
-                                            && stage == DeviceKind::Audio,
-                                    (!target.blocked).then_some(target.session.stamp()),
-                                    preview_rows,
-                                    |ui, preset| {
-                                        if !target.blocked
-                                            && target.master_selected
-                                            && stage == DeviceKind::Audio
-                                        {
-                                            device_drop::Source::Factory(preset).queue(
-                                                ui.ctx(),
-                                                target.session.stamp(),
-                                                device_drop::Target::Master,
-                                            );
-                                        } else if let Ok(destination) = &destination {
-                                            match destination.preset_commands(
-                                                target.session,
-                                                row,
-                                                preset,
-                                            ) {
-                                                Ok(edits) => {
-                                                    self.notice = None;
-                                                    commands.extend(edits);
-                                                }
-                                                Err(error) => self.notice = Some(error),
-                                            }
-                                        }
-                                    },
-                                );
+                                preset_rows += presets.show(ui, device_terms, target, preview_rows);
                                 if let Source::Builtin(kind @ (4 | 12)) = row.source
                                     && stage == DeviceKind::Instrument
                                 {
@@ -1078,36 +982,19 @@ impl State {
                                     )
                                     .on_hover_text(format!("Double-click to add · {}", entry.name));
                                 let row = project_focus(ui, row);
-                                let keyboard = row.has_focus()
-                                    && ui.input(|input| {
-                                        input.key_pressed(egui::Key::Enter)
-                                            || input.key_pressed(egui::Key::Space)
-                                    });
-                                let accesskit = ui.input(|input| {
-                                    input.has_accesskit_action_request(
-                                        row.id,
-                                        egui::accesskit::Action::Click,
-                                    )
-                                });
                                 if !target.blocked
                                     && row.drag_started()
                                     && let Some(drag) = saved.drag(entry, target.session.stamp())
                                 {
                                     row.dnd_set_drag_payload(drag);
                                 }
-                                let double_click = (row.clicked_by(egui::PointerButton::Primary))
-                                    .then_some(release)
-                                    .flatten()
-                                    .and_then(|(now, alt)| {
-                                        repeated_click(
-                                            &row,
-                                            now,
-                                            previous_click,
-                                            &mut self.last_row_click,
-                                        )
-                                        .then_some(alt)
-                                    });
-                                let mut add = double_click.is_some() || keyboard || accesskit;
+                                preview_rows.record(
+                                    &row,
+                                    Item::Unavailable("This device has no self-contained preview."),
+                                    false,
+                                );
+                                let activation = preview_rows.activation(&row);
+                                let mut add = activation.is_some();
                                 row.context_menu(|ui| {
                                     changed |= row_menu(ui, &key, options, &mut self.tag_editor);
                                     ui.separator();
@@ -1119,7 +1006,18 @@ impl State {
                                         ui.close();
                                     }
                                     if ui.button("Export…").clicked() {
-                                        saved_action = Some(SavedAction::Export((*entry).clone()));
+                                        if let Some(path) = crate::files::choose_destination(
+                                            "Export saved device",
+                                            "Custom device",
+                                            "notadevice",
+                                            None,
+                                        ) && let Some((path, entry)) = Confirmation::select(
+                                            &mut self.export,
+                                            path,
+                                            (*entry).clone(),
+                                        ) {
+                                            saved_action = Some(SavedAction::Export(entry, path));
+                                        }
                                         ui.close();
                                     }
                                     if ui
@@ -1150,7 +1048,7 @@ impl State {
                                             target.session.stamp(),
                                             device_drop::Target::instrument_activation(
                                                 target,
-                                                double_click == Some(true),
+                                                activation.is_some_and(|modifiers| modifiers.alt),
                                             ),
                                         );
                                         self.notice = None;
@@ -1196,6 +1094,9 @@ impl State {
             }
             changed = true;
         }
+        if let Some((path, entry)) = Confirmation::show(&mut self.export, ui) {
+            saved_action = Some(SavedAction::Export(entry, path));
+        }
         let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
         (changed, commands, trash_action.or(saved_action))
     }
@@ -1232,7 +1133,7 @@ impl State {
                     let confirm = ui.button("Move to Library Trash");
                     (cancel, project_focus(ui, confirm).clicked())
                 }).inner;
-                let system = if cfg!(any(target_os = "linux", target_os = "macos")) {
+                let system = if super::system_trash::SUPPORTED {
                     ui.separator();
                     ui.label("System Trash can be emptied outside NDMS. Restore there first, then restore from Library Trash.");
                     let button = ui.button("Move to System Trash");
@@ -1312,24 +1213,9 @@ impl State {
 
     pub(super) fn clear_notice(&mut self) {
         self.notice = None;
-        self.last_row_click = None;
         self.confirm_trash = None;
         self.trash_page = None;
     }
-}
-
-fn repeated_click(
-    response: &egui::Response,
-    now: f64,
-    previous: Option<(egui::Id, f64)>,
-    pending: &mut Option<(egui::Id, f64)>,
-) -> bool {
-    let delay = response
-        .ctx
-        .options(|options| options.input_options.max_double_click_delay);
-    let same_row = previous.is_some_and(|(id, then)| id == response.id && now - then < delay);
-    *pending = (!same_row).then_some((response.id, now));
-    same_row
 }
 
 fn device_row(
@@ -1398,13 +1284,8 @@ fn device_row(
     if !marks.text.is_empty() {
         button = button.right_text(marks);
     }
-    let action = if stage == DeviceKind::Instrument {
-        "Double-click to add"
-    } else {
-        "Add"
-    };
     let response = ui.add_sized([width, 20.0], button).on_hover_text(format!(
-        "{action} {} · {detail}\nDrag to a track or device chain",
+        "Double-click to add {} · {detail}\nDrag to a track or device chain",
         row.name
     ));
     if stage == DeviceKind::Instrument {
@@ -1471,6 +1352,7 @@ mod tests {
         let descriptors: Vec<_> = items
             .iter()
             .map(|(id, name, vendor)| PluginDescriptor {
+                sidechain: None,
                 id: *id,
                 instrument: false,
                 name: (*name).into(),
@@ -1541,8 +1423,11 @@ mod tests {
             )
             .unwrap();
         let stage = DeviceKind::Audio;
-        let destination = Destination::new(&session, session.track_id(0), stage).unwrap();
-        let command = destination.command(&session, stage, row).unwrap();
+        let (track, index) = effect_destination(&session, session.track_id(0), stage).unwrap();
+        let command = row
+            .drag_source(stage)
+            .insert(&session, track, index)
+            .unwrap();
         session.apply_manual(session.stamp(), &[command]).unwrap();
         let device = &session.document().manifest()["tracks"][0]["devices"][0];
         assert_eq!(device["pluginId"], alternate.to_string());

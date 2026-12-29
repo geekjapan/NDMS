@@ -119,22 +119,50 @@ pub(super) fn paste_notice(skipped: usize, drops_routes: bool) -> Option<String>
     }
 }
 
+const NOTICE: &str = "devices-editor-clipboard-notice";
+
+#[derive(Clone)]
+struct Notice {
+    generation: u64,
+    revision: Option<u64>,
+    message: String,
+}
+
 pub(super) fn report(ui: &Ui, stamp: Stamp, message: Option<String>) {
     ui.data_mut(|data| {
         data.insert_temp(
-            egui::Id::new("devices-editor-clipboard-notice"),
-            (stamp.generation, message),
+            egui::Id::new(NOTICE),
+            message.map(|message| Notice {
+                generation: stamp.generation,
+                revision: None,
+                message,
+            }),
+        );
+    });
+}
+
+pub(super) fn report_ungroup(ctx: &Context, stamp: Stamp, message: String) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(NOTICE),
+            Some(Notice {
+                generation: stamp.generation,
+                revision: Some(stamp.revision),
+                message,
+            }),
         );
     });
 }
 
 pub(super) fn show_notice(ui: &mut Ui, session: &ProjectSession) {
-    let notice = ui.data(|data| {
-        data.get_temp::<(u64, Option<String>)>(egui::Id::new("devices-editor-clipboard-notice"))
-    });
-    if let Some((generation, Some(message))) = notice
-        && generation == session.stamp().generation
+    let stamp = session.stamp();
+    let notice = ui.data(|data| data.get_temp::<Option<Notice>>(egui::Id::new(NOTICE)));
+    if let Some(Some(notice)) = notice
+        && notice.generation == stamp.generation
+        && notice
+            .revision
+            .is_none_or(|revision| revision == stamp.revision)
     {
-        ui.label(crate::theme::secondary(message));
+        ui.label(crate::theme::secondary(notice.message));
     }
 }

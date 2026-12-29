@@ -181,6 +181,7 @@ fn archive_url(kind: Kind, location: &str) -> Result<Url, Error> {
                 _,
             ],
         )
+        | (Kind::Plugin, [_, _, "releases", "download", _, _])
         | (Kind::SamplePack, [_, _, "releases", "download", _, _] | [_, _, "archive", _]) => {
             Ok(url)
         }
@@ -221,6 +222,10 @@ fn read_public(
     archive: bool,
     cancel: &Cancellation,
 ) -> Result<Box<dyn Read>, Error> {
+    #[cfg(test)]
+    if plugin_tests::RESPONSES.with_borrow(Option::is_some) {
+        return public_response(address, archive, cancel, plugin_tests::respond);
+    }
     let agent = ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -339,6 +344,9 @@ pub fn sha256(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod plugin_tests;
+
+#[cfg(test)]
 mod public_tests {
     use super::*;
 
@@ -356,9 +364,13 @@ mod public_tests {
             pack.asset("https://github.com/example/audio/archive/1.2.3.zip")
                 .is_ok()
         );
-        for kind in [Kind::Theme, Kind::Plugin] {
-            assert!(Source::nota(kind).asset(file).is_err());
-        }
+        assert!(Source::nota(Kind::Theme).asset(file).is_err());
+        assert!(Source::nota(Kind::Plugin).asset(foreign).is_ok());
+        assert!(
+            Source::nota(Kind::Plugin)
+                .asset("https://github.com/example/audio/archive/1.2.3.zip")
+                .is_err()
+        );
         for bad in [
             "file:///tmp/demo.zip",
             "https://loopback.invalid/audio/demo.zip",
@@ -479,7 +491,12 @@ mod public_tests {
             assert!(count > 0);
             assert!(catalog.packages().iter().all(|p| p.key.kind == kind));
             if kind == Kind::Plugin {
-                assert_eq!(available, 0);
+                assert!(
+                    catalog
+                        .packages()
+                        .iter()
+                        .all(|p| p.unavailable_reason().is_some())
+                );
             }
         }
     }

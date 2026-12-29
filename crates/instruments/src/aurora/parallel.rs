@@ -4,7 +4,7 @@
 
 use rayon_core::{ThreadPool, join};
 
-use super::{Aurora, IDLE_SAMPLES, Patch, Stage, VOICES, Voice, VoiceEngine};
+use super::{Aurora, IDLE_SAMPLES, Modulation, Patch, Stage, VOICES, Voice, VoiceEngine};
 
 #[cfg(test)]
 static VOICE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -29,7 +29,7 @@ impl Aurora {
         increment: [f64; 2],
         pool: &ThreadPool,
     ) {
-        let mut lfos = [[0.0; 2]; CHUNK_FRAMES];
+        let mut modulation = [Modulation::default(); CHUNK_FRAMES];
         let mut samples: [_; VOICES] = std::array::from_fn(|_| VoiceSamples {
             frames: [[0.0; 2]; CHUNK_FRAMES],
             rendered: 0,
@@ -44,14 +44,14 @@ impl Aurora {
                 self.render_linear(output, increment);
                 return;
             }
-            for frame in &mut lfos[..chunk] {
-                *frame = self.tick_lfos(increment);
+            for frame in &mut modulation[..chunk] {
+                *frame = self.tick_modulation(increment);
             }
             let active_frames = pool.install(|| {
                 self.patch.render_voice_batch(
                     &mut self.voices,
                     &mut samples,
-                    &lfos[..chunk],
+                    &modulation[..chunk],
                     self.global,
                     self.mod_wheel,
                     self.tables,
@@ -82,7 +82,7 @@ impl Patch {
         &self,
         voices: &mut [Voice],
         samples: &mut [VoiceSamples],
-        lfos: &[[f64; 2]],
+        modulation: &[Modulation],
         global: [f32; 3],
         mod_wheel: f32,
         tables: &[f32],
@@ -96,7 +96,7 @@ impl Patch {
                     self.render_voice_batch(
                         left_voices,
                         left_samples,
-                        lfos,
+                        modulation,
                         global,
                         mod_wheel,
                         tables,
@@ -106,7 +106,7 @@ impl Patch {
                     self.render_voice_batch(
                         right_voices,
                         right_samples,
-                        lfos,
+                        modulation,
                         global,
                         mod_wheel,
                         tables,
@@ -122,8 +122,8 @@ impl Patch {
             if voice.envelope[0].stage == Stage::Off {
                 continue;
             }
-            for (&lfo, frame) in lfos.iter().zip(&mut samples.frames) {
-                *frame = self.voice_sample(voice, lfo, global, mod_wheel, tables);
+            for (&controls, frame) in modulation.iter().zip(&mut samples.frames) {
+                *frame = self.voice_sample(voice, controls, global, mod_wheel, tables);
                 samples.rendered += 1;
                 if voice.envelope[0].stage == Stage::Off {
                     break;

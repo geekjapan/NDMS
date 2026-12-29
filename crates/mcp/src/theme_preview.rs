@@ -43,11 +43,11 @@ impl ThemePreviewSurface {
         match self {
             Self::Overview => (
                 "overview",
-                "The main workspace with a synthetic project and library",
+                "The main workspace with a sample project or the owner's shared project",
             ),
             Self::TopBar => (
                 "top-bar",
-                "The transport row with sample tempo and position",
+                "The transport row with sample or shared tempo and position",
             ),
             Self::Arrangement => ("arrangement", "Track headers, MIDI and audio clips"),
             Self::Mixer => (
@@ -64,7 +64,7 @@ impl ThemePreviewSurface {
             ),
             Self::Browser => (
                 "browser",
-                "The sample browser with synthetic library entries",
+                "The browser with sample entries or the owner's shared view",
             ),
             Self::Preferences => (
                 "preferences",

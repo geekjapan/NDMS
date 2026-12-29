@@ -124,13 +124,27 @@ pub enum ExportDepth {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportRequest {
     pub kind: ExportKind,
-    /// Display-only suggestion. The owner must independently select the output destination.
+    /// A single name for the owner's picker. It never identifies a destination on its own.
     pub suggested_name: String,
     pub start_beat: f64,
     pub total_beats: f64,
     pub format: ExportFormat,
     pub depth: ExportDepth,
     pub bitrate_kbps: u16,
+}
+
+impl ExportRequest {
+    /// The mix picker adds the selected format's extension.
+    pub fn mix_title(&self) -> &str {
+        if let Some((title, ext)) = self.suggested_name.rsplit_once('.')
+            && ["wav", "flac", "mp3"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        {
+            return title;
+        }
+        &self.suggested_name
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, serde::Deserialize)]
@@ -184,6 +198,19 @@ pub struct DownloadCatalog {
 }
 
 impl DownloadCatalog {
+    pub(crate) fn offers_script_download(&self, name: &str, tools: &crate::Toolsets) -> bool {
+        !self.stale
+            && self.entries.iter().any(|entry| {
+                entry.source != DownloadSource::Plugins
+                    && tools.includes(entry.source.group())
+                    && if name == "install_downloads" {
+                        entry.available
+                    } else {
+                        entry.installed_version.is_some()
+                    }
+            })
+    }
+
     pub fn new(entries: Vec<DownloadEntry>, stale: bool) -> io::Result<Self> {
         let mut keys = BTreeSet::new();
         if entries.len() > 4096
@@ -339,6 +366,7 @@ pub enum HostAction {
     MosaicPack(crate::MosaicPackAction),
     ScriptDraft(crate::ScriptDraft),
     PluginEditor(crate::PluginEditorAction),
+    PluginParameters(Box<crate::PluginParameterRequest>),
     Controller(crate::ControllerAction),
 }
 
@@ -401,8 +429,32 @@ impl HostRequestError {
     }
 }
 
+type MidiEffectReader = dyn Fn(
+        &ndms_session::ProjectSession,
+        TrackId,
+        usize,
+    ) -> Option<ndms_midi_effects::MidiEffectObserver>
+    + Send
+    + Sync;
+
+pub(crate) type MidiEffectView = (Stamp, Arc<MidiEffectReader>);
+
+type InstrumentReader = dyn Fn(&ndms_session::ProjectSession, TrackId) -> Option<ndms_instruments::InstrumentScope>
+    + Send
+    + Sync;
+
+/// Scopes of the top-level instruments in the running graph.
+#[derive(Clone)]
+pub(crate) struct InstrumentView {
+    pub stamp: Stamp,
+    pub playing: bool,
+    pub read: Arc<InstrumentReader>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct HostPublications {
+    pub midi_effects: Option<MidiEffectView>,
+    pub instruments: Option<InstrumentView>,
     pub version: u64,
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,
@@ -413,6 +465,7 @@ pub(crate) struct HostPublications {
     pub script_controllers: Option<u64>,
     pub script_output: Option<(u64, crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     pub controllers: crate::ControllerGrants,
+    pub effect_readings: Option<Arc<crate::tools::device::EffectReadings>>,
     pub device_actions_generation: Option<u64>,
     pub session: BTreeSet<SessionActionKind>,
     pub analysis_generation: Option<u64>,
@@ -586,6 +639,7 @@ impl HostPublications {
 }
 
 pub struct HostRequest {
+    pub(crate) analysis: crate::server::AnalysisStart,
     pub(crate) rpc_id: Value,
     pub(crate) tool: &'static str,
     pub(crate) action: HostAction,
@@ -817,14 +871,40 @@ fn session_action(
     })
 }
 
+fn export_name(name: &str) -> bool {
+    if !display_name(name, 128)
+        || name.trim() != name
+        || name.ends_with('.')
+        || name.contains(['<', '>', '"', '|', '?', '*'])
+        || name.contains(|ch| matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return false;
+    }
+    // Device names are special even with an audio extension on Windows.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !matches!(
+        stem.strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
 fn export_action(name: &str, args: &Value) -> Result<ExportRequest, String> {
     let (kind, display_field) = if name == "export_master" {
         (ExportKind::Master, "path")
     } else {
         (ExportKind::Stems, "folder")
     };
-    let suggested_name = args[display_field].as_str().filter(|name| display_name(name, 128))
-        .ok_or("Provide a display name without a directory. The project owner selects the destination.")?;
+    let suggested_name = args[display_field].as_str().filter(|name| export_name(name))
+        .ok_or("Suggest one file or folder name without a path. The project owner selects the destination.")?;
     let format = match args["format"]
         .as_str()
         .unwrap_or("wav")

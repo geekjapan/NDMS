@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 
 use crate::{
     Desktop, View,
-    midi_monitor::{Monitor, ScriptControllerSnapshot, ScriptInputScope},
+    midi_monitor::{ControllerInputScope, Monitor, ScriptControllerSnapshot},
 };
+
+mod inputs;
 
 struct ScriptGrant {
     lease: Arc<()>,
@@ -53,32 +55,47 @@ impl ScriptControllerRun {
 
 #[derive(Default)]
 pub(crate) struct Grants {
-    share: bool,
+    pub(super) share: bool,
+    performance: inputs::Inputs,
     pub(super) scripts: bool,
-    script_scope: Option<ScriptInputScope>,
+    input: Option<ControllerInputScope>,
     script_controls: Option<ScriptGrant>,
     change: bool,
     remove: bool,
     simulate: bool,
     reload_profiles: bool,
-    physical: Option<String>,
     sharing: bool,
     #[cfg(test)]
     synthetic_test_mode: bool,
 }
 
 impl Grants {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, scripting: bool) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        scripting: bool,
+        prefs: &crate::settings::Preferences,
+    ) {
         ui.checkbox(
             &mut self.share,
             "Share this controller input, loaded profile information, and the Session and device selections",
         );
+        if self.share && self.input.is_none() {
+            ui.label(
+                "For MIDI Learn, connect a uniquely named controller and turn sharing off and on.",
+            );
+        }
+        if self.share {
+            self.performance.show(ui, prefs);
+        } else {
+            self.performance = inputs::Inputs::default();
+        }
         if self.share && scripting {
             ui.checkbox(&mut self.scripts, "Let approved local scripts read this project's shared MIDI input, recent activity, mappings, profiles and device focus");
         } else {
             self.scripts = false;
         }
-        if self.share && scripting && self.script_scope.is_some() {
+        if self.share && scripting && self.input.is_some() {
             let mut change = self.script_controls.is_some();
             let mut remove = self
                 .script_controls
@@ -94,7 +111,7 @@ impl Grants {
                 .is_some_and(|grant| grant.reload_profiles);
             if change {
                 if self
-                    .script_scope
+                    .input
                     .as_ref()
                     .is_some_and(|scope| scope.profile_scope.is_some())
                 {
@@ -135,7 +152,7 @@ impl Grants {
     fn set_script_controls(&mut self, change: bool, remove: bool, reload_profiles: bool) {
         let reload_profiles = reload_profiles
             && self
-                .script_scope
+                .input
                 .as_ref()
                 .is_some_and(|scope| scope.profile_scope.is_some());
         if !change {
@@ -153,11 +170,11 @@ impl Grants {
         }
     }
 
-    fn sync_script_scope(&mut self, scope: Option<ScriptInputScope>) {
-        if !self.share || self.script_scope != scope {
+    fn sync_input(&mut self, scope: Option<ControllerInputScope>) {
+        if !self.share || self.input != scope {
             self.script_controls = None;
         }
-        self.script_scope = scope;
+        self.input = scope;
     }
 
     #[cfg(test)]
@@ -171,8 +188,7 @@ impl Grants {
     ) {
         self.share = true;
         self.scripts = read;
-        self.physical = monitor.mcp_input(session);
-        self.sync_script_scope(monitor.script_input_scope(session));
+        self.sync_input(monitor.controller_input_scope(session));
         self.set_script_controls(change, remove, false);
     }
 
@@ -184,7 +200,7 @@ impl Grants {
         self.simulate = enabled;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn allow_script_reload_for_test(&mut self) {
         self.set_script_controls(true, false, true);
     }
@@ -196,15 +212,14 @@ impl Grants {
     ) -> Option<ScriptControllerRun> {
         let grant = self.script_controls.as_ref().filter(|_| self.share)?;
         let snapshot = monitor.script_controller_snapshot(session)?;
-        if self.script_scope.as_ref() != Some(&snapshot.scope) {
+        if self.input.as_ref() != Some(&snapshot.scope) {
             return None;
         }
         Some(ScriptControllerRun {
             lease: Arc::downgrade(&grant.lease),
             remove: grant.remove,
             reload_profiles: grant.reload_profiles,
-            mapping_count: (self.scripts && self.physical.as_ref() == Some(&snapshot.scope.uid))
-                .then_some(snapshot.mapping_count()),
+            mapping_count: self.scripts.then_some(snapshot.mapping_count()),
             snapshot,
             focus: None,
         })
@@ -222,15 +237,13 @@ impl Grants {
             .as_ref()
             .filter(|grant| {
                 self.share
-                    && self.script_scope.as_ref() == Some(&run.snapshot.scope)
+                    && self.input.as_ref() == Some(&run.snapshot.scope)
                     && Weak::ptr_eq(&run.lease, &Arc::downgrade(&grant.lease))
                     && (!action.removes_mappings() || grant.remove)
                     && (!matches!(action, MidiControllerAction::ReloadProfiles)
                         || grant.reload_profiles)
                     && (action.mapping_index().is_none()
-                        || (run.mapping_count.is_some()
-                            && self.scripts
-                            && self.physical.as_ref() == Some(&run.snapshot.scope.uid)))
+                        || (run.mapping_count.is_some() && self.scripts))
             })
             .ok_or(ScriptError::Input("MIDI controller permission changed"))?;
         monitor
@@ -238,31 +251,35 @@ impl Grants {
             .map_err(|_| ScriptError::Input("MIDI controller changed before confirmation"))
     }
 
+    fn physical_uid(&self) -> Option<&str> {
+        self.input.as_ref().map(|input| input.uid.as_str())
+    }
+
     fn sync(
         &mut self,
-        input: Option<String>,
+        input: Option<ControllerInputScope>,
         idle: bool,
         test_enabled: bool,
         profile_scope: Option<u64>,
     ) -> ControllerGrants {
-        if self.share && !self.sharing {
-            self.physical = input.clone();
+        let same_connection = self
+            .input
+            .as_ref()
+            .zip(input.as_ref())
+            .is_some_and(|(was, now)| was.uid == now.uid && was.connection == now.connection);
+        let approved = self.share && (!self.sharing || same_connection);
+        if !self.share || (!approved && (self.input.is_some() || input.is_some())) {
+            self.scripts = false;
         }
         self.sharing = self.share;
-        if !self.share || self.physical != input {
-            self.scripts = false;
-            self.physical = None;
-        }
+        let can_reload = input.is_none() || approved;
+        self.sync_input(input.filter(|_| approved));
         ControllerGrants {
             share: self.share,
             change: self.change && idle,
             remove: self.remove,
             simulate: self.simulate && test_enabled,
-            reload_scope: if self.reload_profiles
-                && self.change
-                && idle
-                && (input.is_none() || self.physical == input)
-            {
+            reload_scope: if self.reload_profiles && self.change && idle && can_reload {
                 profile_scope
             } else {
                 None
@@ -272,11 +289,7 @@ impl Grants {
 
     fn script_profiles(&self, monitor: &mut Monitor, session: &ProjectSession) -> Option<Value> {
         let mut profiles = monitor
-            .mcp(
-                &ControllerAction::Profiles,
-                session,
-                self.physical.as_deref(),
-            )
+            .mcp(&ControllerAction::Profiles, session, self.physical_uid())
             .ok()?;
         // Local profile filenames and load diagnostics stay on the host.
         for profile in profiles["profiles"].as_array_mut()? {
@@ -292,12 +305,12 @@ impl Grants {
         session: &ndms_session::ProjectSession,
         focus: impl FnOnce() -> serde_json::Value,
     ) -> Option<ndms_mcp::ControllerReadSnapshot> {
-        if !self.share || !self.scripts || self.physical != monitor.mcp_input(session) {
+        if !self.share || !self.scripts || self.input != monitor.controller_input_scope(session) {
             return None;
         }
-        let mappings = monitor.script_mappings(session, self.physical.as_deref())?;
+        let mappings = monitor.script_mappings(session, self.physical_uid())?;
         let profiles = self.script_profiles(monitor, session)?;
-        let mut read = |action| monitor.mcp(&action, session, self.physical.as_deref()).ok();
+        let mut read = |action| monitor.mcp(&action, session, self.physical_uid()).ok();
         Some(ndms_mcp::ControllerReadSnapshot {
             devices: read(ControllerAction::Devices)?,
             controllers: read(ControllerAction::Controllers)?,
@@ -315,17 +328,13 @@ impl Grants {
         action: &MidiControllerAction,
         focus: Option<Value>,
     ) -> Value {
-        if !self.share || !self.scripts || self.physical != monitor.mcp_input(session) {
+        if !self.share || !self.scripts || self.input != monitor.controller_input_scope(session) {
             return Value::Null;
         }
         match action {
             MidiControllerAction::StepDevice { .. } => focus.unwrap_or_default(),
             MidiControllerAction::SetController { port_uid, .. } => monitor
-                .mcp(
-                    &ControllerAction::Controllers,
-                    session,
-                    self.physical.as_deref(),
-                )
+                .mcp(&ControllerAction::Controllers, session, self.physical_uid())
                 .ok()
                 .and_then(|rows| {
                     rows.as_array()?
@@ -359,6 +368,8 @@ fn test_mode(_grants: &Grants) -> bool {
 }
 
 #[cfg(test)]
+mod profiles;
+#[cfg(test)]
 mod tests;
 
 impl Desktop {
@@ -366,36 +377,43 @@ impl Desktop {
         let script_idle = self.script_controller_idle();
         let grants = &mut self.mcp.host.controllers;
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &self.workspace) else {
-            grants.sync_script_scope(None);
+            grants.sync_input(None);
+            grants.performance = inputs::Inputs::default();
             self.midi_monitor.sync_script_learn(None);
             return;
         };
         if !server.has_toolset("controllers") {
-            grants.sync_script_scope(None);
+            grants.sync_input(None);
+            grants.performance = inputs::Inputs::default();
             self.midi_monitor.sync_script_learn(None);
             return;
         }
         let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
-        let scope = server
-            .has_toolset("scripting")
-            .then(|| self.midi_monitor.script_input_scope(&workspace.session))
-            .flatten();
-        grants.sync_script_scope(scope);
+        if grants.share {
+            grants
+                .performance
+                .sync(workspace.session.stamp().generation, &self.settings.current);
+        } else {
+            grants.performance = inputs::Inputs::default();
+        }
+        if grants.share && !grants.sharing {
+            self.midi_monitor.clear_shared_activity();
+        }
+        let state = grants.sync(
+            self.midi_monitor.controller_input_scope(&workspace.session),
+            idle,
+            test_mode(grants),
+            self.midi_monitor.profile_scope(),
+        );
+        if !server.has_toolset("scripting") {
+            grants.script_controls = None;
+        }
         self.midi_monitor.sync_script_learn(
             grants
                 .script_controls
                 .as_ref()
                 .filter(|_| script_idle)
                 .map(|grant| &grant.lease),
-        );
-        if grants.share && !grants.sharing {
-            self.midi_monitor.clear_shared_activity();
-        }
-        let state = grants.sync(
-            self.midi_monitor.mcp_input(&workspace.session),
-            idle,
-            test_mode(grants),
-            self.midi_monitor.profile_scope(),
         );
         if !state.change {
             self.midi_monitor.revoke_remote_learn();
@@ -423,20 +441,35 @@ impl Desktop {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return;
         }
-        let grants = &self.mcp.host.controllers;
+        let grants = &mut self.mcp.host.controllers;
         if !grants.share {
             request.finish(Err(HostRequestError::Denied), stamp);
             return;
         }
-        let result = if matches!(action, ControllerAction::ReloadProfiles) {
-            let input = self.midi_monitor.mcp_input(&workspace.session);
+        let result = if let ControllerAction::SetDevice { uid, enabled } = action
+            && uid.starts_with("performance-")
+        {
+            if !grants.change
+                || self.recording.busy()
+                || self.modal.is_some()
+                || self.after_export.is_some()
+                || self.settings.is_open()
+            {
+                Err(HostRequestError::Denied)
+            } else {
+                grants
+                    .performance
+                    .set_enabled(uid, *enabled, &mut self.settings.current)
+            }
+        } else if matches!(action, ControllerAction::ReloadProfiles) {
+            let input = self.midi_monitor.controller_input_scope(&workspace.session);
             if !grants.change
                 || !grants.reload_profiles
                 || self.recording.busy()
                 || self.modal.is_some()
                 || self.after_export.is_some()
                 || self.midi_monitor.profile_scope().is_none()
-                || (input.is_some() && grants.physical != input)
+                || (input.is_some() && grants.input != input)
             {
                 Err(HostRequestError::Denied)
             } else {
@@ -452,7 +485,7 @@ impl Desktop {
             })
         } else if let ControllerAction::Focus { port, direction } = action {
             if port.as_deref().is_some_and(|port| {
-                (grants.physical.as_deref() != Some(port)
+                (grants.physical_uid() != Some(port)
                     || self.midi_monitor.mcp_input(&workspace.session).as_deref() != Some(port))
                     && !self.midi_monitor.has_test_port(port)
             }) {
@@ -466,7 +499,18 @@ impl Desktop {
             }
         } else {
             self.midi_monitor
-                .mcp(action, &workspace.session, grants.physical.as_deref())
+                .mcp_controller(
+                    action,
+                    &workspace.session,
+                    grants.physical_uid(),
+                    grants.change,
+                )
+                .map(|mut response| {
+                    grants
+                        .performance
+                        .append(action, &mut response, &self.mcp.host.midi);
+                    response
+                })
         };
         request.finish(result.map(HostOutcome::Controller), stamp);
     }

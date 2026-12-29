@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
+use ndms_project::ProjectDocument;
 use serde_json::{Map, Value};
 
 use crate::SaveError;
@@ -12,15 +13,25 @@ use schema::{Shape, field};
 
 pub(crate) fn validate(
     before: &Value,
-    after: &Value,
+    source: &ProjectDocument,
+    document: &ProjectDocument,
     bundle: &Path,
     managed_pattern: bool,
-    managed_midi_map: bool,
     managed_freeze: bool,
 ) -> Result<(), SaveError> {
-    preserve(before, after, Shape::Object("ProjectDocument"), "")?;
+    let after = document.manifest();
+    let same_audio_order = document.has_source_audio_order(source);
+    let managed_midi_map = document.midi_map_tracks_managed();
+    let managed_overrides = document.controller_overrides_managed();
+    preserve(
+        before,
+        after,
+        Shape::Object("ProjectDocument"),
+        "",
+        same_audio_order,
+    )?;
     let sidecar = [
-        "controlleroverrides.json",
+        ndms_project::CONTROLLER_OVERRIDES_SIDECAR,
         ndms_project::FREEZE_LINKS_SIDECAR,
         "midimap.json",
         "modular-layout.json",
@@ -31,12 +42,14 @@ pub(crate) fn validate(
     .find(|name| {
         (!managed_pattern || *name != ndms_project::PATTERN_ROWS_SIDECAR)
             && (!managed_midi_map || *name != ndms_project::MIDI_MAP_SIDECAR)
+            && (!managed_overrides || *name != ndms_project::CONTROLLER_OVERRIDES_SIDECAR)
             && (!managed_freeze || *name != ndms_project::FREEZE_LINKS_SIDECAR)
             && bundle.join(name).exists()
     });
     if let Some(sidecar) = sidecar
         && let (Some(old), Some(new)) = (before["tracks"].as_array(), after["tracks"].as_array())
         && old != new
+        && !(same_audio_order && old.len() == new.len())
     {
         let mut pairing = Pairing::new(old, new);
         for (index, exact) in pairing.exact.clone().into_iter().enumerate() {
@@ -49,13 +62,19 @@ pub(crate) fn validate(
     Ok(())
 }
 
-fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(), SaveError> {
+fn preserve(
+    before: &Value,
+    after: &Value,
+    shape: Shape,
+    path: &str,
+    same_audio_order: bool,
+) -> Result<(), SaveError> {
     if before == after || !contains_opaque(before, shape) {
         return Ok(());
     }
     // Two slots can become identical when one capture reuses the other's JPEG.
     if let Shape::Array(record @ ("TrackDto" | "DeviceDto")) = shape
-        && same_rows_after_preview_edits(before, after, record)
+        && same_rows_after_hosted_edits(before, after, record)
     {
         return Ok(());
     }
@@ -65,7 +84,7 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
                 let shape = field(record, key);
                 let path = format!("{path}/{key}");
                 match after.get(key) {
-                    Some(updated) => preserve(value, updated, shape, &path)?,
+                    Some(updated) => preserve(value, updated, shape, &path, same_audio_order)?,
                     None if contains_opaque(value, shape) => return Err(SaveError::Metadata(path)),
                     None => {}
                 }
@@ -74,6 +93,23 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
         Shape::Array(record) if before.is_array() && after.is_array() => {
             let old = before.as_array().expect("array");
             let new = after.as_array().expect("array");
+            // Names can repeat, and a clip can land on a peer's former beat.
+            // Only these two arrays have their ordered IDs checked by the session.
+            if same_audio_order
+                && matches!(record, "TrackDto" | "AudioClipDto")
+                && old.len() == new.len()
+            {
+                for (index, (original, updated)) in old.iter().zip(new).enumerate() {
+                    preserve(
+                        original,
+                        updated,
+                        Shape::Object(record),
+                        &format!("{path}/{index}"),
+                        record == "TrackDto",
+                    )?;
+                }
+                return Ok(());
+            }
             let mut pairing = Pairing::new(old, new);
             for (index, value) in old.iter().enumerate() {
                 if pairing.exact[index].is_none() && contains_opaque(value, Shape::Object(record)) {
@@ -81,7 +117,7 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
                     let matched = pairing
                         .match_record(record, index)
                         .ok_or_else(|| SaveError::Metadata(path.clone()))?;
-                    preserve(value, &new[matched], Shape::Object(record), &path)?;
+                    preserve(value, &new[matched], Shape::Object(record), &path, false)?;
                 }
             }
         }
@@ -155,7 +191,7 @@ impl<'a> Pairing<'a> {
         if record == "DeviceDto"
             && let Some(updated) = self.new.get(old_index)
             && !self.new_matched[old_index]
-            && same_hosted_device_after_preview_edit(original, updated, "builtinKind")
+            && same_hosted_device_after_edit(original, updated, "builtinKind")
         {
             self.new_matched[old_index] = true;
             return Some(old_index);
@@ -184,7 +220,13 @@ impl<'a> Pairing<'a> {
             "WavetableDto" => (&["osc"], &[]),
             _ => return None,
         };
-        for keys in [strong, weak] {
+        // Piano-roll auto expansion changes length while the clip stays on its beat.
+        let resize: &[&str] = if record == "MidiClipDto" && original["startBeat"].is_number() {
+            &["startBeat", "clipSourceId"]
+        } else {
+            &[]
+        };
+        for keys in [strong, weak, resize] {
             if !keys
                 .iter()
                 .any(|key| original.get(key).is_some_and(|value| !value.is_null()))
@@ -237,7 +279,7 @@ impl<'a> Pairing<'a> {
     }
 }
 
-fn same_rows_after_preview_edits(before: &Value, after: &Value, record: &str) -> bool {
+fn same_rows_after_hosted_edits(before: &Value, after: &Value, record: &str) -> bool {
     let (Some(before), Some(after)) = (before.as_array(), after.as_array()) else {
         return false;
     };
@@ -245,14 +287,14 @@ fn same_rows_after_preview_edits(before: &Value, after: &Value, record: &str) ->
         && before.iter().zip(after).all(|(old, new)| {
             old == new
                 || match record {
-                    "TrackDto" => same_track_after_preview_edits(old, new),
-                    "DeviceDto" => same_hosted_device_after_preview_edit(old, new, "builtinKind"),
+                    "TrackDto" => same_track_after_hosted_edits(old, new),
+                    "DeviceDto" => same_hosted_device_after_edit(old, new, "builtinKind"),
                     _ => false,
                 }
         })
 }
 
-fn same_track_after_preview_edits(before: &Value, after: &Value) -> bool {
+fn same_track_after_hosted_edits(before: &Value, after: &Value) -> bool {
     let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
         return false;
     };
@@ -263,18 +305,24 @@ fn same_track_after_preview_edits(before: &Value, after: &Value) -> bool {
             || instrument
                 .0
                 .zip(instrument.1)
-                .is_some_and(|(old, new)| same_hosted_device_after_preview_edit(old, new, "kind")))
+                .is_some_and(|(old, new)| same_hosted_device_after_edit(old, new, "kind")))
         && (devices.0 == devices.1
             || devices
                 .0
                 .zip(devices.1)
-                .is_some_and(|(old, new)| same_rows_after_preview_edits(old, new, "DeviceDto")))
+                .is_some_and(|(old, new)| same_rows_after_hosted_edits(old, new, "DeviceDto")))
 }
 
-fn same_hosted_device_after_preview_edit(before: &Value, after: &Value, kind: &str) -> bool {
+fn same_hosted_device_after_edit(before: &Value, after: &Value, kind: &str) -> bool {
     let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
         return false;
     };
+    if before.get(kind).and_then(Value::as_i64) != Some(-1) {
+        return false;
+    }
+    if same_vst3_after_relink(before, after) || same_vst3_after_relink(after, before) {
+        return true;
+    }
     let old_preview = before.get("preview");
     let new_preview = after.get("preview");
     let references = [
@@ -283,11 +331,10 @@ fn same_hosted_device_after_preview_edit(before: &Value, after: &Value, kind: &s
         before.get("state"),
         after.get("state"),
     ];
-    before.get(kind).and_then(Value::as_i64) == Some(-1)
-        && before
-            .get("pluginId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty())
+    before
+        .get("pluginId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
         && old_preview != new_preview
         && [old_preview, new_preview]
             .into_iter()
@@ -301,6 +348,24 @@ fn same_hosted_device_after_preview_edit(before: &Value, after: &Value, kind: &s
             .iter()
             .all(|value| matches!(value, None | Some(Value::Null | Value::String(_))))
         && same_fields_except(before, after, &["preview", "state"])
+}
+
+fn same_vst3_after_relink(legacy: &Map<String, Value>, linked: &Map<String, Value>) -> bool {
+    let Some(saved) = legacy
+        .get("pluginId")
+        .and_then(Value::as_str)
+        .and_then(ndms_project::vst3_identity::LegacyVst3::parse)
+    else {
+        return false;
+    };
+    let Some(current) = linked.get("pluginId").and_then(Value::as_str) else {
+        return false;
+    };
+    saved.matches_id(current)
+        && (legacy.get("pluginName") == linked.get("pluginName")
+            || (legacy.get("pluginName").is_none_or(Value::is_null)
+                && linked.get("pluginName").and_then(Value::as_str) == Some(saved.name)))
+        && same_fields_except(legacy, linked, &["pluginId", "pluginName"])
 }
 
 fn same_fields_except(

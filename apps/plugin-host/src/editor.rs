@@ -6,7 +6,7 @@ use ndms_plugins::{EditorInfo, EditorKeyEvent, EditorKeyRouter, PluginError};
 use objc2::{
     MainThreadMarker, msg_send,
     rc::{Allocated, Retained, autoreleasepool},
-    runtime::{AnyClass, AnyProtocol, NSObjectProtocol},
+    runtime::{AnyClass, AnyObject, AnyProtocol, NSObjectProtocol},
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
@@ -15,6 +15,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRange, NSRect, NSSize, NSString};
 
 use crate::backend::PluginBackend;
+
+mod au;
 
 #[link(name = "CoreAudioKit", kind = "framework")]
 unsafe extern "C" {
@@ -25,6 +27,7 @@ unsafe extern "C" {
 #[derive(Default)]
 pub struct Editor {
     window: Option<Retained<NSWindow>>,
+    au_factory: Option<Retained<AnyObject>>,
     pub(crate) preview: crate::editor_preview::EditorPreview,
     keys: EditorKeyRouter,
     focus: WindowFocus,
@@ -49,15 +52,19 @@ impl Editor {
 
             let au = backend.editor_target();
             let view: Retained<NSView> = match au {
-                Some(unit) => {
-                    // CoreAudioKit owns these controls for this exact hosted AU.
-                    let view: Option<Retained<NSView>> = unsafe {
-                        let allocation: Allocated<NSView> = msg_send![&AU_GENERIC_VIEW, alloc];
-                        msg_send![allocation, initWithAudioUnit: unit]
-                    };
-                    view.ok_or(PluginError::Protocol(
-                        "Audio Unit editor could not be created",
-                    ))?
+                Some((unit, root)) => {
+                    if let Some((view, factory)) = au::native_view(unit, root, mtm) {
+                        self.au_factory = Some(factory);
+                        view
+                    } else {
+                        let view: Option<Retained<NSView>> = unsafe {
+                            let allocation: Allocated<NSView> = msg_send![&AU_GENERIC_VIEW, alloc];
+                            msg_send![allocation, initWithAudioUnit: unit]
+                        };
+                        view.ok_or(PluginError::Protocol(
+                            "Audio Unit editor could not be created",
+                        ))?
+                    }
                 }
                 None => NSView::initWithFrame(
                     mtm.alloc(),
@@ -208,6 +215,7 @@ impl Editor {
             // Release the view and its AU listeners before the hosting worker disposes the AU.
             window.setContentView(None);
         }
+        self.au_factory = None;
     }
 }
 

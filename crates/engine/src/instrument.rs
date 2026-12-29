@@ -278,6 +278,8 @@ impl PlayedInstrument {
             }
             let end = offset + span;
             let count = events.partition_point(|event| (event.frame_offset as usize) < end);
+            self.automation
+                .fill_aurora_bends(&mut self.instrument, clock, frame, span, count != 0);
             let (current, remaining) = events.split_at_mut(count);
             for event in current.iter_mut() {
                 event.frame_offset -= offset as u32;
@@ -718,37 +720,28 @@ impl MidiRender {
         true
     }
 
-    pub(crate) fn retain_midi_on_wrap(&mut self, landing: u64, phase: f64) -> bool {
-        if self.loop_releases.is_none()
-            || self.uses_player()
-            || self.timeline.has_articulation_switches()
-            || self.player.has_articulation_holds()
-        {
+    pub(crate) fn retain_midi_on_wrap(
+        &mut self,
+        landing: u64,
+        phase: f64,
+        previous_end: u64,
+    ) -> bool {
+        if self.loop_releases.is_none() {
             return false;
         }
-        self.player.sync_arrangement_with_phase(landing, phase);
-        if landing != 0 || phase != 0.0 {
-            // Chase held Arrangement notes without issuing an all-notes-off to live input.
-            self.player.wrap_session_with_phase(landing, phase);
+        let indexed = self.mode == Schedule::Indexed;
+        if indexed && landing == 0 && phase == 0.0 && !self.timeline.has_articulation_switches() {
+            self.player.sync_arrangement(landing);
+        } else {
+            self.player.wrap_arrangement_with_phase(
+                landing,
+                phase,
+                indexed.then_some(previous_end),
+            );
             self.mode = Schedule::Chase;
         }
         self.seam = Seam::Loop;
         true
-    }
-
-    pub fn wrap_arrangement(&mut self, landing: u64, phase: f64, previous_end: u64) {
-        let indexed = self.mode == Schedule::Indexed;
-        if !self.timeline.has_articulation_switches() && !self.player.has_articulation_holds() {
-            self.seek(landing, phase, false, false);
-            return;
-        }
-        self.live.reset(false);
-        if let Some(routes) = &mut self.routes {
-            routes.reset(false);
-        }
-        self.player
-            .wrap_arrangement_with_phase(landing, phase, indexed.then_some(previous_end));
-        self.mode = Schedule::Chase;
     }
 
     pub fn queue_scene(
@@ -1499,6 +1492,12 @@ impl MidiRender {
             &[crate::midi_effects::CcRoute],
         ),
     ) -> Option<&[MidiEvent]> {
+        let clip_lengths = matches!(instrument.instrument, TrackInstrument::Rack(..))
+            && instrument.chain.preserves_note_lengths()
+            && !self
+                .routes
+                .as_ref()
+                .is_some_and(|routes| routes.is_receiver(track));
         let events = if let Some((pcm, events)) = keys.prepared {
             frames.copy_from_slice(pcm);
             self.input.clear();
@@ -1526,6 +1525,7 @@ impl MidiRender {
                         instrument.instrument.output_manages_note_releases(),
                     ),
                     instrument.instrument.custom_device().is_some(),
+                    Some(&self.timeline),
                 )?;
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {
@@ -1597,6 +1597,10 @@ impl MidiRender {
         }
         crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {
+            notes: ndms_racks::NoteTimelines {
+                expression: Some(&self.timeline),
+                lengths: clip_lengths.then_some(&self.timeline),
+            },
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
             stopped: self.live.preview,

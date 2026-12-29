@@ -147,6 +147,7 @@ mod tests {
     fn hosted_automation_compiles_stable_ids_into_normalized_sample_offset_events() {
         let mut info = PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id: PluginId::Vst2(77),
                 name: "Synthetic EQ".into(),
                 vendor: None,

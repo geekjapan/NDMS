@@ -6,20 +6,26 @@ use std::f64::consts::{PI, TAU};
 
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Rect, Shape, Stroke, StrokeKind, Ui};
 
-use super::{Panel, fraction, frequency, kind};
+use super::{Panel, compact::Controls, fraction, frequency, kind};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
+mod controls;
+pub(super) use controls::{Lfo, sections};
+
 const VOICE_INK: [Color32; 3] = [SOLO, AMBER, MUTED];
-const FLANGER_DIV: [f64; 9] = [8., 4., 2., 1.5, 1., 2. / 3., 0.5, 1. / 3., 0.25];
-const PHASER_DIV: [f64; 9] = [16., 8., 4., 2., 1.5, 1., 2. / 3., 0.5, 0.25];
-const CHORUS_DIV: [f64; 9] = [16., 8., 4., 2., 1., 2. / 3., 0.5, 1. / 3., 0.25];
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    card(ui, panel, Some(controls));
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let on = panel.card.value["bypassed"] != true;
+    card(ui, panel, None);
+}
+
+fn card(ui: &mut Ui, panel: &mut Panel<'_>, compact: Option<&Controls>) {
     match kind(panel.card) {
-        Some(23) => sweep(ui, panel, false, on),
-        Some(24) => sweep(ui, panel, true, on),
-        Some(25) => chorus(ui, panel, on),
+        Some(kind @ (23 | 24)) => controls::sweep(ui, panel, kind == 24, compact),
+        Some(25) => controls::chorus(ui, panel, compact),
         _ => (),
     }
 }
@@ -57,17 +63,6 @@ fn scope(panel: &Panel<'_>, slot: usize) -> Option<f64> {
 
 fn phase(panel: &Panel<'_>, slot: usize) -> Option<f64> {
     scope(panel, slot).filter(|v| (0.0..2.0).contains(v))
-}
-
-fn rate(panel: &Panel<'_>, sync: usize, division: usize, bpm: usize, beats: &[f64; 9]) -> f64 {
-    if normalized(panel, sync) >= 0.5 {
-        scope(panel, bpm)
-            .filter(|v| *v > 0.0)
-            .unwrap_or_else(|| panel.preview_bpm())
-            / (60.0 * beats[selector(normalized(panel, division), 8)])
-    } else {
-        0.02 * 400.0_f64.powf(normalized(panel, 0))
-    }
 }
 
 fn wave(shape: usize, position: f64) -> f64 {
@@ -202,7 +197,43 @@ fn response_layer(
     }
 }
 
-fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
+struct Readings {
+    on: bool,
+    rows: [(&'static str, String, f64, f64); 2],
+}
+
+impl Readings {
+    fn show(self, ui: &mut Ui) {
+        for ((label, value, low, high), color) in self.rows.into_iter().zip([SOLO, AMBER]) {
+            let text = if self.on { value.as_str() } else { "—" };
+            ui.label(format!("{label} {text}"));
+            let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 5.));
+            let x = |v: f64| egui::lerp(rect.x_range(), v.clamp(0., 1.) as f32);
+            let p = ui.painter_at(rect);
+            p.hline(rect.x_range(), rect.center().y, Stroke::new(3., GRID));
+            if self.on {
+                p.hline(x(low)..=x(high), rect.center().y, Stroke::new(3., color));
+            }
+        }
+    }
+}
+
+fn feedback_mode(phaser: bool, feedback: f64) -> &'static str {
+    if feedback.abs() >= 0.85 {
+        "resonant"
+    } else if feedback <= -0.15 {
+        "negative"
+    } else if feedback >= 0.15 {
+        "positive"
+    } else if phaser {
+        "clean"
+    } else {
+        "through"
+    }
+}
+
+fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, hz: f64) -> Readings {
+    let on = panel.card.value["bypassed"] != true;
     let label = if phaser {
         "All-pass response"
     } else {
@@ -214,12 +245,12 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
     } else {
         "Drag horizontally for Delay and vertically for Feedback. Double-click to reset."
     };
-    let Some(plot) = panel.plot(ui, 112.0, help) else {
-        return;
-    };
+    let plot = panel.plot(ui, 112.0, help);
     let mut base = normalized(panel, 1);
     let mut feedback = normalized(panel, 3);
-    if let Some(g) = plot.gesture {
+    if let Some(plot) = &plot
+        && let Some(g) = plot.drag(ui)
+    {
         let delta = drag_delta(ui, g);
         let dx = f64::from(delta.x / plot.rect.width().max(120.0));
         let dy = f64::from(delta.y / plot.rect.height());
@@ -258,7 +289,7 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
         .then(|| {
             scope(panel, 6).filter(|v| *v > 0.0)?;
             let head = phase(panel, 5)?;
-            let taps = if plot.gesture.is_some() {
+            let taps = if plot.as_ref().is_some_and(|plot| plot.gesture.is_some()) {
                 [trace(0, head), trace(1, head)]
             } else {
                 [
@@ -270,35 +301,37 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
         })
         .flatten();
     let taps = live.map_or([base; 2], |(_, taps)| taps);
-    let rect = plot.rect.shrink(5.0);
-    let p = ui.painter().with_clip_rect(plot.rect);
-    let x = |hz| egui::lerp(rect.x_range(), fraction(hz) as f32);
-    let zero = rect.top() + rect.height() / 4.0;
-    p.hline(rect.x_range(), zero, Stroke::new(1.0, LINE));
-    if rect.width() >= 96.0 {
-        for (hz, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
-            p.vline(x(hz), rect.y_range(), Stroke::new(1.0, GRID));
+    let mix = normalized(panel, 4);
+    if let Some(plot) = &plot {
+        let rect = plot.rect.shrink(5.0);
+        let p = ui.painter().with_clip_rect(plot.rect);
+        let x = |hz| egui::lerp(rect.x_range(), fraction(hz) as f32);
+        let zero = rect.top() + rect.height() / 4.0;
+        p.hline(rect.x_range(), zero, Stroke::new(1.0, LINE));
+        if rect.width() >= 96.0 {
+            for (hz, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
+                p.vline(x(hz), rect.y_range(), Stroke::new(1.0, GRID));
+                axis(
+                    &p,
+                    egui::pos2(x(hz) + 3.0, rect.bottom()),
+                    Align2::LEFT_BOTTOM,
+                    label,
+                );
+            }
             axis(
                 &p,
-                egui::pos2(x(hz) + 3.0, rect.bottom()),
+                egui::pos2(rect.left() + 2.0, zero),
                 Align2::LEFT_BOTTOM,
-                label,
+                "0 dB",
             );
         }
-        axis(
-            &p,
-            egui::pos2(rect.left() + 2.0, zero),
-            Align2::LEFT_BOTTOM,
-            "0 dB",
-        );
-    }
-    let mix = normalized(panel, 4);
-    if on {
-        if phaser && (20.0..20_000.0).contains(&taps[0]) {
-            p.vline(x(taps[0]), rect.y_range(), Stroke::new(1.0, MUTED));
-        }
-        for ch in (0..2).rev() {
-            response_layer(&p, rect, response, taps[ch], mix, feedback, VOICE_INK[ch]);
+        if on {
+            if phaser && (20.0..20_000.0).contains(&taps[0]) {
+                p.vline(x(taps[0]), rect.y_range(), Stroke::new(1.0, MUTED));
+            }
+            for ch in (0..2).rev() {
+                response_layer(&p, rect, response, taps[ch], mix, feedback, VOICE_INK[ch]);
+            }
         }
     }
     let amount = if phaser {
@@ -307,12 +340,14 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
         format!("Delay {base:.2} ms")
     };
     ui.label(format!("{amount} · Feedback {:+.0}%", feedback * 100.0));
-    if on
-        && mix > 0.0
-        && let Some(notch) = response.notch_frequencies(taps[0], feedback < 0.0).next()
-    {
-        let db = magnitude_db(mix, feedback, if feedback < 0.0 { TAU } else { PI });
-        ui.label(format!("First L notch {notch:.0} Hz · {db:.1} dB"));
+    if on {
+        let mode = feedback_mode(phaser, feedback);
+        let [l, r] = taps;
+        ui.label(if phaser {
+            format!("{mode} · L {l:.0} · R {r:.0} Hz")
+        } else {
+            format!("{mode} · L {l:.2} · R {r:.2} ms")
+        });
     }
     let max = 2.0 * base;
     let map = |v| if phaser { fraction(v) } else { v / max };
@@ -331,13 +366,6 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
             timeline_labels(ui, rect, "0 ms", &format!("{max:.2} ms"));
         }
     }
-    let hz = rate(
-        panel,
-        6,
-        7,
-        7,
-        if phaser { &PHASER_DIV } else { &FLANGER_DIV },
-    );
     ui.horizontal_wrapped(|ui| {
         ui.colored_label(VOICE_INK[0], "L");
         ui.colored_label(VOICE_INK[1], "R");
@@ -346,6 +374,33 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
             ui.label("Bypassed");
         }
     });
+    if let Some(plot) = &plot {
+        panel.pad_fields(ui, plot, [1, 3]);
+    }
+    let lag = if feedback < 0. { TAU } else { PI };
+    let db = magnitude_db(mix, feedback, lag);
+    let (notch, lo, hi) = if phaser {
+        let first = response.notch_frequencies(taps[0], feedback < 0.).next();
+        let span = (3. * depth).exp2();
+        (first, base / span, base * span)
+    } else {
+        // With no wet signal the reference phase scan keeps its first bin.
+        let factor = 1000. * if mix == 0. { 1. / 180. } else { lag / TAU };
+        (
+            Some(factor / taps[0]),
+            factor / value(1.),
+            factor / value(-1.),
+        )
+    };
+    let notch = notch.map_or_else(|| "—".into(), |hz| format!("{hz:.0} Hz"));
+    let null = format!("{db:.1} dB").replace('-', "−");
+    Readings {
+        on,
+        rows: [
+            ("First L notch", notch, fraction(lo), fraction(hi)),
+            ("Null", null, 0., -db / 36.),
+        ],
+    }
 }
 
 fn timeline(
@@ -412,7 +467,7 @@ fn detune(depth_ms: f64, hz: f64, cos: f64) -> f64 {
     1200.0 * (1.0 - depth_ms * 0.001 * TAU * hz * cos).max(0.01).log2()
 }
 
-fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
+fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) -> Readings {
     let mode = selector(normalized(panel, 1), 2);
     let voices = if mode == 1 { 3 } else { 2 };
     let base = [8.0, 12.0, 3.0][mode];
@@ -431,19 +486,19 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
             }
         }
     });
-    let Some(plot) = panel.plot(
+    let plot = panel.plot(
         ui,
         112.0,
         "Drag vertically for Amount. Double-click to reset.",
-    ) else {
-        return;
-    };
+    );
     let mut amount = normalized(panel, 6);
-    if let Some(g) = plot.gesture {
+    if let Some(plot) = &plot
+        && let Some(g) = plot.drag(ui)
+    {
         let dy = drag_delta(ui, g).y;
         amount = panel.edit(g, 6, amount - f64::from(dy / plot.rect.height()));
     }
-    let hz = rate(panel, 2, 3, 11, &CHORUS_DIV);
+    let hz = controls::CHORUS.hz(panel);
     let depth = amount * [5.0, 6.0, 2.5][mode];
     let max_cents = detune(depth, hz, -1.0);
     let cents_range = (max_cents * 1.3).max(4.0);
@@ -471,7 +526,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
             let head = phase(panel, 9)?;
             let mut values = [0.0; 3];
             for (voice, value) in values.iter_mut().enumerate().take(voices) {
-                *value = if plot.gesture.is_some() {
+                *value = if plot.as_ref().is_some_and(|plot| plot.gesture.is_some()) {
                     trace(voice, head)
                 } else if cents {
                     scope(panel, 6 + voice)?
@@ -482,17 +537,19 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
             Some((head, values.map(map)))
         })
         .flatten();
-    let rect = plot.rect;
-    timeline(ui, rect, voices, on, |voice, t| map(trace(voice, t)), live);
-    let (min, max) = if cents {
-        (
-            format!("−{cents_range:.1} ct"),
-            format!("+{cents_range:.1} ct"),
-        )
-    } else {
-        ("0 ms".into(), format!("{:.1} ms", 2.0 * base))
-    };
-    timeline_labels(ui, rect, &min, &max);
+    if let Some(plot) = &plot {
+        let rect = plot.rect;
+        timeline(ui, rect, voices, on, |voice, t| map(trace(voice, t)), live);
+        let (min, max) = if cents {
+            (
+                format!("−{cents_range:.1} ct"),
+                format!("+{cents_range:.1} ct"),
+            )
+        } else {
+            ("0 ms".into(), format!("{:.1} ms", 2.0 * base))
+        };
+        timeline_labels(ui, rect, &min, &max);
+    }
     ui.label(format!(
         "Amount {:.0}% · {:.2}–{:.2} ms · ±{max_cents:.1} ct",
         amount * 100.0,
@@ -515,7 +572,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
         };
         for (voice, &side) in voice_sides.iter().enumerate().rev() {
             let cents = live.and_then(|(head, _)| {
-                if plot.gesture.is_some() {
+                if plot.as_ref().is_some_and(|plot| plot.gesture.is_some()) {
                     Some(detune(depth, hz, (TAU * (head + offset[voice])).cos()))
                 } else {
                     scope(panel, 6 + voice)
@@ -549,7 +606,22 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
             ui.label("Bypassed");
         }
     });
+    if let Some(plot) = &plot {
+        panel.pad_fields(ui, plot, [6]);
+    }
+    let lo = base - depth;
+    let hi = base + depth;
+    Readings {
+        on,
+        rows: [
+            ("Detune", format!("±{max_cents:.1} ct"), 0., max_cents / 60.),
+            ("Delay", format!("{lo:.2}–{hi:.2} ms"), lo / 24., hi / 24.),
+        ],
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod workflow;

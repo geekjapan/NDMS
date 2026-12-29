@@ -9,21 +9,30 @@ use serde_json::Value;
 mod monitor;
 
 use crate::{
-    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain,
+    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain, SourceTiming,
     automation::{Control, ParameterLane},
     manifest::{KeySpec, Kind, Manifest, SENDS, Strip},
     pan::{Pan, PanFade, PanLaw},
     zeroed,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Step {
+    pub index: usize,
+    // Number of ready inserts to run at this step, zero within a batch.
+    pub count: usize,
+}
+
 #[derive(Debug)]
 pub(crate) struct Graph {
     pub stages: Vec<Stage>,
+    pub waves: Vec<Step>,
     pub monitors: Option<Box<monitor::TrackMonitor>>,
     pub automated: bool,
     pub law: PanLaw,
     pub main: usize,
     pub main_input: usize,
+    pub flat_main_latency: Option<usize>,
     pub cue: usize,
     tracks: Vec<usize>,
     pub group_descendants: Vec<Vec<usize>>,
@@ -127,6 +136,7 @@ pub(crate) enum Operation {
         id: EffectId,
         lanes: Vec<ParameterLane>,
     },
+    Compensation,
     Fader(Fader),
 }
 
@@ -481,7 +491,7 @@ struct Connections {
 }
 
 impl Connections {
-    fn new(strips: &[Strip]) -> Result<Self, MixerError> {
+    fn new(strips: &[Strip], main_routing: bool) -> Result<Self, MixerError> {
         let count = strips.len();
         let master = count - 1;
         let mut returns = [None; SENDS];
@@ -512,12 +522,14 @@ impl Connections {
         let mut targets = vec![Vec::new(); count];
         for (index, strip) in strips.iter().enumerate().take(master) {
             if let Some(target) = strip.main {
-                if strips[target].kind == Kind::Instrument {
+                let destination = &strips[target];
+                if destination.kind != Kind::Instrument {
+                    targets[index].push(target);
+                } else if !destination.source_latency.frozen() {
                     return Err(MixerError::InvalidSetting(format!(
                         "instrument track {target} cannot receive Main audio"
                     )));
                 }
-                targets[index].push(target);
             }
             for (bus, &gain) in strip.sends.iter().enumerate() {
                 if gain != 0.0 {
@@ -535,10 +547,12 @@ impl Connections {
             })
             .collect();
 
-        for &source in order.iter().rev() {
-            own_solo[source] |= targets[source]
-                .iter()
-                .any(|&target| target != master && own_solo[target]);
+        if main_routing && any_solo {
+            for &source in order.iter().rev() {
+                own_solo[source] |= targets[source]
+                    .iter()
+                    .any(|&target| target != master && own_solo[target]);
+            }
         }
         let mut solo = own_solo.clone();
         for &source in &order {
@@ -547,6 +561,8 @@ impl Connections {
                     solo[target] = true;
                 }
             }
+            // Bus effects can still ring out. This exemption must not propagate solo.
+            solo[source] |= matches!(strips[source].kind, Kind::Group | Kind::Return);
         }
         Ok(Self {
             ancestors,
@@ -603,17 +619,25 @@ impl Graph {
         doc: &Value,
         block: usize,
         per_insert: bool,
-        mut source_latency: impl FnMut(usize) -> usize,
-        mut latency: impl FnMut(EffectId) -> usize,
+        source_latency: impl FnMut(usize) -> SourceTiming,
+        latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let Manifest {
             mut strips,
+            flat_latency,
             law,
             cue_gain,
-        } = Manifest::read(doc, per_insert)?;
-        let mut connections = Connections::new(&strips)?;
+        } = Manifest::read(doc, per_insert, source_latency, latency)?;
+        let mut connections = Connections::new(&strips, flat_latency.is_none())?;
         let master_index = strips.len() - 1;
         let mut builder = Builder {
+            flat_main_latency: flat_latency
+                .map(|frames| {
+                    frames
+                        .checked_add(strips[master_index].latency)
+                        .ok_or(MixerError::LatencyOverflow)
+                })
+                .transpose()?,
             stages: Vec::with_capacity(
                 1 + strips.len() * 2
                     + strips
@@ -640,7 +664,7 @@ impl Graph {
                 .filter(|_| connections.own_solo[index] || strip.cue || !connections.solo[index]);
             let dry = builder.stage(
                 Operation::Source(dry_source, strip.id),
-                source.map_or(0, &mut source_latency),
+                strip.source_latency.frames(),
             );
             builder.stages[dry].capture_source = source.filter(|_| dry_source.is_none());
             if let Some(key) = strip.instrument_key.filter(|_| dry_source.is_some()) {
@@ -655,17 +679,13 @@ impl Graph {
             }
             let mut wet = dry;
             for insert in mem::take(&mut strip.effects) {
-                let id = EffectId {
-                    node: strip.id,
-                    slot: insert.slot,
-                };
                 automated |= !insert.lanes.is_empty();
                 let effect = builder.stage(
                     Operation::Effect {
-                        id,
+                        id: insert.id,
                         lanes: insert.lanes,
                     },
-                    latency(id),
+                    insert.latency,
                 );
                 builder.connect(effect, Input::new(wet));
                 if let Some(key) = insert.key {
@@ -677,6 +697,20 @@ impl Graph {
                     }),
                 );
                 wet = effect;
+            }
+            // Nota's ordinary path clocks one delay after inserts, shared by the
+            // capture tap, Cue, pre-fader sends and the fader. Prints already contain it.
+            if let Some(max_latency) = flat_latency
+                && strip.kind != Kind::Master
+                && !strip.source_latency.frozen()
+                && strip.latency < max_latency
+            {
+                let frames = (max_latency - strip.latency).min(u16::MAX as usize);
+                let compensated = builder.stage(Operation::Compensation, frames);
+                let mut input = Input::new(wet);
+                input.delay = Delay::new(frames)?;
+                builder.connect(compensated, input);
+                wet = compensated;
             }
             automated |= strip.volume.is_automated() || strip.pan.is_automated();
             let post = builder.stage(
@@ -713,7 +747,9 @@ impl Graph {
         for source in routing_order {
             let strip = &strips[source];
             let tap = taps[source];
-            if let Some(target) = strip.main {
+            if let Some(target) = strip.main
+                && !strips[target].source_latency.frozen()
+            {
                 let mut input = Input::new(tap.post);
                 input.capture_allowed = connections.routes_without_solo(&strips, source, target);
                 input.enabled = input.capture_allowed && connections.solo[source];
@@ -794,6 +830,65 @@ impl Graph {
         Ok(graph)
     }
 
+    /// Assign an insert only after the current block's audio and detector
+    /// inputs are complete. A feedback tap reads the previous block.
+    pub fn prepare_waves(&mut self, mut eligible: impl FnMut(EffectId) -> bool) -> usize {
+        let mut depth = vec![0; self.stages.len()];
+        let mut order = Vec::with_capacity(self.stages.len());
+        // Preserve invocation order within each externally observed stream.
+        let mut previous = [0; 3];
+        for (index, stage) in self.stages.iter().enumerate() {
+            let mut level = stage
+                .inputs
+                .iter()
+                .map(|input| input.from)
+                .chain(
+                    stage
+                        .keys()
+                        .filter(|key| key.previous.is_none())
+                        .filter_map(|key| key.from),
+                )
+                .map(|from| depth[from])
+                .max()
+                .unwrap_or(0);
+            let (batch, stream) = match stage.operation {
+                Operation::Source(..) => (false, Some(0)),
+                Operation::Fader(..) => (false, Some(1)),
+                Operation::Effect { id, .. } if eligible(id) => (true, None),
+                Operation::Effect { .. } => (false, Some(2)),
+                Operation::Compensation => (false, None),
+            };
+            if let Some(stream) = stream {
+                level = level.max(previous[stream]);
+                previous[stream] = level;
+            }
+            depth[index] = level + usize::from(batch);
+            order.push((level, batch, index));
+        }
+        order.sort_unstable();
+        self.waves.clear();
+        let mut width = 0;
+        for group in order.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let batch = group[0].1;
+            if batch {
+                width = width.max(group.len());
+            }
+            for &(.., index) in group {
+                self.waves.push(Step {
+                    index,
+                    count: usize::from(!batch),
+                });
+            }
+            if batch {
+                self.waves.last_mut().unwrap().count = group.len();
+            }
+        }
+        if width < 2 {
+            self.waves.clear();
+        }
+        width
+    }
+
     pub(crate) fn prepare_capture(&mut self, track: usize) -> Result<(), MixerError> {
         let Some(&target) = self
             .tracks
@@ -826,7 +921,11 @@ impl Graph {
                     visited[input.from] = true;
                 }
                 if !input.enabled && input.capture_allowed {
-                    let delay = stage.arrival - self.stages[input.from].arrival;
+                    let delay = if self.flat_main_latency.is_some() {
+                        0
+                    } else {
+                        stage.arrival - self.stages[input.from].arrival
+                    };
                     capture.inputs.push((to, slot, Delay::new(delay)?));
                 }
             }
@@ -941,6 +1040,7 @@ impl Graph {
 struct Builder {
     stages: Vec<Stage>,
     block: usize,
+    flat_main_latency: Option<usize>,
 }
 
 impl Builder {
@@ -1025,8 +1125,10 @@ impl Builder {
         }
         let mut graph = Graph {
             stages: self.stages,
+            waves: Vec::new(),
             main: positions[main],
             main_input: positions[main_input],
+            flat_main_latency: self.flat_main_latency,
             cue: positions[cue],
             tracks: tracks.iter().map(|&i| positions[i]).collect(),
             group_descendants: Vec::new(),
@@ -1065,28 +1167,26 @@ impl Builder {
                 // Mute and solo gate audio without changing the latency of an authored route.
                 arrival = arrival.max(ready[input.from].arrival);
             }
-            for key in stage
-                .key
-                .iter_mut()
-                .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
-            {
+            for (_, key) in stage.keys_mut() {
                 key.from = key.from.map(|from| positions[from]);
-                if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
+                if self.flat_main_latency.is_none()
+                    && let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none())
+                {
                     arrival = arrival.max(ready[from].arrival);
                 }
             }
-            for key in stage
-                .key
-                .iter_mut()
-                .chain(stage.rack_keys.iter_mut().map(|(_, key)| key))
-            {
-                if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
-                    key.delay = Delay::new(arrival - ready[from].arrival)?;
+            // Only Main aligns incoming paths. Ordinary groups and returns
+            // accumulate their own delays, so arrival bounds the last output.
+            if self.flat_main_latency.is_none() {
+                for (_, key) in stage.keys_mut() {
+                    if let Some(from) = key.from.filter(|_| key.enabled && key.previous.is_none()) {
+                        key.delay = Delay::new(arrival - ready[from].arrival)?;
+                    }
                 }
-            }
-            for input in &mut stage.inputs {
-                if input.enabled {
-                    input.delay = Delay::new(arrival - ready[input.from].arrival)?;
+                for input in &mut stage.inputs {
+                    if input.enabled {
+                        input.delay = Delay::new(arrival - ready[input.from].arrival)?;
+                    }
                 }
             }
             if own_source {

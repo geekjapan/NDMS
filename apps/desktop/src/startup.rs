@@ -113,7 +113,9 @@ pub(crate) fn restart_command(
             }
         }
         crate::settings::Restart::Graphics => {
-            command.env_remove("NDMS_SAFE_GRAPHICS");
+            command
+                .env_remove("NDMS_SAFE_GRAPHICS")
+                .env_remove("NOTA_SAFE_GRAPHICS");
         }
     }
     if let Some(project) = project {

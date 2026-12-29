@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
@@ -20,7 +20,7 @@ use super::sample_index::{Signature, signature};
 use super::{audition, is_midi, kit_samples};
 use crate::{playback::Playback, theme};
 
-const MAX_PREVIEW_FRAMES: usize = 16 * 1024 * 1024;
+const PREVIEW_HEAD_FRAMES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default)]
@@ -209,6 +209,8 @@ pub(super) struct Player {
 }
 
 struct Load {
+    // A prefix can start playback, but only a successful scan publishes the waveform.
+    playable: Arc<OnceLock<Sample>>,
     result: Receiver<Result<Sample, String>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -220,7 +222,7 @@ impl Drop for Load {
 }
 
 pub(super) struct Sample {
-    signature: Option<Signature>,
+    file: Option<(PathBuf, Signature)>,
     pub(super) samples: Arc<Vec<[f32; 2]>>,
     pub(super) rate: u32,
     channels: u16,
@@ -229,7 +231,16 @@ pub(super) struct Sample {
 }
 
 impl Sample {
-    fn decode(source: PathBuf, cancelled: &AtomicBool) -> Result<Self, String> {
+    #[cfg(test)]
+    pub(super) fn decode(source: PathBuf, cancelled: &AtomicBool) -> Result<Self, String> {
+        Self::load(source, cancelled, |_| {})
+    }
+
+    fn load(
+        source: PathBuf,
+        cancelled: &AtomicBool,
+        playable: impl FnOnce(Self),
+    ) -> Result<Self, String> {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Audition cancelled.".into());
         }
@@ -238,20 +249,52 @@ impl Sample {
             return Self::from_audio(audio, channels, encoding, None);
         }
         let before = signature(&source).ok_or("The selected sample's location changed.")?;
-        let (audio, channels, encoding) = if is_midi(&source) {
-            (audition::render_midi(&source, cancelled)?, 2, None)
+        let sample = if super::mosaic::supported(&source) {
+            Self::from_audio(
+                audition::render_mosaic(&source, cancelled)?,
+                2,
+                None,
+                Some((source.clone(), before)),
+            )?
+        } else if is_midi(&source) {
+            Self::from_audio(
+                audition::render_midi(&source, cancelled)?,
+                2,
+                None,
+                Some((source.clone(), before)),
+            )?
         } else {
-            let decoded = ndms_import::decode_preview(&source, MAX_PREVIEW_FRAMES, || {
-                cancelled.load(Ordering::Relaxed)
-            })
-            .map_err(|error| error.to_string())?;
-            (
-                decoded.audio,
-                decoded.metadata.channels,
-                decoded.wav_encoding,
+            let preview = ndms_import::Preview::open(&source).map_err(|err| err.to_string())?;
+            let channels = preview.metadata().channels;
+            let (head, waveform, encoding) = preview
+                .overview(
+                    PREVIEW_HEAD_FRAMES,
+                    || cancelled.load(Ordering::Relaxed),
+                    |head, frame_count| {
+                        if !cancelled.load(Ordering::Relaxed) && signature(&source) == Some(before)
+                        {
+                            playable(Self::with_waveform(
+                                head.clone(),
+                                Waveform {
+                                    frame_count,
+                                    levels: Vec::new(),
+                                },
+                                channels,
+                                None,
+                                Some((source.clone(), before)),
+                            ));
+                        }
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+            Self::with_waveform(
+                head,
+                waveform,
+                channels,
+                encoding,
+                Some((source.clone(), before)),
             )
         };
-        let sample = Self::from_audio(audio, channels, encoding, Some(before))?;
         if signature(&source) != Some(before) {
             return Err("The selected sample changed while loading.".into());
         }
@@ -262,9 +305,21 @@ impl Sample {
         audio: ndms_media::Audio,
         channels: u16,
         encoding: Option<WavEncoding>,
-        signature: Option<Signature>,
+        file: Option<(PathBuf, Signature)>,
     ) -> Result<Self, String> {
         let waveform = Waveform::analyze(&audio).map_err(|error| error.to_string())?;
+        Ok(Self::with_waveform(
+            audio, waveform, channels, encoding, file,
+        ))
+    }
+
+    fn with_waveform(
+        audio: ndms_media::Audio,
+        waveform: Waveform,
+        channels: u16,
+        encoding: Option<WavEncoding>,
+        file: Option<(PathBuf, Signature)>,
+    ) -> Self {
         let length = waveform.frame_count * 100 / u64::from(audio.sample_rate);
         let duration = if length < 6000 {
             format!("{}.{:02} s", length / 100, length % 100)
@@ -283,14 +338,31 @@ impl Sample {
             Some(WavEncoding::Float64) => "64-bit float · ",
         };
         let layout = if channels == 1 { "M" } else { "S" };
-        Ok(Self {
+        Self {
             metadata: format!("{duration} · {rate}k · {depth}{layout}"),
-            signature,
+            file,
             samples: Arc::new(audio.frames),
             rate: audio.sample_rate,
             channels,
             waveform,
-        })
+        }
+    }
+
+    fn window_reader(
+        path: PathBuf,
+        expected: Signature,
+    ) -> impl FnMut(u64, usize) -> Option<Vec<[f32; 2]>> {
+        let mut preview = None;
+        move |at, count| {
+            if signature(&path) != Some(expected) {
+                return None;
+            }
+            if preview.is_none() {
+                preview = Some(ndms_import::Preview::open(&path).ok()?);
+            }
+            let frames = preview.as_mut()?.read_frames(at, count).ok()?;
+            (signature(&path) == Some(expected)).then_some(frames)
+        }
     }
 
     pub(super) fn start(
@@ -299,10 +371,29 @@ impl Sample {
         fraction: f64,
         preferences: &Preferences,
     ) -> Result<SamplePreview, String> {
+        let frames = self.waveform.frame_count;
+        let start = (frames as f64 * fraction) as u64;
+        if let Some((path, signature)) = &self.file
+            && frames > self.samples.len() as u64
+        {
+            let stream = ndms_io::PreviewStream::new(
+                self.samples.clone(),
+                frames,
+                Self::window_reader(path.clone(), *signature),
+            )
+            .map_err(|err| err.to_string())?;
+            return playback.start_stream_preview(
+                stream,
+                self.rate,
+                start,
+                preferences.repeat,
+                preferences.gain(),
+            );
+        }
         playback.start_sample_preview(
             self.samples.clone(),
             self.rate,
-            (self.waveform.frame_count as f64 * fraction) as u64,
+            start,
             preferences.repeat,
             preferences.gain(),
         )
@@ -367,8 +458,8 @@ impl Player {
     fn play_at(&mut self, fraction: f64) {
         self.error = None;
         if let (Some(sample), Some(source)) = (&self.sample, &self.source)
-            && let Some(before) = sample.signature
-            && signature(source) != Some(before)
+            && let Some((_, before)) = &sample.file
+            && signature(source) != Some(*before)
         {
             self.sample = None;
             self.voice = None;
@@ -407,20 +498,29 @@ impl Player {
             let (sender, result) = mpsc::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = cancelled.clone();
+            let playable = Arc::new(OnceLock::new());
+            let worker_playable = playable.clone();
             let source = source.clone();
             let ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("ndms-sample-preview".into())
                 .spawn(move || {
                     if sender
-                        .send(Sample::decode(source, &worker_cancelled))
+                        .send(Sample::load(source, &worker_cancelled, |sample| {
+                            let _ = worker_playable.set(sample);
+                            ctx.request_repaint();
+                        }))
                         .is_ok()
                     {
                         ctx.request_repaint();
                     }
                 })
                 .map_err(|error| error.to_string())?;
-            self.load = Some(Load { result, cancelled });
+            self.load = Some(Load {
+                playable,
+                result,
+                cancelled,
+            });
         }
         if let Some(load) = &self.load {
             match load.result.try_recv() {
@@ -429,17 +529,25 @@ impl Player {
                     self.sample = Some(sample?);
                     ctx.request_repaint();
                 }
-                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.load = None;
                     return Err("Sample preview worker stopped.".into());
                 }
             }
         }
-        if let Some(sample) = &self.sample
+        if let Some(sample) = self
+            .sample
+            .as_ref()
+            .or_else(|| self.load.as_ref()?.playable.get())
             && let Some(fraction) = self.play_from.take()
         {
             self.voice = Some(sample.start(playback, fraction, preferences)?);
+        }
+        if self.voice.as_ref().is_some_and(SamplePreview::read_failed) {
+            self.load = None;
+            self.sample = None;
+            return Err("The selected sample changed or could not be read.".into());
         }
         if self.position().is_some() {
             if !playback.browser_preview_output_available() {
@@ -777,6 +885,80 @@ mod tests {
     }
 
     #[test]
+    fn f1769_six_minute_pcm_keeps_the_tail_and_the_original_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().canonicalize().unwrap().join("long.wav");
+        let frames = 360 * 48_000;
+        let mut pcm = vec![0; frames * 2];
+        pcm[..2].copy_from_slice(&8192_i16.to_le_bytes());
+        pcm[frames * 2 - 2..].copy_from_slice(&(-16384_i16).to_le_bytes());
+        crate::browser::tests::write_test_wav(&source, 48_000, 1, 1, 16, &pcm);
+        let mut player = Player::default();
+        let mut playback = Playback::default();
+        let ctx = Context::default();
+        player.select(Some(source.clone()), false);
+        let limit = Instant::now() + Duration::from_secs(30);
+        while player.sample.is_none() {
+            player
+                .update(&ctx, &Preferences::default(), &mut playback)
+                .unwrap();
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let sample = player.sample.as_ref().unwrap();
+        assert_eq!(sample.metadata, "6:00.00 · 48k · 16-bit · M");
+        assert_eq!(sample.waveform.frame_count, frames as u64);
+        let peaks = &sample.waveform.levels[0].peaks;
+        assert_eq!(peaks.first().unwrap().max[0], 0.25);
+        assert_eq!(peaks.last().unwrap().min[0], -0.5);
+        assert!(sample.samples.len() <= 256 * 1024);
+        let mut read = Sample::window_reader(source.clone(), signature(&source).unwrap());
+        assert_eq!(read(frames as u64 - 2, 2).unwrap(), [[0.; 2], [-0.5; 2]]);
+        assert_eq!(read(0, 1).unwrap(), [[0.25; 2]]);
+        assert_eq!(&std::fs::read(&source).unwrap()[44..], pcm);
+        let mut draw = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 140.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        player.show(ui, &mut Preferences::default(), Some(&mut false));
+                    });
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let plot = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == theme::WELL => {
+                    Some(rect.rect.shrink2(vec2(4., 3.)))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let pos = pos2(plot.right() - 2., plot.center().y);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(pos), click(true)]);
+        draw(vec![click(false)]);
+        assert!(player.play_from.unwrap() > 0.99);
+        assert!(player.playing());
+        player.stop();
+        assert!(!player.playing());
+        std::fs::write(&source, b"replaced").unwrap();
+        assert!(read(0, 1).is_none());
+    }
+
+    #[test]
     fn audition_loads_the_complete_file_and_enforces_the_memory_budget() {
         let seconds = PREVIOUS_PREVIEW_SECONDS + 1;
         let (_scratch, path) = write_sample(8_000, seconds);
@@ -946,6 +1128,38 @@ mod tests {
         browser.pump(&ctx, &mut session, None, 0.).unwrap();
         assert!(browser.selected.is_none());
         assert!(browser.sample_player.source.is_none());
+    }
+
+    #[test]
+    fn f1775_replacing_a_pack_discards_only_its_own_selected_preview() {
+        let (_scratch, path) = write_sample(8000, 1);
+        let root = path.parent().unwrap().to_owned();
+        let pack = root.join("Downloaded/Kit");
+        std::fs::create_dir_all(&pack).unwrap();
+        let selected = pack.join("hit.wav");
+        std::fs::rename(path, &selected).unwrap();
+        let ctx = Context::default();
+        let mut browser = super::super::BrowserState::default();
+        browser.preferences.roots.push(root.clone());
+        browser.select_sample(Some(selected.clone()));
+        browser.sample_player.sample =
+            Some(Sample::decode(selected.clone(), &AtomicBool::new(false)).unwrap());
+        std::fs::remove_file(&selected).unwrap();
+        Audio {
+            sample_rate: 8000,
+            frames: vec![[0.25; 2]; 16000],
+        }
+        .write_wav(&selected)
+        .unwrap();
+        browser.refresh_sample_packs(&ctx, [root.join("Downloaded/Other")].into());
+        assert!(browser.sample_player.sample.is_some() && browser.sample_player.playing());
+        browser.refresh_sample_packs(&ctx, [pack.clone()].into());
+        assert!(browser.sample_player.sample.is_none());
+        assert!(!browser.sample_player.playing());
+        assert_eq!(browser.sample_player.source.as_ref(), Some(&selected));
+        std::fs::remove_file(&selected).unwrap();
+        browser.refresh_sample_packs(&ctx, [pack].into());
+        assert!(browser.selected.is_none() && browser.sample_player.source.is_none());
     }
 
     #[test]

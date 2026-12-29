@@ -4,6 +4,7 @@
 
 use std::fs::File;
 
+use ndms_instruments::aurora_authoring::{self, KIND as AURORA};
 use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::{Value, json};
@@ -184,6 +185,13 @@ fn child(
         budget.charge((parameters.len() * size_of::<f32>()) as u64)?;
     }
     let mut blob = raw_state(document, &row["state"], budget.as_deref_mut())?;
+    if family == Family::Instrument && kind == AURORA && has_saved_table(&row["wavetables"]) {
+        let state = aurora_authoring::portable_state(document, row, &blob)?;
+        if let Some(budget) = budget.as_deref_mut() {
+            budget.charge(state.len().saturating_sub(blob.len()) as u64)?;
+        }
+        blob = state;
+    }
     if family == Family::Instrument && kind == 10 && has_saved_table(&row["sampler"]["params"]) {
         let state = ndms_instruments::grain_parameter_state(&row["sampler"], &blob)?;
         if let Some(budget) = budget.as_deref_mut() {
@@ -412,9 +420,9 @@ pub fn can_group_instrument(inst: &Value) -> bool {
     let kind = read_i32(inst, "kind", 0);
     !(matches!(kind, 3 | 19 | 20)
         || kind == 10 && !crate::grain::can_group(&inst["sampler"])
-        || ["voiceSamples", "wavetables"]
-            .iter()
-            .any(|field| has_saved_table(&inst[*field])))
+        || has_saved_table(&inst["voiceSamples"])
+        || has_saved_table(&inst["wavetables"])
+            && (kind != AURORA || !inst["pluginId"].as_str().unwrap_or_default().is_empty()))
 }
 
 pub fn plan_runs(
@@ -626,7 +634,16 @@ fn flat_row(
         ("state", bytes.as_ref()),
         ("preview", child.preview.as_slice()),
     ] {
-        if !bytes.is_empty() {
+        if bytes.is_empty() {
+            continue;
+        }
+        if field == "state"
+            && family == Family::Instrument
+            && child.kind == AURORA
+            && child.plugin_id.is_empty()
+        {
+            aurora_authoring::store_track_state(document, &mut row, bytes, None)?;
+        } else {
             let (staged, reference) = document.with_plugin_state(bytes).map_err(|_| INVALID)?;
             *document = staged;
             row[field] = json!(reference);

@@ -3,6 +3,7 @@
 
 // Keys modal resonators and effects from Nota ea4778c2.
 
+pub mod authoring;
 mod effects;
 
 use std::f32::consts::PI;
@@ -36,6 +37,16 @@ macro_rules! parameters {
             fn read(values: [f32; 36]) -> Self {
                 let [$($field),*] = values;
                 Self { $($field),* }
+            }
+
+            fn set(&mut self, id: &str, value: f32) -> bool {
+                let current = match id {
+                    $(stringify!($field) => &mut self.$field,)*
+                    _ => return false,
+                };
+                if *current == value { return false; }
+                *current = value;
+                true
             }
         }
     };
@@ -204,6 +215,7 @@ enum Stage {
 #[derive(Default)]
 struct Voice {
     stage: Stage,
+    model: usize,
     pitch: u8,
     note_id: u64,
     channel: u8,
@@ -263,6 +275,7 @@ impl Voice {
         let damp = exp_map(1.0 - params.damper, 0.025, 3.0) * if model == 3 { 0.5 } else { 1.0 };
         let stage_gain = 1.0 + age * 0.25 * random(2);
         let stage_sym = age * 0.15 * random(3);
+        self.model = model;
         self.mode_count = 0;
         let mut add = |ratio: f64, amplitude: f64, time: f64| {
             let frequency = fundamental * ratio;
@@ -310,13 +323,12 @@ impl Voice {
                     if fundamental * ratio >= sample_rate * 0.45 {
                         break;
                     }
-                    let upper = f64::from((h as f32 * PI * 0.2).sin());
-                    let lower = f64::from((h as f32 * PI * 0.34).sin());
+                    let phase = f64::from(h as f32 * PI);
+                    let upper = (phase * 0.2).sin();
+                    let lower = (phase * 0.34).sin();
                     let pickup = [upper, 0.6 * (upper + lower), lower][pickup_pos];
-                    let mut gain = f64::from((h as f32 * PI * 0.12).sin()) / k
-                        * pickup
-                        * 3.0
-                        * bright.powf(0.5 * k.log2());
+                    let mut gain =
+                        (phase * 0.12).sin() / k * pickup * 3.0 * bright.powf(0.5 * k.log2());
                     if h <= 2 {
                         gain *= 0.5 + 0.5 * body;
                     }
@@ -368,6 +380,7 @@ impl Voice {
     }
 
     fn render(&mut self, output: &mut [f32], ctl: &VoiceControl) {
+        let pickup = Pickup::new(ctl.distance, self.model);
         for sample in output {
             self.expression.tick(ctl.global, ctl.expression);
             if self.control_count == 0 {
@@ -396,10 +409,8 @@ impl Voice {
             let x = (displacement * self.drive * (1.0 + 0.6 * pressure)).clamp(-1.6, 1.6);
             let symmetry =
                 (ctl.symmetry + self.symmetry + 0.4 * self.expression.slide()).clamp(-1.5, 1.5);
-            let mut signal = ctl.pickup.tick(x, symmetry)
-                * ctl.normalization
-                * self.gain
-                * (1.0 + 0.3 * pressure);
+            let mut signal =
+                pickup.tick(x, symmetry) * ctl.normalization * self.gain * (1.0 + 0.3 * pressure);
             if self.hammer_envelope > 1e-4 && ctl.noise > 0.0 {
                 let noise = self.noise();
                 let [a, g, i1, i2] = self.hammer_filter;
@@ -438,7 +449,7 @@ impl Voice {
 }
 
 struct VoiceControl {
-    pickup: Pickup,
+    distance: f32,
     normalization: f32,
     symmetry: f32,
     noise: f32,
@@ -457,7 +468,9 @@ pub(crate) struct Keys {
     voice_limit: usize,
     sample_rate: f64,
     fx: Effects,
-    pedal_channels: u16,
+    cc64: bool,
+    pedal_down: bool,
+    automation_tail: u64,
     last_note: i32,
     global: [f32; 3],
     fade_samples: usize,
@@ -478,16 +491,17 @@ impl Keys {
             decode_params(bytes, &mut values, true)?;
         }
         let params = Params::read(values);
-        let _ = params.view;
         let sr = sample_rate;
         Ok(Self {
             voices: (0..VOICES).map(|_| Voice::default()).collect(),
             model: steps(params.model, 3.0),
-            voice_limit: [8, 16, 32, 64][steps(params.voices, 3.0)],
+            voice_limit: authoring::VOICE_COUNTS[steps(params.voices, 3.0)],
             sample_rate: sr,
             fx: Effects::new(&params, sr),
             params,
-            pedal_channels: 0,
+            cc64: false,
+            pedal_down: false,
+            automation_tail: 0,
             last_note: -1,
             global: [0.0; 3],
             fade_samples: ((0.005 * sr) as usize).max(8),
@@ -495,6 +509,17 @@ impl Keys {
             samples_per_beat: sr * 0.5,
             playing: false,
         })
+    }
+
+    fn release_tail(&self, range: impl Fn(usize, f32) -> [f32; 2]) -> u64 {
+        let p = &self.params;
+        release_frames(
+            range(13, p.pedal)[1] >= 0.5,
+            range(4, p.decay)[1],
+            range(15, p.age)[1],
+            range(11, p.damper)[0],
+            self.sample_rate,
+        )
     }
 
     fn note_on(&mut self, pitch: u8, velocity: f32, note_id: u64, channel: u8) {
@@ -561,7 +586,7 @@ impl Keys {
             .iter_mut()
             .filter(|v| v.stage == Stage::Held && v.pitch == pitch)
         {
-            if self.params.pedal >= 0.5 || self.pedal_channels != 0 {
+            if self.pedal_down {
                 voice.stage = Stage::Pedal;
             } else {
                 voice.damp();
@@ -572,32 +597,16 @@ impl Keys {
 
 impl VoiceEngine for Keys {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        match PARAMETERS.get(index).map(|param| param.id) {
-            Some("noise") => self.params.noise = value,
-            Some("relnoise") => self.params.relnoise = value,
-            Some(
-                id @ ("volume" | "pan" | "drive" | "tremrate" | "phaserrate" | "phaserdepth"
-                | "chorusmix"),
-            ) => self.fx.set_control(id, value, &self.params),
-            Some("sym") => self.params.sym = value,
-            Some("dist") => self.params.dist = value,
-            Some("tremdepth") => {
-                self.params.tremdepth = value;
-                self.fx.set_trem_depth(if self.params.tremon >= 0.5 {
-                    value
-                } else {
-                    0.0
-                });
-            }
-            Some("pedal") => {
-                if self.params.pedal >= 0.5 && value < 0.5 && self.pedal_channels == 0 {
-                    for voice in self.voices.iter_mut().filter(|v| v.stage == Stage::Pedal) {
-                        voice.damp();
-                    }
-                }
-                self.params.pedal = value;
-            }
-            _ => {}
+        let Some(param) = PARAMETERS.get(index) else {
+            return;
+        };
+        if !self.params.set(param.id, value) {
+            return;
+        }
+        match param.id {
+            "model" => self.model = steps(value, 3.),
+            "voices" => self.voice_limit = authoring::VOICE_COUNTS[steps(value, 3.)],
+            id => self.fx.set_control(id, &self.params),
         }
     }
 
@@ -622,7 +631,7 @@ impl VoiceEngine for Keys {
             self.voice_limit as f32,
             held as f32,
             sustained as f32,
-            f32::from(self.params.pedal >= 0.5 || self.pedal_channels != 0),
+            f32::from(self.pedal_down),
             self.fx.trem_phase as f32,
             self.fx.peaks[0],
             self.fx.peaks[1],
@@ -659,24 +668,13 @@ impl VoiceEngine for Keys {
             MidiEventKind::ControlChange {
                 controller: 64,
                 value,
-            } => {
-                let mask = 1 << event.channel.min(15);
-                if value >= 64 {
-                    self.pedal_channels |= mask;
-                } else {
-                    self.pedal_channels &= !mask;
-                    if self.pedal_channels == 0 && self.params.pedal < 0.5 {
-                        for voice in self.voices.iter_mut().filter(|v| v.stage == Stage::Pedal) {
-                            voice.damp();
-                        }
-                    }
-                }
-            }
+            } => self.cc64 = value >= 64,
             MidiEventKind::AllNotesOff => {
                 for voice in &mut self.voices {
                     voice.stage = Stage::Silent;
                 }
-                self.pedal_channels = 0;
+                self.cc64 = false;
+                self.pedal_down = false;
                 self.global = [0.0; 3];
                 self.fx.clear_dc();
             }
@@ -719,6 +717,13 @@ impl VoiceEngine for Keys {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        let pedal = self.params.pedal >= 0.5 || self.cc64;
+        if self.pedal_down && !pedal {
+            for voice in self.voices.iter_mut().filter(|v| v.stage == Stage::Pedal) {
+                voice.damp();
+            }
+        }
+        self.pedal_down = pedal;
         let sr = self.sample_rate;
         let symmetry = (self.params.sym - 0.5) * 2.0;
         let pickup = Pickup::new(self.params.dist, self.model);
@@ -726,7 +731,7 @@ impl VoiceEngine for Keys {
             .map(|i| pickup.tick(-1.0 + i as f32 / 30.0, symmetry).abs())
             .fold(0.0_f32, f32::max);
         let ctl = VoiceControl {
-            pickup,
+            distance: self.params.dist,
             normalization: if peak > 1e-6 { 1.0 / peak } else { 1.0 },
             symmetry,
             noise: db_map(self.params.noise) * 0.5,
@@ -757,24 +762,25 @@ impl VoiceEngine for Keys {
         for voice in &mut self.voices {
             voice.stage = Stage::Silent;
         }
-        self.pedal_channels = 0;
+        self.cc64 = false;
+        self.pedal_down = false;
         self.global = [0.0; 3];
         self.beat = 0.0;
         self.playing = false;
         self.fx.reset();
     }
 
+    fn reserve_automation_tail(&mut self, range: &dyn Fn(&str, f32) -> [f32; 2]) {
+        self.automation_tail = self.release_tail(|i, saved| range(PARAMETERS[i].id, saved));
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        self.release_tail(|i, saved| bounds.get(&i).copied().unwrap_or([saved; 2]))
+    }
+
     fn tail_frames(&self) -> u64 {
-        let seconds = if self.params.pedal >= 0.5 {
-            // Longest undamped tone bar, with a conservative amplitude threshold.
-            14.0 * exp_map(self.params.decay, 0.25, 4.0)
-                * (1.0 + f64::from(self.params.age) * 0.35)
-                * 1.7
-                * 14.0
-        } else {
-            exp_map(1.0 - self.params.damper, 0.025, 3.0) * 14.0
-        };
-        ((seconds + 1.0) * self.sample_rate).ceil() as u64
+        self.release_tail(|_, value| [value; 2])
+            .max(self.automation_tail)
     }
 
     fn set_samples_per_beat(&mut self, samples_per_beat: f64) {
@@ -801,4 +807,14 @@ impl VoiceEngine for Keys {
         }
         self.playing = playing;
     }
+}
+
+pub(super) fn release_frames(pedal: bool, decay: f32, age: f32, damper: f32, rate: f64) -> u64 {
+    let seconds = if pedal {
+        // Longest undamped tone bar, with a conservative amplitude threshold.
+        14.0 * exp_map(decay, 0.25, 4.0) * (1.0 + f64::from(age) * 0.35) * 1.7 * 14.0
+    } else {
+        exp_map(1.0 - damper, 0.025, 3.0) * 14.0
+    };
+    ((seconds + 1.0) * rate).ceil() as u64
 }

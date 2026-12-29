@@ -227,6 +227,7 @@ fn project_tab_renders_and_remembers_sort_and_preserves_unsaved_switches() {
         generation: app.workspace.as_ref().unwrap().session.stamp().generation,
         source: current.clone(),
         cancelled: false,
+        note: None,
         destination: SaveDestination::Copy {
             path: copy.clone(),
             version: false,
@@ -419,7 +420,12 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
     let menu = right_click(&mut app, &ctx, row_rect(&rows, "Active").center());
     assert!(node(&menu, "Active · Project").is_some());
     assert!(node(&menu, "Open").unwrap().1.is_disabled());
-    assert!(node(&menu, "Move to Trash…").unwrap().1.is_disabled());
+    assert!(
+        node(&menu, "Move to Project Trash…")
+            .unwrap()
+            .1
+            .is_disabled()
+    );
     let reveal = format!("Show in {}", crate::file_reveal::manager_name());
     let reveal_id = node(&menu, &reveal).unwrap().0;
     let mut revealed = None;
@@ -445,7 +451,7 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
     let title = files::title(&target);
     let rows = wait(&mut app, &ctx, &title);
     let menu = right_click(&mut app, &ctx, row_rect(&rows, &title).center());
-    click(&mut app, &ctx, &menu, "Move to Trash…");
+    click(&mut app, &ctx, &menu, "Move to Project Trash…");
     let modal = wait(&mut app, &ctx, "Move project to Trash?");
     assert!(node(&modal, &target.display().to_string()).is_some());
     click(&mut app, &ctx, &modal, "Cancel");
@@ -454,7 +460,7 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
 
     let rows = wait(&mut app, &ctx, &title);
     let menu = right_click(&mut app, &ctx, row_rect(&rows, &title).center());
-    click(&mut app, &ctx, &menu, "Move to Trash…");
+    click(&mut app, &ctx, &menu, "Move to Project Trash…");
     let modal = wait(&mut app, &ctx, "Move project to Trash?");
     let trashed = trash::stored_path(&target).unwrap();
     click(&mut app, &ctx, &modal, "Move to Trash");
@@ -527,6 +533,90 @@ fn snapshot(path: &Path) -> ProjectTarget {
 }
 
 #[test]
+fn f1839_system_trash_requires_an_unchanged_project_and_recovery_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let original = bundle(&root, "Saved", 100, 1_100_000_000);
+    assert!(snapshot(&original).lock_for_system_trash().is_err());
+    trash::store(&snapshot(&original)).unwrap();
+    let local = trash::stored_path(&original).unwrap();
+    let target = snapshot(&local);
+    let lock = target.lock_for_system_trash().unwrap();
+    assert!(target.lock_for_system_trash().is_err());
+    let receipt = trash::folder(&root).join(ProjectRevision::receipt_name(&lock).unwrap());
+    drop(lock);
+    fs::write(receipt, b"Wrong.nota").unwrap();
+    assert!(target.lock_for_system_trash().is_err());
+    assert!(local.join("project.json").is_file());
+    assert!(!original.exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn f1839_system_trash_is_opt_in_and_restores_via_project_trash() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("Selected");
+    let system = root.join("Mock Trash");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&system).unwrap();
+    let current = bundle(&root, "Active", 120, 1_000_000_000);
+    let original = bundle(&folder, "Proof ' $(literal)", 100, 1_100_000_000);
+    let retained = b"synthetic recovery data";
+    fs::create_dir(original.join(".history")).unwrap();
+    fs::write(original.join(".history/retained.dat"), retained).unwrap();
+    let local = trash::stored_path(&original).unwrap();
+    let os = system.join(original.file_name().unwrap());
+    trash::store(&snapshot(&original)).unwrap();
+
+    let ctx = Context::default();
+    let mut app = desktop(&ctx, &root.join("State"), &current, vec![]);
+    app.browser.set_projects_folder(&folder).unwrap();
+    let files = frame(&mut app, &ctx, None);
+    click(&mut app, &ctx, &files, "Projects");
+    let rows = wait(&mut app, &ctx, "Project Trash");
+    click(&mut app, &ctx, &rows, "Project Trash");
+    let title = files::title(&original);
+    let review = |app: &mut Desktop| {
+        let rows = wait(app, &ctx, &title);
+        let menu = right_click(app, &ctx, row_rect(&rows, &title).center());
+        click(app, &ctx, &menu, "Move to System Trash…");
+        wait(app, &ctx, "Move project to System Trash?")
+    };
+    let modal = review(&mut app);
+    click(&mut app, &ctx, &modal, "Cancel");
+    assert!(local.is_dir() && !os.exists());
+    let modal = review(&mut app);
+    click(&mut app, &ctx, &modal, "Move to System Trash");
+    wait(
+        &mut app,
+        &ctx,
+        "System Trash unavailable. The project is still in Project Trash.",
+    );
+    assert!(local.is_dir() && !os.exists());
+    app.browser.system_trash.mock = Some(system);
+    let modal = review(&mut app);
+    click(&mut app, &ctx, &modal, "Move to System Trash");
+    wait(&mut app, &ctx, "Project Trash is empty");
+    assert!(os.is_dir() && !local.exists() && !original.exists());
+    assert_eq!(
+        fs::read(os.join(".history/retained.dat")).unwrap(),
+        retained
+    );
+    fs::rename(&os, &local).unwrap();
+    app.browser.refresh_projects();
+    let rows = wait(&mut app, &ctx, &title);
+    let menu = right_click(&mut app, &ctx, row_rect(&rows, &title).center());
+    click(&mut app, &ctx, &menu, "Restore to original location");
+    assert!(ProjectDocument::open(&original).is_ok());
+    assert_eq!(
+        fs::read(original.join(".history/retained.dat")).unwrap(),
+        retained
+    );
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
 fn f1839_local_project_trash_restores_the_original_path_without_overwriting() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -576,7 +666,7 @@ fn f1839_local_project_trash_restores_the_original_path_without_overwriting() {
     click(&mut app, &ctx, &rows, "Project Trash");
     let rows = wait(&mut app, &ctx, "Keep all");
     let menu = right_click(&mut app, &ctx, row_rect(&rows, "Keep all").center());
-    assert!(node(&menu, "Move to Trash…").is_none());
+    assert!(node(&menu, "Move to Project Trash…").is_none());
     click(&mut app, &ctx, &menu, "Restore to original location");
     assert!(!trashed.exists());
     assert_eq!(
@@ -705,7 +795,7 @@ fn f1839_project_menu_dismisses_when_the_reviewed_revision_changes() {
     click(&mut app, &ctx, &files, "Projects");
     let rows = wait(&mut app, &ctx, "Reviewed");
     let menu = right_click(&mut app, &ctx, row_rect(&rows, "Reviewed").center());
-    let old_action = node(&menu, "Move to Trash…").unwrap().0;
+    let old_action = node(&menu, "Move to Project Trash…").unwrap().0;
     let retained = root.join("Retained.nota");
     fs::rename(&target, &retained).unwrap();
     bundle(&folder, "Reviewed", 171, 1_200_000_000);
@@ -722,7 +812,7 @@ fn f1839_project_menu_dismisses_when_the_reviewed_revision_changes() {
             .and_then(|row| row.revision)
             == Some(revision)
         {
-            assert!(node(&frame, "Move to Trash…").is_none());
+            assert!(node(&frame, "Move to Project Trash…").is_none());
             break;
         }
         assert!(

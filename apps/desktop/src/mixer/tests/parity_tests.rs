@@ -417,7 +417,7 @@ fn midi_overview_filters_direct_and_role_routes_by_the_same_port() {
     let base = document(json!([
         {"type":1,"name":"Rack","instrument":{"kind":19,"externalMidi":{"roleId":"rack","channel":6}}},
         {"type":1,"name":"Direct","instrument":{"kind":19,"externalMidi":{"outputUid":"17","outputName":"DIN","channel":4}}},
-        {"type":1,"name":"Other","instrument":{"kind":19,"externalMidi":{"outputUid":"22","outputName":"Elsewhere","channel":4}}},
+        {"type":1,"name":"Other","instrument":{"kind":19,"externalMidi":{"outputUid":"22","outputName":"Elsewhere"}}},
     ]));
     let mut manifest = base.manifest().clone();
     manifest["midiOutputRoles"] =
@@ -430,6 +430,7 @@ fn midi_overview_filters_direct_and_role_routes_by_the_same_port() {
     control(&frame, "MIDI route for Other");
     dock.frame(vec![click(&frame, "MIDI route destination")]);
     let menu = dock.frame(vec![]);
+    control(&menu, "Out · Elsewhere · Ch 1 · Availability unknown");
     dock.frame(vec![click(
         &menu,
         "Out · DIN · Ch 4 · Availability unknown",

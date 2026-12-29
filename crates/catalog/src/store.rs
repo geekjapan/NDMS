@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod packs;
+
 use std::{
     borrow::Cow,
     collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +29,7 @@ const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    sample_folder: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -47,8 +50,40 @@ pub struct Installed {
     pub installed_at: u64,
     directory: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     plugin_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vst3_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_sha256: Option<String>,
     primary_sha256: Option<String>,
+}
+
+impl Installed {
+    /// Informational only. Reading or modifying the folder requires separate user approval.
+    pub fn sample_path(&self) -> Option<&Path> {
+        self.sample_path.as_deref()
+    }
+
+    fn valid_plugin_receipt(&self) -> bool {
+        let official = self.catalog_source == source::index_url(Kind::Plugin);
+        let valid_digest = match &self.bundle_sha256 {
+            Some(hash) => valid_hash(hash),
+            None => !official && self.vst3_names.is_empty(),
+        };
+        valid_digest
+            && self.primary_sha256.is_none()
+            && self
+                .plugin_bundle
+                .as_deref()
+                .is_some_and(payload::valid_bundle_name)
+            && if official {
+                crate::catalog::plugin_version(&self.version).is_some()
+            } else {
+                valid_version(Kind::Plugin, &self.version)
+            }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -60,6 +95,7 @@ struct Snapshot {
 pub struct Plan {
     root: PathBuf,
     previous: Snapshot,
+    packs: Option<Box<packs::Placement>>,
     change: Changes,
 }
 
@@ -119,7 +155,19 @@ pub struct Progress {
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            sample_folder: None,
+        }
+    }
+
+    /// Only an explicitly selected, registered sample folder is a desktop install target.
+    pub fn set_sample_folder(&mut self, root: Option<&Path>) -> bool {
+        if self.sample_folder.as_deref() == root {
+            return false;
+        }
+        self.sample_folder = root.map(Path::to_owned);
+        true
     }
 
     pub fn installed(&self) -> Result<Vec<Installed>, Error> {
@@ -130,7 +178,10 @@ impl Store {
     }
 
     pub fn data_path(&self, package: &Installed) -> PathBuf {
-        self.root.join(&package.directory)
+        package
+            .sample_path
+            .clone()
+            .unwrap_or_else(|| self.root.join(&package.directory))
     }
 
     /// Returns the staged bundle path for a separate interactive binary inspection.
@@ -154,6 +205,11 @@ impl Store {
             || source::regular_file(&module)?.metadata()?.len() == 0
         {
             return Err(Error::Invalid("Staged VST3 bundle is missing or damaged"));
+        }
+        if let Some(expected) = &item.bundle_sha256
+            && payload::bundle_sha256(&bundle, &Cancellation::default())? != *expected
+        {
+            return Err(Error::Invalid("The installed VST3 contents have changed"));
         }
         Ok(Some(bundle))
     }
@@ -180,17 +236,49 @@ impl Store {
         Ok(bundled.map(|(_, text)| Cow::Borrowed(text)))
     }
 
-    /// Read the published themes without locking out an install or collecting its staged files.
-    pub fn theme_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+    /// Only the main document has a digest in the installation receipt.
+    pub fn official_skill_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+        let before = self.published_receipts()?;
+        let registry = Source::nota(Kind::Skill);
+        let skills = before
+            .installed
+            .iter()
+            .filter(|item| {
+                item.key.kind == Kind::Skill
+                    && item.catalog_source == source::index_url(Kind::Skill)
+                    && registry.asset(&item.asset_source).is_ok()
+                    && (1..=crate::catalog::MAX_SKILL_ZIP_BYTES).contains(&item.size)
+                    && !item.author.is_empty()
+                    && !item.publisher_source.is_empty()
+                    && self.has_directory(item)
+            })
+            .filter_map(|item| {
+                self.read_data(item, "SKILL.md", payload::MAX_SKILL_FILE_BYTES)
+                    .ok()
+                    .map(|text| (item.clone(), text))
+            })
+            .collect();
+        if self.receipts()? != before {
+            return Err(Error::Busy);
+        }
+        Ok(skills)
+    }
+
+    fn published_receipts(&self) -> Result<Snapshot, Error> {
         match fs::symlink_metadata(&self.root) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Snapshot::default()),
             Err(error) => return Err(error.into()),
             Ok(meta) if !meta.is_dir() => {
                 return Err(Error::Invalid("Catalog storage must be a directory"));
             }
             _ => (),
         }
-        self.read_themes(&self.receipts()?)
+        self.receipts()
+    }
+
+    /// Read the published themes without locking out an install or collecting its staged files.
+    pub fn theme_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+        self.read_themes(&self.published_receipts()?)
     }
 
     fn read_themes(&self, before: &Snapshot) -> Result<Vec<(Installed, String)>, Error> {
@@ -267,7 +355,9 @@ impl Store {
                 .iter()
                 .find(|package| &package.key == key)
                 .ok_or(Error::Unavailable)?;
-            let unavailable = if desktop {
+            let unavailable = if desktop && package.key.kind == Kind::Plugin {
+                catalog.desktop_unavailable_reason(package)
+            } else if desktop {
                 package.desktop_unavailable_reason()
             } else {
                 package.unavailable_reason()
@@ -278,9 +368,6 @@ impl Store {
                 } else {
                     Error::Unavailable
                 });
-            }
-            if package.key.kind == Kind::Plugin && !catalog.source.is_file() {
-                return Err(Error::Invalid("VST3 ZIPs require a local file catalog"));
             }
             if let Some(asset) = package.asset.as_ref()
                 && asset.inline.is_none()
@@ -302,14 +389,20 @@ impl Store {
                 "Installed packages or this selection would exceed the store limit",
             ));
         }
-        Ok(Plan {
+        Plan {
             root: self.root.clone(),
             previous,
+            packs: None,
             change: Changes::Acquire {
                 packages,
                 source: catalog.source.clone(),
                 sha256: catalog.sha256.clone(),
             },
+        }
+        .place_packs(if desktop {
+            self.sample_folder.as_deref()
+        } else {
+            None
         })
     }
 
@@ -340,10 +433,16 @@ impl Store {
                     .ok_or(Error::Unavailable)
             })
             .collect::<Result<_, _>>()?;
-        Ok(Plan {
+        Plan {
             root: self.root.clone(),
             previous,
+            packs: None,
             change: Changes::Remove(removed),
+        }
+        .place_packs(if desktop {
+            self.sample_folder.as_deref()
+        } else {
+            None
         })
     }
 
@@ -367,6 +466,11 @@ impl Store {
             return Err(Error::Changed);
         }
         self.collect_unreferenced(&snapshot);
+        let downloads = plan
+            .packs
+            .as_ref()
+            .map(|packs| packs.open(self.sample_folder.as_deref()))
+            .transpose()?;
         let mut staged = Vec::new();
         match plan.change {
             Changes::Acquire {
@@ -385,7 +489,17 @@ impl Store {
                         use std::os::unix::fs::PermissionsExt as _;
                         builder.permissions(fs::Permissions::from_mode(0o700));
                     }
-                    let directory = builder.tempdir_in(&self.root)?;
+                    let sample_path = plan
+                        .packs
+                        .as_ref()
+                        .and_then(|packs| packs.paths.get(&package.key))
+                        .cloned();
+                    let stage_root = if sample_path.is_some() {
+                        &downloads.as_ref().ok_or(Error::Changed)?.anchor
+                    } else {
+                        &self.root
+                    };
+                    let directory = builder.tempdir_in(stage_root)?;
                     let mut status = Progress {
                         package: package.name.clone(),
                         position: index + 1,
@@ -402,8 +516,16 @@ impl Store {
                     let (primary_sha256, plugin_bundle) = match primary {
                         Some(payload::Primary::DataSha256(hash)) => (Some(hash), None),
                         Some(payload::Primary::PluginBundle(bundle)) => (None, Some(bundle)),
+                        None if sample_path.is_some() => (
+                            Some(packs::mark(directory.path(), &package.key, cancel)?),
+                            None,
+                        ),
                         None => (None, None),
                     };
+                    let bundle_sha256 = plugin_bundle
+                        .as_ref()
+                        .map(|name| payload::bundle_sha256(&directory.path().join(name), cancel))
+                        .transpose()?;
                     payload::sync_tree(directory.path())?;
                     snapshot.installed.retain(|item| item.key != package.key);
                     snapshot.installed.push(Installed {
@@ -418,7 +540,10 @@ impl Store {
                         catalog_sha256: sha256.clone(),
                         asset_source,
                         primary_sha256,
+                        sample_path,
                         plugin_bundle,
+                        vst3_names: package.vst3_names,
+                        bundle_sha256,
                         sha256: asset.sha256.clone(),
                         size: asset.size,
                         installed_at: SystemTime::now()
@@ -442,6 +567,7 @@ impl Store {
             }
         }
         snapshot.installed.sort_by(|a, b| a.key.cmp(&b.key));
+        Self::validate_receipts(&snapshot)?;
         let bytes = serde_json::to_vec(&snapshot)?;
         if bytes.len() as u64 > MAX_RECEIPT_BYTES {
             return Err(Error::Invalid("Installed metadata exceeds the store limit"));
@@ -451,9 +577,21 @@ impl Store {
         candidate.as_file().sync_all()?;
         payload::sync_dir(&self.root)?;
         cancel.check()?;
+        let moves = if let (Some(downloads), Some(placement)) = (&downloads, &plan.packs) {
+            downloads.publish(
+                placement,
+                &plan.previous.installed,
+                &snapshot.installed,
+                cancel,
+            )?
+        } else {
+            packs::Moves::default()
+        };
+        cancel.check()?;
         candidate
             .persist(self.root.join(REGISTRY))
             .map_err(|error| error.error)?;
+        moves.commit();
         for directory in staged {
             let _ = directory.keep();
         }
@@ -498,7 +636,8 @@ impl Store {
         if !snapshot
             .installed
             .iter()
-            .all(|item| self.has_directory(item))
+            // A disconnected Samples volume must not invalidate unrelated packages.
+            .all(|item| item.sample_path.is_some() || self.has_directory(item))
         {
             return Err(Error::Invalid("Invalid installed catalog record"));
         }
@@ -523,30 +662,42 @@ impl Store {
             |_| {},
         )?;
         let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        Self::validate_receipts(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    fn validate_receipts(snapshot: &Snapshot) -> Result<(), Error> {
         let mut keys = BTreeSet::new();
         let mut directories = BTreeSet::new();
+        let mut sample_paths = BTreeSet::new();
         if snapshot.installed.len() > MAX_RECEIPTS
             || snapshot.installed.iter().any(|item| {
                 !valid_id(&item.key.id)
                     || !valid_hash(&item.sha256)
                     || !valid_hash(&item.catalog_sha256)
                     || !valid_license(&item.license)
-                    || !valid_version(item.key.kind, &item.version)
                     || match item.key.kind {
                         Kind::Skill | Kind::Theme => item
                             .primary_sha256
                             .as_deref()
                             .is_none_or(|hash| !valid_hash(hash)),
+                        Kind::SamplePack if item.sample_path.is_some() => item
+                            .primary_sha256
+                            .as_deref()
+                            .is_none_or(|hash| !valid_hash(hash)),
                         Kind::SamplePack => item.primary_sha256.is_some(),
-                        Kind::Plugin => {
-                            item.primary_sha256.is_some()
-                                || item
-                                    .plugin_bundle
-                                    .as_deref()
-                                    .is_none_or(|name| !payload::valid_bundle_name(name))
-                        }
+                        Kind::Plugin => !item.valid_plugin_receipt(),
                     }
-                    || (item.key.kind != Kind::Plugin && item.plugin_bundle.is_some())
+                    || (item.key.kind != Kind::Plugin
+                        && (!valid_version(item.key.kind, &item.version)
+                            || item.plugin_bundle.is_some()
+                            || item.bundle_sha256.is_some()
+                            || !item.vst3_names.is_empty()))
+                    || item.sample_path().is_some_and(|path| {
+                        item.key.kind != Kind::SamplePack
+                            || !packs::valid_path(path)
+                            || !sample_paths.insert(path)
+                    })
                     || !valid_directory(&item.directory)
                     || !directories.insert(&item.directory)
                     || !keys.insert(&item.key)
@@ -554,7 +705,7 @@ impl Store {
         {
             return Err(Error::Invalid("Invalid installed catalog record"));
         }
-        Ok(snapshot)
+        Ok(())
     }
 
     fn collect_unreferenced(&self, snapshot: &Snapshot) {

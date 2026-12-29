@@ -4,6 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     ffi::{CString, c_char},
     path::Path,
     ptr,
@@ -428,6 +429,86 @@ pub(crate) fn read_param(
         .copied()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Receiver {
+    Parameter(usize),
+    Insert { id: u64, parameter: i32 },
+}
+
+// A gesture can change only the receivers. Store their actual values, since
+// a manual edit may have moved them independently of the macro position.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MacroSnapshot {
+    position: f32,
+    pub(crate) receivers: BTreeMap<Receiver, f32>,
+}
+
+impl MacroSnapshot {
+    pub(crate) fn read(
+        document: &ProjectDocument,
+        track: usize,
+        id: i32,
+        parameter: usize,
+    ) -> Option<Self> {
+        if !(MACRO..BANK).contains(&parameter) {
+            return None;
+        }
+        let state = RhythmState::read(document, track, id).ok()?;
+        let mut receivers = BTreeMap::new();
+        for mapping in &state.mappings {
+            if mapping.mac != (parameter - MACRO) as i32 {
+                continue;
+            }
+            if mapping.device < 0 {
+                let index = mapping.parameter as usize;
+                receivers.insert(
+                    Receiver::Parameter(index),
+                    *state.params[..MACRO].get(index)?,
+                );
+            } else {
+                let effect = state
+                    .devices
+                    .get(mapping.voice as usize)?
+                    .get(mapping.device as usize)?;
+                receivers.insert(
+                    Receiver::Insert {
+                        id: effect.id,
+                        parameter: mapping.parameter,
+                    },
+                    effect.parameter(mapping.parameter)?.1,
+                );
+            }
+        }
+        Some(Self {
+            position: state.params[parameter],
+            receivers,
+        })
+    }
+
+    pub(crate) fn restore(
+        self,
+        document: &ProjectDocument,
+        track: usize,
+        id: i32,
+        parameter: usize,
+    ) -> Result<ProjectDocument, NotaResult> {
+        let mut state = RhythmState::read(document, track, id)?;
+        *state.params.get_mut(parameter).ok_or(INVALID)? = self.position;
+        for (receiver, value) in self.receivers {
+            match receiver {
+                Receiver::Parameter(index) => state.params[index] = value,
+                Receiver::Insert { id, parameter } => {
+                    if let Some(effect) = state.devices.iter_mut().flatten().find(|fx| fx.id == id)
+                    {
+                        effect.set(parameter, value)?;
+                    }
+                }
+            }
+        }
+        put_state(document, track, &state.encode(), |_| {})
+    }
+}
+
 pub(crate) fn write_param(
     document: &ProjectDocument,
     track_index: usize,
@@ -440,7 +521,12 @@ pub(crate) fn write_param(
     }
     let mut state = RhythmState::read(document, track_index, track_id)?;
     let value = value.clamp(0.0, 1.0);
-    *state.params.get_mut(parameter).ok_or(INVALID)? = value;
+    let previous = std::mem::replace(state.params.get_mut(parameter).ok_or(INVALID)?, value);
+    let targets_changed = (MACRO..BANK).contains(&parameter)
+        && state.apply_macro((parameter - MACRO) as i32, None)?;
+    if previous == value && !targets_changed {
+        return Ok(document.clone());
+    }
     if parameter == BANK {
         state.pattern[0] = (value * 3.0).round() as u8;
     }
@@ -919,9 +1005,22 @@ pub unsafe extern "C" fn nota_rhythm_macro_mapping_info(
 }
 
 impl RhythmState {
-    fn apply_macro(&mut self, mac: i32, rate: f64) -> Result<(), NotaResult> {
+    fn apply_macro(&mut self, mac: i32, validate_at: Option<f64>) -> Result<bool, NotaResult> {
         let value = self.params[MACRO + mac as usize];
-        for mapping in self.mappings.iter().filter(|mapping| mapping.mac == mac) {
+        let mut changed = false;
+        // The last mapping wins. Earlier writes to the same destination must
+        // not turn an unchanged gesture into a new state.
+        let mut seen = BTreeSet::new();
+        for mapping in self
+            .mappings
+            .iter()
+            .rev()
+            .filter(|mapping| mapping.mac == mac)
+        {
+            let slot = (mapping.device >= 0).then_some((mapping.voice, mapping.device));
+            if !seen.insert((slot, mapping.parameter)) {
+                continue;
+            }
             let curve = match mapping.curve {
                 1 => value * value,
                 2 => value.sqrt(),
@@ -933,23 +1032,35 @@ impl RhythmState {
                 return Err(INVALID);
             }
             if mapping.device < 0 {
-                *self
-                    .params
+                let parameter = self.params[..MACRO]
                     .get_mut(mapping.parameter as usize)
-                    .ok_or(INVALID)? = target.clamp(0.0, 1.0);
+                    .ok_or(INVALID)?;
+                let target = target.clamp(0.0, 1.0);
+                changed |= *parameter != target;
+                *parameter = target;
             } else {
                 let effect = self
                     .devices
                     .get_mut(mapping.voice as usize)
                     .and_then(|chain| chain.get_mut(mapping.device as usize))
                     .ok_or(INVALID)?;
+                let (info, current) = effect.parameter(mapping.parameter).ok_or(INVALID)?;
+                if info.flags & ParameterInfo::CONFIG != 0 {
+                    return Err(INVALID);
+                }
+                if target.clamp(info.minimum, info.maximum) == current {
+                    continue;
+                }
                 effect.set(mapping.parameter, target)?;
-                if !effect.bypassed {
+                changed = true;
+                if !effect.bypassed
+                    && let Some(rate) = validate_at
+                {
                     effect.prepare(&effect.state, rate).map_err(|_| INVALID)?;
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -1004,7 +1115,7 @@ pub extern "C" fn nota_rhythm_add_macro_mapping(
             high,
             curve: 0,
         });
-        state.apply_macro(mac, rate)?;
+        state.apply_macro(mac, Some(rate))?;
         Ok(index)
     })
 }
@@ -1043,7 +1154,7 @@ pub extern "C" fn nota_rhythm_set_macro_mapping_range(
         if !(0..8).contains(&mac) {
             return Err(INVALID);
         }
-        state.apply_macro(mac, rate)?;
+        state.apply_macro(mac, Some(rate))?;
         Ok(1)
     })
 }
@@ -1062,7 +1173,7 @@ pub extern "C" fn nota_rhythm_set_macro_mapping_curve(
         if !(0..8).contains(&mac) {
             return Err(INVALID);
         }
-        state.apply_macro(mac, rate)?;
+        state.apply_macro(mac, Some(rate))?;
         Ok(1)
     })
 }
@@ -1516,24 +1627,192 @@ pub unsafe extern "C" fn nota_rhythm_voice_device_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
+        plugin_host::device::{nota_plugin_param_get, nota_plugin_param_set},
+        track_instrument::nota_engine_add_rhythm_track,
+    };
+
+    struct Engine(*mut NotaEngine);
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            nota_engine_destroy(self.0);
+        }
+    }
+
+    #[test]
+    fn rhythm_macro_recall_updates_pad_and_insert_without_replacing_an_identical_state() {
+        let handle = Engine(nota_engine_create());
+        let e = handle.0;
+        let t = nota_engine_add_rhythm_track(e);
+        let set = |index, value| {
+            assert_eq!(
+                nota_plugin_param_set(e, t, -1, index, value),
+                NotaResult::Ok
+            )
+        };
+        let get = |index| nota_plugin_param_get(e, t, -1, index);
+        let document = || {
+            let mut doc = None;
+            access(e, (), (), |engine| doc = Some(engine.document().clone()));
+            doc.unwrap()
+        };
+        let empty = document();
+        set(85, 0.);
+        assert!(ptr::eq(empty.manifest(), document().manifest()));
+        assert_eq!(nota_rhythm_add_voice_device(e, t, 0, 4), 0);
+        let id = nota_rhythm_voice_device_id(e, t, 0, 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 1., 0.), 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 0., 1.), 1);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, 0, 0, 0., -12.), 2);
+        assert_eq!(nota_rhythm_set_macro_mapping_curve(e, t, 2, 1), 1);
+        let gain = || nota_rhythm_voice_device_param_get(e, t, 0, 0, 0);
+        set(85, 0.75);
+        assert_eq!((get(85), get(5), gain()), (0.75, 0.75, -6.75));
+        set(5, 0.25);
+        set(85, 0.75);
+        assert_eq!(get(5), 0.75);
+        nota_rhythm_voice_device_param_set(e, t, 0, 0, 0, -3.);
+        assert_eq!(gain(), -3.);
+        set(85, 0.75);
+        assert_eq!(gain(), -6.75);
+        let saved = document();
+        set(85, 0.75);
+        assert_eq!(nota_plugin_param_set(e, t, -1, 85, f32::NAN), INVALID);
+        assert!(ptr::eq(saved.manifest(), document().manifest()));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("macro.nota");
+        ndms_storage::save_as(&saved, &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let kit = RhythmState::read(&reopened, 0, t).unwrap();
+        assert_eq!((kit.params[85], kit.params[5]), (0.75, 0.75));
+        assert_eq!(kit.devices[0][0].id, id);
+        assert_eq!(kit.devices[0][0].values[0], -6.75);
+        assert_eq!(kit.mappings.len(), 3);
+    }
+
+    #[test]
+    fn rhythm_macro_gesture_restores_manual_targets_even_if_only_the_targets_moved() {
+        use crate::{
+            automation::write::{
+                nota_track_begin_automation_write, nota_track_end_automation_write,
+            },
+            history::{
+                nota_engine_can_redo, nota_engine_can_undo, nota_engine_clear_undo_history,
+                nota_engine_redo, nota_engine_undo, nota_engine_undo_group_begin,
+                nota_engine_undo_group_end,
+            },
+        };
+
+        let handle = Engine(nota_engine_create());
+        let e = handle.0;
+        let t = nota_engine_add_rhythm_track(e);
+        let set = |index, value| {
+            assert_eq!(
+                nota_plugin_param_set(e, t, -1, index, value),
+                NotaResult::Ok
+            )
+        };
+        let gesture = |index: usize, value| {
+            let id = [c"macro1", c"macro2"][index].as_ptr();
+            unsafe { nota_track_begin_automation_write(e, t, 3, -1, -1, id, 0) };
+            set(85 + index as i32, value);
+            unsafe { nota_track_end_automation_write(e, t, 3, -1, -1, id) };
+        };
+        let values = || {
+            (
+                nota_plugin_param_get(e, t, -1, 85),
+                nota_plugin_param_get(e, t, -1, 5),
+                nota_rhythm_voice_device_param_get(e, t, 0, 0, 0),
+            )
+        };
+        assert_eq!(nota_rhythm_add_voice_device(e, t, 0, 4), 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 0., 1.), 0);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, 0, 0, 0., -12.), 1);
+        set(85, 0.75);
+        for value in [0.75, 0.5] {
+            set(5, 0.25);
+            nota_rhythm_voice_device_param_set(e, t, 0, 0, 0, -3.);
+            nota_engine_clear_undo_history(e);
+            gesture(0, value);
+            let recalled = (value, value, -12. * value);
+            assert_eq!(values(), recalled);
+            assert_eq!(nota_engine_can_undo(e), 1);
+            gesture(0, value);
+            set(6, 0.625);
+            assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+            assert_eq!(values(), (0.75, 0.25, -3.));
+            assert_eq!(nota_plugin_param_get(e, t, -1, 6), 0.625);
+            assert_eq!(nota_engine_can_undo(e), 0);
+            assert_eq!(nota_engine_can_redo(e), 1);
+            assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+            assert_eq!(values(), recalled);
+        }
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 1, 0, -1, 5, 0., 1.), 2);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 1, 0, 0, 0, 0., -12.), 3);
+        set(5, 0.25);
+        let manual = values();
+        nota_engine_undo_group_begin(e);
+        gesture(0, 0.625);
+        gesture(1, 0.75);
+        nota_engine_undo_group_end(e);
+        assert_eq!(values(), (0.625, 0.75, -9.));
+        assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+        assert_eq!(values(), manual);
+        assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+        assert_eq!(values(), (0.625, 0.75, -9.));
+    }
+
+    #[test]
+    fn rhythm_macro_recall_changes_a_sounding_kick_without_restarting_it() {
+        fn hit(mute: bool) -> [f32; 512] {
+            let handle = Engine(nota_engine_create());
+            let e = handle.0;
+            let t = nota_engine_add_rhythm_track(e);
+            assert_eq!(nota_rhythm_add_macro_mapping(e, t, 0, 0, -1, 5, 0., 1.), 0);
+            let set = |index, value| {
+                assert_eq!(
+                    nota_plugin_param_set(e, t, -1, index, value),
+                    NotaResult::Ok
+                )
+            };
+            let block = || {
+                let mut data = [0.; 512];
+                assert_eq!(
+                    unsafe { nota_engine_render_offline_at(e, data.as_mut_ptr(), 256, 48000.) },
+                    NotaResult::Ok
+                );
+                data
+            };
+            set(85, 1.);
+            assert_eq!(
+                crate::live_midi::nota_track_note_on(e, t, 36, 0.8),
+                NotaResult::Ok
+            );
+            assert!(block().iter().any(|v| v.abs() > 0.001));
+            if mute {
+                set(5, 0.);
+            }
+            let middle = block();
+            assert_eq!(middle.iter().all(|v| *v == 0.), mute);
+            set(85, 1.);
+            block()
+        }
+        let reference = hit(false);
+        assert!(reference.iter().any(|v| v.abs() > 0.001));
+        assert_eq!(hit(true), reference);
+    }
 
     #[test]
     fn rhythm_color_updates_latency_during_playback_and_restores_from_state() {
         use crate::{
             devices::nota_track_set_builtin_instrument,
-            nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
             nota_transport_is_playing, nota_transport_play,
             track_instrument::{
                 nota_engine_add_empty_instrument_track, nota_track_instrument_set_state_undoable,
             },
         };
 
-        struct Engine(*mut NotaEngine);
-        impl Drop for Engine {
-            fn drop(&mut self) {
-                nota_engine_destroy(self.0);
-            }
-        }
         let engine = Engine(nota_engine_create());
         let track = nota_engine_add_empty_instrument_track(engine.0);
         assert_eq!(

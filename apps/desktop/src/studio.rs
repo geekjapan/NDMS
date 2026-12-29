@@ -13,6 +13,7 @@ mod authoring;
 mod cv;
 mod launcher;
 mod routing;
+pub(crate) use routing::{Activity, RoutingMeters};
 
 const MAX_SCENES: usize = 65_536;
 
@@ -24,8 +25,11 @@ pub(crate) struct SessionLayout {
 }
 
 pub(crate) struct ModularCards<'a> {
+    pub(crate) headers: Option<crate::arrangement::ModularHeaders<'a>>,
+    pub(crate) shortcuts: Option<&'a crate::settings::Preferences>,
     pub(crate) editor: &'a mut crate::devices_editor::DeviceEditor,
     pub(crate) editable: bool,
+    pub(crate) activity: Option<Activity<'a>>,
     pub(crate) cv_readback: Option<crate::playback::cv_monitors::CvReadback<'a>>,
 }
 
@@ -84,6 +88,7 @@ pub(crate) struct StudioInput {
     pub(crate) session_grid: Option<SessionGridOrientation>,
     pub(crate) session_inspector: Option<bool>,
     pub(crate) open_mixer: bool,
+    pub(crate) window_actions: Vec<crate::Action>,
     pub(crate) modular_palette: Option<crate::palette::ModularTarget>,
     pub(crate) clip_detail: Option<SessionClipDetail>,
     selection: Option<authoring::Target>,
@@ -378,7 +383,6 @@ impl StudioState {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn controller_track_order(
         &mut self,
         ctx: &egui::Context,
@@ -615,7 +619,7 @@ impl StudioState {
         self.held.take()?.release(session.stamp())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
     pub(crate) fn routing_layout_changed(&self) -> bool {
         self.routing.layout_changed()
     }

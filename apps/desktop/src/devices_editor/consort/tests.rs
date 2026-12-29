@@ -10,6 +10,8 @@ use serde_json::json;
 use super::*;
 use crate::devices_editor::{DeviceEditor, tests as editor};
 
+mod synthesis;
+
 struct Harness {
     session: ProjectSession,
     editor: DeviceEditor,
@@ -50,6 +52,14 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>) {
+        self.frame_with_preview(events, |_, _| {})
+    }
+
+    fn frame_with_preview(
+        &mut self,
+        events: Vec<Event>,
+        mut preview: impl FnMut(&Context, &ProjectSession),
+    ) -> (egui::FullOutput, Vec<Command>) {
         let modifiers = events
             .iter()
             .find_map(|event| match event {
@@ -75,6 +85,7 @@ impl Harness {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let right = ui.max_rect().right();
                     self.editor.show(ui, &self.session, track, &mut commands);
+                    preview(ctx, &self.session);
                     assert!(
                         ui.min_rect().right() <= right + 1.0,
                         "{} exceeds {right}",
@@ -664,4 +675,63 @@ fn voicing_and_arp_helpers_drive_playback_and_undo_without_rewriting_the_pattern
     position(&panel, "Playing C6");
     position(&panel, "Poly 1/16");
     position(&panel, "Pitch · Arp uses held notes");
+}
+
+#[test]
+fn consort_cable_double_click_resets_only_depth_and_alt_still_types() {
+    let mut h = Harness::new(620.);
+    h.seed(&[
+        ("c3src", 1. / 63.),
+        ("c3dst", 4. / 63.),
+        ("c3amt", 0.35),
+        ("atten1", 0.24),
+    ]);
+    let before = instrument_values(&h.session);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Cables");
+    let (strip, _) = h.frame(vec![]);
+    assert!(h.click(&strip, "-30%").1.is_empty());
+    let (strip, _) = h.frame(vec![]);
+    let (_, edits) = h.click(&strip, "-30%");
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    let mut expected = before.clone();
+    expected[parameter_index("c3amt")] = 0.75;
+    assert_eq!(instrument_values(&h.session), expected);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), expected);
+    let (strip, _) = h.frame(vec![]);
+    let (_, edits) = h.frame(alt_click(position(&strip, "+50%")));
+    assert!(edits.is_empty());
+    position(&h.frame(vec![]).0, "Apply depth");
+}
+
+#[test]
+fn consort_matrix_double_click_only_removes_the_same_cell() {
+    let mut h = Harness::new(620.);
+    h.seed(&[
+        ("c1src", 1. / 63.),
+        ("c1dst", 4. / 63.),
+        ("c1amt", 0.35),
+        ("c2src", 2. / 63.),
+        ("c2dst", 4. / 63.),
+        ("c2amt", 0.7),
+    ]);
+    let before = instrument_values(&h.session);
+    let (summary, _) = h.frame(vec![]);
+    h.click(&summary, "Matrix");
+    for name in ["-30%", "+40%"] {
+        let (matrix, _) = h.frame(vec![]);
+        assert!(h.click(&matrix, name).1.is_empty());
+    }
+    let (matrix, _) = h.frame(vec![]);
+    let (_, edits) = h.click(&matrix, "+40%");
+    h.apply(&edits);
+    let values = instrument_values(&h.session);
+    assert_eq!(slot(&values, 1), slot(&before, 1));
+    assert_eq!(slot(&values, 2), [0., 0., 0.75]);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
 }

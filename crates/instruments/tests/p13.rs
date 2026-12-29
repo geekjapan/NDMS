@@ -269,6 +269,38 @@ fn synth_expression_and_glide_are_sample_exact_across_render_boundaries() {
 }
 
 #[test]
+fn sampler_preview_uses_the_selected_shape_at_the_published_phase() {
+    use ndms_instruments::{LfoPlayback, instrument_lfo_preview};
+
+    let doc = ProjectDocument::new();
+    let live = LfoPlayback {
+        phase: 0.625,
+        value: -1.,
+        previous: -0.375,
+        next: -0.375,
+    };
+    let mut params = ndms_instruments::sampler_parameter_values(&json!({})).unwrap();
+    let mut samples = [0.; 128];
+    for (shape, expected) in [-std::f32::consts::FRAC_1_SQRT_2, 0.5, -0.25, -1., -0.375]
+        .into_iter()
+        .enumerate()
+    {
+        params[32] = shape as f32 / 4.;
+        let instrument = json!({"kind":1, "sampler":{"params":params}});
+        let (n, point) =
+            instrument_lfo_preview(&doc, &instrument, None, [0; 3], Some(live), &mut samples)
+                .unwrap();
+        assert_eq!(n, samples.len());
+        assert_eq!(point.phase, live.phase);
+        assert!((samples[80] - expected).abs() < 1e-6);
+        assert_eq!(point.value, samples[80], "shape {shape}");
+        if shape == 4 {
+            assert!(samples.iter().all(|&sample| sample == live.next));
+        }
+    }
+}
+
+#[test]
 fn pinned_sampler_trim_and_legacy_params_without_state() {
     let temp = tempfile::tempdir().unwrap();
     for (version, instrument) in [

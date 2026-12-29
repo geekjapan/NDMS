@@ -489,3 +489,349 @@ fn cold_callback_timing() {
         observer.callback_worker_pages()
     );
 }
+
+fn live_keys(level: f32) -> ProjectDocument {
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    let mut rows = vec![manifest["tracks"][0].clone(); 4];
+    for (index, row) in rows.iter_mut().enumerate() {
+        row["armed"] = json!(true);
+        row["volume"] = json!(level);
+        row["cue"] = json!(index == 2);
+        row["mainOutput"] = json!(4);
+        row["sends"] = json!([0.125]);
+        row["sendPre"] = json!([index == 1]);
+        row["devices"] = json!([{
+            "builtinKind":1, "params":[-39,8,0.1,20,0,0,100,1],
+            "sidechainSource":if index < 2 { 6 } else { index - 2 },
+            "sidechainTapPre":index == 1
+        }]);
+    }
+    rows.push(json!({"type":3,"volume":0.7}));
+    rows.push(json!({"type":2,"returnIndex":0}));
+    rows.push(json!({"type":0,"mainOutput":-1,"devices":[{"builtinKind":1}]}));
+    manifest["tracks"] = json!(rows);
+    source.with_manifest(manifest).unwrap()
+}
+
+fn live_renderer(doc: &ProjectDocument, auto: bool) -> (Renderer, Option<HybridObserver>) {
+    let mut renderer = Renderer::prepare(doc, RATE).unwrap();
+    renderer.set_hardware_monitor_routes(vec![(INPUT, 6)]);
+    let observer = if auto {
+        renderer
+            .enable_device_hybrid(doc, 0, Default::default())
+            .unwrap()
+    } else {
+        None
+    };
+    (renderer, observer)
+}
+
+#[test]
+fn recording_armed_keyed_buses_keeps_silent_frames_and_live_input_across_graph_edits() {
+    let doc = live_keys(0.3);
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let (mut control, mut audio, mut observer) = device(&doc, true);
+    let (no_key_control, mut no_key, _) = device(&doc, false);
+    let mut previous = None;
+    let mut different = false;
+    for revision_id in 0..3 {
+        let stamp = revision(revision_id);
+        if revision_id != 0 {
+            let edited = live_keys(if revision_id == 1 { 0.1 } else { 0.3 });
+            let (graph, next) = live_renderer(&edited, true);
+            control.publish(stamp, graph).unwrap();
+            reference
+                .publish(stamp, live_renderer(&edited, false).0)
+                .unwrap();
+            previous = observer.take();
+            observer = next;
+        }
+        let node = NodeId::Track(2);
+        let mut capture = control.start_bus_capture(stamp, node, 1024).unwrap();
+        let mut expected_capture = reference.start_bus_capture(stamp, node, 1024).unwrap();
+        control.seek(0);
+        reference.seek(0);
+        for frames in [192, 193, 511, 128] {
+            let mut expected = vec![0.0; frames * 4];
+            let mut actual = expected.clone();
+            callback(&mut serial, &mut expected, 0.95);
+            assert_eq!(
+                memory_operations(|| callback(&mut audio, &mut actual, 0.95)),
+                (0, 0)
+            );
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(control.snapshot(), reference.snapshot());
+            if revision_id == 0 {
+                let mut unkeyed = vec![0.0; frames * 4];
+                callback(&mut no_key, &mut unkeyed, 0.0);
+                assert!(no_key_control.snapshot().playing);
+                different |= actual != unkeyed;
+            }
+        }
+        assert_eq!(capture.available_frames(), 1024);
+        let mut recorded = [[0.0; 2]; 1024];
+        let mut expected = recorded;
+        assert_eq!(capture.read(&mut recorded), 1024);
+        assert_eq!(expected_capture.read(&mut expected), 1024);
+        assert_eq!(recorded, expected);
+        assert!(recorded[..257].iter().all(|f| *f == [0.0; 2]));
+        assert!(recorded[257..].iter().any(|f| *f != [0.0; 2]));
+        assert_eq!(control.snapshot().position, 1024);
+        if std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 2) {
+            let current = observer
+                .as_ref()
+                .expect("an all-live graph can distribute inserts");
+            assert_eq!(current.stats(true).anticipative_tracks, 0);
+            assert_eq!(current.failed_workers(), 0);
+            assert_eq!(current.late_inserts(), 0);
+        }
+        control.reclaim();
+        reference.reclaim();
+        if let Some(retired) = previous.take() {
+            assert!(!retired.stats(true).active);
+        }
+    }
+    assert!(different);
+}
+
+#[test]
+fn failed_device_workers_fall_back_until_a_fresh_graph_replaces_them() {
+    let doc = live_keys(0.3);
+    let (mut control, mut audio, observer) = device(&doc, true);
+    let Some(observer) = observer else { return };
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let fail_once = std::sync::atomic::AtomicBool::new(true);
+    let _lease = audio
+        .device_workgroup()
+        .start(move || {
+            assert!(
+                !fail_once.swap(false, std::sync::atomic::Ordering::Relaxed),
+                "injected device failure"
+            );
+            None
+        })
+        .unwrap();
+    let mut actual = [0.0; 4 * 512];
+    let mut expected = actual;
+    callback(&mut audio, &mut actual, 0.9);
+    callback(&mut serial, &mut expected, 0.9);
+    assert_eq!(actual, expected);
+    let end = Instant::now() + Duration::from_secs(5);
+    while observer.failed_workers() == 0 {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for stamp in [FIRST, revision(1)] {
+        let mut next = None;
+        if stamp != FIRST {
+            let (graph, observer) = live_renderer(&doc, true);
+            control.publish(stamp, graph).unwrap();
+            reference
+                .publish(stamp, live_renderer(&doc, false).0)
+                .unwrap();
+            next = observer;
+        }
+        control.seek(0);
+        reference.seek(0);
+        assert_eq!(
+            memory_operations(|| callback(&mut audio, &mut actual, 0.9)),
+            (0, 0)
+        );
+        callback(&mut serial, &mut expected, 0.9);
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|v| *v != 0.0));
+        assert_eq!(control.snapshot(), reference.snapshot());
+        if let Some(next) = next {
+            control.reclaim();
+            assert_eq!(next.failed_workers(), 0);
+            assert!(next.stats(true).active);
+        }
+    }
+    assert!(!observer.stats(true).active);
+    assert_eq!(observer.failed_workers(), 1);
+}
+
+#[test]
+#[ignore = "requires measured sustained load and a release build"]
+fn measured_overruns_activate_insert_workers_during_monitored_recording() {
+    measure_keyed_recording(false, true, 1);
+}
+
+#[test]
+#[ignore = "release-mode comparison with normal device blocks"]
+fn monitored_recording_without_overruns() {
+    measure_keyed_recording(false, false, 1);
+    measure_keyed_recording(true, false, 1);
+}
+
+#[test]
+#[ignore = "release-mode comparison with two filtered detectors per track"]
+fn measured_overruns_distribute_filtered_stereo_detectors() {
+    measure_keyed_recording(true, true, 1);
+}
+
+#[test]
+#[ignore = "requires enough insert work to overrun normal release-mode callbacks"]
+fn sustained_load_distributes_monitored_insert_chains() {
+    measure_keyed_recording(true, false, 3);
+}
+
+fn measure_keyed_recording(filtered: bool, pressure: bool, stages: usize) {
+    const WIDTH: usize = 192;
+    let source = impulse();
+    let mut manifest = source.manifest().clone();
+    let mut row = manifest["tracks"][0].clone();
+    row["armed"] = json!(true);
+    row["volume"] = json!(0.5 / WIDTH as f32);
+    row["devices"] = json!([{
+        "builtinKind":1, "params":[-35,8,0.1,20,0,0,100,1],
+        "sidechainSource":WIDTH
+    }]);
+    if filtered {
+        // Unlinked detectors, each with a high-pass and a low-pass filter.
+        row["devices"][0]["params"] = json!([
+            -35, 8, 0.1, 20, 0, 0, 100, 1, 1, 1, 0, 48, 0, 80, 12000, 0, 0, 0, 0.7, 1, 0
+        ]);
+    }
+    if stages > 1 {
+        row["devices"] = json!(vec![row["devices"][0].clone(); stages]);
+    }
+    let mut rows = vec![row; WIDTH];
+    rows[0]["cue"] = json!(true);
+    rows.push(json!({"type":0, "mainOutput":-1}));
+    manifest["tracks"] = json!(rows);
+    let doc = source.with_manifest(manifest).unwrap();
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let (mut control, mut audio, observer) = device(&doc, true);
+    let observer = observer.unwrap();
+    let mut capture = control
+        .start_bus_capture(FIRST, NodeId::Track(0), 32768)
+        .unwrap();
+    let mut reference_capture = reference
+        .start_bus_capture(FIRST, NodeId::Track(0), 32768)
+        .unwrap();
+    // Only the short-buffer scenario uses one-frame warmups. The sustained
+    // load must activate workers at the normal device period.
+    let mut times = [[Duration::ZERO; 64]; 2];
+    let mut actual = [0.0; 1024];
+    let mut expected = actual;
+    let mut nonzero = 0;
+    let mut peak = 0;
+    let mut recorded = [[0.0; 2]; 256];
+    let mut reference_bus = recorded;
+    for i in 0..68 {
+        if i % 8 == 4 {
+            reference.seek(0);
+            control.seek(0);
+        }
+        let count = if pressure && i < 4 { 1 } else { 256 };
+        let input = if i % 16 < 8 { 0.9 } else { 0.3 };
+        let mut run = |index: usize, endpoint: &mut AudioEndpoint, pcm: &mut [f32]| {
+            let began = Instant::now();
+            assert_eq!(
+                memory_operations(|| callback(endpoint, &mut pcm[..count * 4], input)),
+                (0, 0)
+            );
+            if i >= 4 {
+                times[index][i - 4] = began.elapsed();
+            }
+        };
+        if i % 2 == 0 {
+            run(0, &mut serial, &mut expected);
+            run(1, &mut audio, &mut actual);
+        } else {
+            run(1, &mut audio, &mut actual);
+            run(0, &mut serial, &mut expected);
+        }
+        peak = peak.max(observer.insert_helpers());
+        assert_eq!(
+            control.snapshot(),
+            reference.snapshot(),
+            "block {i}, late={}",
+            observer.late_inserts()
+        );
+        assert_eq!(capture.read(&mut recorded), count);
+        assert_eq!(reference_capture.read(&mut reference_bus), count);
+        assert!(
+            recorded
+                .iter()
+                .flatten()
+                .zip(reference_bus.iter().flatten())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "block {i}, late={}",
+            observer.late_inserts()
+        );
+        nonzero += actual.iter().filter(|&&v| v != 0.).count();
+    }
+    for series in &mut times {
+        series.sort_unstable();
+    }
+    let period = Duration::from_secs_f64(256.0 / f64::from(RATE));
+    let missed = times.map(|series| series.into_iter().filter(|&t| t > period).count());
+    println!(
+        "serial_ns={} auto_ns={} serial_max_ns={} auto_max_ns={} peak_helpers={peak} completed={} late={} failures={} nonzero={nonzero} filtered={filtered} pressure={pressure} stages={stages} serial_misses={} auto_misses={}",
+        times[0][32].as_nanos(),
+        times[1][32].as_nanos(),
+        times[0][63].as_nanos(),
+        times[1][63].as_nanos(),
+        observer.callback_worker_inserts(),
+        observer.late_inserts(),
+        observer.failed_workers(),
+        missed[0],
+        missed[1]
+    );
+    assert!(nonzero > 0);
+    if pressure || stages > 1 {
+        assert!(peak > 0 && observer.callback_worker_inserts() > 0);
+    }
+    assert_eq!(observer.failed_workers(), 0);
+    assert_eq!(observer.late_inserts(), 0);
+}
+
+#[test]
+fn only_the_recorded_source_leaves_lookahead_until_the_bus_is_sealed() {
+    let doc = monitored_project(2, 1);
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let (mut control, mut audio, observer) = device(&doc, true);
+    let observer = observer.unwrap();
+    let node = NodeId::Track(1);
+    let mut capture = control.start_bus_capture(FIRST, node, 512).unwrap();
+    let mut reference_capture = reference.start_bus_capture(FIRST, node, 512).unwrap();
+    let mut actual = [0.0; 4 * 512];
+    let mut expected = actual;
+    for tracks in [1, 2] {
+        let before = observer.stats(true);
+        callback(&mut serial, &mut expected, 0.9);
+        assert_eq!(
+            memory_operations(|| callback(&mut audio, &mut actual, 0.9)),
+            (0, 0)
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(control.snapshot(), reference.snapshot());
+        let stats = observer.stats(true);
+        assert_eq!(stats.anticipative_tracks, tracks);
+        assert!(stats.cache_hits > before.cache_hits);
+        if tracks == 1 {
+            let mut recorded = [[0.0; 2]; 512];
+            let mut reference_bus = recorded;
+            assert_eq!(capture.read(&mut recorded), 512);
+            assert_eq!(reference_capture.read(&mut reference_bus), 512);
+            assert_eq!(recorded, reference_bus);
+            assert_ne!(recorded[257][0], 0.0);
+            capture.seal();
+            reference_capture.seal();
+        }
+    }
+}

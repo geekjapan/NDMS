@@ -71,6 +71,353 @@ fn kinds(session: &ProjectSession, track: usize) -> Vec<i64> {
 }
 
 #[test]
+fn f1799_audio_file_drag_selects_the_destination_after_session_commit() {
+    for on_edit in [false, true] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({
+                "formatVersion":39, "tracks":[{"type":0,"name":"First"},{"type":0,"name":"Second"}]
+            }),
+            Tab::Files,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("Shot.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 48_000],
+        }
+        .write_wav(&file)
+        .unwrap();
+        app.browser.preferences.roots.push(root);
+        app.browser.library.push(Entry::new(file, String::new()));
+        app.browser.preferences.sample_player.auto = false;
+        app.view = View::Session;
+        let first = session(&app).track_id(0).unwrap();
+        let second = session(&app).track_id(1).unwrap();
+        app.dispatch(Action::SelectTrack(first), &ctx);
+        let before = session(&app).document().manifest().clone();
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let source = text_position(&frame, "Shot.wav").unwrap();
+        let edit = bounds(&frame, "Edit slot on Second in scene 2");
+        let at = if on_edit {
+            edit.center()
+        } else {
+            edit.left_center() - vec2(18., 0.)
+        };
+        drop(&ctx, &mut app, source, at);
+        app.poll_panels(&ctx);
+        assert!(app.browser.importing_audio());
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(first)
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while app.browser.importing_audio() {
+            assert!(std::time::Instant::now() < until);
+            app.poll_panels(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = session(&app).document().manifest().clone();
+        assert_eq!(after["tracks"][1]["sessionSlots"][0]["scene"], 1);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(second)
+        );
+        assert_eq!(
+            app.studio.session_selection(session(&app)),
+            Some(SessionSelection::Slot {
+                track: second,
+                scene: 1
+            })
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1799_drag_indexed_one_shot_from_filter_to_another_arrangement_lane() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({
+            "formatVersion":39, "transport":{"bpm":100,"key":"D"},
+            "tracks":[{"type":0,"name":"First"},{"type":0,"name":"Second"}]
+        }),
+        Tab::Files,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("One Shots/Room/Test_120bpm_Am.wav");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 192_000],
+    }
+    .write_wav(&file)
+    .unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    app.browser.preferences.sample_player.auto = false;
+    app.browser.preferences.match_key = true;
+    app.browser.set_pack_roots(&ctx, vec![root]);
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while !app.browser.scans.is_empty() || app.browser.index.analysing() {
+        app.poll_panels(&ctx);
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let first = session(&app).track_id(0).unwrap();
+    let second = session(&app).track_id(1).unwrap();
+    app.dispatch(Action::SelectTrack(first), &ctx);
+    let before = session(&app).document().manifest().clone();
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&frame, "One-shots")]);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    let from = bounds(&frame, "Test_120bpm_Am.wav").center();
+    let to = bounds(&frame, "Second arrangement lane").center();
+    drop(&ctx, &mut app, from, to);
+    app.poll_panels(&ctx);
+    assert!(app.browser.importing_audio());
+    while app.browser.importing_audio() {
+        assert!(std::time::Instant::now() < until);
+        app.poll_panels(&ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let after = session(&app).document().manifest().clone();
+    assert_eq!(before["tracks"][0], after["tracks"][0]);
+    let clip = &after["tracks"][1]["audioClips"][0];
+    assert!(clip["startBeat"].as_f64().unwrap() > 0.);
+    assert_ne!(clip["warpEnabled"], 1);
+    assert_eq!(clip["pitchSemitones"].as_i64().unwrap_or_default(), 0);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(second)
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn f1799_arrangement_rack_drop_adds_a_track_at_the_drop_beat() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({
+            "formatVersion":39, "tracks":[{"type":1,"name":"Keep rack","instrument":{"kind":3,"chains":[]}}]
+        }),
+        Tab::Instruments,
+    );
+    let frame = search(&ctx, &mut app, "Vol");
+    let before = session(&app).document().manifest().clone();
+    let at = bounds(&frame, "Keep rack arrangement lane").center();
+    drop(&ctx, &mut app, text_position(&frame, "Volt").unwrap(), at);
+    let after = session(&app).document().manifest().clone();
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    let created = session(&app).track_id(1).unwrap();
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(created)
+    );
+    assert_eq!(after["tracks"][1]["instrument"]["kind"], 6);
+    assert!(
+        after["tracks"][1]["midiClips"][0]["startBeat"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
+fn f1791_project_tempo_filter_includes_rounded_endpoints() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"transport":{"bpm":123},"tracks":[]}),
+        Tab::Files,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for tempo in [115, 116, 130, 131] {
+        let path = root.join(format!("Loop_{tempo}bpm.wav"));
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.2; 2]; 4000],
+        }
+        .write_wav(&path)
+        .unwrap();
+    }
+    app.browser.set_pack_roots(&ctx, vec![root]);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !app.browser.scans.is_empty() || app.browser.index.analysing() {
+        app.poll_panels(&ctx);
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&frame, "BPM")]);
+    let menu = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&menu, "Project tempo ±5%")]);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    for tempo in [115, 116, 130, 131] {
+        assert_eq!(
+            control(
+                &frame,
+                &format!("Loop_{tempo}bpm.wav"),
+                accesskit::Action::Click
+            )
+            .is_some(),
+            matches!(tempo, 116 | 130),
+            "{tempo}"
+        );
+    }
+}
+
+#[test]
+fn f1791_similar_menu_works_while_the_selected_file_is_waiting_for_analysis() {
+    let ctx = context();
+    let mut app = desktop(&ctx, json!({"formatVersion":39,"tracks":[]}), Tab::Files);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    app.browser.preferences.roots.push(root.clone());
+    for name in ["A_hit.wav", "B_hit.wav", "C_loop.wav"] {
+        let path = root.join(name);
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.2; 2]; 4000],
+        }
+        .write_wav(&path)
+        .unwrap();
+        app.browser.library.push(Entry::new(path, String::new()));
+    }
+    app.browser.index.reset(vec![root.clone()]);
+    let frame = desktop_draw(&ctx, &mut app, vec![]);
+    let at = bounds(&frame, "A_hit.wav").center();
+    for pressed in [true, false] {
+        desktop_draw(
+            &ctx,
+            &mut app,
+            pointer(at, egui::PointerButton::Secondary, pressed),
+        );
+    }
+    let menu = desktop_draw(&ctx, &mut app, vec![]);
+    desktop_draw(&ctx, &mut app, vec![click(&menu, "Show similar sounds")]);
+    // A second registered folder finishes scanning while the first waits for analysis.
+    let second = tempfile::tempdir().unwrap();
+    let another = second.path().canonicalize().unwrap();
+    std::fs::copy(root.join("A_hit.wav"), another.join("D_hit.wav")).unwrap();
+    app.browser.preferences.roots.push(another.clone());
+    app.browser.scan_folder(&ctx, another.clone());
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        app.poll_panels(&ctx);
+        if app.browser.scans.is_empty() && !app.browser.index.analysing() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut matches = [root.join("B_hit.wav"), another.join("D_hit.wav")];
+    matches.sort();
+    assert_eq!(app.browser.index.similar().unwrap(), matches);
+    assert!(!app.dirty());
+}
+
+#[test]
+fn f1799_drag_onto_hosted_or_custom_instrument_preserves_track_and_undo() {
+    for instrument in [
+        json!({"kind":-1,"pluginId":PluginId::Vst3([16;16]),"bypassed":true}),
+        json!({"kind":20,"name":"Custom fixture"}),
+    ] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{
+                "type":1,"name":"Keep track","instrument":instrument,"volume":0.4,
+                "devices":[{"builtinKind":0}],"midiClips":[{"startBeat":0.0,"lengthBeats":4.0,"notes":[]}]
+            }]}),
+            Tab::Instruments,
+        );
+        let frame = search(&ctx, &mut app, "Vol");
+        let before = session(&app).document().manifest().clone();
+        let at = bounds(&frame, "Keep track arrangement lane").center();
+        drop(&ctx, &mut app, text_position(&frame, "Volt").unwrap(), at);
+        assert_eq!(session(&app).document().manifest(), &before);
+        let modal = desktop_draw(&ctx, &mut app, vec![]);
+        desktop_draw(&ctx, &mut app, vec![click(&modal, "Replace")]);
+        let after = session(&app).document().manifest().clone();
+        let row = &after["tracks"][0];
+        assert_eq!(row["instrument"]["kind"], 6);
+        for property in ["volume", "devices", "midiClips"] {
+            assert_eq!(row[property], before["tracks"][0][property]);
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1799_master_accepts_a_bypassed_catalog_effect_and_retains_existing_devices() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":0,"name":"Track"}],
+        "master":{"devices":[{"builtinKind":0}]}}),
+        Tab::AudioEffects,
+    );
+    let plugin = PluginId::Vst3([77; 16]);
+    app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+        id: plugin,
+        name: "Fixture FX".into(),
+        instrument: false,
+        sidechain: None,
+        vendor: None,
+        category: None,
+        version: 1,
+    }];
+    let frame = search(&ctx, &mut app, "Fixture");
+    let before = session(&app).document().manifest().clone();
+    let master = text_position(&frame, "Master").unwrap();
+    drop(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Fixture FX").unwrap(),
+        master,
+    );
+    let after = session(&app).document().manifest().clone();
+    let fx = &after["master"]["devices"];
+    assert_eq!(fx[0], before["master"]["devices"][0]);
+    assert_eq!(fx[1]["pluginId"], plugin.to_string());
+    assert_eq!(fx[1]["bypassed"], true);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Master.nota");
+    ndms_storage::save_as(session(&app).document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let (_, index, device) = reopened
+        .hosted_effect(ndms_session::HostedEffect::Master(1), plugin)
+        .unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(device, &fx[1]);
+    assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
 fn f1799_card_boundaries_insert_and_center_requires_confirmation_to_replace() {
     let ctx = context();
     let mut app = desktop(
@@ -1056,5 +1403,369 @@ fn f0463_arp_header_transfer_preserves_steps_and_detaches_only_the_old_local_tar
             ProjectDocument::open(&path).unwrap().manifest()["tracks"],
             after["tracks"]
         );
+    }
+}
+
+#[test]
+fn f1706_dragging_a_reopened_plugin_preset_appends_to_the_target_without_enabling_it() {
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":0,"name":"Current"},
+                {"type":0,"name":"Preset destination","devices":[{"builtinKind":0}]}
+            ]
+        }),
+        Tab::Presets,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = PluginId::Vst2(0x4e444732);
+    let state = ndms_plugins::PluginState::from_bytes(plugin, vec![0, 255, 2]).unwrap();
+    app.browser.configure(Some(dir.path().into()));
+    app.browser
+        .save_plugin_preset(
+            "Drop fixture",
+            DeviceKind::Audio,
+            "Gain".into(),
+            state.clone(),
+        )
+        .unwrap();
+    app.browser.configure(Some(dir.path().into()));
+    app.browser.tab = Tab::Presets;
+    app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+        sidechain: None,
+        id: plugin,
+        name: "Gain".into(),
+        vendor: None,
+        category: None,
+        version: 1,
+        instrument: false,
+    }];
+    let before = session(&app).document().manifest().clone();
+    let destination = session(&app).track_id(1).unwrap();
+    let frame = desktop_draw(&ctx, &mut app, Vec::new());
+    drop(
+        &ctx,
+        &mut app,
+        text_position(&frame, "Drop fixture").unwrap(),
+        bounds(&frame, "Preset destination arrangement lane").center(),
+    );
+    let landed = session(&app);
+    assert_eq!(kinds(landed, 1), [0, -1]);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(destination)
+    );
+    let id = landed.device_id(destination, DeviceKind::Audio, 1).unwrap();
+    let (_, node) = landed.hosted_device(destination, id, plugin).unwrap();
+    assert_eq!(node["bypassed"], true);
+    assert_eq!(node["preset"]["name"], "Drop fixture");
+    let recalled = ndms_session::read_hosted_plugin_state(
+        landed.document(),
+        plugin,
+        node["state"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recalled.as_bytes(), state.as_bytes());
+    let after = landed.document().manifest().clone();
+    assert_eq!(before["tracks"][0], after["tracks"][0]);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+fn rack_drop_target(
+    ctx: &Context,
+    app: &mut Desktop,
+    output: &mut egui::FullOutput,
+    label: &str,
+) -> Pos2 {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let target = loop {
+        if let Some(id) = control(output, label, accesskit::Action::Click) {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "rack did not load {label}");
+        std::thread::sleep(Duration::from_millis(5));
+        *output = desktop_draw(ctx, app, Vec::new());
+    };
+    // The short Devices dock may still be scrolling to the newly selected card.
+    desktop_draw(
+        ctx,
+        app,
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            target,
+            action: accesskit::Action::ScrollIntoView,
+            data: None,
+        })],
+    );
+    let mut previous = None;
+    loop {
+        *output = desktop_draw(ctx, app, Vec::new());
+        let position = text_position(output, label);
+        if let Some(at) = position
+            && previous == position
+        {
+            return at;
+        }
+        assert!(Instant::now() < deadline, "unsettled rack target {label}");
+        previous = position;
+    }
+}
+
+#[test]
+fn f1613_external_instrument_drag_layers_over_empty_and_populated_racks_without_approval() {
+    use ndms_session::{RackEdit, RackHostedAddress};
+    for (kind, initial, target, note) in [
+        (3, None, None, -1),
+        (3, Some(6), None, -1),
+        (4, Some(6), None, 37),
+        (3, None, Some("Add chain"), -1),
+        (3, Some(-1), Some("Chain 1"), -1),
+        (3, Some(6), Some("Chain 1"), -1),
+    ] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"name":"Layers","instrument":{"kind":kind}}]}),
+            Tab::Instruments,
+        );
+        if target.is_none() {
+            app.view = View::Session;
+        }
+        let plugin = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+            id: plugin,
+            name: "Layer fixture".into(),
+            sidechain: None,
+            vendor: None,
+            category: None,
+            version: 1,
+            instrument: true,
+        }];
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        if let Some(instrument) = initial {
+            let mut setup = vec![RackEdit::AddChain {
+                instrument_kind: Some(instrument),
+            }];
+            if kind == 4 {
+                setup.push(RackEdit::SetChainTrigger { chain: 0, note: 36 });
+            }
+            app.dispatch(
+                Action::Commands(
+                    setup
+                        .into_iter()
+                        .map(|edit| Command::EditRack { rack, edit })
+                        .collect(),
+                ),
+                &ctx,
+            );
+        }
+        let before = session(&app).rack_state(rack).unwrap();
+        let revision = session(&app).stamp().revision;
+        if target.is_some() {
+            app.dispatch(Action::SelectTrack(track), &ctx);
+            app.settings.current.dock_placement.detail =
+                crate::workspace_ui::dock::DetailPlacement::Center;
+            app.show_devices_detail();
+            let stamp = session(&app).stamp();
+            app.device_editor.select_palette_device(stamp, track, rack);
+        }
+        let mut output = search(&ctx, &mut app, "Layer fixt");
+        let to = if let Some(label) = target {
+            rack_drop_target(&ctx, &mut app, &mut output, label)
+        } else {
+            bounds(&output, "Edit slot on Layers in scene 1").center()
+        };
+        let source = text_position(&output, "Layer fixture").expect("plug-in browser row");
+        drop(&ctx, &mut app, source, to);
+        assert_eq!(
+            session(&app).stamp().revision,
+            revision + 1,
+            "{target:?} over {initial:?}"
+        );
+        let after = session(&app).rack_state(rack).unwrap();
+        let chain = before.chains.len();
+        assert_eq!(after.chains.len(), chain + 1);
+        assert_eq!(after.chains[..chain], before.chains);
+        assert_eq!(after.chains[chain].instrument.plugin_id, plugin.to_string());
+        assert_eq!(after.chains[chain].trigger, note);
+        let address = RackHostedAddress {
+            drum: None,
+            chain,
+            slot: None,
+        };
+        assert!(session(&app).rack_hosted_id(rack, address).is_none());
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        assert!(app.playback.rack_hosted_approvals(session(&app)).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layers.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        let loaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let id = loaded
+            .device_id(loaded.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(loaded.rack_state(id).unwrap(), after);
+        assert!(loaded.rack_hosted_id(id, address).is_none());
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+    }
+}
+
+#[test]
+fn f1613_external_instrument_dropped_on_a_rack_lane_starts_an_unapproved_track() {
+    for kind in [3, 4] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"name":"Keep rack","instrument":{"kind":kind}}]}),
+            Tab::Instruments,
+        );
+        let plugin = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+            id: plugin,
+            name: "Layer fixture".into(),
+            sidechain: None,
+            vendor: None,
+            category: None,
+            version: 1,
+            instrument: true,
+        }];
+        let frame = search(&ctx, &mut app, "Layer fixt");
+        let before = session(&app).document().manifest().clone();
+        let source = text_position(&frame, "Layer fixture").expect("plug-in browser row");
+        let lane = bounds(&frame, "Keep rack arrangement lane").center();
+        drop(&ctx, &mut app, source, lane);
+        let after = session(&app).document().manifest().clone();
+        assert_eq!(after["tracks"].as_array().unwrap().len(), 2);
+        assert_eq!(after["tracks"][0], before["tracks"][0]);
+        let created = &after["tracks"][1];
+        assert_eq!(created["instrument"]["pluginId"], plugin.to_string());
+        assert_eq!(created["instrument"]["bypassed"], true);
+        assert!(created["midiClips"][0]["startBeat"].as_f64().unwrap() > 0.);
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        assert_eq!(
+            app.playback.track_hosted_approvals(session(&app)).count(),
+            0
+        );
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1613_row_drop_layers_instruments_and_rechecks_approval_before_replacing_a_drum_pad() {
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_racks::RackKind;
+    use ndms_session::RackEdit;
+    for kind in [RackKind::Instrument, RackKind::Drum] {
+        let ctx = context();
+        let code = if kind == RackKind::Instrument { 3 } else { 4 };
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":code}}]}),
+            Tab::Instruments,
+        );
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut setup = vec![RackEdit::AddChain {
+            instrument_kind: Some(6),
+        }];
+        if kind == RackKind::Drum {
+            setup.push(RackEdit::SetChainTrigger { chain: 0, note: 46 });
+        }
+        app.dispatch(
+            Action::Commands(
+                setup
+                    .into_iter()
+                    .map(|edit| Command::EditRack { rack, edit })
+                    .collect(),
+            ),
+            &ctx,
+        );
+        let before = session(&app).rack_state(rack).unwrap();
+        let stamp = session(&app).stamp();
+        let plugin = PluginId::Vst2(12345);
+        let descriptor = PluginDescriptor {
+            id: plugin,
+            name: "Test".into(),
+            sidechain: None,
+            version: 1,
+            instrument: true,
+            vendor: None,
+            category: None,
+        };
+        let target = Target::Rack {
+            track,
+            rack: RackTarget {
+                device: rack,
+                outer_chain: None,
+                kind,
+                placement: RackPlacement::Chain(0),
+            },
+        };
+        Source::Plugin(DeviceKind::Instrument, plugin, descriptor.name.clone())
+            .queue(&ctx, stamp, target);
+        let request = Request::take(&ctx).unwrap();
+        app.browser_device_drop(&ctx, request.clone(), false);
+        assert_eq!(session(&app).stamp(), stamp);
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        app.browser_device_drop(&ctx, request.clone(), false);
+        if kind == RackKind::Drum {
+            assert!(matches!(
+                app.modal.take(),
+                Some(crate::Modal::BrowserDeviceDrop { .. })
+            ));
+            assert_eq!(session(&app).stamp(), stamp);
+            let approved = std::mem::take(&mut app.device_editor.palette_catalog_fixture);
+            app.browser_device_drop(&ctx, request.clone(), true);
+            assert_eq!(session(&app).stamp(), stamp);
+            app.device_editor.palette_catalog_fixture = approved;
+            app.browser_device_drop(&ctx, request.clone(), true);
+        }
+        let after = session(&app).rack_state(rack).unwrap();
+        if kind == RackKind::Drum {
+            assert_eq!(after.chains.len(), 1);
+            assert_eq!(after.chains[0].trigger, 46);
+        } else {
+            assert_eq!(after.chains.len(), 2);
+            assert_eq!(after.chains[0], before.chains[0]);
+        }
+        assert_eq!(
+            after.chains.last().unwrap().instrument.plugin_id,
+            plugin.to_string()
+        );
+        app.browser_device_drop(&ctx, request, true);
+        assert_eq!(session(&app).stamp().revision, stamp.revision + 1);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), after);
     }
 }

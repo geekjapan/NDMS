@@ -27,18 +27,22 @@ def compile_fixture(output):
     ], cwd=test_setup.ROOT, env={**os.environ, "CARGO_BUILD_JOBS": "20"},
         stdout=subprocess.PIPE, check=True)
     libs = {}
+    host_deps = set()
     for record in map(json.loads, build.stdout.splitlines()):
         if record["reason"] != "compiler-artifact":
             continue
         for file in record["filenames"]:
             path = Path(file)
+            if triple not in path.parts and path.parent.name == "deps":
+                host_deps.add(path.parent)
             if triple in path.parts and path.suffix == ".rlib":
                 if record["target"]["name"] == "windows_sys" and "@0.61.2" not in record["package_id"]:
                     continue
                 libs[record["target"]["name"]] = path
     args = ["rustc", "--edition=2024", "--cfg", "test", "--target", triple, "-C", "strip=symbols",
-            "-L", f"dependency={libs['serde_json'].parent}",
-            "-L", f"dependency={test_setup.ROOT}/target/debug/deps"]
+            "-L", f"dependency={libs['serde_json'].parent}"]
+    for directory in sorted(host_deps):
+        args.extend(["-L", f"dependency={directory}"])
     for name in ("windows_sys", "ndms_catalog", "serde_json", "serde", "semver", "tempfile", "ureq"):
         args.extend(["--extern", f"{name}={libs[name]}"])
     subprocess.run([*args, test_setup.HERE / "fixture.rs", "-o", output], check=True,

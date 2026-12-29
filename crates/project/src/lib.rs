@@ -6,7 +6,7 @@ mod json;
 mod midi_geometry;
 mod midi_map;
 pub use midi_geometry::{MidiNoteGeometry, MidiNoteValues, NoteSpanReader};
-pub use midi_map::{MIDI_MAP_SIDECAR, midi_track_fields};
+pub use midi_map::{CONTROLLER_OVERRIDES_SIDECAR, MIDI_MAP_SIDECAR, midi_track_fields};
 mod note_starts;
 mod pattern_rows;
 pub use pattern_rows::{
@@ -29,6 +29,8 @@ pub use staged_state::MAX_STATE_BYTES;
 
 pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;
+pub mod vst3_identity;
+mod wavetable;
 #[cfg(windows)]
 pub mod windows_files;
 
@@ -103,7 +105,7 @@ struct SampleFile {
     path: PathBuf,
     decoded: Option<(Arc<Audio>, u16)>,
     disk: Option<Arc<DiskAudio>>,
-    _staged_disk: Option<StreamedAudio>,
+    private_directory: Option<Arc<tempfile::TempDir>>,
     import: Option<Arc<StagedAudioBacking>>,
 }
 
@@ -122,8 +124,11 @@ pub struct ProjectDocument {
     pattern_rows: pattern_rows::PatternRows,
     freeze_links: freeze_links::FreezeSidecar,
     midi_map: midi_map::MidiMap,
+    controller_overrides: midi_map::MidiMap,
     // Holding another Arc to the original manifest would force a full copy on note edits.
     source_digest: Option<[u8; 32]>,
+    // Valid only while the session proves the original track and audio clip ID order.
+    source_audio_order: bool,
     midi_geometry: midi_geometry::MidiGeometry,
     rack_grain_sources: Arc<BTreeMap<RackGrainAddress, RackGrainSource>>,
     original_version: u32,
@@ -194,7 +199,8 @@ impl ProjectDocument {
                 "Could not verify freeze-links.json; its contents were left untouched".into(),
             );
         }
-        let midi_map = midi_map::MidiMap::open(&bundle);
+        let midi_map = midi_map::MidiMap::open(&bundle, MIDI_MAP_SIDECAR);
+        let controller_overrides = midi_map::MidiMap::open(&bundle, CONTROLLER_OVERRIDES_SIDECAR);
         let sample_roots = search_roots(roots)?;
         let pattern_rows = pattern_rows::PatternRows::open(&bundle);
         let manifest = note_starts::NoteManifest::new(manifest);
@@ -211,7 +217,9 @@ impl ProjectDocument {
             pattern_rows,
             freeze_links,
             midi_map,
+            controller_overrides,
             source_digest: Some(source_digest),
+            source_audio_order: true,
             manifest,
             original_version,
             import_warnings,
@@ -273,7 +281,7 @@ impl ProjectDocument {
             path: file,
             decoded: None,
             disk: None,
-            _staged_disk: None,
+            private_directory: None,
             import,
         });
         document.validate()?;
@@ -662,7 +670,9 @@ impl ProjectDocument {
     }
 
     pub fn same_track_sidecars(&self, other: &Self) -> bool {
-        self.same_pattern_rows(other) && self.midi_map_rows() == other.midi_map_rows()
+        self.same_pattern_rows(other)
+            && self.midi_map_rows() == other.midi_map_rows()
+            && self.same_controller_overrides(other)
     }
 
     pub fn same_pattern_rows(&self, other: &Self) -> bool {
@@ -735,12 +745,28 @@ impl ProjectDocument {
             if !document.midi_map_rows().is_empty() {
                 document.midi_map.unverified_layout = true;
             }
+            if document.controller_overrides.current.is_some() {
+                document.controller_overrides.unverified_layout = true;
+            }
         }
         Ok(document)
     }
 
     /// Replacement from a session candidate that already mapped Pattern track slots.
-    pub fn with_session_manifest(&self, mut manifest: Value) -> Result<Self, ProjectError> {
+    pub fn with_session_manifest(&self, manifest: Value) -> Result<Self, ProjectError> {
+        let mut document = self.with_same_audio_order(manifest)?;
+        if self.manifest()["tracks"] != document.manifest()["tracks"] {
+            document.source_audio_order = false;
+        }
+        Ok(document)
+    }
+
+    pub fn has_source_audio_order(&self, source: &Self) -> bool {
+        self.source_audio_order && self.source_digest == source.source_digest
+    }
+
+    /// Session-only replacement after verifying the same ordered TrackIds and audio ClipIds.
+    pub fn with_same_audio_order(&self, mut manifest: Value) -> Result<Self, ProjectError> {
         let root = manifest_object(&mut manifest)?;
         if version(root)? != CURRENT_VERSION {
             return Err(ProjectError::InvalidManifest(
@@ -762,7 +788,9 @@ impl ProjectDocument {
             pattern_rows: self.pattern_rows.clone(),
             freeze_links: self.freeze_links.clone(),
             midi_map: self.midi_map.clone(),
+            controller_overrides: self.controller_overrides.clone(),
             source_digest: self.source_digest,
+            source_audio_order: self.source_audio_order,
             original_version: self.original_version,
             import_warnings: self.import_warnings.clone(),
             rack_grain_sources: self.rack_grain_sources.clone(),
@@ -787,7 +815,9 @@ impl ProjectDocument {
             pattern_rows: Default::default(),
             freeze_links: Default::default(),
             midi_map: Default::default(),
+            controller_overrides: Default::default(),
             source_digest: None,
+            source_audio_order: false,
             manifest: note_starts::NoteManifest::new(json!({
                 "formatVersion": CURRENT_VERSION,
                 "app": "Nota",

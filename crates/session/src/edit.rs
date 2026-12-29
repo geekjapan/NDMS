@@ -99,6 +99,7 @@ impl<'a> Candidate<'a> {
     pub fn finish(
         mut self,
     ) -> Result<(Cow<'a, ProjectDocument>, Value, Arc<Identities>), SessionError> {
+        crate::device::auto_shift::sync(&mut self);
         crate::live_freeze::validate(&self.manifest)?;
         if self.validate_audio_routes {
             routing::validate_audio(&self.manifest)?;
@@ -106,7 +107,10 @@ impl<'a> Candidate<'a> {
         if self.validate_midi_routes {
             routing::validate_midi(&self.manifest)?;
         }
-        if self.document.has_pattern_rows_sidecar() || !self.document.midi_map_rows().is_empty() {
+        if self.document.has_pattern_rows_sidecar()
+            || !self.document.midi_map_rows().is_empty()
+            || self.document.controller_overrides().is_some()
+        {
             self.sync_track_sidecars()?;
         }
         crate::rack_edit::hosted::prune(&mut self);
@@ -151,6 +155,7 @@ impl<'a> Candidate<'a> {
         self.document
             .to_mut()
             .remap_pattern_rows(&positions, self.ids.0.len())?;
+        crate::controller_overrides::remap_tracks(self.document.to_mut(), &positions)?;
         crate::launch_mapping::remap_tracks(self.document.to_mut(), &positions, self.ids.0.len())?;
         self.sidecar_track_ids = Some(self.ids.0.iter().map(|track| track.id).collect());
         Ok(())
@@ -293,6 +298,11 @@ impl<'a> Candidate<'a> {
             SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
             SetTempo { bpm } => {
                 validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
+                crate::curves::mapping::place_for_bpm(
+                    &mut self.document,
+                    &mut self.manifest,
+                    *bpm,
+                )?;
                 set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
                 self.automation_resumes.remove(&ManualTarget::Tempo);
             }
@@ -585,6 +595,18 @@ impl<'a> Candidate<'a> {
             | SetSessionSlotTakeLength { .. }
             | SetSessionSlotLandingRule { .. }
             | SetSessionSlotStopButton { .. } => crate::session_scenes::apply(self, command)?,
+            SetControllerOverride { target, change } => {
+                self.sync_track_sidecars()?;
+                crate::controller_overrides::edit(self, *target, change)?;
+            }
+            SetSongMidiMapping {
+                target,
+                mapping,
+                name,
+            } => {
+                self.sync_track_sidecars()?;
+                crate::song_midi::edit(self, *target, *mapping, name)?;
+            }
             SetSessionLaunchMapping { target, mapping } => {
                 self.sync_track_sidecars()?;
                 crate::launch_mapping::edit(self, *target, *mapping)?;
@@ -649,8 +671,18 @@ impl<'a> Candidate<'a> {
                 start,
                 length,
                 velocity,
+            }
+            | CreateMutedNote {
+                clip,
+                pitch,
+                start,
+                length,
+                velocity,
             } => {
-                let note = authored_note(*pitch, *start, *length, *velocity)?;
+                let mut note = authored_note(*pitch, *start, *length, *velocity)?;
+                if matches!(command, CreateMutedNote { .. }) {
+                    note["muted"] = Value::Bool(true);
+                }
                 let position = self.clip_position(*clip)?;
                 self.edit_notes(position, NoteEdit::Append(&[note]))?;
             }
@@ -686,7 +718,7 @@ impl<'a> Candidate<'a> {
                         .iter()
                         .map(|note| {
                             let mut value =
-                                authored_note(note.pitch, note.start, note.length, note.velocity)?;
+                                source_note(note.pitch, note.start, note.length, note.velocity)?;
                             if note.articulation != 0 {
                                 value["articulation"] = json!(note.articulation);
                             }
@@ -727,6 +759,11 @@ impl<'a> Candidate<'a> {
                 changes,
                 additions,
             } => note_transform::apply(self, *clip, changes, additions)?,
+            PasteNotes {
+                clip,
+                notes,
+                duplicate,
+            } => note_transform::paste(self, *clip, notes, *duplicate)?,
             MoveNote { note, start } => {
                 let (position, index) = self.note_position(*note)?;
                 self.move_note_at(position, index, *start)?;
@@ -740,6 +777,7 @@ impl<'a> Candidate<'a> {
                     NoteEdit::Duplicate {
                         index,
                         start: *start,
+                        seconds_per_beat: pitch_expression::seconds_per_beat(&self.manifest),
                     },
                 )?;
             }
@@ -846,9 +884,11 @@ impl<'a> Candidate<'a> {
             | SetClipActive { .. }
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
+            | StretchMidiClip { .. }
             | TrimMidiClipStart { .. }
             | MakeMidiLoopOccurrenceUnique { .. }
             | SetAudioClipTrim { .. }
+            | SplitMidiClipAtBeat { .. }
             | SplitAudioClip { .. }
             | SplitAudioClipInEditor { .. }
             | SplitAudioClipAtBeat { .. }
@@ -902,6 +942,7 @@ impl<'a> Candidate<'a> {
             | SetDeviceFolded { .. }
             | SetTrackSidechain { .. }
             | SetDeviceSidechain { .. }
+            | SetHostedSidechainLevels { .. }
             | SetInstrumentSidechain { .. }
             | EditRhythm { .. }
             | SetSampleRoot { .. }
@@ -914,6 +955,11 @@ impl<'a> Candidate<'a> {
             | SetCustomDeviceSample { .. }
             | PutScript { .. }
             | RemoveScript { .. } => crate::program_authoring::apply(self, command)?,
+            ReplaceAutomationPoints {
+                target,
+                index,
+                points,
+            } => crate::curves::replace_automation(self, *target, *index, points)?,
             SetAutomationPoint {
                 target,
                 beat,
@@ -984,19 +1030,7 @@ impl<'a> Candidate<'a> {
                 )?;
             }
             UngroupDeviceCard { rack } => {
-                let pos = crate::device::position(self, *rack)?;
-                use ndms_racks::grouping::Family;
-                let family = match pos.kind {
-                    crate::DeviceKind::Audio => Family::Effect,
-                    crate::DeviceKind::Midi => Family::Midi,
-                    crate::DeviceKind::Instrument => Family::Instrument,
-                };
-                self.ungroup_rack(
-                    Some(self.ids.0[pos.track].id),
-                    family,
-                    pos.index,
-                    Scope::DeviceCards,
-                )?;
+                self.ungroup_device_card(*rack)?;
             }
             GroupDevices {
                 track,
@@ -1060,6 +1094,9 @@ impl<'a> Candidate<'a> {
                 Some(index) => crate::hosted::insert(self, *track, *index, *plugin_id, Some(name))?,
                 None => crate::hosted::insert_instrument(self, *track, *plugin_id, Some(name))?,
             },
+            AppendMasterHostedEffect { plugin_id, name } => {
+                crate::hosted::append_master(self, *plugin_id, name)?;
+            }
             ReplaceNamedHostedInstrument {
                 track,
                 plugin_id,
@@ -1096,6 +1133,42 @@ impl<'a> Candidate<'a> {
                         .ok_or(SessionError::MalformedField("track"))?
                         .remove("frozenState");
                 }
+            }
+            ApplyHostedPreset {
+                track,
+                index,
+                existing,
+                plugin_id,
+                plugin_name,
+                preset_name,
+                bytes,
+            } => {
+                if existing.is_none() {
+                    match index {
+                        Some(index) => crate::hosted::insert(
+                            self,
+                            *track,
+                            *index,
+                            *plugin_id,
+                            Some(plugin_name),
+                        )?,
+                        None => crate::hosted::insert_instrument(
+                            self,
+                            *track,
+                            *plugin_id,
+                            Some(plugin_name),
+                        )?,
+                    }
+                }
+                crate::hosted::apply_preset(
+                    self,
+                    *track,
+                    *index,
+                    *existing,
+                    *plugin_id,
+                    preset_name,
+                    bytes,
+                )?;
             }
             SetHostedPluginState {
                 device,
@@ -1138,6 +1211,16 @@ impl<'a> Candidate<'a> {
                 bypassed,
             } => lilt::edit(self, *clip, notes, Some(*bypassed))?,
             RemoveNoteLilt { clip, notes } => lilt::edit(self, *clip, notes, None)?,
+            SetNoteBendRoute { note, route } => {
+                let (position, index) = self.note_position(*note)?;
+                self.edit_notes(
+                    position,
+                    NoteEdit::BendRoute {
+                        index,
+                        route: *route,
+                    },
+                )?;
+            }
             SetNoteExpression {
                 note,
                 dimension,
@@ -1299,6 +1382,7 @@ impl<'a> Candidate<'a> {
             !matches!(
                 command,
                 CreateNote { .. }
+                    | CreateMutedNote { .. }
                     | MoveNote { .. }
                     | MoveNotes { .. }
                     | DuplicateNote { .. }
@@ -1311,7 +1395,9 @@ impl<'a> Candidate<'a> {
                     | SetNoteVelocity { .. }
                     | SetNoteArticulation { .. }
                     | SetNoteExpression { .. }
+                    | SetNoteBendRoute { .. }
                     | TransformMidiNotes { .. }
+                    | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
                     | GenerateNoteVibrato { .. }
                     | StoreNoteLilt { .. }
@@ -1572,7 +1658,14 @@ impl<'a> Candidate<'a> {
         }
         let mut value = original.clone();
         set_number(&mut value, "start", start, 0.0)?;
-        if !copy {
+        if copy {
+            lilt::retime(
+                &mut value,
+                length,
+                pitch_expression::seconds_per_beat(&self.manifest),
+                true,
+            )?;
+        } else {
             list(self.clip_mut(source)?, "notes")?.remove(index);
             self.ids.clip_mut(source).notes.remove(index);
         }
@@ -1636,7 +1729,11 @@ impl<'a> Candidate<'a> {
             }
         }
         for peer in peers {
-            let change = edit.apply(list(self.clip_mut(peer)?, "notes")?)?;
+            if let NoteEdit::BendRoute { index, route } = edit {
+                lilt::check_destination(&self.tracks()[peer.track], self.clip(peer), index, route)?;
+            }
+            let clip = self.ids.clip(peer).id;
+            let change = edit.apply(clip, list(self.clip_mut(peer)?, "notes")?)?;
             match change {
                 NoteIdentityChange::Append(count) => self
                     .ids
@@ -1831,7 +1928,16 @@ pub(crate) fn validate_span(start: f64, length: f64) -> Result<(), SessionError>
 }
 
 fn authored_note(pitch: u8, start: f64, length: f64, velocity: f64) -> Result<Value, SessionError> {
-    validate_span(start, length)?;
+    validate_position(start)?;
+    source_note(pitch, start, length, velocity)
+}
+
+// Trimming a clip can leave a note onset before its visible start.
+fn source_note(pitch: u8, start: f64, length: f64, velocity: f64) -> Result<Value, SessionError> {
+    validate_number(start, -1e8, 1e8, "note start outside the MIDI range")?;
+    if !(length > 0. && length <= 1e8) {
+        return Err(SessionError::InvalidEdit("invalid MIDI note length"));
+    }
     validate_number(velocity, 0., 1., "note velocity must be between 0 and 1")?;
     if pitch > 127 {
         return Err(SessionError::InvalidEdit(
@@ -1912,7 +2018,7 @@ pub(crate) fn unchanged_note_moves(
     true
 }
 
-const NOTE_EXPRESSION_TIME_FIELDS: [&str; 8] = [
+pub(crate) const NOTE_EXPRESSION_TIME_FIELDS: [&str; 8] = [
     "bend",
     "pressure",
     "slide",
@@ -1974,6 +2080,12 @@ enum NoteEdit<'a> {
         value: Value,
     },
     Append(&'a [Value]),
+    Paste {
+        notes: &'a [crate::NoteSnapshot],
+        duplicate: bool,
+        seconds: f64,
+        generation: u64,
+    },
     Replace(&'a [Value]),
     Move {
         index: usize,
@@ -1982,6 +2094,7 @@ enum NoteEdit<'a> {
     Duplicate {
         index: usize,
         start: f64,
+        seconds_per_beat: f64,
     },
     Split {
         index: usize,
@@ -1989,6 +2102,10 @@ enum NoteEdit<'a> {
     },
     Delete {
         index: usize,
+    },
+    BendRoute {
+        index: usize,
+        route: ndms_engine::BendRoute,
     },
     Expression {
         index: usize,
@@ -2015,6 +2132,54 @@ enum NoteEdit<'a> {
     },
 }
 
+// A bulk note has no ID or expression fields. Match by onset and pitch in
+// source order so inserting a note cannot shift another note's hidden data.
+fn replace_note_rows(notes: &mut Vec<Value>, replacement: &[Value]) -> Result<(), SessionError> {
+    if replacement.is_empty() {
+        notes.clear();
+        return Ok(());
+    }
+    let key = |row: &Value| {
+        let start = row["start"].as_f64().unwrap_or(0.);
+        (
+            row["pitch"].as_u64().unwrap_or(0),
+            if start == 0. { 0 } else { start.to_bits() },
+        )
+    };
+    let mut destinations = HashMap::<_, Vec<usize>>::new();
+    for (index, row) in replacement.iter().enumerate().rev() {
+        destinations.entry(key(row)).or_default().push(index);
+    }
+    let mut output = replacement.to_vec();
+    for mut row in notes.drain(..) {
+        let Some(index) = destinations.get_mut(&key(&row)).and_then(Vec::pop) else {
+            continue;
+        };
+        let next = &replacement[index];
+        let length = note_length(next)?;
+        if row["length"].as_f64().is_some_and(|old| length < old) {
+            validate_note_expression_length(&row, length)?;
+        }
+        set_number(&mut row, "length", length, 0.)?;
+        set_number(
+            &mut row,
+            "velocity",
+            next["velocity"].as_f64().expect("validated velocity"),
+            1.,
+        )?;
+        if row["articulation"].as_u64().unwrap_or(0) != next["articulation"].as_u64().unwrap_or(0) {
+            if next["articulation"].is_null() {
+                object(&mut row, "note")?.remove("articulation");
+            } else {
+                row["articulation"] = next["articulation"].clone();
+            }
+        }
+        output[index] = row;
+    }
+    *notes = output;
+    Ok(())
+}
+
 enum NoteIdentityChange {
     Keep,
     Append(usize),
@@ -2025,13 +2190,14 @@ enum NoteIdentityChange {
 impl NoteEdit<'_> {
     fn index(&self) -> Option<usize> {
         match self {
-            Self::Append(_) | Self::Replace(_) => None,
+            Self::Append(_) | Self::Replace(_) | Self::Paste { .. } => None,
             Self::Move { index, .. }
             | Self::Field { index, .. }
             | Self::Duplicate { index, .. }
             | Self::Split { index, .. }
             | Self::Delete { index }
             | Self::Vibrato { index, .. }
+            | Self::BendRoute { index, .. }
             | Self::StoreLilt { index, .. }
             | Self::Lilt { index, .. }
             | Self::Resize { index, .. }
@@ -2039,7 +2205,11 @@ impl NoteEdit<'_> {
         }
     }
 
-    fn apply(&self, notes: &mut Vec<Value>) -> Result<NoteIdentityChange, SessionError> {
+    fn apply(
+        &self,
+        clip: ClipId,
+        notes: &mut Vec<Value>,
+    ) -> Result<NoteIdentityChange, SessionError> {
         match *self {
             Self::Field {
                 index,
@@ -2059,22 +2229,40 @@ impl NoteEdit<'_> {
                 }
                 Ok(NoteIdentityChange::Keep)
             }
+            Self::Paste {
+                notes: added,
+                duplicate,
+                seconds,
+                generation,
+            } => {
+                for snapshot in added {
+                    notes.push(note_transform::pasted_note(
+                        clip, snapshot, duplicate, seconds, generation,
+                    )?);
+                }
+                Ok(NoteIdentityChange::Append(added.len()))
+            }
             Self::Append(added) => {
                 notes.extend_from_slice(added);
                 Ok(NoteIdentityChange::Append(added.len()))
             }
             Self::Replace(replacement) => {
-                notes.clear();
-                notes.extend_from_slice(replacement);
+                replace_note_rows(notes, replacement)?;
                 Ok(NoteIdentityChange::Replace(replacement.len()))
             }
             Self::Move { index, start } => {
                 set_number(&mut notes[index], "start", start, 0.)?;
                 Ok(NoteIdentityChange::Keep)
             }
-            Self::Duplicate { index, start } => {
+            Self::Duplicate {
+                index,
+                start,
+                seconds_per_beat,
+            } => {
                 let mut copy = notes[index].clone();
                 set_number(&mut copy, "start", start, 0.)?;
+                let length = note_length(&copy)?;
+                lilt::retime(&mut copy, length, seconds_per_beat, true)?;
                 notes.push(copy);
                 Ok(NoteIdentityChange::Append(1))
             }
@@ -2094,6 +2282,10 @@ impl NoteEdit<'_> {
                 curve,
             } => {
                 pitch_expression::store(&mut notes[index], settings, curve)?;
+                Ok(NoteIdentityChange::Keep)
+            }
+            Self::BendRoute { index, route } => {
+                lilt::set_route(&mut notes[index], route)?;
                 Ok(NoteIdentityChange::Keep)
             }
             Self::StoreLilt { index, take } => {
@@ -2142,8 +2334,27 @@ fn set_expression(
         *mpe = json!({});
     }
     let mpe = object(mpe, "mpe")?;
+    if let Some(stored) = mpe.get(field).filter(|value| !value.is_null())
+        && !stored.as_array().is_some_and(|points| {
+            points.len().is_multiple_of(2) && points.iter().all(Value::is_number)
+        })
+    {
+        return Err(SessionError::MalformedField("note.mpe curve"));
+    }
     if points.is_empty() {
-        if mpe.remove(field).is_some() && mpe.is_empty() {
+        let mut removed = mpe.remove(field).is_some();
+        if dimension == ExpressionDimension::Bend {
+            for key in lilt::LAYERS
+                .into_iter()
+                .chain(["bendRoute", "liltSettings"])
+            {
+                removed |= mpe.remove(key).is_some();
+            }
+        }
+        if !removed {
+            return Ok(());
+        }
+        if mpe.is_empty() {
             note.remove("mpe");
         }
     } else {
@@ -2155,10 +2366,15 @@ fn set_expression(
                     .zip(&flat)
                     .all(|(value, number)| value.as_f64() == Some(*number))
         });
-        if !same {
-            mpe.insert(field.into(), json!(flat));
+        if same {
+            return Ok(());
+        }
+        mpe.insert(field.into(), json!(flat));
+        if dimension == ExpressionDimension::Bend {
+            pitch_expression::ensure_bend_route(mpe);
         }
     }
+    note.remove("ndmsAbiExprId");
     Ok(())
 }
 

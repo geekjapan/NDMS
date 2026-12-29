@@ -3,6 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
+use crate::devices_editor::parameters::{
+    graph_entry::{self, Edit, Field},
+    units::Quantity,
+};
 use ndms_session::{MosaicGroupEdit, MosaicRoundRobin};
 
 fn choose(ui: &mut Ui, layout: &MosaicLayout, selected: &mut usize) {
@@ -171,6 +175,7 @@ pub(super) fn performance(
     ui: &mut Ui,
     params: &[Parameter],
     target: Target,
+    stamp: Stamp,
     commands: &mut Vec<Command>,
 ) {
     let Some(reg) = ndms_instruments::REGISTRATIONS
@@ -205,9 +210,16 @@ pub(super) fn performance(
     ) {
         set(volume, (db + 36.0) / 42.0);
     }
+    let owner = match target {
+        Target::Track { device, .. } => Some((device, stamp)),
+        Target::Rack { .. } => None,
+    };
     let (hold, edit) = curve(
         ui,
-        length.value(),
+        owner,
+        length,
+        "Release length",
+        Quantity::Linear(0., -24., "dB", 1),
         reg.parameters[length.index].default,
         |x, v| 0.85 * 10_f64.powf(-24.0 * v * (2.0 * x).min(1.0) / 20.0),
     );
@@ -218,7 +230,10 @@ pub(super) fn performance(
     }
     let (shape, edit) = curve(
         ui,
-        velocity.value(),
+        owner,
+        velocity,
+        "Velocity curve",
+        Quantity::VelocityCurve,
         reg.parameters[velocity.index].default,
         |x, v| x.powf(4_f64.powf((v - 0.5) * 2.0)),
     );
@@ -237,19 +252,25 @@ pub(super) fn performance(
 
 fn curve(
     ui: &mut Ui,
-    original: f64,
+    owner: Option<(DeviceId, Stamp)>,
+    param: &Parameter,
+    label: &'static str,
+    quantity: Quantity,
     default: f32,
     sample: impl Fn(f64, f64) -> f64,
 ) -> (f64, bool) {
+    let original = param.value();
     // MosaicViews.cs: upward drags soften both curves. Keep the preview local
     // until release, so one gesture makes one undo entry.
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click_and_drag());
     let response = response
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-        .on_hover_text(
-            "Drag vertically · Shift for fine steps · Alt-click or double-click to reset",
-        );
+        .on_hover_text(if owner.is_some() {
+            "Drag vertically · Shift for fine steps · Option-click to type · Double-click to reset"
+        } else {
+            "Drag vertically · Shift for fine steps · Alt-click or double-click to reset"
+        });
     let (cancel, fine, alt, origin, pointer) = ui.input(|i| {
         (
             !i.focused || i.key_pressed(egui::Key::Escape),
@@ -266,7 +287,7 @@ fn curve(
     }
     let mut value = original;
     let mut commit = false;
-    if !cancel && (response.double_clicked() || (alt && response.clicked())) {
+    if !cancel && (response.double_clicked() || (owner.is_none() && alt && response.clicked())) {
         value = f64::from(default);
         commit = true;
     } else if !cancel && let Some((y, base)) = drag {
@@ -275,6 +296,20 @@ fn curve(
             value = (base + f64::from(delta) * if fine { 0.2 } else { 1.0 }).clamp(0., 1.);
         }
         commit = response.drag_stopped();
+        if let Some((device, stamp)) = owner
+            && (response.dragged() || commit)
+        {
+            crate::record::parameters::touch(
+                ui.ctx(),
+                stamp,
+                Command::SetDeviceParameter {
+                    device,
+                    index: param.index,
+                    value,
+                },
+                commit,
+            );
+        }
     }
     ui.data_mut(|d| {
         if !cancel
@@ -302,5 +337,35 @@ fn curve(
         points,
         egui::Stroke::new(1.5, theme::color(theme::AMBER)),
     ));
+    if let Some(owner) = owner {
+        let initial = quantity.format(original);
+        graph_entry::show(
+            ui,
+            &response,
+            owner,
+            rect,
+            &[Field {
+                label,
+                center: rect.center(),
+                initial,
+            }],
+            Some(0),
+            |_, action| {
+                let next = match action {
+                    Edit::Reset => Some(f64::from(default)),
+                    Edit::Type(text) => quantity.parse(text),
+                };
+                if let Some(next) = next
+                    && (next - original).abs() > 1e-7
+                {
+                    value = next;
+                    commit = true;
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+    }
     (value, commit)
 }

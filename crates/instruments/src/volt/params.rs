@@ -82,6 +82,7 @@ pub(super) enum P {
     UniSpread = 140,
     Legato = 141,
     WheelLfo = 142,
+    View = 143,
     DCurve = 144,
     RCurve = 145,
     EnvExp = 146,

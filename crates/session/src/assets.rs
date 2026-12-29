@@ -152,6 +152,7 @@ impl Rebase {
         document: &ProjectDocument,
         previous: Option<&Path>,
         sidecars: Option<&mut ScriptSidecarRebase>,
+        same_audio_order: bool,
     ) -> Result<ProjectDocument, SessionError> {
         let mut manifest = document.manifest().clone();
         if let Some(uid) = self.base.manifest().get("uid") {
@@ -166,7 +167,11 @@ impl Rebase {
         let rebased = self
             .base
             .with_ephemeral_assets_for_rebase(document, previous, sidecars)?;
-        let mut rebased = rebased.with_session_manifest(manifest)?;
+        let mut rebased = if same_audio_order {
+            rebased.with_same_audio_order(manifest)?
+        } else {
+            rebased.with_session_manifest(manifest)?
+        };
         rebased.rebase_pattern_rows(document);
         rebased.rebase_midi_map(document);
         Ok(rebased)

@@ -133,7 +133,8 @@ struct Voice {
     phase: [f64; OSCILLATORS],
     velocity: f32,
     env: Envelope,
-    filters: [FilterState; 2],
+    filter: FilterState,
+    right_filter: Option<FilterState>,
     expression: Expression,
 }
 
@@ -155,7 +156,6 @@ pub struct Synth {
     pulse_width: f64,
     tuning: f64,
     unison: usize,
-    stereo_unison: bool,
     detune: f32,
     spread: f32,
     oscillators: [Oscillator; OSCILLATORS],
@@ -269,7 +269,6 @@ impl Synth {
             pulse_width: 0.05 + f64::from(pulse_width) * 0.90,
             tuning: 2.0_f64.powf(f64::from(((octave - 0.5) * 4.0).round())),
             unison,
-            stereo_unison: unison > 1 && spread > 0.0,
             oscillators,
             detune,
             spread,
@@ -298,9 +297,7 @@ impl Synth {
         }
         let target = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0);
         let had_held = self.held.last().is_some();
-        if self.mode != 0 {
-            self.held.push(key, false);
-        }
+        self.held.push(key, false);
         let index = if self.mode == 0 {
             voice_slot(&self.voices, |voice| voice.env)
         } else {
@@ -336,14 +333,14 @@ impl Synth {
     }
 
     fn note_off(&mut self, key: Key) {
-        if self.mode == 0 {
-            for voice in &mut self.voices {
-                if voice.key == key && voice.env.playing() {
-                    voice.env.release();
-                }
+        self.held.remove(key);
+        // A key struck in poly mode may still own a voice after switching to mono.
+        for voice in &mut self.voices[usize::from(self.mode != 0)..] {
+            if voice.key == key && voice.env.playing() {
+                voice.env.release();
             }
-        } else {
-            self.held.remove(key);
+        }
+        if self.mode != 0 {
             if let Some(top) = self.held.last() {
                 let voice = &mut self.voices[0];
                 voice.key = top;
@@ -351,7 +348,7 @@ impl Synth {
                 if self.glide == 0.0 {
                     voice.frequency = voice.target;
                 }
-            } else if self.voices[0].key == key && self.voices[0].env.playing() {
+            } else if self.voices[0].env.playing() {
                 self.voices[0].env.release();
             }
         }
@@ -393,7 +390,7 @@ impl Synth {
             }
             let mut signal = 0.0 + value * oscillator.pan[0];
             if self.filter > 0 {
-                signal = coefficients.tick(&mut voice.filters[0], signal, self.filter);
+                signal = coefficients.tick(&mut voice.filter, signal, self.filter);
             }
             let gain = if SUSTAIN {
                 sustained_gain
@@ -421,6 +418,7 @@ impl Synth {
 impl crate::VoiceEngine for Synth {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         match index {
+            0 => self.wave = steps(value, 3.),
             1 => self.env.attack = rate(value, 0.001, 2.0, self.sample_rate),
             2 => self.env.decay = rate(value, 0.002, 2.0, self.sample_rate),
             3 => self.env.sustain = value,
@@ -428,20 +426,25 @@ impl crate::VoiceEngine for Synth {
             5 => self.cutoff = exp_map(value, 20.0, 18000.0),
             6 => self.resonance = value.into(),
             7 => self.gain = value,
+            8 => self.filter = steps(value, 3.),
             9 => self.filter_env = (value - 0.5) * 2.0,
             10 => self.pulse_width = 0.05 + f64::from(value) * 0.90,
-            11 | 14 => {
-                if index == 11 {
-                    self.detune = value;
-                } else {
-                    self.spread = value;
-                    self.stereo_unison = self.unison > 1 && value > 0.0;
+            12 => self.tuning = 2.0_f64.powf(f64::from(((value - 0.5) * 4.0).round())),
+            11 | 13 | 14 => {
+                match index {
+                    11 => self.detune = value,
+                    13 => {
+                        self.unison = [1, 2, 4, 7][steps(value, 3.)];
+                        self.unison_norm = 1. / (self.unison as f64).sqrt();
+                    }
+                    _ => self.spread = value,
                 }
                 self.oscillators = unison_oscillators(self.unison, self.detune, self.spread);
             }
             15 => self.glide = glide_coefficient(value, self.sample_rate),
             16 => self.velocity_gain = value,
             17 => self.pan = pan_gains(value),
+            18 => self.mode = steps(value, 2.),
             _ => {}
         }
     }
@@ -543,7 +546,9 @@ impl crate::VoiceEngine for Synth {
             };
             if self.voices[first..].iter().all(|voice| {
                 voice.env.stage == Stage::Off
-                    || (voice.frequency == voice.target && voice.expression.is_settled(self.global))
+                    || (voice.right_filter.is_none()
+                        && voice.frequency == voice.target
+                        && voice.expression.is_settled(self.global))
             }) {
                 for index in first..self.voices.len() {
                     match self.voices[index].env.stage {
@@ -558,6 +563,10 @@ impl crate::VoiceEngine for Synth {
         for voice in &mut self.voices {
             if voice.env.stage == Stage::Off {
                 continue;
+            }
+            // Both channels share the same history until the first stereo block.
+            if self.filter > 0 && self.unison > 1 && self.spread > 0.0 {
+                voice.right_filter.get_or_insert(voice.filter);
             }
             let mut coefficients = FilterCoefficients::default();
             let mut coefficient_age = 0;
@@ -578,7 +587,7 @@ impl crate::VoiceEngine for Synth {
                 }
                 if voice.frequency != voice.target {
                     voice.frequency += (voice.target - voice.frequency) * self.glide;
-                    if (voice.target - voice.frequency).abs() < 1e-4 {
+                    if self.glide == 0. || (voice.target - voice.frequency).abs() < 1e-4 {
                         voice.frequency = voice.target;
                     }
                 }
@@ -619,11 +628,10 @@ impl crate::VoiceEngine for Synth {
                         coefficient_age = 16;
                         coefficient_expr = expression;
                     }
-                    signal[0] = coefficients.tick(&mut voice.filters[0], signal[0], self.filter);
-                    signal[1] = if self.stereo_unison {
-                        coefficients.tick(&mut voice.filters[1], signal[1], self.filter)
+                    signal[0] = coefficients.tick(&mut voice.filter, signal[0], self.filter);
+                    signal[1] = if let Some(right) = &mut voice.right_filter {
+                        coefficients.tick(right, signal[1], self.filter)
                     } else {
-                        // With no unison spread, both inputs are identical before the final pan.
                         signal[0]
                     };
                 }

@@ -56,6 +56,106 @@ CLI の履歴復元と PCM の比較に続き、専用の HOME と Xvfb で `App
 
 AppDir と Nix のデスクトップファイル名は `io.github.geekjapan.ndms.desktop`。X11 の `StartupWMClass` は既存のウィンドウクラス `ndms.desktop` に合わせる。設定保存先とローカル更新の名前空間は変更しない。
 
+## 同じ書庫から 6 対象をビルドしてノートを確認する
+
+対象ごとに前掲のツール、Rust ターゲット、OS の開発ライブラリを用意し、同じコミットのクリーンなチェックアウトを使う。外部通信は環境側で遮断する。以下はローカルのステージを検査する手順で、タグの作成、署名、CI の実行、公開は行わない。
+
+### Linux x86_64 の glibc 2.28 検査用に sysroot を用意する
+
+Ubuntu 24.04 x86_64 で GCC 13、Binutils、Clang 18、pkg-config と Ubuntu の archive keyring を使う例。作業パスに空白、二重引用符、バックスラッシュを含めない。依存を取得できる環境で、一般ユーザーとして次のコマンドだけを実行する。
+
+```sh
+SYSROOT=$(env -i PATH=/usr/bin:/bin tools/package/bionic_sysroot.sh)
+echo "$SYSROOT"
+(cd "$SYSROOT/../deb" && sha256sum -c SHA256SUMS)
+```
+
+スクリプトは毎回 `target/bionic-amd64.*/` に専用の APT 設定を作る。`https://archive.ubuntu.com/ubuntu` の `bionic main` に限定し、APT が署名とパッケージのハッシュを検証する。版を固定した 9 個の deb を `dpkg-deb -x` で展開し、絶対リンクを sysroot 内の相対リンクに直す。インストールは行わない。後からダウンロードしたファイルを再照合できるように `deb/SHA256SUMS` を残す。
+
+この sysroot は古い ABI に対するビルド・隔離試験専用。glibc 2.27、ALSA 1.1.3、GCC 7 の開発ファイル、GCC 8 系の共有ライブラリを使う。AppDir に sysroot や deb を入れない。取得後は外部通信を遮断する。次の書庫ビルドと同じシェルで、表示された絶対パスを `SYSROOT` に設定する。
+
+```sh
+export CXX_x86_64_unknown_linux_gnu=clang++
+export CXXFLAGS_x86_64_unknown_linux_gnu="--gcc-toolchain=$SYSROOT/usr"
+```
+
+Signalsmith を C++20 でコンパイルする。ホストの libstdc++ ヘッダーは glibc 2.27 にない `pthread_cond_clockwait` を使う。Clang に sysroot の GCC 7 ヘッダーを指定し、C と Rust のリンクには引き続き GNU GCC を使う。
+
+### 書庫を一度作る
+
+全ターゲットの Cargo キャッシュを用意した環境で実行する。出力した SHA-256 とコミットを控える。
+
+```sh
+scratch=$(mktemp -d)
+tag=v0.1.0
+git rev-parse HEAD
+python3 -B tools/package/package.py source "$scratch/input"
+archive="$scratch/input/NDMS-source.tar.gz"
+```
+
+### 対象ごとに組み立てる
+
+各環境で同じ書庫と候補のタグ名を指定する。`stage` と `build` の `--source-archive` は書庫の内容と実行属性を HEAD に照合し、全 `.crate` を `Cargo.lock` と照合する。ビルドに使う Cargo キャッシュは空でよい。次は Linux の例。`SYSROOT` には対象 CPU 用の信頼できる開発環境のルートを設定する。
+
+```sh
+triple=x86_64-unknown-linux-gnu
+out="$scratch/$triple"
+python3 -B tools/package/package.py stage --from-source --source-archive "$archive" \
+  --sysroot "$SYSROOT" "$triple" "$out"
+stage="$out/NDMS.AppDir"
+digest=$(sha256sum "$stage/usr/share/ndms/package.json" | cut -d' ' -f1)
+python3 -B tools/package/check_distribution.py "$triple" "$stage" "$digest" . \
+  --check-local "$tag" > "$out/distribution.json"
+receipt_sha256=$(sha256sum "$out/distribution.json" | cut -d' ' -f1)
+echo "$receipt_sha256"
+```
+
+Linux AArch64 では `triple=aarch64-unknown-linux-gnu` とし、sysroot も切り替える。両 CPU とも GNU の `<arch>-linux-gnu-gcc`、`g++`、`ar` を同じ接頭辞で PATH に置く。sysroot にはヘッダー、起動用オブジェクト、glibc、ALSA などの開発ライブラリと pkg-config の定義が必要。シンボリックリンクがルート外に出ないものを使う。
+
+`--sysroot` は対象の C/C++、Rust のリンカー、pkg-config に適用する。対象別の `CXX` に実行ファイル名を指定すると `g++` の代わりに使う。試験リンクで解決した `libc.so.6` が指定範囲外なら中止する。`package.json` の `source.binary_build_source.linux_sysroot` に GNU ターゲット、GCC と C++ コンパイラの版、その libc の SHA-256 を記録する。標準 C++ ライブラリなどはツールチェーン側からも選ばれるため、対象 OS と互換のものを使う。対象環境上で直接ビルドする場合は `--sysroot` を省略できる。
+
+macOS と Windows は表のターゲットに切り替え、`--sysroot` を省く。ステージはそれぞれ `NDMS.app`、`NDMS`。目録は `Contents/Resources/package.json`、`licenses/package.json` にある。SHA-256 は macOS の `shasum -a 256` または PowerShell の `(Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()` でも取得できる。
+
+### Windows 版をアプリから更新する
+
+この手順は、セットアップで現在のユーザーの `%LOCALAPPDATA%\Programs\NDMS` に導入した版が対象です。配布ファイルの名前は `NDMS-<版>-<対象>-Setup.exe` です。版は先頭の `v` を除き、対象には `x86_64-pc-windows-msvc` または `aarch64-pc-windows-msvc` を使います。
+
+1. 更新画面で候補の版と対象を確認します。配布ファイルとは別の、信頼できる経路で入手したインストーラーの SHA-256 を入力します。
+2. **Download and update on quit** を選びます。NDMS は候補を一時フォルダーに展開し、ファイル一覧やハッシュを確認します。編集を保存して正常に終了すると切り替わります。すぐに再起動する場合は **Restart to update** を選びます。
+3. 旧版は `%LOCALAPPDATA%\Programs\.ndms-update-*\previous` に残ります。切替後の検査や再起動プロセスの作成に失敗した場合は旧版を戻します。新しいプロセスが起動後に異常終了した場合や、移動中に電源が切れた場合は、インストール先と退避先の両方を確認してください。復元処理は既存のフォルダーを上書きしません。
+
+### Linux の実行ファイルを判定する
+
+```sh
+python3 -B tools/package/package.py verify "$triple" "$stage" --glibc-2-28
+```
+
+GNU readelf で実行ファイル 5 本の CPU、ローダー、動的依存と要求シンボル版を読み直す。GLIBC の要求が 2.28 を超える場合、数値以外の要求がある場合、要求版を確認できない場合はファイル名を表示し、終了コード 1 を返す。実行ファイルは起動しない。`check_distribution.py` も `verified.glibc_symbols` に判定を記録する。`--check-local` の合否は同梱物の検査に限る。AppImage ランタイム、GLIBCXX、CXXABI、動的ロードと実機起動は別に確認する。
+
+### Linux x86_64 のビルドに使ったライブラリで再生結果を確認する
+
+信頼済みの AppDir と先ほどの bionic sysroot を使う。音声機器と外部通信を切り離し、試験用 HOME で実行する。
+
+```sh
+LD_BIND_NOW=1 python3 -B tools/package/check_project.py "$triple" "$stage" "$digest" \
+  "$scratch/project-bionic" --linux-sysroot "$SYSROOT" > "$scratch/project-bionic.json"
+```
+
+sysroot のローダーの `--list` で 5 本の依存を照合する。解決先がルート外にある場合や libc の SHA-256 がビルド記録と異なる場合は中止する。同じローダーでデスクトップと CLI の版、CLI の別名保存、履歴復元、合成インパルスの PCM を検査する。`linux_sysroot_libraries` に各ライブラリの SHA-256 が残る。カーネルはホストのものを使う。X11 と実行時に追加で読み込むライブラリはこの検査に含めない。ホスト上の AppRun と編集操作は別の出力先で `--linux-x11` を使って確認する。
+
+### 6 対象を集計する
+
+`--distribution` に対象ごとの記録と作成時に控えた SHA-256 を指定する。次は 1 件の例。6 件なら同じオプションを 6 回指定する。
+
+```sh
+python3 -B tools/package/check_rollup.py --check-builds "$tag" \
+  --distribution "$out/distribution.json" "$receipt_sha256" > "$scratch/release.json"
+```
+
+- `--distribution` を省くと HEAD の英日ノート本文、変更履歴とノートの SHA-256、予定ファイル名を確認できる。全対象が `NOT RUN` で終了コードは 2。
+- `--check-builds` は 6 件の `--check-local` の成功、同一の書庫、現在のコミット、ロック、対象別のビルド引数、5 本の実行ファイルの記録、候補タグと埋め込み文書を照合する。Linux は両 CPU で GLIBC の判定も求める。`--all-targets` で依存を解決しただけの構成は未提出のまま。
+- 終了コードは全対象の合格で 0、不一致で 1、未提出だけなら 2。実際の配布形式、実機、告知のレビューと公開可否は別に確認する。`publication_status` は `UNRESOLVED` のまま。
+
 ## ソースを同梱するビルド
 
 配布物に対応するプロジェクトのソースを残す場合は、ビルド対象を Git にコミットし、実行ファイルのディレクトリを省いて `--from-source` を指定する。次は Mac の例。
@@ -226,6 +326,17 @@ python3 -B tools/package/check_distribution.py aarch64-apple-darwin "$stage" "$m
 Geist の Regular・Medium と Geist Mono の Regular・SemiBold は、[固定版のフォント](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7/assets/fonts) を変更せずにデスクトップへ埋め込む。各ファイルの SHA-256 を目録に記録し、著作権表示と SIL Open Font License 1.1 を `notices/geist/OFL.txt` に収録する。照合時はフォントのバイト列と告知の両方を検査する。
 
 Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
+
+クレートの宣言から許諾文を補う場合は `cargo-notices/declared/index.json` に対象を限定する。名前、版、ロックのチェックサム、宣言と許諾文のハッシュを照合する。`declared_license_source` には Cargo の著者名も記録する。`--all-targets` の `declared_license_only` は、上流の独立した告知がないものだけを数える。著者名から著作権者や年は推定しない。
+
+| 依存と Cargo の著者名 | 照合した一次配布物と同梱物 |
+| --- | --- |
+| gpu-alloc 0.6.2、gpu-alloc-types 0.3.1、gpu-descriptor 0.3.2、gpu-descriptor-types 0.2.0。Zakarum | 各 `.cargo_vcs_info.json` のコミットから、両プロジェクトの開発者の著作権表示を含む `COPYING`、`license/MIT` と `license/APACHE` を収録。最後のファイルは短い告知なので Apache-2.0 の全文も残す。 |
+| spirv 0.3.0+sdk-1.3.268.0。Lei Zhang | [rspirv の該当版](https://github.com/gfx-rs/rspirv/tree/e91a5debc10c395b36db7721dfff6326d697a1e2) の `LICENSE` を収録。`autogen_spirv.rs` は Khronos の SPIR-V 文法から生成された。上流書庫に文法のサブモジュール本体は含まれず、その告知は別途確認する。 |
+| block 0.1.6、malloc_buf 0.0.6。Steven Sheldon | [block](https://github.com/SSheldon/rust-block/tree/47178790cfc9d4a8b092051d8b413b78bd31254a) と [malloc_buf](https://github.com/SSheldon/malloc_buf/tree/a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9) の同版タグと Rust ソースを照合。`malloc_buf` の公開マニフェストには `.gitignore` の除外指定が加わる。独立した告知は見つからず、MIT 標準文と著者表記を収録。 |
+| hexf-parse 0.2.1。Kang Seonghoon | [hexf の該当版](https://github.com/lifthrasiir/hexf/tree/4225763d744183d720f575ae96d04161b4d08ea0) の `parse/Cargo.toml` とソースを照合。独立した告知は見つからず、`/usr/share/common-licenses/CC0-1.0` の標準文を収録。 |
+
+配布前に著作権表示、追加告知と配布条件を別途確認する。
 
 ピッチ・音源分離を利用するときは、対象 OS と CPU 向けに固定された ONNX Runtime 1.23.2 と承認済みモデルを分析用フォルダーに用意する。これらは配布物に同梱していない。ONNX Runtime は分析時に動的ロードされるため、ELF、PE、Mach-O の依存一覧とは別に読み込みを確認する。
 

@@ -78,10 +78,30 @@ impl SampleFacts {
         tail_ratio: f32,
         key: (i32, i32, f32),
     ) -> Self {
+        Self::classify_in(
+            path,
+            None,
+            crate::SampleSummary {
+                duration: duration_sec,
+                bpm,
+                tail_ratio,
+                key,
+            },
+        )
+    }
+
+    /// A library sample also inherits the closest explicit kind below its registered root.
+    pub fn classify_in(path: &Path, root: Option<&Path>, summary: crate::SampleSummary) -> Self {
+        let crate::SampleSummary {
+            duration: duration_sec,
+            bpm,
+            tail_ratio,
+            key,
+        } = summary;
         use SampleFactSource as Source;
         use SampleKind::*;
 
-        let hints = name::hints(path);
+        let hints = name::hints(path, root);
         let (mut kind, mut kind_source) = if hints.kind != Unknown {
             (hints.kind, Source::Name)
         } else if hints.folder_kind != Unknown {

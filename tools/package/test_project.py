@@ -6,11 +6,47 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from check_project import verify_pcm
+from check_project import linux_runtime, verify_pcm
+from inventory import sha256
 from native import inspect
 
 
 class PackageProbeTest(unittest.TestCase):
+    def test_sysroot_loader_must_resolve_every_dependency_inside_the_build_root(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve() / "sysroot"
+            loader = root / "lib64/ld-linux-x86-64.so.2"
+            loader.parent.mkdir(parents=True)
+            loader.touch()
+            libc = root / "libc.so.6"
+            libc.write_bytes(b"target libc")
+            other = root.parent / "libstdc++.so.6"
+            other.touch()
+            document = {
+                "dependencies": {"ndms": {"linked_libraries": ["libc.so.6", "libstdc++.so.6"]}},
+                "source": {"binary_build_source": {"linux_sysroot": {"libc_sha256": sha256(libc)}}},
+            }
+            listing = f"linux-vdso.so.1 (0x1)\nlibc.so.6 => {libc} (0x2)\n"
+            with patch("check_project.subprocess.run") as run:
+                run.return_value.stderr = ""
+                run.return_value.stdout = listing
+                with self.assertRaisesRegex(ValueError, "Incomplete"):
+                    linux_runtime(root, root, document)
+                run.return_value.stdout = listing + f"libstdc++.so.6 => {other} (0x3)\n"
+                with self.assertRaisesRegex(ValueError, "outside"):
+                    linux_runtime(root, root, document)
+                target = other.rename(root / other.name)
+                run.return_value.stdout = listing + f"libstdc++.so.6 => {target} (0x3)\n"
+                _, hashes = linux_runtime(root, root, document)
+                self.assertEqual(hashes, {"libc.so.6": sha256(libc), "libstdc++.so.6": sha256(target)})
+                run.return_value.stderr = "version GLIBC_2.39 not found"
+                with self.assertRaisesRegex(ValueError, "GLIBC_2.39"):
+                    linux_runtime(root, root, document)
+                run.return_value.stderr = ""
+                libc.write_bytes(b"different libc")
+                with self.assertRaisesRegex(ValueError, "Runtime libc"):
+                    linux_runtime(root, root, document)
+
     def test_minimum_macos_is_from_the_macos_load_command(self):
         for command, expected in (
             ("LC_VERSION_MIN_MACOSX\n cmdsize 16\n version 10.12\n sdk 27.2", "10.12"),

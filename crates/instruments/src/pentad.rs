@@ -120,20 +120,6 @@ parameters! {
     AEnvExp => ("aenvexp", 1.0),
 }
 
-pub(super) fn automatable(index: usize) -> bool {
-    matches!(index,0..=3 | 11 | 15..=20 | 29 | 37 | 40 | 42 | 44 | 47..=59 | 63 | 65 | 71 | 72 | 76 | 77)
-}
-
-pub(crate) fn supports_live_parameter(index: usize) -> bool {
-    automatable(index) || envelope_parameter(index)
-}
-
-fn envelope_parameter(index: usize) -> bool {
-    (Param::FAttack as usize..=Param::ARelease as usize).contains(&index)
-        || (Param::FDCurve as usize..=Param::AEnvExp as usize).contains(&index)
-        || index == Param::ReleaseOn as usize
-}
-
 fn envelope_model(parameters: &[f32; PARAMETERS.len()], amp: bool) -> EnvelopeModel {
     use Param::*;
     let [
@@ -182,15 +168,16 @@ struct Transport {
 pub(crate) struct Pentad {
     parameters: [f32; PARAMETERS.len()],
     control: VoiceControl,
+    controls_changed: bool,
     sample_rate: f64,
     polyphony: usize,
+    output_peak: [f32; 2],
     mix_peak: f32,
+    envelope_trace: [f32; 4],
     mode: usize,
-    glide_mode: usize,
-    stacks: usize,
-    oldest: bool,
     voices: [Voice; 16],
     held: Held<128>,
+    released: Option<(Key, usize)>,
     presses: [u16; 128],
     pedal: Sustain,
     order: u64,
@@ -207,17 +194,8 @@ pub(crate) struct Pentad {
     mid: [Decimator<5>; 2],
 }
 
-impl Pentad {
-    pub(crate) fn prepare(
-        _: &ProjectDocument,
-        _: &Value,
-        state: Option<&[u8]>,
-        sample_rate: f64,
-    ) -> Result<Self, InstrumentError> {
-        let mut parameters = PARAMETERS.map(|parameter| parameter.default);
-        if let Some(state) = state {
-            decode_params(state, &mut parameters, true)?;
-        }
+impl VoiceControl {
+    fn from_patch(parameters: &[f32; PARAMETERS.len()], sample_rate: f64) -> Self {
         use Param::*;
         let p = |param: Param| parameters[param as usize];
         let on = |param| p(param) > 0.5;
@@ -238,7 +216,8 @@ impl Pentad {
         } else {
             exp_map(p(Glide), 0.005, 10.0) as f32
         };
-        let control = VoiceControl {
+        Self {
+            seed: seed_of(p(Seed)),
             sample_rate,
             oversampling: os,
             cutoff_max: (frequency * 0.40).min(30_000.0) as f32,
@@ -268,8 +247,8 @@ impl Pentad {
             velocity_filter: p(VelFilt),
             compensation: f32::from(on(LowComp)),
             noise_floor: on(NoiseFloor),
-            filter_env: envelope_model(&parameters, false),
-            amp_env: envelope_model(&parameters, true),
+            filter_env: envelope_model(parameters, false),
+            amp_env: envelope_model(parameters, true),
             glide: if glide == 0.0 {
                 1.0
             } else {
@@ -284,22 +263,39 @@ impl Pentad {
             } else {
                 2.0
             },
-        };
+        }
+    }
+}
+
+impl Pentad {
+    pub(crate) fn prepare(
+        _: &ProjectDocument,
+        _: &Value,
+        state: Option<&[u8]>,
+        sample_rate: f64,
+    ) -> Result<Self, InstrumentError> {
+        let mut parameters = PARAMETERS.map(|parameter| parameter.default);
+        if let Some(state) = state {
+            decode_params(state, &mut parameters, true)?;
+        }
+        use Param::*;
+        let p = |param: Param| parameters[param as usize];
+        let control = VoiceControl::from_patch(&parameters, sample_rate);
         let polyphony = [5, 10, 16][steps(p(Polyphony), 2.0)];
         let default_seed = seed_of(PARAMETERS[Seed as usize].default);
-        let seed = seed_of(p(Seed));
         Ok(Self {
             parameters,
             control,
+            controls_changed: false,
             sample_rate,
             polyphony,
+            output_peak: [0.; 2],
             mix_peak: 0.0,
+            envelope_trace: crate::scope::IDLE_ENVELOPE_PAIR,
             mode: steps(p(VoiceMode), 2.0),
-            glide_mode: steps(p(GlideMode), 2.0),
-            stacks: [1, 2, 5][steps(p(Unison), 2.0)].min(polyphony),
-            oldest: p(Alloc) >= 0.5,
-            voices: array::from_fn(|index| Voice::new(index, default_seed, seed, &control)),
+            voices: array::from_fn(|index| Voice::new(index, default_seed, &control)),
             held: Held::default(),
+            released: None,
             presses: [0; 128],
             pedal: Sustain::default(),
             order: 0,
@@ -324,6 +320,60 @@ impl Pentad {
         self.parameters[param as usize]
     }
 
+    // Apply a group of lanes once, before the first event or sample at this position.
+    fn sync_controls(&mut self) {
+        if !self.controls_changed {
+            return;
+        }
+        self.controls_changed = false;
+        use Param::*;
+        let next = VoiceControl::from_patch(&self.parameters, self.sample_rate);
+        let mode = steps(self.parameter(VoiceMode), 2.);
+        if self.mode != mode {
+            for voice in &mut self.voices {
+                if voice.gate {
+                    voice.release();
+                }
+                voice.pending = None;
+            }
+            self.held = Held::default();
+            self.released = None;
+            self.mode = mode;
+        }
+        let polyphony = [5, 10, 16][steps(self.parameter(Polyphony), 2.)];
+        if self.polyphony != polyphony {
+            for voice in &mut self.voices[polyphony..] {
+                voice.pending = None;
+                if voice.active && voice.fade == 0 {
+                    voice.fade = next.fade;
+                    voice.gate = false;
+                }
+            }
+            self.round_robin = 0;
+            self.polyphony = polyphony;
+        }
+        if next.oversampling != self.control.oversampling {
+            self.steep = [Decimator::default(); 2];
+            self.mid = [Decimator::default(); 2];
+        }
+        let reseed = next.seed != self.control.seed;
+        if reseed
+            || next.drift != self.control.drift
+            || next.filter_env != self.control.filter_env
+            || next.amp_env != self.control.amp_env
+        {
+            for voice in &mut self.voices {
+                if reseed {
+                    voice.set_vintage(next.seed);
+                }
+                if voice.active {
+                    voice.update_envelopes(&next);
+                }
+            }
+        }
+        self.control = next;
+    }
+
     fn group(&self) -> usize {
         if self.mode == 1 { self.polyphony } else { 1 }
     }
@@ -333,7 +383,7 @@ impl Pentad {
     }
 
     fn allocate(&mut self) -> (usize, bool) {
-        if !self.oldest {
+        if self.parameter(Param::Alloc) < 0.5 {
             let index = (0..self.polyphony)
                 .map(|offset| (self.round_robin + offset) % self.polyphony)
                 .find(|&i| !self.voices[i].gate && self.voices[i].pending.is_none())
@@ -361,13 +411,15 @@ impl Pentad {
         }
         let glide = self.control.glide < 1.0;
         if self.mode == 0 {
-            let glide = glide && (self.glide_mode == 1 || (self.glide_mode == 2 && others));
-            for stack in 0..self.stacks {
+            let glide_mode = steps(self.parameter(Param::GlideMode), 2.);
+            let glide = glide && (glide_mode == 1 || (glide_mode == 2 && others));
+            let stacks = [1, 2, 5][steps(self.parameter(Param::Unison), 2.)].min(self.polyphony);
+            for stack in 0..stacks {
                 let existing = self.voices[..self.polyphony].iter().position(|voice| {
                     voice.active
                         && voice.note.pitch == pitch
                         && voice.note.stack == stack
-                        && voice.note.group == self.stacks
+                        && voice.note.group == stacks
                         && voice.pending.is_none()
                 });
                 let (index, fade) =
@@ -376,7 +428,7 @@ impl Pentad {
                     pitch,
                     velocity,
                     stack,
-                    group: self.stacks,
+                    group: stacks,
                     glide,
                 };
                 let voice = &mut self.voices[index];
@@ -590,6 +642,11 @@ impl Pentad {
                 };
             }
         }
+        // Pentad meters decay once per 64-frame chunk. Measure our signal before
+        // it is added to the destination, which can already contain another voice.
+        let decay = (-(n as f64) / (0.3 * self.sample_rate)).exp() as f32;
+        self.mix_peak *= decay;
+        self.output_peak = self.output_peak.map(|peak| peak * decay);
         let mut mix = [[[0.0; 2]; 4]; BLOCK];
         for voice in self.voices.iter_mut().filter(|voice| voice.active) {
             voice.prepare_block(&self.control);
@@ -617,17 +674,23 @@ impl Pentad {
                 }),
             };
             if sample.iter().all(|value| value.is_finite()) {
-                out[0] += sample[0];
-                out[1] += sample[1];
+                for i in 0..2 {
+                    self.output_peak[i] = self.output_peak[i].max(sample[i].abs());
+                    out[i] += sample[i];
+                }
             }
         }
     }
 
     fn reset_all(&mut self) {
+        self.sync_controls();
+        self.output_peak = [0.; 2];
         self.mix_peak = 0.0;
-        let seed = seed_of(self.parameter(Param::Seed));
-        self.voices = array::from_fn(|index| Voice::new(index, seed, seed, &self.control));
+        self.envelope_trace = crate::scope::IDLE_ENVELOPE_PAIR;
+        let seed = self.control.seed;
+        self.voices = array::from_fn(|index| Voice::new(index, seed, &self.control));
         self.held = Held::default();
+        self.released = None;
         self.presses.fill(0);
         self.pedal = Sustain::default();
         self.order = 0;
@@ -681,44 +744,54 @@ fn seed_of(value: f32) -> u32 {
 }
 
 impl VoiceEngine for Pentad {
-    fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        if automatable(index) {
-            self.set_live_parameter(index, value);
-        }
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            Param::ARCurve as usize,
+            [
+                self.parameters[Param::ARCurve as usize],
+                self.parameters[Param::AEnvExp as usize],
+            ],
+        )
     }
 
-    fn set_live_parameter(&mut self, index: usize, value: f32) {
-        if index == Param::ModWheel as usize {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        use Param::*;
+        let Some(current) = self.parameters.get_mut(index) else {
+            return;
+        };
+        if index == ModWheel as usize {
             self.mod_wheel = value;
         }
-        if self.parameters[index] == value {
-            return;
-        }
-        self.parameters[index] = value;
-        if !envelope_parameter(index) {
-            match index {
-                16 => self.control.spread = value,
-                17 => self.control.velocity_amp = value,
-                18 => self.control.velocity_filter = value,
-                19 => self.control.pressure_cutoff = if value > 0. { 4. * value } else { 2. },
-                29 => self.control.duty[0] = value,
-                37 => self.control.duty[1] = value,
-                _ => {}
-            }
-            return;
-        }
-        self.control.filter_env = envelope_model(&self.parameters, false);
-        self.control.amp_env = envelope_model(&self.parameters, true);
-        for voice in &mut self.voices {
-            voice.update_envelopes(&self.control);
+        if *current != value {
+            *current = value;
+            // The remaining controls are read directly on a note or in render_block.
+            let between =
+                |first: Param, last: Param| (first as usize..=last as usize).contains(&index);
+            self.controls_changed |= index == Glide as usize
+                || between(VoiceMode, Polyphony)
+                || between(ReleaseOn, Seed)
+                || between(Spread, AtCutoff)
+                || between(NoiseFloor, ObKbd)
+                || between(FAttack, ARelease)
+                || between(PmFreqA, AEnvExp);
         }
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {
+        let mut values = [0.; 28];
+        values[0] = self.polyphony as f32;
+        values[2..4].copy_from_slice(&self.output_peak);
+        values[4] = self.mix_peak;
+        values[6] = self.control.oversampling as f32;
+        values[7] = self.sample_rate as f32;
+        for (slot, voice) in values[8..24].iter_mut().zip(&self.voices) {
+            *slot = voice.level(self.control.fade);
+        }
+        values[24..].copy_from_slice(&self.envelope_trace);
         Some(crate::SynthScope::Pentad {
-            polyphony: self.polyphony,
-            mix_peak: self.mix_peak,
-            oversampling: self.control.oversampling,
+            values,
             rate: self.sample_rate,
         })
     }
@@ -736,12 +809,14 @@ impl VoiceEngine for Pentad {
     }
 
     fn event(&mut self, event: &MidiEvent) {
+        self.sync_controls();
         let key = |id, pitch| Key {
             id,
             pitch,
             channel: event.channel,
         };
         let midi_pitch = |pitch: u8| pitch.min(127);
+        let released = self.released.take();
         match event.kind {
             MidiEventKind::NoteOn {
                 note_id,
@@ -753,18 +828,30 @@ impl VoiceEngine for Pentad {
                 let count = &mut self.presses[usize::from(pitch)];
                 *count = count.saturating_sub(1);
                 if *count == 0 && !self.pedal.defer(key(note_id, pitch)) {
+                    self.released = self
+                        .held
+                        .keys()
+                        .iter()
+                        .position(|held| held.pitch == pitch)
+                        .map(|index| (key(note_id, pitch), index));
                     self.note_off(pitch);
                 }
             }
             MidiEventKind::NoteOn {
+                note_id,
                 pitch,
                 velocity: attack_velocity,
-                ..
             } => {
                 let pitch = midi_pitch(pitch);
                 let count = &mut self.presses[usize::from(pitch)];
                 *count = count.saturating_add(1);
                 self.note_on(pitch, attack_velocity);
+                // The live router balances a retrigger with a release at the same sample.
+                if let Some((owner, index)) = released
+                    && owner == key(note_id, pitch)
+                {
+                    self.held.restore_last_position(index);
+                }
             }
             MidiEventKind::ControlChange {
                 controller: 1,
@@ -806,11 +893,18 @@ impl VoiceEngine for Pentad {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        self.released = None;
+        self.sync_controls();
         self.transport.frames += output.len() as u64;
-        self.mix_peak *= (-(output.len() as f64) / (0.3 * self.sample_rate)).exp() as f32;
         for chunk in output.chunks_mut(BLOCK) {
             self.render_block(chunk);
         }
+        self.envelope_trace = self
+            .voices
+            .iter_mut()
+            .filter(|voice| voice.active)
+            .max_by_key(|voice| voice.order)
+            .map_or(crate::scope::IDLE_ENVELOPE_PAIR, Voice::contour_positions);
     }
 
     fn reset(&mut self) {
@@ -823,11 +917,8 @@ impl VoiceEngine for Pentad {
     }
 
     fn tail_frames(&self) -> u64 {
-        release_frames(
-            self.control.amp_env.time[2],
-            self.control.amp_env.is_native(),
-            self.sample_rate,
-        )
+        let amp = envelope_model(&self.parameters, true);
+        release_frames(amp.time[2], amp.is_native(), self.sample_rate)
     }
 
     fn set_samples_per_beat(&mut self, value: f64) {

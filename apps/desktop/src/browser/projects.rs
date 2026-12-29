@@ -82,10 +82,12 @@ fn bundle_name(path: &Path) -> bool {
 
 #[derive(Default)]
 pub(super) struct Projects {
+    preview: bool,
     query: String,
     sources: Sources,
     interactive: bool,
     show_trash: bool,
+    confirm_system_trash: Option<ProjectTarget>,
     open: Option<PathBuf>,
     action: Option<ProjectAction>,
     refresh_at: Option<Instant>,
@@ -368,7 +370,7 @@ impl BrowserState {
                         let label = if restorable {
                             "Restore to original location"
                         } else {
-                            "Move to Trash…"
+                            "Move to Project Trash…"
                         };
                         if ui
                             .add_enabled(
@@ -388,6 +390,21 @@ impl BrowserState {
                                 ProjectAction::Trash(target())
                             };
                             state.action = Some(action);
+                            ui.close();
+                        }
+                        if restorable
+                            && super::system_trash::SUPPORTED
+                            && ui
+                                .add_enabled(
+                                    !is_open
+                                        && revision.owned()
+                                        && !entry.recovery_issue
+                                        && !self.system_trash.busy(),
+                                    egui::Button::new("Move to System Trash…"),
+                                )
+                                .clicked()
+                        {
+                            state.confirm_system_trash = Some(target());
                             ui.close();
                         }
                     };
@@ -425,10 +442,45 @@ impl BrowserState {
                 }
             }
         });
+
+        if let Some(target) = state.confirm_system_trash.take()
+            && state.interactive
+            && state.show_trash
+            && target
+                .original_path()
+                .is_some_and(|original| self.project_trash_root_contains(&original))
+            && !target.is_at(current)
+        {
+            let dialog = egui::Modal::new("project-system-trash".into()).show(ui.ctx(), |ui| {
+                ui.set_max_width(420.0);
+                ui.heading("Move project to System Trash?");
+                ui.label(target.path.display().to_string());
+                ui.label("Restore from System Trash first, then from Project Trash. Emptying System Trash can permanently delete this project.");
+                ui.horizontal(|ui| {
+                    (ui.button("Cancel").clicked(), ui.button("Move to System Trash").clicked())
+                }).inner
+            });
+            if dialog.inner.1 {
+                self.notice = self.system_trash.start_project(target).err().map(Err);
+            } else if !dialog.inner.0 && !dialog.should_close() {
+                self.projects.confirm_system_trash = Some(target);
+            }
+        }
     }
 }
 
 impl Projects {
+    pub(super) fn theme_preview(&self) -> Self {
+        Self {
+            preview: true,
+            query: self.query.clone(),
+            sources: self.sources.clone(),
+            show_trash: self.show_trash,
+            rows: self.rows.clone(),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn refresh(&mut self) {
         self.refresh_at = None;
         if let Some(job) = &self.worker {
@@ -437,6 +489,9 @@ impl Projects {
     }
 
     fn poll(&mut self, ctx: &Context, state_root: Option<&Path>) {
+        if self.preview {
+            return;
+        }
         if let Some(job) = &self.worker {
             match job.result.try_recv() {
                 Ok(rows) => {

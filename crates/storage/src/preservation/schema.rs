@@ -159,9 +159,23 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "outputUid" | "outputName" | "roleId" | "channel" => Leaf,
             _ => Opaque,
         },
+        "DeviceDto" | "InstrumentDto" | "MidiDeviceDto" if key == "ndmsGroupedCards" => {
+            Object("GroupedCards")
+        }
+        "GroupedCards" => match key {
+            "instrument" => Object("GroupedCard"),
+            "devices" | "midiEffects" => Array("GroupedCard"),
+            _ => Opaque,
+        },
+        "GroupedCard" => match key {
+            "kind" | "pluginId" | "pluginName" | "folded" | "params" | "bypassed" => Leaf,
+            "preset" => Object("PresetTagDto"),
+            _ => Opaque,
+        },
         "InstrumentDto" => match key {
             "kind" | "pluginId" | "state" | "preview" | "sidechainSource" | "sidechainPart"
             | "folded" | "bypassed" => Leaf,
+            "auroraTableSerials" => Leaf,
             "mosaicProgramText" => String,
             "preset" => Object("PresetTagDto"),
             "sampler" => Object("SamplerDto"),
@@ -173,7 +187,8 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             _ => Opaque,
         },
         "WavetableDto" => match key {
-            "osc" | "sample" | "name" | "origin" | "frames" | "useCustom" | "missing" => Leaf,
+            "osc" | "sample" | "name" | "origin" | "frames" | "useCustom" | "missing"
+            | "truncatedLength" | "truncatedFrames" => Leaf,
             _ => Opaque,
         },
         "MosaicSampleRef" => match key {

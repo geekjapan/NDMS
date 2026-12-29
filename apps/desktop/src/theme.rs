@@ -20,7 +20,7 @@ pub(crate) use typography::use_installed_fonts;
 pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
-    contrast_ink, invalid_custom_accent, solid_clips, waveform_style,
+    contrast_ink, device_card_text, invalid_custom_accent, solid_clips, waveform_style,
 };
 pub(crate) use preview::{CardPreview, RadiusStep, SkinPreview, radius, role_color, templates};
 
@@ -308,6 +308,17 @@ pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: A
     ctx.request_repaint();
 }
 
+fn text_styles(style: &mut egui::Style) {
+    style.text_styles.insert(TextStyle::Body, readable(13.0));
+    style.text_styles.insert(TextStyle::Button, readable(13.0));
+    style.text_styles.insert(TextStyle::Heading, display(20.0));
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(12.0 + builtin::text_step(), typography::code_family()),
+    );
+    style.text_styles.insert(TextStyle::Small, readable(11.0));
+}
+
 fn appearance_style(
     ctx: &egui::Context,
     classic: bool,
@@ -321,14 +332,7 @@ fn appearance_style(
     } else {
         Visuals::dark()
     };
-    style.text_styles.insert(TextStyle::Body, readable(13.0));
-    style.text_styles.insert(TextStyle::Button, readable(13.0));
-    style.text_styles.insert(TextStyle::Heading, display(20.0));
-    style.text_styles.insert(
-        TextStyle::Monospace,
-        FontId::new(12.0 + builtin::text_step(), typography::code_family()),
-    );
-    style.text_styles.insert(TextStyle::Small, readable(11.0));
+    text_styles(&mut style);
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(9.0, 4.0);
     style.spacing.interact_size = Vec2::new(36.0, 28.0);

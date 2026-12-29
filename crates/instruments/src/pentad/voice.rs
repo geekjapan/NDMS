@@ -9,7 +9,7 @@ use ndms_midi::ExpressionDimension;
 use super::dsp::{Ladder, Mixer, Oscillator, Rng, Shape, hash32, prewarp};
 use crate::dsp::{Adsr, Envelope, Expression, Stage, exp2_fast};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct EnvelopeModel {
     pub(super) time: [f32; 3],
     pub(super) sustain: f32,
@@ -84,7 +84,11 @@ impl EnvelopeControl {
             if envelope.stage == Stage::Decay && envelope.level <= self.stages.sustain + 1e-3 {
                 envelope.stage = Stage::Sustain;
             }
-            envelope.tick(&self.stages);
+            if self.stages.bends == [0.; 3] {
+                // Pentad starts a linear segment at the previous level, before its first step.
+                envelope.trace(self.stages.sustain);
+            }
+            envelope.tick_tracked(&self.stages);
             if envelope.stage == Stage::Sustain {
                 envelope.level += (self.stages.sustain - envelope.level) * self.d;
             }
@@ -94,6 +98,7 @@ impl EnvelopeControl {
 
 #[derive(Clone, Copy)]
 pub(super) struct VoiceControl {
+    pub(super) seed: u32,
     pub(super) sample_rate: f64,
     pub(super) oversampling: usize,
     pub(super) cutoff_max: f32,
@@ -245,13 +250,20 @@ pub(super) struct Voice {
     velocity: [f32; 2],
 }
 
+fn vintage_offsets(index: usize, seed: u32) -> [f32; 6] {
+    let seed = seed
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(hash32(index as u32 + 17));
+    let mut rng = Rng::seeded(hash32(seed));
+    std::array::from_fn(|_| rng.bipolar())
+}
+
 impl Voice {
-    pub(super) fn new(
-        index: usize,
-        phase_seed: u32,
-        voice_seed: u32,
-        control: &VoiceControl,
-    ) -> Self {
+    pub(super) fn set_vintage(&mut self, seed: u32) {
+        self.vintage = vintage_offsets(self.index, seed);
+    }
+
+    pub(super) fn new(index: usize, phase_seed: u32, control: &VoiceControl) -> Self {
         let index_seed = (index as u32).wrapping_mul(0x9e3779b9).wrapping_add(1);
         let mut rng = Rng::seeded(hash32(phase_seed ^ hash32(index_seed)));
         let osc = [
@@ -259,11 +271,7 @@ impl Voice {
             Oscillator::new(rng.uniform()),
         ];
         let walk_left = 1 + u64::from(rng.next() % 4096);
-        let voice_seed = voice_seed
-            .wrapping_mul(2_654_435_761)
-            .wrapping_add(hash32(index as u32 + 17));
-        let mut static_rng = Rng::seeded(hash32(voice_seed));
-        let vintage = std::array::from_fn(|_| static_rng.bipolar());
+        let vintage = vintage_offsets(index, control.seed);
         let filter_control = control.filter_env.prepare(
             1.0 + control.drift * 0.2 * vintage[3],
             control.sample_rate,
@@ -318,6 +326,7 @@ impl Voice {
         self.filter_env.start();
         self.amp_env.start();
         if !self.active {
+            self.update_envelopes(control);
             self.active = true;
             self.previous = None;
             for (osc, duty) in self.osc.iter_mut().zip(control.duty) {
@@ -357,6 +366,25 @@ impl Voice {
         }
         self.filter_control = filter;
         self.amp_control = amp;
+    }
+
+    pub(super) fn level(&self, fade_length: u32) -> f32 {
+        if !self.active {
+            return 0.;
+        }
+        let fade = if self.fade > 0 {
+            self.fade as f32 / fade_length as f32
+        } else {
+            1.
+        };
+        self.amp_env.level * self.velocity[0] * fade
+    }
+
+    pub(super) fn contour_positions(&mut self) -> [f32; 4] {
+        let [filter_stage, filter_progress] =
+            self.filter_env.rc_trace(self.filter_control.stages.sustain);
+        let [amp_stage, amp_progress] = self.amp_env.rc_trace(self.amp_control.stages.sustain);
+        [filter_stage, filter_progress, amp_stage, amp_progress]
     }
 
     pub(super) fn prepare_block(&mut self, control: &VoiceControl) {
@@ -531,8 +559,9 @@ impl Voice {
             let sync = if control.hard_sync { wrapped } else { None };
             let (a, _) = self.osc[0].tick(step_a, c.width[0] + pwm * b, control.waves[0], sync);
             let [mix_a, mix_b, mix_noise] = frame.mix;
-            let mix = self.mixer.tick(mix_a * a + mix_b * b + mix_noise * noise);
+            let mix = mix_a * a + mix_b * b + mix_noise * noise;
             *mix_peak = mix_peak.max(mix.abs());
+            let mix = self.mixer.tick(mix);
             let filter = if audio_cutoff {
                 filter_for(c.cutoff + cutoff_mod * b)
             } else {

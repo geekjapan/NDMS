@@ -3,6 +3,7 @@
 #include "effects/fusion/Fusion.h"
 #include <array>
 #include <cstdio>
+#include <utility>
 
 int main() {
     constexpr int block = 64;
@@ -13,7 +14,7 @@ int main() {
         {5, 2, 32}, {7, 1, 96}, {13, 0, 100}, {0, 0, 96},
         {10, 0, 12}, {0, 0, 32}, {14, 0, 32}
     };
-    for (bool aux : {false, true}) {
+    for (auto [aux, asymmetric] : {std::pair{false, true}, {true, true}, {false, false}, {true, false}}) {
         nota::devices::Fusion device;
         device.setSampleRate(48000, block);
         device.setParam(12, 1.0f);
@@ -25,8 +26,8 @@ int main() {
                 std::array<float, block * 2> a{}, b{};
                 for (int i = 0; i < block; ++i) {
                     const int k = sample + i;
-                    // Keep the first Spectral window away from exact odd symmetry.
-                    a[2*i] = (k * 17 % 73 - 36) / 256.0f + (k * 11 % 67 - 33) / 4096.0f;
+                    a[2*i] = (k * 17 % 73 - 36) / 256.0f;
+                    if (asymmetric) a[2*i] += (k * 11 % 67 - 33) / 4096.0f;
                     a[2*i + 1] = (k * 13 % 51 - 25) / 256.0f;
                     b[2*i] = (k * 15 % 61 - 30) / 256.0f;
                     b[2*i + 1] = (k * 9 % 47 - 23) / 256.0f;

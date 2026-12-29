@@ -144,6 +144,23 @@ pub(super) fn store(target: &ProjectTarget) -> io::Result<()> {
     relocate(target, &destination, true)
 }
 
+impl ProjectTarget {
+    pub(in crate::browser) fn lock_for_system_trash(&self) -> io::Result<File> {
+        let (manifest, bundle) = super::manifest_file(&self.path)?;
+        bundle.try_lock().map_err(io::Error::other)?;
+        self.verify_revision(&bundle, &manifest)?;
+        if self.original_path().is_none()
+            || recovery(&self.path, &bundle, Some(self.revision)) != Some(Recovery::Ready)
+        {
+            return Err(io::Error::other(
+                "The Project Trash recovery record needs review.",
+            ));
+        }
+        verify_restorable_manifest(&manifest)?;
+        Ok(bundle)
+    }
+}
+
 pub(super) fn restore(target: &ProjectTarget) -> io::Result<()> {
     let destination = original_path(&target.path).ok_or(io::ErrorKind::InvalidInput)?;
     relocate(target, &destination, false)

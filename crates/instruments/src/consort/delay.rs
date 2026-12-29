@@ -5,8 +5,9 @@
 
 use std::f32::consts::PI;
 
+use super::Params;
 use super::analog::Noise;
-use crate::dsp::exp2_fast;
+use crate::dsp::{exp_map, exp2_fast};
 
 const LINE: usize = 1 << 17;
 const MASK: usize = LINE - 1;
@@ -30,6 +31,7 @@ impl Lowpass {
 pub(super) struct Delay {
     line: Box<[[f32; 4]]>,
     position: usize,
+    written: usize,
     divisor: usize,
     phase: usize,
     rate: f32,
@@ -52,14 +54,7 @@ pub(super) struct Delay {
 }
 
 impl Delay {
-    pub(super) fn new(
-        sample_rate: f64,
-        base: f32,
-        spacing: f32,
-        digital: bool,
-        ping: bool,
-        enabled: bool,
-    ) -> Self {
+    pub(super) fn new(sample_rate: f64, params: &Params) -> Self {
         let divisor = if sample_rate > 100_000.0 {
             4
         } else if sample_rate > 50_000.0 {
@@ -68,9 +63,11 @@ impl Delay {
             1
         };
         let rate = sample_rate / divisor as f64;
-        Self {
-            line: vec![[0.0; 4]; if enabled { LINE } else { 0 }].into_boxed_slice(),
+        let mut delay = Self {
+            // The wet mix can open mid-note. Keep the dry prefix in the line as well.
+            line: vec![[0.0; 4]; LINE].into_boxed_slice(),
             position: 0,
+            written: 0,
             divisor,
             phase: 0,
             rate: rate as f32,
@@ -82,15 +79,24 @@ impl Delay {
             pre: [Lowpass::default(); 2],
             post: [Lowpass::default(); 2],
             noise: Noise(0x3c3c_3c3c),
-            base,
-            spacing,
-            digital,
-            ping,
+            base: 0.,
+            spacing: 0.,
+            digital: false,
+            ping: false,
             slew: 1.0 - (-1.0 / (0.12 * rate)).exp() as f32,
             attack: 1.0 - (-1.0 / (0.002 * rate)).exp() as f32,
             release: 1.0 - (-1.0 / (0.030 * rate)).exp() as f32,
             bandwidth: [0.0; 2],
-        }
+        };
+        delay.set_controls(params);
+        delay
+    }
+
+    pub(super) fn set_controls(&mut self, params: &Params) {
+        self.base = exp_map(params.dlytime, 0.02, 1.5) as f32;
+        self.spacing = params.dlyspacing - 0.5;
+        self.digital = params.dlydigital > 0.5;
+        self.ping = params.dlyping > 0.5;
     }
 
     pub(super) fn times_ms(&self) -> [f32; 2] {
@@ -98,9 +104,6 @@ impl Delay {
     }
 
     pub(super) fn update_bandwidth(&mut self) {
-        if self.line.is_empty() {
-            return;
-        }
         self.bandwidth = self.time.map(|delay| {
             let seconds = if delay > 0.0 {
                 delay / self.rate
@@ -121,11 +124,8 @@ impl Delay {
         feedback: f32,
         mix: f32,
     ) -> [f32; 2] {
-        // Keep the modulated delay times observable even when the mix is dry.
-        if !self.line.is_empty() {
-            self.input[0] += dry[0];
-            self.input[1] += dry[1];
-        }
+        self.input[0] += dry[0];
+        self.input[1] += dry[1];
         self.phase += 1;
         if self.phase == self.divisor {
             self.phase = 0;
@@ -139,9 +139,6 @@ impl Delay {
                     *time = target;
                 }
                 *time += (target - *time) * self.slew;
-            }
-            if self.line.is_empty() {
-                return dry;
             }
             let mut echoes = [0.0; 2];
             for (ch, echo) in echoes.iter_mut().enumerate() {
@@ -191,6 +188,7 @@ impl Delay {
                 self.line[self.position][ch] = if v.is_finite() { v } else { 0.0 };
                 self.line[self.position][ch + 2] = if gain.is_finite() { gain } else { 0.0 };
             }
+            self.written = (self.written + 1).min(LINE);
             self.position = (self.position + 1) & MASK;
             self.old = self.now;
             self.now = echoes;
@@ -202,7 +200,8 @@ impl Delay {
     }
 
     pub(super) fn reset(&mut self) {
-        self.line.fill([0.0; 4]);
+        self.line[..self.written].fill([0.0; 4]);
+        self.written = 0;
         self.position = 0;
         self.phase = 0;
         self.input = [0.0; 2];

@@ -57,9 +57,7 @@ impl RoutingEdit {
             return false;
         }
         if before == after {
-            let next = session.document();
-            return self.document.same_pattern_rows(next)
-                && self.document.midi_map_rows() != next.midi_map_rows();
+            return !self.document.same_track_sidecars(session.document());
         }
         let fold = |old: &Value, next: &Value| same_except(old, next, &["folded", "preview"]);
         same_except(before, after, &["tracks", "master"])
@@ -113,7 +111,14 @@ impl RoutingEdit {
             && same_except(
                 before,
                 after,
-                &["tracks", "transport", "master", "mixer", "session"],
+                &[
+                    "tracks",
+                    "transport",
+                    "master",
+                    "mixer",
+                    "session",
+                    "midiOutputRoles",
+                ],
             )
             && same_session(&before["session"], &after["session"])
             && same_except(&before["transport"], &after["transport"], &["masterVolume"])
@@ -121,10 +126,19 @@ impl RoutingEdit {
             && same_except(&before["master"], &after["master"], &["pan", "cvLinks"])
             && same_cv_links(&before["master"]["cvLinks"], &after["master"]["cvLinks"])
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
+                // Replacing an External MIDI destination changes only its output wire.
+                let instrument = &old["instrument"];
+                if instrument != &next["instrument"]
+                    && (instrument["kind"] != 19
+                        || !same_except(instrument, &next["instrument"], &["externalMidi"]))
+                {
+                    return false;
+                }
                 same_except(
                     old,
                     next,
                     &[
+                        "instrument",
                         "volume",
                         "pan",
                         "mute",
@@ -160,6 +174,8 @@ impl RoutingEdit {
                             "sidechainSource",
                             "sidechainPart",
                             "sidechainTapPre",
+                            "sidechainGain",
+                            "sidechainMix",
                             "params",
                         ],
                     ) && compatible_params(old, next, DeviceKind::Audio)
@@ -203,7 +219,7 @@ impl RoutingEdit {
                 if crate::devices_editor::instrument_control_kind(next) != Some(kind) {
                     return false;
                 }
-                let same_source = if kind == 1 {
+                let same_source = if matches!(kind, 1 | 10) {
                     same_except(old, next, &["state", "sampler"])
                         && same_except(&old["sampler"], &next["sampler"], &["params"])
                 } else {
@@ -249,7 +265,10 @@ impl RoutingEdit {
                     Some(1) => old["audio"].is_null(),
                     _ => false,
                 };
-                if resized.is_some() || !playable_kind || !same_except(old, next, &["lengthBeats"])
+                let note_edit = track_kind == Some(1) && same_except(old, next, &["notes"]);
+                if resized.is_some()
+                    || !playable_kind
+                    || !(note_edit || same_except(old, next, &["lengthBeats"]))
                 {
                     return false;
                 }
@@ -457,27 +476,72 @@ mod tests {
     }
 
     #[test]
-    fn sampler_control_edits_require_an_unchanged_source_and_playback_geometry() {
-        let document=ProjectDocument::new().with_manifest(serde_json::json!({
-            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":1,"sampler":{"sample":"tone.wav"}}}]
-        })).unwrap();
-        let mut session = ProjectSession::new(document);
+    fn sampler_control_edits_require_an_unchanged_source_and_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: (0..8192)
+                .map(|i| [(i % 53 - 26) as f32 / 128.; 2])
+                .collect(),
+        };
+        for file in ["tone.wav", "other.wav"] {
+            audio.write_pcm16(&root.join(file)).unwrap();
+        }
+        let manifest = serde_json::json!({"formatVersion":39,"tracks":[{
+            "type":1,"instrument":{"kind":1,"sampler":{"sample":"tone.wav"}},
+            "midiClips":[{"startBeat":0,"lengthBeats":0.25,"notes":[
+                {"pitch":60,"start":0,"length":0.25,"velocity":1.0}
+            ]}]
+        }]});
+        std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
         let device = session
             .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
             .unwrap();
-        let before = RoutingEdit::before(&session);
-        for index in [15, 4] {
+        let mut playing = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let mut pcm = [[0.; 2]; 2048];
+        playing.process(&mut pcm);
+        assert!(pcm.iter().any(|x| x[0].abs() > 0.01));
+        for (index, value, audible) in [(15, 0.2, true), (4, 0.2, true), (4, 0.75, false)] {
+            let before = RoutingEdit::before(&session);
             session
                 .apply(
                     session.stamp(),
                     &[Command::SetDeviceParameter {
                         device,
                         index,
-                        value: 0.2,
+                        value,
                     }],
                 )
                 .unwrap();
-            assert_eq!(before.instrument_controls(&session), index == 15);
+            assert!(before.instrument_controls(&session));
+            let mut next = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+            assert!(next.continue_routing_from(&mut playing));
+            next.continue_session_wires(&mut playing, true);
+            next.process(&mut pcm[..256]);
+            if audible {
+                assert!(pcm[..256].iter().any(|x| x[0].abs() > 0.01));
+            } else {
+                assert!(pcm[1..256].iter().all(|frame| *frame == [0.; 2]));
+            }
+            playing = next;
+        }
+        let mut program = ndms_instruments::SamplerProgram::default();
+        program.set_cuts(vec![1024]);
+        for change in [
+            Command::SetSamplerSample {
+                device,
+                sample: "other.wav".into(),
+            },
+            Command::SetSamplerProgram { device, program },
+        ] {
+            let before = RoutingEdit::before(&session);
+            session.apply(session.stamp(), &[change]).unwrap();
+            assert!(!before.instrument_controls(&session));
+            let changed = RoutingEdit::before(&session);
+            session.undo(session.stamp()).unwrap();
+            assert!(!changed.instrument_controls(&session));
         }
     }
 
@@ -734,5 +798,72 @@ mod tests {
             )
             .unwrap();
         assert!(!before.matches(&session));
+    }
+}
+
+#[test]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+fn controller_assignment_undo_redo_keep_the_live_renderer() {
+    use crate::{Action, Desktop};
+    use ndms_session::{Command, ControllerOverride, ControllerTarget};
+    use std::time::{Duration, Instant};
+    let ctx = eframe::egui::Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39, "tracks": [{"type": 0, "name": "Input"}]
+            }))
+            .unwrap(),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let tempo = session.playback_tempo().unwrap();
+    app.playback
+        .prepare_test_output(&ctx, session, Some(0.0))
+        .unwrap();
+    let tick = |app: &mut Desktop| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        app.playback.tick(
+            &ctx,
+            session,
+            &tempo,
+            128.0,
+            super::RecordingActivity::default(),
+            |_| {},
+        );
+        assert!(app.playback.error.is_none(), "{:?}", app.playback.error);
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !app
+        .playback
+        .snapshot
+        .is_some_and(|snap| snap.playing && snap.position > 0)
+    {
+        assert!(Instant::now() < deadline);
+        tick(&mut app);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let change = Command::SetControllerOverride {
+        target: ControllerTarget::Gain(track),
+        change: ControllerOverride::Unbind,
+    };
+    for (action, expected) in [
+        (Action::ControllerCommands(vec![change]), 1),
+        (Action::Undo, 0),
+        (Action::Redo, 1),
+    ] {
+        app.dispatch(action, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.controller_overrides().len(), expected);
+        assert!(app.playback.pending.is_none());
+        assert_eq!(app.playback.graph_target, Some(super::stamp(session)));
+        tick(&mut app);
+        assert!(app.playback.playing);
     }
 }

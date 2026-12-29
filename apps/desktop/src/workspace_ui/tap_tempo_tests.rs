@@ -98,7 +98,7 @@ fn key(key: Key, pressed: bool, repeat: bool) -> Event {
 
 fn lit_dots(output: &FullOutput, tap: Rect) -> usize {
     output.shapes.iter().filter(|shape| {
-        matches!(&shape.shape, Shape::Circle(dot) if dot.fill == AMBER && tap.contains(dot.center))
+        matches!(&shape.shape, Shape::Circle(dot) if dot.fill == color(AMBER) && tap.contains(dot.center))
     }).count()
 }
 
@@ -816,6 +816,10 @@ fn f0120_session_transport_displays_scene_clock_and_pauses_on_the_followed_beat(
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let before_pause = ui.app.playback.beat;
+    let workspace = ui.app.workspace.as_ref().unwrap();
+    let export = ExportForm::open(workspace, &ui.app.playback);
+    assert_eq!(export.tail_beats, 7.0);
+    assert_eq!(ExportForm::new(workspace).tail_beats, 4.0);
     let output = ui.frame(0.0, vec![]);
     let tree = output.platform_output.accesskit_update.unwrap();
     for (label, expected) in [

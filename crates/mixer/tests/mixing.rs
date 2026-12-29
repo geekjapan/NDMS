@@ -180,6 +180,71 @@ fn muted_cued_group_keeps_child_feed_but_does_not_send_it_outside() {
 }
 
 #[test]
+fn return_solo_only_opens_senders_on_the_main_graph() {
+    let tracks = json!([
+        {"pan":-1,"sends":[0.5],"cue":true},
+        {"pan":-1,"sends":[0.5],"groupId":3},
+        {"pan":-1},
+        {"type":3,"groupId":5,"sends":[0.0]},
+        {"type":2,"returnIndex":0,"pan":-1,"solo":true},
+        {"type":3},
+        {"type":2,"returnIndex":1,"pan":-1},
+    ]);
+    let samples = [[0.25, 0.0], [0.125, 0.0], [0.5, 0.0]];
+    let check = |index: usize, field: &str, value: Value, expected: f32| {
+        let mut variant = tracks.clone();
+        variant[index][field] = value;
+        let (main, cue) = process(&mut mixer(variant), &samples);
+        assert_eq!(cue, samples[0]);
+        assert_eq!(main, [expected, 0.0], "track {index} {field}");
+    };
+    check(0, "mainOutput", Value::Null, 0.0);
+    check(1, "solo", json!(true), 0.1875);
+    check(5, "solo", json!(true), 0.1875);
+    check(0, "mainOutput", json!(-2), 0.5625);
+    check(2, "mainOutput", json!(-1), 0.5625);
+    check(3, "sends", json!([0.5]), 0.625);
+    check(6, "sends", json!([0.5]), 0.5625);
+}
+
+#[test]
+fn solo_gates_leaf_audio_but_keeps_unmuted_bus_processors_in_the_mix() {
+    for output in [Value::Null, json!(-2)] {
+        for (mute_group, mute_return, expected) in [
+            (false, false, 0.375),
+            (true, false, 0.25),
+            (false, true, 0.125),
+            (true, true, 0.0),
+        ] {
+            let mut mixer = mixer(json!([
+                {"solo":true,"mainOutput":output},
+                {"pan":-1},
+                {"type":3,"mute":mute_group,"devices":[{"sidechainSource":1}]},
+                {"type":2,"returnIndex":0,"pan":-1,"volume":2,"mute":mute_return,
+                 "devices":[{"sidechainSource":1}]},
+            ]));
+            let mut main = [[0.0; 2]];
+            mixer.process(
+                0,
+                &mut main,
+                None,
+                |track, _, frames| {
+                    if track == 1 {
+                        frames.fill([0.125, 0.0]);
+                    }
+                },
+                |node, _, frames, key| {
+                    if matches!(node, NodeId::Track(2 | 3)) {
+                        frames.copy_from_slice(key);
+                    }
+                },
+            );
+            assert_eq!(main[0], [expected, 0.0]);
+        }
+    }
+}
+
+#[test]
 fn explicit_solo_survives_routed_bus_without_its_own_source() {
     let mut mixer = mixer(json!([
         {"mainOutput":1,"solo":true,"mute":true},
@@ -258,6 +323,61 @@ fn compensation_is_sample_exact_across_partitions_and_reset() {
         mixer.reset();
         mixer.process(500, &mut main, None, |_, _, _| {}, |_, _, _, _| {});
         assert!(main.iter().all(|frame| *frame == [0.0; 2]));
+    }
+}
+
+#[test]
+fn ordinary_compensation_reaches_cue_and_pre_fader_send_before_the_return() {
+    for explicit in [false, true] {
+        let mut tracks = json!([
+            {"volume":0, "cue":true, "sends":[0.5], "sendPre":[true]},
+            {"mute":true},
+            {"type":2, "returnIndex":0, "pan":-1}
+        ]);
+        if explicit {
+            tracks[0]["mainOutput"] = json!(-2);
+        }
+        for block in [1, 7, 64] {
+            let mut mixer = Mixer::prepare(
+                &document(tracks.clone()),
+                &TempoMap::constant(120.0).unwrap(),
+                48_000,
+                block,
+                |id| usize::from(id == NodeId::Track(1)) * 16,
+            )
+            .unwrap();
+            let cue_at = if explicit { 0 } else { 16 };
+            let wet_at = cue_at + 16;
+            assert_eq!(mixer.main_latency(), 16);
+            assert_eq!(mixer.output_latency(), wet_at);
+            assert_eq!(mixer.cue_latency(), cue_at);
+            let mut main = [[0.0; 2]; 48];
+            let mut cue = [[0.0; 2]; 48];
+            let pulse = |track, start, frames: &mut [Frame]| {
+                if track == 0 && start == 0 {
+                    frames[0] = [0.5, 0.0];
+                }
+            };
+            mixer.process(0, &mut main, Some(&mut cue), pulse, |_, _, _, _| {});
+            let mut expected = [[0.0; 2]; 48];
+            expected[wet_at] = [0.25, 0.0];
+            assert_eq!(main, expected);
+            expected[wet_at] = [0.0; 2];
+            expected[cue_at] = [0.5, 0.0];
+            assert_eq!(cue, expected);
+
+            mixer.process(0, &mut main[..1], None, pulse, |_, _, _, _| {});
+            mixer.reset();
+            mixer.process(
+                500,
+                &mut main,
+                Some(&mut cue),
+                |_, _, _| {},
+                |_, _, _, _| {},
+            );
+            assert_eq!(main, [[0.0; 2]; 48]);
+            assert_eq!(cue, [[0.0; 2]; 48]);
+        }
     }
 }
 
@@ -798,4 +918,62 @@ fn a_self_key_is_delayed_for_the_whole_callback() {
         );
     }
     assert!(output.iter().all(|&frame| frame != [0.; 2]));
+}
+
+#[test]
+fn insert_waves_resolve_current_keys_before_reducing_routes_and_feedback() {
+    let doc = document(json!([
+        {"devices":[{"sidechainSource":3}],"cue":true,"sends":[0.2],"sendPre":[true]},
+        {"devices":[{"sidechainSource":0}],"mainOutput":4},
+        {"devices":[{"sidechainSource":3}],"groupId":4,"pan":0.1},
+        {"devices":[{}],"volume":0.8},
+        {"type":3,"devices":[{"sidechainSource":5}]},
+        {"type":2,"returnIndex":0,"devices":[{"sidechainSource":4}]},
+        {"devices":[{}],"sends":[0.2]}
+    ]));
+    let render = |parallel| {
+        let tempo = TempoMap::constant(120.0).unwrap();
+        let mut mixer = Mixer::prepare_inserts(&doc, &tempo, 48_000, 7, |_| 0).unwrap();
+        if parallel {
+            assert!(mixer.prepare_insert_waves(|_| true) >= 2);
+        }
+        let mut widths = vec![];
+        let mut pcm = vec![];
+        let mut taps = vec![];
+        for start in [0, 19, 38] {
+            let mut main = [[0.0; 2]; 19];
+            let mut cue = main;
+            mixer.begin_callback(main.len());
+            mixer.process_insert_waves(
+                start,
+                &mut main,
+                (Some(&mut cue), None),
+                (&mut (), |_, track, start, frames, _, _| {
+                    frames.fill([0.01 * (track + 1) as f32, -(start as f32 + 1.0) * 0.001]);
+                }),
+                |_, _, mut batch| {
+                    widths.push(batch.len());
+                    // Execute in reverse order to expose any dependency within a wave.
+                    for index in (0..batch.len()).rev() {
+                        let (_, frames, key, _) = batch.get(index);
+                        for (out, detector) in frames.iter_mut().zip(key.frames) {
+                            for channel in 0..2 {
+                                out[channel] = out[channel] * 0.7 + detector[channel] * 0.3;
+                            }
+                        }
+                    }
+                },
+                (
+                    |_, _, _| {},
+                    |id, start, frames| taps.push((id, start, frames.to_vec())),
+                    |_, _| {},
+                ),
+            );
+            pcm.extend(main.into_iter().chain(cue).flatten().map(f32::to_bits));
+        }
+        assert_eq!(widths.iter().any(|&width| width > 1), parallel);
+        assert!(pcm.iter().any(|&bits| bits != 0));
+        (pcm, taps)
+    };
+    assert_eq!(render(true), render(false));
 }

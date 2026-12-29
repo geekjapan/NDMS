@@ -1,0 +1,60 @@
+{
+  "texts": {
+    "Apache-2.0": {
+      "file": "emilk/egui/44cdd653e2317d300fb8a6c9c36b03f23991e803/LICENSE-APACHE",
+      "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+    },
+    "CC0-1.0": {
+      "file": "declared/LICENSE-CC0-1.0.txt",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+    },
+    "MIT": {
+      "file": "declared/LICENSE-MIT.txt",
+      "sha256": "20e6365da69b39753bc80c9b1f6ce0aa67bcdc9fa4f16239f767a2d0da421538"
+    }
+  },
+  "packages": {
+    "block": {
+      "version": "0.1.6",
+      "checksum": "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a",
+      "license": "MIT",
+      "text": "MIT"
+    },
+    "gpu-alloc": {
+      "version": "0.6.2",
+      "checksum": "45cf04b2726f02df5508c6de726acdc90cdf97ac771a9a0ffd8ba10a6e696bf9",
+      "license": "MIT OR Apache-2.0",
+      "text": "Apache-2.0"
+    },
+    "gpu-alloc-types": {
+      "version": "0.3.1",
+      "checksum": "b2bbed164dd10ed526c2e4fe3e721ca4a71c61730e5aafac6844b417b3227058",
+      "license": "MIT OR Apache-2.0",
+      "text": "Apache-2.0"
+    },
+    "gpu-descriptor": {
+      "version": "0.3.2",
+      "checksum": "b89c83349105e3732062a895becfc71a8f921bb71ecbbdd8ff99263e3b53a0ca",
+      "license": "MIT OR Apache-2.0",
+      "text": "Apache-2.0"
+    },
+    "gpu-descriptor-types": {
+      "version": "0.2.0",
+      "checksum": "fdf242682df893b86f33a73828fb09ca4b2d3bb6cc95249707fc684d27484b91",
+      "license": "MIT OR Apache-2.0",
+      "text": "Apache-2.0"
+    },
+    "hexf-parse": {
+      "version": "0.2.1",
+      "checksum": "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df",
+      "license": "CC0-1.0",
+      "text": "CC0-1.0"
+    },
+    "malloc_buf": {
+      "version": "0.0.6",
+      "checksum": "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb",
+      "license": "MIT",
+      "text": "MIT"
+    }
+  }
+}

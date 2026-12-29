@@ -2,12 +2,99 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // SamplerSlicePanel.cs and SamplerSliceGrid.cs at ea4778c2.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 use eframe::egui::{self, ComboBox, DragValue, Ui};
-use ndms_session::Stamp;
+use ndms_project::ProjectDocument;
+use ndms_session::{ProjectSession, Stamp};
 
 use super::{Bounds, Sample, SamplerPlayback, SamplerProgram, choose, generate_cuts, source};
+
+#[derive(Default)]
+pub(super) struct Window {
+    previous: Option<(egui::Id, Stamp, Bounds, SamplerProgram)>,
+    documents: Vec<(Weak<ProjectDocument>, bool)>,
+    reslice_on_enable: bool,
+    analyzed: Option<Bounds>,
+    pub(super) draft: Option<Bounds>,
+}
+
+impl Window {
+    fn needs_reslice(
+        &mut self,
+        owner: egui::Id,
+        session: &ProjectSession,
+        bounds: Bounds,
+        program: &SamplerProgram,
+    ) -> bool {
+        let stamp = session.stamp();
+        let analyzed = self.analyzed.take();
+        if let Some((id, at, ..)) = &self.previous
+            && *id == owner
+            && *at == stamp
+        {
+            return false;
+        }
+        self.draft = None;
+        let previous = self
+            .previous
+            .replace((owner, stamp, bounds, program.clone()));
+        if previous.as_ref().is_some_and(|(id, ..)| *id != owner) {
+            self.documents.clear();
+        }
+        let current = session.document_identity();
+        self.documents.retain(|(doc, _)| doc.strong_count() > 0);
+        if let Some((_, reslice)) = self.documents.iter().find(|(doc, _)| doc.ptr_eq(&current)) {
+            self.reslice_on_enable = *reslice;
+            return false;
+        }
+        let unchanged = previous
+            .filter(|(id, _, _, saved)| *id == owner && saved == program && !session.can_redo());
+        let trimmed = unchanged
+            .as_ref()
+            .is_some_and(|(_, _, old, _)| old.0[..2] != bounds.0[..2]);
+        self.reslice_on_enable =
+            !program.sliced && unchanged.is_some() && (trimmed || self.reslice_on_enable);
+        self.documents.push((current, self.reslice_on_enable));
+        program.sliced && trimmed && analyzed != Some(bounds)
+    }
+
+    pub(super) fn range_fields(
+        &mut self,
+        ui: &mut Ui,
+        mut bounds: Bounds,
+        frames: usize,
+    ) -> Bounds {
+        let drag = self.draft.take();
+        ui.collapsing("Range (frames)", |ui| {
+            for (marker, &(label, _)) in super::MARKERS.iter().enumerate() {
+                let mut frame = drag.unwrap_or(bounds).0[marker];
+                let edit = adjust(
+                    ui,
+                    label,
+                    DragValue::new(&mut frame)
+                        .range(bounds.limits(marker, frames))
+                        .clamp_existing_to_range(false),
+                );
+                if edit.dragged() {
+                    if edit.drag_started() || drag.is_some() {
+                        self.draft = Some(bounds.at(marker, frame, frames));
+                    }
+                } else if edit.drag_stopped() {
+                    if let Some(value) = drag {
+                        bounds = value;
+                    }
+                } else if edit.changed() {
+                    bounds = bounds.at(marker, frame, frames);
+                }
+            }
+        });
+        if self.draft != drag {
+            ui.ctx().request_repaint();
+        }
+        bounds
+    }
+}
 
 enum Request {
     Cuts(u8),
@@ -26,10 +113,6 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn matches(&self, ui: &Ui, stamp: Stamp) -> bool {
-        self.stamp == stamp && self.owner == ui.id()
-    }
-
     fn start(
         ui: &Ui,
         stamp: Stamp,
@@ -80,7 +163,6 @@ struct Settings {
     division: usize,
     sensitivity: u8,
     bpm_drag: Option<(Stamp, f64)>,
-    reslice_on_enable: bool,
     message: &'static str,
 }
 
@@ -98,6 +180,32 @@ fn committed(response: &egui::Response) -> bool {
 }
 
 impl Settings {
+    fn start(
+        &mut self,
+        ui: &Ui,
+        stamp: Stamp,
+        sample: &mut Sample,
+        bounds: Bounds,
+        request: Request,
+    ) {
+        match Pending::start(ui, stamp, sample, bounds, request) {
+            Ok(job) => {
+                sample.pending = Some(job);
+                self.message = "";
+            }
+            Err(_) => self.message = "Could not start analysis",
+        }
+    }
+
+    fn load(ui: &Ui, program: &SamplerProgram) -> Self {
+        ui.data(|data| data.get_temp(ui.id().with("slice-tools")))
+            .unwrap_or_else(|| Self::new(program))
+    }
+
+    fn store(self, ui: &Ui) {
+        ui.data_mut(|data| data.insert_temp(ui.id().with("slice-tools"), self));
+    }
+
     fn new(program: &SamplerProgram) -> Self {
         let manual = program.sliced
             && !program.cuts().is_empty()
@@ -112,7 +220,6 @@ impl Settings {
             division: 16,
             sensitivity: 55,
             bpm_drag: None,
-            reslice_on_enable: false,
             message: "",
         }
     }
@@ -222,6 +329,76 @@ impl Settings {
     }
 }
 
+pub(super) fn preview_grid(
+    ui: &Ui,
+    sample: &Sample,
+    program: &SamplerProgram,
+    bounds: Bounds,
+) -> Option<SamplerProgram> {
+    let mut settings = Settings::load(ui, program);
+    if !matches!(settings.method, Method::Regions | Method::Beats) {
+        return None;
+    }
+    let mut preview = program.clone();
+    settings.generate(&mut preview, sample, bounds);
+    Some(preview)
+}
+
+pub(super) fn update(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    sample: &mut Sample,
+    program: &mut SamplerProgram,
+    mut bounds: Bounds,
+) -> Bounds {
+    let stamp = session.stamp();
+    if sample
+        .window
+        .needs_reslice(ui.id(), session, bounds, program)
+    {
+        sample.pending = None;
+        let mut settings = Settings::load(ui, program);
+        if let Some(request) = settings.generate(program, sample, bounds) {
+            settings.start(ui, stamp, sample, bounds, request);
+            ui.disable();
+        }
+        settings.store(ui);
+        return bounds;
+    }
+    let Some(job) = sample
+        .pending
+        .take()
+        .filter(|job| job.stamp == stamp && job.owner == ui.id())
+    else {
+        return bounds;
+    };
+    ui.disable();
+    let mut settings = Settings::load(ui, program);
+    match job.result.try_recv() {
+        Ok(Analysis::Cuts(window, cuts)) => {
+            program.sliced = true;
+            sample.window.analyzed = Some(window);
+            bounds = window;
+            generate_cuts(program, bounds, cuts);
+        }
+        Ok(Analysis::Tempo(Some(bpm))) => {
+            program.source_bpm = bpm;
+            if program.sliced && settings.method == Method::Beats {
+                settings.generate(program, sample, bounds);
+            }
+        }
+        Ok(Analysis::Tempo(None)) => settings.message = "Tempo not found",
+        Err(mpsc::TryRecvError::Empty) => {
+            sample.pending = Some(job);
+            return bounds;
+        }
+        Err(mpsc::TryRecvError::Disconnected) => settings.message = "Analysis stopped",
+    }
+    settings.store(ui);
+    ui.ctx().request_repaint();
+    bounds
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     stamp: Stamp,
@@ -231,27 +408,8 @@ pub(super) fn show(
     mut bounds: Bounds,
 ) -> Bounds {
     let range_changed = bounds.0[..2] != original.0[..2];
-    let id = ui.id().with("slice-tools");
-    let mut settings = ui
-        .data(|data| data.get_temp::<Settings>(id))
-        .unwrap_or_else(|| Settings::new(program));
+    let mut settings = Settings::load(ui, program);
     let old_bpm = program.source_bpm;
-    if let Some(job) = sample.pending.take() {
-        match job.result.try_recv() {
-            Ok(Analysis::Cuts(window, cuts)) => {
-                program.sliced = true;
-                bounds = window;
-                generate_cuts(program, bounds, cuts);
-            }
-            Ok(Analysis::Tempo(Some(bpm))) => program.source_bpm = bpm,
-            Ok(Analysis::Tempo(None)) => settings.message = "Tempo not found",
-            Err(mpsc::TryRecvError::Empty) => sample.pending = Some(job),
-            Err(mpsc::TryRecvError::Disconnected) => settings.message = "Analysis stopped",
-        }
-        if sample.pending.is_none() {
-            ui.ctx().request_repaint();
-        }
-    }
     let mut playback = program.playback as usize;
     if choose(
         ui,
@@ -321,25 +479,18 @@ pub(super) fn show(
     let was_sliced = program.sliced;
     let toggled = ui.checkbox(&mut program.sliced, "Slice").changed();
     if program.sliced {
-        let enabled = toggled && (program.cuts().is_empty() || settings.reslice_on_enable);
-        settings.reslice_on_enable = false;
+        let enabled = toggled && (program.cuts().is_empty() || sample.window.reslice_on_enable);
         let selected = settings.method_controls(ui, program);
         if selected || enabled || range_changed || bpm_changed && settings.method == Method::Beats {
             request = settings.generate(program, sample, bounds);
         }
-    } else if range_changed {
-        settings.reslice_on_enable = true;
     }
     if let Some(request) = request {
-        match Pending::start(ui, stamp, sample, bounds, request) {
-            Ok(job) => {
-                // Publish trim, Slice enable and generated cuts in one undo step.
-                program.sliced = was_sliced;
-                bounds = original;
-                sample.pending = Some(job);
-                settings.message = "";
-            }
-            Err(_) => settings.message = "Could not start analysis",
+        settings.start(ui, stamp, sample, bounds, request);
+        if sample.pending.is_some() {
+            // Publish trim, Slice enable and generated cuts in one undo step.
+            program.sliced = was_sliced;
+            bounds = original;
         }
     }
     if sample.pending.is_some() {
@@ -347,6 +498,6 @@ pub(super) fn show(
     } else if !settings.message.is_empty() {
         ui.small(settings.message);
     }
-    ui.data_mut(|data| data.insert_temp(id, settings));
+    settings.store(ui);
     bounds
 }

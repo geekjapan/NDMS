@@ -114,15 +114,7 @@ impl ControllerAction {
         let token = |key: &str| {
             args[key]
                 .as_str()
-                .filter(|value| {
-                    !value.is_empty()
-                        && value.len() <= 80
-                        && !value.starts_with('.')
-                        && value.bytes().all(|b| {
-                            b.is_ascii_alphanumeric()
-                                || matches!(b, b' ' | b'-' | b'_' | b':' | b'.')
-                        })
-                })
+                .filter(|value| valid_identifier(key, value))
                 .map(str::to_owned)
                 .ok_or("Invalid controller identifier")
         };
@@ -187,6 +179,26 @@ impl ControllerAction {
     }
 }
 
+fn valid_identifier(key: &str, value: &str) -> bool {
+    let test_port = match key {
+        "portName" => Some(value),
+        "uid" | "portUid" => value.strip_prefix("test:"),
+        _ => None,
+    };
+    let token = test_port.unwrap_or(value);
+    if token.is_empty() || token.len() > 80 || token.starts_with('.') {
+        return false;
+    }
+    let label = test_port
+        .and_then(|port| port.strip_suffix(" MCU/HUI"))
+        .unwrap_or(token);
+    label.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || b" -_:.".contains(&byte)
+            || test_port.is_some() && b"()".contains(&byte)
+    })
+}
+
 fn parse_packets(bytes: &str) -> Result<Vec<[u8; 3]>, String> {
     if bytes.len() > 1024 || !bytes.is_ascii() {
         return Err("Controller hex input is too long or contains non-ASCII text".into());
@@ -202,13 +214,16 @@ fn parse_packets(bytes: &str) -> Result<Vec<[u8; 3]>, String> {
             let mut byte = || u8::from_str_radix(std::str::from_utf8(pairs.next()?).ok()?, 16).ok();
             let message = [byte()?, byte()?, byte()?];
             (chunk.len() == 6
-                && matches!(message[0] & 0xF0, 0x80 | 0x90 | 0xB0)
+                && matches!(message[0] & 0xF0, 0x80 | 0x90 | 0xB0 | 0xE0)
                 && message[1] < 128
                 && message[2] < 128
                 && (message[0] & 0xF0 != 0xB0 || message[1] < 120))
                 .then_some(message)
         };
-        data.push(packet().ok_or("Use complete MIDI note or CC messages in hex, e.g. B0 07 7F")?);
+        data.push(
+            packet()
+                .ok_or("Use complete MIDI note, CC or pitch bend messages in hex, e.g. B0 07 7F")?,
+        );
     }
     Ok(data)
 }

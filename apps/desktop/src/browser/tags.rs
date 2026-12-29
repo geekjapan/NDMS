@@ -39,7 +39,7 @@ struct Stored {
     tag_definitions: BTreeMap<String, Tag>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(from = "Stored")]
 pub(super) struct Library {
     tags: BTreeMap<String, BTreeSet<String>>,
@@ -191,7 +191,7 @@ impl Library {
     }
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) enum Filter {
     #[default]
     All,

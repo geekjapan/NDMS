@@ -16,6 +16,13 @@ pub(crate) enum Side {
 pub(crate) struct Preferences {
     pub(super) midi: Panel,
     pub(crate) track_mode: bool,
+    pub(super) articulation_colours: bool,
+    pub(super) hear: bool,
+    pub(super) wheel_quarters: u8,
+    pub(super) expand_notes: bool,
+    pub(super) quantize_step: usize,
+    pub(super) quantize_triplet: bool,
+    pub(super) quantize_strength: u8,
     pub(super) audio: Panel,
 }
 
@@ -24,6 +31,13 @@ impl Default for Preferences {
         Self {
             midi: Panel::new(Section::Notes),
             track_mode: false,
+            articulation_colours: false,
+            hear: true,
+            wheel_quarters: 4,
+            expand_notes: false,
+            quantize_step: 1,
+            quantize_triplet: false,
+            quantize_strength: 80,
             audio: Panel::new(Section::Clip),
         }
     }
@@ -33,6 +47,8 @@ impl Default for Preferences {
 pub(super) struct Panel {
     pub(super) shown: bool,
     pub(super) picked: Section,
+    #[serde(skip)]
+    passing: Option<Section>,
 }
 
 impl Panel {
@@ -40,7 +56,28 @@ impl Panel {
         Self {
             shown: true,
             picked,
+            passing: None,
         }
+    }
+
+    pub(super) fn pick(&mut self, section: Section) {
+        if section.envelope() || section == Section::Adsr {
+            self.passing = Some(section);
+        } else {
+            self.passing = None;
+            self.picked = section;
+        }
+    }
+
+    pub(super) fn adsr_selected(self) -> bool {
+        self.shown && self.passing.unwrap_or(self.picked) == Section::Adsr
+    }
+
+    pub(super) fn lead(&mut self, section: Option<Section>) {
+        if self.picked == Section::Adsr {
+            self.picked = Section::Clip;
+        }
+        self.passing = section;
     }
 }
 
@@ -63,6 +100,24 @@ pub(super) enum Section {
 }
 
 impl Section {
+    fn envelope(self) -> bool {
+        matches!(
+            self,
+            Self::EnvelopePoints
+                | Self::EnvelopeTransform
+                | Self::EnvelopeShapes
+                | Self::EnvelopeCleanUp
+        )
+    }
+
+    pub(super) fn heading(self, ui: &mut Ui, detail: &str) {
+        ui.horizontal(|ui| {
+            ui.strong(self.name());
+            ui.add(egui::Label::new(super::secondary(detail)).truncate())
+                .on_hover_text(detail);
+        });
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Clip => "Clip",
@@ -174,7 +229,7 @@ pub(super) fn show(
     let ui = &mut panel_ui;
     let mut picked = sections
         .iter()
-        .position(|(section, _)| *section == panel.picked)
+        .position(|(section, _)| *section == panel.passing.unwrap_or(panel.picked))
         .unwrap_or_else(|| {
             sections
                 .iter()
@@ -218,7 +273,7 @@ pub(super) fn show(
             });
             if response.clicked() {
                 picked = index;
-                panel.picked = section;
+                panel.pick(section);
             }
         }
     };
@@ -263,7 +318,9 @@ pub(super) fn show(
     }
     for (index, &(section, _)) in sections.iter().enumerate().take(last + 1).skip(first) {
         contents_ui.push_id(section.name(), |ui| {
-            ui.strong(section.name());
+            if !section.envelope() || section == Section::EnvelopeTransform {
+                ui.strong(section.name());
+            }
             body(ui, section, index == picked);
         });
     }

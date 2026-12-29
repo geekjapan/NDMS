@@ -6,9 +6,13 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, auto_shift, beat_repeat, color, compressor, crush, delay, eq3, levels,
+    modulation, orbit, reverb, utility, valve, vintage,
 };
-use crate::devices_editor::{Card, is_plugin, kind, parameters::cv_control};
+use crate::devices_editor::{
+    Card, is_plugin, kind,
+    parameters::{cv_control, focus::Scope},
+};
 use crate::{control_automation, mixer};
 
 type Draw = fn(&mut Ui, &mut Panel<'_>, &Controls);
@@ -23,7 +27,14 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         7 => auto_filter::small,
         8 => vintage::small,
         9 => orbit::small,
+        10 => auto_shift::small,
         11 => beat_repeat::small,
+        14 => levels::small_ceiling,
+        18 => levels::small_level,
+        12 => crush::small,
+        27 => color::small,
+        23..=25 => modulation::small,
+        16 => eq3::small,
         _ => return None,
     })
 }
@@ -32,8 +43,8 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
     if card.stage != ndms_session::DeviceKind::Audio || is_plugin(card) {
         return None;
     }
-    let kind = u32::try_from(kind(card)?).ok()?;
-    layout(kind)?;
+    let kind = kind(card).filter(|&kind| super::supports_compact(kind))?;
+    let kind = u32::try_from(kind).ok()?;
     let info = ndms_effects::builtin_parameters(kind)?;
     let index = info.iter().position(|parameter| {
         parameter.name == "View" && parameter.flags & ndms_effects::ParameterInfo::EDITOR_VIEW != 0
@@ -45,8 +56,28 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
     Some((index, value.round_ties_even() == 1.0))
 }
 
+impl Panel<'_> {
+    pub(super) fn sections(
+        &mut self,
+        ui: &mut Ui,
+        center: impl FnOnce(&mut Ui, &mut Self),
+        right: impl FnOnce(&mut Ui, &mut Self),
+    ) {
+        if ui.available_width() >= 560.0 {
+            ui.columns(2, |columns| {
+                center(&mut columns[0], self);
+                right(&mut columns[1], self);
+            });
+        } else {
+            center(ui, self);
+            ui.separator();
+            right(ui, self);
+        }
+    }
+}
+
 pub(super) struct Controls {
-    track: Option<TrackId>,
+    pub(super) track: Option<TrackId>,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +174,8 @@ impl Controls {
         let original = scale.display(panel.value(index));
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
         cell(ui, |ui| {
+            let scope = Scope::new(ui, panel.card.id, panel.stamp);
+            let nav = scope.before_number(ui, ui.id().with(("compact-number", index)));
             ui.push_id((index, panel.stamp.revision), |ui| {
                 if matches!(scale, Scale::ChamberDry) {
                     ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
@@ -171,24 +204,43 @@ impl Controls {
                 cv_control(ui, &text, index);
                 self.automation(ui, panel, index, &response, Some(response.id));
                 if let Some((value, released)) = touch {
+                    let value = scale.raw(display(value));
+                    if !released {
+                        panel.preview(index, value);
+                    }
                     crate::record::parameters::touch(
                         ui.ctx(),
                         panel.stamp,
                         Command::SetDeviceParameter {
                             device: panel.card.id,
                             index,
-                            value: scale.raw(display(value)),
+                            value,
                         },
                         released,
                     );
                 }
+                let before = panel.commands.len();
                 if let Some(value) = commit {
                     panel.set(index, scale.raw(display(value)));
                 }
+                scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
+                    ui.style()
+                        .number_formatter
+                        .format(original, decimals..=decimals)
+                });
                 response
             })
             .inner
         })
+    }
+
+    pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+        let on = panel.value(index) >= 0.5;
+        let response = ui.selectable_label(on, label);
+        self.automation(ui, panel, index, &response, None);
+        if response.clicked() {
+            panel.set(index, f64::from(!on));
+        }
     }
 
     pub(super) fn segments(

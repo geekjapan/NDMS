@@ -176,14 +176,7 @@ impl Approvals {
         let document = preview.document();
         let value = row.get(document.manifest());
         let stored = bundle::read(document, value)?;
-        let successor = Review::from_bundle(
-            session.stamp().generation,
-            document,
-            target,
-            value,
-            stored,
-            expected,
-        );
+        let successor = Review::from_bundle(session, document, target, value, stored, expected);
         successor.key()?;
         if outgoing
             .as_ref()

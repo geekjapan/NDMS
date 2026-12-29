@@ -235,6 +235,7 @@ pub(super) fn compact_gain(
     stamp: Stamp,
     gain: f64,
     reading: Option<MixerLevel>,
+    height: f32,
     playing: bool,
     session: &ProjectSession,
     input: &mut MixerInput,
@@ -246,7 +247,7 @@ pub(super) fn compact_gain(
     let start = preview.map_or(gain, |drag| drag.start);
     let mut value = preview.map_or(gain, |drag| drag.value);
     let (area, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     let mut response =
         project_focus(ui, response).on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let alt = ui.input(|input| input.modifiers.alt) && response.interact_pointer_pos().is_some();

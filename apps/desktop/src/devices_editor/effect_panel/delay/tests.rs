@@ -218,6 +218,89 @@ fn render_graph(
     )
 }
 
+fn sounding_effect(kind: u32) -> (Effect, EffectObserver) {
+    let mut effect =
+        Effect::prepare(&serde_json::json!({"builtinKind":kind}), 16_000, 128).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let mut frames = vec![[0.0; 2]; 2496];
+    for (i, frame) in frames[..480].iter_mut().enumerate() {
+        let sample = 0.8 * (i as f32 * std::f32::consts::TAU / 20.0).cos();
+        *frame = [sample; 2];
+    }
+    for (i, block) in frames.chunks_mut(128).enumerate() {
+        effect.process(
+            block,
+            ProcessContext {
+                start_frame: (128 * i) as u64,
+                bpm: 240.0,
+                beat: 0.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+    }
+    (effect, observer)
+}
+
+#[test]
+fn bypass_scrolls_the_last_echo_history_until_the_resumed_card_has_a_new_hit() {
+    for (kind, label) in [(2, "8 kHz · Your tail"), (3, "Your echoes")] {
+        let ctx = test_context();
+        let mut song = session(kind);
+        let original = song.document().manifest().clone();
+        let device = song
+            .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        let draw = |song: &ProjectSession, live: Option<&EffectObserver>| {
+            render_graph(&ctx, song, live, None, 280.0, vec![])
+        };
+        let (effect, observer) = sounding_effect(kind);
+        text_position(&draw(&song, Some(&observer)).shapes, label);
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
+        drop((effect, observer));
+        let bypass = draw(&song, None);
+        text_position(&bypass.shapes, label);
+        text_position(&bypass.shapes, "Wet −∞ dB");
+
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &original);
+        let mut next = Effect::prepare(&original["tracks"][0]["devices"][0], 16_000, 128).unwrap();
+        let fresh = next.enable_observation().unwrap();
+        text_position(&draw(&song, Some(&fresh)).shapes, label);
+        // The fresh hit precedes its echoes. It must replace the previous trace.
+        let mut pulse = [[0.0; 2]; 64];
+        pulse[0] = [1.0; 2];
+        next.process(
+            &mut pulse,
+            ProcessContext {
+                start_frame: 0,
+                bpm: 240.0,
+                beat: 0.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+        assert!(find_text_position(&draw(&song, Some(&fresh)).shapes, label).is_none());
+
+        song.redo(song.stamp()).unwrap();
+        let reopened = super::super::tests::reopen(&song);
+        assert_eq!(
+            reopened.document().manifest()["tracks"][0]["devices"][0]["bypassed"],
+            true
+        );
+        assert!(find_text_position(&draw(&reopened, None).shapes, label).is_none());
+    }
+}
+
 #[test]
 fn synthetic_audio_reaches_both_graphs_and_partial_scopes_leave_them_editable() {
     for (kind, tab, history, spectrum) in [
@@ -225,27 +308,7 @@ fn synthetic_audio_reaches_both_graphs_and_partial_scopes_leave_them_editable() 
         (3, "Filter", "Your echoes", "Echo spectrum"),
     ] {
         let ctx = test_context();
-        let mut effect =
-            Effect::prepare(&serde_json::json!({"builtinKind":kind}), 16_000, 128).unwrap();
-        let observer = effect.enable_observation().unwrap();
-        let mut frames = vec![[0.0; 2]; 2496];
-        for (i, frame) in frames[..480].iter_mut().enumerate() {
-            let sample = 0.8 * (i as f32 * std::f32::consts::TAU / 20.0).cos();
-            *frame = [sample; 2];
-        }
-        for (i, block) in frames.chunks_mut(128).enumerate() {
-            effect.process(
-                block,
-                ProcessContext {
-                    start_frame: (128 * i) as u64,
-                    bpm: 240.0,
-                    beat: 0.0,
-                    playing: true,
-                    beats_per_bar: 4.0,
-                    sidechain: None,
-                },
-            );
-        }
+        let (_effect, observer) = sounding_effect(kind);
         let song = session(kind);
         let time_view = render_graph(&ctx, &song, Some(&observer), None, 280.0, vec![]);
         text_position(&time_view.shapes, history);
@@ -310,4 +373,238 @@ fn repeat_train_alternates_and_the_cut_band_matches_first_order_corner_gain() {
     assert!((response(200.0, (0.5, 200.0), (1.0, 20_000.0)) + 3.0103).abs() < 1e-4);
     assert!((response(2_000.0, (0.0, 20.0), (0.5, 2_000.0)) + 3.0103).abs() < 1e-4);
     assert_eq!(response(400.0, (0.0, 20.0), (1.0, 20_000.0)), 0.0);
+}
+
+#[test]
+fn taps_average_free_times_in_one_edit_and_preserve_a_linked_right_time() {
+    use super::super::tests::reopen;
+    let ctx = test_context();
+    let mut song = session(3);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let set = |index, value| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    };
+    song.apply_manual(song.stamp(), &[set(10, 0.), set(12, 1.)])
+        .unwrap();
+    let original = song.document().manifest().clone();
+    let tap = |song: &ProjectSession, ticks: usize| {
+        for _ in 1..ticks {
+            frame(&ctx, song, vec![]);
+        }
+        let output = frame(&ctx, song, vec![]).0;
+        let pos = text_position(&output.shapes, "Tap tempo");
+        let (_, edits) = frame(
+            &ctx,
+            song,
+            vec![Event::PointerMoved(pos), button(pos, true)],
+        );
+        assert!(frame(&ctx, song, vec![button(pos, false)]).1.is_empty());
+        edits
+    };
+    frame(&ctx, &song, vec![]);
+    assert!(tap(&song, 21).is_empty());
+    let first = tap(&song, 2);
+    song.apply_manual(song.stamp(), &first).unwrap();
+    let after = song.document().manifest().clone();
+    let raw = &after["tracks"][0]["devices"][0]["params"];
+    assert_eq!(raw[0], 0.);
+    for index in [1, 2] {
+        assert!((raw[index].as_f64().unwrap() - 0.2).abs() < 1e-6);
+    }
+    let next = tap(&song, 4);
+    song.apply_manual(song.stamp(), &next).unwrap();
+    let saved = reopen(&song);
+    let row = &saved.document().manifest()["tracks"][0]["devices"][0];
+    for index in [1, 2] {
+        assert!((row["params"][index].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    }
+    let mut delay = Effect::prepare(row, 16_000, 128).unwrap();
+    let mut signal = vec![[0.; 2]; 8192];
+    signal[0] = [0.8; 2];
+    for (i, block) in signal.chunks_mut(128).enumerate() {
+        delay.process(
+            block,
+            ProcessContext {
+                start_frame: (128 * i) as u64,
+                beat: 0.,
+                bpm: 90.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+    }
+    for channel in 0..2 {
+        let peak = signal
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a[channel].abs().total_cmp(&b[channel].abs()))
+            .unwrap();
+        assert!(peak.1[channel] > 0.7);
+        // The right diffuser is 36 + 61 samples, the shared compensation 32 + 54.
+        assert_eq!(peak.0, [8000, 8011][channel]);
+    }
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &after);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &original);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &after);
+    song.apply_manual(song.stamp(), &[set(5, 1.), set(2, 0.73)])
+        .unwrap();
+    assert!(tap(&song, 20).is_empty());
+    let linked = tap(&song, 3);
+    assert!(
+        matches!(&linked[..], [Command::SetDeviceParameter{index:1,value,..}] if (*value-0.25).abs()<1e-6),
+        "{linked:?}"
+    );
+}
+
+#[test]
+fn tap_series_restarts_outside_the_inclusive_80_to_2000_ms_window() {
+    let mut taps = super::TapSeries::default();
+    assert_eq!(taps.tap(79.), None);
+    assert_eq!(taps.tap(159.), Some(80.));
+    assert_eq!(taps.tap(2159.), Some(1040.));
+    assert_eq!(taps.tap(4160.), None);
+    assert_eq!(taps.tap(4480.), Some(320.));
+}
+
+#[test]
+fn delay_tabs_edit_stereo_and_loop_and_show_the_feedback_tail() {
+    let ctx = test_context();
+    let mut song = session(3);
+    let original = song.document().manifest().clone();
+    let press = |song: &mut ProjectSession, text: &str, expected: Option<(usize, f64)>| {
+        let output = frame(&ctx, song, vec![]).0;
+        let pos = text_position(&output.shapes, text);
+        let (_, commands) = frame(
+            &ctx,
+            song,
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ],
+        );
+        if let Some((index, value)) = expected {
+            assert!(
+                matches!(&commands[..], [Command::SetDeviceParameter {index:i, value:v,..}] if *i==index && *v==value),
+                "{text}: {commands:?}"
+            );
+            song.apply_manual(song.stamp(), &commands).unwrap();
+        } else {
+            assert!(commands.is_empty());
+        }
+    };
+    for (label, index, value) in [
+        ("Link", 5, 1.),
+        ("Ping", 8, 1.),
+        ("Fade", 19, 0.),
+        ("Wet only", 22, 1.),
+        ("Latency comp", 23, 0.),
+    ] {
+        press(&mut song, label, Some((index, value)));
+    }
+    press(&mut song, "Filter", None);
+    let filter = frame(&ctx, &song, vec![]).0;
+    text_position(&filter.shapes, "Repeats to −48 dB · 7");
+    text_position(&filter.shapes, "Ring time · 1.8 s");
+    press(&mut song, "Loop · Wow", None);
+    let wow = frame(&ctx, &song, vec![]).0;
+    for label in ["Diffuse", "Wow rate", "Wow depth"] {
+        text_position(&wow.shapes, label);
+    }
+    press(&mut song, "Tape mode", Some((18, 1.)));
+    press(&mut song, "Freeze", Some((11, 1.)));
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "Loop held · no decay");
+    press(&mut song, "Filter", None);
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "Ring time · ∞");
+    let saved = super::super::tests::reopen(&song);
+    let raw = &saved.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert_eq!(raw[11], 1.);
+    assert_eq!(raw[18], 1.);
+    for _ in 0..7 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &original);
+}
+
+#[test]
+fn delay_displays_bypass_limits_and_preserves_linked_divisions_and_gain_edits() {
+    use super::super::tests::{click, key, reopen};
+    use eframe::egui::{Modifiers, PointerButton};
+    let ctx = test_context();
+    let mut song = session(3);
+    let first = frame(&ctx, &song, vec![]).0;
+    text_position(&first.shapes, "off");
+    let pick = |song: &ProjectSession, text: &str| {
+        let at = text_position(&frame(&ctx, song, vec![]).0.shapes, text);
+        frame(
+            &ctx,
+            song,
+            click(at, PointerButton::Primary, Modifiers::NONE),
+        )
+        .1
+    };
+    let edits = pick(&song, "Link");
+    song.apply_manual(song.stamp(), &edits).unwrap();
+    let before = song.document().manifest().clone();
+    text_position(&frame(&ctx, &song, vec![]).0.shapes, "R time · linked");
+    assert!(pick(&song, "1/8").is_empty());
+    let edits = pick(&song, "1/4T");
+    assert!(
+        matches!(&edits[..],[Command::SetDeviceParameter{index:3,value,..}] if (*value-4./7.).abs()<1e-6),
+        "{edits:?}"
+    );
+    song.apply_manual(song.stamp(), &edits).unwrap();
+    let next = frame(&ctx, &song, vec![]).0;
+    let dry = text_position(&next.shapes, "Dry") + egui::vec2(0., 25.);
+    frame(
+        &ctx,
+        &song,
+        click(dry, PointerButton::Primary, Modifiers::ALT),
+    );
+    frame(&ctx, &song, vec![]);
+    frame(&ctx, &song, vec![Event::Text("-6 dB".into())]);
+    let edits = frame(&ctx, &song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..],[Command::SetDeviceParameter{index:14,value,..}] if (20.*(2.*value*value).log10()+6.).abs()<1e-4),
+        "{edits:?}"
+    );
+    song.apply_manual(song.stamp(), &edits).unwrap();
+    let saved = reopen(&song);
+    let raw = &saved.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert!((raw[3].as_f64().unwrap() - 4. / 7.).abs() < 1e-5);
+    assert!((raw[4].as_f64().unwrap() - 2. / 7.).abs() < 1e-5);
+    text_position(&frame(&ctx, &saved, vec![]).0.shapes, "-6.0 dB");
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+}
+
+#[test]
+fn delay_uses_120_until_the_engine_reports_a_tempo() {
+    use super::super::tests::scope_frame;
+    let ctx = test_context();
+    let song = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,"transport":{"bpm":90},
+                "tracks":[{"type":0,"devices":[{"builtinKind":3}]}]
+            }))
+            .unwrap(),
+    );
+    assert_eq!(song.playback_tempo().unwrap().bpm_at(0.), 90.);
+    for (tempo, expected) in [(0., "L 1/8 · 250 ms"), (90., "L 1/8 · 333 ms")] {
+        let mut data = [0.; 11];
+        data[5] = tempo;
+        let (out, changes, _) = scope_frame(&ctx, &song, &data, 700., 1., vec![], super::show);
+        text_position(&out.shapes, expected);
+        assert!(changes.is_empty());
+    }
 }

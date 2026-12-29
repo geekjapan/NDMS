@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
+mod pages;
+mod song;
+pub(super) use song::controller_menu;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
@@ -36,12 +40,13 @@ pub(super) struct PeerPacket {
 const STORAGE_KEY: &str = "midi-controller-mappings";
 const PROFILE_KEY: &str = "midi-controller-local-profile";
 
-#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 struct OwnerProfile {
     source: Option<Port>,
     choice: Option<String>,
     pickup: Option<bool>,
+    paused: bool,
 }
 
 pub(super) struct ScriptLearn {
@@ -66,7 +71,8 @@ pub(super) struct Controller {
     pub(super) preferences: Preferences,
     pub(super) profile: Runtime,
     pub(super) surface: surface::Surface,
-    owner_profile: OwnerProfile,
+    owner_profiles: Vec<OwnerProfile>,
+    pub(super) profile_save_pending: bool,
     profile_editor: Option<ProfileEditor>,
     profile_editor_frame: u64,
     pub(super) verified_profile_port: Option<Port>,
@@ -105,7 +111,11 @@ pub(super) struct Controller {
     pub(super) learn_session: bool,
     pub(super) learn_rack: bool,
     rack_mappings: rack_learn::Mappings,
-    rack_mapping_edit: Option<(Stamp, Command)>,
+    song: song::Song,
+    pages: pages::Store,
+    page_focus: Option<(ndms_session::DeviceId, String)>,
+    selected_track: Option<TrackId>,
+    song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,
     launch_holds: session_launch::Holds<Control>,
     mapping_edit: Option<(Stamp, Command)>,
@@ -156,6 +166,7 @@ impl ProfileEditor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LearnPicker {
     Mixer(Parameter),
+    Master,
     Cue,
     CueLevel,
     Device(device::Target),
@@ -280,7 +291,7 @@ impl Controller {
             && self.profile.rematch_input(
                 catalog,
                 &source.name,
-                self.test.is_none(),
+                true,
                 self.verified_profile_port
                     .as_ref()
                     .filter(|verified| *verified == source),
@@ -459,6 +470,7 @@ impl Controller {
     }
 
     pub(super) fn profile_configuration_changed(&mut self) {
+        self.song.revoke();
         self.profile_revision += 1;
         self.script_learn = None;
     }
@@ -472,6 +484,7 @@ impl Controller {
     }
 
     pub(super) fn prepare_midi_cards(&self, ctx: &Context, session: Option<&ProjectSession>) {
+        self.prepare_controller_menu(ctx, session);
         let state = session
             .filter(|_| self.learn_input_available() && !self.profile_learning())
             .map(|session| card_learn::State {
@@ -540,7 +553,10 @@ impl Controller {
     }
 
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        Self::load_at(storage, STORAGE_KEY, PROFILE_KEY)
+        let mut controller = Self::load_at(storage, STORAGE_KEY, PROFILE_KEY);
+        controller.song.load_defaults(storage);
+        controller.pages.load(storage);
+        controller
     }
 
     pub(super) fn load_at(
@@ -552,12 +568,18 @@ impl Controller {
             .and_then(|storage| eframe::get_value(storage, mappings))
             .unwrap_or_default();
         preferences.validate();
-        let owner_profile: OwnerProfile = storage
-            .and_then(|storage| eframe::get_value(storage, profile))
+        let owner_profiles = storage
+            .and_then(|storage| {
+                eframe::get_value(storage, profile).or_else(|| {
+                    eframe::get_value::<OwnerProfile>(storage, profile)
+                        .filter(|entry| entry.source.is_some())
+                        .map(|entry| vec![entry])
+                })
+            })
             .unwrap_or_default();
         let mut controller = Self {
             preferences,
-            owner_profile,
+            owner_profiles,
             ..Self::default()
         };
         controller.restore_owner_profile();
@@ -566,6 +588,8 @@ impl Controller {
 
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
         self.save_at(storage, STORAGE_KEY, PROFILE_KEY);
+        self.song.save_defaults(storage);
+        self.pages.save(storage);
     }
 
     pub(super) fn save_at(&self, storage: &mut dyn eframe::Storage, mappings: &str, profile: &str) {
@@ -573,38 +597,69 @@ impl Controller {
         preferences.validate();
         preferences.discard_session_only_bindings();
         eframe::set_value(storage, mappings, &preferences);
-        eframe::set_value(storage, profile, &self.owner_profile);
+        eframe::set_value(storage, profile, &self.owner_profiles);
+    }
+
+    pub(super) fn approved_surface(&self, id: &str, switching: bool, changes: bool) -> bool {
+        if self.test.is_some() {
+            return true;
+        }
+        self.preferences.source.is_some()
+            && self.input.is_some()
+            && self.verified_profile_port.is_some()
+            && self.verified_profile_port == self.preferences.source
+            && (changes
+                || self.owner_profiles.iter().any(|saved| {
+                    saved.source == self.preferences.source && saved.choice.as_deref() == Some(id)
+                }))
+            && (!switching || self.feedback.is_none())
     }
 
     fn restore_owner_profile(&mut self) {
-        if self.owner_profile.source == self.preferences.source {
-            self.profile.choice.clone_from(&self.owner_profile.choice);
-            self.profile.pickup_choice = self.owner_profile.pickup;
+        let saved = self
+            .owner_profiles
+            .iter()
+            .find(|entry| entry.source == self.preferences.source);
+        self.profile.choice = saved.and_then(|entry| entry.choice.clone());
+        self.profile.pickup_choice = saved.and_then(|entry| entry.pickup);
+        self.listening_paused = saved.is_some_and(|entry| entry.paused);
+    }
+
+    pub(super) fn remember_profile(&mut self) {
+        if self.test.is_some() || self.preferences.source.is_none() {
+            return;
         }
+        let updated = OwnerProfile {
+            source: self.preferences.source.clone(),
+            choice: self.profile.choice.clone(),
+            pickup: self.profile.pickup_choice,
+            paused: self.listening_paused,
+        };
+        if let Some(saved) = self
+            .owner_profiles
+            .iter_mut()
+            .find(|entry| entry.source == updated.source)
+        {
+            if *saved == updated {
+                return;
+            }
+            *saved = updated;
+        } else {
+            self.owner_profiles.push(updated);
+        }
+        self.profile_save_pending = true;
     }
 
     pub(super) fn show_profile(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let previous = (self.profile.choice.clone(), self.profile.pickup_choice);
-        catalog.show_assignment(
-            ui,
-            &mut self.profile,
-            true,
-            self.verified_profile_port.as_ref(),
-        );
+        catalog.show_assignment(ui, &mut self.profile, self.verified_profile_port.as_ref());
         if previous != (self.profile.choice.clone(), self.profile.pickup_choice) {
             self.profile_configuration_changed();
-            self.owner_profile = OwnerProfile {
-                source: self.preferences.source.clone(),
-                choice: self.profile.choice.clone(),
-                pickup: self.profile.pickup_choice,
-            };
+            self.remember_profile();
             self.surface.reset_pickup();
         }
         self.rematch_profile(catalog);
-        let pages = self.remote_pages.as_ref().map_or_else(
-            || self.device_knobs.len().div_ceil(8),
-            |layout| layout.pages.len(),
-        );
+        let pages = self.page_count(&self.device_knobs);
         if self.needs_device_knobs() && pages > 1 {
             self.profile.surface_page = self.profile.surface_page.min(pages - 1);
             egui::ComboBox::from_id_salt("hardware-surface-page")
@@ -636,7 +691,7 @@ impl Controller {
             self.profile.surface_page = 0;
         }
         if self.needs_device_knobs() && self.remote_pages.is_none() {
-            let last = knobs.len().div_ceil(8).saturating_sub(1);
+            let last = self.page_count(&knobs).saturating_sub(1);
             if self.profile.surface_page > last {
                 self.profile.surface_page = last;
                 self.profile.reset_pickup();
@@ -658,10 +713,7 @@ impl Controller {
     }
 
     pub(super) fn step_knob_page(&mut self, direction: i8) {
-        let pages = self.remote_pages.as_ref().map_or_else(
-            || self.device_knobs.len().div_ceil(8),
-            |layout| layout.pages.len(),
-        );
+        let pages = self.page_count(&self.device_knobs);
         let next = self
             .profile
             .surface_page
@@ -734,8 +786,7 @@ impl Controller {
     }
 
     pub(super) fn surface_feedback_enabled(&self) -> bool {
-        self.input.is_some()
-            && self.feedback.is_some()
+        (self.test.is_some() || (self.input.is_some() && self.feedback.is_some()))
             && !self.listening_paused
             && self.profile.protocol().is_some()
     }
@@ -745,11 +796,27 @@ impl Controller {
     }
 
     fn surface_feedback_at(&mut self, readback: Option<surface::Readback<'_>>, now: Instant) {
-        if !self.surface_feedback_enabled() || readback.is_none() {
+        let Some(readback) = readback.filter(|_| self.surface_feedback_enabled()) else {
             self.release_surface();
             return;
+        };
+        if let Some(test) = &mut self.test {
+            test.surface.tick_at(
+                &self.surface,
+                &self.profile,
+                &self.surface_track_order,
+                readback,
+                now,
+                |bytes| {
+                    if surface::virtual_port_reply(bytes) {
+                        append_reply(&mut test.reply, bytes);
+                    }
+                    true
+                },
+            );
+            return;
         }
-        let (Some(feedback), Some(readback)) = (&mut self.feedback, readback) else {
+        let Some(feedback) = &mut self.feedback else {
             return;
         };
         let mut result = None;
@@ -790,6 +857,13 @@ impl Controller {
     }
 
     fn release_surface(&mut self) {
+        if let Some(test) = &mut self.test {
+            test.surface.release(|bytes| {
+                if surface::virtual_port_reply(bytes) {
+                    append_reply(&mut test.reply, bytes);
+                }
+            });
+        }
         if let Some(feedback) = &mut self.feedback {
             feedback.release_surface();
         }
@@ -814,6 +888,7 @@ impl Controller {
             if self.input.is_some() {
                 if self.listening_paused && ui.button("Resume monitoring").clicked() {
                     self.listening_paused = false;
+                    self.remember_profile();
                     self.sync_surface_claim();
                 }
                 if ui.add(quiet_button("Disconnect input")).clicked() {
@@ -979,7 +1054,11 @@ impl Controller {
                     .map(|(session, track)| device::choices(session, track))
                     .unwrap_or_default()
             });
+            if !self.song.learn && self.picker == LearnPicker::Master {
+                self.picker = LearnPicker::default();
+            }
             let label = match self.picker {
+                LearnPicker::Master => "Master volume",
                 LearnPicker::Mixer(parameter) => parameter.label(),
                 LearnPicker::Cue => Parameter::Cue.label(),
                 LearnPicker::CueLevel => Parameter::CueLevel.label(),
@@ -998,6 +1077,9 @@ impl Controller {
                             parameter.label(),
                         );
                     }
+                    if self.song.learn {
+                        ui.selectable_value(&mut self.picker, LearnPicker::Master, "Master volume");
+                    }
                     ui.selectable_value(&mut self.picker, LearnPicker::Cue, Parameter::Cue.label());
                     ui.selectable_value(
                         &mut self.picker,
@@ -1012,8 +1094,12 @@ impl Controller {
                     }
                 });
             let target = match self.picker {
+                LearnPicker::Master => session.map(|_| (LearnTarget::Master, "Song")),
                 LearnPicker::Mixer(parameter) => {
-                    ui.checkbox(&mut self.follow_selection, "Follow track selection");
+                    ui.add_enabled(
+                        !self.song.learn,
+                        egui::Checkbox::new(&mut self.follow_selection, "Follow track selection"),
+                    );
                     session
                         .zip(selected)
                         .and_then(|(session, track)| Some((track, track_name(session, track)?)))
@@ -1044,7 +1130,11 @@ impl Controller {
                 if ui.add(quiet_button("Cancel learning")).clicked() {
                     self.pending = None;
                 }
-                ui.label(secondary("Move a control or press a button."));
+                ui.label(secondary(if self.song.learn && self.song.phone_connected {
+                    "Move a Remote knob, XY or tilt axis, or a MIDI control."
+                } else {
+                    "Move a control or press a button."
+                }));
             } else if self.script_rack_pick(u64::MAX).is_some() {
                 if ui.add(quiet_button("Cancel learning")).clicked()
                     && let Some(learn) = &mut self.script_learn
@@ -1054,7 +1144,9 @@ impl Controller {
                 ui.label(secondary("Move a control on the selected MIDI input."));
             } else if ui
                 .add_enabled(
-                    self.learn_input_available() && target.is_some(),
+                    (self.learn_input_available()
+                        || (self.song.learn && self.song.phone_connected))
+                        && target.is_some(),
                     quiet_button("Learn"),
                 )
                 .clicked()
@@ -1066,6 +1158,7 @@ impl Controller {
         if !self.companion_input
             && let Some(session) = session
         {
+            self.song_ui(ui, session, selected);
             ui.add_enabled(
                 self.learn_input_available(),
                 egui::Checkbox::new(&mut self.learn_rack, "Learn rack mute and solo"),
@@ -1098,7 +1191,7 @@ impl Controller {
                             .on_hover_text(format!("Remove mapping to {label}"))
                             .clicked();
                         if remove || invert.changed() {
-                            self.rack_mapping_edit = Some((
+                            self.song_mapping_edit = Some((
                                 session.stamp(),
                                 target.mapping((!remove).then_some(mapping)),
                             ));
@@ -1216,7 +1309,6 @@ impl Controller {
         }
         self.cutoff = midi_host_time();
         self.learn_since = self.cutoff;
-        self.gamepads.start_learning();
     }
 
     pub(super) fn script_learn_available(&self) -> bool {
@@ -1304,6 +1396,8 @@ impl Controller {
         self.verified_profile_port = None;
         self.close_profile_editor();
         self.input_head = None;
+        self.song.revoke();
+        self.song.learn = false;
         self.profile = Runtime::default();
         self.remote_pages = None;
         self.restore_owner_profile();
@@ -1313,7 +1407,6 @@ impl Controller {
         self.minilab_pair = false;
         self.minilab_movement = None;
         self.arm(None);
-        self.listening_paused = false;
         self.activity.clear();
         self.held.clear();
         self.received = 0;
@@ -1339,7 +1432,7 @@ impl Controller {
         };
         if let Some(test) = &mut self.test {
             let result = test.launchkey.sync(source.is_some_and(active), |bytes| {
-                append_reply(&mut test.reply, bytes);
+                append_reply(&mut test.reply, &bytes);
                 Ok::<(), std::convert::Infallible>(())
             });
             match result {
@@ -1370,6 +1463,11 @@ impl Controller {
         } else {
             self.sync_project(Some(session));
         }
+        if !self.companion_input
+            && let Err(error) = self.pages.project_saved(session)
+        {
+            self.error = Some(format!("Could not save controller pages. {error}"));
+        }
     }
 
     pub(super) fn sync_project(&mut self, session: Option<&ProjectSession>) {
@@ -1384,7 +1482,12 @@ impl Controller {
             self.arm(None);
             self.learn_session = false;
             self.learn_rack = false;
-            self.rack_mapping_edit = None;
+            self.song_mapping_edit = None;
+            self.selected_track = None;
+            self.page_focus = None;
+            if !self.companion_input {
+                self.pages.open(session);
+            }
             self.mapping_edit = None;
             self.launch_holds.clear();
             self.profile.reset();
@@ -1397,6 +1500,11 @@ impl Controller {
         }
         self.project_stamp = stamp;
         self.preferences.sync(session, changed_project);
+        if self.song.sync(session, changed_project) {
+            self.profile.clear_decoder();
+            self.profile.reset_pickup();
+            self.surface.reset_pickup();
+        }
         self.rack_mappings = session.map(rack_learn::read).unwrap_or_default();
         self.launch_mappings = session
             .map(|session| session.launch_mappings().collect())
@@ -1489,7 +1597,13 @@ impl Controller {
         );
         self.sync_project(session);
         if !self.companion_input {
+            self.focus_pages(session);
+            self.selected_track = selected;
             self.handle_midi_card(ctx, session, enabled);
+            if self.handle_controller_menu(ctx, session, enabled) {
+                *budget = 0;
+                ctx.request_repaint();
+            }
         }
         if self.learn_armed == Some(LearnOrigin::Local)
             && (!enabled || self.profile_learning() || !self.learn_input_available())
@@ -1506,7 +1620,7 @@ impl Controller {
         let cue_pick = (!self.companion_input)
             .then(|| super::cue_learn::take_pick(ctx))
             .flatten();
-        let rack_mapping_edit = self.rack_mapping_edit.take().filter(|(stamp, _)| {
+        let song_mapping_edit = self.song_mapping_edit.take().filter(|(stamp, _)| {
             enabled && session.is_some_and(|session| session.stamp() == *stamp)
         });
         if !enabled || self.profile_learning() {
@@ -1588,7 +1702,10 @@ impl Controller {
         self.sync_surface_claim();
         self.sync_launchkey_mode();
         let capturing_profile = self.profile_learning();
-        let protocol = self.profile.protocol().filter(|_| self.test.is_none());
+        let protocol = self.profile.protocol();
+        let song_input = !self.companion_input && self.test.is_none();
+        let learn_in_song =
+            song_input && self.song.learn && self.learn_armed != Some(LearnOrigin::Remote);
         let minilab_display = self.minilab_feedback_enabled();
         let enabled = enabled && !self.listening_paused;
         let mapping = enabled || (writing_parameters && !self.listening_paused);
@@ -1634,8 +1751,10 @@ impl Controller {
         let auto_mixer = self.profile.auto_mixer(self.preferences.auto_mixer);
         let mut edits = Edits::default();
         edits.read_latches(ctx, session);
-        if let Some((_, command)) = rack_mapping_edit {
-            edits.rack_mappings.push(command);
+        if let Some((_, command)) = song_mapping_edit {
+            *budget = 0;
+            ctx.request_repaint();
+            self.song.stage(command, &mut edits);
         }
         if let Some(routing) = launch_routing {
             if let Some((stamp, command)) = self.mapping_edit.take()
@@ -1649,11 +1768,20 @@ impl Controller {
                     .release(routing, |_, _| true, &mut edits.launches);
             }
         }
-        let page = knob_page(
+        let page = pages::resolve(
+            &self.pages.layout,
+            self.page_focus.as_ref(),
             self.profile.surface_page,
             &self.device_knobs,
-            self.remote_pages.as_deref(),
-        );
+        )
+        .map(Cow::Owned)
+        .unwrap_or_else(|| {
+            knob_page(
+                self.profile.surface_page,
+                &self.device_knobs,
+                self.remote_pages.as_deref(),
+            )
+        });
         let mut disconnected = false;
         let mut drained = false;
         let source = self.preferences.source.clone();
@@ -1715,11 +1843,12 @@ impl Controller {
                     let signal = if let Some(protocol) = protocol {
                         let (decoded, mapped) = self.surface.decode(protocol, packet);
                         if decoded == Some(surface::Input::Alive) {
-                            if self.input.is_some()
-                                && !self.listening_paused
-                                && let Some(feedback) = &mut self.feedback
-                            {
-                                feedback.surface.receive_liveness();
+                            if !self.listening_paused {
+                                if let Some(test) = &mut self.test {
+                                    test.surface.receive_liveness();
+                                } else if let Some(feedback) = &mut self.feedback {
+                                    feedback.surface.receive_liveness();
+                                }
                             }
                             continue;
                         }
@@ -1735,9 +1864,11 @@ impl Controller {
                         }
                         let explicit = |signal: Signal| {
                             session.zip(source.as_ref()).is_some_and(|(session, port)| {
-                                self.preferences
-                                    .binding(port, signal.control, session)
-                                    .is_some()
+                                song_input && self.song.claims(signal.control)
+                                    || self
+                                        .preferences
+                                        .binding(port, signal.control, session)
+                                        .is_some()
                                     || signal.control.launch_source().is_some_and(|control| {
                                         (!self.companion_input
                                             && rack_learn::claims(&self.rack_mappings, control))
@@ -1796,8 +1927,9 @@ impl Controller {
                             if !learning
                                 && let (Some(session), Some(port), Some(decoded)) =
                                     (session, &source, decoded)
-                                && self.input.is_some()
+                                && input_available
                                 && packet.host_time >= self.cutoff
+                                && !(decoded.master_motion() && self.song.master_unbound())
                                 && let Some(action) = self.surface.apply(
                                     decoded,
                                     packet.host_time,
@@ -1808,12 +1940,16 @@ impl Controller {
                                     &page,
                                     self.suppress_mirrored_faders,
                                     &mut edits,
-                                    |track, parameter| {
-                                        self.preferences
-                                            .has_target(port, session, selected, track, parameter)
+                                    |target| {
+                                        self.song.blocks_role(target, |track, parameter| {
+                                            self.preferences.has_target(
+                                                port, session, selected, track, parameter,
+                                            )
+                                        })
                                     },
                                 )
                                 && profile_actions
+                                && !self.song.blocks_action(action)
                             {
                                 self.profile_action = Some((action, packet.host_time));
                                 break;
@@ -1896,12 +2032,17 @@ impl Controller {
                                 LearnTarget::Rack(pick) => signal.control.launch_source()
                                     .ok_or("This surface event cannot be assigned to a rack button.")
                                     .and_then(|source| pick.bind(session, source))
-                                    .map(|command| edits.rack_mappings.push(command)),
+                                    .map(|command| edits.song_mappings.push(command)),
                                 LearnTarget::Session(learn) if launch_input.is_some() => {
                                     signal.control.launch_source()
                                         .ok_or("This surface event cannot be assigned to a Session launch.")
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
+                                }
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel if learn_in_song => {
+                                    learned_source = Some(signal.control);
+                                    song::bind(session, signal.control, target)
+                                        .map(|command| edits.song_mappings.push(command))
                                 }
                                 _ => self.preferences.bind(
                                     port.clone(),
@@ -1952,11 +2093,13 @@ impl Controller {
                                         rack_learn::claims(&self.rack_mappings, source)
                                     }
                                 });
-                            if matched || rack_matched || explicit {
+                            let song_matched = song_input && self.song.claims(signal.control);
+                            if matched || rack_matched || explicit || song_matched {
                                 self.profile.discard_extended_packet(signal.control);
                             }
-                            if (matched || rack_matched || learned_source == Some(signal.control))
-                                && !explicit
+                            let explicit = explicit || song_matched;
+                            if learned_source == Some(signal.control)
+                                || (matched || rack_matched) && !explicit
                             {
                                 continue;
                             }
@@ -1964,6 +2107,7 @@ impl Controller {
                                 let Some(profile_input) =
                                     self.profile.decode(signal, was_pressed, |control| {
                                         learned_source == Some(control)
+                                            || song_input && self.song.claims(control)
                                             || self
                                                 .preferences
                                                 .binding(port, control, session)
@@ -1984,8 +2128,28 @@ impl Controller {
                                 else {
                                     continue;
                                 };
+                                if song_input
+                                    && let Some(target) =
+                                        self.song.pin(&self.profile, profile_input.address)
+                                {
+                                    if let Some(action) = self.song.apply_pin(
+                                        target,
+                                        profile_input,
+                                        &mut self.profile,
+                                        session,
+                                        &mut edits,
+                                        mapping,
+                                    ) && enabled
+                                        && profile_actions
+                                    {
+                                        self.profile_action = Some((action, packet.host_time));
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if profile_actions
                                     && let Some(action) = profile_input.action()
+                                    && !self.song.blocks_action(action)
                                     && (enabled
                                         || matches!(
                                             action,
@@ -2002,8 +2166,8 @@ impl Controller {
                                         .profile
                                         .device_knob(profile_input)
                                         .and_then(|index| page.get(index))
+                                        && let Some(key) = knob.key()
                                     {
-                                        let key = knob.key();
                                         let requested = knob
                                             .current(&edits)
                                             .and_then(|current| {
@@ -2033,16 +2197,13 @@ impl Controller {
                                         })
                                     } else {
                                         self.profile
-                                            .apply(
-                                                profile_input,
-                                                session,
-                                                &mut edits,
-                                                |track, parameter| {
+                                            .apply(profile_input, session, &mut edits, |target| {
+                                                self.song.blocks_role(target, |track, parameter| {
                                                     self.preferences.has_target(
                                                         port, session, selected, track, parameter,
                                                     )
-                                                },
-                                            )
+                                                })
+                                            })
                                             .map(minilab::Movement::Mixer)
                                     };
                                     if minilab_display && let Some(target) = target {
@@ -2050,6 +2211,14 @@ impl Controller {
                                     }
                                 }
                             } else if mapping {
+                                if !explicit
+                                    && auto_mixer
+                                    && let Some(track) = selected
+                                    && let Some(param) = signal.control.auto_parameter()
+                                    && self.song.track_unbound(track, param)
+                                {
+                                    continue;
+                                }
                                 let target = self.preferences.apply(
                                     port,
                                     signal,
@@ -2058,6 +2227,7 @@ impl Controller {
                                     was_pressed,
                                     auto_mixer,
                                     surface,
+                                    song_input.then_some(&self.song.routes),
                                     &mut edits,
                                 );
                                 if minilab_display && let Some(target) = target {
@@ -2109,7 +2279,12 @@ impl Controller {
         let hosted: Vec<_> = std::mem::take(&mut edits.hosted).into_values().collect();
         let launches = std::mem::take(&mut edits.launches);
         let tools = std::mem::take(&mut edits.tools);
-        let commands = edits.control_edits(session, self.companion_input);
+        let mut commands = edits.control_edits(session, self.companion_input);
+        if self.test.is_some() {
+            for edit in &mut commands {
+                edit.gesture = None;
+            }
+        }
         let idle = !disconnected
             && self.profile_action.is_none()
             && commands.is_empty()
@@ -2144,21 +2319,34 @@ impl Controller {
                 };
                 let claimed = |control| {
                     self.preferences.binding(source, control, session).is_some()
+                        || song_input && self.song.claims(control)
                         || reserved(control)
                 };
                 let mut values = BTreeMap::new();
                 if enabled {
-                    values = self
-                        .preferences
-                        .feedback(source, session, selected, auto_mixer, surface);
+                    values = self.preferences.feedback(
+                        source,
+                        session,
+                        selected,
+                        auto_mixer,
+                        surface,
+                        song_input.then_some(&self.song.routes),
+                    );
                     values.retain(|&control, _| !reserved(control));
                     self.profile.value_feedback(
                         session,
                         &page,
                         claimed,
-                        |track, parameter| {
-                            self.preferences
-                                .has_target(source, session, selected, track, parameter)
+                        |address| {
+                            song_input
+                                .then(|| self.song.feedback(&self.profile, address, session))
+                                .flatten()
+                        },
+                        |target| {
+                            self.song.blocks_role(target, |track, parameter| {
+                                self.preferences
+                                    .has_target(source, session, selected, track, parameter)
+                            })
                         },
                         &mut values,
                     );
@@ -2173,7 +2361,7 @@ impl Controller {
                 test.sent
                     .send(values, |packet| {
                         let [_, status, control, value] = packet.words()[0].to_be_bytes();
-                        append_reply(&mut test.reply, [status, control, value]);
+                        append_reply(&mut test.reply, &[status, control, value]);
                         Ok(())
                     })
                     .err()
@@ -2216,15 +2404,15 @@ pub(super) struct TestPort {
     #[cfg(test)]
     pub timestamp: Option<u64>,
     pub reply: Vec<u8>,
+    surface: surface::Feedback,
     sent: SentFeedback,
     launchkey: LaunchkeyMode,
 }
 
-fn append_reply(reply: &mut Vec<u8>, bytes: [u8; 3]) {
-    if reply.len() >= 3 * 256 {
-        reply.drain(..3);
+fn append_reply(reply: &mut Vec<u8>, bytes: &[u8]) {
+    if reply.len() + bytes.len() <= 3 * 256 {
+        reply.extend_from_slice(bytes);
     }
-    reply.extend(bytes);
 }
 
 struct Feedback {
@@ -2477,7 +2665,9 @@ mod tests {
     mod feedback;
     mod gamepad_learn;
     mod hosted_learn;
+    mod port_profiles;
     mod rack_learn;
+    mod song;
     mod tool_learn;
 
     #[test]
@@ -2672,13 +2862,18 @@ mod tests {
     fn f1055_owner_protocol_persists_without_opening_ports() {
         let mut controller = Controller::default();
         controller.preferences.source = Some(source());
-        controller.owner_profile = OwnerProfile {
-            source: controller.preferences.source.clone(),
-            choice: Some("hui".into()),
-            pickup: Some(true),
-        };
         let mut storage = Storage::default();
         controller.save(&mut storage);
+        eframe::set_value(
+            &mut storage,
+            PROFILE_KEY,
+            &OwnerProfile {
+                source: controller.preferences.source.clone(),
+                choice: Some("hui".into()),
+                pickup: Some(true),
+                ..Default::default()
+            },
+        );
         let mut restored = Controller::load(Some(&storage));
         let catalog = Catalog::default();
         restored.rematch_profile(&catalog);
@@ -2752,6 +2947,7 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         assert_eq!(edits.commands(), [Command::SetVolume { track, value: 1.5 }]);
@@ -2774,18 +2970,19 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         let commands = edits.commands();
         assert_eq!(commands, [Command::SetPan { track, value: 1.0 }]);
         session.apply(session.stamp(), &commands).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true, None),
+            preferences.feedback(&port, &session, Some(track), true, None, None),
             BTreeMap::from([(control.control, 127)]),
         );
         session.undo(session.stamp()).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true, None)[&control.control],
+            preferences.feedback(&port, &session, Some(track), true, None, None)[&control.control],
             64
         );
     }
@@ -2824,6 +3021,7 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -2834,6 +3032,7 @@ mod tests {
             true,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -2843,6 +3042,7 @@ mod tests {
             None,
             true,
             preferences.auto_mixer,
+            None,
             None,
             &mut edits,
         );
@@ -2991,6 +3191,7 @@ mod tests {
         let session = &app.workspace.as_ref().unwrap().session;
         let track = session.track_id(0).unwrap();
         let before = session.stamp();
+        let original = ndms_session::ProjectSession::new(session.document().clone());
         let controller = &mut app.midi_monitor.controller;
         controller.sync_project(Some(session));
         controller.test = Some(TestPort::default());
@@ -3099,7 +3300,11 @@ mod tests {
         }
         let session = &app.workspace.as_ref().unwrap().session;
         let recording = ndms_recording::recover(&journal).unwrap();
-        let (candidate, _) = recording.prepare_for_adoption(session, before).unwrap();
+        let (candidate, _) = recording
+            .prepare_for_adoption(&original, original.stamp())
+            .unwrap();
+        assert!(session.is_dirty());
+        assert_eq!(session.document().manifest(), candidate.manifest());
         let row = &candidate.manifest()["tracks"][0];
         assert_eq!(row["volume"], 1.5);
         assert_eq!(
@@ -3160,6 +3365,7 @@ mod tests {
                 None,
                 false,
                 controller.preferences.auto_mixer,
+                None,
                 None,
                 &mut edits,
             );

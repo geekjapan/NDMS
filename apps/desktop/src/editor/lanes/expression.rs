@@ -9,9 +9,14 @@ use eframe::egui::{Mesh, Painter, Shape};
 impl Lanes {
     // Nota BendLaneRange uses the chosen range as a floor and allows for rounding
     // of recorded semitone values at the boundary.
-    pub(super) fn bend_scale(&mut self, ui: &mut Ui, peak: f64) -> f64 {
+    pub(super) fn bend_scale(
+        &mut self,
+        ui: &mut Ui,
+        clip: Option<ndms_session::ClipId>,
+        peak: f64,
+    ) -> f64 {
         const RANGES: [f64; 7] = [0.5, 1., 2., 12., 24., 48., 96.];
-        let minimum = self.bend_range.unwrap_or(2.).max(peak);
+        let minimum = self.bend_ranges.get(&clip).copied().unwrap_or(2.).max(peak);
         let shown = RANGES
             .into_iter()
             .find(|r| r + 0.001 >= minimum)
@@ -25,7 +30,7 @@ impl Lanes {
                     )
                     .clicked()
                 {
-                    self.bend_range = Some(range);
+                    self.bend_ranges.insert(clip, range);
                     ui.close();
                 }
             }

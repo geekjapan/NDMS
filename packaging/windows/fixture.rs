@@ -15,7 +15,8 @@ fn main() -> io::Result<()> {
         command.spawn().map(|_| ())
     });
     if !matches!(result, Ok(false)) {
-        fs::write("finished", if result.is_ok() { "ok" } else { "failed" })?;
+        fs::write("finishing", if result.is_ok() { "ok" } else { "failed" })?;
+        fs::rename("finishing", "finished")?;
         return result.map(|_| ());
     }
     managed::exercise()

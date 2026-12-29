@@ -172,6 +172,12 @@ fn state_bytes(
         .ok();
     }
     let raw = read_blob(document, device, "state", BLOB_MAX)?;
+    if matches!(target, Target::Instrument(_))
+        && target.kind(device) == Some(ndms_instruments::aurora_authoring::KIND)
+        && !device["wavetables"].is_null()
+    {
+        return ndms_instruments::aurora_authoring::portable_state(document, device, &raw).ok();
+    }
     if let Some(kind) = target.kind(device).and_then(|kind| target.rack(kind)) {
         if raw.is_empty() {
             return RackState::empty(kind).encode().ok();
@@ -1258,6 +1264,11 @@ fn put_parameter(
     let device = target
         .read(document.manifest())
         .ok_or(NotaResult::InvalidArg)?;
+    if let Target::Instrument(index_track) = target
+        && target.kind(device) == Some(12)
+    {
+        return crate::instruments::rhythm::write_param(document, index_track, track, index, value);
+    }
     if matches!(target, Target::Instrument(_))
         && let Some(registration) = target.registration(device)
         && registration.kind == 18
@@ -1297,11 +1308,6 @@ fn put_parameter(
         .parameters
         .get(index)
         .ok_or(NotaResult::InvalidArg)?;
-    if registration.kind == 12
-        && let Target::Instrument(index_track) = target
-    {
-        return crate::instruments::rhythm::write_param(document, index_track, track, index, value);
-    }
     let bytes = read_blob(document, device, "state", BLOB_MAX).ok_or(NotaResult::Unknown)?;
     if (registration.kind == 1 && bytes.is_empty())
         || (registration.kind == 10 && (bytes.is_empty() || device["sampler"]["params"].is_array()))

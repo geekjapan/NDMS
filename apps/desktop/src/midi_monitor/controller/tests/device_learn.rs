@@ -1129,14 +1129,29 @@ fn dirty_learning_cannot_displace_saved_device_or_global_mixer_binding() {
     session
         .apply(session.stamp(), &[Command::SetTempo { bpm: 130.0 }])
         .unwrap();
-    for source in [33, 35] {
+    learn(&mut controller, &session, "1 Utility · Gain", [0xB0, 34, 1]);
+    assert!(controller.learn_error.unwrap().contains("saved mapping"));
+    for number in [33, 35] {
         learn(
             &mut controller,
             &session,
             "2 Utility · Gain",
-            [0xB0, source, 1],
+            [0xB0, number, 1],
         );
-        assert!(controller.learn_error.unwrap().contains("saved mapping"));
+        assert!(controller.learn_error.is_none());
+        let commands = poll(
+            &mut controller,
+            &session,
+            Some(track),
+            &[[0xB0, number, 127]],
+            true,
+        );
+        assert_eq!(commands.len(), 2);
+        assert!(commands.contains(&Command::SetDeviceParameter {
+            device: session.device_id(track, DeviceKind::Audio, 1).unwrap(),
+            index: 0,
+            value: 24.0,
+        }));
     }
 
     let reopened = reopen(&path);
@@ -1171,11 +1186,18 @@ fn dirty_learning_cannot_displace_saved_device_or_global_mixer_binding() {
             &[[0xB0, 33, 127]],
             true
         ),
-        [Command::SetDeviceParameter {
-            device: reopened.device_id(track, DeviceKind::Audio, 1).unwrap(),
-            index: 0,
-            value: 24.0,
-        }],
+        [
+            Command::SetDeviceParameter {
+                device: reopened.device_id(track, DeviceKind::Audio, 0).unwrap(),
+                index: 0,
+                value: 24.0,
+            },
+            Command::SetDeviceParameter {
+                device: reopened.device_id(track, DeviceKind::Audio, 1).unwrap(),
+                index: 0,
+                value: 24.0,
+            }
+        ],
     );
 }
 
@@ -1694,4 +1716,65 @@ fn f2356_unapproved_custom_mapping_does_not_swallow_a_builtin_cc_on_another_chan
     let devices = &document(&app.workspace.as_ref().unwrap().session)["tracks"][0]["devices"];
     assert_eq!(devices[0]["params"][0], -24.0);
     assert_eq!(devices[1]["state"], state);
+}
+
+#[test]
+fn one_cc_drives_two_devices_after_restart_and_rebinding_moves_only_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fanout.nota");
+    let original = project(&path, &[0.0, 3.0], UID);
+    let mut c = Controller::default();
+    learn(&mut c, &original, "1 Utility · Gain", [0xb0, 7, 0]);
+    c.preferences.bindings[0].range.invert = true;
+    learn(&mut c, &original, "2 Utility · Gain", [0xb0, 7, 0]);
+    let mut store = Storage::default();
+    c.save(&mut store);
+    let mut c = Controller::load(Some(&store));
+    let mut session = reopen(&path);
+    c.sync_project(Some(&session));
+    c.test = Some(TestPort::default());
+    let track = session.track_id(0).unwrap();
+    let first = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let second = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let commands = poll(
+        &mut c,
+        &session,
+        Some(track),
+        &[[0xb0, 7, 50], [0xb0, 7, 127]],
+        true,
+    );
+    let a = Command::SetDeviceParameter {
+        device: first,
+        index: 0,
+        value: -24.0,
+    };
+    let b = Command::SetDeviceParameter {
+        device: second,
+        index: 0,
+        value: 24.0,
+    };
+    assert_eq!(commands, [a.clone(), b.clone()]);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        document(&session)["tracks"][0]["devices"][0]["params"][0],
+        0.0
+    );
+    assert_eq!(
+        document(&session)["tracks"][0]["devices"][1]["params"][0],
+        3.0
+    );
+    session.redo(session.stamp()).unwrap();
+    assert!(poll(&mut c, &session, Some(track), &[], true).is_empty());
+    assert_eq!(c.test.as_ref().unwrap().reply, [0xb0, 7, 127, 0xb0, 10, 64]);
+    session.undo(session.stamp()).unwrap();
+    learn(&mut c, &session, "2 Utility · Gain", [0xb0, 9, 0]);
+    assert_eq!(
+        poll(&mut c, &session, Some(track), &[[0xb0, 7, 127]], true),
+        [a]
+    );
+    assert_eq!(
+        poll(&mut c, &session, Some(track), &[[0xb0, 9, 127]], true),
+        [b]
+    );
 }

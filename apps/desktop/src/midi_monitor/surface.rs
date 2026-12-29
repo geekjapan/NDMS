@@ -21,6 +21,15 @@ pub(super) enum Protocol {
     Hui,
 }
 
+impl Input {
+    pub(super) fn master_motion(self) -> bool {
+        matches!(
+            self,
+            Self::Fader(8, _) | Self::Button(Button::Strip(8, StripButton::Touch), true)
+        )
+    }
+}
+
 impl Protocol {
     pub(super) fn id(self) -> &'static str {
         match self {
@@ -166,8 +175,9 @@ impl Surface {
         knobs: &[DeviceKnob],
         suppress_mirrored_faders: bool,
         edits: &mut Edits,
-        learned: impl Fn(TrackId, Parameter) -> bool,
+        blocked: impl Fn(Target) -> bool,
     ) -> Option<ProfileAction> {
+        let learned = |track, param| blocked(Target::Track(track, param));
         let protocol = runtime.protocol()?;
         if suppress_mirrored_faders && matches!(input, Input::Fader(0..=3, _)) {
             return None;
@@ -271,6 +281,9 @@ impl Surface {
                 match runtime.knob_mode() {
                     Mode::Send(bus) => {
                         let track = track(strip)?;
+                        if blocked(Target::Send(track, bus)) {
+                            return None;
+                        }
                         let value = send_level(session, track, bus)?;
                         let position = edits.sends.entry((track, bus)).or_insert((value, value));
                         position.1 = (position.1 + amount * 2.0).clamp(0.0, 2.0);
@@ -390,7 +403,7 @@ fn position<'a>(
     }
 }
 
-fn master(session: &ProjectSession) -> f64 {
+pub(super) fn master(session: &ProjectSession) -> f64 {
     session.document().manifest()["transport"]["masterVolume"]
         .as_f64()
         .unwrap_or(1.0)
@@ -423,6 +436,7 @@ pub(super) fn send_level(session: &ProjectSession, track: TrackId, bus: u8) -> O
 
 #[derive(Clone)]
 pub(crate) enum DeviceKnob {
+    Empty,
     Local {
         device: DeviceId,
         index: usize,
@@ -474,6 +488,7 @@ impl PendingKnob {
 impl DeviceKnob {
     pub(super) fn name(&self) -> &str {
         match self {
+            Self::Empty => "",
             Self::Local { name, .. } | Self::Hosted { name, .. } => name,
         }
     }
@@ -484,6 +499,7 @@ impl DeviceKnob {
 
     pub(super) fn normalized_at(&self, live: Option<f64>) -> Option<f64> {
         let value = match *self {
+            Self::Empty => return None,
             Self::Local {
                 value, low, high, ..
             } => (live.unwrap_or(value) - low) / (high - low),
@@ -492,15 +508,17 @@ impl DeviceKnob {
         value.is_finite().then_some(value.clamp(0.0, 1.0))
     }
 
-    pub(super) fn key(&self) -> Target {
+    pub(super) fn key(&self) -> Option<Target> {
         match *self {
-            Self::Local { device, index, .. } => Target::Device { id: device, index },
-            Self::Hosted { address, .. } => Target::Hosted(address),
+            Self::Empty => None,
+            Self::Local { device, index, .. } => Some(Target::Device { id: device, index }),
+            Self::Hosted { address, .. } => Some(Target::Hosted(address)),
         }
     }
 
     pub(super) fn current(&self, edits: &Edits) -> Option<f64> {
         match *self {
+            Self::Empty => None,
             Self::Local { device, index, .. } => {
                 let live = edits
                     .devices
@@ -524,6 +542,7 @@ impl DeviceKnob {
 
     pub(super) fn move_absolute(&self, normalized: f64, edits: &mut Edits) -> f64 {
         match *self {
+            Self::Empty => normalized,
             Self::Local {
                 device,
                 index,
@@ -570,6 +589,7 @@ impl DeviceKnob {
         pending: &mut BTreeMap<(DeviceId, u32), PendingKnob>,
     ) {
         match *self {
+            Self::Empty => (),
             Self::Local {
                 device,
                 index,
@@ -1000,6 +1020,10 @@ impl Feedback {
     }
 }
 
+pub(super) fn virtual_port_reply(bytes: &[u8]) -> bool {
+    bytes == codec::MCU_QUERY || matches!(bytes, [0x90 | 0xe0..=0xe8, _, _] | [0xb0, 0..=0x37, _])
+}
+
 pub(super) fn send(output: &mut MidiOutput, bytes: &[u8]) -> Result<(), ndms_io::IoError> {
     match bytes {
         [0xf0, .., 0xf7] => output.send_sysex(bytes),
@@ -1077,7 +1101,7 @@ mod tests {
                 &[],
                 false,
                 &mut edits,
-                |_, _| false,
+                |_| false,
             )
         };
         input([0x90, 104, 127]); // Touch track 0.
@@ -1134,7 +1158,7 @@ mod tests {
                     &[],
                     false,
                     &mut edits,
-                    |_, _| false,
+                    |_| false,
                 )
             };
             input([0xb0, 0x20, 50]); // Discard orphan LSB.
@@ -1156,7 +1180,7 @@ mod tests {
                 &[],
                 false,
                 &mut edits,
-                |_, _| false,
+                |_| false,
             )
         };
         input([0xb0, 0, 96]); // Cross the project value.

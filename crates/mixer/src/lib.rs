@@ -27,6 +27,57 @@ pub enum NodeId {
     Master,
 }
 
+/// Latency already present in the source PCM, in frames at the mixer rate.
+#[derive(Clone, Copy, Debug)]
+pub enum SourceLatency {
+    Live(usize),
+    /// Older prints have no routing footer. A recorded zero is significant.
+    Frozen(Option<usize>),
+}
+
+/// A legacy print can retain an insert delay without having a recorded FRT1 latency.
+/// Both count toward the maximum, but only a recorded value can request Main alignment.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceTiming {
+    source: SourceLatency,
+    legacy_latency: usize,
+}
+
+impl SourceTiming {
+    pub fn legacy_print(frames: usize) -> Self {
+        Self {
+            source: SourceLatency::Frozen(None),
+            legacy_latency: frames,
+        }
+    }
+
+    pub fn frames(self) -> usize {
+        match self.source {
+            SourceLatency::Live(frames) => frames,
+            SourceLatency::Frozen(frames) => frames.unwrap_or(self.legacy_latency),
+        }
+    }
+
+    fn frozen(self) -> bool {
+        matches!(self.source, SourceLatency::Frozen(_))
+    }
+}
+
+impl<S: Into<SourceLatency>> From<S> for SourceTiming {
+    fn from(source: S) -> Self {
+        Self {
+            source: source.into(),
+            legacy_latency: 0,
+        }
+    }
+}
+
+impl From<usize> for SourceLatency {
+    fn from(frames: usize) -> Self {
+        Self::Live(frames)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct EffectId {
     pub node: NodeId,
@@ -94,6 +145,55 @@ pub enum InstrumentKey<'a> {
     },
 }
 
+/// Independent inserts whose compensated main and detector buffers are ready.
+/// The next wave cannot read these outputs until the batch callback returns.
+pub struct InsertBatch<'a> {
+    stages: &'a mut [Stage],
+    steps: &'a [graph::Step],
+    beats: &'a [f64],
+    silent: &'a [Frame],
+}
+
+impl InsertBatch<'_> {
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub fn get(
+        &mut self,
+        index: usize,
+    ) -> (EffectId, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>) {
+        let stage = &mut self.stages[self.steps[index].index];
+        let graph::Operation::Effect { id, lanes } = &stage.operation else {
+            unreachable!("prepared insert")
+        };
+        let key = stage.key.as_ref().map_or(
+            Sidechain {
+                frames: self.silent,
+                part: None,
+                connected: false,
+                gain_db: 0.0,
+                mix: 1.0,
+            },
+            |key| key.sidechain(self.beats.len()),
+        );
+        (
+            *id,
+            &mut stage.buffer[..self.beats.len()],
+            key,
+            ParameterBlock {
+                lanes,
+                beats: self.beats,
+                rack_keys: &stage.rack_keys,
+            },
+        )
+    }
+}
+
 impl Mixer {
     /// Return the group's nested tracks in document order, independent of audio output routing.
     pub fn group_descendants(&self, group: usize) -> &[usize] {
@@ -118,7 +218,7 @@ impl Mixer {
             sample_rate,
             max_block,
             false,
-            |_| 0,
+            |_| SourceLatency::Live(0).into(),
             |id| effect_latency(id.node),
         )
     }
@@ -142,13 +242,14 @@ impl Mixer {
         )
     }
 
-    /// Source latency is the intrinsic delay already incurred by each dry producer.
-    pub fn prepare_inserts_with_source_latency(
+    /// A frame count describes a live producer. Pass `SourceLatency::Frozen`
+    /// when the source already includes its routed inputs.
+    pub fn prepare_inserts_with_source_latency<S: Into<SourceTiming>>(
         doc: &ProjectDocument,
         tempo: &TempoMap,
         sample_rate: impl Into<f64>,
         max_block: usize,
-        source_latency: impl FnMut(usize) -> usize,
+        mut source_latency: impl FnMut(usize) -> S,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         Self::build(
@@ -157,7 +258,7 @@ impl Mixer {
             sample_rate,
             max_block,
             true,
-            source_latency,
+            |index| source_latency(index).into(),
             effect_latency,
         )
     }
@@ -168,7 +269,7 @@ impl Mixer {
         sample_rate: impl Into<f64>,
         max_block: usize,
         inserts: bool,
-        source_latency: impl FnMut(usize) -> usize,
+        source_latency: impl FnMut(usize) -> SourceTiming,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let sample_rate = sample_rate.into();
@@ -222,7 +323,7 @@ impl Mixer {
         );
     }
 
-    /// Overwrite outputs and deliver compensated detector audio and automation
+    /// Overwrite outputs and deliver detector audio and automation
     /// to each insert. The caller applies detector gain and dry/wet as defined
     /// by its DSP. Cue is the same length as Main when supplied.
     pub fn process_inserts(
@@ -376,12 +477,48 @@ impl Mixer {
         &mut self,
         start_frame: u64,
         main: &mut [Frame],
+        (cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
+        (sources, source): (
+            &mut S,
+            impl FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
+        ),
+        mut effects: impl FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        (before, after, boundary): (
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, u64, &[Frame]),
+            impl FnMut(NodeId, &[Frame]),
+        ),
+    ) {
+        self.process_insert_waves(
+            start_frame,
+            main,
+            (cue, aux),
+            (sources, source),
+            |sources, start, mut batch| {
+                for i in 0..batch.len() {
+                    let (id, buffer, key, params) = batch.get(i);
+                    effects(sources, id, start, buffer, key, params);
+                }
+            },
+            (before, after, boundary),
+        );
+    }
+
+    /// Build the dependency schedule on the control thread. Returns the widest batch.
+    pub fn prepare_insert_waves(&mut self, eligible: impl FnMut(EffectId) -> bool) -> usize {
+        self.graph.prepare_waves(eligible)
+    }
+
+    pub fn process_insert_waves<S: ?Sized>(
+        &mut self,
+        start_frame: u64,
+        main: &mut [Frame],
         (mut cue, aux): (Option<&mut [Frame]>, Option<AuxInput<'_>>),
         (sources, mut source): (
             &mut S,
             impl FnMut(&mut S, usize, u64, &mut [Frame], Option<InstrumentKey<'_>>, RackKeyBlock<'_>),
         ),
-        mut effects: impl FnMut(&S, EffectId, u64, &mut [Frame], Sidechain<'_>, ParameterBlock<'_>),
+        mut effects: impl FnMut(&S, u64, InsertBatch<'_>),
         (mut before, mut after, mut boundary): (
             impl FnMut(NodeId, u64, &[Frame]),
             impl FnMut(NodeId, u64, &[Frame]),
@@ -444,7 +581,13 @@ impl Mixer {
                 elapsed: (pan_elapsed + offset) as f64 + 1.0,
                 duration: pan_len as f64,
             });
-            for i in 0..self.graph.stages.len() {
+            let waves = &self.graph.waves;
+            for position in 0..self.graph.stages.len() {
+                let step = waves.get(position).copied().unwrap_or(graph::Step {
+                    index: position,
+                    count: 1,
+                });
+                let i = step.index;
                 if i == self.graph.cue && !cue_active {
                     continue;
                 }
@@ -522,32 +665,31 @@ impl Mixer {
                 }
                 match operation {
                     graph::Operation::Source(_, node) => boundary(*node, buffer),
-                    graph::Operation::Effect { id, lanes } => {
-                        let sidechain = match key {
-                            Some(key) => key.render(ready, block.len(), history_offset),
-                            None => Sidechain {
-                                frames: silent,
-                                part: None,
-                                connected: false,
-                                gain_db: 0.0,
-                                mix: 1.0,
-                            },
-                        };
+                    graph::Operation::Compensation => {} // The input delay produced this buffer.
+                    graph::Operation::Effect { .. } => {
+                        if let Some(key) = key {
+                            key.render(ready, block.len(), history_offset);
+                        }
                         for (_, key) in rack_keys.iter_mut() {
                             key.render(ready, block.len(), history_offset);
                         }
-                        effects(
-                            sources,
-                            *id,
-                            start,
-                            buffer,
-                            sidechain,
-                            ParameterBlock {
-                                lanes,
-                                beats,
-                                rack_keys,
-                            },
-                        );
+                        if step.count > 0 {
+                            let steps = if step.count == 1 {
+                                std::slice::from_ref(&step)
+                            } else {
+                                &waves[position + 1 - step.count..=position]
+                            };
+                            effects(
+                                sources,
+                                start,
+                                InsertBatch {
+                                    stages: &mut self.graph.stages,
+                                    steps,
+                                    beats,
+                                    silent,
+                                },
+                            );
+                        }
                     }
                     graph::Operation::Fader(fader) => {
                         if let Some(id) = fader.id {
@@ -748,7 +890,15 @@ impl Mixer {
         self.graph.track_latency(track)
     }
 
+    /// Direct-path compensation plus master inserts, excluding extra ordinary bus delays.
     pub fn main_latency(&self) -> usize {
+        self.graph
+            .flat_main_latency
+            .unwrap_or_else(|| self.output_latency())
+    }
+
+    /// The latest path can trail the direct signal through ordinary groups and returns.
+    pub fn output_latency(&self) -> usize {
         self.graph.stages[self.graph.main].arrival
     }
 

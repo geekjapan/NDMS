@@ -114,7 +114,7 @@ impl GraphFields {
         let changed = graph_entry::show(
             ui,
             &plot.response,
-            stamp,
+            (panel.card.id, stamp),
             self.rect,
             &fields,
             hit,

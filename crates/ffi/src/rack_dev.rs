@@ -559,11 +559,20 @@ pub extern "C" fn nota_rackdev_add_macro_mapping(
     min: f32,
     max: f32,
 ) -> i32 {
-    edit(e, t, host, true, -1, |rack| {
+    let chain = if device_index == -3 { -1 } else { chain };
+    let mapping = MacroMapping {
+        macro_index,
+        chain,
+        device: device_index,
+        parameter,
+        min,
+        max,
+        curve: 0,
+    };
+    let apply = |rack: &mut RackState| {
         if at(&rack.macro_values, macro_index).is_none() || !(max - min).is_finite() {
             return Err(INVALID);
         }
-        let chain = if device_index == -3 { -1 } else { chain };
         match device_index {
             -3 if parameter == 0 => {}
             -2 if (0..=3).contains(&parameter) && at(&rack.chains, chain).is_some() => {}
@@ -585,19 +594,17 @@ pub extern "C" fn nota_rackdev_add_macro_mapping(
             if rack.mappings.len() >= 8192 {
                 return Err(INVALID);
             }
-            rack.mappings.push(MacroMapping {
-                macro_index,
-                chain,
-                device: device_index,
-                parameter,
-                min,
-                max,
-                curve: 0,
-            });
+            rack.mappings.push(mapping);
             rack.mappings.len() - 1
         };
         apply_mapping_macro(rack, macro_index)?;
         Ok(at as i32)
+    };
+    access(e, -1, -1, |engine| {
+        if crate::automation::cv::invalid_cv_mapping(engine, t, host, mapping) {
+            return -1;
+        }
+        edit_rack(engine, t, host, true, apply).unwrap_or(-1)
     })
 }
 

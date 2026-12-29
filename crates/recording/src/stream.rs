@@ -198,14 +198,19 @@ pub(crate) fn seal(
     let size = u32::try_from(byte_count).map_err(|_| RecordingError::TakeSize)?;
     let header = wav_header(config.sample_rate, (width / 4) as u16, size);
     let mut previous = [0; HEADER_BYTES as usize];
-    let same_length = at(&wave, file.metadata())?.len() == HEADER_BYTES + byte_count;
-    let unchanged = if same_length {
+    let length = at(&wave, file.metadata())?.len();
+    let unchanged = if length == HEADER_BYTES + byte_count {
         at(&wave, file.read_exact(&mut previous))?;
         previous == header
     } else {
         false
     };
     if !unchanged {
+        // Extending a torn frame would preserve its leading bytes inside a silent gap.
+        let complete = HEADER_BYTES + present * width;
+        if present < frames && length > complete {
+            at(&wave, file.set_len(complete))?;
+        }
         at(&wave, file.set_len(HEADER_BYTES + byte_count))?;
         at(&wave, file.rewind())?;
         at(&wave, file.write_all(&header))?;

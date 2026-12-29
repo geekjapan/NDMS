@@ -90,11 +90,16 @@ pub(super) struct Effects {
     pub(super) peaks: [f32; 2],
     dc: [f32; 2],
     dc_pole: f32,
-    preamp: Option<(f32, f32, [Biquad; 2])>,
+    pre_on: bool,
+    drive: f32,
+    compensation: f32,
+    eq: [Biquad; 2],
+    cab: usize,
     cabinet: [[Biquad; 4]; 2],
     pub(super) trem_phase: f64,
     trem_increment: f64,
     trem_sync: Option<f64>,
+    trem_on: bool,
     trem_depth: f32,
     trem_stereo: bool,
     phaser_phase: f64,
@@ -127,34 +132,57 @@ fn stereo_pan(value: f32) -> [f32; 2] {
     [angle.cos() * SQRT_2, angle.sin() * SQRT_2]
 }
 
+fn shelf(high: bool, p: &Params, sr: f64) -> Biquad {
+    let (freq, gain) = if high {
+        (2500., p.treble)
+    } else {
+        (200., p.bass)
+    };
+    Biquad::shelf(freq, f64::from((gain - 0.5) * 24.), sr, high)
+}
+
 impl Effects {
-    pub(super) fn set_control(&mut self, id: &str, value: f32, p: &Params) {
+    pub(super) fn set_control(&mut self, id: &str, p: &Params) {
+        let sr = self.sample_rate;
         match id {
-            "volume" => self.volume = level(value),
-            "pan" => self.pan = stereo_pan(value),
+            "volume" => self.volume = level(p.volume),
+            "pan" => self.pan = stereo_pan(p.pan),
+            "preon" => self.pre_on = p.preon >= 0.5,
             "drive" => {
-                if let Some((gain, normalization, _)) = &mut self.preamp {
-                    *gain = exp_map(value, 1., 14.) as f32;
-                    *normalization = 1. / gain.powf(0.6);
-                }
+                self.drive = exp_map(p.drive, 1., 14.) as f32;
+                self.compensation = 1. / self.drive.powf(0.6);
             }
-            "tremrate" => {
-                self.trem_increment = exp_map(value, 0.5, 15.) / self.sample_rate;
-                self.trem_sync = (p.tremsync >= 0.5).then_some(CYCLES_PER_BEAT[steps(value, 7.)]);
+            "bass" | "treble" => {
+                let high = id == "treble";
+                let filter = &mut self.eq[usize::from(high)];
+                let state = filter.state;
+                *filter = shelf(high, p, sr);
+                filter.state = state;
             }
-            "phaserrate" => self.phaser_increment = exp_map(value, 0.05, 5.) / self.sample_rate,
-            "phaserdepth" => self.phaser_depth = value,
-            "chorusmix" if p.choruson >= 0.5 => self.chorus_mix = value,
+            "cab" if self.cab != steps(p.cab, 3.) => {
+                self.cab = steps(p.cab, 3.);
+                self.cabinet = [Self::cabinet(self.cab, sr); 2];
+            }
+            "tremon" => self.trem_on = p.tremon >= 0.5,
+            "tremdepth" => self.trem_depth = p.tremdepth,
+            "tremmode" => self.trem_stereo = p.tremmode >= 0.5,
+            "tremrate" | "tremsync" => {
+                self.trem_increment = exp_map(p.tremrate, 0.5, 15.) / sr;
+                self.trem_sync =
+                    (p.tremsync >= 0.5).then_some(CYCLES_PER_BEAT[steps(p.tremrate, 7.)]);
+            }
+            "phaseron" => self.phaser_on = p.phaseron >= 0.5,
+            "phaserrate" => self.phaser_increment = exp_map(p.phaserrate, 0.05, 5.) / sr,
+            "phaserdepth" => self.phaser_depth = p.phaserdepth,
+            "choruson" | "chorusmix" => {
+                self.chorus_mix = if p.choruson >= 0.5 { p.chorusmix } else { 0. }
+            }
             _ => {}
         }
     }
 
-    pub(super) fn set_trem_depth(&mut self, depth: f32) {
-        self.trem_depth = depth;
-    }
-
-    pub(super) fn new(p: &Params, sr: f64) -> Self {
-        let cab = match steps(p.cab, 3.0) {
+    fn cabinet(cab: usize, sr: f64) -> [Biquad; 4] {
+        match cab {
             1 => [
                 Biquad::basic(45.0, 0.7, sr, true),
                 Biquad::peak(110.0, 1.0, 3.0, sr),
@@ -174,29 +202,28 @@ impl Effects {
                 Biquad::basic(16_000.0, 0.7, sr, false),
             ],
             _ => [Biquad::default(); 4],
-        };
-        let preamp = (p.preon >= 0.5).then(|| {
-            let drive = exp_map(p.drive, 1.0, 14.0) as f32;
-            (
-                drive,
-                1.0 / drive.powf(0.6),
-                [
-                    Biquad::shelf(200.0, f64::from((p.bass - 0.5) * 24.0), sr, false),
-                    Biquad::shelf(2500.0, f64::from((p.treble - 0.5) * 24.0), sr, true),
-                ],
-            )
-        });
+        }
+    }
+
+    pub(super) fn new(p: &Params, sr: f64) -> Self {
+        let cab = steps(p.cab, 3.);
+        let drive = exp_map(p.drive, 1., 14.) as f32;
         Self {
             sample_rate: sr,
             peaks: [0.0; 2],
             dc: [0.0; 2],
             dc_pole: 1.0 - (TAU64 * 12.0 / sr).min(1.0) as f32,
-            preamp,
-            cabinet: [cab; 2],
+            pre_on: p.preon >= 0.5,
+            drive,
+            compensation: 1. / drive.powf(0.6),
+            eq: [shelf(false, p, sr), shelf(true, p, sr)],
+            cab,
+            cabinet: [Self::cabinet(cab, sr); 2],
             trem_phase: 0.0,
             trem_increment: exp_map(p.tremrate, 0.5, 15.0) / sr,
             trem_sync: (p.tremsync >= 0.5).then_some(CYCLES_PER_BEAT[steps(p.tremrate, 7.0)]),
-            trem_depth: if p.tremon >= 0.5 { p.tremdepth } else { 0.0 },
+            trem_depth: p.tremdepth,
+            trem_on: p.tremon >= 0.5,
             trem_stereo: p.tremmode >= 0.5,
             phaser_phase: 0.0,
             phaser_increment: exp_map(p.phaserrate, 0.05, 5.0) / sr,
@@ -220,10 +247,8 @@ impl Effects {
 
     pub(super) fn reset(&mut self) {
         self.clear_dc();
-        if let Some((_, _, eq)) = &mut self.preamp {
-            for filter in eq {
-                filter.state = [0.0; 2];
-            }
+        for filter in &mut self.eq {
+            filter.state = [0.0; 2];
         }
         for filter in self.cabinet.iter_mut().flatten() {
             filter.state = [0.0; 2];
@@ -248,13 +273,13 @@ impl Effects {
     ) {
         let sr = self.sample_rate;
         let targets = [
-            self.trem_depth,
+            if self.trem_on { self.trem_depth } else { 0. },
             f32::from(self.phaser_on),
             self.chorus_mix,
             self.volume,
         ];
         let trem_increment = if let Some(cpb) = self.trem_sync {
-            if playing && self.trem_depth > 0.0 {
+            if playing && self.trem_on {
                 self.trem_phase = (beat * cpb).rem_euclid(1.0);
             }
             cpb / spb
@@ -265,11 +290,12 @@ impl Effects {
         for (&input, out) in mono.iter().zip(output) {
             let mut signal = self.dc_pole.mul_add(self.dc[1], input - self.dc[0]);
             self.dc = [input, signal];
-            if let Some((drive, compensation, eq)) = &mut self.preamp {
-                let d = signal * *drive;
-                signal = (d / (1.0 + d.abs()) + 0.08 * d / d.mul_add(d, 1.0)) * *compensation * 1.6;
-                signal = eq[0].tick(signal);
-                signal = eq[1].tick(signal);
+            if self.pre_on {
+                let d = signal * self.drive;
+                signal =
+                    (d / (1.0 + d.abs()) + 0.08 * d / d.mul_add(d, 1.0)) * self.compensation * 1.6;
+                signal = self.eq[0].tick(signal);
+                signal = self.eq[1].tick(signal);
             }
             for (smoothed, target) in self.smooth.iter_mut().zip(targets) {
                 *smoothed = (target - *smoothed).mul_add(self.smoothing, *smoothed);
@@ -296,14 +322,14 @@ impl Effects {
                     let t = (PI * cutoff.min(sr as f32 * 0.4) / sr as f32).tan();
                     let a = (t - 1.0) / (t + 1.0);
                     let memory = &mut self.phaser_memory[channel];
-                    let mut shifted = *sample + memory[4] * 0.35;
+                    let mut shifted = memory[4].mul_add(0.35, *sample);
                     for stage in &mut memory[..4] {
-                        let y = a * shifted + *stage;
-                        *stage = shifted - a * y;
+                        let y = a.mul_add(shifted, *stage);
+                        *stage = (-a).mul_add(y, shifted);
                         shifted = y;
                     }
                     memory[4] = shifted;
-                    *sample += (0.5 * (*sample + shifted) - *sample) * phaser;
+                    *sample = (0.5 * (*sample + shifted) - *sample).mul_add(phaser, *sample);
                 }
             }
             self.chorus[self.chorus_position] = stereo;
@@ -313,15 +339,18 @@ impl Effects {
                 for (channel, sample) in stereo.iter_mut().enumerate() {
                     self.chorus_phase[channel] =
                         phase_wrap(self.chorus_phase[channel] + [0.52, 0.63][channel] / sr);
-                    let phase = self.chorus_phase[channel] as f32 * TAU + [0.0, 1.7][channel];
-                    let delay = base + depth * phase.sin();
+                    let phase =
+                        (self.chorus_phase[channel] as f32).mul_add(TAU, [0.0, 1.7][channel]);
+                    let delay = depth.mul_add(phase.sin(), base);
                     let tap =
                         (self.chorus_position as f32 - delay).rem_euclid(CHORUS_FRAMES as f32);
                     let index = tap as usize;
                     let weight = tap - index as f32;
-                    let wet = self.chorus[index & (CHORUS_FRAMES - 1)][channel] * (1.0 - weight)
-                        + self.chorus[(index + 1) & (CHORUS_FRAMES - 1)][channel] * weight;
-                    *sample = *sample * (1.0 - 0.5 * chorus) + wet * 0.7 * chorus;
+                    let wet = self.chorus[index & (CHORUS_FRAMES - 1)][channel].mul_add(
+                        1.0 - weight,
+                        self.chorus[(index + 1) & (CHORUS_FRAMES - 1)][channel] * weight,
+                    );
+                    *sample = sample.mul_add(1.0 - 0.5 * chorus, wet * 0.7 * chorus);
                 }
             }
             self.chorus_position = (self.chorus_position + 1) & (CHORUS_FRAMES - 1);
@@ -345,5 +374,13 @@ impl Effects {
 }
 
 pub(super) fn tremolo_shape(phase: f64, inverse_tanh: f32) -> f32 {
-    tanh_precise(2.2 * (phase as f32 * TAU).sin()) * inverse_tanh
+    let x = 2.2 * (phase as f32 * TAU).sin();
+    // Keys.cpp fuses the tanhPrecise polynomial. Rounding each product changes the cabinet tail.
+    let square = x * x;
+    let numerator = x * square.mul_add(square.mul_add(378. + square, 17_325.), 135_135.);
+    let denominator = square.mul_add(
+        square.mul_add(square.mul_add(28., 3_150.), 62_370.),
+        135_135.,
+    );
+    numerator / denominator * inverse_tanh
 }

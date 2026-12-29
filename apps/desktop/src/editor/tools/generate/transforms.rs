@@ -30,7 +30,6 @@ pub(super) fn arpeggiate(input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) ->
         if end - start < rate * 0.5 {
             end = start + rate;
         }
-        end = end.min(ctx.len);
         let mut pitches = BTreeMap::new();
         for octave in 0..octave_count {
             for note in chord {
@@ -77,7 +76,8 @@ pub(super) fn arpeggiate(input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) ->
         let velocity = chord.iter().map(|note| note.velocity).sum::<f64>() / chord.len() as f64;
         for step in 0..=MAX_OUTPUT {
             let time = start + step as f64 * rate;
-            if time >= end - 1e-6 {
+            // Decay follows the full chord even if the clip cuts off its tail.
+            if time >= end - 1e-6 || time >= ctx.len - 1e-9 {
                 break;
             }
             let fade = if end - start <= rate {
@@ -120,17 +120,24 @@ pub(super) fn connect(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) -
     let gate = s.value("gate");
     let velocity = s.value("velocity");
     let max_steps = s.int("maxsteps");
+    sort(&mut input);
     let top: Vec<_> = chords(input.clone())
         .into_iter()
-        .map(|group| *group.last().unwrap())
-        .collect();
-    let indices: BTreeMap<_, _> = input
-        .iter()
-        .enumerate()
-        .map(|(index, note)| (note.source, index))
+        .map(|group| {
+            let highest = group.last().unwrap();
+            // Connect uses the first matching source if this pitch is doubled.
+            let first = input.partition_point(|note| highest.start - note.start >= 1e-9);
+            first
+                + input[first..]
+                    .iter()
+                    .position(|note| {
+                        note.pitch == highest.pitch && (note.start - highest.start).abs() < 1e-9
+                    })
+                    .expect("highest note in the source chord")
+        })
         .collect();
     for pair in top.windows(2) {
-        let [a, b] = [pair[0], pair[1]];
+        let [a, b] = [input[pair[0]], input[pair[1]]];
         if a.pitch == b.pitch {
             continue;
         }
@@ -144,7 +151,7 @@ pub(super) fn connect(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) -
         }
         let run = b.start - f64::from(steps) * rate;
         if a.end() > run {
-            input[indices[&a.source]].length = (run - a.start).max(TOOL_MIN_LENGTH);
+            input[pair[0]].length = (run - a.start).max(TOOL_MIN_LENGTH);
         }
         for step in 0..steps {
             let f = f64::from(step + 1) / f64::from(steps + 1);

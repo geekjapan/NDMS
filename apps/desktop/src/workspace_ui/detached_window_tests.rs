@@ -11,6 +11,8 @@ use super::*;
 
 mod clip_scope;
 mod device_chain;
+mod modular;
+mod worn_paint;
 
 const ROOT: ViewportId = ViewportId::ROOT;
 
@@ -233,13 +235,78 @@ fn piano_cursor(output: &FullOutput) -> f32 {
         .iter()
         .find_map(|shape| match &shape.shape {
             Shape::LineSegment { points, stroke }
-                if stroke.color == AMBER && points[0].x == points[1].x =>
+                if stroke.color == color(AMBER) && points[0].x == points[1].x =>
             {
                 Some(points[0].x)
             }
             _ => None,
         })
         .expect("Piano roll playhead")
+}
+
+#[test]
+fn closing_the_mixer_window_remembers_its_placement_until_dock_is_chosen() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Stereo Map");
+    ui.click(ROOT, "Pop out");
+    assert!(ui.root.viewport_output.contains_key(&mixer_id()));
+    let mut close = raw(mixer_id(), true, vec![]);
+    close
+        .viewports
+        .get_mut(&mixer_id())
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    ui.frame(close);
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
+    assert!(!text_is_painted(&ui.root, "Pop out"));
+    assert_eq!(control(&ui.root, "Mixer").1.toggled(), Some(Toggled::False));
+    ui.click(ROOT, "Mixer");
+    ui.inspect(mixer_id(), |out| {
+        assert_eq!(control(out, "Stereo Map").1.toggled(), Some(Toggled::True))
+    });
+    ui.frame(raw(
+        mixer_id(),
+        true,
+        vec![key(Key::Escape, Modifiers::NONE)],
+    ));
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
+    ui.click(ROOT, "Mixer");
+    ui.control(mixer_id(), "Dock mixer", AccessAction::Click, None);
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
+    assert_eq!(
+        control(&ui.root, "Stereo Map").1.toggled(),
+        Some(Toggled::True)
+    );
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn floating_mixer_updates_its_minimum_without_resizing_the_user_window() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Pop out");
+    let mixer = mixer_id();
+    ui.idle(mixer);
+    let limits = |ui: &DesktopWindows| {
+        let window = &ui.root.viewport_output[&mixer].builder;
+        (window.min_inner_size.unwrap(), window.inner_size.unwrap())
+    };
+    let (strips, initial) = limits(&ui);
+    assert!(initial.y >= strips.y);
+    ui.click(mixer, "Stereo Map");
+    ui.idle(mixer);
+    let (map, size) = limits(&ui);
+    assert_eq!(map.x, strips.x);
+    assert!((map.y - strips.y - 16.).abs() < 1., "{map:?} {strips:?}");
+    assert_eq!(size, initial);
+    ui.click(mixer, "Strips");
+    ui.idle(mixer);
+    assert_eq!(limits(&ui), (strips, initial));
 }
 
 #[test]
@@ -1109,7 +1176,7 @@ fn piano_follow_line(output: &FullOutput) -> Option<(Rect, f32)> {
             points: [top, bottom],
             stroke,
         } = &entry.shape
-            && stroke.color == AMBER
+            && stroke.color == color(AMBER)
             && top.x == bottom.x
             && f64::from(top.y) >= roll.y0
             && (f64::from(bottom.y) - roll.y1).abs() < 0.1
@@ -1550,16 +1617,18 @@ fn f1880_detached_palette_draws_and_dispatches_once_in_its_source_window() {
         ));
         assert!(palette_drawn(&ui, source));
         ui.frame(raw(source, true, vec![Event::Text("envelopes".into())]));
+        let before = control(&ui.root, "Automation").1.toggled();
         let mut toggles = 0;
         ui.frame_with(
             raw(source, true, vec![key(Key::Enter, Modifiers::NONE)]),
             |app, action, ctx| {
-                toggles += usize::from(matches!(action, Action::ToggleAutomationMode));
+                toggles += usize::from(matches!(action, Action::RunPaletteCommand(crate::settings::Shortcut::AutomationMode, _, host) if host == source));
                 app.dispatch(action, ctx);
             },
         );
         ui.idle(source);
         assert_eq!(toggles, 1);
+        assert_ne!(control(&ui.root, "Automation").1.toggled(), before);
         assert!(!palette_drawn(&ui, source));
         ui.inspect(source, |output| {
             assert_eq!(
@@ -2293,5 +2362,59 @@ fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrollin
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(pages.len(), 4, "{pages:?}");
+    assert_eq!(pages.len(), 15, "{pages:?}");
+    for title in ["Audio", "Language", "Shortcuts", "Plug-ins", "Updates"] {
+        let label = format!("Settings: {title}   ·   Settings");
+        assert!(pages.contains(&label.as_str()), "{pages:?}");
+    }
+}
+
+#[test]
+fn f0383_floating_strips_refit_on_folds_and_share_the_arrangement() {
+    let mut ui = DesktopWindows::new();
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion": 39, "tracks": [
+                {"name":"One","type":0,"groupId":1},
+                {"name":"Kit","type":3},
+                {"name":"Two","type":0,"groupId":1},
+                {"name":"Three","type":0,"groupId":1},
+                {"name":"Room","type":2,"returnIndex":0}
+            ]
+        }))
+        .unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    ui.idle(ROOT);
+    ui.click(ROOT, "Pop out");
+    let id = mixer_id();
+    ui.idle(id);
+    let width = |ui: &DesktopWindows| ui.root.viewport_output[&id].builder.inner_size.unwrap().x;
+    let expanded = width(&ui);
+    ui.click(id, "Collapse Kit");
+    ui.idle(ROOT);
+    control(&ui.root, "Expand Kit in Arrangement");
+    ui.inspect(id, |out| {
+        control(out, "Group · Kit +3");
+        control(out, "Mixer · Room");
+    });
+    let collapsed = width(&ui);
+    assert!(expanded > collapsed, "{expanded} vs {collapsed}");
+    ui.click(ROOT, "Expand Kit in Arrangement");
+    ui.idle(id);
+    assert_eq!(width(&ui), expanded);
+    ui.click(id, "Compact");
+    ui.idle(id);
+    assert!(width(&ui) < expanded);
+    ui.click(id, "Mixer · Two");
+    assert_eq!(
+        ui.app.workspace.as_ref().unwrap().selected_track(),
+        ui.app.workspace.as_ref().unwrap().session.track_id(2)
+    );
+    ui.control(id, "Dock mixer", AccessAction::Click, None);
+    ui.idle(ROOT);
+    assert_eq!(
+        control(&ui.root, "Compact").1.toggled(),
+        Some(Toggled::True)
+    );
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
 }

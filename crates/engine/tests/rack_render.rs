@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "rack_render/bend.rs"]
+mod bend;
+#[path = "rack_render/grain.rs"]
+mod grain;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -242,6 +247,134 @@ fn instrument_and_nested_drum_racks_reach_the_engine_from_native_states() {
     assert_eq!(first[94], [0.0; 2]);
     assert_ne!(first[109], [0.0; 2]);
     assert_eq!(first, tap(&doc, 0, 512, 127));
+}
+
+fn sampler_drum(frames: i64) -> RackState {
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 60,
+        instrument: Child {
+            kind: 1,
+            ..Child::default()
+        },
+        sampler: Some(ndms_racks::EmbeddedSample {
+            root: 60,
+            loop_enabled: false,
+            channels: 1,
+            frames,
+            sample_rate: RATE.into(),
+            samples: (0..frames).map(|i| (i % 53 - 26) as f32 / 64.).collect(),
+        }),
+        ..Chain::default()
+    });
+    drum
+}
+
+#[test]
+fn drum_sampler_releases_a_lifted_key_when_a_lane_ends_one_shot_playback() {
+    let folder = tempfile::tempdir().unwrap();
+    let state = sampler_drum(4096).encode().unwrap();
+    let mut track = instrument(4, "drum.bin", json!([note(60, 127, 0, 256)]));
+    let make = |track: &Value| project(folder.path(), json!([track]), &[("drum.bin", &state)]);
+    let plain = tap(&make(&track), 0, 8192, 128);
+    assert!(plain[2048..].iter().any(|frame| frame[0].abs() > 0.01));
+    for id in ["loopmode", "voicemode"] {
+        track["automation"] = json!([{
+            "target":3, "chain":0, "slot":-1, "deviceIndex":-1, "pluginParamId":id,
+            "points":[{"beat":0,"value":0.0}, {"beat":512./FPB,"value":0.0},
+                      {"beat":512./FPB,"value":0.5}]
+        }]);
+        let doc = make(&track);
+        let pcm = tap(&doc, 0, 8192, 128);
+        assert_eq!(pcm[..512], plain[..512]);
+        assert!(pcm[512..640].iter().any(|frame| frame[0].abs() > 0.01));
+        assert!(pcm[1024..].iter().all(|frame| *frame == [0.; 2]), "{id}");
+        assert_eq!(pcm, tap(&doc, 0, 8192, 73));
+    }
+}
+
+#[test]
+fn drum_exports_cover_unsliced_one_shots_at_the_played_pitch() {
+    let folder = tempfile::tempdir().unwrap();
+    for (explicit, tune, transpose, frames) in [
+        (false, 0, None, 16384),
+        (true, -12, None, 32768),
+        (false, 0, Some(0.0), 65536),
+    ] {
+        let mut drum = sampler_drum(16384);
+        let mut track = instrument(4, "drum.bin", json!([note(60, 127, 0, 256)]));
+        if explicit {
+            let program = ndms_instruments::SamplerProgram::default().rack_pad(0..16384);
+            let state =
+                ndms_instruments::sampler_program_state(&json!({}), None, &program).unwrap();
+            drum.chains[0].instrument.payload = Payload::Bytes(
+                ndms_instruments::sampler_control_state(&json!({}), &state, 17, 0.5).unwrap(),
+            );
+        }
+        drum.chains[0].tune = tune;
+        if let Some(value) = transpose {
+            track["automation"] = json!([{
+                "target":3, "chain":0, "slot":-1, "deviceIndex":-1, "pluginParamId":"transpose",
+                "points":[{"beat":0,"value":value}]
+            }]);
+        }
+        let doc = project(
+            folder.path(),
+            json!([track]),
+            &[("drum.bin", &drum.encode().unwrap())],
+        );
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let end = renderer.duration_frames() as usize;
+        assert!(
+            (frames..=frames * 2).contains(&end),
+            "{end} for {frames} frames"
+        );
+        let audio = renderer.render(end, 97).unwrap();
+        assert!(
+            audio.frames[frames - 32..frames]
+                .iter()
+                .any(|x| x[0].abs() > 0.01)
+        );
+        assert_eq!(audio.frames.last(), Some(&[0.; 2]));
+    }
+}
+
+#[test]
+fn synced_drum_pad_uses_the_song_tempo_until_a_gate_owns_the_release() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut drum = sampler_drum(16384);
+    let track = instrument(4, "drum.bin", json!([note(60, 127, 0, 256)]));
+    let mut program = ndms_instruments::SamplerProgram::default();
+    program.playback = ndms_instruments::SamplerPlayback::Sync;
+    program.source_bpm = 120.;
+    for gated in [false, true] {
+        if gated {
+            program.policy = ndms_instruments::SamplerSlicePolicy::Gate;
+        }
+        drum.chains[0].instrument.payload = Payload::Bytes(
+            ndms_instruments::sampler_program_state(&json!({}), None, &program).unwrap(),
+        );
+        let doc = project(
+            folder.path(),
+            json!([track]),
+            &[("drum.bin", &drum.encode().unwrap())],
+        );
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["bpm"] = json!(60);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let end = renderer.duration_frames() as usize;
+        let pcm = renderer.render(end, 128).unwrap().frames;
+        assert!(pcm[..256].iter().any(|frame| frame[0].abs() > 0.001));
+        if gated {
+            assert!(end < 16384);
+            assert!(pcm[1024..].iter().all(|frame| *frame == [0.; 2]));
+        } else {
+            assert!(end >= 32768);
+            assert!(pcm[30000..].iter().any(|frame| frame[0].abs() > 0.001));
+        }
+        assert_eq!(pcm.last(), Some(&[0.; 2]));
+    }
 }
 
 #[test]
@@ -1006,6 +1139,58 @@ fn operator_curves_reach_held_notes_in_song_and_rack_exports() {
 }
 
 #[test]
+fn rack_exports_include_the_full_pitch_shifted_mosaic_release_sample() {
+    let folder = tempfile::tempdir().unwrap();
+    ndms_media::Audio {
+        sample_rate: RATE,
+        frames: (0..16384)
+            .map(|i| [(i % 63 - 31) as f32 / 128.; 2])
+            .collect(),
+    }
+    .write_pcm16(&folder.path().join("tone.wav"))
+    .unwrap();
+    let state = ndms_instruments::with_mosaic_program(
+        None,
+        "mosaic 1\nfile tone.wav\nzone f=0 root=60 klo=60 khi=60 lm=1\nzone f=0 root=60 klo=60 khi=60 trig=1\n",
+    )
+    .unwrap();
+    for (rack_kind, kind) in [(RackKind::Instrument, 3), (RackKind::Drum, 4)] {
+        let mut rack = RackState::empty(rack_kind);
+        rack.chains.push(Chain {
+            trigger: 60,
+            instrument: Child {
+                kind: 17,
+                payload: Payload::Bytes(state.clone()),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let bytes = rack.encode().unwrap();
+        let make = |track: &Value| {
+            let doc = project(folder.path(), json!([track]), &[("rack.bin", &bytes)]);
+            Renderer::prepare(&doc, RATE).unwrap()
+        };
+        let mut track = instrument(kind, "rack.bin", json!([note(60, 127, 0, 5700)]));
+        let plain_end = make(&track).duration_frames();
+        track["automation"] = json!([{
+            "target":3, "chain":0, "slot":-1, "deviceIndex":-1, "pluginParamId":"transpose",
+            "points":[{"beat":0, "value":0.5}, {"beat":0.125, "value":0.0}]
+        }]);
+        let mut renderer = make(&track);
+        let end = renderer.duration_frames() as usize;
+        let audio = renderer.render(end, 97).unwrap();
+        assert!(
+            audio.frames[plain_end as usize..]
+                .iter()
+                .any(|x| x[0].abs() > 0.001)
+        );
+        assert_eq!(audio.frames.last(), Some(&[0.0; 2]));
+        track["automation"][0]["suppressRead"] = json!(true);
+        assert_eq!(make(&track).duration_frames(), plain_end);
+    }
+}
+
+#[test]
 fn automated_operator_release_is_audible_past_the_preset_tail() {
     let folder = tempfile::tempdir().unwrap();
     let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
@@ -1184,4 +1369,84 @@ fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
         .map(|(a, b)| (a - b).abs())
         .fold(0_f32, f32::max);
     assert!(peak < 2e-6, "error after lane removal: {peak}");
+}
+
+#[test]
+fn observing_midi_instrument_and_audio_racks_preserves_pcm_without_heap_operations() {
+    use ndms_racks::EmbeddedSample;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut instrument_rack = RackState::empty(RackKind::Instrument);
+    instrument_rack.chains.push(Chain {
+        instrument: Child {
+            kind: 1,
+            ..Default::default()
+        },
+        sampler: Some(EmbeddedSample {
+            root: 60,
+            loop_enabled: false,
+            channels: 1,
+            frames: 4096,
+            sample_rate: f64::from(RATE),
+            samples: vec![0.25; 4096],
+        }),
+        ..Default::default()
+    });
+    let mut midi = RackState::empty(RackKind::Midi);
+    midi.chains.push(Chain::default());
+    let mut audio = RackState::empty(RackKind::Audio);
+    audio.chains = vec![
+        Chain {
+            pan: -1.,
+            ..Default::default()
+        },
+        Chain {
+            pan: 1.,
+            ..Default::default()
+        },
+    ];
+    let parallel = audio.encode().unwrap();
+    audio.mode = 1;
+    let mut track = instrument(3, "instrument", json!([note(60, 103, 0, 4096)]));
+    track["midiEffects"] = json!([{"kind":6,"state":"plugin-states/midi"}]);
+    track["devices"] = json!([
+        {"builtinKind":5,"state":"plugin-states/parallel"},
+        {"builtinKind":5,"state":"plugin-states/series"}
+    ]);
+    let doc = project(
+        root.path(),
+        json!([track]),
+        &[
+            ("instrument", &instrument_rack.encode().unwrap()),
+            ("midi", &midi.encode().unwrap()),
+            ("parallel", &parallel),
+            ("series", &audio.encode().unwrap()),
+        ],
+    );
+    let reference = tap(&doc, 0, 2048, 64);
+    assert!(reference.iter().flatten().any(|&x| x != 0.0));
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let observers = renderer.observe_racks();
+    assert_eq!(observers.len(), 4);
+    let mut signal = [[0.0; 2]; 2048];
+    let mut main = [[0.0; 2]; 64];
+    HEAP_OPS.set(Some(0));
+    for block in signal.chunks_mut(64) {
+        renderer.process_track_tap(&mut main, 0, block).unwrap();
+    }
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(
+        signal
+            .iter()
+            .flatten()
+            .zip(reference.iter().flatten())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    for observer in observers {
+        assert!(
+            observer.readback.chain_level(0).unwrap() > 0.,
+            "{:?}",
+            observer.address
+        );
+    }
 }

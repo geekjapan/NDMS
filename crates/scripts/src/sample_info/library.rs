@@ -72,7 +72,7 @@ pub(crate) fn query(
     catalog.query_script_snapshot(name, args)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "worker"))]
 mod tests {
     use super::*;
     use crate::sample_info::SampleInfo;

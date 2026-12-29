@@ -16,7 +16,10 @@ fn project(ctx: &Context) -> (tempfile::TempDir, Desktop) {
     project_with(ctx, |_| {})
 }
 
-fn project_with(ctx: &Context, configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Desktop) {
+pub(super) fn project_with(
+    ctx: &Context,
+    configure: impl FnOnce(&mut Value),
+) -> (tempfile::TempDir, Desktop) {
     let mut frames = vec![[0.125, 0.125]; 24_000];
     frames[6_000..12_000].fill([0.5, -0.125]);
     frames[12_000..18_000].fill([-0.25, 0.375]);
@@ -242,8 +245,8 @@ fn f0897_arrangement_drag_peeks_and_assigns_the_reversed_trim_in_one_undo() {
     let audio = Audio::read(&document.resolve_sample(sample).unwrap()).unwrap();
     assert_eq!(audio.sample_rate, 24_000);
     assert_eq!(audio.frames.len(), 12_000);
-    assert_eq!(audio.frames[1_000], [-0.25, 0.375]);
-    assert_eq!(audio.frames[10_000], [0.5, -0.125]);
+    assert!(audio.frames[..6_000].iter().all(|f| *f == [-0.25, 0.375]));
+    assert!(audio.frames[6_000..].iter().all(|f| *f == [0.5, -0.125]));
     assert_eq!(session.stamp().revision, 1);
 
     let copy = temp.path().join("Reopened.nota");
@@ -259,7 +262,7 @@ fn f0897_arrangement_drag_peeks_and_assigns_the_reversed_trim_in_one_undo() {
     assert!(!self::session(&app).can_undo());
 }
 
-fn warp_arrangement_clip(manifest: &mut Value) {
+pub(super) fn warp_arrangement_clip(manifest: &mut Value) {
     manifest["transport"]["bpm"] = json!(90);
     let clip = &mut manifest["tracks"][0]["audioClips"][0];
     clip["reversed"] = json!(false);
@@ -293,7 +296,7 @@ fn render_sampler_drop(document: &ProjectDocument, bpm: u32) -> Vec<[f32; 2]> {
         .frames
 }
 
-fn drop_on_sampler(app: &mut Desktop, ctx: &Context) {
+fn drop_on_instrument(app: &mut Desktop, ctx: &Context) {
     let clip = pos2(
         8. + HEADER + 1.5 * 28.,
         8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
@@ -316,7 +319,7 @@ fn f1136_sampler_keeps_trimmed_warp_pcm_markers_and_tempo_in_one_undo() {
         .resolve_sample("samples/input.wav")
         .unwrap();
     let source_bytes = fs::read(&source).unwrap();
-    drop_on_sampler(&mut app, &ctx);
+    drop_on_instrument(&mut app, &ctx);
 
     let document = session(&app).document();
     assert_eq!(document.manifest()["tracks"][0], before["tracks"][0]);
@@ -372,7 +375,7 @@ fn f1136_sampler_keeps_trimmed_warp_pcm_markers_and_tempo_in_one_undo() {
     assert!(!session(&app).can_undo());
 }
 
-fn load_trim_waveform(workspace: &mut Workspace) {
+pub(super) fn load_trim_waveform(workspace: &mut Workspace) {
     let sample = "samples/input.wav";
     let audio = Audio::read(&workspace.session.document().resolve_sample(sample).unwrap()).unwrap();
     workspace.assets.waveforms.insert(
@@ -382,6 +385,134 @@ fn load_trim_waveform(workspace: &mut Workspace) {
         ))),
     );
     workspace.refresh();
+}
+
+fn has_separate_peaks(output: &egui::FullOutput, ink: Color32, x: f32, step: f32) -> bool {
+    let peak = |frame: f32| {
+        let center = x + (frame + 0.5) * step;
+        output.shapes.iter().any(|shape| {
+            let mid = shape.clip_rect.center().y;
+            matches!(&shape.shape, Shape::Mesh(mesh) if mesh.vertices.iter().any(|v|
+                v.color == ink && (v.pos.x - center).abs() <= 1.0 && v.pos.y < mid - 8.))
+        })
+    };
+    peak(1.) && !peak(5.) && peak(9.)
+}
+
+fn wait_for_peaks(
+    app: &mut Desktop,
+    ctx: &Context,
+    time: f64,
+    check: impl Fn(&egui::FullOutput) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let workspace = app.workspace.as_mut().unwrap();
+        if workspace.assets.poll() {
+            workspace.refresh();
+        }
+        let output = frame(app, ctx, time, vec![]);
+        if check(&output) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "two transients still merge at {time}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn f0904_zoomed_lanes_resolve_different_windows_of_one_wav_and_follow_scroll() {
+    let ctx = Context::default();
+    let mut frames = vec![[0.; 2]; 1_572_864];
+    for base in [768000, 960000, 768300, 959700] {
+        frames[base + 1] = [1., -1.];
+        frames[base + 9] = [0.9, -0.9];
+    }
+    let (_temp, mut app) = project_with_audio(&ctx, frames, |m| {
+        m["tracks"] = json!([
+            {"type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":1,"sourceOffsetFrames":756000,"lengthFrames":24000}]},
+            {"type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":1,"sourceOffsetFrames":936000,"lengthFrames":48000,
+                "warpEnabled":1,"warpMode":5,"warpBeats":4,"warpPlayStart":1,"warpPlayEnd":3,"reversed":true,
+                "warpMarkers":[{"src":936000,"beat":0},{"src":960000,"beat":2},{"src":984000,"beat":4}]}]}
+        ]);
+    });
+    let w = app.workspace.as_mut().unwrap();
+    let ink = |row: usize| track_color(w.song.tracks[row].color).gamma_multiply(140. / 255.);
+    let (forward, reverse) = (ink(0), ink(1));
+    w.arrangement.pixels_per_beat = 96000.;
+    let x = 8. + HEADER + 360.;
+    for shift in [0., 300., 0.] {
+        app.workspace.as_mut().unwrap().arrangement.first_beat =
+            2. + shift / 12000. - 360. / 96000.;
+        wait_for_peaks(&mut app, &ctx, 1., |o| {
+            has_separate_peaks(o, forward, x, 8.) && has_separate_peaks(o, reverse, x, -8.)
+        });
+    }
+    assert!(!session(&app).can_undo());
+}
+
+#[test]
+fn f0904_reverse_trim_reveals_the_original_samples_in_preview_and_after_undo_redo() {
+    let ctx = Context::default();
+    let mut frames = vec![[0.; 2]; 196_608];
+    frames[95998] = [1., -1.];
+    frames[95990] = [0.9, -0.9];
+    let (temp, mut app) = project_with_audio(&ctx, frames, |m| {
+        m["tracks"] = json!([{"type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":1,
+            "sourceOffsetFrames":96000,"lengthFrames":24000,"reversed":true}]}]);
+    });
+    let workspace = app.workspace.as_mut().unwrap();
+    load_trim_waveform(workspace);
+    let ink = track_color(workspace.song.tracks[0].color).gamma_multiply(140. / 255.);
+    workspace.arrangement.pixels_per_beat = 96000.;
+    workspace.arrangement.first_beat = 3. - 320. / 96000.;
+    workspace.arrangement.grid_settings.snap = false;
+    let before = session(&app).document().manifest().clone();
+    let x = 8. + HEADER + 320.;
+    let edge = pos2(x - 1., 8. + OVERVIEW + sections::HEIGHT + RULER + ROW / 2.);
+    let end = edge + vec2(160., 0.);
+    press(&mut app, &ctx, 0., edge);
+    frame(&mut app, &ctx, 0.1, vec![Event::PointerMoved(end)]);
+    wait_for_peaks(&mut app, &ctx, 0.15, |o| {
+        has_separate_peaks(o, themed(AMBER).gamma_multiply(140. / 255.), x, 8.)
+    });
+    assert_eq!(session(&app).document().manifest(), &before);
+    frame(&mut app, &ctx, 0.2, vec![pointer(end, false)]);
+    let after = session(&app).document().manifest().clone();
+    let clip = &after["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["lengthFrames"], 24020);
+    assert_eq!(clip["sourceOffsetFrames"], 95980.);
+    wait_for_peaks(&mut app, &ctx, 0.25, |o| has_separate_peaks(o, ink, x, 8.));
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    assert!(!has_separate_peaks(
+        &frame(&mut app, &ctx, 0.3, vec![]),
+        ink,
+        x,
+        8.
+    ));
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+    wait_for_peaks(&mut app, &ctx, 0.4, |o| has_separate_peaks(o, ink, x, 8.));
+    let path = temp.path().join("Trim.nota");
+    ndms_storage::save_as(session(&app).document(), &path).unwrap();
+    let restored = ProjectDocument::open(&path).unwrap();
+    let saved = &restored.manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(saved["sourceOffsetFrames"], 95980.);
+    assert_eq!(saved["lengthFrames"], 24020);
+    assert_eq!(saved["reversed"], true);
+
+    // Rebuild the overview and detail from the saved asset with disk streaming.
+    let mut reopened = Workspace::new(restored, &ctx, true);
+    reopened.arrangement.show_time = false;
+    reopened.arrangement.pixels_per_beat = 96000.;
+    reopened.arrangement.first_beat = 3. - 320. / 96000.;
+    app.workspace = Some(reopened);
+    wait_for_peaks(&mut app, &ctx, 0.5, |o| has_separate_peaks(o, ink, x, 8.));
+    assert!(!session(&app).can_undo());
 }
 
 #[test]
@@ -780,7 +911,7 @@ fn f1136_sampler_preserves_the_split_forward_warp_window() {
         .find(|clip| clip["startBeat"] == 1.25)
         .unwrap();
     assert!(!right["warpSourceWindow"].is_null());
-    drop_on_sampler(&mut app, &ctx);
+    drop_on_instrument(&mut app, &ctx);
 
     let s = session(&app);
     let track = s.track_id(1).unwrap();
@@ -830,7 +961,7 @@ fn f1136_sampler_keeps_a_consolidated_tempo_ramp_editable() {
             .unwrap(),
     )
     .unwrap();
-    drop_on_sampler(&mut app, &ctx);
+    drop_on_instrument(&mut app, &ctx);
     let s = session(&app);
     let track = s.track_id(1).unwrap();
     let (program, _) = s.sampler_editor_program(track).unwrap();
@@ -887,7 +1018,7 @@ fn f1136_sampler_keeps_extreme_forward_warp_editable() {
             ]);
         });
         let before = session(&app).document().manifest().clone();
-        drop_on_sampler(&mut app, &ctx);
+        drop_on_instrument(&mut app, &ctx);
         let s = session(&app);
         assert_eq!(s.stamp().revision, 1);
         let document = s.document();
@@ -983,7 +1114,7 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
             manifest["tracks"][0]["audioClips"][0]["pitchSemitones"] = json!(pitch);
         });
         let before = session(&app).document().manifest().clone();
-        drop_on_sampler(&mut app, &ctx);
+        drop_on_instrument(&mut app, &ctx);
         let s = session(&app);
         assert_eq!(s.stamp().revision, 1);
         assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
@@ -1084,7 +1215,7 @@ fn f1136_sampler_preserves_loop_phase_repeats_and_partial_tail() {
         .resolve_sample("samples/input.wav")
         .unwrap();
     let source = Audio::read(&source).unwrap();
-    drop_on_sampler(&mut app, &ctx);
+    drop_on_instrument(&mut app, &ctx);
     let s = session(&app);
     assert_eq!(s.stamp().revision, 1);
     assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
@@ -1178,7 +1309,7 @@ fn f1136_sampler_keeps_loop_silence_and_extreme_ratios_editable() {
             }
         });
         let before = session(&app).document().manifest().clone();
-        drop_on_sampler(&mut app, &ctx);
+        drop_on_instrument(&mut app, &ctx);
         let s = session(&app);
         assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
         let path = temp.path().join("Loop.nota");
@@ -1245,7 +1376,7 @@ fn f1136_sampler_imports_the_proportionally_trimmed_reverse_warp_as_raw_pcm() {
             clip["loop"] = json!({"begin": 0.125, "end": 0.75, "offset": 0.25, "duration": 1.5});
         });
         let before = session(&app).document().manifest().clone();
-        drop_on_sampler(&mut app, &ctx);
+        drop_on_instrument(&mut app, &ctx);
         let s = session(&app);
         assert_eq!(s.stamp().revision, 1);
         assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
@@ -1300,7 +1431,7 @@ fn f1136_sampler_crops_before_interpolating_native_warp_markers_and_bpm() {
             clip["warpPlayEnd"] = json!(1.375);
         });
         let before = session(&app).document().manifest().clone();
-        drop_on_sampler(&mut app, &ctx);
+        drop_on_instrument(&mut app, &ctx);
         let path = temp.path().join("Sync.nota");
         ndms_storage::save_as(session(&app).document(), &path).unwrap();
         let saved = ProjectSession::new(ProjectDocument::open(&path).unwrap());
@@ -1341,7 +1472,7 @@ fn f1136_sampler_does_not_copy_untrimmed_audio_from_outer_warp_anchors() {
             {"src":0,"beat":0.},{"src":12_000,"beat":0.25},{"src":24_000,"beat":1.}
         ]);
     });
-    drop_on_sampler(&mut app, &ctx);
+    drop_on_instrument(&mut app, &ctx);
     let s = session(&app);
     let (program, _) = s.sampler_editor_program(s.track_id(1).unwrap()).unwrap();
     let source = Audio::read(&s.document().resolve_sample("samples/input.wav").unwrap()).unwrap();
@@ -1361,7 +1492,7 @@ fn f1136_sampler_without_source_markers_stores_bpm_only() {
         warp_arrangement_clip(manifest);
         manifest["tracks"][0]["audioClips"][0]["warpMarkers"] = json!([]);
     });
-    drop_on_sampler(&mut app, &ctx);
+    drop_on_instrument(&mut app, &ctx);
     let saved = session(&app);
     let (program, _) = saved
         .sampler_editor_program(saved.track_id(1).unwrap())
@@ -1385,7 +1516,7 @@ fn f1136_sampler_repitch_keeps_raw_trim_and_derived_bpm() {
         });
     });
     let before = session(&app).document().manifest().clone();
-    drop_on_sampler(&mut app, &ctx);
+    drop_on_instrument(&mut app, &ctx);
     let document = session(&app).document();
     let path = temp.path().join("Repitch.nota");
     ndms_storage::save_as(document, &path).unwrap();
@@ -1507,7 +1638,7 @@ fn f1136_replacing_a_synced_drop_clears_timing_for_reverse_audio() {
                 &ctx,
             );
         } else {
-            drop_on_sampler(&mut app, &ctx);
+            drop_on_instrument(&mut app, &ctx);
         }
         let s = session(&app);
         let (first, _) = s.sampler_editor_program(track).unwrap();
@@ -1530,7 +1661,7 @@ fn f1136_replacing_a_synced_drop_clears_timing_for_reverse_audio() {
             session(&app).document().manifest()["tracks"][0]["audioClips"][0]["reversed"],
             true
         );
-        drop_on_sampler(&mut app, &ctx);
+        drop_on_instrument(&mut app, &ctx);
         let s = session(&app);
         assert_eq!(s.stamp().revision, before.revision + 1);
         let (next, _) = s.sampler_editor_program(track).unwrap();
@@ -1584,6 +1715,136 @@ fn f0897_drum_rack_assigns_the_first_free_pad_and_preserves_the_clip() {
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(session(&app).document().manifest(), &before);
     assert!(!session(&app).can_undo());
+}
+
+#[test]
+fn f0897_grain_and_racks_receive_unpitched_raw_warp_windows() {
+    for kind in [10, 3, 4] {
+        let ctx = Context::default();
+        let (temp, mut app) = project_with(&ctx, |manifest| {
+            warp_arrangement_clip(manifest);
+            let clip = &mut manifest["tracks"][0]["audioClips"][0];
+            clip["reversed"] = json!(true);
+            clip["pitchSemitones"] = json!(12);
+            manifest["tracks"][1]["instrument"]["kind"] = json!(kind);
+        });
+        let before = session(&app).document().manifest().clone();
+        drop_on_instrument(&mut app, &ctx);
+        assert_eq!(
+            session(&app).document().manifest()["tracks"][0],
+            before["tracks"][0]
+        );
+        let check = |s: &ProjectSession| {
+            let frames = if kind == 10 {
+                assigned_sampler_audio(s).frames
+            } else {
+                let rack = s
+                    .device_id(s.track_id(1).unwrap(), DeviceKind::Instrument, 0)
+                    .unwrap();
+                let state = s.rack_state(rack).unwrap();
+                let sample = state.chains.last().unwrap().sampler.as_ref().unwrap();
+                sample
+                    .samples
+                    .chunks_exact(2)
+                    .map(|pair| [pair[0], pair[1]])
+                    .collect()
+            };
+            // 0.5..1.5 of two beats crops the source to 9000..15000 before reversal.
+            assert_eq!(frames.len(), 6000, "instrument {kind}");
+            assert!(frames[..3000].iter().all(|f| *f == [-0.25, 0.375]));
+            assert!(frames[3000..].iter().all(|f| *f == [0.5, -0.125]));
+        };
+        check(session(&app));
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        check(session(&app));
+        let saved = temp.path().join("Copied.nota");
+        ndms_storage::save_as(session(&app).document(), &saved).unwrap();
+        check(&ProjectSession::new(ProjectDocument::open(&saved).unwrap()));
+    }
+}
+
+#[test]
+fn f0897_pad_voice_and_slot_use_the_trim_without_baking_in_pitch() {
+    let ctx = Context::default();
+    let (temp, mut app) = project_with(&ctx, |manifest| {
+        let clip = &mut manifest["tracks"][0]["audioClips"][0];
+        clip["pitchSemitones"] = json!(12);
+        clip["reversed"] = json!(false);
+        manifest["tracks"][1]["instrument"]["kind"] = json!(12);
+    });
+    let track = |index| session(&app).track_id(index).unwrap();
+    let rack = session(&app)
+        .device_id(track(2), DeviceKind::Instrument, 0)
+        .unwrap();
+    let clip = session(&app).clip_id(track(0), ClipKind::Audio, 0).unwrap();
+    let before = session(&app).document().manifest().clone();
+    for target in [
+        PreparedSampleTarget::RackInsert {
+            rack,
+            drum_pad: Some(48),
+        },
+        PreparedSampleTarget::RhythmVoice {
+            track: track(1),
+            voice: 5,
+        },
+        PreparedSampleTarget::SessionAudioSlot {
+            track: track(3),
+            scene: 2,
+            beat: 0.,
+        },
+    ] {
+        let source = ClipSample {
+            stamp: session(&app).stamp(),
+            clip,
+        };
+        ClipSampleDrop { source, target }.enqueue(&ctx);
+        finish_sample(&mut app, &ctx);
+    }
+    let after = session(&app).document().manifest().clone();
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    for _ in 0..3 {
+        app.dispatch(Action::Undo, &ctx);
+    }
+    assert_eq!(session(&app).document().manifest(), &before);
+    for _ in 0..3 {
+        app.dispatch(Action::Redo, &ctx);
+    }
+    assert_eq!(session(&app).document().manifest(), &after);
+    let saved = temp.path().join("Targets.nota");
+    ndms_storage::save_as(session(&app).document(), &saved).unwrap();
+    let s = ProjectSession::new(ProjectDocument::open(&saved).unwrap());
+    let rack = s
+        .device_id(s.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let state = s.rack_state(rack).unwrap();
+    let pad = state.chains.iter().find(|c| c.trigger == 48).unwrap();
+    let sample = pad.sampler.as_ref().unwrap();
+    assert_eq!(sample.frames, 12000);
+    assert_eq!(&sample.samples[..2], &[0.5, -0.125]);
+    assert_eq!(&sample.samples[23998..], &[-0.25, 0.375]);
+    let rows = &s.document().manifest()["tracks"];
+    let voice = &rows[1]["instrument"]["voiceSamples"][0];
+    assert_eq!(voice["voice"], 5);
+    let slot = &rows[3]["sessionSlots"][0];
+    assert_eq!(slot["scene"], 2);
+    for row in [voice, &slot["audio"]] {
+        let path = s
+            .document()
+            .resolve_sample(row["sample"].as_str().unwrap())
+            .unwrap();
+        let audio = Audio::read(&path).unwrap();
+        assert_eq!(audio.frames.len(), 12000);
+        assert!(
+            audio
+                .frames
+                .iter()
+                .flatten()
+                .copied()
+                .eq(sample.samples.iter().copied())
+        );
+    }
 }
 
 #[test]
@@ -1645,7 +1906,8 @@ fn f0897_held_clip_switches_to_session_and_drops_into_its_audio_slot() {
             RawInput {
                 events,
                 time: Some(time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
+                // The fourth row must be visible immediately after hovering Session.
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 980.))),
                 ..Default::default()
             },
             |ctx| {
@@ -1696,7 +1958,7 @@ fn f0897_held_clip_switches_to_session_and_drops_into_its_audio_slot() {
             .unwrap()
             .arrangement
             .drag
-            .map(|drag| (drag.id, drag.edge.is_some())),
+            .map(|drag| (drag.id, drag.placement.edge().is_some())),
     );
     draw(&mut app, 0.10, vec![Event::PointerMoved(session_tab)]);
     assert_eq!(app.view, crate::View::Arrangement);

@@ -42,7 +42,7 @@ unsafe extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    fn CFRelease(item: Ref);
+    fn CFRelease(item: *const c_void);
 }
 
 #[derive(Default)]

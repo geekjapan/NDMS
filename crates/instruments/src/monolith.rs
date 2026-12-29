@@ -3,7 +3,8 @@
 
 // Monolith oscillator, contour, and ladder behavior from Nota ea4778c2.
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::FRAC_PI_2;
+use std::f64::consts::TAU;
 
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
@@ -28,6 +29,9 @@ macro_rules! parameters {
 
         struct Params { $($field: f32),* }
         impl Params {
+            const CONTROLS: [fn(&mut Params) -> &mut f32; PARAMETERS.len()] =
+                [$(|p| &mut p.$field),*];
+
             fn read(values: [f32; 58]) -> Self {
                 let [$($field),*] = values;
                 Self { $($field),* }
@@ -47,6 +51,7 @@ parameters! {
     drift: 0.15, "normalized";
     legato: 0.0, "normalized";
     decayon: 0.0, "normalized";
+    // Nota exposes the A-440 switch for state and automation but never mixes a tone.
     a440: 0.0, "normalized";
     bendrange: 0.0, "2–12 semitones";
     priority: 1.0, "low, high, last";
@@ -97,46 +102,6 @@ parameters! {
     aenvexp: 0.0, "normalized";
 }
 
-fn control(index: usize) -> Option<fn(&mut Params) -> &mut f32> {
-    Some(match index {
-        0 => |p| &mut p.tune,
-        1 => |p| &mut p.glide,
-        3 => |p| &mut p.modmix,
-        7 => |p| &mut p.drift,
-        14 => |p| &mut p.unidetune,
-        15 => |p| &mut p.volume,
-        17 => |p| &mut p.velvca,
-        18 => |p| &mut p.velvcf,
-        19 => |p| &mut p.bend,
-        20 => |p| &mut p.modwheel,
-        24 => |p| &mut p.o2tune,
-        27 => |p| &mut p.o3tune,
-        29 => |p| &mut p.mix1lvl,
-        31 => |p| &mut p.mix2lvl,
-        33 => |p| &mut p.mix3lvl,
-        35 => |p| &mut p.noiselvl,
-        38 => |p| &mut p.extlvl,
-        40 => |p| &mut p.feedback,
-        41 => |p| &mut p.cutoff,
-        42 => |p| &mut p.emph,
-        43 => |p| &mut p.contour,
-        46 => |p| &mut p.fattack,
-        47 => |p| &mut p.fdecay,
-        48 => |p| &mut p.fsustain,
-        49 => |p| &mut p.aattack,
-        50 => |p| &mut p.adecay,
-        51 => |p| &mut p.asustain,
-        52 => |p| &mut p.fdcurve,
-        53 => |p| &mut p.frcurve,
-        55 => |p| &mut p.adcurve,
-        56 => |p| &mut p.arcurve,
-        _ => return None,
-    })
-}
-pub(super) fn automatable(index: usize) -> bool {
-    control(index).is_some()
-}
-
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
     kind: 13,
@@ -148,15 +113,18 @@ pub(crate) const REGISTRATION: Registration = Registration {
 struct Ladder {
     poles: [f64; 4],
     coefficient: f64,
+    resonance: f64,
 }
 
 impl Ladder {
-    fn set(&mut self, cutoff: f64, doubled_rate: f64) {
+    fn set(&mut self, cutoff: f64, resonance: f64, doubled_rate: f64) {
         let pole = (cutoff * 1.35).min(doubled_rate * 0.45);
         self.coefficient = (1.0 - (-TAU * pole / doubled_rate).exp()).min(0.995);
+        self.resonance = resonance;
     }
 
-    fn tick(&mut self, input: f64, resonance: f64, bass_compensation: bool) -> f64 {
+    fn tick(&mut self, input: f64, bass_compensation: bool) -> f64 {
+        let resonance = self.resonance;
         let saturate = |value: f64| value.clamp(-4.0, 4.0).tanh();
         for _ in 0..2 {
             let mut signal = saturate(input - resonance * 4.2 * saturate(self.poles[3]));
@@ -279,8 +247,6 @@ impl Monolith {
             decode_params(bytes, &mut values, true)?;
         }
         let params = Params::read(values);
-        // A-440 is editor state in Nota and does not enter the audio path.
-        let _ = params.a440;
         Ok(Self {
             amp: params.amp(sample_rate),
             filter: params.filter(sample_rate),
@@ -407,16 +373,29 @@ impl Params {
 }
 
 impl VoiceEngine for Monolith {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            56,
+            [self.params.arcurve, self.params.aenvexp],
+        )
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        let Some(control) = control(index) else {
+        let Some(control) = Params::CONTROLS.get(index) else {
             return;
         };
         *control(&mut self.params) = value;
         match index {
             19 => self.bend = value,
             20 => self.mod_wheel = value,
-            46..=48 | 52 | 53 => self.filter = self.params.filter(self.sample_rate),
-            49..=51 | 55 | 56 => self.amp = self.params.amp(self.sample_rate),
+            9 => {
+                self.filter = self.params.filter(self.sample_rate);
+                self.amp = self.params.amp(self.sample_rate);
+            }
+            46..=48 | 52..=54 => self.filter = self.params.filter(self.sample_rate),
+            49..=51 | 55..=57 => self.amp = self.params.amp(self.sample_rate),
             _ => {}
         }
     }
@@ -495,13 +474,15 @@ impl VoiceEngine for Monolith {
             return;
         }
         let sr = self.sample_rate;
-        let pitch = pitch_ratio(f64::from(p.tune - 0.5) * 5.0)
-            * pitch_ratio(f64::from(self.bend - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0));
+        let pitch = pitch_ratio((f64::from(p.tune) - 0.5) * 5.0)
+            * pitch_ratio(
+                (f64::from(self.bend) - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0),
+            );
         let wave = [p.o1wave, p.o2wave, p.o3wave].map(|w| steps(w, 5.0));
         let [rm1, rm2, rm3] = [p.o1range, p.o2range, p.o3range]
             .map(|r| [0.0625, 0.25, 0.5, 1.0, 2.0, 4.0][steps(r, 5.0)]);
-        let det2 = pitch_ratio(f64::from(p.o2tune - 0.5) * 14.0);
-        let det3 = pitch_ratio(f64::from(p.o3tune - 0.5) * 14.0);
+        let det2 = pitch_ratio((f64::from(p.o2tune) - 0.5) * 14.0);
+        let det3 = pitch_ratio((f64::from(p.o3tune) - 0.5) * 14.0);
         let [l1, l2, l3, noise_level, ext_level] = [
             (p.mix1lvl, p.mix1on),
             (p.mix2lvl, p.mix2on),
@@ -511,6 +492,7 @@ impl VoiceEngine for Monolith {
         ]
         .map(|(level, enabled)| if enabled > 0.5 { level } else { 0.0 });
         let feedback = p.feedback + ext_level * 0.5;
+        let mod_mix = f64::from(p.modmix);
         let cutoff = exp_map(p.cutoff, 16.0, 20_000.0);
         let key_amount = (f64::from(p.kbd1 > 0.5) + 2.0 * f64::from(p.kbd2 > 0.5)) / 3.0;
         let glide = if p.glideon > 0.5 && p.glide > 0.001 {
@@ -519,25 +501,33 @@ impl VoiceEngine for Monolith {
             1.0
         };
         let count = 1 + steps(p.unison, (UNISON - 1) as f32);
-        let spread = f64::from(p.unidetune);
-        let detunes: [(f64, f32); UNISON] = std::array::from_fn(|u| {
+        let spread = p.unidetune;
+        let detunes: [(f64, f32, f32); UNISON] = std::array::from_fn(|u| {
             let position = if count > 1 {
                 2.0 * u as f64 / (count - 1) as f64 - 1.0
             } else {
                 0.0
             };
-            let pan = ((0.5 + 0.5 * position * spread) * FRAC_PI_2) as f32;
+            let pan = (0.5 + 0.5 * position as f32 * spread) * FRAC_PI_2;
             (
-                2.0_f64.powf(spread * 50.0 * position / 1_200.0),
-                pan.cos() + pan.sin(),
+                (f64::from(spread) * 50.0 * position / 1_200.0).exp2(),
+                pan.cos(),
+                pan.sin(),
             )
         });
-        let mix_gain = MIX_PAN_SCALE / (count as f32).sqrt();
+        let mix_gain = (count as f32).sqrt().recip();
         let drift_depth = f64::from(p.drift) * 0.012;
 
         for frame in output {
             v.amp.tick_tracked(&self.amp);
             v.filter.tick_tracked(&self.filter);
+            // Monolith tracks the knobs through sustain, even after decay has ended.
+            if v.amp.stage == Stage::Sustain {
+                v.amp.level = self.amp.sustain;
+            }
+            if v.filter.stage == Stage::Sustain {
+                v.filter.level = self.filter.sustain;
+            }
             v.drift_phase += 0.7 / sr;
             if v.drift_phase >= 1.0 {
                 v.drift_phase -= 1.0;
@@ -564,8 +554,8 @@ impl VoiceEngine for Monolith {
                 f3 * (v.drift[2] * drift_depth).exp2() / sr,
                 true,
             );
-            let modulation = (osc3 * f64::from(1.0 - p.modmix) + f64::from(noise * p.modmix))
-                * f64::from(self.mod_wheel);
+            let modulation =
+                (osc3 * (1.0 - mod_mix) + f64::from(noise) * mod_mix) * f64::from(self.mod_wheel);
             let osc_mod = if p.oscmodon > 0.5 {
                 (modulation * 0.5).exp2()
             } else {
@@ -573,8 +563,8 @@ impl VoiceEngine for Monolith {
             };
             let f1 = note * rm1 * osc_mod * (v.drift[0] * drift_depth).exp2() / sr;
             let f2 = note * rm2 * det2 * osc_mod * (v.drift[1] * drift_depth).exp2() / sr;
-            let mut mix = 0.0;
-            for (u, &(detune, pan)) in detunes[..count].iter().enumerate() {
+            let (mut left, mut right) = (0.0, 0.0);
+            for (u, &(detune, pan_l, pan_r)) in detunes[..count].iter().enumerate() {
                 let s1 = if l1 > 0.0 {
                     oscillator(&mut v.phase[0][u], wave[0], f1 * detune, false)
                 } else {
@@ -587,11 +577,13 @@ impl VoiceEngine for Monolith {
                 };
                 let mut signal = (s1 * f64::from(l1) + s2 * f64::from(l2)) as f32;
                 if u == 0 {
-                    signal += (osc3 * f64::from(l3)) as f32 + noise * noise_level;
+                    signal += (osc3 * f64::from(l3) + f64::from(noise * noise_level)) as f32;
                 }
-                mix += signal * pan;
+                left += signal * pan_l;
+                right += signal * pan_r;
             }
-            mix = (mix * mix_gain + v.feedback * feedback * 0.9) * (1.0 + feedback * 2.0);
+            let mix = (left * MIX_PAN_SCALE + right * MIX_PAN_SCALE) * mix_gain;
+            let mix = (mix + v.feedback * feedback * 0.9) * (1.0 + feedback * 2.0);
             let mix = f64::from(mix.tanh());
             if v.control_count == 0 {
                 let key = v
@@ -603,16 +595,21 @@ impl VoiceEngine for Monolith {
                 } else {
                     0.0
                 };
-                let octaves = f64::from(p.contour) * 6.0 * f64::from(v.filter.level * vel)
-                    + key_amount * key
-                    + filt_mod;
-                v.ladder
-                    .set((cutoff * octaves.exp2()).min(sr * 0.48).max(16.0), sr * 2.0);
+                let octaves =
+                    f64::from(p.contour) * 6.0 * (f64::from(v.filter.level) * f64::from(vel))
+                        + key_amount * key
+                        + filt_mod;
+                v.ladder.set(
+                    (cutoff * octaves.exp2()).min(sr * 0.48).max(16.0),
+                    f64::from(p.emph),
+                    sr * 2.0,
+                );
                 v.control_count = 15;
             }
             v.control_count -= 1;
-            let filtered = v.ladder.tick(mix, f64::from(p.emph), p.basscomp > 0.5);
-            v.feedback = filtered as f32 * v.amp.level * (1.0 - p.velvca + p.velvca * v.velocity);
+            let filtered = v.ladder.tick(mix, p.basscomp > 0.5);
+            let amp = v.amp.level * (1.0 - p.velvca + p.velvca * v.velocity);
+            v.feedback = filtered as f32 * amp;
             let sample = v.feedback * p.volume;
             frame[0] += sample;
             frame[1] += sample;

@@ -5,7 +5,7 @@
 use eframe::egui::{self, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, PERCENT, Scale};
-use super::{Panel, tabs};
+use super::{Panel, physical::Dial, tabs};
 use crate::theme::{GRID, INK, LINE, MUTED, SOLO, WELL};
 
 const OFFSET: usize = 1;
@@ -20,31 +20,77 @@ const SCOPE_LEN: usize = WAVE + 128;
 const FILTER_LOW: f64 = 50.0;
 const FILTER_HIGH: f64 = 18_000.0;
 
+const REPEAT: usize = 15;
+const LATCH: usize = 16;
+
+fn repeat_button(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let key = ui.id().with("held-repeat");
+    let held = ui.data(|data| data.get_temp::<ndms_session::Stamp>(key)) == Some(panel.stamp);
+    let on = panel.value(REPEAT) >= 0.5;
+    let latch = panel.value(LATCH) >= 0.5;
+    let response = ui
+        .add(egui::Button::selectable(held || on, "Repeat").sense(Sense::click_and_drag()))
+        .on_hover_text(if latch {
+            "Toggle repeat"
+        } else {
+            "Hold to repeat the current slice"
+        });
+    controls.automation(ui, panel, REPEAT, &response, None);
+    let pressed = (response.is_pointer_button_down_on() || response.clicked())
+        && ui.input(|i| i.pointer.primary_pressed());
+    if latch {
+        if pressed || (response.clicked() && !response.clicked_by(egui::PointerButton::Primary)) {
+            panel.set(REPEAT, f64::from(!on));
+        }
+        return;
+    }
+    let cancelled = !response.enabled()
+        || ui.input(|i| {
+            !i.focused || i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed()
+        });
+    let holding = !cancelled
+        && (held || pressed)
+        && response.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.primary_down());
+    if holding {
+        ui.data_mut(|data| data.insert_temp(key, panel.stamp));
+        panel.preview(REPEAT, 1.);
+    } else if held {
+        ui.data_mut(|data| data.remove::<ndms_session::Stamp>(key));
+    }
+    if cancelled || !(holding || held) {
+        return;
+    }
+    if crate::record::parameters::graph_recording(ui.ctx(), panel.stamp) {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            panel.stamp,
+            ndms_session::Command::SetDeviceParameter {
+                device: panel.card.id,
+                index: REPEAT,
+                value: f64::from(holding),
+            },
+            !holding,
+        );
+    } else if !holding {
+        panel.set(REPEAT, 0.);
+    }
+}
+
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let (bar, interval, grid) = timing(panel);
     timeline(ui, panel, bar, interval, grid);
     ui.horizontal_wrapped(|ui| {
-        controls.choice(
-            ui,
-            panel,
-            0,
-            "Interval",
-            &["1/8", "1/4", "1/2", "1 Bar", "2 Bars", "4 Bars"],
-        );
-        if panel.value(16) >= 0.5 {
-            let repeating = panel.value(15) >= 0.5;
-            let response = ui.selectable_label(repeating, "Repeat");
-            controls.automation(ui, panel, 15, &response, None);
-            if response.clicked() {
-                panel.set(15, f64::from(!repeating));
-            }
-        } else if ui
-            .add_enabled(
-                panel.observer.is_some() && panel.card.value["bypassed"] != true,
-                egui::Button::new("Trigger"),
-            )
-            .on_hover_text("Trigger one repeat burst")
-            .clicked()
+        controls.choice(ui, panel, 0, "Interval", &INTERVALS);
+        repeat_button(ui, panel, controls);
+        if panel.value(LATCH) < 0.5
+            && ui
+                .add_enabled(
+                    panel.observer.is_some() && panel.card.value["bypassed"] != true,
+                    egui::Button::new("Trigger"),
+                )
+                .on_hover_text("Trigger one repeat burst")
+                .clicked()
         {
             panel.device_action(1, 0, 0.0);
         }
@@ -64,13 +110,170 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     });
 }
 
+const INTERVALS: [&str; 6] = ["1/8", "1/4", "1/2", "1 Bar", "2 Bars", "4 Bars"];
+const GRIDS: [&str; 8] = [
+    "1/4", "1/8", "1/16", "1/32", "1/4T", "1/8T", "1/16T", "1/32T",
+];
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let (bar, interval, grid) = timing(panel);
-    match tabs(ui, &["Timeline", "Slices", "Filter"]) {
-        1 => slices(ui, panel, interval, grid),
-        2 => filter(ui, panel, interval, grid),
-        _ => timeline(ui, panel, bar, interval, grid),
+    let tab = tabs(ui, &["Timeline", "Slices", "Filter"]);
+    let controls = Controls::new(panel);
+    let passes = (choice(panel.value(GATE), 16) as f32 / 16. * interval / grid)
+        .round_ties_even()
+        .max(1.) as usize;
+    let later = (passes - 1).clamp(1, 4);
+    panel.columns(
+        ui,
+        |ui, panel| match tab {
+            1 => {
+                slices(ui, panel, interval, grid);
+                panel.dials(ui, &[Dial::new(OFFSET, "Offset"), Dial::new(GATE, "Gate")]);
+            }
+            2 => {
+                filter(ui, panel, later);
+                let on = panel.value(FILTER_ON) >= 0.5;
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(FILTER_FREQ, "Frequency").highlight(on),
+                        Dial::new(FILTER_WIDTH, "Width").highlight(on),
+                    ],
+                );
+            }
+            _ => {
+                timeline(ui, panel, bar, interval, grid);
+                panel.dials(ui, &[Dial::new(4, "Chance"), Dial::new(3, "Variation")]);
+            }
+        },
+        |ui, panel| {
+            match tab {
+                1 => capture(ui, panel, &controls, grid, passes),
+                2 => filter_controls(ui, panel, &controls, later),
+                _ => {
+                    controls.segments(ui, panel, 13, "Mode", &["Mix", "Insert", "Gate"]);
+                    ui.horizontal_wrapped(|ui| {
+                        repeat_button(ui, panel, &controls);
+                        controls.toggle(ui, panel, LATCH, "Latch");
+                    });
+                    repeat_state(ui, panel);
+                }
+            }
+            panel.dials(
+                ui,
+                &[
+                    Dial::new(9, "Decay"),
+                    Dial::new(14, "Dry/wet"),
+                    Dial::new(8, "Volume"),
+                ],
+            );
+        },
+    );
+}
+
+fn repeat_state(ui: &mut Ui, panel: &Panel<'_>) {
+    let read = |i| observed(panel.scope, i).unwrap_or(0.);
+    let pass = (read(4) - 1.).max(1.);
+    let forced = read(18) > 0.5;
+    let state = match read(3) as i32 {
+        2 if forced => format!(
+            "{} · repeat {pass:.0}",
+            if panel.value(LATCH) >= 0.5 {
+                "Latch"
+            } else {
+                "Held"
+            }
+        ),
+        2 => format!("Repeat {pass:.0}/{:.0}", (read(5) - 1.).max(1.)),
+        1 => format!("Capture · {:.0} ms", read(11)),
+        _ if read(24) > 0.5 => format!("Waiting · every {}", INTERVALS[choice(panel.value(0), 5)]),
+        _ => "Stopped".into(),
+    };
+    ui.label(state);
+    if forced {
+        ui.label(format!("Slice {:.0} ms · {:+.1} st", read(11), read(20)));
+    } else {
+        ui.label(format!(
+            "Bar {:.0} · beat {:.1}",
+            read(13).max(1.),
+            read(14).max(1.)
+        ));
     }
+}
+
+fn grid_index(panel: &Panel<'_>) -> usize {
+    let raw = choice(panel.value(2), 5);
+    if raw >= 4 {
+        raw + 1
+    } else if panel.value(17) >= 0.5 {
+        raw + 4
+    } else {
+        raw
+    }
+}
+
+fn capture(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, grid: f32, passes: usize) {
+    let selected = grid_index(panel);
+    ui.label("Interval");
+    controls.segments(ui, panel, 0, "Interval", &INTERVALS);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Grid");
+        let response = egui::ComboBox::from_id_salt("grid-length")
+            .selected_text(GRIDS[selected])
+            .width(72.)
+            .show_ui(ui, |ui| {
+                for (i, name) in GRIDS.iter().enumerate() {
+                    if ui.selectable_label(i == selected, *name).clicked() {
+                        panel.set(2, (i % 4) as f64 / 5.);
+                        panel.set(17, f64::from(i >= 4));
+                    }
+                }
+            })
+            .response;
+        controls.automation(ui, panel, 2, &response, None);
+    });
+    let bpm = tempo(panel);
+    ui.label(format!(
+        "Capture {} · slice {:.0} ms",
+        GRIDS[selected],
+        f64::from(grid) * 60000. / bpm
+    ));
+    let interval = INTERVALS[choice(panel.value(0), 5)];
+    ui.label(format!(
+        "Every {interval} → {} repeat{}",
+        passes - 1,
+        if passes == 2 { "" } else { "s" }
+    ));
+}
+
+fn filter_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, later: usize) {
+    ui.horizontal_wrapped(|ui| {
+        controls.toggle(ui, panel, FILTER_ON, "Filter on");
+        for (mode, label) in ["LP", "BP", "HP"].into_iter().enumerate() {
+            let response = ui.selectable_label(choice(panel.value(18), 2) == mode, label);
+            controls.automation(ui, panel, 18, &response, None);
+            if response.clicked() {
+                panel.set(18, mode as f64 / 2.);
+                panel.set(FILTER_ON, 1.);
+            }
+        }
+    });
+    controls.toggle(ui, panel, 19, "Narrow with repeats");
+    panel.dials(ui, &[Dial::new(6, "Pitch"), Dial::new(7, "Pitch decay")]);
+    let pitch = (panel.value(6) - 0.5) * 24.;
+    let decay = panel.value(7) * 6.;
+    if decay > 0.01 {
+        ui.label(format!(
+            "{pitch:+.1} → {:+.1} st by repeat {later}",
+            pitch - decay * (later - 1) as f64
+        ));
+    }
+}
+
+fn tempo(panel: &Panel<'_>) -> f64 {
+    observed(panel.scope, 12)
+        .filter(|b| *b > 1.)
+        .map_or_else(|| panel.preview_bpm().max(1.), f64::from)
 }
 
 fn timing(panel: &Panel<'_>) -> (f32, f32, f32) {
@@ -78,13 +281,8 @@ fn timing(panel: &Panel<'_>) -> (f32, f32, f32) {
         .filter(|b| *b > 0.0)
         .unwrap_or(4.0);
     let interval = [0.5, 1.0, 2.0, bar, 2.0 * bar, 4.0 * bar][choice(panel.value(0), 5)];
-    let index = choice(panel.value(2), 5);
-    let grid = [1.0, 0.5, 0.25, 0.125, 0.5, 0.25][index]
-        * if index >= 4 || panel.value(17) >= 0.5 {
-            2.0 / 3.0
-        } else {
-            1.0
-        };
+    let index = grid_index(panel);
+    let grid = [1., 0.5, 0.25, 0.125][index % 4] * if index >= 4 { 2. / 3. } else { 1. };
     (bar, interval, grid)
 }
 
@@ -175,6 +373,27 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
         );
     }
     ui.label(format!("{window:.2} beats · capture / repeat / dry"));
+    let span = if window >= bar {
+        format!(
+            "{} bar{}",
+            window / bar,
+            if window == bar { "" } else { "s" }
+        )
+    } else {
+        format!("{window} beats")
+    };
+    let pass = if observed(panel.scope, 3) == Some(2.) {
+        format!(
+            " · repeat {:.0}",
+            (observed(panel.scope, 4).unwrap_or(2.) - 1.).max(1.)
+        )
+    } else {
+        String::new()
+    };
+    ui.label(format!(
+        "{span} · {} BPM{pass}",
+        (tempo(panel) * 100.).round() / 100.
+    ));
 }
 
 fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
@@ -195,7 +414,7 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         .filter(|beats| *beats > 0.0);
     let slice = live_slice.unwrap_or(grid) / interval;
     let gate_end = |off: f32, gate: f32| (off + gate.max(slice)).min(1.0);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let d_off = (g.start.x - x(off)).abs();
         let d_gate = (g.start.x - x(gate_end(off, gate))).abs();
         let f = (g.at.x - rect.left()) / rect.width();
@@ -253,6 +472,19 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         off * 16.0,
         gate * 16.0
     ));
+    let hit = ui.input(|i| i.pointer.interact_pos()).map(|p| {
+        let gate = (p.x - x(end)).abs();
+        usize::from(gate <= 8.0 && gate < (p.x - x(off)).abs())
+    });
+    panel.graph_fields(
+        ui,
+        &plot,
+        [
+            (OFFSET, egui::pos2(x(off), rect.center().y)),
+            (GATE, egui::pos2(x(end), rect.center().y)),
+        ],
+        hit,
+    );
 }
 
 fn hz(f: f64) -> f64 {
@@ -271,7 +503,7 @@ fn response(f: f64, cutoff: f64, width: f64, mode: usize) -> f64 {
     20.0 * (numerator / denominator).max(1e-6).log10()
 }
 
-fn filter(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
+fn filter(ui: &mut Ui, panel: &mut Panel<'_>, later: usize) {
     let Some(plot) = panel.plot(
         ui,
         106.0,
@@ -283,7 +515,7 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
     let enabled = panel.value(FILTER_ON) >= 0.5;
     let mut f = panel.value(FILTER_FREQ);
     let mut w = panel.value(FILTER_WIDTH);
-    if enabled && let Some(g) = plot.gesture {
+    if enabled && let Some(g) = plot.drag(ui) {
         let delta = g.at - g.start;
         f = panel.edit(g, FILTER_FREQ, f + f64::from(delta.x / rect.width()));
         w = panel.edit(
@@ -323,9 +555,8 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
             .map(|i| point(f64::from(i) / 80.0, cutoff, width))
             .collect::<Vec<_>>()
     };
-    let later = ((panel.value(GATE) * f64::from(interval / grid)).round() as i32 - 1).clamp(1, 4);
     if enabled && later > 1 && panel.value(19) >= 0.5 {
-        let decay = f64::from(later - 1);
+        let decay = (later - 1) as f64;
         let later_cutoff = (cutoff * (-panel.value(7) * 0.5 * decay).exp2()).clamp(20.0, 20_000.0);
         let later_width = (width * 0.75_f64.powf(decay)).max(0.2);
         p.extend(Shape::dashed_line(
@@ -350,6 +581,24 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         cutoff,
         width
     ));
+    let band = if !enabled {
+        "Repeats unfiltered".to_owned()
+    } else {
+        match mode {
+            0 => format!("Repeats only · below {cutoff:.0} Hz"),
+            1 => {
+                let edge = 2f64.powf(width * 0.5);
+                format!(
+                    "Repeats only · band {:.0}…{:.0} Hz",
+                    cutoff / edge,
+                    cutoff * edge
+                )
+            }
+            _ => format!("Repeats only · above {cutoff:.0} Hz"),
+        }
+    };
+    ui.label(band);
+    panel.pad_fields(ui, &plot, [FILTER_FREQ, FILTER_WIDTH]);
 }
 
 #[cfg(test)]
@@ -448,3 +697,6 @@ mod tests {
         assert!(response(cutoff, cutoff, 2.0, 1).abs() < 1e-10);
     }
 }
+
+#[cfg(test)]
+mod performance;

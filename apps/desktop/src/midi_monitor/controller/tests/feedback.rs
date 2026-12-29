@@ -327,8 +327,7 @@ fn rack_midi_learn_feedback_preserves_reachable_claims_and_explicit_mappings() {
     }
 }
 
-#[test]
-fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
+fn motor_profile() -> Catalog {
     use crate::midi_monitor::profiles::ProfileFiles;
     use serde_json::json;
 
@@ -349,6 +348,12 @@ fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
     files.select(vec![file]);
     let catalog = Catalog::load(&files);
     assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+    catalog
+}
+
+#[test]
+fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
+    let catalog = motor_profile();
     let ctx = Context::default();
     let mut project = session();
     let track = project.track_id(0).unwrap();
@@ -505,6 +510,10 @@ fn f1055_ring_uses_the_page_and_mode_shown_by_remote_and_the_controller_list() {
         monitor.mcp(&Controllers, &project, None).unwrap(),
         json!([])
     );
+    monitor.controller.verify_profile_port(&[MidiPortInfo {
+        id: 1,
+        name: "Ring input".into(),
+    }]);
     let approved = monitor.mcp_input(&project);
     let info = monitor
         .mcp(&Controllers, &project, approved.as_deref())
@@ -575,7 +584,10 @@ fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
         ..Default::default()
     };
     monitor.controller.sync_project(Some(&project));
-    monitor.controller.rematch_profile(&monitor.profiles);
+    monitor.refresh_controller_profile(&[MidiPortInfo {
+        id: 1,
+        name: "Ring input".into(),
+    }]);
     let ctx = Context::default();
     let poll = |monitor: &mut Monitor, session: &ProjectSession, packets: &[[u8; 3]]| {
         let c = &mut monitor.controller;
@@ -646,6 +658,25 @@ fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
             [0xB3, 16, 32],
             [0xB3, 16, 95]
         ]
+    );
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::SetControllerOverride {
+                target: ndms_session::ControllerTarget::Send(track, 1),
+                change: ndms_session::ControllerOverride::Unbind,
+            }],
+        )
+        .unwrap();
+    assert!(poll(&mut monitor, &project, &[[0xb0, 27, 127]]).is_empty());
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(
+        poll(&mut monitor, &project, &[[0xb0, 27, 127]]),
+        [Command::SetSend {
+            track,
+            bus: 1,
+            value: 2.0
+        }]
     );
     monitor.controller.profile.step_surface_bank(&project, 1);
     assert!(poll(&mut monitor, &project, &[[0xB0, 27, 30]]).is_empty());
@@ -744,4 +775,204 @@ fn f1055_transport_lamps_follow_the_local_port_during_recording_and_loop_undo() 
     app.midi_monitor.controller.listening_paused = true;
     app.playback.playing = false;
     assert!(poll(&mut app, &project, true).is_empty());
+}
+
+#[test]
+fn song_note_feedback_follows_first_mapping_and_yields_on_remove_and_undo() {
+    use ndms_session::{ControllerTarget, LaunchSource, SongMidiTarget};
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    let edit = |target, enable: bool| Command::SetSongMidiMapping {
+        target: SongMidiTarget::Mixer(target),
+        mapping: enable.then_some(LaunchMapping::new(LaunchSource::Note {
+            channel: 1,
+            number: 56,
+        })),
+        name: String::new(),
+    };
+    let gain = ControllerTarget::Gain(track);
+    project
+        .apply_manual(
+            project.stamp(),
+            &[edit(gain, true), edit(ControllerTarget::Pan(track), true)],
+        )
+        .unwrap();
+    let mut c = controller("Unassigned", "Lights", None);
+    let poll = |c: &mut Controller, s: &ProjectSession| {
+        c.sync_project(Some(s));
+        assert!(
+            c.poll(
+                &Context::default(),
+                Some(s),
+                Some(track),
+                true,
+                &mut |_, _, _, _| {}
+            )
+            .is_empty()
+        );
+        std::mem::take(&mut output(c).packets)
+    };
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 85]]);
+    assert!(poll(&mut c, &project).is_empty());
+    project
+        .apply_manual(project.stamp(), &[edit(gain, false)])
+        .unwrap();
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 64]]);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 85]]);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &project), [[0x91, 56, 0]]);
+}
+
+#[test]
+fn song_motor_and_ring_use_decoded_pin_values_and_yield_to_learned_components() {
+    use ndms_session::{ControllerOverride, ControllerTarget};
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    let ctx = Context::default();
+    let mut c = controller("Test motor", "Output", None);
+    c.rematch_profile(&motor_profile());
+    let poll = |c: &mut Controller, p: &ProjectSession, input: &[[u8; 3]]| {
+        for &[status, number, value] in input {
+            let word = u32::from_be_bytes([0x20, status, number, value]);
+            c.input_for_test()
+                .queue_packet_for_test(MidiEvent::new(midi_host_time(), &[word]).unwrap());
+        }
+        c.poll(&ctx, Some(p), Some(track), true, &mut |_, _, _, _| {})
+    };
+    let pin = |target, control: &str| Command::SetControllerOverride {
+        target,
+        change: ControllerOverride::Pin {
+            profile: "test.motor".into(),
+            control: control.into(),
+            label: "Assigned".into(),
+        },
+    };
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                pin(ControllerTarget::Pan(track), "cc14:1:7"),
+                pin(ControllerTarget::Gain(track), "nrpn:1:300"),
+            ],
+        )
+        .unwrap();
+    poll(&mut c, &project, &[]);
+    assert_eq!(
+        std::mem::take(&mut output(&mut c).packets),
+        [[0xb3, 16, 85], [0xe1, 0, 64]]
+    );
+    let edits = poll(
+        &mut c,
+        &project,
+        &[
+            [0xb0, 7, 2],
+            [0xb0, 39, 17],
+            [0xb0, 99, 2],
+            [0xb0, 98, 44],
+            [0xb0, 6, 3],
+        ],
+    );
+    assert!(matches!(edits.as_slice(),[Command::SetPan{track:t,..}] if *t==track));
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    let edits = poll(&mut c, &project, &[[0xb0, 6, 109], [0xb0, 38, 1]]);
+    assert!(matches!(edits.as_slice(),[Command::SetVolume{track:t,..}] if *t==track));
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    poll(&mut c, &project, &[]);
+    assert_eq!(
+        std::mem::take(&mut output(&mut c).packets),
+        [[0xb3, 16, 109], [0xe1, 17, 2]]
+    );
+    let bind = |number| {
+        super::super::song::bind(
+            &project,
+            Control {
+                kind: Kind::Cc,
+                channel: 0,
+                number,
+            },
+            LearnTarget::Fixed(
+                track,
+                if number == 39 {
+                    Parameter::Mute
+                } else {
+                    Parameter::Solo
+                },
+            ),
+        )
+        .unwrap()
+    };
+    project
+        .apply_manual(project.stamp(), &[bind(39), bind(38)])
+        .unwrap();
+    let edits = poll(
+        &mut c,
+        &project,
+        &[
+            [0xb0, 7, 80],
+            [0xb0, 39, 127],
+            [0xb0, 99, 2],
+            [0xb0, 98, 44],
+            [0xb0, 6, 100],
+            [0xb0, 38, 127],
+        ],
+    );
+    assert_eq!(edits.len(), 2);
+    assert!(edits.contains(&Command::SetMute { track, value: true }));
+    assert!(edits.contains(&Command::SetSolo { track, value: true }));
+    assert!(output(&mut c).packets.iter().all(|p| p[0] == 0xb0));
+    project.undo(project.stamp()).unwrap();
+    let edits = poll(&mut c, &project, &[[0xb0, 7, 33], [0xb0, 39, 11]]);
+    assert!(matches!(edits.as_slice(), [Command::SetPan { .. }]));
+}
+
+#[test]
+fn relative_pin_accumulates_each_step_at_the_pinned_track() {
+    use ndms_session::{ControllerOverride, ControllerTarget};
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    project
+        .apply_manual(
+            project.stamp(),
+            &[Command::SetControllerOverride {
+                target: ControllerTarget::Pan(track),
+                change: ControllerOverride::Pin {
+                    profile: "test.ring".into(),
+                    control: "cc:1:40".into(),
+                    label: "Relative".into(),
+                },
+            }],
+        )
+        .unwrap();
+    let mut c = controller("Ring input", "Output", None);
+    c.rematch_profile(&ring_profile(serde_json::json!({
+        "role":"knob","index":2,"message":"cc","channel":1,"number":40,"encoder":"relative-twos"
+    })));
+    let ctx = Context::default();
+    c.poll(
+        &ctx,
+        Some(&project),
+        Some(track),
+        true,
+        &mut |_, _, _, _| {},
+    );
+    for steps in [4, 2, 127] {
+        let word = u32::from_be_bytes([0x20, 0xb0, 40, steps]);
+        c.input_for_test()
+            .queue_packet_for_test(MidiEvent::new(midi_host_time(), &[word]).unwrap());
+    }
+    let edits = c.poll(
+        &ctx,
+        Some(&project),
+        Some(track),
+        true,
+        &mut |_, _, _, _| {},
+    );
+    assert_eq!(
+        edits,
+        [Command::SetPan {
+            track,
+            value: 5. / 64.
+        }]
+    );
 }

@@ -90,7 +90,7 @@ fn pad(ui: &mut Ui, panel: &mut Panel<'_>) {
     );
     let mut x = panel.value(DIRECTION) as f32;
     let mut y = panel.value(MORPH) as f32;
-    if let Some(gesture) = plot.gesture {
+    if let Some(gesture) = plot.drag(ui) {
         let next = |at: Pos2| {
             egui::vec2(
                 (at.x - area.left()) / area.width(),
@@ -161,6 +161,7 @@ fn pad(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.label(format!("Morph {:.0}%", y * 100.0));
         ui.label(format!("X-fade {:.0}%", x * 100.0));
     });
+    panel.pad_fields(ui, &plot, [DIRECTION, MORPH]);
 }
 
 fn transients(ui: &mut Ui, panel: &mut Panel<'_>) {

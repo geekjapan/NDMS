@@ -5,8 +5,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ndms_project::{
-    FREEZE_LINKS_SIDECAR, MIDI_MAP_SIDECAR, PATTERN_ROWS_SIDECAR, PatternRowsWrite,
-    ProjectDocument, ProjectError,
+    CONTROLLER_OVERRIDES_SIDECAR, FREEZE_LINKS_SIDECAR, MIDI_MAP_SIDECAR, PATTERN_ROWS_SIDECAR,
+    PatternRowsWrite, ProjectDocument, ProjectError,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -116,16 +116,20 @@ fn save_as_with(
                 document.root().join(MIDI_MAP_SIDECAR),
             ));
         }
-        let managed_midi_map = document.midi_map_tracks_managed();
+        if !document.controller_overrides_match_source(&source) {
+            return Err(SaveError::InputChanged(
+                document.root().join(CONTROLLER_OVERRIDES_SIDECAR),
+            ));
+        }
         assets::apply_script_removals(document, &stage, &mut original, &manifest)?;
         let (managed_pattern, pattern_update) = document.pattern_rows_save_plan(Some(&source))?;
         let (managed_freeze, freeze_update) = document.freeze_links_save_plan(Some(&source))?;
         preservation::validate(
             &original,
-            &manifest,
+            &source,
+            document,
             stage.path(),
             managed_pattern,
-            managed_midi_map,
             managed_freeze,
         )?;
         let uid = uid_of(source.manifest())?;
@@ -147,6 +151,13 @@ fn save_as_with(
     document.project_legacy_freeze_edit_mix(&mut manifest)?;
     if let Some(rows) = document.midi_map_update() {
         stage.write_bundle_json(MIDI_MAP_SIDECAR, rows)?;
+    }
+    if document.controller_overrides_changed() {
+        if let Some(overrides) = document.controller_overrides() {
+            stage.write_bundle_json(CONTROLLER_OVERRIDES_SIDECAR, overrides)?;
+        } else {
+            stage.remove_bundle_entry(&stage.path().join(CONTROLLER_OVERRIDES_SIDECAR))?;
+        }
     }
     if let Some(links) = &freeze_update {
         if links.as_array().is_some_and(Vec::is_empty) {
@@ -179,6 +190,9 @@ fn save_as_with(
     let staged = ProjectDocument::open(stage.path())?;
     if document.midi_map_rows() != staged.midi_map_rows() {
         return Err(SaveError::Metadata(MIDI_MAP_SIDECAR.into()));
+    }
+    if !document.same_controller_overrides(&staged) {
+        return Err(SaveError::Metadata(CONTROLLER_OVERRIDES_SIDECAR.into()));
     }
     if !document.same_pattern_rows(&staged) {
         return Err(SaveError::Metadata(PATTERN_ROWS_SIDECAR.to_owned()));

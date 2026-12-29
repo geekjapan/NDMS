@@ -228,7 +228,10 @@ fn settings_restart_only_reopens_named_projects_and_leaves_safe_mode_on_graphics
         if settings == Restart::Graphics {
             assert_eq!(
                 environment,
-                [(std::ffi::OsStr::new("NDMS_SAFE_GRAPHICS"), None)]
+                [
+                    (std::ffi::OsStr::new("NDMS_SAFE_GRAPHICS"), None),
+                    (std::ffi::OsStr::new("NOTA_SAFE_GRAPHICS"), None)
+                ]
             );
         } else {
             assert_eq!(

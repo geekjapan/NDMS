@@ -267,6 +267,145 @@ fn cue_strip_follows_the_route_and_keeps_cue_gain_through_undo_and_reopen() {
 }
 
 #[test]
+fn return_solo_follows_the_saved_main_output_through_export_undo_and_redo() {
+    check_return_export(true);
+}
+
+#[test]
+fn return_gain_preserves_ordinary_and_main_delays_through_export_undo_and_redo() {
+    check_return_export(false);
+}
+
+fn check_return_export(solo: bool) {
+    use crate::{ExportDraft, files};
+    use ndms_media::Audio;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    let latency = if solo { 0 } else { 16 };
+    let render = |doc: &ProjectDocument| {
+        let mut renderer = ndms_engine::Renderer::prepare(doc, 48_000).unwrap();
+        renderer
+            .render(renderer.duration_frames() as usize, 53)
+            .unwrap()
+            .frames
+    };
+    for explicit_master in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Pulse.nota");
+        fs::create_dir(&bundle).unwrap();
+        let mut pulse = Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.0; 2]; 1024],
+        };
+        pulse.frames[257] = [0.25, 0.0];
+        pulse.write_wav(&bundle.join("pulse.wav")).unwrap();
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([
+            {"id":11,"type":0,"name":"Input","pan":-1,"sends":[0.5],
+             "audioClips":[{"sample":"pulse.wav","lengthFrames":1024}]},
+            {"id":12,"type":2,"name":"Room","returnIndex":0,"pan":-1,"mute":true}
+        ]);
+        if explicit_master {
+            manifest["tracks"][0]["mainOutput"] = json!(-2);
+        }
+        if latency != 0 {
+            manifest["tracks"].as_array_mut().unwrap().push(json!({
+                "id":13, "type":0, "name":"Lookahead", "mute":true,
+                "devices":[{"builtinKind":4,"params":[0,0,100,0,120,0,0,0,0,0,0,0,0,-14,0,1,-1]}]
+            }));
+        }
+        let original = manifest.to_string();
+        fs::write(bundle.join("project.json"), &original).unwrap();
+        let mut dock = Dock::new(ProjectDocument::open(&bundle).unwrap(), vec2(1400.0, 850.0));
+        let direct = 257 + latency;
+        assert_eq!(render(dock.session().document())[direct], [0.25, 0.0]);
+        if !solo {
+            // Mute is live in Nota. The subsequent return fader edit owns the undo step.
+            let frame = dock.frame(vec![]);
+            dock.frame(vec![click(&frame, "Mute Room")]);
+            assert!(!dock.session().can_undo());
+        }
+        let before = render(dock.session().document());
+        let frame = dock.frame(vec![]);
+        let edit = if solo {
+            click(&frame, "Solo Room")
+        } else {
+            numeric_edit(&frame, "Room gain, linear multiplier value", 0.5)
+        };
+        dock.frame(vec![edit]);
+        assert!(dock.session().can_undo());
+        let stamp = dock.session().stamp();
+        let edited = dock.session().document().manifest().clone();
+        if solo {
+            assert_eq!(edited["tracks"][1]["muteBeforeSolo"], true);
+        }
+        let playback = render(dock.session().document());
+        let last_delay = if explicit_master {
+            latency
+        } else {
+            2 * latency
+        };
+        let mut expected = vec![[0.0; 2]; 1024 + last_delay];
+        if solo && explicit_master {
+            expected[direct] = [0.375, 0.0];
+        } else if !solo {
+            expected[direct] = [0.25, 0.0];
+            expected[257 + last_delay][0] += 0.0625;
+            assert_eq!(
+                before[257 + last_delay][0],
+                expected[257 + last_delay][0] + 0.0625
+            );
+        }
+        assert_eq!(playback, expected);
+        for (mode, name) in [
+            (files::ExportMode::Mix, "mix.wav"),
+            (files::ExportMode::Stems, "stems"),
+        ] {
+            let draft = ExportDraft {
+                mode,
+                options: Default::default(),
+                beats: None,
+                stems_folder: String::new(),
+            };
+            let target = dir.path().join(name);
+            files::TEST_DESTINATION.set(Some(target.clone()));
+            assert!(dock.app.begin_export(&draft, &dock.ctx, None).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while dock.app.export.is_some() {
+                assert!(Instant::now() < deadline);
+                dock.app.tick_export(&dock.ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let file = match mode {
+                files::ExportMode::Mix => target,
+                files::ExportMode::Stems => target.join("01 Audio 11.wav"),
+            };
+            assert_eq!(Audio::read(&file).unwrap().frames, playback);
+        }
+        assert_eq!(dock.session().stamp(), stamp);
+        assert_eq!(dock.session().document().manifest(), &edited);
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+        assert_eq!(render(dock.session().document()), before);
+        dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+        assert_eq!(dock.session().document().manifest(), &edited);
+        let copy = dir.path().join("Solo.nota");
+        files::save_copy(dock.session().document(), &copy, false).unwrap();
+        let reopened = ProjectDocument::open(&copy).unwrap();
+        assert_eq!(render(&reopened), playback);
+        let tracks = &reopened.manifest()["tracks"];
+        assert_eq!(tracks[0]["mainOutput"], edited["tracks"][0]["mainOutput"]);
+        assert_eq!(tracks[1], edited["tracks"][1]);
+        assert_eq!(
+            fs::read_to_string(bundle.join("project.json")).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
 fn configured_cue_pair_is_shown_without_a_cued_track() {
     let session = ProjectSession::new(ProjectDocument::new());
     let song = Song::read(&session, &crate::song::Assets::empty(false));
@@ -478,12 +617,21 @@ fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
             },
         ]
     };
-    let frame = dock.midi_frame(live, space());
+    let full = live
+        .iter()
+        .copied()
+        .chain((2..=16).map(|id| (id, "Twin")))
+        .collect::<Vec<_>>();
+    let frame = dock.midi_frame(&full, space());
     assert!(
         control(&frame, "Spare · Input limit reached · Ch 1")
             .1
             .is_disabled()
     );
+    assert!(!control(&frame, "Twin (2) · Ch 1").1.is_disabled());
+    assert!(!control(&frame, "Twin (3) · Ch 1").1.is_disabled());
+    let frame = dock.midi_frame(live, vec![]);
+    assert!(!control(&frame, "Spare · Ch 1").1.is_disabled());
     dock.midi_frame(live, vec![click(&frame, "Keys · Ch 1")]);
     let frame = dock.midi_frame(&[(2, "Keys")], vec![]);
     assert!(control(&frame, "Apply MIDI inputs").1.is_disabled());
@@ -537,4 +685,61 @@ fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
     assert_eq!(routes(&dock), none);
     dock.app.dispatch(crate::Action::Redo, &dock.ctx);
     assert_eq!(routes(&dock), all);
+}
+
+#[test]
+fn f1741_inspector_switches_external_port_to_no_input_then_all_channel_one() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"name":"Lead","armed":true,"midiFromTracks":[1]},
+            {"type":1,"name":"Source"}
+        ]}))
+        .unwrap();
+    let mut dock = Dock::new(project, vec2(1600., 960.));
+    dock.app.browser_visible = true;
+    dock.app.show_mixer = false;
+    dock.app.show_inspector = false;
+    dock.app
+        .settings
+        .current
+        .set_performance_midi_input(42, true);
+    let inputs = &[(42, "Synthetic keys")];
+    let mut frame = dock.midi_frame(inputs, vec![]);
+    for label in ["Track inspector", "Lead"] {
+        dock.midi_frame(inputs, vec![click(&frame, label)]);
+        frame = dock.midi_frame(inputs, vec![]);
+    }
+    let before = dock.session().document().manifest().clone();
+    let uid = crate::record::midi_source_uid(42);
+    for (label, external, virtual_mask) in [
+        ("Synthetic keys · Ch 2", 2, 0),
+        ("No input", 0, 0),
+        ("All input channels · Ch 1", 1, 1),
+    ] {
+        dock.midi_frame(inputs, vec![click(&frame, "Ports and channels…")]);
+        dock.midi_frame(inputs, vec![]);
+        frame = dock.midi_frame(inputs, vec![]);
+        frame = dock.midi_frame(inputs, vec![click(&frame, label)]);
+        dock.midi_frame(inputs, vec![click(&frame, "Apply MIDI inputs")]);
+        frame = dock.midi_frame(inputs, vec![]);
+        let check = |s: &ProjectSession| {
+            let row = &s.document().manifest()["tracks"][0];
+            let input = ndms_session::MidiInputRouting::from_track(row);
+            assert_eq!(input.channels_for(Some(&uid)), external, "{label}");
+            assert_eq!(input.channels_for(None), virtual_mask, "{label}");
+            assert_eq!(row["midiFromTracks"], json!([1]));
+            assert!(row["monitor"].is_null());
+        };
+        check(dock.session());
+        check(reopen(&dock).session());
+    }
+    let saved = dock.session().document().manifest().clone();
+    for _ in 0..3 {
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    }
+    assert_eq!(dock.session().document().manifest(), &before);
+    for _ in 0..3 {
+        dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    }
+    assert_eq!(dock.session().document().manifest(), &saved);
 }

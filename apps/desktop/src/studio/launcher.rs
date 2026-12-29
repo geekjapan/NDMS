@@ -285,7 +285,6 @@ impl SessionGrid {
             .filter(move |track| track.ancestors.iter().all(|id| !folded.contains(id)))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(super) fn controller_track_order(&self, folded: &BTreeSet<TrackId>) -> Vec<TrackId> {
         if self.scene_count == 0 {
             return Vec::new();
@@ -1403,14 +1402,15 @@ impl GridControls<'_> {
                     body.context_menu(show_menu);
                 }
             }
+            let rect = edit
+                .as_ref()
+                .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if track.kind == TrackKind::Audio
                 && !track.slots.contains_key(&scene)
                 && !self.runtime.session_recording
                 && let Some(drop) = crate::browser::ClipSample::take(ui, launch.rect)
                     .map(crate::browser::AudioDrop::Clip)
-                    .or_else(|| {
-                        crate::browser::take_audio_drop(ui, launch.rect).map(|(drop, _)| drop)
-                    })
+                    .or_else(|| crate::browser::take_audio_drop(ui, rect).map(|(drop, _)| drop))
             {
                 self.input.audio_drop = Some((drop, track.id, scene));
             }
@@ -1422,9 +1422,6 @@ impl GridControls<'_> {
                 self.input.select_track = Some(track.id);
                 *self.edit = Some(target);
             }
-            let rect = edit
-                .as_ref()
-                .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
             if editable {
                 self.drag_cell(
                     ui,

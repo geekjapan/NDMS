@@ -16,7 +16,7 @@ SURFACES = (
     "browser", "preferences", "menu", "dialog",
 )
 
-async def main(address):
+async def main(address, owner_accent="orange"):
     async with streamable_http_client(f"http://{address}/") as (read, write, _):
         async with ClientSession(read, write) as client:
             await client.initialize()
@@ -74,8 +74,14 @@ async def main(address):
             assert (71, 23, 83) in colors(after["overview"])
             assert (71, 237, 86) in colors(after["dialog"])
             _, user = await preview(json.dumps(draft), surfaces=["dialog"])
-            assert (255, 183, 117) in colors(user["dialog"])
-            assert (71, 237, 86) not in colors(user["dialog"])
+            _, explicit = await preview(json.dumps(draft), surfaces=["dialog"], accent="user")
+            assert explicit["dialog"].tobytes() == user["dialog"].tobytes()
+            if owner_accent == "orange":
+                assert user["dialog"].tobytes() == after["dialog"].tobytes()
+            else:
+                assert owner_accent == "aqua"
+                assert (57, 187, 170) in colors(user["dialog"])
+                assert (71, 237, 86) not in colors(user["dialog"])
 
             _, classic = await preview(template, look="classic", surfaces=["top-bar"])
             assert classic["top-bar"].tobytes() != before["top-bar"].tobytes()
@@ -89,4 +95,4 @@ async def main(address):
             assert (await tool("get_overview")).content == overview.content
     print("MCP SDK verified 10 distinct synthetic PNGs, theme colors, surface ordering, and owner isolation")
 
-asyncio.run(main(sys.argv[1]))
+asyncio.run(main(*sys.argv[1:]))

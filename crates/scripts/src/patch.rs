@@ -180,29 +180,35 @@ pub fn tool_patch_ports(kind: &str) -> Option<ToolPatchPorts> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ValueKind {
+pub enum PatchValueKind {
+    Any,
+    Integer,
     Number,
     Bool,
     Text,
     List,
 }
 
-impl From<ParameterKind> for ValueKind {
+impl From<ParameterKind> for PatchValueKind {
     fn from(kind: ParameterKind) -> Self {
         match kind {
-            ParameterKind::Number
-            | ParameterKind::Int
+            ParameterKind::Number => Self::Number,
+            ParameterKind::Int
             | ParameterKind::Track
             | ParameterKind::Clip
-            | ParameterKind::Device => Self::Number,
+            | ParameterKind::Device => Self::Integer,
             ParameterKind::Bool => Self::Bool,
             ParameterKind::Text | ParameterKind::Choice => Self::Text,
         }
     }
 }
 
-fn output_kind(kind: &str, port: &str, params: Option<&Map<String, Value>>) -> Option<ValueKind> {
-    use ValueKind::*;
+fn output_kind(
+    kind: &str,
+    port: &str,
+    params: Option<&Map<String, Value>>,
+) -> Option<PatchValueKind> {
+    use PatchValueKind::*;
     Some(match (kind, port) {
         ("value.number" | "value.track" | "value.random" | "logic.math" | "list.length", "out")
         | ("logic.forEach" | "logic.repeat", "index") => Number,
@@ -243,18 +249,62 @@ pub fn tool_patch_value_wire_error(
     to_port: &str,
     to_tool: &ToolDeclaration,
 ) -> Option<&'static str> {
-    use ValueKind::*;
-    let from = output_kind(from_kind, from_port, from_params)?;
-    let to = ValueKind::from(to_tool.params.get(to_port)?.kind);
-    if from == to || (from == Bool && to == Number) {
-        return None;
+    PatchValueKind::from(to_tool.params.get(to_port)?.kind).wire_error(
+        from_kind,
+        from_port,
+        from_params,
+    )
+}
+
+impl PatchValueKind {
+    /// Fixed ports from Nota's logic, event and value boxes. Operation schemas and
+    /// callable tools are supplied by the editor's current catalogue.
+    pub fn builtin(kind: &str, field: &str) -> Self {
+        use PatchValueKind::*;
+        match (kind, field) {
+            ("logic.math", "a" | "b")
+            | ("value.random" | "value.param", "min" | "max")
+            | ("value.number", "value") => Number,
+            ("logic.repeat", "times")
+            | ("list.range", "count")
+            | ("list.get", "index")
+            | ("value.track", "value") => Integer,
+            ("logic.not" | "logic.or" | "logic.and", "a" | "b") | ("value.yesNo", "value") => Bool,
+            ("value.text", "value")
+            | ("value.get", "path")
+            | ("value.param", "name" | "kind")
+            | ("logic.if" | "logic.compare" | "logic.math", "op") => Text,
+            ("logic.forEach" | "list.length" | "list.get", "list") => List,
+            (event, "section" | "onStop") if event.starts_with("event.") => Text,
+            (event, _) if event.starts_with("event.") => Integer,
+            _ => Any,
+        }
     }
-    Some(match to {
-        Number => "this input needs a number or Yes/No value",
-        Bool => "this input needs a Yes/No value",
-        Text => "this input needs a text value",
-        List => "this input needs a list value",
-    })
+
+    /// Dynamic results are checked at execution. Boolean outputs can also
+    /// feed numeric inputs, as in Nota's ToolBlocks.Refuse.
+    pub fn wire_error(
+        self,
+        kind: &str,
+        port: &str,
+        params: Option<&Map<String, Value>>,
+    ) -> Option<&'static str> {
+        use PatchValueKind::*;
+        let from = output_kind(kind, port, params)?;
+        if self == from
+            || self == Any
+            || (matches!(self, Integer | Number) && matches!(from, Number | Bool))
+        {
+            return None;
+        }
+        Some(match self {
+            Number | Integer => "this input needs a number or Yes/No value",
+            Bool => "this input needs a Yes/No value",
+            Text => "this input needs a text value",
+            List => "this input needs a list value",
+            Any => return None,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -300,6 +350,7 @@ struct Graph<'a> {
     values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
     visit_budget: usize,
     destructive: bool,
+    origins: Option<Vec<(usize, &'a str)>>,
 }
 
 #[derive(Clone)]
@@ -327,7 +378,7 @@ impl<'a> FlowScope<'a> {
 }
 
 pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
-    let (script, _) = lower(source, false, &[])?;
+    let (script, _, _) = lower(source, false, &[], None)?;
     script.ok_or(ScriptError::Input("patch requires unsupported user tools"))
 }
 
@@ -362,7 +413,7 @@ fn check(
     tools: &[Arc<CallableTool>],
 ) -> Result<(Option<String>, String), ScriptError> {
     crate::Fingerprint::of(source)?;
-    let (script, meta) = lower(source, review, tools)?;
+    let (script, meta, _) = lower(source, review, tools, None)?;
     let name = meta.name.trim();
     if name.encode_utf16().count() > 48
         || name.chars().any(char::is_control)
@@ -376,11 +427,23 @@ fn check(
     ))
 }
 
+/// Find the box that emitted a one-based JavaScript source line. Never
+/// inject labels or IDs into executable script text to recover a location.
+pub fn tool_patch_block_at(
+    source: &str,
+    tools: &[Arc<CallableTool>],
+    line: usize,
+) -> Option<String> {
+    crate::Fingerprint::of(source).ok()?;
+    lower(source, false, tools, Some(line)).ok()?.2
+}
+
 fn lower(
     source: &str,
     review: bool,
     tools: &[Arc<CallableTool>],
-) -> Result<(Option<String>, Meta), ScriptError> {
+    line: Option<usize>,
+) -> Result<(Option<String>, Meta, Option<String>), ScriptError> {
     let patch: Patch = serde_json::from_str(source)?;
     if patch.format != "nota.patch" || patch.format_version != 1 || patch.kind != "tool" {
         return Err(ScriptError::Input("expected a Nota v1 tool patch"));
@@ -395,6 +458,7 @@ fn lower(
         values: BTreeMap::new(),
         visit_budget: MAX_EDITS * 4,
         destructive: false,
+        origins: line.map(|_| Vec::new()),
     };
     for tool in tools {
         if graph
@@ -474,15 +538,13 @@ fn lower(
             (None, Some(tool)) => tool.params.contains_key(target.1),
             (None, None) => true,
         } {
-            if let Some(tool) = user_input
-                && let Some(reason) = tool_patch_value_wire_error(
-                    &from.kind,
-                    source.1,
-                    Some(&from.params),
-                    target.1,
-                    tool,
-                )
-            {
+            let expected = user_input
+                .and_then(|tool| tool.params.get(target.1))
+                .map_or_else(
+                    || PatchValueKind::builtin(&to.kind, target.1),
+                    |parameter| parameter.kind.into(),
+                );
+            if let Some(reason) = expected.wire_error(&from.kind, source.1, Some(&from.params)) {
                 return Err(invalid(target.0, reason));
             }
             if graph.values.insert(target, source).is_some() {
@@ -509,7 +571,7 @@ fn lower(
         }
     }
     if unresolved {
-        return Ok((None, patch.meta));
+        return Ok((None, patch.meta, None));
     }
     let mut output = String::new();
     let mut limits = String::new();
@@ -544,6 +606,11 @@ fn lower(
         )
         .unwrap();
         output.push_str(&limits);
+        if let Some(map) = &mut graph.origins {
+            for (offset, _) in map {
+                *offset += output.len();
+            }
+        }
         output.push_str(&body);
         output.push_str("}});\n");
     }
@@ -561,7 +628,18 @@ fn lower(
     if output.len() > MAX_SOURCE {
         return Err(ScriptError::Input("compiled source exceeds its size limit"));
     }
-    Ok((Some(output), patch.meta))
+    let origin = line.and_then(|line| {
+        let offset = match line {
+            0 => return None,
+            1 => 0,
+            _ => crate::javascript_line_breaks(&output).nth(line - 2)?,
+        };
+        graph
+            .origins?
+            .into_iter()
+            .find_map(|(start, id)| (start == offset).then(|| id.to_owned()))
+    });
+    Ok((Some(output), patch.meta, origin))
 }
 
 impl<'a> Graph<'a> {
@@ -600,6 +678,9 @@ impl<'a> Graph<'a> {
                 return Err(invalid(id, "event wires form a cycle"));
             }
             scope.path.push(id);
+            if let Some(map) = &mut self.origins {
+                map.push((out.len(), id));
+            }
             let block = self.block(id)?;
             match block.kind.as_str() {
                 "logic.print" => {
@@ -623,6 +704,9 @@ impl<'a> Graph<'a> {
                         "for (let i_{name} = 0; i_{name} < {length}; i_{name}++) {{"
                     )
                     .unwrap();
+                    if let Some(map) = &mut self.origins {
+                        map.push((out.len(), id));
+                    }
                     out.push_str(
                         "if (--remaining < 0) throw Error('Patch iteration limit exceeded');\n",
                     );
@@ -653,9 +737,6 @@ impl<'a> Graph<'a> {
                     out.push_str("}\n");
                 }
                 kind if user_tool_block(kind) => {
-                    if self.block(scope.event)?.kind != "event.run" {
-                        return Err(invalid(id, "user tools require an On run block"));
-                    }
                     let tool = self
                         .user_tool(kind)
                         .ok_or_else(|| invalid(id, "user tool is unavailable"))?;
@@ -666,13 +747,15 @@ impl<'a> Graph<'a> {
                         {
                             let mut value =
                                 self.expr(id, field, scope, &mut Vec::new(), Value::Null)?;
-                            if ValueKind::from(parameter.kind) == ValueKind::Number
-                                && let Some(&(source, port)) =
-                                    self.values.get(&(id, field.as_str()))
+                            if matches!(
+                                PatchValueKind::from(parameter.kind),
+                                PatchValueKind::Number | PatchValueKind::Integer
+                            ) && let Some(&(source, port)) =
+                                self.values.get(&(id, field.as_str()))
                             {
                                 let source = self.block(source)?;
                                 if output_kind(&source.kind, port, Some(&source.params))
-                                    == Some(ValueKind::Bool)
+                                    == Some(PatchValueKind::Bool)
                                 {
                                     value = format!("Number({value})");
                                 }
@@ -809,20 +892,9 @@ impl<'a> Graph<'a> {
                                 Some("session settings require an On run block")
                             }
                             // These edits can be staged by the worker in an event handler.
-                            "add_midi_clip"
-                            | "add_notes"
-                            | "set_clip_controller"
-                            | "move_clip"
-                            | "trim_clip"
-                            | "rename_track"
-                            | "set_track_color"
-                            | "set_track_volume"
-                            | "set_track_pan"
-                            | "set_track_mute"
-                            | "set_track_solo"
-                            | "set_send"
-                            | "set_tempo"
-                            | "set_loop" => None,
+                            "rename_track" | "set_track_color" | "set_track_volume"
+                            | "set_track_pan" | "set_track_mute" | "set_track_solo"
+                            | "set_send" | "set_tempo" | "set_loop" => None,
                             _ if READ_OPERATIONS.iter().any(|(name, _)| *name == operation) => None,
                             _ => Some("this edit requires an On run block"),
                         };
@@ -878,6 +950,7 @@ impl<'a> Graph<'a> {
                                     | ("draft_custom_device", "request")
                                     | ("read_user_tool", "id")
                                     | ("list_downloads", "filter" | "refresh")
+                                    | ("install_downloads", "update")
                                     | ("load_mosaic_preset", "trackId" | "folder" | "chain")
                                     | ("import_sfz", "trackId" | "controllers")
                                     | ("import_sf2", "trackId" | "preset")

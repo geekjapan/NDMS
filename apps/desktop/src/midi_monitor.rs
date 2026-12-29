@@ -21,10 +21,18 @@ use controller::*;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller;
+
+pub(crate) fn controller_menu(
+    _ui: &mut eframe::egui::Ui,
+    _control: &crate::control_automation::Control<'_>,
+) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::controller_menu(_ui, _control);
+}
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use mcp::{ScriptControllerSnapshot, ScriptInputScope};
+pub(crate) use mcp::{ControllerInputScope, InputActivity, ScriptControllerSnapshot};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -65,7 +73,6 @@ pub(crate) struct GamepadActivity {
 
 #[derive(Default)]
 pub struct Monitor {
-    profile_save_pending: bool,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Controller,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -139,12 +146,15 @@ impl Monitor {
         Self::default()
     }
 
-    pub(crate) fn save_pending_profile(&mut self, storage: &mut dyn eframe::Storage) -> bool {
-        if !std::mem::take(&mut self.profile_save_pending) {
-            return false;
+    pub(crate) fn save_pending_profile(&mut self, _storage: &mut dyn eframe::Storage) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if std::mem::take(&mut self.controller.profile_save_pending)
+            | std::mem::take(&mut self.companion.profile_save_pending)
+        {
+            self.save(_storage);
+            return true;
         }
-        self.save(storage);
-        true
+        false
     }
 
     pub fn save(&self, _storage: &mut dyn eframe::Storage) {
@@ -262,7 +272,7 @@ impl Monitor {
         for (name, controller) in &mut self.simulated {
             ui.collapsing(format!("Test controller · {name}"), |ui| {
                 self.profiles
-                    .show_assignment(ui, &mut controller.profile, false, None);
+                    .show_assignment(ui, &mut controller.profile, None);
                 controller.rematch_profile(&self.profiles);
                 controller.mapping_ui(ui, session, selected);
             });
@@ -271,7 +281,13 @@ impl Monitor {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn refresh_controller_profile(&mut self, inputs: &[ndms_io::MidiPortInfo]) {
+        let verified = self.controller.verified_profile_port.is_some();
         self.controller.verify_profile_port(inputs);
+        if verified && self.controller.verified_profile_port.is_none() {
+            self.controller.connection_revision += 1;
+            self.sync_script_learn(None);
+            self.revoke_remote_learn();
+        }
         self.controller.rematch_profile(&self.profiles);
     }
 
@@ -290,7 +306,7 @@ impl Monitor {
             capture_active,
             verify_port,
         ) {
-            self.profile_save_pending = true;
+            self.controller.profile_save_pending = true;
             self.reload_profiles(|| true);
         }
     }
@@ -371,6 +387,9 @@ impl Monitor {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn profile_scope(&self) -> Option<u64> {
+        if self.controller.input_connected() && self.controller.verified_profile_port.is_none() {
+            return None;
+        }
         self.profile_files.scope()
     }
 
@@ -807,14 +826,19 @@ impl crate::Desktop {
     pub(crate) fn sync_hardware_surface_tracks(&mut self) {
         let transport = profiles::Transport {
             playing: self.playback.playing,
-            recording: self.surface_recording(),
+            recording: self.record_button_active(),
         };
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.midi_monitor.simulated.values_mut())
+        {
             controller.transport = transport;
-            if controller.profile.protocol().is_some() && controller.input_connected() {
+            if controller.profile.protocol().is_some()
+                && (controller.input_connected() || controller.test.is_some())
+            {
                 controller.surface_track_order =
                     self.workspace.as_ref().map_or_else(Vec::new, |workspace| {
                         crate::arrangement::Arrangement::hardware_surface_track_order(
@@ -826,19 +850,20 @@ impl crate::Desktop {
         }
     }
 
-    fn surface_recording(&self) -> bool {
-        self.tempo_recording.transport_armed
-            || self.recording.session_capture()
-            || self.recording.arrangement_rolling_transport()
-    }
-
     pub(crate) fn update_hardware_surface(&mut self, ctx: &Context) {
-        let recording = self.surface_recording();
+        let recording = self.record_button_active();
         self.update_minilab_output(ctx, recording);
         for controller in [
             &mut self.midi_monitor.controller,
             &mut self.midi_monitor.companion,
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            self.midi_monitor
+                .simulated
+                .values_mut()
+                .filter(|controller| controller.profile.protocol().is_some()),
+        ) {
             let knobs = self
                 .workspace
                 .as_ref()
@@ -969,6 +994,19 @@ impl crate::Desktop {
         self.midi_monitor.companion.applying_profile_at = None;
     }
 
+    pub(crate) fn step_device(&mut self, ctx: &Context, direction: i8) {
+        if let Some(workspace) = &self.workspace {
+            self.device_editor.controller_focus(
+                &workspace.session,
+                workspace.selected_track(),
+                Some(direction),
+            );
+            self.midi_monitor.controller.profile.surface_page = 0;
+            self.midi_monitor.controller.profile.reset_pickup();
+            ctx.request_repaint();
+        }
+    }
+
     fn dispatch_profile_action(&mut self, ctx: &Context, action: profiles::ProfileAction) {
         use crate::{
             Action, View,
@@ -1088,14 +1126,7 @@ impl crate::Desktop {
                 Action::ControllerCommands(vec![command])
             }
             Device(direction) => {
-                self.device_editor.controller_focus(
-                    &workspace.session,
-                    workspace.selected_track(),
-                    Some(direction),
-                );
-                self.midi_monitor.controller.profile.surface_page = 0;
-                self.midi_monitor.controller.profile.reset_pickup();
-                ctx.request_repaint();
+                self.step_device(ctx, direction);
                 return;
             }
             Page(direction) => {
@@ -1104,7 +1135,10 @@ impl crate::Desktop {
                 return;
             }
             SessionTrack(_) | Scene(_) | SurfaceChannel(_) if self.view != View::Session => return,
-            Track(direction) | SessionTrack(direction) | SurfaceChannel(direction) => {
+            SessionTrack(direction) => {
+                Action::MoveSession(crate::palette::SessionStep::Track(direction))
+            }
+            Track(direction) | SurfaceChannel(direction) => {
                 let (order, selection) = if self.view == View::Session {
                     (
                         self.studio.controller_track_order(ctx, &workspace.session),
@@ -1157,37 +1191,10 @@ impl crate::Desktop {
                 return;
             }
             Scene(direction) => {
-                self.dispatch_profile_action(ctx, Jog(i16::from(direction)));
-                return;
+                Action::MoveSession(crate::palette::SessionStep::Scene(direction.into()))
             }
             Jog(steps) if self.view == View::Session => {
-                let move_scene = |scene: usize| {
-                    scene
-                        .saturating_add_signed(isize::from(steps.clamp(-8, 8)))
-                        .min(studio::scene_count(&workspace.session).saturating_sub(1))
-                };
-                let target = match self.studio.session_selection(&workspace.session) {
-                    Some(SessionSelection::Slot { track, scene }) => SessionSelection::Slot {
-                        track,
-                        scene: move_scene(scene),
-                    },
-                    Some(SessionSelection::Scene(scene)) => {
-                        SessionSelection::Scene(move_scene(scene))
-                    }
-                    None => {
-                        let Some(track) = workspace.selected_track() else {
-                            return;
-                        };
-                        SessionSelection::Slot {
-                            track,
-                            scene: move_scene(0),
-                        }
-                    }
-                };
-                self.studio
-                    .set_session_selection(&workspace.session, target);
-                ctx.request_repaint();
-                return;
+                Action::MoveSession(crate::palette::SessionStep::Scene(steps.clamp(-8, 8)))
             }
             ToggleSlot if self.view == View::Session => {
                 self.toggle_profile_session_selection(ctx);
@@ -1664,12 +1671,12 @@ fn f1022_surface_record_led_tracks_hardware_automation_without_an_armed_track() 
     let (mut app, ctx) = keylab_for_test(serde_json::json!({
         "formatVersion": 39, "tracks": [{"type": 0, "volume": 0.0}]
     }));
-    assert!(!app.surface_recording());
+    assert!(!app.record_button_active());
     poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 127]]);
-    assert!(app.surface_recording());
+    assert!(app.record_button_active());
     assert!(!app.recording.busy());
     poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 0], [0xb0, 22, 127]]);
-    assert!(!app.surface_recording());
+    assert!(!app.record_button_active());
 }
 
 #[cfg(all(
@@ -2115,7 +2122,7 @@ fn f1055_single_poll_undo_keeps_mute_in_either_packet_order() {
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 #[test]
-fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
+fn f1055_switching_virtual_protocol_drops_stale_packets_and_cannot_start_transport() {
     use ndms_mcp::ControllerAction;
     let (mut app, ctx) = keylab_for_test(serde_json::json!({
         "formatVersion":39,"tracks":[{"type":0,"volume":0.75}],
@@ -2125,7 +2132,7 @@ fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
     let port = "Synthetic HUI".to_owned();
     let injected = ControllerAction::Inject {
         port: port.clone(),
-        packets: vec![[0xb0, 0, 100], [0xb0, 0x20, 10]],
+        packets: vec![[0xe8, 127, 127]],
     };
     assert!(monitor.mcp(&injected, session, None).is_ok());
     let selected = ControllerAction::SetController {
@@ -2134,18 +2141,31 @@ fn f1055_hardware_protocols_are_unavailable_to_remote_simulator() {
         enabled: None,
         pickup: None,
     };
-    assert!(monitor.mcp(&selected, session, None).is_err());
-    assert!(
-        monitor
-            .poll(
-                &ctx,
-                Some(session),
-                session.track_id(0),
-                true,
-                |_, _, _, _| {}
-            )
-            .is_empty()
+    assert_eq!(
+        monitor.mcp(&selected, session, None).unwrap()["protocol"],
+        "mcu"
     );
+    monitor
+        .mcp(
+            &ControllerAction::Inject {
+                port: port.clone(),
+                packets: vec![[0x90, 94, 127], [0x90, 95, 127]],
+            },
+            session,
+            None,
+        )
+        .unwrap();
+    let commands = monitor.poll(
+        &ctx,
+        Some(session),
+        session.track_id(0),
+        true,
+        |_, _, _, _| panic!("virtual input reached a local listener"),
+    );
+    assert!(commands.is_empty());
+    assert!(monitor.simulated[&port].profile_action.is_none());
+    assert!(!app.playback.playing);
+    assert!(!app.recording.busy());
 }
 
 #[cfg(all(

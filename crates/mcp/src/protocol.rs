@@ -18,8 +18,7 @@ pub(crate) enum Dispatch {
     Reply(Value),
     Reference {
         id: Value,
-        name: &'static str,
-        arguments: Value,
+        request: Reference,
     },
     LocalCatalog {
         id: Value,
@@ -27,6 +26,32 @@ pub(crate) enum Dispatch {
         arguments: Value,
     },
     Project(Call),
+}
+
+pub(crate) enum Reference {
+    Tool(&'static str, Value),
+    Resource(String),
+}
+
+impl Reference {
+    pub fn uses_skills(&self) -> bool {
+        matches!(
+            self,
+            Self::Resource(_) | Self::Tool("list_skills" | "get_skill" | "search_skills", _)
+        )
+    }
+
+    pub fn reply(self, id: Value, library: &tools::skills::SkillLibrary) -> Value {
+        match self {
+            Self::Tool(name, args) => {
+                tool_response(id, tools::reference(name, &args, library), None)
+            }
+            Self::Resource(uri) => match library.read_resource(&uri) {
+                Some(resource) => success(id, json!({"contents": [resource]})),
+                None => error(id, -32002, "Resource not found"),
+            },
+        }
+    }
 }
 
 pub(crate) struct Call {
@@ -39,6 +64,10 @@ pub(crate) struct Call {
 
 pub(crate) enum Target {
     Builtin(&'static Tool),
+    Sidechain(
+        &'static Tool,
+        std::sync::Arc<crate::plugin_tools::PluginPublication>,
+    ),
     Automation(
         &'static Tool,
         std::sync::Arc<crate::automation_controls::AutomationPublication>,
@@ -110,11 +139,11 @@ pub(crate) fn dispatch(
             Access::MidiOutputRead => catalogs
                 .midi_routes
                 .as_ref()
-                .is_some_and(|view| view.selected_output.is_some()),
+                .is_some_and(|view| !view.selected_outputs.is_empty()),
             Access::MidiOutputEdit => catalogs
                 .midi_routes
                 .as_ref()
-                .is_some_and(|view| view.selected_output.is_some() && view.allow_output_edit),
+                .is_some_and(|view| view.selected_outputs.iter().any(|port| port.allow_edit)),
             Access::MidiInputEdit => catalogs
                 .midi_routes
                 .as_ref()
@@ -131,7 +160,7 @@ pub(crate) fn dispatch(
             Access::CpuLoad => catalogs
                 .diagnostics
                 .is_some_and(|view| view.cpu_load.is_some()),
-            Access::MonitorControl => catalogs.monitor_control,
+            Access::MonitorControl => catalogs.monitor_control && catalogs.audio_inputs.is_some(),
             Access::AutomationChange => catalogs
                 .host
                 .automation
@@ -185,10 +214,10 @@ pub(crate) fn dispatch(
             let Some(uri) = params["uri"].as_str() else {
                 return invalid("uri must be a string");
             };
-            match tools::read_resource(uri) {
-                Some(resource) => json!({"contents": [resource]}),
-                None => return Dispatch::Reply(error(id, -32002, "Resource not found")),
-            }
+            return Dispatch::Reference {
+                id,
+                request: Reference::Resource(uri.to_owned()),
+            };
         }
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
@@ -388,8 +417,7 @@ pub(crate) fn dispatch(
             if tool.access == Access::Reference {
                 return Dispatch::Reference {
                     id,
-                    name: tool.name,
-                    arguments,
+                    request: Reference::Tool(tool.name, arguments),
                 };
             }
             let target = if (tool.access == Access::AutomationChange
@@ -397,6 +425,10 @@ pub(crate) fn dispatch(
                 && let Some(grant) = &catalogs.host.automation
             {
                 Target::Automation(tool, grant.clone())
+            } else if matches!(tool.name, "get_device_sidechain" | "set_device_sidechain")
+                && let Some(grant) = &catalogs.host.plugins
+            {
+                Target::Sidechain(tool, grant.clone())
             } else {
                 target
             };
@@ -427,7 +459,17 @@ impl Call {
             ProjectOwnerCommand,
         ) -> Result<(), String>,
     ) -> Value {
+        let mut plugins = None;
         let (tool, automation) = match &self.target {
+            Target::Sidechain(tool, grant) => {
+                plugins = published
+                    .host
+                    .plugins
+                    .as_ref()
+                    .filter(|owner| std::sync::Arc::ptr_eq(grant, owner))
+                    .map(AsRef::as_ref);
+                (*tool, None)
+            }
             Target::Builtin(tool) => (*tool, None),
             Target::Automation(tool, grant) => (
                 *tool,
@@ -441,6 +483,9 @@ impl Call {
             _ => unreachable!("user tools dispatch through the owner approval"),
         };
         let result = match tool.access {
+            Access::Read if tool.name == "get_device_sidechain" && plugins.is_some() => {
+                tools::device::sidechain_read(&self.arguments, session, plugins)
+            }
             Access::Read if tool.name == "describe_device" => automation
                 .and_then(|grant| grant.describe(&self.arguments, session))
                 .unwrap_or_else(|| {
@@ -485,8 +530,11 @@ impl Call {
                 .as_ref()
                 .map(|presets| presets.apply(&self.arguments, session, session.stamp()))
                 .ok_or_else(|| "User presets are not shared".into()),
-            Access::MonitorControl if !published.monitor_control => {
-                Err("Input monitoring control is disabled".into())
+            Access::MonitorControl
+                if !published.monitor_control
+                    || !tools::mixer::can_monitor(session, &self.arguments, published) =>
+            {
+                Err("Monitoring requires a currently shared physical input".into())
             }
             Access::Change | Access::Destroy | Access::MonitorControl => {
                 match self.expected.or(observed) {
@@ -504,6 +552,13 @@ impl Call {
                             "Finish the automation recording before editing project history."
                                 .into(),
                         )
+                    }
+                    Some(stamp)
+                        if stamp == session.stamp()
+                            && tool.name == "set_device_sidechain"
+                            && plugins.is_some() =>
+                    {
+                        tools::device::sidechain_edit(&self.arguments, session, stamp, plugins)
                     }
                     Some(stamp) if stamp == session.stamp() && tool.name == "set_device_params" => {
                         tools::device::edit_parameters(
@@ -709,18 +764,96 @@ mod tests {
     use ndms_project::ProjectDocument;
 
     #[test]
+    fn f2249_queued_sidechain_cannot_use_a_reissued_catalog() {
+        use crate::plugin_tools::{ApprovedPlugin, PluginPermissions, PluginPublication};
+
+        let id = ndms_session::PluginId::Vst3([0x72; 16]);
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "tracks":[{"type":0}],
+                    "master":{"devices":[{"builtinKind":-1,"pluginId":id,"bypassed":true}]}
+                }))
+                .unwrap(),
+        );
+        let stamp = session.stamp();
+        let publish = || {
+            let mut catalogs = LocalCatalogs::default();
+            catalogs.host.plugins = Some(std::sync::Arc::new(PluginPublication::new(
+                stamp.generation,
+                vec![
+                    ApprovedPlugin::new(id, "Synthetic".into(), false, 1)
+                        .unwrap()
+                        .with_sidechain(true),
+                ],
+                PluginPermissions {
+                    edit_project: true,
+                    ..Default::default()
+                },
+                0,
+            )));
+            catalogs
+        };
+        let request = json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"set_device_sidechain","arguments":{
+                "trackId":0,"deviceIndex":0,"sourceTrackId":session.track_id(0).unwrap()
+            },"_meta":{(EXPECTED_KEY):stamp}}
+        });
+        let Dispatch::Project(call) = dispatch(
+            request.to_string().as_bytes(),
+            &Toolsets::parse("devices,plugins").unwrap(),
+            &Publications::default(),
+            true,
+            &publish(),
+        ) else {
+            panic!("expected project tool")
+        };
+        let reply = call.run(
+            &mut session,
+            &mut TransportView::default(),
+            None,
+            &publish(),
+            48000,
+            |_, _, _| unreachable!(),
+        );
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(session.stamp(), stamp);
+    }
+
+    #[test]
     fn f1022_device_edits_record_atomically_without_overwriting_a_latch() {
-        use ndms_session::{AutomationTarget, DeviceKind};
+        record_device_edits(false);
+    }
+
+    #[test]
+    fn f2211_master_edits_record_atomically_without_overwriting_a_latch() {
+        record_device_edits(true);
+    }
+
+    fn record_device_edits(master: bool) {
+        use ndms_session::{AutomationTarget, DeviceKind, TrackId};
 
         let document = ProjectDocument::new();
         let mut manifest = document.manifest().clone();
-        manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":4},{"builtinKind":0}]}]);
+        let row = json!({"type":0,"devices":[{"builtinKind":4},{"builtinKind":0}]});
+        let path = if master {
+            manifest["master"] = row;
+            "/master/automation"
+        } else {
+            manifest["tracks"] = json!([row]);
+            "/tracks/0/automation"
+        };
         let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
         let before = session.stamp();
         let original = session.document().manifest().clone();
-        let track = session.track_id(0).unwrap();
-        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-        let gain = AutomationTarget::Device { device, param: 0 };
+        let track = session.track_id(0).unwrap_or(TrackId::MASTER);
+        let gain = if master {
+            AutomationTarget::MasterDevice { index: 0, param: 0 }
+        } else {
+            let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            AutomationTarget::Device { device, param: 0 }
+        };
         let catalogs = LocalCatalogs::default();
         let toolsets = Toolsets::parse("devices").unwrap();
         let call = |session: &mut ProjectSession, index, raw, recording: bool, owned| {
@@ -795,8 +928,13 @@ mod tests {
         assert_eq!(readback["parameters"][0]["value"], -6.0);
         assert_eq!(readback["parameters"][1]["value"], 0.5);
         assert_eq!(reply["result"]["_meta"][STAMP_KEY], json!(session.stamp()));
-        let track_state = &session.document().manifest()["tracks"][0];
-        let lanes = track_state["automation"].as_array().unwrap();
+        let lanes = session
+            .document()
+            .manifest()
+            .pointer(path)
+            .unwrap()
+            .as_array()
+            .unwrap();
         assert_eq!(lanes.len(), 2);
         assert_eq!(lanes[0]["points"][1], json!({"beat":7.0,"value":0.5}));
         assert_eq!(lanes[1]["points"][1], json!({"beat":7.0,"value":-6.0}));
@@ -810,8 +948,8 @@ mod tests {
             serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(ordinary, readback);
         assert_eq!(
-            session.document().manifest()["tracks"][0]["automation"],
-            original["tracks"][0]["automation"]
+            session.document().manifest().pointer(path),
+            original.pointer(path)
         );
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &original);
@@ -925,16 +1063,17 @@ mod tests {
                 crate::SelectedMidiInput {
                     project_uid: "private-source-a".into(),
                     handle: 7,
-                    available: true,
+                    name: "Twin".into(),
+                    availability: crate::MidiInputAvailability::Available,
                 },
                 crate::SelectedMidiInput {
                     project_uid: "private-source-b".into(),
                     handle: 9,
-                    available: true,
+                    name: "Twin".into(),
+                    availability: crate::MidiInputAvailability::OverLimit,
                 },
             ],
-            selected_output: None,
-            allow_output_edit: false,
+            selected_outputs: Vec::new(),
             allow_input_edit: true,
             allow_role_edit: false,
             allow_role_delete: false,
@@ -996,6 +1135,9 @@ mod tests {
         assert_eq!(no_input["connected"], false);
         assert_eq!(no_input["selectedInput"]["uid"], "midi-input-7");
         assert_eq!(no_input["selectedInputs"][1]["uid"], "midi-input-9");
+        assert_eq!(no_input["selectedInputs"][1]["name"], "Twin");
+        assert_eq!(no_input["selectedInputs"][1]["availability"], "over-limit");
+        assert_eq!(no_input["selectedInputs"][1]["available"], false);
         denied(call(&mut session, &catalogs, set, edit.clone(), true));
         for invalid in [
             json!({"trackId":track,"uid":"midi-input-7","inputs":edit["inputs"]}),
@@ -1026,6 +1168,9 @@ mod tests {
         let input = result(call(&mut session, &catalogs, get, arguments.clone(), false));
         assert_eq!(input["uid"], "midi-input-9");
         assert_eq!(input["inputs"][0]["channels"], json!([4, 15]));
+        assert_eq!(input["inputs"][0]["availability"], "over-limit");
+        assert_eq!(input["inputs"][1]["availability"], "available");
+        assert_eq!(input["inputs"][1]["name"], "Twin");
         assert_eq!(input["inputs"][1]["uid"], "midi-input-7");
         assert_eq!(input["inputs"][1]["channels"], json!([5, 16]));
         assert!(!input.to_string().contains("private-"));
@@ -1106,10 +1251,10 @@ mod tests {
                 selected_inputs: vec![crate::SelectedMidiInput {
                     project_uid: "synthetic-port".into(),
                     handle: 7,
-                    available: true,
+                    name: String::new(),
+                    availability: crate::MidiInputAvailability::Available,
                 }],
-                selected_output: None,
-                allow_output_edit: false,
+                selected_outputs: Vec::new(),
                 allow_input_edit: false,
                 allow_role_edit: false,
                 allow_role_delete: false,

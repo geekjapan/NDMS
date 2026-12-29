@@ -69,6 +69,19 @@ impl Drop for LastSpan {
 }
 
 impl HostedClock {
+    // Built-in helpers and hosted tiles both run during the same callback.
+    // Neither can spend time already used waiting on the other.
+    pub(crate) fn insert_wait_left(&self) -> Duration {
+        self.budget
+            .left(self.budget.elapsed(Instant::now()), Duration::MAX)
+    }
+
+    pub(crate) fn charge_insert_wait(&self, waited: Duration) {
+        self.budget
+            .spent_ns
+            .fetch_add(waited.as_nanos() as u64, Relaxed);
+    }
+
     pub(crate) fn begin_callback(&self, frames: usize) {
         let budget = &self.budget;
         let period = Duration::from_secs_f64(frames as f64 / self.rate);
@@ -109,6 +122,20 @@ impl HostedClock {
 mod tests {
     use super::*;
     use ndms_project::ProjectDocument;
+
+    #[test]
+    fn builtin_and_hosted_replies_cannot_each_spend_half_the_period() {
+        let clock = HostedClock::prepare(&ProjectDocument::new(), 48_000.0).unwrap();
+        let us = Duration::from_micros;
+        clock.begin_callback(48);
+        clock.budget.spent_ns.store(300_000, Relaxed);
+        assert!(clock.insert_wait_left() <= us(200));
+        clock.charge_insert_wait(us(100));
+        assert_eq!(clock.budget.left(us(450), Duration::MAX), us(100));
+        clock.charge_insert_wait(us(100));
+        assert_eq!(clock.insert_wait_left(), Duration::ZERO);
+        assert_eq!(clock.budget.left(us(500), Duration::MAX), Duration::ZERO);
+    }
 
     #[test]
     fn conversion_spans_share_one_deadline_and_new_callbacks_start_fresh() {

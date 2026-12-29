@@ -11,7 +11,8 @@ use eframe::egui::{self, Color32, Context, Id, Ui};
 use ndms_catalog::{
     Cancellation, Catalog, Error, Installed, Key, Kind, Package, Plan, Progress, Source, Store,
 };
-use ndms_mcp::{BundledSkill, bundled_skills};
+use ndms_mcp::{BundledSkill, SkillDocument, bundled_skills};
+use semver::Version;
 
 use crate::settings::Language;
 
@@ -24,6 +25,17 @@ mod mcp;
     )
 ))]
 pub(crate) mod plugin;
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )),
+    path = "downloads/project_plugins_unavailable.rs"
+)]
+mod project_plugins;
 
 const MAX_SKILL_PREVIEW_BYTES: usize = 32 * 1024;
 
@@ -86,11 +98,13 @@ impl Category {
 enum View {
     #[default]
     Catalog,
+    ProjectPlugins,
     Installed,
     BuiltInSkills,
 }
 
 pub(crate) struct Downloads {
+    project_plugins: project_plugins::Panel,
     store: Option<Store>,
     initializing: bool,
     view: View,
@@ -98,6 +112,7 @@ pub(crate) struct Downloads {
     source_input: String,
     installed: Vec<Installed>,
     roots_changed: bool,
+    changed_sample_packs: BTreeSet<PathBuf>,
     query: String,
     skill_query: String,
     kind: Option<Kind>,
@@ -114,13 +129,25 @@ pub(crate) struct Downloads {
     mcp: mcp::Sharing,
 }
 
+fn includes_sample_pack(plan: &Plan) -> bool {
+    plan.packages()
+        .iter()
+        .any(|item| item.key.kind == Kind::SamplePack)
+        || plan
+            .removed()
+            .iter()
+            .any(|item| item.key.kind == Kind::SamplePack)
+}
+
 struct Worker {
+    tracks_sample_folder: bool,
     result: mpsc::Receiver<Result<Outcome, Error>>,
     cancel: Cancellation,
     progress: Arc<Mutex<Option<Progress>>>,
 }
 
 enum Outcome {
+    Plugin(project_plugins::Ready),
     Catalog(Catalog, BTreeSet<Key>),
     Installed(Vec<Installed>, &'static str),
     Review(Plan),
@@ -170,6 +197,7 @@ impl Preview {
 impl Downloads {
     pub(crate) fn new(state_root: Option<&Path>) -> Self {
         Self {
+            project_plugins: project_plugins::Panel::default(),
             store: state_root.map(|root| Store::new(root.join("catalog"))),
             initializing: true,
             view: if state_root.is_some() {
@@ -181,6 +209,7 @@ impl Downloads {
             source_input: String::new(),
             installed: Vec::new(),
             roots_changed: false,
+            changed_sample_packs: BTreeSet::new(),
             query: String::new(),
             skill_query: String::new(),
             kind: None,
@@ -198,22 +227,63 @@ impl Downloads {
         }
     }
 
-    pub(crate) fn take_sample_roots(&mut self) -> Option<Vec<PathBuf>> {
-        if !std::mem::take(&mut self.roots_changed) {
-            return None;
+    pub(crate) fn set_sample_folder(&mut self, folder: Option<&Path>) {
+        if !self
+            .store
+            .as_mut()
+            .is_some_and(|store| store.set_sample_folder(folder))
+        {
+            return;
         }
-        let store = self.store.as_ref()?;
-        Some(
-            self.installed
-                .iter()
-                .filter(|item| item.key.kind == Kind::SamplePack)
-                .map(|item| store.data_path(item))
-                .collect(),
-        )
+        if let Some(worker) = &self.active
+            && worker.tracks_sample_folder
+        {
+            worker.cancel.cancel();
+        }
+        if self.confirmation.as_ref().is_some_and(includes_sample_pack) {
+            self.confirmation = None;
+            self.typed.clear();
+            self.notice = Some(Err(
+                "Samples location changed. Review the selection again.".into()
+            ));
+        }
     }
 
-    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool, language: Language) -> bool {
+    pub(crate) fn sync_sample_roots(
+        &mut self,
+        ctx: &Context,
+        browser: &mut crate::browser::BrowserState,
+    ) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        if !std::mem::take(&mut self.roots_changed) {
+            return false;
+        }
+        // External paths in receipts must never become independent scan permissions.
+        let legacy = self
+            .installed
+            .iter()
+            .filter(|item| item.key.kind == Kind::SamplePack && item.sample_path().is_none())
+            .map(|item| store.data_path(item))
+            .collect();
+        browser.refresh_sample_packs(ctx, std::mem::take(&mut self.changed_sample_packs));
+        browser.set_pack_roots(ctx, legacy);
+        true
+    }
+
+    fn show(
+        &mut self,
+        ctx: &Context,
+        open: &mut bool,
+        language: Language,
+        project: Option<(
+            &ndms_session::ProjectSession,
+            &crate::devices_editor::DeviceEditor,
+        )>,
+    ) -> bool {
         self.poll();
+        self.check_project_review(project.map(|(session, _)| session.stamp()), *open);
         if std::mem::take(&mut self.initializing) && self.store.is_some() {
             self.refresh(ctx);
         }
@@ -259,6 +329,9 @@ impl Downloads {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.view, View::Catalog, language.text("Catalog"));
+                    if project.is_some() {
+                        ui.selectable_value(&mut self.view, View::ProjectPlugins, "Project VST3");
+                    }
                     ui.selectable_value(
                         &mut self.view,
                         View::Installed,
@@ -277,7 +350,11 @@ impl Downloads {
                     self.show_bundled_skills(ui, language);
                 } else if let Some(store) = self.store.clone() {
                     ui.add_enabled_ui(self.active.is_none(), |ui| {
-                        if self.view == View::Catalog {
+                        if self.view == View::ProjectPlugins
+                            && let Some((session, editor)) = project
+                        {
+                            self.show_project_plugins(ui, ctx, store, session, editor);
+                        } else if self.view == View::Catalog {
                             let public_kind = self
                                 .catalog
                                 .as_ref()
@@ -501,7 +578,8 @@ impl Downloads {
         {
             let catalog = catalog.clone();
             let selected: Vec<_> = self.selected_catalog.iter().cloned().collect();
-            self.start(ctx, move |cancel, _| {
+            let packs = selected.iter().any(|key| key.kind == Kind::SamplePack);
+            self.start_job(ctx, packs, move |cancel, _| {
                 cancel.check()?;
                 let plan = store.plan_desktop_install(&catalog, &selected)?;
                 if catalog.source().registry_kind() == Some(Kind::Theme) {
@@ -562,7 +640,11 @@ impl Downloads {
                                         ui.label(&item.attribution);
                                     }
                                     if item.key.kind == Kind::SamplePack {
-                                        ui.label("Available in the sample browser.");
+                                        if let Some(path) = item.sample_path() {
+                                            ui.label(path.display().to_string());
+                                        } else {
+                                            ui.label("Stored in the NDMS catalog.");
+                                        }
                                     } else if item.key.kind == Kind::Plugin {
                                         ui.label("Choose this bundle from the VST3 picker to review its contents before scanning.");
                                     }
@@ -576,21 +658,27 @@ impl Downloads {
                             if let Some(label) = preview_label
                                 && ui.button(language.text(label)).clicked()
                             {
-                                preview = Some((item.key.clone(), item.name.clone()));
+                                preview = Some(item.clone());
                             }
                         });
                     });
                 }
             });
-        if let Some((key, title)) = preview {
+        if let Some(item) = preview {
             let store = store.clone();
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                let preview = match key.kind {
-                    Kind::Skill => load_skill_preview(&store, &key.id, title)?,
-                    Kind::Theme => {
-                        Preview::theme(title, store.theme_text(&key.id)?.ok_or(Error::Unavailable)?)
+                let preview = match item.key.kind {
+                    Kind::Skill
+                        if item.catalog_source == Source::nota(Kind::Skill).description() =>
+                    {
+                        official_skill_preview(&store, &item.key.id, item.name)?
                     }
+                    Kind::Skill => load_skill_preview(&store, &item.key.id, item.name)?,
+                    Kind::Theme => Preview::theme(
+                        item.name,
+                        store.theme_text(&item.key.id)?.ok_or(Error::Unavailable)?,
+                    ),
                     _ => return Err(Error::Unavailable),
                 };
                 Ok(Outcome::Preview(preview))
@@ -607,7 +695,8 @@ impl Downloads {
             .clicked()
         {
             let selected: Vec<_> = self.selected_installed.iter().cloned().collect();
-            self.start(ctx, move |cancel, _| {
+            let packs = selected.iter().any(|key| key.kind == Kind::SamplePack);
+            self.start_job(ctx, packs, move |cancel, _| {
                 cancel.check()?;
                 store.plan_desktop_remove(&selected).map(Outcome::Review)
             });
@@ -704,6 +793,12 @@ impl Downloads {
                             ));
                         }
                         show_package(ui, item);
+                        if let Some(path) = plan.sample_path(&item.key) {
+                            ui.label("Install in");
+                            ui.label(path.display().to_string());
+                        } else if item.key.kind == Kind::SamplePack {
+                            ui.label("Install in the NDMS catalog.");
+                        }
                         ui.separator();
                     }
                     for item in plan.removed() {
@@ -713,8 +808,14 @@ impl Downloads {
                             item.version,
                             item.key.kind.label()
                         ));
+                        if let Some(path) = item.sample_path() {
+                            ui.label(path.display().to_string());
+                        }
                     }
                 });
+            if plan.prior_installations().iter().any(|old| plan.sample_path(&old.key).is_some()) {
+                ui.label("The previous pack stays in a hidden .ndms-retired folder in Downloaded. Modified packs cannot be replaced or removed.");
+            }
             ui.label(format!("Type {confirm} to continue."));
             crate::theme::text_edit(
                 ui,
@@ -740,7 +841,7 @@ impl Downloads {
             && let (Some(store), Some(plan)) = (self.store.clone(), self.confirmation.take())
         {
             let typed = std::mem::take(&mut self.typed);
-            self.start(ctx, move |cancel, progress| {
+            self.start_job(ctx, includes_sample_pack(&plan), move |cancel, progress| {
                 store
                     .apply(plan, &typed, cancel, progress)
                     .map(|installed| {
@@ -823,6 +924,17 @@ impl Downloads {
         + Send
         + 'static,
     ) {
+        self.start_job(ctx, false, operation);
+    }
+
+    fn start_job(
+        &mut self,
+        ctx: &Context,
+        tracks_sample_folder: bool,
+        operation: impl FnOnce(&Cancellation, &mut dyn FnMut(Progress)) -> Result<Outcome, Error>
+        + Send
+        + 'static,
+    ) {
         if self.active.is_some() {
             return;
         }
@@ -848,6 +960,7 @@ impl Downloads {
         match worker {
             Ok(_) => {
                 self.active = Some(Worker {
+                    tracks_sample_folder,
                     result,
                     cancel,
                     progress,
@@ -858,6 +971,13 @@ impl Downloads {
     }
 
     fn set_installed(&mut self, items: Vec<Installed>) {
+        for item in self.installed.iter().chain(&items) {
+            if let Some(pack) = item.sample_path()
+                && !(self.installed.contains(item) && items.contains(item))
+            {
+                self.changed_sample_packs.insert(pack.to_owned());
+            }
+        }
         self.installed = items;
         self.roots_changed = true;
         self.selected_catalog.clear();
@@ -870,12 +990,16 @@ impl Downloads {
     fn poll(&mut self) {
         let Some(worker) = &self.active else { return };
         let result = match worker.result.try_recv() {
+            Ok(Ok(Outcome::Review(_))) if worker.cancel.check().is_err() => {
+                Err(Error::Cancelled.to_string())
+            }
             Ok(result) => result.map_err(|error| error.to_string()),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => Err("Downloads worker stopped.".into()),
         };
         self.active = None;
         match result {
+            Ok(Outcome::Plugin(ready)) => self.project_plugins.ready = Some(ready),
             Ok(Outcome::Catalog(catalog, incompatible)) => {
                 self.clear_mcp();
                 self.incompatible_themes = incompatible;
@@ -937,6 +1061,46 @@ fn matching_bundled_skills(query: &str) -> impl Iterator<Item = BundledSkill> {
                 .any(|field| field.to_lowercase().contains(term))
         })
     })
+}
+
+fn official_skills(store: &Store) -> Vec<SkillDocument> {
+    store
+        .official_skill_snapshot()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(item, text)| {
+            let installed = Version::parse(&item.version).ok()?;
+            if let Some(own) = bundled_skills().find(|skill| skill.id == item.key.id)
+                && installed
+                    .cmp_precedence(&Version::parse(own.version).ok()?)
+                    .is_lt()
+            {
+                return None;
+            }
+            Some(SkillDocument {
+                id: item.key.id,
+                version: item.version,
+                license: item.license,
+                text,
+            })
+        })
+        .collect()
+}
+
+fn official_skill_preview(store: &Store, id: &str, title: String) -> Result<Preview, Error> {
+    if let Some(document) = official_skills(store)
+        .into_iter()
+        .find(|doc| doc.id == id && doc.compatible())
+    {
+        return Ok(Preview::InstalledSkill {
+            title,
+            data: document.text,
+        });
+    }
+    bundled_skills()
+        .find(|skill| skill.id == id)
+        .map(Preview::BundledSkill)
+        .ok_or(Error::Unavailable)
 }
 
 fn load_skill_preview(store: &Store, id: &str, title: String) -> Result<Preview, Error> {
@@ -1024,6 +1188,9 @@ fn show_package(ui: &mut Ui, package: &Package) {
             package.author, package.license
         ));
     }
+    if !package.vst3_names.is_empty() {
+        ui.label(format!("Provides VST3: {}", package.detail));
+    }
     if !package.publisher_source.is_empty() {
         ui.label(format!("Source: {}", package.publisher_source));
     }
@@ -1096,7 +1263,7 @@ mod tests {
     fn click_catalog(downloads: &mut Downloads, labels: &[&str]) -> egui::FullOutput {
         let mut open = true;
         click_labels(labels, |ctx| {
-            downloads.show(ctx, &mut open, Language::English);
+            downloads.show(ctx, &mut open, Language::English, None);
         })
     }
 
@@ -1137,6 +1304,214 @@ mod tests {
         }
         frame(vec![]);
         frame(vec![])
+    }
+
+    #[test]
+    fn f1775_changing_the_default_cancels_only_sample_operations() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        for tracks_folder in [true, false] {
+            let mut downloads = Downloads::new(Some(temp.path()));
+            downloads.set_sample_folder(Some(temp.path()));
+            let (resume, paused) = mpsc::sync_channel(1);
+            downloads.start_job(&ctx, tracks_folder, move |cancel, _| {
+                paused.recv().unwrap();
+                cancel.check()?;
+                Ok(Outcome::Installed(vec![], "Complete"))
+            });
+            downloads.set_sample_folder(Some(temp.path()));
+            assert!(downloads.active.as_ref().unwrap().cancel.check().is_ok());
+            downloads.set_sample_folder(None);
+            resume.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while downloads.active.is_some() {
+                downloads.poll();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(downloads.notice.as_ref().unwrap().is_err(), tracks_folder);
+        }
+    }
+
+    #[test]
+    fn f1775_review_and_import_a_pack_in_the_saved_samples_folder() {
+        use crate::{Desktop, Workspace, browser::AudioDrop};
+        use egui::{Event, accesskit};
+        use ndms_project::ProjectDocument;
+        use ndms_session::AudioImportTarget;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let samples = root.join("Samples");
+        let path = samples.join("Downloaded/First approved pack");
+        let audio = path.join("alpha.wav");
+        let source = root.join("fixture");
+        fs::create_dir(&samples).unwrap();
+        fs::create_dir(root.join("browser")).unwrap();
+        fs::write(
+            root.join("browser/settings.json"),
+            serde_json::json!({
+                "roots":[samples], "default_folder": samples
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/downloads/mcp/sdk_probe.py");
+        assert!(
+            std::process::Command::new("python3")
+                .arg("-I")
+                .arg(script)
+                .args(["--source", "packs", "--fixtures"])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let catalog = Catalog::load(
+            Source::file(&source.join("index.json")).unwrap(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut app = Desktop::empty(Some(&root), Vec::new());
+        app.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
+        app.browser.configure(Some(root.clone()));
+        app.browser_visible = true;
+        app.downloads_visible = true;
+        app.downloads.initializing = false;
+        let key = catalog.packages()[0].key.clone();
+        app.downloads.selected_catalog.insert(key.clone());
+        app.downloads.catalog = Some(catalog);
+
+        let frame = |app: &mut Desktop, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()),
+            )
+        };
+        let wait = |app: &mut Desktop, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some((id, _)) = frame(app, vec![])
+                    .platform_output
+                    .accesskit_update
+                    .unwrap()
+                    .nodes
+                    .into_iter()
+                    .find(|(_, n)| n.label().or(n.value()) == Some(label) && !n.is_disabled())
+                {
+                    return id;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Missing {label} / {:?}",
+                    app.downloads.notice
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let click = |app: &mut Desktop, label| {
+            let target = wait(app, label);
+            frame(
+                app,
+                vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    target,
+                    action: accesskit::Action::Click,
+                    data: None,
+                })],
+            );
+        };
+        click(&mut app, "Review installation (1)");
+        wait(&mut app, "Type INSTALL to continue.");
+        wait(&mut app, &path.display().to_string());
+        assert!(!path.exists());
+        app.downloads.typed = "INSTALL".into();
+        app.downloads.set_sample_folder(None);
+        assert!(app.downloads.confirmation.is_none() && app.downloads.typed.is_empty());
+        assert!(!path.exists());
+        click(&mut app, "Review installation (1)");
+        wait(&mut app, "Type INSTALL to continue.");
+        wait(&mut app, &path.display().to_string());
+        app.downloads.typed = "INSTALL".into();
+        click(&mut app, "Install");
+        wait(&mut app, "Installation complete.");
+        let saved = fs::read(&audio).unwrap();
+        assert_eq!(app.downloads.installed.len(), 1);
+        assert_eq!(
+            app.downloads.installed[0].sample_path(),
+            Some(path.as_path())
+        );
+        app.downloads_visible = false;
+        app.browser.locate_clip_file(audio.clone()).unwrap();
+        wait(&mut app, "alpha.wav");
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!session.can_undo());
+        let before = session.document().manifest().clone();
+        app.browser.request_drop(
+            AudioDrop::Library(audio.clone()),
+            session.stamp(),
+            AudioImportTarget::NewArrangementTrack { beat: 2.0 },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.workspace.as_ref().unwrap().session.can_undo() {
+            frame(&mut app, vec![]);
+            assert!(Instant::now() < deadline);
+        }
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let inserted = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &inserted);
+        let song = root.join("Imported.nota");
+        ndms_storage::save_as(session.document(), &song).unwrap();
+        let clip = &inserted["tracks"].as_array().unwrap().last().unwrap()["audioClips"][0];
+        assert_eq!(clip["name"], "alpha");
+        assert_eq!(clip["startBeat"], 2.0);
+        assert_eq!(fs::read(&audio).unwrap(), saved);
+
+        let mut unregistered = crate::browser::BrowserState::default();
+        let mut reopened_downloads = Downloads::new(Some(&root));
+        reopened_downloads.set_installed(Store::new(root.join("catalog")).installed().unwrap());
+        assert!(reopened_downloads.sync_sample_roots(&ctx, &mut unregistered));
+        assert!(!unregistered.in_approved_folder(&audio));
+
+        app.downloads_visible = true;
+        app.downloads.view = View::Installed;
+        app.downloads.selected_installed.insert(key);
+        click(&mut app, "Review removal (1)");
+        wait(&mut app, "Type REMOVE to continue.");
+        app.downloads.typed = "REMOVE".into();
+        click(&mut app, "Remove");
+        wait(&mut app, "Removal complete.");
+        assert!(!path.exists());
+        let reopened = ProjectDocument::open(&song).unwrap();
+        let saved_clip = &reopened.manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["audioClips"][0];
+        let embedded = reopened
+            .resolve_sample(saved_clip["sample"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            ndms_media::Audio::read(&embedded).unwrap().frames,
+            vec![[1. / 32768.; 2]; 48]
+        );
+        app.downloads_visible = false;
+        wait(&mut app, "0 files");
+        assert!(app.browser.in_approved_folder(&samples));
+        assert!(app.browser.locate_clip_file(audio).is_err());
     }
 
     #[test]
@@ -1366,6 +1741,7 @@ mod tests {
             .send(Ok(Outcome::Catalog(refreshed, BTreeSet::new())))
             .unwrap();
         downloads.active = Some(Worker {
+            tracks_sample_folder: false,
             result,
             cancel: Cancellation::default(),
             progress: Arc::default(),

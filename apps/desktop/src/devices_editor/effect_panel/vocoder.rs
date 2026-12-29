@@ -40,7 +40,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| rect.contains(pos).then(|| hit(pos.x, edges)).flatten());
-    if let Some(g) = plot.gesture
+    if let Some(g) = plot.drag(ui)
         && let Some(edge) = hit(g.start.x, edges)
     {
         hot = Some(edge);
@@ -159,6 +159,15 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     } else {
         ui.label(status);
     }
+    panel.graph_fields(
+        ui,
+        &plot,
+        [
+            (1, egui::pos2(x(edges[0]), top)),
+            (2, egui::pos2(x(edges[1]), top)),
+        ],
+        hot,
+    );
 }
 
 #[cfg(test)]

@@ -32,19 +32,15 @@ pub(super) fn show(
     bands: &mut [Band; 8],
     selection: &mut Selection,
     reference: Option<&[f32; POINTS]>,
-) {
-    let height = match choice(panel, layout.view) {
-        VIEW_SMALL => 122.0,
-        VIEW_XL => 254.0,
-        _ => 174.0,
-    };
+    height: f32,
+) -> bool {
     let label = if layout.is_dynamic() {
         PLOT_LABEL
     } else {
         EQ_PLOT_LABEL
     };
     let Some(plot) = panel.plot(ui, height, label) else {
-        return;
+        return false;
     };
     let piano = panel.value(layout.piano) >= 0.5;
     let rect = Rect::from_min_max(
@@ -52,11 +48,16 @@ pub(super) fn show(
         plot.rect.max - egui::vec2(8.0, 20.0),
     );
     if rect.width() < 16.0 {
-        return;
+        return false;
     }
     let axis = Axis {
         rect,
         range: GRAPH_RANGES[choice(panel, layout.graph_range)],
+        scale: if layout.is_dynamic() {
+            1.
+        } else {
+            panel.value(56) / 100.
+        },
     };
     let hover = ui
         .rect_contains_pointer(plot.rect)
@@ -72,13 +73,21 @@ pub(super) fn show(
         selection,
         &analyzer,
     );
-    let plot_id = ui.id().with(EQ_PLOT_LABEL);
-    let focused = ui.memory(|m| m.has_focus(plot_id));
+    let plot_id = plot.response.id;
+    let focused =
+        plot.response.has_focus() && ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx());
+    if focused && crate::arrangement::delete_pressed(ui) {
+        for b in 0..8 {
+            if selection.contains(b) {
+                panel.set(b * layout.stride, 0.);
+            }
+        }
+    }
     let free = bands.iter().position(|band| !band.on);
     let keyboard = keyboard_peak(
         ui,
         axis,
-        focused && analyzer.grab.is_some() && free.is_some(),
+        (focused && analyzer.grab.is_some() && free.is_some()).then_some(plot_id),
         bands[selection.band],
         hover,
     );
@@ -88,9 +97,12 @@ pub(super) fn show(
                 return analyzer.peak_at(axis, x);
             }
             let at = hover.filter(|pos| rect.contains(*pos))?;
-            matches!(target(at, axis, bands, false, piano), Target::Empty)
-                .then(|| analyzer.peak_at(axis, at.x))
-                .flatten()
+            matches!(
+                target(at, axis, bands, selection.band, false, piano),
+                Target::Empty
+            )
+            .then(|| analyzer.peak_at(axis, at.x))
+            .flatten()
         })
         .flatten();
     if focused
@@ -108,12 +120,12 @@ pub(super) fn show(
     let p = ui.painter().with_clip_rect(plot.rect);
     draw_grid(&p, axis, piano);
     analyzer.draw(&p, axis, reference);
-    let curves = Curves::new(panel, layout, bands);
+    let curves = Curves::new(panel, layout, bands, axis.scale);
     curves.draw(&p, axis, selection.band);
     let band_labels = (panel.value(layout.labels) >= 0.5)
         .then(|| labels::read(ui, panel).ok())
         .flatten();
-    curves.draw_handles(
+    let labels = curves.draw_handles(
         &p,
         axis,
         panel,
@@ -121,6 +133,18 @@ pub(super) fn show(
         bands,
         (*selection, band_labels.as_ref()),
     );
+    let mut rename = false;
+    for (b, bounds) in labels.into_iter().enumerate() {
+        if let Some(bounds) = bounds
+            && ui
+                .interact(bounds, plot_id.with(("label", b)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            selection.select(b);
+            rename = true;
+        }
+    }
     if let Some(peak) = peak {
         if keyboard.is_none() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -161,6 +185,96 @@ pub(super) fn show(
             INK,
         );
     }
+    band_fields(ui, panel, layout, &plot, axis, bands, selection);
+    rename
+}
+
+fn band_fields(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    layout: Layout,
+    plot: &super::super::Plot,
+    axis: Axis,
+    bands: &[Band; 8],
+    selection: &mut Selection,
+) {
+    use crate::devices_editor::parameters::{
+        graph_entry::{self, Edit, Field},
+        units::Quantity,
+    };
+    let hit_band = plot.response.interact_pointer_pos().and_then(|p| {
+        match target(p, axis, bands, selection.band, false, false) {
+            Target::Band(b) | Target::Range(b) => Some(b),
+            _ => None,
+        }
+    });
+    if plot.response.secondary_clicked()
+        && let Some(b) = hit_band
+    {
+        selection.select(b);
+    }
+    let mut fields = Vec::with_capacity(24);
+    let mut values = Vec::with_capacity(24);
+    let mut hit = None;
+    for (b, band) in bands
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| b.on || *i == selection.band)
+    {
+        if Some(b) == hit_band {
+            hit = Some(fields.len());
+        }
+        let base = b * layout.stride;
+        let mut push = |index: usize, quantity: Quantity| {
+            values.push((index, quantity));
+            fields.push(Field {
+                label: panel.info[index].name,
+                center: band.node(axis),
+                initial: quantity.format(panel.value(index)),
+            });
+        };
+        push(base + 2, Quantity::Native("Hz", 0));
+        if band.has_gain() {
+            push(base + 3, Quantity::Native("dB", 1));
+        }
+        push(base + 4, Quantity::Native("", 2));
+    }
+    let stamp = panel.stamp;
+    let solo = choice(panel, layout.solo);
+    let mut choice = None;
+    let mut menu = |ui: &mut Ui, slot: usize| {
+        let b = values[slot].0 / layout.stride;
+        if let Some(action) = actions::menu(ui, layout, bands, b, solo) {
+            choice = Some((b, action));
+            ui.close();
+        }
+    };
+    let changed = graph_entry::show_with_menu(
+        ui,
+        &plot.response,
+        (panel.card.id, stamp),
+        plot.rect,
+        &fields,
+        graph_entry::Menu::WithActions(hit, &mut menu),
+        |slot, edit| {
+            let (index, quantity) = values[slot];
+            let before = panel.commands.len();
+            let value = match edit {
+                Edit::Type(text) => quantity.parse(text),
+                Edit::Reset => Some(f64::from(panel.info[index].default)),
+            };
+            if let Some(value) = value {
+                panel.set(index, value);
+            }
+            panel.commands.len() != before
+        },
+    );
+    if let Some((b, action)) = choice {
+        action.apply(panel, layout, b);
+    }
+    if let Some(owner) = changed {
+        plot.carry_new_press(ui, stamp, owner);
+    }
 }
 
 fn interact(
@@ -197,14 +311,17 @@ fn interact(
             i.key_pressed(egui::Key::Escape),
         )
     });
-    if let Some((start, at_press)) = pressed.filter(|_| ui.is_enabled() && hover.is_some()) {
-        if !layout.is_dynamic() {
-            ui.memory_mut(|m| m.request_focus(ui.id().with(EQ_PLOT_LABEL)));
-        }
+    if let Some((start, at_press)) = pressed.filter(|_| {
+        ui.is_enabled()
+            && hover.is_some()
+            && (plot.response.is_pointer_button_down_on() || plot.response.clicked_by(primary))
+    }) {
+        plot.response.request_focus();
         let hit = target(
             start,
             axis,
             bands,
+            selection.band,
             layout.is_dynamic() && at_press.alt,
             piano,
         );
@@ -241,7 +358,7 @@ fn interact(
     }
     let mut marquee = None;
     if let Some((grab, mut g)) = drag
-        .zip(plot.gesture)
+        .zip(plot.drag(ui))
         .filter(|(grab, g)| grab.start == g.start)
     {
         g.reset = false;
@@ -267,7 +384,7 @@ fn interact(
             }
             Target::Range(b) if layout.is_dynamic() && delta.y != 0.0 => {
                 let sense = if modifiers.shift { 0.15 } else { 1.0 };
-                let db = -2.0 * axis.range * f64::from(delta.y / axis.rect.height()) * sense;
+                let db = (axis.gain_at(g.at.y) - axis.gain_at(g.start.y)) * sense;
                 let band = &mut bands[b];
                 let base = b * layout.stride;
                 if band.mode == 0 && delta.y.abs() > 3.0 {
@@ -313,7 +430,7 @@ fn interact(
                         0
                     };
                     for (b, band) in bands.iter().enumerate() {
-                        if rect.contains(band.node(axis)) {
+                        if band.on && rect.contains(band.node(axis)) {
                             group |= 1 << b;
                         }
                     }
@@ -332,13 +449,7 @@ fn interact(
         }
     } else if drag.is_none()
         && let Some(pos) = hover.filter(|pos| axis.rect.contains(*pos))
-        && let Some(b) = nearest(
-            pos,
-            bands
-                .iter()
-                .enumerate()
-                .map(|(b, band)| (b, band.node(axis))),
-        )
+        && let Some(b) = hit_node(pos, axis, bands, selection.band)
     {
         let wheel = ui.input(|i| i.raw_scroll_delta.y);
         if ui.is_enabled() && wheel != 0.0 && wheel.is_finite() {
@@ -350,11 +461,15 @@ fn interact(
             let base = b * layout.stride;
             let band = bands[b];
             if layout.is_dynamic() && modifiers.alt && band.has_gain() {
-                if band.mode == 0 {
-                    panel.set(base + 5, if sense < 0.0 { 1.0 } else { 2.0 });
-                }
+                let range = if band.mode == 0 {
+                    let mode = if sense < 0. { 1 } else { 2 };
+                    panel.set(base + 5, mode as f64);
+                    actions::signed_range(band.range, mode)
+                } else {
+                    band.range
+                };
                 let step = if modifiers.shift { 0.25 } else { 1.0 };
-                panel.set(base + 7, band.range + f64::from(sense) * step);
+                panel.set(base + 7, range + f64::from(sense) * step);
             } else if band.has_q() {
                 let fine = modifiers.shift || modifiers.ctrl || modifiers.mac_cmd;
                 let factor = if fine { 1.03_f64 } else { 1.15_f64 };
@@ -374,18 +489,18 @@ fn interact(
 fn keyboard_peak(
     ui: &Ui,
     axis: Axis,
-    focused: bool,
+    focused: Option<egui::Id>,
     selected: Band,
     hover: Option<Pos2>,
 ) -> Option<f32> {
     let key = ui.id().with("spectrum-keyboard");
-    if !focused || !ui.is_enabled() {
+    let Some(id) = focused else {
         ui.data_mut(|data| data.remove::<f32>(key));
         return None;
-    }
+    };
     ui.memory_mut(|m| {
         m.set_focus_lock_filter(
-            ui.id().with(EQ_PLOT_LABEL),
+            id,
             egui::EventFilter {
                 horizontal_arrows: true,
                 ..Default::default()
@@ -532,6 +647,7 @@ impl Peak {
             q: 3.5,
             slope: 0,
             channel: 0,
+            mode: 0,
             ..previous
         }
     }
@@ -557,8 +673,7 @@ impl<'a> Analyzer<'a> {
             && panel.scope[layout.scope.analysis_valid] >= 0.5)
             .then(|| &panel.scope[layout.scope.header..])
             .filter(|bins| bins.iter().all(|v| v.is_finite()));
-        let grab = (!layout.is_dynamic()
-            && mode != 2
+        let grab = (mode != 2
             && panel.card.value["bypassed"] != true
             && panel.scope.len() >= layout.scope.header + 3 * POINTS
             && panel.scope[layout.scope.analysis_valid] > 0.5)
@@ -721,17 +836,12 @@ struct Curves {
 }
 
 impl Curves {
-    fn new(panel: &Panel<'_>, layout: Layout, bands: &[Band; 8]) -> Self {
+    fn new(panel: &Panel<'_>, layout: Layout, bands: &[Band; 8], scale: f64) -> Self {
         let dynamic = layout.is_dynamic();
         let phase = choice(panel, layout.phase);
         let rate = panel.rate;
         let dsp_rate = if phase == 1 { 2.0 * rate } else { rate };
         let solo = choice(panel, layout.solo).checked_sub(1);
-        let scale = if dynamic {
-            1.0
-        } else {
-            panel.value(56) / 100.0
-        };
         let adaptive_q = !dynamic && panel.value(73) >= 0.5;
         let has_dynamic = dynamic && panel.value(83) >= 0.5;
         let band_live = |b: usize, band: Band| {
@@ -893,7 +1003,8 @@ impl Curves {
         layout: Layout,
         bands: &[Band; 8],
         (selection, names): (Selection, Option<&[String; 8]>),
-    ) {
+    ) -> [Option<Rect>; 8] {
+        let mut label_colors = [None; 8];
         let solo = choice(panel, layout.solo).checked_sub(1);
         let labels = axis.rect.width() >= 110.0 && panel.value(layout.labels) >= 0.5;
         for b in (0..8)
@@ -927,11 +1038,18 @@ impl Curves {
                 ),
             );
             if labels && (active || chosen || hot) {
+                label_colors[b] = Some(if active { color } else { MUTED });
+            }
+        }
+        // Keep labels in a stable order when selection changes the draw order of the nodes.
+        let mut hits = [None; 8];
+        for (b, color) in label_colors.into_iter().enumerate() {
+            if let Some(color) = color {
+                let at = bands[b].node(axis);
                 let text = names
                     .and_then(|names| names.get(b))
                     .filter(|name| !name.is_empty())
                     .map_or_else(|| (b + 1).to_string(), |name| format!("{} {name}", b + 1));
-                let color = if active { color } else { MUTED };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
                     crate::theme::numeric(9.0),
@@ -945,8 +1063,33 @@ impl Curves {
                     axis.rect.left(),
                     (axis.rect.right() - galley.size().x).max(axis.rect.left()),
                 );
-                p.galley(egui::pos2(x, at.y - 8.0 - galley.size().y), galley, color);
+                let size = galley.size();
+                let below = at.y < axis.rect.top() + 0.34 * axis.rect.height();
+                let candidate = |step: usize| {
+                    let offset = 10. + (step / 2) as f32 * (size.y + 2.);
+                    let y = if step.is_multiple_of(2) == below {
+                        at.y + offset
+                    } else {
+                        at.y - offset - size.y
+                    };
+                    Rect::from_min_size(egui::pos2(x, y), size)
+                };
+                let Some(bounds) = (0..18).map(candidate).find(|rect| {
+                    axis.rect.contains_rect(*rect)
+                        && hits
+                            .iter()
+                            .flatten()
+                            .all(|other: &Rect| !other.intersects(rect.expand(1.)))
+                        && bands
+                            .iter()
+                            .all(|b| !rect.expand(8.).contains(b.node(axis)))
+                }) else {
+                    continue;
+                };
+                hits[b] = Some(bounds);
+                p.galley(bounds.min, galley, color);
             }
         }
+        if names.is_some() { hits } else { [None; 8] }
     }
 }

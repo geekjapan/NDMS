@@ -10,13 +10,14 @@ use ndms_session::{
 };
 use serde_json::Value;
 
-use super::{Card, Chain, array, builtin_kind, midi_kind};
+use super::{Card, Chain, array, builtin_kind, midi_kind, pentad};
 use crate::{mixer, theme};
 
+pub(super) mod focus;
 pub(super) mod graph_entry;
 pub(super) mod numbers;
 pub(super) mod units;
-use numbers::Numbers;
+use focus::Scope;
 use units::Quantity;
 
 type CvControl = (usize, egui::Rect);
@@ -65,6 +66,7 @@ pub(super) struct Parameter {
 
 #[derive(Clone)]
 enum Control {
+    Pentad(pentad::Format, f64),
     Number { integral: bool },
     Physical(Quantity, f64),
     Toggle,
@@ -82,6 +84,13 @@ impl Parameter {
 
     pub(super) fn value(&self) -> f64 {
         self.value
+    }
+
+    pub(super) fn physical(&self) -> Option<(&str, Quantity, f64)> {
+        match self.control {
+            Control::Physical(quantity, default) => Some((&self.name, quantity, default)),
+            _ => None,
+        }
     }
 
     pub(super) fn snapshot(&self) -> Option<(usize, f64)> {
@@ -117,6 +126,7 @@ impl Parameter {
 
     fn levels(&self) -> u16 {
         match self.control {
+            Control::Pentad(format, _) => format.levels(),
             Control::Toggle => 2,
             Control::Choice(labels) => labels.len() as u16,
             Control::Number { integral: true } => (self.high - self.low + 1.) as u16,
@@ -128,7 +138,7 @@ impl Parameter {
         &self,
         ui: &mut Ui,
         automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
-        numbers: &Numbers,
+        numbers: &Scope,
         changed: impl FnOnce(usize, f64),
     ) {
         let label = if self.unit.is_empty() {
@@ -139,6 +149,13 @@ impl Parameter {
         ui.push_id(self.index, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let (value, response, touch, label_response) = match self.control {
+                    Control::Pentad(format, default) => {
+                        let (value, response, touch) =
+                            format.edit(ui, &self.name, self.value, default);
+                        let label =
+                            ui.add(egui::Label::new(theme::secondary(label.as_ref())).wrap());
+                        (value, response.labelled_by(label.id), touch, Some(label))
+                    }
                     Control::Physical(quantity, default) => {
                         let (value, response, touch) = numbers
                             .field(ui, self.index, &self.name, quantity, self.value, default);
@@ -259,18 +276,12 @@ pub(super) fn parameter_groups(
     automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
     mut changed: impl FnMut(usize, f64),
 ) {
+    let numbers = automation.map_or_else(
+        || Scope::local(ui),
+        |(card, chain, _)| Scope::new(ui, card.id, chain.session.stamp()),
+    );
     for (group, items) in params.chunks(12).enumerate() {
         let mut draw = |ui: &mut Ui| {
-            let order = items
-                .iter()
-                .filter(|p| matches!(p.control, Control::Physical(..)))
-                .map(|p| p.index)
-                .collect();
-            let numbers = Numbers::new(
-                ui,
-                automation.map(|(_, chain, _)| chain.session.stamp()),
-                order,
-            );
             for param in items {
                 param.show(ui, automation, &numbers, &mut changed);
             }
@@ -311,21 +322,24 @@ pub(super) fn instrument_control(
         return;
     }
     cv_control(ui, response, index);
-    let Some(kind) = super::instrument_control_kind(card.value) else {
-        return;
-    };
-    let Some(name) = ndms_instruments::named_automation_parameter(kind, index) else {
-        return;
-    };
-    let Some(default) = ndms_instruments::REGISTRATIONS
+    if let Some((control, name)) = instrument_automation(card, chain, index) {
+        control.named(ui, response, name);
+    }
+}
+
+fn instrument_automation<'a>(
+    card: Card<'_>,
+    chain: Chain<'a>,
+    index: usize,
+) -> Option<(crate::control_automation::Control<'a>, &'static str)> {
+    let kind = super::instrument_control_kind(card.value)?;
+    let name = ndms_instruments::named_automation_parameter(kind, index)?;
+    let default = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|entry| entry.kind == kind)
         .and_then(|entry| entry.parameters.get(index))
-        .map(|parameter| f64::from(parameter.default))
-    else {
-        return;
-    };
-    crate::control_automation::Control {
+        .map(|parameter| f64::from(parameter.default))?;
+    let control = crate::control_automation::Control {
         session: chain.session,
         track: Some(chain.track),
         key: AutomationLaneKey(2, -1, index as i64),
@@ -338,8 +352,8 @@ pub(super) fn instrument_control(
             index,
             value: default,
         },
-    }
-    .named(ui, response, name);
+    };
+    Some((control, name))
 }
 
 pub(super) fn show_control_automation(
@@ -427,23 +441,33 @@ pub(super) fn parameters(
                 low: f64::from(p.minimum),
                 high: f64::from(p.maximum),
                 unit: match (kind, index) {
-                    (4, 0) => "dB",
-                    (4, 2) => "%",
-                    (4, 4) => "Hz",
+                    (4, 0) | (14, 0 | 1) => "dB",
+                    (4, 2) | (14, 6) => "%",
+                    (4, 4) | (14, 9) => "Hz",
                     (4, 16) => "dBTP",
+                    (14, 2 | 5) => "ms",
+                    (14, 10) => "LUFS",
                     _ => "",
                 },
                 control: match (kind, index) {
+                    (8, 16) if params[18].as_f64().is_some_and(|v| v >= 0.5) => Control::Physical(
+                        Quantity::Choices(&units::WOW_SYNC_NAMES),
+                        f64::from(p.default),
+                    ),
                     (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
-                    (4, 5..=8 | 11 | 15) | (15, 5) => Control::Toggle,
+                    (4, 5..=8 | 11 | 15)
+                    | (10, 7 | 9 | 16..=29 | 31 | 32 | 35)
+                    | (14, 3 | 7 | 8)
+                    | (15, 5) => Control::Toggle,
                     (4, 9) => Control::Choice(&["L/R", "M/S"]),
                     (4, 10) => Control::Choice(&["6 dB/oct", "12 dB/oct", "24 dB/oct"]),
                     (4, 12) => Control::Choice(&["Input", "Target"]),
                     (4, 14) => Control::Choice(&["LUFS-S", "Peak", "RMS"]),
+                    (14, 4) => Control::Choice(&["Clean", "Punch", "Glue"]),
                     (12, 8 | 11 | 12) | (18, 2 | 7) | (30, 5 | 7 | 8 | 14 | 20 | 25 | 30 | 33) => {
                         Control::Toggle
                     }
-                    _ => Quantity::effect(kind, index, 48_000.0)
+                    _ => Quantity::effect(kind, index, units::CRUSH_DEFAULT_RATE)
                         .map_or(Control::Number { integral: false }, |unit| {
                             Control::Physical(unit, f64::from(p.default))
                         }),
@@ -506,20 +530,48 @@ pub(super) fn parameters(
                 (_, None) => return Err("Instrument settings are loading.".into()),
             };
 
+            let synced = kind == pentad::KIND
+                && registration
+                    .parameters
+                    .iter()
+                    .zip(values.iter())
+                    .any(|(p, v)| p.id == "lfosync" && *v > 0.5);
             registration
                 .parameters
                 .iter()
                 .zip(values.iter())
                 .enumerate()
-                .map(|(index, (p, value))| Parameter {
-                    index,
-                    name: p.id.into(),
-                    value: f64::from(*value),
-                    low: 0.0,
-                    high: 1.0,
-                    unit: "normalized",
-                    control: Control::Number { integral: false },
-                    snapshot: p.id != "view",
+                .map(|(index, (p, value))| {
+                    let (name, unit, control) = if kind == super::consort::KIND
+                        && let Some((name, scale)) = super::consort::units::display(p.id, &values)
+                    {
+                        (name, "", Control::Physical(scale, f64::from(p.default)))
+                    } else if kind == pentad::KIND {
+                        let (name, format) = pentad::definition(p.id, synced);
+                        (name, "", Control::Pentad(format, f64::from(p.default)))
+                    } else {
+                        (p.id, "normalized", Control::Number { integral: false })
+                    };
+                    let mut param = Parameter {
+                        index,
+                        name: name.into(),
+                        value: f64::from(*value),
+                        low: 0.0,
+                        high: 1.0,
+                        unit,
+                        control,
+                        snapshot: p.id != "view",
+                    };
+                    if kind == super::operator::KIND {
+                        use super::operator::units::{bend_range, definition};
+                        let range = values.get(44).map_or(2., |&v| bend_range(f64::from(v)));
+                        let (name, scale) = definition(index, range);
+                        param.name = name;
+                        param.unit = "";
+                        param.control =
+                            Control::Physical(Quantity::Operator(scale), f64::from(p.default));
+                    }
+                    param
                 })
                 .collect()
         }
@@ -570,8 +622,13 @@ pub(crate) fn automation_parameters(
     stage: DeviceKind,
     node: &Value,
 ) -> impl Iterator<Item = (usize, String, f64, u16)> {
-    automatable_controls(document, stage, node).map(|p| {
-        let levels = p.levels();
+    let twin = stage == DeviceKind::Instrument && super::instrument_control_kind(node) == Some(18);
+    automatable_controls(document, stage, node).map(move |p| {
+        let levels = if twin {
+            ndms_instruments::twin_authoring::twin_parameter_steps(p.index)
+        } else {
+            p.levels()
+        };
         (p.index, p.name.into_owned(), p.value, levels)
     })
 }
@@ -616,7 +673,10 @@ pub(super) fn automatable_controls(
         parameters(stage, node, native.as_ref()).unwrap_or_default()
     };
     params.into_iter().filter(move |p| {
-        support.contains(&p.index) && p.high > p.low && p.snapshot && p.value.is_finite()
+        support.contains(&p.index)
+            && p.high > p.low
+            && (stage == DeviceKind::Midi || p.snapshot)
+            && p.value.is_finite()
     })
 }
 

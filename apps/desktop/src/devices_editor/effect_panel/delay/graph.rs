@@ -38,6 +38,54 @@ impl<'a> History<'a> {
     }
 }
 
+// Bypass detaches the insert. Keep reading its scrolling levels while the card
+// is on screen, without keeping the processor or its audio alive.
+pub(in super::super) fn retain_history(
+    ui: &Ui,
+    card: super::super::Card<'_>,
+    generation: u64,
+    live: Option<&ndms_effects::EffectObserver>,
+    samples: &mut [f32],
+    count: usize,
+) -> usize {
+    type Readers = egui::cache::FramePublisher<egui::Id, (ndms_effects::EffectObserver, bool)>;
+    let key = ui.id().with((
+        "echo-history",
+        generation,
+        card.id,
+        card.value["builtinKind"].as_u64(),
+    ));
+    let bypass = card.value["bypassed"] == true;
+    let last = ui.memory_mut(|mem| mem.caches.cache::<Readers>().get(&key).cloned());
+    if let Some((previous, was_bypassed)) = last
+        && (bypass || was_bypassed)
+        && History::read(&samples[..count])
+            .and_then(|h| h.hit())
+            .is_none()
+    {
+        let mut old = [0.0; SPECTRUM + SPECTRUM_SAMPLES];
+        let len = previous.read_desktop_scope(&mut old);
+        if History::read(&old[..len]).and_then(|h| h.hit()).is_some() {
+            samples[HEADER..SPECTRUM].copy_from_slice(&old[HEADER..SPECTRUM]);
+            if count == 0 {
+                samples[4..HEADER].copy_from_slice(&old[4..HEADER]);
+            }
+            ui.memory_mut(|mem| mem.caches.cache::<Readers>().set(key, (previous, true)));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+            return count.max(SPECTRUM);
+        }
+    }
+    if let Some(observer) = live {
+        ui.memory_mut(|mem| {
+            mem.caches
+                .cache::<Readers>()
+                .set(key, (observer.clone(), false))
+        });
+    }
+    count
+}
+
 pub(in super::super) fn levels(
     samples: &[f32],
     start: f64,
@@ -105,13 +153,14 @@ impl Cut {
 }
 
 pub(in super::super) fn edit_cuts(
+    ui: &Ui,
     panel: &mut Panel<'_>,
     plot: &Plot,
     rect: Rect,
     cuts: [Cut; 2],
 ) -> [(f64, f64); 2] {
     let mut values = cuts.each_ref().map(|cut| panel.value(cut.param));
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let start = f64::from((g.start.x - rect.left()) / rect.width());
         let [low, high] = std::array::from_fn(|i| (start - fraction(cuts[i].hz(values[i]))).abs());
         let selected = usize::from(high < low);

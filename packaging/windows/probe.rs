@@ -21,10 +21,9 @@ fn main() {
         if args != ["/S", "/NDMS-STAGE"] {
             assert_eq!(env::var("NDMS_TEST_AMBIENT").unwrap(), "fixture");
         }
-        fs::write(
-            exe.parent().unwrap().parent().unwrap().join("restarted"),
-            args.join("\n"),
-        )
-        .unwrap();
+        let root = exe.parent().unwrap().parent().unwrap();
+        let pending = root.join("restarting");
+        fs::write(&pending, args.join("\n")).unwrap();
+        fs::rename(pending, root.join("restarted")).unwrap();
     }
 }

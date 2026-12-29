@@ -565,13 +565,10 @@ fn quit_dialog_waits_for_plugin_state_and_ignores_a_replaced_session() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
-    let mut fixture = Fixture::new();
-    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
-    editor.parameters.info = Some(PluginInfo {
+fn synthetic_editor_info() -> PluginInfo {
+    PluginInfo {
         descriptor: PluginDescriptor {
+            sidechain: None,
             id: APPROVED,
             name: "Synthetic editor".into(),
             instrument: false,
@@ -591,7 +588,83 @@ fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
             max: 20.0,
             default: -20.0,
         }],
-    });
+    }
+}
+
+#[test]
+fn project_save_reopens_parameters_if_the_previous_native_view_is_unavailable() {
+    let mut fixture = Fixture::new();
+    fixture.ctx.enable_accesskit();
+    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
+    editor.parameters.info = Some(synthetic_editor_info());
+    let copy = fixture.root.path().join("Fallback.nota");
+    crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(copy.clone()));
+    fixture
+        .app
+        .dispatch(Action::SaveAs { version: false }, &fixture.ctx);
+    let (_, reply) = fixture.reply_channel();
+    fixture.finish_native_capture(reply, Ok(snapshot(3).changed_since(None, &[])));
+    assert!(matches!(
+        fixture.requests.try_recv(),
+        Ok(HostCommand::Reopen)
+    ));
+    fixture
+        .events
+        .send(HostEvent::EditorUnavailable("missing view".into()))
+        .unwrap();
+
+    // The worker queued its close before the save completed. Neither response needs a visible card.
+    let mut frame = || {
+        fixture.ctx.run(Default::default(), |ctx| {
+            fixture.app.poll_plugin_editor(ctx, &mut vec![]);
+        })
+    };
+    let _ = frame();
+    let fallback = frame();
+    assert!(
+        fallback.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus)
+    );
+    let _ = frame();
+    assert!(
+        matches!(fixture.requests.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [98])
+    );
+    fixture
+        .events
+        .send(HostEvent::Parameters(vec![(
+            98,
+            Some(ParameterReading {
+                value: -20.,
+                text: Some("Restored gain".into()),
+            }),
+        )]))
+        .unwrap();
+    let _ = frame();
+    let tree = frame().platform_output.accesskit_update.unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label().or(node.value()) == Some("Restored gain")),
+        "visible text {:?}",
+        tree.nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        saved_state(&copy).as_deref(),
+        Some(snapshot(3).state.as_bytes())
+    );
+    assert!(!fixture.session().is_dirty());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
+    let mut fixture = Fixture::new();
+    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
+    editor.parameters.info = Some(synthetic_editor_info());
     let device = editor.target.midi_device();
     let address = hosted::Address {
         device,
@@ -1312,4 +1385,36 @@ fn f1706_picture_does_not_hide_a_changed_automation_override() {
         .unwrap();
     assert_eq!(session.automation_override_count(), 1);
     assert!(!before.presentation_only(session));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0100_note_stays_with_the_pending_editor_save_and_cannot_leak_after_cancellation() {
+    let mut fixture = Fixture::new();
+    for cancel in [true, false] {
+        let note = if cancel { "discard" } else { "capture" };
+        fixture
+            .app
+            .save_project(&fixture.ctx, None, Some(note.into()));
+        let (_, reply) = fixture.reply_channel();
+        assert!(
+            ndms_history::read_history(&fixture.source)
+                .unwrap()
+                .versions
+                .is_empty()
+        );
+        if cancel {
+            fixture.app.pending_project_save.as_mut().unwrap().cancelled = true;
+        }
+        let state = snapshot(if cancel { 1 } else { 2 });
+        fixture.finish_native_capture(reply, Ok(state.changed_since(None, &[])));
+        fixture.assert_reopens();
+    }
+    let index = ndms_history::read_history(&fixture.source).unwrap();
+    assert_eq!(index.versions.len(), 1);
+    assert_eq!(index.versions[0].note.as_deref(), Some("capture"));
+    assert_eq!(
+        saved_state(&fixture.source).as_deref(),
+        Some(snapshot(2).state.as_bytes())
+    );
 }

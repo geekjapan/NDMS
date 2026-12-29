@@ -5,6 +5,8 @@ use ndms_session::Stamp;
 
 use super::*;
 
+pub(super) mod parameters;
+
 impl crate::devices_editor::DeviceEditor {
     pub(crate) const MCP_PLUGINS_AVAILABLE: bool = true;
 
@@ -107,7 +109,7 @@ impl PluginInspector {
                     | Phase::CaptureFailed,
                     _,
                 )
-                | (Phase::EditorUnavailable, true) => {
+                | (Phase::ParametersOpen | Phase::ParametersClosed, true) => {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
                     return;
                 }
