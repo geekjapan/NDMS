@@ -439,6 +439,14 @@ impl HistoryBrowser {
                     let response = super::project_focus(ui, response);
                     if response.clicked() {
                         clicked = Some(display_row);
+                        response.request_focus();
+                    }
+                    let entered = response.has_focus()
+                        && self.selected.len() == 1
+                        && self.selected.contains(&row)
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if browsing && can_switch && !head && (entered || response.double_clicked()) {
+                        picked = Some((row, Pick::Switch));
                     }
                     let response = response.on_hover_text(&version.created_at);
                     if !browsing {

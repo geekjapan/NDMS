@@ -1039,4 +1039,35 @@ fn f0100_a_versions_menu_acts_on_the_row_under_the_pointer() {
     let output = run(vec![], NONE);
     assert!(has(&output, "3 versions"));
     assert!(!has(&output, "Remove version…"));
+    let output = run(vec![note_key(Key::Escape, NONE)], NONE);
+
+    // A double-click asks to switch, and so does Enter on the row clicked last.
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: NONE,
+    };
+    let mut double_click = |pos| {
+        // Far enough from the clicks before it not to count as a third.
+        for _ in 0..60 {
+            let _ = run(vec![], NONE);
+        }
+        let presses = [true, false, true, false].map(|pressed| press(pos, pressed));
+        let _ = run(
+            [vec![Event::PointerMoved(pos)], presses.into()].concat(),
+            NONE,
+        );
+        run(vec![], NONE)
+    };
+    let output = double_click(row(&output, "C  ·  Current version"));
+    assert!(!has(&output, "Switch version"));
+    let output = double_click(row(&output, "A"));
+    assert!(has(&output, "Switch version"));
+    let _ = run(vec![click(&output, "Cancel")], NONE);
+    let output = run(vec![], NONE);
+    assert!(!has(&output, "Switch version"));
+    let _ = run(vec![click(&output, "A")], NONE);
+    let _ = run(vec![note_key(Key::Enter, NONE)], NONE);
+    assert!(has(&run(vec![], NONE), "Switch version"));
 }
