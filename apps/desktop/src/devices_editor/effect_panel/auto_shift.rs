@@ -188,6 +188,33 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(active) = scope_value(panel.scope, 15) else {
         return;
     };
+    let candidate = |offset| {
+        let key = scope_value(panel.scope, offset)?;
+        let scale = scope_value(panel.scope, offset + 1)?;
+        ((0.0..=11.0).contains(&key) && key.fract() == 0.0 && matches!(scale, 1.0 | 2.0))
+            .then_some((key, scale))
+    };
+    let name = |(key, scale): (f32, f32)| {
+        format!(
+            "{} {}",
+            NOTES[key as usize],
+            if scale == 1.0 { "major" } else { "minor" }
+        )
+    };
+    let result = |offset| {
+        let score = scope_value(panel.scope, offset + 2)?.clamp(0.0, 1.0);
+        Some(format!(
+            "{} · {:.0}%",
+            name(candidate(offset)?),
+            score * 100.0
+        ))
+    };
+    if let Some(best) = result(16) {
+        let label = ui.colored_label(if active > 0.5 { AMBER } else { MUTED }, best);
+        if let Some(next) = result(19) {
+            label.on_hover_text(format!("Next {next}"));
+        }
+    }
     if active <= 0.5 {
         if ui
             .button("Learn")
@@ -198,14 +225,8 @@ pub(super) fn learn(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
         return;
     }
-    let key = scope_value(panel.scope, 16).filter(|v| (0.0..=11.0).contains(v));
-    let scale = scope_value(panel.scope, 17).filter(|v| matches!(v, 1.0 | 2.0));
-    if let (Some(key), Some(scale)) = (key, scale) {
-        let caption = format!(
-            "Use {} {}",
-            NOTES[key as usize],
-            if scale == 1.0 { "major" } else { "minor" }
-        );
+    if let Some((key, scale)) = candidate(16) {
+        let caption = format!("Use {}", name((key, scale)));
         if ui.button(caption).clicked() {
             let prior = panel.commands.len();
             panel.set(KEY, f64::from(key) / 11.0);
@@ -595,6 +616,33 @@ pub(super) mod tests {
             vec![Event::PointerMoved(at), button(at, true), button(at, false)],
         )
         .1
+    }
+
+    #[test]
+    fn learned_key_shows_match_and_the_runner_up_even_after_stopping() {
+        let ctx = editor::test_context();
+        let song = session(10);
+        let mut scope = [0.0; 22];
+        scope[15..].copy_from_slice(&[1.0, 9.0, 2.0, 0.872, 0.0, 1.0, 0.711]);
+        let render = |scope: &[f32], time, events| {
+            let (frame, edits, request) =
+                scope_frame(&ctx, &song, scope, 248.0, time, events, learn);
+            assert!(edits.is_empty() && request.is_none());
+            frame
+        };
+        let first = render(&scope, 1.0, vec![]);
+        let at = editor::text_position(&first.shapes, "A minor · 87%");
+        render(&scope, 1.2, vec![Event::PointerMoved(at)]);
+        render(&scope, 2.0, vec![]);
+        let hover = render(&scope, 2.1, vec![]);
+        editor::text_position(&hover.shapes, "Next C major · 71%");
+        scope[15] = 0.0;
+        let stopped = render(&scope, 2.2, vec![Event::PointerGone]);
+        editor::text_position(&stopped.shapes, "A minor · 87%");
+        editor::text_position(&stopped.shapes, "Learn");
+        scope[18] = f32::NAN;
+        let invalid = render(&scope, 2.3, vec![]);
+        assert!(editor::find_text_position(&invalid.shapes, "A minor · 87%").is_none());
     }
 
     #[test]
