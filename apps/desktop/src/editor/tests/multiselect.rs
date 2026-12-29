@@ -822,3 +822,28 @@ fn f0495_typed_pitch_and_velocity_apply_to_the_group_but_leave_unselected_notes_
         );
     }
 }
+
+#[test]
+fn f0495_wheel_speed_persists_off_fractional_and_double_steps() {
+    for (speed, notches, expected) in [
+        (0, 4, 0.8),
+        (1, 3, 0.8),
+        (1, 4, 103. / 127.),
+        (8, 1, 104. / 127.),
+    ] {
+        let mut roll = Roll::new();
+        roll.editor.clip_panel.wheel_quarters = speed;
+        let saved = serde_json::to_string(&roll.editor.clip_panel).unwrap();
+        roll.editor.clip_panel = serde_json::from_str(&saved).unwrap();
+        let pos = roll.notes()[0].center();
+        for _ in 0..notches {
+            roll.wheel(pos, vec2(0., 50.), Modifiers::SHIFT);
+        }
+        assert_eq!(roll.velocities(), [expected, 0.6, 0.7]);
+        assert_eq!(roll.session.can_undo(), expected != 0.8);
+        if expected != 0.8 {
+            roll.session.undo(roll.session.stamp()).unwrap();
+            assert_eq!(roll.velocities(), [0.8, 0.6, 0.7]);
+        }
+    }
+}

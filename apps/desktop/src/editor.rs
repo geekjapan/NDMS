@@ -2925,7 +2925,7 @@ impl Editor {
             ),
             (Section::Notes, if self.note.is_some() { 7.0 } else { 3.0 }),
             (Section::Scale, 3.0),
-            (Section::Display, 4.0),
+            (Section::Display, 5.0),
             (Section::Generate, f32::INFINITY),
         ];
         let bounds = side_panel::show(
@@ -2984,6 +2984,24 @@ impl Editor {
                 }
                 Section::Display => {
                     ui.checkbox(&mut self.label_all_notes, "Label all notes");
+                    let speed = &mut self.clip_panel.wheel_quarters;
+                    if ui
+                        .add(
+                            egui::Slider::new(speed, 0..=8)
+                                .text("Shift + wheel")
+                                .custom_formatter(|value, _| {
+                                    if value == 0. {
+                                        "Off".to_owned()
+                                    } else {
+                                        format!("{}×", value / 4.)
+                                    }
+                                }),
+                        )
+                        .on_hover_text("Note velocity steps per wheel notch")
+                        .changed()
+                    {
+                        self.velocity_wheel = None;
+                    }
                     if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                         ui.checkbox(
                             &mut self.clip_panel.articulation_colours,
