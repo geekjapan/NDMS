@@ -104,6 +104,7 @@ impl Editor {
                     let result = match target {
                         Target::Track { track, .. } => snapshot.mosaic_zone_sample(track, zone),
                         Target::Rack {
+                            track: _,
                             rack,
                             outer_chain,
                             chain,

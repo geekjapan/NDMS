@@ -13,6 +13,7 @@ use super::parameters::Parameter;
 use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
+mod import;
 mod map;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,7 @@ pub(super) enum Target {
         device: DeviceId,
     },
     Rack {
+        track: TrackId,
         rack: DeviceId,
         outer_chain: Option<usize>,
         chain: usize,
@@ -38,6 +40,7 @@ impl Target {
         match self {
             Self::Track { track, .. } => session.mosaic_layout(track),
             Self::Rack {
+                track: _,
                 rack,
                 outer_chain,
                 chain,
@@ -50,6 +53,7 @@ impl Target {
         match self {
             Self::Track { track, .. } => Command::EditMosaic { track, edit },
             Self::Rack {
+                track: _,
                 rack,
                 outer_chain: Some(outer_chain),
                 chain,
@@ -59,6 +63,7 @@ impl Target {
                 edit: RackEdit::EditMosaic { chain, edit },
             },
             Self::Rack {
+                track: _,
                 rack,
                 outer_chain: None,
                 chain,
@@ -84,6 +89,7 @@ type ZoneCache = ((Stamp, Target), Result<MosaicLayout, String>);
 #[derive(Default)]
 pub(super) struct Editor {
     cached: Option<ZoneCache>,
+    import: Option<import::Import>,
     waveform: waveform::Editor,
 }
 
@@ -136,6 +142,7 @@ impl Editor {
             let mut selection = ui
                 .data(|data| data.get_temp::<Selection>(id))
                 .unwrap_or_default();
+            import::show(ui, &mut self.import, key, commands);
             if !mini {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;

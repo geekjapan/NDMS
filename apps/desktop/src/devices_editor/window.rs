@@ -511,6 +511,7 @@ impl DeviceEditor {
                                 Some(ChildAddress::Rack {
                                     outer_chain, chain, ..
                                 }) => Some(mosaic::Target::Rack {
+                                    track: target.track,
                                     rack: card.id,
                                     outer_chain,
                                     chain,
@@ -639,6 +640,7 @@ impl DeviceEditor {
                                     ui,
                                     session,
                                     super::mosaic::Target::Rack {
+                                        track: target.track,
                                         rack: card.id,
                                         outer_chain,
                                         chain: index,
