@@ -83,14 +83,15 @@ impl Editor {
         let patch = match DevicePatch::parse(source) {
             Ok(patch) => patch,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                // DeviceEditorWindow.cs:300
+                ui.colored_label(theme::role("Danger"), error.to_string());
                 return false;
             }
         };
         let ports = match patch.ports() {
             Ok(ports) => ports,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error);
+                ui.colored_label(theme::role("Danger"), error);
                 return false;
             }
         };
@@ -100,7 +101,7 @@ impl Editor {
         let mut document: Value = match serde_json::from_str(source) {
             Ok(document) => document,
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                ui.colored_label(theme::role("Danger"), error.to_string());
                 return false;
             }
         };
@@ -111,7 +112,7 @@ impl Editor {
             ui.label("A Script box runs alone. Select it to edit its code.");
             if document.get("card").is_some_and(Value::is_object) {
                 ui.colored_label(
-                    theme::WARNING,
+                    theme::role("Warning"),
                     "Converting to code drops the separate card. Edit the Script box to keep it.",
                 );
             }
@@ -143,7 +144,7 @@ impl Editor {
         ui.collapsing("Preview DSP code", |ui| match patch.to_code() {
             Ok(code) => super::readonly_source(ui, "custom-dsp-preview", &code),
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                ui.colored_label(theme::role("Danger"), error.to_string());
             }
         });
         let Some(edit) = edit else {
@@ -180,7 +181,7 @@ impl Editor {
                 self.board(ui, &patch, &ports, None, None);
             }
             Err(error) => {
-                ui.colored_label(theme::WARNING, error.to_string());
+                ui.colored_label(theme::role("Danger"), error.to_string());
             }
         }
     }
@@ -695,7 +696,7 @@ impl Editor {
                             let button = egui::Button::new(
                                 egui::RichText::new(name)
                                     .size(12.0 * zoom)
-                                    .color(ink(signal)),
+                                    .color(theme::role("TextSecondary")),
                             )
                             .truncate()
                             .selected(selected)
@@ -774,9 +775,9 @@ impl Editor {
                     }
                 }
                 if let Some(pending) = &self.pending
-                    && let (Some(&(from, signal)), Some(to)) = (outputs.get(&pending.from), pointer)
+                    && let (Some(&(from, _)), Some(to)) = (outputs.get(&pending.from), pointer)
                 {
-                    wires.push(curve(from, to, ink(signal), zoom));
+                    wires.push(curve(from, to, theme::role("AccentBright"), zoom));
                 }
                 painter.set(wires_layer, egui::Shape::Vec(wires));
 
@@ -843,10 +844,11 @@ impl Editor {
 }
 
 fn ink(signal: Signal) -> Color32 {
+    // PatchBox.cs:153-158
     match signal {
-        Signal::Audio => theme::GREEN,
-        Signal::Control => theme::AMBER,
-        Signal::Midi => theme::SOLO,
+        Signal::Audio => theme::role("Teal"),
+        Signal::Control => theme::role("AccentBright"),
+        Signal::Midi => theme::role("Steel"),
     }
 }
 

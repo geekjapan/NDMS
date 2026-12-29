@@ -16,7 +16,7 @@ use crate::custom_devices::{
     source_edit,
 };
 use crate::scripting::DraftOrigin;
-use crate::theme::{self, WARNING};
+use crate::theme;
 
 mod faceplate;
 mod patch;
@@ -498,7 +498,8 @@ impl Inspector {
                 crate::custom_devices::fault_status(telemetry).filter(|status| !status.waiting)
             {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(status.message).color(WARNING));
+                    // CustomDeviceCard.cs:174
+                    ui.label(RichText::new(status.message).color(theme::role("TextSecondary")));
                     if status.can_clear && ui.button("Clear DSP fault").clicked() {
                         self.request = Some(Action::ClearFault {
                             stamp,
@@ -685,7 +686,7 @@ impl Inspector {
         if let Some(message) = &selection.feedback {
             match message {
                 Ok(text) => ui.label(*text),
-                Err(error) => ui.label(RichText::new(error).color(WARNING)),
+                Err(error) => ui.label(RichText::new(error).color(theme::role("Warning"))),
             };
         }
         if let Some(review) = &selection.replacement {
@@ -776,7 +777,7 @@ impl Inspector {
                 }
             }
             Err(error) => {
-                ui.label(RichText::new(error).color(WARNING));
+                ui.label(RichText::new(error).color(theme::role("Danger")));
             }
         }
         if kind == Kind::Instrument
@@ -793,7 +794,7 @@ impl Inspector {
                             limit.saturating_sub(bytes) / size_of::<f32>()
                         ));
                 } else {
-                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(WARNING));
+                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(theme::role("Warning")));
                 }
                 for (slot, fingerprint) in review.samples.iter().enumerate() {
                     let declared = review.sample_labels.get(slot);
@@ -947,7 +948,7 @@ fn edit_source(
             RichText::new(
                 "The project changed during editing. Copy the draft before reopening the source.",
             )
-            .color(WARNING),
+            .color(theme::role("Warning")),
         );
     }
     let changed = draft.patch_editor.show(ui, &mut draft.source, kind);
@@ -968,7 +969,8 @@ fn edit_source(
             } else {
                 "Draft validated. Review and apply it now, or save without approval."
             })),
-            Err(error) => ui.label(RichText::new(error).color(WARNING)),
+            // DeviceEditorWindow.cs:300
+            Err(error) => ui.label(RichText::new(error).color(theme::role("Danger"))),
         };
     }
     let (close, review) = ui

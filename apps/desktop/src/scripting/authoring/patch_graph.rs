@@ -506,13 +506,13 @@ impl Editor {
             }
         });
         if let Some(id) = &self.failed {
-            ui.colored_label(theme::DANGER, format!("Failed block {id}"));
+            ui.colored_label(theme::role("Danger"), format!("Failed block {id}"));
         }
         let mut graph = match Graph::parse(source, name) {
             Ok(graph) => graph,
             Err(error) => {
                 ui.colored_label(
-                    theme::DANGER,
+                    theme::role("Danger"),
                     format!("{error} Open JSON to repair the source."),
                 );
                 return;
@@ -644,7 +644,7 @@ impl Editor {
             }
         }
         if let Some(error) = self.error {
-            ui.colored_label(theme::DANGER, error);
+            ui.colored_label(theme::role("Danger"), error);
         }
         if ui.button("Show as script").clicked() {
             self.show_script = true;
@@ -668,7 +668,7 @@ impl Editor {
                     });
             }
             Some(Err(error)) => {
-                ui.colored_label(theme::DANGER, super::super::display_source(error));
+                ui.colored_label(theme::role("Danger"), super::super::display_source(error));
             }
             _ => {}
         }
@@ -712,7 +712,7 @@ impl Editor {
         }
         let Some((schema, inputs)) = block_ports(kind, tools) else {
             ui.colored_label(
-                theme::DANGER,
+                theme::role("Danger"),
                 "This block is unavailable in the tool patch compiler.",
             );
             return false;

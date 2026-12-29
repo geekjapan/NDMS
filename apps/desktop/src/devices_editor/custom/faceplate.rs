@@ -121,7 +121,8 @@ impl Editor {
             .get_or_insert_with(|| Snapshot::read(session, device))
         else {
             if let Some(Err(error)) = &self.snapshot {
-                ui.colored_label(theme::WARNING, error);
+                // CustomDeviceCard.cs:174
+                ui.colored_label(theme::role("TextSecondary"), error);
             }
             return false;
         };
@@ -186,7 +187,7 @@ impl Editor {
                         source,
                     }),
                     Err(error) => {
-                        ui.colored_label(theme::WARNING, error.to_string());
+                        ui.colored_label(theme::role("Danger"), error.to_string());
                     }
                 }
             }
