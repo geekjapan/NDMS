@@ -1182,6 +1182,10 @@ fn map_audio(child: &mut Child, parameter: usize, target: f32) -> Result<bool, R
     let Some(info) = params.get(parameter) else {
         return Ok(false);
     };
+    // A macro leaves a latency control at its saved value (Device.h:117).
+    if !ndms_effects::builtin_parameter_mappable_with(child.kind as u32, parameter) {
+        return Ok(false);
+    }
     let extended = child.params.len() <= parameter;
     while child.params.len() <= parameter {
         child.params.push(params[child.params.len()].default);

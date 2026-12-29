@@ -596,34 +596,26 @@ fn a_missing_plugin_id_plays_the_default_synth_without_loading_foreign_state() {
 }
 
 #[test]
-fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
-    for (device, extra, expected) in [
-        (json!({"builtinKind":99}), json!([]), "effect kind 99"),
+fn prepare_rejects_missing_state_and_unknown_devices() {
+    for (device, expected) in [
+        (json!({"builtinKind":99}), "effect kind 99"),
         (
             json!({"builtinKind":-1,"pluginId":"synthetic.unsupported.fx"}),
-            json!([]),
             "synthetic.unsupported.fx",
         ),
         (
             json!({"builtinKind":13,"state":"plugin-states/missing.bin"}),
-            json!([]),
             "missing.bin",
         ),
         (
             json!({"builtinKind":4,"sidechainSource":1}),
-            json!([]),
             "utility sidechain",
-        ),
-        (
-            json!({"builtinKind":1}),
-            json!([{"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":3}]}]),
-            "parameter 7 automation",
         ),
     ] {
         let doc = ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39,
-                "tracks":[{"devices":[device],"automation":extra}, {}]
+                "tracks":[{"devices":[device]}, {}]
             }))
             .unwrap();
         let error = Renderer::prepare(&doc, RATE).unwrap_err();

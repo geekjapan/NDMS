@@ -725,6 +725,12 @@ impl Effect {
                 .is_some_and(|id| !metadata::configures_latency(id, index as usize))
     }
 
+    pub fn parameter_name(&self, index: u32) -> Option<&'static str> {
+        let kind = DEVICE_IDS.iter().position(|id| self.id == Some(id))?;
+        let info = builtin_parameters(kind as u32)?.get(index as usize)?;
+        Some(info.name)
+    }
+
     pub fn parameter_index(&self, key: &str) -> Option<u32> {
         self.processor.as_deref()?.parameter_index(key)
     }

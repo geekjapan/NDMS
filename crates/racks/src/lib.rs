@@ -16,7 +16,7 @@ mod observation;
 mod preview;
 mod state;
 
-pub use audio::{AudioRack, MACRO_IDS, continue_builtin_effect};
+pub use audio::{AudioRack, MACRO_IDS, SkippedMacro, continue_builtin_effect, control_name};
 pub use hosted::{
     CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument,
     HostedInstrumentAddress, HostedInstruments, HostedTelemetry, RackHosts,

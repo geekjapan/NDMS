@@ -5300,6 +5300,11 @@ impl Desktop {
                 self.device_editor.finish_custom_replacement(result);
             }
         }
+        if let Some(message) = self.playback.take_skipped_notice()
+            && !self.notice.as_ref().is_some_and(|notice| notice.error)
+        {
+            self.status(message);
+        }
         self.keep_scene_clock(ctx);
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);

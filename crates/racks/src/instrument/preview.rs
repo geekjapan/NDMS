@@ -11,10 +11,7 @@ impl InstrumentRack {
     /// Enumerate the continuous controls an editor can hold on this rack.
     pub fn visit_controls(&self, mut visit: impl FnMut(RackControl, u32, RangeInclusive<f32>)) {
         for (index, bindings) in self.macros.iter().enumerate() {
-            if bindings
-                .as_ref()
-                .is_some_and(|bindings| !bindings.is_empty())
-            {
+            if !bindings.is_empty() {
                 visit(RackControl::Macro, index as u32, 0.0..=1.0);
             }
         }
@@ -92,7 +89,7 @@ impl InstrumentRack {
     }
 
     pub(super) fn write_macro(&mut self, index: usize, write: Write) {
-        let Some(Some(bindings)) = self.macros.get_mut(index).map(Option::take) else {
+        let Some(bindings) = self.macros.get_mut(index).map(std::mem::take) else {
             return;
         };
         self.knobs[index].write(write);
@@ -105,7 +102,7 @@ impl InstrumentRack {
                 mapping.value(heard),
             );
         }
-        self.macros[index] = Some(bindings);
+        self.macros[index] = bindings;
     }
 
     fn write_target(&mut self, target: MacroTarget, write: Write, heard: f32) {

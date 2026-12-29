@@ -730,18 +730,11 @@ fn arp_transfer_still_refuses_unsupported_and_dependent_routes_atomically() {
 
 #[test]
 fn arp_transfer_refuses_controls_that_need_processor_validation() {
+    // The nine controls that configure latency (isLatencyConfigurationParam, Device.h:112).
     for (kind, parameter) in [
         (4, 15),
-        (1, 7),
         (13, 135),
-        (14, 5),
-        (14, 7),
-        (18, 4),
-        (18, 7),
-        (19, 24),
-        (19, 27),
         (27, 22),
-        (27, 24),
         (27, 28),
         (27, 31),
         (29, 4),
@@ -790,33 +783,62 @@ fn arp_transfer_refuses_controls_that_need_processor_validation() {
 }
 
 #[test]
-fn arp_transfer_validates_eq_and_shutter_modes_and_allows_chamber_ir_controls() {
-    for (kind, parameter, mode_slot, mode, allowed) in [
-        (0, 7, 64, None, true),
-        (0, 7, 64, Some(json!(1.49)), true),
-        (0, 7, 64, Some(json!(-2.0)), true),
-        (0, 7, 64, Some(json!(1.5)), false),
-        (0, 7, 64, Some(json!(9.0)), false),
-        (0, 57, 64, Some(json!(2.0)), true),
-        (0, 57, 64, Some(json!("linear")), false),
-        (19, 16, 24, None, true),
-        (19, 16, 24, Some(json!(0.499)), true),
-        (19, 16, 24, Some(json!(-2.0)), true),
-        (19, 16, 24, Some(json!(0.499999999)), false),
-        (19, 16, 24, Some(json!(0.5)), false),
-        (19, 16, 24, Some(json!(2.0)), false),
-        (19, 16, 24, Some(Value::Null), false),
-        (10, 8, 9, Some(json!(1.0)), true),
-        (10, 9, 8, Some(json!(1.0)), true),
-        (20, 6, 0, None, true),
-        (20, 7, 0, None, true),
-        (20, 8, 0, None, true),
-        (20, 9, 0, None, true),
-        (20, 10, 0, None, true),
-        (20, 13, 0, None, true),
-        (20, 14, 0, None, true),
-        (20, 42, 0, None, true),
-        (20, 44, 0, None, true),
+fn arp_transfer_refuses_an_insert_with_malformed_values() {
+    for (kind, parameter, mode_slot, mode) in
+        [(0, 57, 64, json!("linear")), (19, 16, 24, Value::Null)]
+    {
+        let mut params = vec![json!(0.0); mode_slot + 1];
+        params[mode_slot] = mode;
+        let session = fixture(
+            json!([
+                {"type":1, "devices":[{"builtinKind":kind,"params":params}],
+                 "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":parameter}]},
+                {"type":1}
+            ]),
+            json!({}),
+        );
+        let source = session.track_id(0).unwrap();
+        let device = session.device_id(source, DeviceKind::Midi, 0).unwrap();
+        assert_eq!(session.arp_cc_transfer_target(device), None);
+    }
+}
+
+#[test]
+fn arp_transfer_moves_every_live_control_in_every_mode() {
+    // Linear Phase and MIDI Retrigger move live too, so no saved mode holds a route back.
+    // Nota moves the Arp whatever its target does (EngineDeviceTransfer.cpp:155).
+    for (kind, parameter, mode_slot, mode) in [
+        (0, 7, 64, None),
+        (0, 7, 64, Some(json!(1.49))),
+        (0, 7, 64, Some(json!(-2.0))),
+        (0, 7, 64, Some(json!(1.5))),
+        (0, 7, 64, Some(json!(9.0))),
+        (0, 57, 64, Some(json!(2.0))),
+        (1, 7, 0, None),
+        (14, 5, 0, None),
+        (14, 7, 0, None),
+        (18, 4, 0, None),
+        (18, 7, 0, None),
+        (19, 16, 24, None),
+        (19, 16, 24, Some(json!(0.499))),
+        (19, 16, 24, Some(json!(-2.0))),
+        (19, 16, 24, Some(json!(0.499999999))),
+        (19, 16, 24, Some(json!(0.5))),
+        (19, 16, 24, Some(json!(2.0))),
+        (19, 24, 0, None),
+        (19, 27, 0, None),
+        (27, 24, 0, None),
+        (10, 8, 9, Some(json!(1.0))),
+        (10, 9, 8, Some(json!(1.0))),
+        (20, 6, 0, None),
+        (20, 7, 0, None),
+        (20, 8, 0, None),
+        (20, 9, 0, None),
+        (20, 10, 0, None),
+        (20, 13, 0, None),
+        (20, 14, 0, None),
+        (20, 42, 0, None),
+        (20, 44, 0, None),
     ] {
         let mut insert = json!({"builtinKind":kind});
         if let Some(mode) = &mode {
@@ -849,24 +871,16 @@ fn arp_transfer_validates_eq_and_shutter_modes_and_allows_chamber_ir_controls() 
                     copy,
                 }],
             );
-            assert_eq!(
+            assert!(
                 outcome.is_ok(),
-                allowed,
                 "built-in {kind} parameter {parameter}, mode {mode:?}"
             );
-            if allowed {
-                let tracks = &session.document().manifest()["tracks"];
-                assert_eq!(tracks[0]["devices"][0], insert);
-                assert_eq!(tracks[1]["midiEffects"][0]["ccDestDevice"], -1);
-                session.undo(session.stamp()).unwrap();
-            } else {
-                assert_eq!(session.stamp(), stamp);
-            }
+            let tracks = &session.document().manifest()["tracks"];
+            assert_eq!(tracks[0]["devices"][0], insert);
+            assert_eq!(tracks[1]["midiEffects"][0]["ccDestDevice"], -1);
+            session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &before);
-            assert_eq!(
-                session.arp_cc_transfer_target(device),
-                allowed.then_some(target)
-            );
+            assert_eq!(session.arp_cc_transfer_target(device), Some(target));
             assert!(!session.can_undo());
         }
     }

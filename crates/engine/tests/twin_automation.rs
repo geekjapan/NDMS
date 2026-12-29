@@ -161,7 +161,7 @@ fn layered_voices_keep_independent_automation_and_empty_or_unknown_lanes_are_ine
 }
 
 #[test]
-fn view_and_numeric_addresses_remain_unsupported() {
+fn view_and_numeric_addresses_leave_the_song_playing() {
     let mut config = cutoff();
     config["pluginParamId"] = json!("view");
     let mut numeric = cutoff();
@@ -169,12 +169,13 @@ fn view_and_numeric_addresses_remain_unsupported() {
     numeric["paramIndex"] = json!(twin_parameter_index("lo.a.ldcut").unwrap());
     let mut wrong_range = cutoff();
     wrong_range["points"][0]["value"] = json!(1.1);
+    // Nota gives the page and a numeric address no target and plays the song
+    // (RenderParameterAutomation.cpp:107, EngineAutomation.cpp:122).
+    let plain = render(&fixture(STATE, json!([])), 128);
+    for lane in [config, numeric] {
+        assert_samples(&render(&fixture(STATE, json!([lane])), 128), &plain);
+    }
     for (lanes, message) in [
-        (
-            json!([config]),
-            "unsupported built-in instrument automation parameter",
-        ),
-        (json!([numeric]), "instrument automation"),
         (
             json!([wrong_range]),
             "invalid normalized instrument automation points",
@@ -323,10 +324,15 @@ fn rack_leaf_and_nested_macros_change_the_held_voice_and_replay_after_seek() {
 }
 
 #[test]
-fn rack_twin_validates_normalized_points_and_rejects_view() {
-    for lane in [step_lane("view", 0., 1.), step_lane("lo.a.o1wave", 0., 1.1)] {
-        assert!(Renderer::prepare(&in_rack(false, false, lane), RATE).is_err());
-    }
+fn rack_twin_validates_normalized_points_and_skips_view() {
+    let wide = step_lane("lo.a.o1wave", 0., 1.1);
+    assert!(Renderer::prepare(&in_rack(false, false, wide), RATE).is_err());
+    // Nota keeps playing beside a page lane (RenderParameterAutomation.cpp:107).
+    let still = step_lane("no.such.control", 0., 1.);
+    assert_samples(
+        &render(&in_rack(false, false, step_lane("view", 0., 1.)), 128),
+        &render(&in_rack(false, false, still), 128),
+    );
 }
 
 #[test]

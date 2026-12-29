@@ -867,10 +867,11 @@ mod tests {
 
         let mut invalid = state;
         invalid.mappings[0].parameter = 1;
-        assert!(
-            AudioRack::prepare_with_hosted(&invalid, spec, bind(Host::Trace(sink.clone())))
-                .is_err()
-        );
+        // A plug-in without that control plays, and its macro moves nothing (RackState.cpp:432).
+        let rack = AudioRack::prepare_with_hosted(&invalid, spec, bind(Host::Trace(sink.clone())))
+            .unwrap();
+        assert_eq!(rack.skipped_macros().len(), 1);
+        assert_eq!(rack.skipped_macros()[0].control, "Parameter 2");
         assert!(AudioRack::prepare(&invalid, spec).is_ok());
     }
 
