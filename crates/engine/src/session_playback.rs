@@ -891,12 +891,6 @@ impl Renderer {
         self.midi.as_mut()?.player.take_scene_clock_change()
     }
 
-    pub fn has_session_clock(&self) -> bool {
-        self.midi
-            .as_ref()
-            .is_some_and(|midi| midi.uses_player() || midi.player.scene_meter().is_some())
-    }
-
     /// Reserve readback for the next span on the control thread. Rendering appends
     /// within the preallocated frame budget, even when it splits the span.
     pub fn observe_session_clock(&mut self, frames: usize) -> Result<(), crate::RenderError> {

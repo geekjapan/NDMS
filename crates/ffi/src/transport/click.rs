@@ -4,7 +4,6 @@
 
 use std::{
     collections::HashMap,
-    f64::consts::TAU,
     ffi::{CStr, c_char},
     path::Path,
     ptr,
@@ -14,14 +13,13 @@ use std::{
     },
 };
 
+use ndms_engine::{ClickDestination, ClickSounds, ClickVoice, HostClick, Renderer};
 use ndms_media::Audio;
 use ndms_transport::{ClickAccent, MeterMap, MeterMarker};
 
 use crate::{NotaEngine, NotaResult, access, change, guarded, state::Engine};
 
 use super::{mapping::MappingState, presentation::Publisher};
-
-const CLICK_LENGTH_SECONDS: f64 = 0.03;
 
 #[repr(C)]
 pub struct NotaClickSound {
@@ -35,13 +33,14 @@ pub(crate) struct Runtime {
     metronome: bool,
     destination: i32,
     gain: f32,
-    samples: [Option<Arc<Audio>>; 2],
+    samples: ClickSounds,
     count_bars: i32,
     count: Option<CountIn>,
     preview: Option<Preview>,
+    click: Option<Box<HostClick>>,
     meter: Option<MeterMap>,
-    last_pulse: Option<(u32, u64)>,
-    voice: Voice,
+    /// Playback moved since the click last ran.
+    moved: Option<Moved>,
     snapshot: Option<Publisher>,
     pub(super) mapping: MappingState,
     pub(super) loop_record_replace: bool,
@@ -62,19 +61,35 @@ struct Preview {
     last_pulse: Option<u64>,
 }
 
-#[derive(Default)]
-enum Voice {
-    #[default]
-    Silent,
-    BuiltIn {
-        frequency: f64,
-        phase: f64,
-        remaining: u32,
-    },
-    Sample {
-        strong: bool,
-        position: f64,
-    },
+#[derive(Clone, Copy)]
+struct Moved {
+    /// Where playback went on from, once it has.
+    beat: Option<f64>,
+    /// The sounding click rings on over a new meter and the end of a count-in.
+    keep_voice: bool,
+}
+
+impl CountIn {
+    fn accent(&mut self, frame: usize, frames_per_beat: f64) -> Option<ClickAccent> {
+        let position = self.position + frame as f64 / frames_per_beat;
+        let pulse =
+            position * f64::from(self.marker.pulses_per_bar()) / f64::from(self.marker.numerator);
+        let pulse = (pulse + 1e-9).floor() as u64;
+        (self.last_pulse.replace(pulse) != Some(pulse)).then(|| self.marker.click_accent(pulse))
+    }
+}
+
+impl Preview {
+    fn accent(&mut self, marker: MeterMarker, increase: f64) -> Option<ClickAccent> {
+        let pulse = (self.phase * f64::from(marker.pulses_per_bar()) + 1e-9).floor() as u64;
+        let click = self.last_pulse.replace(pulse) != Some(pulse);
+        self.phase += increase;
+        if self.phase >= 1.0 - 1e-10 {
+            self.phase = (self.phase - 1.0).max(0.0);
+            self.last_pulse = None;
+        }
+        click.then(|| marker.click_accent(pulse))
+    }
 }
 
 impl Default for Runtime {
@@ -87,9 +102,9 @@ impl Default for Runtime {
             count_bars: 0,
             count: None,
             preview: None,
+            click: None,
             meter: None,
-            last_pulse: None,
-            voice: Voice::Silent,
+            moved: None,
             snapshot: None,
             mapping: MappingState::default(),
             loop_record_replace: false,
@@ -108,16 +123,22 @@ impl Runtime {
     }
 
     pub(crate) fn discontinuity(&mut self) {
+        self.moved(false);
+    }
+
+    fn moved(&mut self, keep_voice: bool) {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.invalidate();
         }
-        self.last_pulse = None;
-        self.voice = Voice::Silent;
+        self.moved = Some(Moved {
+            beat: None,
+            keep_voice: keep_voice && self.moved.is_none_or(|moved| moved.keep_voice),
+        });
     }
 
     pub(crate) fn meter_changed(&mut self) {
         self.meter = None;
-        self.discontinuity();
+        self.moved(true);
     }
 
     pub(crate) fn playing_changed(&mut self) {
@@ -132,106 +153,36 @@ impl Runtime {
         self.metronome = false;
     }
 
-    fn trigger(&mut self, accent: ClickAccent, rate: f64) {
-        self.voice = match accent {
-            ClickAccent::Muted => Voice::Silent,
-            ClickAccent::Normal if self.samples[0].is_some() => Voice::Sample {
-                strong: false,
-                position: 0.0,
-            },
-            ClickAccent::Strong if self.samples[1].is_some() => Voice::Sample {
-                strong: true,
-                position: 0.0,
-            },
-            ClickAccent::Normal | ClickAccent::Strong => Voice::BuiltIn {
-                frequency: if accent == ClickAccent::Strong {
-                    1500.0
-                } else {
-                    1000.0
-                },
-                phase: 0.0,
-                remaining: click_frames(rate),
-            },
-        };
-    }
-
-    fn mix(&mut self, rate: f64, main: &mut [f32; 2], cue: Option<&mut [f32; 2]>) {
-        let value = match &mut self.voice {
-            Voice::Silent => return,
-            Voice::BuiltIn {
-                frequency,
-                phase,
-                remaining,
-            } => {
-                if *remaining == 0 {
-                    self.voice = Voice::Silent;
-                    return;
-                }
-                let envelope = *remaining as f32 / click_frames(rate) as f32;
-                let sample = phase.sin() as f32 * envelope * 0.5 * self.gain;
-                *phase += TAU * *frequency / rate;
-                if *phase >= TAU {
-                    *phase -= TAU;
-                }
-                *remaining -= 1;
-                [sample; 2]
-            }
-            Voice::Sample { strong, position } => {
-                let Some(sample) = &self.samples[usize::from(*strong)] else {
-                    return;
-                };
-                let index = *position as usize;
-                let Some(&current) = sample.frames.get(index) else {
-                    return;
-                };
-                let next = sample.frames.get(index + 1).copied().unwrap_or_default();
-                let fraction = (*position - index as f64) as f32;
-                *position += f64::from(sample.sample_rate) / rate;
-                std::array::from_fn(|channel| {
-                    (current[channel] + (next[channel] - current[channel]) * fraction) * self.gain
-                })
-            }
-        };
-        if self.destination != 1 {
-            mix_frame(main, value);
-        }
-        if self.destination != 0
-            && let Some(cue) = cue
-        {
-            mix_frame(cue, value);
+    fn destination(&self) -> ClickDestination {
+        match self.destination {
+            1 => ClickDestination::Cue,
+            2 => ClickDestination::Both,
+            _ => ClickDestination::Main,
         }
     }
 
-    fn refresh_meter(&mut self, engine: &Engine) -> Result<(), NotaResult> {
+    /// Take the click with the current meter, output and sounds. The caller puts it back.
+    fn take_click(&mut self, engine: &Engine) -> Result<Box<HostClick>, NotaResult> {
+        let rate = engine.sample_rate();
         if self.meter.is_none() {
             self.meter = Some(
                 MeterMap::from_manifest(engine.document().manifest())
                     .map_err(|_| NotaResult::InvalidArg)?,
             );
         }
-        Ok(())
-    }
-
-    fn mix_count_in(
-        &mut self,
-        count: &mut CountIn,
-        frames_per_beat: f64,
-        rate: f64,
-        prefix: &mut [[f32; 2]],
-        mut cue: Option<&mut [[f32; 2]]>,
-    ) {
-        for (index, frame) in prefix.iter_mut().enumerate() {
-            let position = count.position + index as f64 / frames_per_beat;
-            let pulse = position * f64::from(count.marker.pulses_per_bar())
-                / f64::from(count.marker.numerator);
-            let pulse = (pulse + 1e-9).floor() as u64;
-            if count.last_pulse != Some(pulse) {
-                self.trigger(count.marker.click_accent(pulse), rate);
-                count.last_pulse = Some(pulse);
+        let meter = self.meter.as_ref().expect("prepared meter").clone();
+        let mut click = if let Some(mut click) = self.click.take() {
+            click.set_clock(meter, rate);
+            click
+        } else {
+            let mut click = Box::new(HostClick::new(meter, rate));
+            for (strong, sound) in [false, true].into_iter().zip(&self.samples) {
+                click.set_sound(strong, sound.clone());
             }
-            self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
-        }
-        count.position += prefix.len() as f64 / frames_per_beat;
+            click
+        };
+        click.set_output(self.destination(), self.gain);
+        Ok(click)
     }
 
     fn device_mixer(
@@ -240,14 +191,24 @@ impl Runtime {
         rate: f64,
         frames_per_beat: f64,
     ) -> Box<ndms_realtime::CountInMixer> {
-        let mut voice = Self {
-            gain: self.gain,
-            destination: self.destination,
-            samples: self.samples.clone(),
-            ..Self::default()
-        };
-        Box::new(move |frames, cue| {
-            voice.mix_count_in(&mut count, frames_per_beat, rate, frames, cue)
+        let (gain, destination, sounds) = (self.gain, self.destination(), self.samples.clone());
+        let mut voice = ClickVoice::default();
+        Box::new(move |frames, mut cue| {
+            for (index, frame) in frames.iter_mut().enumerate() {
+                if let Some(accent) = count.accent(index, frames_per_beat) {
+                    voice.trigger(accent, rate, &sounds);
+                }
+                let click = voice.frame(rate, gain, &sounds);
+                if destination != ClickDestination::Cue {
+                    mix_frame(frame, click);
+                }
+                if destination != ClickDestination::Main
+                    && let Some(cue) = &mut cue
+                {
+                    mix_frame(&mut cue[index], click);
+                }
+            }
+            count.position += frames.len() as f64 / frames_per_beat;
         })
     }
 
@@ -270,173 +231,108 @@ impl Runtime {
                 240.0 * rate / (engine.bpm() * f64::from(count.marker.denominator));
             let nominal = ((count.beats - count.position) * frames_per_beat).round() as usize;
             leading = nominal.min(output.len());
-            let prefix = &mut output[..leading];
-            engine
-                .render_stopped_preview(prefix, cue.as_deref_mut().map(|cue| &mut cue[..leading]));
-            self.mix_count_in(
-                &mut count,
-                frames_per_beat,
-                rate,
-                prefix,
-                cue.as_deref_mut(),
+            let mut click = self.take_click(engine)?;
+            let mut frame = 0;
+            click.count(leading, || {
+                frame += 1;
+                count.accent(frame - 1, frames_per_beat)
+            });
+            count.position += leading as f64 / frames_per_beat;
+            engine.render_stopped_preview(
+                &mut output[..leading],
+                cue.as_deref_mut().map(|cue| &mut cue[..leading]),
+                Some(&mut click),
             );
+            self.click = Some(click);
             if leading == nominal {
                 engine.set_playing(true);
                 crate::recording::session::finish_count_in(engine)?;
-                self.last_pulse = None;
+                self.moved(true);
             } else {
                 self.count = Some(count);
                 return Ok((engine.position(), leading));
             }
         }
 
-        if leading < output.len() {
-            engine.wrap_pending_seam();
-        }
+        let seam = leading < output.len() && engine.wrap_pending_seam();
         let start_beat = engine.position();
-        let song_start = engine.song_sample();
         let output = &mut output[leading..];
-        let mut cue = cue.map(|cue| &mut cue[leading..]);
-        let inline_click = self.metronome
-            && engine.document().manifest()["transport"]["metronomeOn"].as_bool() != Some(true);
-        let observe_session = inline_click
-            && engine.playing()
-            && engine
-                .cached_renderer()
-                .is_some_and(ndms_engine::Renderer::has_session_clock);
-        if observe_session {
-            engine
-                .session_renderer()?
-                .observe_session_clock(output.len())
-                .map_err(|_| NotaResult::Unknown)?;
-        }
-        if !output.is_empty() {
-            engine.render_arrangement(output, cue.as_deref_mut(), self.loop_record_replace)?;
-        }
-        if engine.playing() {
+        let cue = cue.map(|cue| &mut cue[leading..]);
+        let mut click = if engine.playing() {
             self.preview = None;
-            if inline_click {
-                self.refresh_meter(engine)?;
-                self.mix_playing(engine, song_start, output, cue);
+            let moved = self.moved.as_mut().map(|moved| {
+                moved.beat.get_or_insert(start_beat);
+                *moved
+            });
+            let enabled =
+                self.metronome || engine.document().manifest()["transport"]["metronomeOn"] == true;
+            if enabled && !output.is_empty() {
+                let mut click = self.take_click(engine)?;
+                self.moved = None;
+                let meter = engine.cached_renderer().and_then(Renderer::session_meter);
+                match moved {
+                    Some(Moved {
+                        beat: Some(beat),
+                        keep_voice,
+                    }) => {
+                        if !keep_voice {
+                            click.silence();
+                        }
+                        click.reset_pulse(beat, meter);
+                    }
+                    _ if seam => click.reset_pulse(start_beat, None),
+                    _ => {}
+                }
+                Some(click)
+            } else {
+                None
             }
         } else if self.preview.is_some() {
-            self.refresh_meter(engine)?;
-            self.mix_preview(engine, output, cue);
+            self.preview(engine, output.len())?
+        } else {
+            None
+        };
+        let rendered = if output.is_empty() {
+            Ok(())
+        } else {
+            engine.render_arrangement(output, cue, self.loop_record_replace, click.as_deref_mut())
+        };
+        if click.is_some() {
+            self.click = click;
         }
+        rendered?;
         Ok((start_beat, leading))
     }
 
-    fn mix_playing(
+    /// The click for the next frames of the meter that the editor plays while stopped.
+    fn preview(
         &mut self,
         engine: &Engine,
-        mut song_sample: f64,
-        output: &mut [[f32; 2]],
-        mut cue: Option<&mut [[f32; 2]]>,
-    ) {
-        let rate = engine.sample_rate();
-        let loop_range = loop_samples(engine).filter(|range| song_sample < range.end);
-        let renderer = engine.cached_renderer();
-        let meter_lane = self.meter.as_ref().is_some_and(MeterMap::has_markers);
-        for (index, frame) in output.iter_mut().enumerate() {
-            if let Some(range) = &loop_range
-                && song_sample >= range.end - 0.5
-            {
-                song_sample = range.start;
-                self.last_pulse = None;
-            }
-            let clock = renderer
-                .and_then(|renderer| renderer.observed_session_clock(song_sample.round() as u64));
-            let beat = clock.map_or_else(
-                || engine.beat_at_seconds(song_sample / rate),
-                |clock| clock.beat,
-            );
-            let scene_meter = clock.map_or_else(
-                || renderer.and_then(ndms_engine::Renderer::session_meter),
-                |clock| clock.meter,
-            );
-            let (marker, start) = if let Some(meter) = scene_meter.filter(|_| !meter_lane) {
-                (
-                    MeterMarker::new(0, meter.numerator.into(), meter.denominator.into()),
-                    0.0,
-                )
-            } else {
-                let region = self
-                    .meter
-                    .as_ref()
-                    .expect("prepared meter")
-                    .at_beat(beat + 1e-10);
-                (region.marker, region.start_beat)
-            };
-            let pulse = (beat - start).max(0.0) * f64::from(marker.pulses_per_bar())
-                / marker.beats_per_bar();
-            let previous = self.last_pulse.is_some();
-            let local = (pulse + 1e-10).floor() as u64;
-            let id = (marker.bar, local);
-            if self.last_pulse != Some(id) && (previous || pulse - pulse.floor() < 1e-8) {
-                self.trigger(marker.click_accent(local), rate);
-            }
-            self.last_pulse = Some(id);
-            self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
-            song_sample += 1.;
-        }
-    }
-
-    fn mix_preview(
-        &mut self,
-        engine: &Engine,
-        output: &mut [[f32; 2]],
-        mut cue: Option<&mut [[f32; 2]]>,
-    ) {
-        let Some(mut preview) = self.preview.take() else {
-            return;
-        };
-        let region = self
+        frames: usize,
+    ) -> Result<Option<Box<HostClick>>, NotaResult> {
+        let mut click = self.take_click(engine)?;
+        let mut preview = self.preview.take().expect("active click preview");
+        let marker = self
             .meter
             .as_ref()
             .expect("prepared meter")
-            .at_bar(preview.bar);
-        if region.marker.bar != preview.bar {
-            return;
+            .at_bar(preview.bar)
+            .marker;
+        if marker.bar != preview.bar {
+            self.click = Some(click);
+            return Ok(None);
         }
-        let rate = engine.sample_rate();
-        let increase = engine.bpm() / (60.0 * rate * region.marker.beats_per_bar());
-        for (index, frame) in output.iter_mut().enumerate() {
-            let pulse =
-                (preview.phase * f64::from(region.marker.pulses_per_bar()) + 1e-9).floor() as u64;
-            if preview.last_pulse != Some(pulse) {
-                self.trigger(region.marker.click_accent(pulse), rate);
-                preview.last_pulse = Some(pulse);
-            }
-            self.mix(rate, frame, cue.as_deref_mut().map(|cue| &mut cue[index]));
-            preview.phase += increase;
-            if preview.phase >= 1.0 - 1e-10 {
-                preview.phase = (preview.phase - 1.0).max(0.0);
-                preview.last_pulse = None;
-            }
-        }
+        let increase = engine.bpm() / (60.0 * engine.sample_rate() * marker.beats_per_bar());
+        click.count(frames, || preview.accent(marker, increase));
         self.preview = Some(preview);
+        Ok(Some(click))
     }
-}
-
-fn click_frames(rate: f64) -> u32 {
-    (CLICK_LENGTH_SECONDS * rate) as u32
 }
 
 fn mix_frame(target: &mut [f32; 2], click: [f32; 2]) {
     for (target, sample) in target.iter_mut().zip(click) {
         *target = (*target + sample).clamp(-1.0, 1.0);
     }
-}
-
-fn loop_samples(engine: &Engine) -> Option<std::ops::Range<f64>> {
-    let transport = &engine.document().manifest()["transport"];
-    if transport["loopOn"].as_bool() != Some(true) {
-        return None;
-    }
-    let rate = engine.sample_rate();
-    let start = engine.seconds_at_beat(transport["loopStart"].as_f64()?) * rate;
-    let end = engine.seconds_at_beat(transport["loopEnd"].as_f64()?) * rate;
-    (start < end).then_some(start..end)
 }
 
 pub(crate) fn publish(engine: &Engine, start: f64, leading: usize, frames: usize) {
@@ -649,7 +545,9 @@ pub extern "C" fn nota_transport_set_click_preview(
             }
         } else {
             runtime.preview = None;
-            runtime.voice = Voice::Silent;
+            if let Some(click) = &mut runtime.click {
+                click.silence();
+            }
         }
         Ok(())
     })
@@ -747,9 +645,8 @@ pub extern "C" fn nota_transport_set_click_sound(
             )
         };
         let runtime = &mut engine.transport_runtime;
-        if matches!(runtime.voice, Voice::Sample { strong: active, .. } if active == (strong == 1))
-        {
-            runtime.voice = Voice::Silent;
+        if let Some(click) = &mut runtime.click {
+            click.set_sound(strong == 1, sample.clone());
         }
         runtime.samples[strong as usize] = sample;
         Ok(())
@@ -775,4 +672,95 @@ fn fractional_seek_to_pulse_plays_the_same_click_as_an_aligned_pulse() {
     let regular = render(1.0);
     assert!(regular.iter().any(|sample| sample[0].abs() > 0.01));
     assert_eq!(render(5.0), regular);
+}
+
+// Nota ea4778c2 adds the click to the mix before the loop fade and the Main devices
+// (RenderBlockLoop.cpp 645-661). PCM of the pinned engine, left channel.
+#[cfg(test)]
+mod order {
+    use super::*;
+    use crate::{
+        devices::{nota_device_set_param, nota_track_add_builtin_device},
+        nota_engine_create, nota_engine_destroy, nota_engine_render_offline_at,
+        nota_transport_play,
+        state::MASTER_TRACK_ID as MAIN,
+        transport::nota_transport_set_loop,
+    };
+
+    fn render(block: usize, setup: impl Fn(*mut NotaEngine)) -> Vec<[f32; 2]> {
+        let engine = nota_engine_create();
+        assert_eq!(nota_transport_set_metronome(engine, 1), NotaResult::Ok);
+        setup(engine);
+        assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+        let mut out = vec![[0.0_f32; 2]; 13_000];
+        for block in out.chunks_mut(block) {
+            let frames = block.len() as i32;
+            let result = unsafe {
+                nota_engine_render_offline_at(engine, block.as_mut_ptr().cast(), frames, 48_000.0)
+            };
+            assert_eq!(result, NotaResult::Ok);
+        }
+        nota_engine_destroy(engine);
+        out
+    }
+
+    fn assert_native(pcm: &[[f32; 2]], expected: &[(usize, f32)]) {
+        for &(frame, value) in expected {
+            let actual = pcm[frame][0];
+            assert!(
+                (actual - value).abs() <= 1e-6,
+                "{frame}: {actual} vs {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_click_fades_with_the_loop_seam() {
+        for block in [64, 512, 4096] {
+            let pcm = render(block, |engine| {
+                assert_eq!(
+                    nota_transport_set_loop(engine, 1, 0.0, 0.26),
+                    NotaResult::Ok
+                );
+            });
+            assert_native(
+                &pcm,
+                &[
+                    (1, 0.0974774212),
+                    (72, 0.474999994),
+                    (1400, -0.013888889),
+                    (6239, 0.0),
+                    (6241, 0.000180422183),
+                    (6250, 0.0252239276),
+                    (6300, -0.316729009),
+                    (6312, 0.474999994),
+                    (12481, 0.000180422183),
+                    (12500, -0.0664737523),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn the_click_runs_through_the_main_devices() {
+        let pcm = render(512, |engine| {
+            assert_eq!(nota_track_add_builtin_device(engine, MAIN, 6), 0);
+            assert_eq!(
+                nota_device_set_param(engine, MAIN, 0, 0, 0.4),
+                NotaResult::Ok
+            );
+        });
+        assert_native(
+            &pcm,
+            &[
+                (1, 0.0186403152),
+                (5, 0.455604643),
+                (20, -0.469503969),
+                (100, 0.370407909),
+                (500, -0.275728464),
+                (1000, 0.230362907),
+                (2000, 2.64671562e-05),
+            ],
+        );
+    }
 }

@@ -692,6 +692,7 @@ pub(super) fn renderer(
         modulation,
         metronome,
         click_sounds: Default::default(),
+        stopped_click: Default::default(),
         tempo,
         midi,
         midi_preview: false,

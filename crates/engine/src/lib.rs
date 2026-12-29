@@ -40,7 +40,7 @@ pub use ndms_midi_effects::{MIDI_SCOPE_CAPACITY, MidiEffectObserver};
 mod loop_fade;
 mod metronome;
 mod modulation;
-pub use metronome::{ClickDestination, ClickSounds, ClickVoice};
+pub use metronome::{ClickDestination, ClickSounds, ClickVoice, HostClick};
 pub use modulation::CvParameterObserver;
 pub use ndms_transport::ClickAccent;
 pub mod system_usage;
@@ -292,6 +292,7 @@ pub struct Renderer {
     modulation: Option<Modulation>,
     metronome: Option<Box<metronome::Metronome>>,
     click_sounds: ClickSounds,
+    stopped_click: metronome::StoppedClick,
     tempo: ndms_transport::TempoMap,
     midi: Option<MidiRender>,
     midi_preview: bool,
@@ -1104,6 +1105,7 @@ impl Renderer {
                 loop_armed,
                 loop_fade,
                 click_sounds,
+                stopped_click,
                 stereo,
                 track_peaks,
                 mixer_meter,
@@ -1153,10 +1155,10 @@ impl Renderer {
             };
             let session_meter = midi.as_ref().and_then(|midi| midi.player.scene_meter());
             effects.set_session_meter(start, session_meter, clocks);
-            let click = (!preview)
-                .then_some(metronome.as_mut())
-                .flatten()
-                .map(|metronome| {
+            let click = if preview {
+                stopped_click.take(output.len())
+            } else {
+                metronome.as_mut().map(|metronome| {
                     metronome.render(
                         start,
                         output.len(),
@@ -1165,7 +1167,8 @@ impl Renderer {
                         session_meter,
                         click_sounds,
                     )
-                });
+                })
+            };
             let until_wrap = loop_window
                 .as_ref()
                 .filter(|_| *loop_armed)
@@ -1547,6 +1550,16 @@ impl Renderer {
     /// Keep endpoint-owned click samples with the new graph.
     pub fn continue_click_sounds_from(&mut self, previous: &mut Self) {
         self.swap_click_sounds(&mut previous.click_sounds);
+    }
+
+    /// Lend the host's click to this graph, or take it back after the block. The click then runs
+    /// ahead of the loop fade and the Main devices like Nota's (RenderBlockLoop.cpp 645-661).
+    pub fn swap_host_click(&mut self, click: &mut HostClick) {
+        click.swap(
+            &mut self.metronome,
+            &mut self.click_sounds,
+            &mut self.stopped_click,
+        );
     }
 
     pub fn click_sounds(&self) -> &ClickSounds {
@@ -2493,7 +2506,7 @@ impl Renderer {
 
     /// Reports whether the prepared graph can produce Cue samples without a caller-supplied input.
     pub fn has_cue_audio(&self) -> bool {
-        self.mixer.has_cue_input() || self.metronome.is_some()
+        self.mixer.has_cue_input() || self.metronome.is_some() || !self.stopped_click.is_empty()
     }
 
     /// Replace selected raw track sources for an offline render. Return true from

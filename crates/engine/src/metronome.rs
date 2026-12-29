@@ -81,6 +81,142 @@ impl ClickVoice {
     }
 }
 
+/// The click of a host that switches it on at runtime. The host lends it to a renderer for each
+/// block, so its pulse and its sounding voice outlive the graphs that the host replaces.
+pub struct HostClick {
+    metronome: Option<Box<Metronome>>,
+    sounds: ClickSounds,
+    /// Click frames for a stopped transport, which has no song position to count from.
+    stopped: StoppedClick,
+}
+
+impl HostClick {
+    pub fn new(meter: MeterMap, rate: f64) -> Self {
+        Self {
+            metronome: Some(Box::new(Metronome::new(meter, rate))),
+            sounds: Default::default(),
+            stopped: StoppedClick::default(),
+        }
+    }
+
+    fn metronome(&mut self) -> &mut Metronome {
+        self.metronome
+            .as_mut()
+            .expect("the renderer returned the click")
+    }
+
+    /// Follow an edited meter map or a new rate. A sounding click rings on.
+    pub fn set_clock(&mut self, meter: MeterMap, rate: f64) {
+        let metronome = self.metronome();
+        metronome.meter = meter;
+        metronome.rate = rate;
+    }
+
+    pub fn set_output(&mut self, destination: ClickDestination, gain: f32) {
+        self.metronome().set_output(destination, gain);
+    }
+
+    /// Replace one sound. A click that plays the old sound stops.
+    pub fn set_sound(&mut self, strong: bool, sound: Option<Arc<Audio>>) {
+        let index = usize::from(strong);
+        self.sounds[index] = sound;
+        let voice = &mut self.metronome().voice;
+        if voice.sample.is_some_and(|(playing, _)| playing == index) {
+            *voice = ClickVoice::default();
+        }
+    }
+
+    /// Playback goes on from `beat`, which clicks when it is on a pulse.
+    pub fn reset_pulse(&mut self, beat: f64, session_meter: Option<SessionMeter>) {
+        self.metronome().reset_pulse(beat, session_meter);
+    }
+
+    pub fn silence(&mut self) {
+        self.metronome().voice = ClickVoice::default();
+    }
+
+    /// Prepare the click for the next `frames` frames of a stopped transport. `pulse` names the
+    /// accent of a frame that starts a click.
+    pub fn count(&mut self, frames: usize, mut pulse: impl FnMut() -> Option<ClickAccent>) {
+        let metronome = self
+            .metronome
+            .as_mut()
+            .expect("the renderer returned the click");
+        self.stopped.destination = metronome.destination;
+        self.stopped.pcm.clear();
+        self.stopped.taken = 0;
+        for _ in 0..frames {
+            if let Some(accent) = pulse() {
+                metronome
+                    .voice
+                    .trigger(accent, metronome.rate, &self.sounds);
+            }
+            self.stopped.pcm.push(metronome.voice.frame(
+                metronome.rate,
+                metronome.gain,
+                &self.sounds,
+            ));
+        }
+    }
+
+    /// Play the prepared frames without a graph around them.
+    pub fn mix_stopped(&mut self, main: &mut [Frame], cue: Option<&mut [Frame]>) {
+        let Some(aux) = self.stopped.take(main.len()) else {
+            return;
+        };
+        for (output, click) in [(Some(main), aux.main), (cue, aux.cue)] {
+            for (frame, click) in output
+                .into_iter()
+                .flatten()
+                .zip(click.into_iter().flatten())
+            {
+                for (sample, click) in frame.iter_mut().zip(click) {
+                    *sample = (*sample + click).clamp(-1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn swap(
+        &mut self,
+        metronome: &mut Option<Box<Metronome>>,
+        sounds: &mut ClickSounds,
+        stopped: &mut StoppedClick,
+    ) {
+        std::mem::swap(&mut self.metronome, metronome);
+        std::mem::swap(&mut self.sounds, sounds);
+        std::mem::swap(&mut self.stopped, stopped);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StoppedClick {
+    pcm: Vec<Frame>,
+    taken: usize,
+    destination: ClickDestination,
+}
+
+impl StoppedClick {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.taken == self.pcm.len()
+    }
+
+    pub(crate) fn take(&mut self, frames: usize) -> Option<AuxInput<'_>> {
+        let end = self.taken + frames;
+        let pcm = self.pcm.get(self.taken..end)?;
+        self.taken = end;
+        Some(aux(pcm, self.destination))
+    }
+}
+
+fn aux(pcm: &[Frame], destination: ClickDestination) -> AuxInput<'_> {
+    AuxInput {
+        main: (destination != ClickDestination::Cue).then_some(pcm),
+        cue: (destination != ClickDestination::Main).then_some(pcm),
+        main_gain: None,
+    }
+}
+
 fn click_length(rate: f64) -> u32 {
     (0.03 * rate) as u32
 }
@@ -180,11 +316,6 @@ impl Metronome {
             self.pcm[offset] = self.voice.frame(self.rate, self.gain, sounds);
         }
 
-        let pcm = &self.pcm[..len];
-        AuxInput {
-            main: (self.destination != ClickDestination::Cue).then_some(pcm),
-            cue: (self.destination != ClickDestination::Main).then_some(pcm),
-            main_gain: None,
-        }
+        aux(&self.pcm[..len], self.destination)
     }
 }
