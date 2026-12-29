@@ -22,7 +22,7 @@ use crate::{NotaEngine, NotaResult, access, state::Engine};
 
 pub use paste::nota_track_paste_audio_frames;
 
-type PlaybackSource = (usize, Arc<Audio<f64>>, usize);
+type PlaybackSource = ndms_engine::FrozenPlaybackSource;
 
 #[derive(Default)]
 pub(crate) struct FreezeState {
@@ -186,11 +186,7 @@ impl FreezeState {
             .iter()
             .filter_map(|(&id, frozen)| {
                 let index = track_index(id)?;
-                Some(
-                    frozen
-                        .for_playback(&tempo, rate)
-                        .map(|audio| (index, audio, frozen.routing_latency(rate))),
-                )
+                Some(frozen.playback_source(index, &tempo, rate))
             })
             .collect()
     }

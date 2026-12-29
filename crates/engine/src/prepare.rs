@@ -55,15 +55,31 @@ impl FrozenAudio {
     }
 }
 
+/// Track index, rendered PCM and the cumulative latency from the optional FRT1 footer.
+pub type FrozenPlaybackSource = (usize, Arc<Audio<f64>>, Option<usize>);
+
+impl Frozen {
+    pub fn playback_source(
+        &self,
+        index: usize,
+        tempo: &TempoMap,
+        rate: f64,
+    ) -> Result<FrozenPlaybackSource, RenderError> {
+        let audio = self.for_playback(tempo, rate)?;
+        let latency = self.routing.as_ref().map(|_| self.routing_latency(rate));
+        Ok((index, audio, latency))
+    }
+}
+
 pub(crate) type FrozenTracks = BTreeMap<usize, (FrozenAudio, Option<usize>)>;
 
 pub(crate) fn frozen_tracks(
-    sources: impl IntoIterator<Item = (usize, impl Into<FrozenAudio>, usize)>,
+    sources: impl IntoIterator<Item = (usize, impl Into<FrozenAudio>, impl Into<Option<usize>>)>,
 ) -> Result<FrozenTracks, RenderError> {
     let mut frozen = BTreeMap::new();
     for (track, audio, latency) in sources {
         if frozen
-            .insert(track, (audio.into(), Some(latency)))
+            .insert(track, (audio.into(), latency.into()))
             .is_some()
         {
             return Err(RenderError::InvalidSetting(format!(
@@ -116,11 +132,7 @@ pub(super) fn renderer(
     for (index, track) in tracks.iter().enumerate() {
         if !track["frozenState"].is_null() && !frozen.contains_key(&index) {
             let state = Frozen::read_track(doc, index, sample_rate)?;
-            let audio = state.for_playback(&tempo, sample_rate)?;
-            let latency = state
-                .routing
-                .as_ref()
-                .map(|_| state.routing_latency(sample_rate));
+            let (_, audio, latency) = state.playback_source(index, &tempo, sample_rate)?;
             frozen.insert(index, (audio.into(), latency));
         }
     }

@@ -53,6 +53,7 @@ mod mixer_meter;
 pub use mixer_meter::{MixerLevel, MixerMeterReader};
 pub mod freeze_blob;
 mod prepare;
+pub use prepare::FrozenPlaybackSource;
 mod rack;
 mod rack_observation;
 mod routing_activity;
@@ -459,7 +460,7 @@ impl Renderer {
     pub fn prepare_with_warp(
         doc: &ProjectDocument,
         sample_rate: impl Into<f64>,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl IntoIterator<Item = FrozenPlaybackSource>,
         custom: &CustomPrograms,
         fallback: StreamingPolicy,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
@@ -476,10 +477,10 @@ impl Renderer {
         )
     }
 
-    fn prepare_sources(
+    fn prepare_sources<L: Into<Option<usize>>>(
         doc: &ProjectDocument,
         sample_rate: impl Into<f64>,
-        frozen: impl IntoIterator<Item = (usize, impl Into<prepare::FrozenAudio>, usize)>,
+        frozen: impl IntoIterator<Item = (usize, impl Into<prepare::FrozenAudio>, L)>,
         custom: &CustomPrograms,
         fallback: StreamingPolicy,
         overrides: &BTreeMap<PathBuf, StreamingPolicy>,
@@ -612,7 +613,7 @@ impl Renderer {
         inserts: Vec<PreparedHostedInsert>,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl IntoIterator<Item = FrozenPlaybackSource>,
     ) -> Result<Self, RenderError> {
         let hosted = HostedInserts::bind(doc, f64::from(rate), inserts)?;
         Self::prepare_hosted(doc, rate, hosted, custom, policy, frozen)
@@ -628,7 +629,7 @@ impl Renderer {
         hosted: HostedInserts,
         custom: &CustomPrograms,
         policy: StreamingPolicy,
-        frozen: impl IntoIterator<Item = (usize, Arc<Audio<f64>>, usize)>,
+        frozen: impl IntoIterator<Item = FrozenPlaybackSource>,
     ) -> Result<Self, RenderError> {
         prepare::renderer(
             doc,
@@ -709,10 +710,16 @@ impl Renderer {
         sample_rate: u32,
         frozen: impl IntoIterator<Item = (usize, Arc<Audio>)>,
     ) -> Result<Self, RenderError> {
-        Self::prepare_frozen_tracks_with_latency(
+        Self::prepare_sources(
             doc,
             sample_rate,
-            frozen.into_iter().map(|(track, audio)| (track, audio, 0)),
+            frozen
+                .into_iter()
+                .map(|(track, audio)| (track, audio, None)),
+            &CustomPrograms::default(),
+            StreamingPolicy::Memory,
+            &BTreeMap::new(),
+            None,
         )
     }
 
