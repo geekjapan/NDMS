@@ -238,6 +238,20 @@ mod tests {
         );
     }
 
+    // Nota names a plug-in from the device (FocusedDevice.cs:264 at ea4778c2).
+    #[test]
+    fn f1055_the_reported_focus_names_a_plugin() {
+        let mut manifest = ndms_project::ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"devices":[
+            {"builtinKind":-1,"pluginId":"VST3:synthetic","pluginName":"Saved Gain"}]}]);
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(manifest)
+            .unwrap();
+        let session = ProjectSession::new(document);
+        let focus = DeviceEditor::default().controller_focus(&session, session.track_id(0), None);
+        assert_eq!(focus["device"], "Saved Gain");
+    }
+
     #[test]
     fn remote_focus_requires_an_active_knob_input_and_falls_back_to_the_companion() {
         let session = ProjectSession::new(ndms_project::ProjectDocument::new());
