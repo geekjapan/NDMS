@@ -371,3 +371,47 @@ fn a_changed_patch_or_device_at_dispatch_retires_the_approved_call() {
         assert_no_request(&listener);
     }
 }
+
+#[test]
+fn f2331_plain_act_previews_only_visible_script_metadata_and_retires_a_stale_reply() {
+    const PATCH: &str = r#"{"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "meta":{"name":"Private original"},"blocks":[{"id":"run","type":"event.run"}],"wires":[]}"#;
+    let mut f = song();
+    let id = crate::scripting::assistant_fixture::open_patch(&mut f.scripts, &mut f.session, PATCH);
+    let stamp = f.session.stamp();
+    let listener = f.prepare_connection("Set tempo");
+    f.click("Offer tools");
+    let preview = |view: egui::FullOutput| {
+        view.shapes
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Current metadata:") => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .expect("message preview")
+    };
+    assert!(!preview(f.frame(vec![])).contains(&id));
+    f.scripts_visible = true;
+    let message = preview(f.frame(vec![]));
+    assert!(message.contains(&id) && message.contains("JSON tool patch"));
+    assert!(!message.contains("Private original"));
+    assert_no_request(&listener);
+    f.click("Send to local model");
+    let (stream, request) = read_model_request(&listener);
+    assert_eq!(request["messages"][0]["content"], message);
+    assert!(request.get("tools").is_none());
+    let patch = PATCH.replace("Private original", "Private proposal");
+    f.scripts
+        .stage_mcp_patch(&f.session, Some(&id), &patch, "Private request")
+        .unwrap();
+    let message = preview(f.frame(vec![]));
+    assert!(message.contains("pending proposal"));
+    assert!(!message.contains("Private"));
+    reply(stream, json!({"content":r#"{"bpm":146}"#}));
+    f.wait_for_model_idle();
+    assert!(f.panel.proposal.is_none());
+    assert_eq!(f.session.stamp(), stamp);
+    assert_no_request(&listener);
+}

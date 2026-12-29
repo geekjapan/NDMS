@@ -760,21 +760,23 @@ impl ScriptPanel {
         if current != *bundle {
             return None;
         }
-        let id = entries(session.document()).get(index)?["id"].as_str()?;
-        if !valid_script_id(id) {
+        let entry = entries(session.document()).get(index)?;
+        let id = entry["id"].as_str()?;
+        if !valid_script_id(id) || bundle.unambiguous_id(session).is_none() {
             return None;
         }
         let kind = match bundle.kind() {
+            BundleScriptKind::JavaScript if entry["kind"] == "tool" => "JavaScript tool",
             BundleScriptKind::JavaScript => "JavaScript script",
             BundleScriptKind::ToolPatch => "JSON tool patch",
         };
         let pending = if self.has_mcp_draft(id) {
-            " It has a pending proposal."
+            " It has a pending proposal that the user has not accepted."
         } else {
             ""
         };
         Some(format!(
-            "The user has a {kind} open in the Scripts panel (item ID {id}).{pending} References to the current script mean this item."
+            "The user has a {kind} open in the Scripts panel (item ID {id}).{pending} References to \"this\", \"it\" or \"the script\" mean this item."
         ))
     }
 

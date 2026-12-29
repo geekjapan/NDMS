@@ -84,6 +84,7 @@ impl Drop for Discovery {
 struct Pending {
     target: Option<Target>,
     ask: Option<String>,
+    plain_script_context: Option<String>,
     cancellation: Cancellation,
     run: Option<Run>,
     response: Receiver<Result<ModelReply, AssistantError>>,
@@ -165,6 +166,13 @@ impl LocalPanel {
         {
             self.cancel();
             self.status = Some("The edit context changed. Send a fresh request.");
+        }
+        if let Some(pending) = &self.pending
+            && pending.run.is_none()
+            && pending.plain_script_context.as_deref() != access.script_context
+        {
+            self.cancel_request();
+            self.status = Some("The focused script changed. Send a fresh request.");
         }
         let active = self
             .pending
@@ -505,7 +513,13 @@ impl LocalPanel {
                 .clicked()
             {
                 let run = self.continuation.take().unwrap();
-                self.send(context.map(|c| c.target), None, run.chat, Some(run.offer));
+                self.send(
+                    context.map(|c| c.target),
+                    None,
+                    run.chat,
+                    Some(run.offer),
+                    None,
+                );
                 ui.ctx().request_repaint();
             } else if ui.add(theme::quiet_button("Stop here")).clicked() {
                 self.continuation = None;
@@ -553,7 +567,7 @@ impl LocalPanel {
             })
         });
         let submission = match (mode, context) {
-            (Mode::Ask, _) => Some((None, ask_prompt(request, access.script_context))),
+            (Mode::Ask, _) => Some((None, request.to_owned())),
             (Mode::Act, Some(context)) if offer.is_some() => {
                 let track = context.target.track;
                 let device = access
@@ -569,17 +583,20 @@ impl LocalPanel {
                     "Propose one tool call at a time. Use apply_edits for related mix changes. Answer in text when done. Use trackId {} for the selected track.{device} Request: {request}",
                     serde_json::json!(track)
                 );
-                Some((
-                    Some(context.target),
-                    ask_prompt(&prompt, access.script_context),
-                ))
+                Some((Some(context.target), prompt))
             }
             (Mode::Act, Some(context)) => {
                 act_prompt(request, context.session, context.target.track)
                     .map(|prompt| (Some(context.target), prompt))
             }
             (Mode::Act, _) => None,
-        };
+        }.map(|(target, prompt)| {
+            let prompt = match access.script_context {
+                Some(focus) => format!("{focus}\n\n{prompt}"),
+                None => prompt,
+            };
+            (target, prompt)
+        });
         let ready = match &submission {
             Some((_, prompt)) if !request.is_empty() => {
                 ui.label(theme::secondary(
@@ -625,7 +642,7 @@ impl LocalPanel {
             && let Ok(chat) = model.conversation(&prompt)
         {
             let ask = target.is_none().then(|| request.to_owned());
-            self.send(target, ask, chat, offer);
+            self.send(target, ask, chat, offer, access.script_context);
             ui.ctx().request_repaint();
         }
     }
@@ -636,6 +653,7 @@ impl LocalPanel {
         ask: Option<String>,
         chat: LocalConversation,
         offer: Option<Offer>,
+        script_context: Option<&str>,
     ) {
         let (send, response) = mpsc::channel();
         let cancellation = Cancellation::default();
@@ -657,6 +675,7 @@ impl LocalPanel {
         {
             self.pending = Some(Pending {
                 target,
+                plain_script_context: script_context.filter(|_| run.is_none()).map(str::to_owned),
                 run,
                 ask,
                 response,
@@ -680,6 +699,7 @@ impl LocalPanel {
         self.pending = Some(Pending {
             target,
             run: None,
+            plain_script_context: None,
             ask: question.map(str::to_owned),
             cancellation: cancellation.clone(),
             response,
@@ -737,13 +757,6 @@ fn protocol_label(protocol: LocalModelProtocol) -> &'static str {
     match protocol {
         LocalModelProtocol::OpenAi => "OpenAI-compatible",
         LocalModelProtocol::Ollama => "Ollama",
-    }
-}
-
-fn ask_prompt(request: &str, script_context: Option<&str>) -> String {
-    match script_context {
-        Some(context) => format!("{context}\n\n{request}"),
-        None => request.to_owned(),
     }
 }
 
