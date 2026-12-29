@@ -73,14 +73,14 @@ fn tick(app: &mut Desktop, ctx: &Context) {
 
 #[track_caller]
 fn until(app: &mut Desktop, ctx: &Context, check: impl Fn(&Desktop) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
+    // Counted in ticks, which a busy machine delays as much as the audio callback.
+    for ticks in 1.. {
         tick(app, ctx);
         if check(app) {
             return;
         }
         assert!(
-            Instant::now() < deadline,
+            ticks < 3_000,
             "playback {:?}, recording {:?}, running {}, held {}, take {}, active {:?}",
             app.playback.error,
             app.recording.slot_indicator(),

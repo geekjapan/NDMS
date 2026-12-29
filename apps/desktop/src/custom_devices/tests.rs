@@ -1274,32 +1274,38 @@ fn f2356_master_approval_applies_only_to_the_reviewed_insert_and_revokes_prepare
         all(windows, target_pointer_width = "64")
     ))]
     {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let ctx = eframe::egui::Context::default();
         let tempo = session.playback_tempo().unwrap();
         playback
             .prepare_test_output(&ctx, &session, Some(0.0))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !playback.studio_ready(&session) {
+        playback.wait_for_prepared_graph();
+        // Counted in ticks, which a busy machine delays as much as the audio callback.
+        for _ in 0..3_000 {
             playback.tick(&ctx, &mut session, &tempo, 4.0, Default::default(), |_| {});
             assert!(playback.error.is_none(), "{:?}", playback.error);
-            assert!(
-                Instant::now() < deadline,
-                "silent playback graph did not start"
-            );
+            if playback.studio_ready(&session) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            playback.studio_ready(&session),
+            "silent playback graph did not start"
+        );
         let mut capture = playback.capture_test_master(&session);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while capture.available_frames() < 512 {
-            assert!(
-                Instant::now() < deadline,
-                "no MASTER frames reached the silent output"
-            );
+        for _ in 0..3_000 {
+            if capture.available_frames() >= 512 {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            capture.available_frames() >= 512,
+            "no MASTER frames reached the silent output"
+        );
         capture.seal();
         let mut output = [[0.0; 2]; 512];
         assert_eq!(capture.read(&mut output), output.len());

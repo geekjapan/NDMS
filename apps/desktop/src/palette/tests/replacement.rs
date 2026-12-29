@@ -652,14 +652,9 @@ fn f1880_drum_kits_search_both_surfaces_commit_once_and_follow_the_original_targ
 
 /// Rhythm waits for its default kit, then comes back through the frame as one device request.
 fn wait_for_rhythm(app: &mut Desktop, ctx: &Context, previous: Stamp, track: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while session(app).stamp() == previous {
-        let (_, actions) = frame(app, ctx, vec![]);
-        for action in actions {
-            app.dispatch(action, ctx);
-        }
-        assert!(std::time::Instant::now() < deadline, "kit did not finish");
-        std::thread::sleep(std::time::Duration::from_millis(4));
+    crate::browser::device_drop::Request::wait_until_ready(ctx);
+    for action in frame(app, ctx, vec![]).1 {
+        app.dispatch(action, ctx);
     }
     assert_eq!(session(app).stamp().revision, previous.revision + 1);
     let track = session(app).track_id(track).unwrap();

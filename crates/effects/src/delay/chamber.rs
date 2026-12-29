@@ -915,6 +915,10 @@ impl Processor for Chamber {
         self.convolution.pending() || self.convolution.count() > 1
     }
 
+    fn wait_for_update(&self) {
+        self.convolution.wait_for_build();
+    }
+
     fn is_idle(&self) -> bool {
         // Pad auditions stop calling process entirely once every insert sleeps.
         self.gate.is_asleep() && self.params[24] < 0.5 && !self.has_pending_update()

@@ -478,12 +478,15 @@ fn frame(app: &mut Desktop, ctx: &Context) {
 }
 
 fn frames_until(app: &mut Desktop, ctx: &Context, ready: impl Fn(&mut Desktop) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !ready(app) {
-        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
+    // Counted in frames, which a busy machine delays as much as the audio callback.
+    for _ in 0..2_500 {
+        if ready(app) {
+            return;
+        }
         frame(app, ctx);
         std::thread::sleep(Duration::from_millis(2));
     }
+    panic!("still waiting: {:?}", app.playback.error);
 }
 
 fn play_note(app: &mut Desktop, ctx: &Context, pitch: u8) {
@@ -547,6 +550,14 @@ fn roll_silent_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3]) {
             .slot_indicators()
             .all(|(_, _, pending)| !pending)
     });
+    // The callback renders a block before it is heard, so a take can still start within the last
+    // one. A note played before that is not in the take.
+    let position = |app: &mut Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback.slot_recording_clock(session).unwrap().position
+    };
+    let rendered = position(&mut app);
+    frames_until(&mut app, ctx, |app| position(app) >= rendered + 2 * 512);
     (app, tracks)
 }
 
@@ -830,7 +841,10 @@ fn f2195_stop_reports_a_slot_that_was_lost_beside_one_that_landed() {
             let tmp = tempfile::tempdir().unwrap();
             let (mut app, _) = roll_slots(&ctx, tmp.path());
             let journal = app.recording.active_take_journals().nth(lost).unwrap();
-            std::fs::remove_dir_all(journal).unwrap();
+            // The take still writes to its journal, and can add a file while the others go.
+            while let Err(error) = std::fs::remove_dir_all(journal) {
+                assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+            }
             let reply = reviewed_with(
                 &mut app,
                 &ctx,
