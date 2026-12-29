@@ -7,9 +7,9 @@ use ndms_session::{Command, Stamp};
 
 use super::{
     Card, Chain, envelope, filter_graph,
-    parameters::{Parameter, instrument_control},
+    parameters::{Parameter, focus::Scope, instrument_control, record_touch},
 };
-use crate::theme;
+use crate::{mixer, theme};
 
 #[cfg(test)]
 mod tests;
@@ -72,25 +72,13 @@ impl Scale {
     }
 
     fn parse(self, text: &str) -> Option<f64> {
-        let text = text.trim();
         let normalized = match self {
             Self::Linear(lo, hi, unit) => {
-                let physical = text.trim_end_matches(unit).trim().parse::<f64>().ok()?;
-                (physical - lo) / (hi - lo)
+                (mixer::parse_parameter_quantity(text, unit)? - lo) / (hi - lo)
             }
             Self::Exponential(lo, hi, unit) => {
-                let physical = if unit == "ms"
-                    && !text.ends_with("ms")
-                    && let Some(seconds) = text.strip_suffix('s')
-                {
-                    seconds.trim().parse::<f64>().ok()? * 1_000.0
-                } else {
-                    text.trim_end_matches(unit).trim().parse::<f64>().ok()?
-                };
-                if !physical.is_finite() {
-                    return None;
-                }
-                (physical.max(lo) / lo).ln() / (hi / lo).ln()
+                let value = mixer::parse_parameter_quantity(text, &unit.to_ascii_lowercase())?;
+                (value.max(lo) / lo).ln() / (hi / lo).ln()
             }
         };
         normalized.is_finite().then(|| normalized.clamp(0.0, 1.0))
@@ -244,6 +232,8 @@ impl Controls<'_> {
             ui.push_id(id, |ui| {
                 let key = ui.id().with("value");
                 let stamp = self.chain.session.stamp();
+                let scope = Scope::new(ui, self.card.id, stamp);
+                let nav = scope.before_number(ui, ui.next_auto_id().with("volt-number"));
                 let label = (!caption.is_empty()).then(|| {
                     ui.add(egui::Label::new(theme::secondary(caption)).truncate())
                         .on_hover_text(name)
@@ -260,7 +250,11 @@ impl Controls<'_> {
                             .speed(1.0 / 140.0)
                             .update_while_editing(false)
                             .custom_formatter(move |value, _| scale.format(value))
-                            .custom_parser(move |s| scale.parse(s)),
+                            .custom_parser(move |s| {
+                                (s != scale.format(original))
+                                    .then(|| scale.parse(s))
+                                    .flatten()
+                            }),
                     )
                     .on_hover_text(name);
                 if let Some(label) = label {
@@ -274,8 +268,18 @@ impl Controls<'_> {
                     info
                 });
                 instrument_control(ui, &response, self.card, self.chain, index);
+                let before = self.commands.len();
                 let focused =
                     ui.input(|input| input.focused && !input.key_pressed(egui::Key::Escape));
+                if focused {
+                    record_touch(
+                        ui,
+                        self.card,
+                        self.chain,
+                        index,
+                        mixer::pointer_touch(ui, &response, value, original),
+                    );
+                }
                 if focused && response.dragged() && (response.drag_started() || preview.is_some()) {
                     ui.data_mut(|data| data.insert_temp(key, (stamp, value)));
                 } else {
@@ -290,6 +294,9 @@ impl Controls<'_> {
                         self.set(id, value);
                     }
                 }
+                scope.after_number(ui, nav, &response, self.commands.len() != before, || {
+                    scale.format(original)
+                });
             });
         });
     }

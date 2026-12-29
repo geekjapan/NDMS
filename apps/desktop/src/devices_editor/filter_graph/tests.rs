@@ -419,3 +419,40 @@ fn f2014_filter_pad_records_drag_and_typed_cutoff_as_separate_undo_steps() {
         edited
     );
 }
+
+#[test]
+fn f2014_volt_steps_from_the_graph_to_cutoff_and_back() {
+    use crate::devices_editor::effect_panel::tests::{click, key};
+    let ctx = editor::test_context();
+    let mut editor = DeviceEditor::default();
+    let mut song = volt_session();
+    let at = open_volt(&ctx, &mut editor, &song).center();
+    let track = song.track_id(0).unwrap();
+    let mut draw = |song: &ProjectSession, events| {
+        editor::frame_with_events(&ctx, &mut editor, song, track, events)
+    };
+    draw(&song, click(at, PointerButton::Primary, Modifiers::ALT));
+    draw(&song, vec![]);
+    let first = ctx.memory(|m| m.focused()).unwrap();
+    for _ in 0..2 {
+        draw(&song, vec![]);
+        assert!(
+            draw(&song, key(egui::Key::Tab, Modifiers::NONE))
+                .1
+                .is_empty()
+        );
+    }
+    for (text, index, expected) in [("2 kHz", 16, 100f64.log(900.)), ("48%", 17, 0.48)] {
+        draw(&song, vec![]);
+        if index == 16 {
+            assert_ne!(ctx.memory(|m| m.focused()), Some(first));
+        }
+        draw(&song, vec![Event::Text(text.into())]);
+        let edits = draw(&song, key(egui::Key::Tab, Modifiers::SHIFT)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index:i,value,..}] if *i==index && (*value-expected).abs()<1e-6),
+            "{text} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+}

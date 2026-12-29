@@ -134,3 +134,80 @@ pub(in crate::devices_editor) fn direction(input: &mut egui::InputState) -> Opti
         None
     }
 }
+
+// Some existing controls wrap DragValue in a child UI, so only its response
+// knows the text field id. Keep it for the next pass, keyed by the host.
+pub(in crate::devices_editor) struct Number {
+    id: Id,
+    step: Option<isize>,
+    focus: bool,
+}
+
+impl Scope {
+    pub(in crate::devices_editor) fn before_number(self, ui: &Ui, key: Id) -> Number {
+        let focus = self.focus(ui, key).is_some();
+        let mut step = None;
+        if let Some((id, owner)) = ui.data(|data| data.get_temp::<(Id, Option<Stamp>)>(key)) {
+            if focus && owner == self.stamp {
+                ui.memory_mut(|m| {
+                    m.request_focus(id);
+                    m.move_focus(egui::FocusDirection::None);
+                });
+            } else if ui.memory(|m| m.had_focus_last_frame(id)) {
+                if owner != self.stamp || ui.input(|i| !i.focused || i.key_pressed(Key::Escape)) {
+                    ui.memory_mut(|m| m.surrender_focus(id));
+                    ui.data_mut(|d| d.remove::<String>(id));
+                } else {
+                    step = ui.input_mut(direction);
+                    if step.is_some() {
+                        ui.memory_mut(|m| {
+                            m.surrender_focus(id);
+                            m.move_focus(egui::FocusDirection::None);
+                        });
+                    }
+                }
+            }
+        }
+        Number {
+            id: key,
+            step,
+            focus,
+        }
+    }
+
+    pub(in crate::devices_editor) fn after_number(
+        self,
+        ui: &Ui,
+        nav: Number,
+        response: &egui::Response,
+        changed: bool,
+        initial: impl FnOnce() -> String,
+    ) {
+        self.register(ui, nav.id, response.rect, 1);
+        ui.data_mut(|d| d.insert_temp(nav.id, (response.id, self.stamp)));
+        if nav.focus {
+            let text = ui
+                .data(|data| data.get_temp::<String>(response.id))
+                .unwrap_or_else(initial);
+            super::graph_entry::select_all(ui, response.id, &text);
+            response.request_focus();
+            response.scroll_to_me(None);
+        }
+        if let Some(step) = nav.step {
+            self.step(ui, nav.id, 0, step, changed);
+        }
+        if response.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+    }
+}

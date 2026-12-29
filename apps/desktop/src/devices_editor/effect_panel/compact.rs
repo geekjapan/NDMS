@@ -8,7 +8,10 @@ use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 use super::{
     Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
 };
-use crate::devices_editor::{Card, is_plugin, kind, parameters::cv_control};
+use crate::devices_editor::{
+    Card, is_plugin, kind,
+    parameters::{cv_control, focus::Scope},
+};
 use crate::{control_automation, mixer};
 
 type Draw = fn(&mut Ui, &mut Panel<'_>, &Controls);
@@ -143,6 +146,8 @@ impl Controls {
         let original = scale.display(panel.value(index));
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
         cell(ui, |ui| {
+            let scope = Scope::new(ui, panel.card.id, panel.stamp);
+            let nav = scope.before_number(ui, ui.id().with(("compact-number", index)));
             ui.push_id((index, panel.stamp.revision), |ui| {
                 if matches!(scale, Scale::ChamberDry) {
                     ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
@@ -182,9 +187,15 @@ impl Controls {
                         released,
                     );
                 }
+                let before = panel.commands.len();
                 if let Some(value) = commit {
                     panel.set(index, scale.raw(display(value)));
                 }
+                scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
+                    ui.style()
+                        .number_formatter
+                        .format(original, decimals..=decimals)
+                });
                 response
             })
             .inner
