@@ -207,6 +207,7 @@ pub(crate) struct DeviceEditor {
     compare: Compare,
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
     instrument_transfer: Option<transfer::InstrumentTransfer>,
+    transfers: transfer::Transfers,
     instrument_values: Option<InstrumentValues>,
     aurora: aurora::Editor,
     sampler: sampler::Editor,

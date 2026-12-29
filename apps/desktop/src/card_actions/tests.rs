@@ -952,8 +952,10 @@ mod capture {
     }
 }
 
+// Chamber::loadFile takes any channel count (Chamber.cpp:564-608 at ea4778c2). Three channels
+// become the first two, and more than four become the first four.
 #[test]
-fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
+fn chamber_three_channel_wav_loads_its_first_pair_and_a_short_one_keeps_the_previous_ir() {
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pulse.wav");
@@ -965,24 +967,22 @@ fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
     };
     load(&mut app);
     finish(&mut app, &ctx, false);
+    let mut samples = [0.0; 24];
+    samples[0] = 0.5;
+    std::fs::write(&source, float_wav(3, 48_000, &samples)).unwrap();
+    load(&mut app);
+    finish(&mut app, &ctx, false);
     let session = &app.workspace.as_ref().unwrap().session;
     let previous = session.document().manifest().clone();
     let stamp = session.stamp();
-    let mut wav = b"RIFF".to_vec();
-    wav.extend(132_u32.to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16_u32.to_le_bytes());
-    wav.extend(3_u16.to_le_bytes());
-    wav.extend(3_u16.to_le_bytes());
-    wav.extend(48_000_u32.to_le_bytes());
-    wav.extend((48_000_u32 * 12).to_le_bytes());
-    wav.extend(12_u16.to_le_bytes());
-    wav.extend(32_u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend(96_u32.to_le_bytes());
-    wav.extend(0.5_f32.to_le_bytes());
-    wav.resize(44 + 96, 0);
-    std::fs::write(&source, wav).unwrap();
+    let state = chamber_state(session.document());
+    assert_eq!(u32::from_le_bytes(state[28..32].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(state[32..36].try_into().unwrap()), 8);
+    let mut stored = [0.0; 16];
+    stored[0] = 0.5;
+    assert_eq!(stored_samples(&state), stored);
+
+    std::fs::write(&source, float_wav(3, 48_000, &samples[..21])).unwrap();
     load(&mut app);
     finish(&mut app, &ctx, true);
     assert!(
@@ -990,9 +990,62 @@ fn chamber_three_channel_wav_reports_the_format_and_keeps_the_previous_ir() {
             .as_ref()
             .unwrap()
             .message
-            .contains("mono, stereo, or four-channel")
+            .contains("shorter than eight frames")
     );
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &previous);
+}
+
+fn chamber_state(document: &ndms_project::ProjectDocument) -> Vec<u8> {
+    let row = &document.manifest()["tracks"][0]["devices"][0];
+    let path = document.resolve_bundle_file(row["state"].as_str().unwrap());
+    std::fs::read(path.unwrap()).unwrap()
+}
+
+fn stored_samples(state: &[u8]) -> Vec<f32> {
+    let words = state[36..].as_chunks::<4>().0;
+    words.iter().map(|word| f32::from_le_bytes(*word)).collect()
+}
+
+#[test]
+fn chamber_multichannel_import_survives_save_undo_redo_and_reopen() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    for (channels, kept) in [(3_u16, 2_u32), (5, 4), (6, 4)] {
+        let count = usize::from(channels);
+        // The last channel sounds first and loudest. It is not stored, but the response still
+        // starts eight frames before it.
+        let mut samples = vec![0.0; 400 * count];
+        samples[101 * count - 1] = 1.0;
+        for channel in 0..count - 1 {
+            samples[(200 + channel) * count + channel] = 0.25;
+        }
+        let expected = samples[92 * count..]
+            .chunks_exact(count)
+            .flat_map(|frame| &frame[..kept as usize])
+            .copied()
+            .collect::<Vec<_>>();
+        let source = dir.path().join("surround.wav");
+        std::fs::write(&source, float_wav(channels, 48_000, &samples)).unwrap();
+        let mut app = desk(&ctx, 20);
+        let request = target(&app, EffectRequest::LoadIr(Some(source)));
+        app.card_request(&ctx, request).unwrap();
+        finish(&mut app, &ctx, false);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let check = |document: &ndms_project::ProjectDocument| {
+            let state = chamber_state(document);
+            assert_eq!(u32::from_le_bytes(state[28..32].try_into().unwrap()), kept);
+            assert_eq!(stored_samples(&state), expected, "{channels} channels");
+        };
+        check(session.document());
+        let bundle = dir.path().join(format!("saved-{channels}.nota"));
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        check(&ndms_project::ProjectDocument::open(&bundle).unwrap());
+        session.undo(session.stamp()).unwrap();
+        assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+        assert!(!session.can_undo());
+        session.redo(session.stamp()).unwrap();
+        check(session.document());
+    }
 }

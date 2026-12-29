@@ -1311,14 +1311,11 @@ impl<'a> ChamberIr<'a> {
 
 pub(crate) fn source_chamber_ir(path: &Path) -> Result<Vec<u8>, NotaResult> {
     let file = std::fs::File::open(path).map_err(|_| INVALID)?;
-    if file.metadata().map_err(|_| INVALID)?.len() > MAX_DEVICE_STATE as u64 {
-        return Err(INVALID);
-    }
     let name = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .ok_or(INVALID)?;
-    // Match the largest decoded frame count of the previously accepted PCM16 mono WAVs.
+    // The decoder keeps 20 seconds of any file. The stored size is checked below.
     let input = ndms_import::decode_chamber_ir(file, MAX_DEVICE_STATE / 2, || false)
         .map_err(|_| INVALID)?;
     if input.metadata.format == ndms_import::InputFormat::Aiff {
@@ -1332,14 +1329,10 @@ pub(crate) fn source_chamber_ir(path: &Path) -> Result<Vec<u8>, NotaResult> {
             .zip(&right.frames)
             .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
             .collect::<Vec<_>>();
-        ndms_effects::encode_chamber_ir(name, &frames, audio.sample_rate, 4)
+        ndms_effects::encode_cut_chamber_ir(name, &frames, audio.sample_rate, 4)
     } else {
-        ndms_effects::encode_chamber_ir(
-            name,
-            &audio.frames,
-            audio.sample_rate,
-            input.metadata.channels,
-        )
+        let channels = input.metadata.channels.min(2);
+        ndms_effects::encode_cut_chamber_ir(name, &audio.frames, audio.sample_rate, channels)
     }
     .map_err(|_| INVALID)?;
     (bytes.len() <= MAX_DEVICE_STATE)
