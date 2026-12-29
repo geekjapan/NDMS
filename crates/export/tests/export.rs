@@ -120,6 +120,14 @@ fn chamber_switches_at_the_same_sample_in_serial_and_parallel_exports() {
         "target":2, "deviceIndex":0, "paramIndex":6,
         "points":[{"beat":0,"value":0},{"beat":0.125,"value":0},{"beat":0.125,"value":0.375}]
     }]);
+    let single = doc.with_manifest(manifest.clone()).unwrap();
+    manifest["tracks"][0]["automation"][0]["points"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            json!({"beat":0.2,"value":0.375}),
+            json!({"beat":0.2,"value":0}),
+        ]);
     let switched = doc.with_manifest(manifest).unwrap();
     let cancel = AtomicBool::new(false);
     let options = ExportOptions {
@@ -142,6 +150,16 @@ fn chamber_switches_at_the_same_sample_in_serial_and_parallel_exports() {
             .zip(&reference.frames)
             .position(|(a, b)| a != b),
         Some(3000 + 2048 + 1)
+    );
+    // The second edit arrives during the first morph. It must start when
+    // that morph ends, even inside a callback.
+    let once = Renderer::prepare(&single, RATE)
+        .unwrap()
+        .render(12_000, 512)
+        .unwrap();
+    assert_eq!(
+        samples.iter().zip(&once.frames).position(|(a, b)| a != b),
+        Some(3000 + 2048 + 1536 + 2048 + 1)
     );
     let parallel = root.path().join("parallel.wav");
     export_mix_with_renderer(
