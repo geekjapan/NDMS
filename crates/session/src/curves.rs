@@ -654,9 +654,20 @@ pub(crate) fn replace_automation(
     }
     validate_saved_points(items(previous))?;
     locate(items(previous).iter().map(|row| &row["beat"]), 0., true)?;
+    // The track mixer can interpolate from a point before beat zero. Other
+    // targets (including instrument parameters) require nonnegative beats.
+    let first_beat = match target {
+        AutomationTarget::Volume { .. } | AutomationTarget::Pan { .. } => -1e8,
+        _ => 0.,
+    };
     let mut sorted = Vec::with_capacity(points.len());
     for &AutomationBreakpoint { beat, value, curve } in points {
-        validate_number(beat, 0., 1e8, "automation beat is outside the timeline")?;
+        validate_number(
+            beat,
+            first_beat,
+            1e8,
+            "automation beat is outside the timeline",
+        )?;
         validate_point(
             Some(AutomationPoint { value, curve }),
             address.range.0,

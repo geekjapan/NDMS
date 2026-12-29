@@ -386,7 +386,7 @@ fn dense_automation_preserves_jump_order_extensions_and_audio_levels() {
             .collect::<Vec<_>>();
         points.extend([
             json!({"beat":0.125,"value":0,"curve":-0.5}),
-            json!({"beat":0,"value":0,"curve":0}),
+            json!({"beat":-1,"value":0,"curve":0}),
             json!({"beat":0.125,"value":1,"curve":0.75}),
         ]);
         let updated = write(&points);
@@ -400,6 +400,7 @@ fn dense_automation_preserves_jump_order_extensions_and_audio_levels() {
         };
         let edited = read();
         assert_eq!(edited.as_array().unwrap().len(), 303);
+        assert_eq!(edited[0]["beat"], -1.);
         assert_eq!(edited[1], json!({"beat":0.125,"value":0.0,"curve":-0.5}));
         assert_eq!(edited[2], json!({"beat":0.125,"value":1.0,"curve":0.75}));
         points.last_mut().unwrap()["value"] = json!(3);
