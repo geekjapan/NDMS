@@ -5,7 +5,7 @@ use ndms_realtime::GraphStamp;
 use ndms_recording::{MidiInput, RecordingSpan};
 use serde_json::{Value, json};
 
-use super::super::*;
+use super::super::{stepped::SteppedClock, *};
 
 struct Take {
     app: Desktop,
@@ -485,9 +485,11 @@ fn f2418_solo_during_automation_recording_stays_when_undo_drops_the_pass() {
     assert!(session(&app).can_redo());
 }
 
-/// A recording of the Master over a steady tone, timed by the silent output like a real device.
+/// A recording of the Master over a steady tone. The test moves the transport, so its result does
+/// not depend on how busy the machine is.
 struct LiveTake {
     app: Desktop,
+    clock: SteppedClock,
     ctx: Context,
     _folder: tempfile::TempDir,
 }
@@ -530,13 +532,13 @@ impl LiveTake {
         for action in actions(track) {
             app.dispatch(action, &ctx);
         }
-        let session = &app.workspace.as_ref().unwrap().session;
-        app.playback.connect_recording_test_clock(session);
+        let clock = SteppedClock::connect(&mut app);
         if playing {
             app.playback.play_recording_test_clock();
         }
         let mut take = Self {
             app,
+            clock,
             ctx,
             _folder: folder,
         };
@@ -558,11 +560,10 @@ impl LiveTake {
         take
     }
 
-    /// Run the parts of a window frame that drive audio until `ready`.
+    /// Run the parts of a window frame that drive audio, and one block of it, until `ready`.
     fn run(&mut self, waiting_for: &str, ready: impl Fn(&mut Desktop) -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        loop {
-            let app = &mut self.app;
+        let ctx = &self.ctx;
+        self.clock.run_until(&mut self.app, waiting_for, |app| {
             let activity = crate::playback::RecordingActivity {
                 transport: app.recording.holds_transport(),
                 strata: false,
@@ -570,22 +571,12 @@ impl LiveTake {
             let workspace = app.workspace.as_mut().unwrap();
             let tempo = &workspace.song.tempo;
             let session = &mut workspace.session;
-            app.playback
-                .tick(&self.ctx, session, tempo, 40., activity, |_| {});
-            app.recording_tick(&self.ctx);
+            (app.playback).tick(ctx, session, tempo, 40., activity, |_| {});
+            app.recording_tick(ctx);
             let session = &app.workspace.as_ref().unwrap().session;
             app.playback.apply_mix_previews(session, &[], None);
-            if ready(app) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "waiting for {waiting_for}: {:?} {:?}",
-                app.recording.message,
-                app.playback.error
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            ready(app)
+        });
     }
 
     fn elapsed(app: &Desktop) -> f64 {
