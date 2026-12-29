@@ -96,6 +96,8 @@ impl Quantity {
             (12, 9) | (18, 3) => Linear(-12., 12., "dB", 1),
             (12, 10) => Linear(-12., 24., "dB", 1),
             (18, 0) => Linear(-36., 0., "LUFS", 1),
+            (18, 1) => Choices(&["Momentary", "Short-term", "Integrated"]),
+            (18, 4) => Choices(&["Fast", "Slow"]),
             (18, 5) => Log(0.4, 10., "s", 1),
             (18, 6) => Linear(0., 24., "dB", 1),
             (18, 8) => Linear(-6., 0., "dBTP", 1),

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui};
 use ndms_session::{Command, Stamp};
 
-use super::{Panel, tabs};
+use super::{Panel, compact::Controls, tabs};
 use crate::devices_editor::parameters::graph_entry::{self, Edit, Field};
 use crate::mixer::parse_parameter_quantity;
 use crate::theme::{AMBER, DANGER, GRID, INK, MUTED, SUBTLE};
@@ -132,10 +132,43 @@ pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
         .filter(|scope| scope[20] > 0.0)
         .map(|_| panel.scope)
         .unwrap_or_default();
+    let controls = Controls::new(panel);
     match tabs(ui, &["Level", "Reduction", "Loudness"]) {
-        1 => ceiling_reduction(ui, panel, scope),
+        1 => {
+            ceiling_reduction(ui, panel, scope);
+            toggle(
+                ui,
+                panel,
+                &controls,
+                3,
+                "Auto release",
+                panel.value(3) > 0.5,
+            );
+        }
         2 => ceiling_loudness(ui, panel, scope),
-        _ => ceiling_level(ui, panel, scope),
+        _ => {
+            ceiling_level(ui, panel, scope);
+            controls.segments(ui, panel, 4, "Character", &["Clean", "Punch", "Glue"]);
+            ui.horizontal_wrapped(|ui| {
+                toggle(ui, panel, &controls, 7, "True Peak", panel.value(7) > 0.5);
+                toggle(ui, panel, &controls, 8, "Delta", panel.value(8) > 0.5);
+            });
+        }
+    }
+}
+
+fn toggle(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    controls: &Controls,
+    index: usize,
+    label: &str,
+    mut on: bool,
+) {
+    let response = ui.checkbox(&mut on, label);
+    controls.automation(ui, panel, index, &response, None);
+    if response.changed() {
+        panel.set(index, f64::from(on));
     }
 }
 
@@ -555,8 +588,10 @@ pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
         history.push(now, [scope[2], scope[11], target]);
         (tab == 0).then(|| history.clone())
     });
+    let controls = Controls::new(panel);
     if tab == 0 {
         level_loudness(ui, panel, history.as_ref(), now, target, reference);
+        controls.segments(ui, panel, 1, "Scale", &["Mom", "Short", "Integ"]);
         if bypassed {
             ui.label("Bypass");
         } else if !read || scope[18] < 0.5 {
@@ -579,9 +614,48 @@ pub(super) fn level(ui: &mut Ui, panel: &mut Panel<'_>) {
                 scope[12] - scope[13],
                 scope[19]
             ));
+            let peak = format!("TP {}", readout(scope, 5, "dBTP"));
+            if panel.value(7) >= 0.5 && scope[5] > -6.0 + panel.value(8) as f32 * 6.0 + 0.05 {
+                ui.colored_label(DANGER, peak);
+            } else {
+                ui.label(peak);
+            }
         }
     } else {
+        ui.label(
+            [
+                "Momentary · 400 ms",
+                "Short-term · 3 s",
+                "Integrated · gated",
+            ][(panel.value(1) * 2.).round() as usize],
+        );
         level_meters(ui, panel, if read { scope } else { &[] }, target);
+        controls.segments(ui, panel, 4, "Response", &["Fast", "Slow"]);
+        toggle(
+            ui,
+            panel,
+            &controls,
+            7,
+            "True-peak safe",
+            panel.value(7) >= 0.5,
+        );
+    }
+    if read && scope[18] >= 0.5 {
+        let reason = if scope[15] > 0.5 {
+            "Silence · holding"
+        } else if panel.value(7) >= 0.5 && scope[20] > 0.3 {
+            "Limited by true peak"
+        } else if panel.value(2) < 0.5 {
+            "Manual gain"
+        } else {
+            match scope[14].round() as i32 {
+                1 => "Limited by max gain",
+                2 => "Limited by max cut",
+                _ if panel.value(4) >= 0.5 => "Auto · slow",
+                _ => "Auto · fast",
+            }
+        };
+        ui.weak(reason);
     }
     correction(ui, panel, if read { scope } else { &[] }, bypassed);
 }

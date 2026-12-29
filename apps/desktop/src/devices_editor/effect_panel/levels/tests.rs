@@ -46,6 +46,80 @@ fn check_edit(song: &mut ProjectSession, edits: &[Command]) {
 }
 
 #[test]
+fn ceiling_modes_reach_the_processor_and_round_trip_individually() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(14);
+    for (label, index, value, text) in [
+        ("Punch", 4, 1.0, "Punch"),
+        ("Glue", 4, 2.0, "Glue"),
+        ("Clean", 4, 0.0, "Clean"),
+        ("True Peak", 7, 1.0, "dB TP"),
+        ("Delta", 8, 1.0, "DELTA"),
+        ("Auto release", 3, 1.0, "release auto"),
+    ] {
+        if index == 3 {
+            click(&ctx, &song, "Reduction");
+        }
+        let edits = press(&ctx, &song, label);
+        check_edit(&mut song, &edits);
+        let device = &song.document().manifest()["tracks"][0]["devices"][0];
+        assert_eq!(device["params"][index], value);
+        let effect = Effect::prepare(device, 48_000, 256).unwrap();
+        assert!(effect.device_text(0).unwrap().contains(text));
+    }
+}
+
+#[test]
+fn level_modes_control_the_measurement_and_latency_after_reopen() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(18);
+    for (label, index, value, text, latency) in [
+        ("Mom", 1, 0., "momentary 400 ms", 961),
+        ("Integ", 1, 1., "integrated (gated)", 961),
+        ("Short", 1, 0.5, "short-term 3 s", 961),
+        ("Fast", 4, 0., "auto (fast", 241),
+        ("Slow", 4, 1., "auto (slow", 961),
+        ("True-peak safe", 7, 0., "safe off", 0),
+    ] {
+        if label == "Fast" {
+            click(&ctx, &song, "Meters");
+        }
+        let edits = press(&ctx, &song, label);
+        check_edit(&mut song, &edits);
+        let reopened = panel_tests::reopen(&song);
+        let device = &reopened.document().manifest()["tracks"][0]["devices"][0];
+        assert_eq!(device["params"][index], value);
+        let effect = Effect::prepare(device, 48_000, 256).unwrap();
+        assert!(effect.device_text(0).unwrap().contains(text));
+        assert_eq!(effect.latency_frames(), latency);
+    }
+}
+
+#[test]
+fn level_reports_the_active_gain_constraint_in_native_priority_order() {
+    let ctx = editor::test_context();
+    let song = panel_tests::session(18);
+    let mut scope = render_observation(18);
+    for (i, (silent, hold, clamp, message)) in [
+        (1., 1., 1., "Silence · holding"),
+        (0., 1., 1., "Limited by true peak"),
+        (0., 0., 1., "Limited by max gain"),
+        (0., 0., 2., "Limited by max cut"),
+        (0., 0., 0., "Auto · slow"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        scope[15] = silent;
+        scope[20] = hold;
+        scope[14] = clamp;
+        let frame = narrow_frame(&ctx, &song, &scope, i as f64, level);
+        editor::text_position(&frame.shapes, message);
+        editor::text_position(&frame.shapes, &format!("TP {:.1} dBTP", scope[5]));
+    }
+}
+
+#[test]
 fn ceiling_standards_select_native_lufs_without_changing_the_limiter() {
     let ctx = editor::test_context();
     let mut song = panel_tests::session(14);
