@@ -1189,3 +1189,63 @@ fn f2014_level_graphs_use_native_ceiling_and_scaled_gain_units() {
     );
     type_graph(18, None, |r| r.center(), &[("-18 LUFS", 0, 0.5)]);
 }
+
+#[test]
+fn f2014_chamber_trims_edits_decay_and_shelves() {
+    type_graph(
+        20,
+        None,
+        |r| r.left_center() + egui::vec2(9., 0.),
+        &[("20%", 7, 0.2), ("75%", 8, 0.75)],
+    );
+    type_graph(
+        20,
+        Some("Algorithm"),
+        |r| r.left_center() + egui::vec2(60., -9.),
+        &[
+            (
+                "2 s",
+                22,
+                0.5 + (2.
+                    / (0.2
+                        * 100f64.powf(f64::from(
+                            ndms_effects::builtin_parameters(20).unwrap()[16].default,
+                        ))))
+                .log(16.),
+            ),
+            ("4 s", 16, 20f64.log(100.)),
+            ("8 s", 23, 0.75),
+            ("1k", 19, 2f64.log(36.)),
+        ],
+    );
+    type_graph(
+        20,
+        Some("EQ · Mod"),
+        |r| r.left_center() + egui::vec2(7., -8.),
+        &[
+            ("200 Hz", 32, 0.5),
+            ("+9 dB", 33, 0.75),
+            ("3 kHz", 35, 3f64.log(20.)),
+            ("-9 dB", 34, 0.25),
+        ],
+    );
+}
+
+#[test]
+fn f2014_prism_crossovers_and_ratios() {
+    type_graph(
+        21,
+        None,
+        |r| r.left_center() + egui::vec2(r.width() * 0.318, 0.),
+        &[("200 Hz", 3, 1. / 3.), ("2 kHz", 4, 2. / 3.)],
+    );
+    type_graph(
+        21,
+        Some("Band detail"),
+        |r| {
+            let graph = r.shrink(4.);
+            graph.min + graph.size() * egui::vec2(32. / 72., 40. / 72.)
+        },
+        &[("-55 dB", 32, 0.3125), ("↑ 2:1", 33, 0.25)],
+    );
+}

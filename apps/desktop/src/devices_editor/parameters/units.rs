@@ -28,6 +28,8 @@ pub(in crate::devices_editor) enum Quantity {
     Square(f64, &'static str),
     SignedHz,
     GateFloor,
+    AboveRatio,
+    BelowRatio,
     Choices(&'static [&'static str]),
     Sixteenths { wrap: bool },
 }
@@ -43,6 +45,17 @@ impl Quantity {
             (3, 16) => Log(20., 2000., "Hz", 0),
             (3, 17) => Log(200., 20000., "Hz", 0),
             (26, 2) => Log(2000., 20000., "Hz", 0),
+            (20, 7 | 8) => Linear(0., 100., "%", 1),
+            (20, 16) => Log(0.2, 20., "s", 2),
+            (20, 19) => Log(500., 18000., "Hz", 0),
+            (20, 32) => Log(20., 2000., "Hz", 0),
+            (20, 33 | 34) => Linear(-18., 18., "dB", 1),
+            (20, 35) => Log(1000., 20000., "Hz", 0),
+            (21, 3 | 4) => Log(20., 20000., "Hz", 0),
+            (21, 13 | 26 | 39) => Linear(-60., 0., "dB", 1),
+            (21, 14 | 27 | 40) => AboveRatio,
+            (21, 19 | 32 | 45) => Linear(-80., 0., "dB", 1),
+            (21, 20 | 33 | 46) => BelowRatio,
             (17, 0) => Linear(0., 30., "dB", 1),
             (19, 0) => Linear(-70., 0., "dB", 1),
             (19, 1) => Linear(0., 24., "dB", 1),
@@ -121,6 +134,15 @@ impl Quantity {
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
+            Self::AboveRatio if raw >= 0.999 => return "∞ : 1".into(),
+            Self::AboveRatio => return format!("{:.2} : 1", 1. / (1. - raw)),
+            Self::BelowRatio => {
+                return format!(
+                    "{}{:.2} : 1",
+                    if raw < 0.5 { "↑ " } else { "" },
+                    16f64.powf((raw - 0.5).abs())
+                );
+            }
             Self::GateFloor if raw <= 0.001 => return "−∞ dB".to_owned(),
             Self::GateFloor => (raw * 70. - 70., "dB", 1),
             Self::SignedHz => {
@@ -154,6 +176,23 @@ impl Quantity {
             | Self::Linear(_, _, u, _)
             | Self::Log(_, _, u, _)
             | Self::Square(_, u) => u,
+            Self::AboveRatio | Self::BelowRatio => {
+                let text = text.split_whitespace().collect::<String>();
+                if matches!(self, Self::AboveRatio) && matches!(text.as_str(), "∞:1" | "∞") {
+                    return Some(1.);
+                }
+                let up = text.starts_with('↑');
+                let ratio = parse_parameter_quantity(text.trim_start_matches('↑'), "ratio")?;
+                if ratio <= 0. {
+                    return None;
+                }
+                let raw = match self {
+                    Self::AboveRatio if up => return None,
+                    Self::AboveRatio => 1. - 1. / ratio,
+                    _ => 0.5 + if up { -ratio.log(16.) } else { ratio.log(16.) },
+                };
+                return Some(raw.clamp(0., 1.));
+            }
             Self::GateFloor => {
                 if matches!(
                     text.trim()
@@ -193,7 +232,9 @@ impl Quantity {
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::Choices(_) | Self::Sixteenths { .. } => unreachable!(),
+            Self::AboveRatio | Self::BelowRatio | Self::Choices(_) | Self::Sixteenths { .. } => {
+                unreachable!()
+            }
         };
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }

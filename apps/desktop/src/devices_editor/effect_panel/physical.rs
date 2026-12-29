@@ -37,6 +37,17 @@ impl Panel<'_> {
 
     fn quantity(&self, index: usize) -> Quantity {
         let kind = kind(self.card).unwrap();
+        if kind == 20 {
+            if matches!(index, 7 | 8)
+                && let Some(seconds) = self.scope.get(9).filter(|v| v.is_finite() && **v > 0.)
+            {
+                return Quantity::Linear(0., f64::from(*seconds), "s", 3);
+            }
+            if matches!(index, 22 | 23) {
+                let mid = 0.2 * 100_f64.powf(self.value(16));
+                return Quantity::Log(mid * 0.25, mid * 4., "s", 2);
+            }
+        }
         if kind == 14 {
             return if index == 0 {
                 Quantity::Native("dB", 1)

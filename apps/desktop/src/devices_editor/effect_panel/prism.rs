@@ -124,7 +124,7 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize) 
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| rect.contains(pos).then(|| hit(pos.x, cross)).flatten());
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         if let Some(index) = hit(g.start.x, cross) {
             hot = Some(index);
             if g.reset || g.at != g.start {
@@ -226,6 +226,12 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize) 
     } else {
         ui.label("No live spectrum");
     }
+    let edge = |i| egui::pos2(x(cross[i]), rect.center().y);
+    if count == 3 {
+        panel.graph_fields(ui, &plot, [(3, edge(0)), (4, edge(1))], hot);
+    } else if count == 2 {
+        panel.graph_fields(ui, &plot, [(3, edge(0))], hot);
+    }
 }
 
 struct Curve {
@@ -305,7 +311,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| plot.rect.contains(pos).then(|| hit(pos, &curve)).flatten());
-    if let Some(g) = plot.gesture
+    if let Some(g) = plot.drag(ui)
         && let Some(index) = hit(g.start, &curve)
     {
         hot = Some(index);
@@ -374,6 +380,18 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
             ui.label("Below off");
         }
     });
+    let [above, below] = [0, 1].map(|i| curve.handle(rect, i));
+    panel.graph_fields(
+        ui,
+        &plot,
+        [
+            (base, above),
+            (base + 1, above),
+            (base + 6, below),
+            (base + 7, below),
+        ],
+        hot.map(|i| i * 2),
+    );
 }
 
 fn time(ui: &mut Ui, panel: &Panel<'_>, band: usize) {
