@@ -45,6 +45,7 @@ enum Inspection {
 }
 
 struct Grant {
+    remembered: bool,
     inspection: Inspection,
     bundle: BundleScript,
     host: ScriptHost,
@@ -81,20 +82,29 @@ impl ProjectTrust {
         self.view = None;
     }
 
-    pub(super) fn approval(&self, bundle: &BundleScript) -> Option<ScriptHost> {
+    fn active_grant(&self, bundle: &BundleScript) -> Option<&Grant> {
         self.grants
             .iter()
             .find(|grant| grant.bundle == *bundle && grant.host.is_approved(bundle.fingerprint()))
-            .map(|grant| grant.host.clone())
     }
 
-    pub(super) fn grant(&mut self, bundle: BundleScript, host: ScriptHost, inspect: bool) {
+    pub(super) fn approval(&self, bundle: &BundleScript) -> Option<ScriptHost> {
+        Some(self.active_grant(bundle)?.host.clone())
+    }
+
+    pub(super) fn remembered(&self, bundle: &BundleScript) -> bool {
+        self.active_grant(bundle)
+            .is_some_and(|grant| grant.remembered)
+    }
+
+    pub(super) fn grant(&mut self, bundle: BundleScript, host: ScriptHost, remembered: bool) {
         self.grants.retain(|grant| !grant.bundle.same_item(&bundle));
         host.approve(bundle.fingerprint());
         self.grants.push(Grant {
             bundle,
             host,
-            inspection: if inspect {
+            remembered,
+            inspection: if remembered {
                 Inspection::Pending
             } else {
                 Inspection::None
@@ -103,16 +113,10 @@ impl ProjectTrust {
     }
 
     pub(super) fn inspection(&self, bundle: &BundleScript) -> Option<Arc<ScriptInspection>> {
-        self.grants
-            .iter()
-            .find_map(|grant| match &grant.inspection {
-                Inspection::Ready(inspection)
-                    if grant.bundle == *bundle && grant.host.is_approved(bundle.fingerprint()) =>
-                {
-                    Some(inspection.clone())
-                }
-                _ => None,
-            })
+        match &self.active_grant(bundle)?.inspection {
+            Inspection::Ready(inspection) => Some(inspection.clone()),
+            _ => None,
+        }
     }
 
     pub(super) fn local_tools(

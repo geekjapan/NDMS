@@ -1870,7 +1870,7 @@ impl ScriptPanel {
             let previous = self.remembered.previous(session, &review.bundle);
             self.source_editor = Some(review.show_source(ui, previous));
             if previous.is_some() {
-                if review.approval.is_some() && previous == Some(review.bundle.source()) {
+                if review.approval.is_some() && self.project_trust.remembered(&review.bundle) {
                     ui.label("Remembered on this PC");
                 } else if ui
                     .add_enabled(!busy, theme::quiet_button("Forget saved approval"))
