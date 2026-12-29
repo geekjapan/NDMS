@@ -937,12 +937,18 @@ impl ScriptPanel {
             return Err("Stop the current run or event watch before editing a script.".into());
         }
         match intent {
-            Intent::New | Intent::Edit(_) => {
+            Intent::New | Intent::NewPatch | Intent::Edit(_) => {
                 if self.draft.is_some() {
                     return Err("Finish editing before opening another script.".into());
                 }
                 let mut draft = match intent {
                     Intent::Edit(index) => Draft::open(session, index)?,
+                    Intent::NewPatch => {
+                        let mut draft = Draft::new();
+                        draft.asset.kind = ScriptAssetKind::ToolPatch;
+                        draft.asset.name = "Untitled patch".into();
+                        draft
+                    }
                     _ => Draft::new(),
                 };
                 if draft.original.is_some() && self.library.available() {

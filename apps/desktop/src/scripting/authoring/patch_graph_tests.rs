@@ -1064,3 +1064,58 @@ fn f2344_drag_wires_respects_types_and_one_step_undo() {
     assert!((moved - start - egui::vec2(20., 10.)).length() < 1.);
     assert_eq!(app.patch(), before);
 }
+
+#[test]
+fn f2310_picker_filters_library_and_project_names_without_changing_edit_targets() {
+    let mut app = Headless::new();
+    let root = tempfile::tempdir().unwrap();
+    app.panel = ScriptPanel::with_state_root(Some(root.path()));
+    for (name, enabled) in [("Unrelated", true), ("Alpha 例", false), ("Another", true)] {
+        app.click("New script or tool");
+        let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+        asset.name = name.into();
+        asset.source = format!("// {name}");
+        asset.enabled = enabled;
+        if !enabled {
+            app.click("Save to library");
+        }
+        app.click("Save to project");
+    }
+    let before = app.session.stamp();
+    app.click("Open script library");
+    app.type_into("Find scripts", "  ALpHa  ");
+    assert!(app.sees("Disabled"));
+    assert!(!app.sees("Unrelated"));
+    assert!(!app.sees("Another"));
+    app.click("Review Alpha 例");
+    assert_eq!(
+        app.panel.review.as_ref().unwrap().bundle.project_index(),
+        Some(1)
+    );
+    assert!(app.control("Approve these bytes").1.is_disabled());
+    app.click("Edit");
+    assert_eq!(
+        app.panel.draft.as_ref().unwrap().asset.source,
+        "// Alpha 例"
+    );
+    app.click("Cancel");
+    app.click("Review library tool");
+    assert!(
+        app.panel
+            .review
+            .as_ref()
+            .unwrap()
+            .bundle
+            .project_index()
+            .is_none()
+    );
+    assert!(app.control("Approve these bytes").1.is_disabled());
+    app.type_into("Find scripts", "nothing");
+    assert!(app.sees("No matching project scripts"));
+    assert!(app.sees("No matching library scripts"));
+    app.click("Clear search");
+    assert!(app.sees("Unrelated"));
+    app.click("New tool patch");
+    assert!(app.sees("Patch graph"));
+    assert_eq!(app.session.stamp(), before);
+}
