@@ -369,6 +369,11 @@ fn arp_transfer_script_can_enable_a_control_before_reporting_detachment() {
             .unwrap(),
     );
     let ids = [1, 2].map(|id| (id, session.track_id(id as usize - 1).unwrap()));
+    let routes = |session: &ndms_session::ProjectSession| {
+        let links = session.modulation_links();
+        links.filter(|link| link.cc).count()
+    };
+    assert_eq!(routes(&session), 1);
     let mut staging = transfer_project_snapshot(&session, &ids);
     let request = crate::wire::Request {
         mode: crate::wire::RunMode::Run,
@@ -408,6 +413,7 @@ fn arp_transfer_script_can_enable_a_control_before_reporting_detachment() {
         )
         .unwrap();
     let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(routes(&session), 0);
     assert_eq!(tracks[0]["devices"][0]["params"][24], 0.0);
     assert_eq!(tracks[1]["midiEffects"][0]["ccDestDevice"], -1);
 }
