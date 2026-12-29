@@ -529,3 +529,4 @@ fn looped_audio_refuses_control_drag_without_moving_the_grid() {
 }
 
 mod automation;
+mod hosted;

@@ -45,6 +45,14 @@ pub(crate) fn automation_notice(
 }
 
 impl Arrangement {
+    pub(crate) fn prepare_hosted_automation(
+        &mut self,
+        session: &ProjectSession,
+        playback: &crate::playback::Playback,
+    ) {
+        self.lanes.approved = playback.mcp_hosted_automation(session);
+    }
+
     pub(super) fn lock_envelopes(
         &self,
         ui: &mut Ui,

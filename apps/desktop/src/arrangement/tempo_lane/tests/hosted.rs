@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use ndms_mcp::ApprovedHostedAutomation;
+use ndms_session::{HostedEffect, PluginId};
+
+const PLUGIN: PluginId = PluginId::Vst2(0x4e444d53);
+
+struct Panel {
+    ui: Harness,
+    effects: Vec<ApprovedHostedAutomation>,
+}
+
+impl Panel {
+    fn new() -> Self {
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        let effect = json!({"builtinKind":-1,"pluginId":PLUGIN,"bypassed":false});
+        manifest["tracks"] = json!([{"name":"Channel","type":0,"devices":[effect.clone()]}]);
+        manifest["master"] = json!({"devices":[effect]});
+        let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+        ui.app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .arrangement
+            .set_automation_mode(true);
+        let device = ui
+            .session()
+            .device_id(ui.session().track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        let effects = [HostedEffect::Track(device), HostedEffect::Master(0)]
+            .into_iter()
+            .map(|target| {
+                ApprovedHostedAutomation::new(
+                    target,
+                    PLUGIN,
+                    "Test effect".into(),
+                    48000,
+                    true,
+                    vec![
+                        (11, "Gain".into()),
+                        (43, "Cutoff".into()),
+                        (77, "Cutoff".into()),
+                        (95, "Mix".into()),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        Self { ui, effects }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.ui.time += 0.01;
+        let mut commands = vec![];
+        let output = self.ui.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1040., 720.))),
+                events,
+                time: Some(self.ui.time),
+                ..Default::default()
+            },
+            |ctx| {
+                let ws = self.ui.app.workspace.as_mut().unwrap();
+                ws.arrangement.lanes.approved.clone_from(&self.effects);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    commands = ws
+                        .arrangement
+                        .show(
+                            ui,
+                            &ws.session,
+                            &ws.song,
+                            &ws.assets,
+                            (0., false),
+                            TrackMenu {
+                                language: Default::default(),
+                                recent: &[],
+                            },
+                            &CueOutput::Disabled,
+                        )
+                        .commands;
+                });
+            },
+        );
+        if !commands.is_empty() {
+            self.ui.app.dispatch(
+                Action::PanelCommands(self.ui.session().stamp(), commands),
+                &self.ui.ctx,
+            );
+        }
+        output
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.frame(vec![
+            Event::PointerMoved(at),
+            pointer(at, PointerButton::Primary, true, Modifiers::NONE),
+        ]);
+        self.frame(vec![pointer(
+            at,
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        )]);
+    }
+
+    fn find(&mut self, label: &str) -> Pos2 {
+        rect(&self.frame(vec![]), label).center()
+    }
+
+    fn select(&mut self, label: &str) {
+        let at = self.find(label);
+        self.click(at);
+    }
+
+    fn filter(&mut self, owner: &str, query: &str) -> FullOutput {
+        self.select(&format!("{owner} automation destination"));
+        let menu = self.find("Audio FX 1 · Test effect");
+        self.frame(vec![Event::PointerMoved(menu)]);
+        self.frame(vec![]);
+        self.select("Filter parameters");
+        self.frame(vec![Event::Text(query.into())]);
+        self.frame(vec![])
+    }
+}
+
+fn visible(frame: &FullOutput, label: &str) -> bool {
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+}
+
+#[test]
+fn filtering_and_switching_effects_uses_stable_ids_and_undo_restores_each_curve() {
+    let mut panel = Panel::new();
+    let before = panel.ui.session().document().manifest().clone();
+    let matches = panel.filter("Channel", "cUto");
+    assert!(visible(&matches, "Cutoff · 43"));
+    assert!(!visible(&matches, "Gain · 11"));
+    panel.select("Cutoff · 77");
+    let at = panel.find("Channel automation · Cutoff");
+    assert!(!panel.ui.session().can_undo());
+    panel.ui.time += 1.;
+    panel.click(at);
+    panel.click(at);
+    let edited = panel.ui.session().document().manifest().clone();
+    let lane = &edited["tracks"][0]["automation"][0];
+    assert_eq!(lane["pluginParamId"], "vst2-p77");
+    assert_eq!(lane["deviceIndex"], 0);
+    assert_eq!(lane["points"][0]["value"], 0.5);
+    let empty = panel.filter("Channel", "unmatched");
+    assert!(visible(&empty, "No matching parameters."));
+    panel.select("Cancel");
+    panel.find("Channel automation · Cutoff");
+    assert_eq!(panel.ui.session().document().manifest(), &edited);
+    panel.filter("Master", "gain");
+    panel.select("Gain · 11");
+    let at = panel.find("Master automation · Gain");
+    panel.ui.time += 1.;
+    panel.click(at);
+    panel.click(at);
+    let master = panel.ui.session().document().manifest().clone();
+    assert_eq!(
+        master["master"]["automation"][0]["pluginParamId"],
+        "vst2-p11"
+    );
+    assert_eq!(master["tracks"], edited["tracks"]);
+    panel.select("Channel automation destination");
+    panel.select("Pan");
+    panel.find("Channel automation · Pan");
+    assert_eq!(panel.ui.session().document().manifest(), &master);
+    for (action, state) in [
+        (Action::Undo, &edited),
+        (Action::Undo, &before),
+        (Action::Redo, &edited),
+        (Action::Redo, &master),
+    ] {
+        panel.ui.app.dispatch(action, &panel.ui.ctx);
+        assert_eq!(panel.ui.session().document().manifest(), state);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Hosted.nota");
+    ndms_storage::save_as(panel.ui.session().document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    for owner in ["tracks", "master"] {
+        assert_eq!(reopened.manifest()[owner], master[owner]);
+    }
+}
+
+impl Panel {
+    fn device(&self) -> ndms_session::DeviceId {
+        self.ui
+            .session()
+            .device_id(self.ui.session().track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap()
+    }
+
+    fn double_click(&mut self, at: Pos2) {
+        self.ui.time += 1.;
+        self.click(at);
+        self.click(at);
+    }
+
+    fn dispatch(&mut self, command: Command) {
+        self.ui.app.dispatch(
+            Action::PanelCommands(self.ui.session().stamp(), vec![command]),
+            &self.ui.ctx,
+        );
+    }
+}
+
+#[test]
+fn missing_or_ambiguous_approvals_never_offer_a_parameter() {
+    for case in [
+        "missing",
+        "other_plugin",
+        "bypassed",
+        "ambiguous",
+        "removed",
+    ] {
+        let mut panel = Panel::new();
+        let device = panel.device();
+        match case {
+            "missing" => panel.effects.clear(),
+            "other_plugin" => {
+                panel.effects[0] = ApprovedHostedAutomation::new(
+                    HostedEffect::Track(device),
+                    PluginId::Vst2(14),
+                    "Test effect".into(),
+                    48000,
+                    true,
+                    vec![(11, "Gain".into())],
+                )
+                .unwrap()
+            }
+            "bypassed" => panel.dispatch(Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }),
+            "ambiguous" => panel.effects.push(panel.effects[0].clone()),
+            "removed" => panel.dispatch(Command::RemoveDevice { device }),
+            _ => unreachable!(),
+        }
+        let before = panel.ui.session().stamp();
+        panel.select("Channel automation destination");
+        let frame = panel.frame(vec![]);
+        assert!(!visible(&frame, "Audio FX 1 · Test effect"), "{case}");
+        assert_eq!(panel.ui.session().stamp(), before);
+    }
+}
+
+#[test]
+fn a_changed_parameter_between_press_and_release_is_not_selected() {
+    let mut panel = Panel::new();
+    panel.filter("Channel", "gain");
+    let at = panel.find("Gain · 11");
+    panel.frame(vec![
+        Event::PointerMoved(at),
+        pointer(at, PointerButton::Primary, true, Modifiers::NONE),
+    ]);
+    panel.effects[0] = ApprovedHostedAutomation::new(
+        HostedEffect::Track(panel.device()),
+        PLUGIN,
+        "Test effect".into(),
+        48000,
+        true,
+        vec![(100, "Gain".into())],
+    )
+    .unwrap();
+    panel.frame(vec![pointer(
+        at,
+        PointerButton::Primary,
+        false,
+        Modifiers::NONE,
+    )]);
+    panel.find("Channel automation · Volume");
+    assert!(!panel.ui.session().can_undo());
+}
+
+#[test]
+fn losing_a_grant_during_drag_and_removing_a_selected_effect_cannot_write_volume() {
+    let mut panel = Panel::new();
+    let device = panel.device();
+    panel.filter("Channel", "Mix");
+    panel.select("Mix · 95");
+    let at = panel.find("Channel automation · Mix");
+    panel.double_click(at);
+    let edited = panel.ui.session().document().manifest().clone();
+    assert_eq!(
+        edited["tracks"][0]["automation"][0]["pluginParamId"],
+        "vst2-p95"
+    );
+    panel.ui.time += 1.;
+    let to = at + vec2(32., 12.);
+    panel.frame(vec![
+        Event::PointerMoved(at),
+        pointer(at, PointerButton::Primary, true, Modifiers::NONE),
+    ]);
+    panel.frame(vec![Event::PointerMoved(to)]);
+    let grants = std::mem::take(&mut panel.effects);
+    panel.frame(vec![pointer(
+        to,
+        PointerButton::Primary,
+        false,
+        Modifiers::NONE,
+    )]);
+    panel.find("Channel automation · Unavailable");
+    panel.double_click(to);
+    assert_eq!(panel.ui.session().document().manifest(), &edited);
+    panel.effects = grants;
+    panel.find("Channel automation · Mix");
+    panel.dispatch(Command::RemoveDevice { device });
+    let removed = panel.ui.session().stamp();
+    panel.double_click(to);
+    assert_eq!(panel.ui.session().stamp(), removed);
+    panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
+    panel.find("Channel automation · Mix");
+    assert_eq!(panel.ui.session().document().manifest(), &edited);
+}
+
+#[test]
+fn invalid_same_beat_effect_points_preserve_the_last_playable_curve() {
+    let mut panel = Panel::new();
+    panel.filter("Channel", "Gain");
+    panel.select("Gain · 11");
+    let at = panel.find("Channel automation · Gain");
+    panel.double_click(at);
+    let edited = panel.ui.session().document().manifest().clone();
+    assert_eq!(
+        edited["tracks"][0]["automation"][0]["points"][0]["value"],
+        0.5
+    );
+    panel.double_click(at + vec2(0., 15.));
+    assert_eq!(panel.ui.session().document().manifest(), &edited);
+}
