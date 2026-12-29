@@ -73,6 +73,7 @@ pub(crate) fn frozen_tracks(
 
 pub(super) enum RenderMode<'a> {
     Song(Option<&'a mut dyn WarpCacheProvider>),
+    Loading(Option<&'a ndms_instruments::MosaicLoader>),
     BoundedAudition,
 }
 
@@ -85,9 +86,10 @@ pub(super) fn renderer(
     streaming: StreamConfig<'_>,
     mode: RenderMode<'_>,
 ) -> Result<Renderer, RenderError> {
-    let (mut warp, bounded_audition) = match mode {
-        RenderMode::Song(warp) => (warp, false),
-        RenderMode::BoundedAudition => (None, true),
+    let (mut warp, bounded_audition, mosaic) = match mode {
+        RenderMode::Song(warp) => (warp, false, None),
+        RenderMode::Loading(mosaic) => (None, false, mosaic),
+        RenderMode::BoundedAudition => (None, true, None),
     };
     let sample_rate = sample_rate.into();
     if !(0.5..=f64::from(u32::MAX)).contains(&sample_rate) {
@@ -206,6 +208,8 @@ pub(super) fn renderer(
             )))]
             let rack_hosts = ndms_racks::RackHosts::default();
             let prepare_instrument = || {
+                let mut rack_hosts = rack_hosts;
+                rack_hosts.mosaic = mosaic.cloned();
                 TrackInstrument::prepare(
                     doc,
                     track,

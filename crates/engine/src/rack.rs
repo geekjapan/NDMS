@@ -75,6 +75,17 @@ impl TrackInstrument {
             .map(Self::Custom);
         }
 
+        if instrument["kind"] == 17
+            && let Some(loader) = &hosted.mosaic
+        {
+            return loader
+                .prepare_track(doc, track, track_index, rate)
+                .map(Self::Leaf)
+                .map_err(|source| RenderError::Instrument {
+                    location: location.into(),
+                    source,
+                });
+        }
         let kind = match instrument["kind"].as_i64() {
             Some(3) => RackKind::Instrument,
             Some(4) => RackKind::Drum,

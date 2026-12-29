@@ -550,9 +550,53 @@ impl Renderer {
         custom: &CustomPrograms,
         policy: StreamingPolicy,
     ) -> Result<Self, RenderError> {
-        let mut hosted = HostedInserts::bind(doc, f64::from(rate), inserts)?;
-        hosted.allow_unavailable_rack_children = true;
-        Self::prepare_hosted(doc, rate, hosted, custom, policy, [])
+        Self::prepare_with_mosaic_loading(doc, rate, inserts, custom, policy, None)
+    }
+
+    /// Build a live or validation graph on the host's preparation thread.
+    /// The renderer only becomes available once all its Mosaic jobs have finished.
+    pub fn prepare_with_mosaic_loading(
+        doc: &ProjectDocument,
+        rate: u32,
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        inserts: Vec<PreparedHostedInsert>,
+        custom: &CustomPrograms,
+        policy: StreamingPolicy,
+        loader: Option<&ndms_instruments::MosaicLoader>,
+    ) -> Result<Self, RenderError> {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        let hosted = {
+            let mut hosted = HostedInserts::bind(doc, f64::from(rate), inserts)?;
+            hosted.allow_unavailable_rack_children = true;
+            hosted
+        };
+        prepare::renderer(
+            doc,
+            rate,
+            BTreeMap::new(),
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            hosted,
+            #[cfg(not(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            )))]
+            (),
+            custom,
+            StreamConfig {
+                default: policy,
+                overrides: None,
+            },
+            prepare::RenderMode::Loading(loader),
+        )
     }
 
     /// Frozen tracks already contain their inserts. Supply live bindings only for the other tracks.
