@@ -4,11 +4,12 @@ use eframe::egui::{self, Event, Shape};
 use ndms_effects::{Effect, ProcessContext};
 use ndms_session::Command;
 
-use super::{MUTED, SOLO, fraction, observed_bands};
+use super::{fraction, observed_bands};
 use crate::devices_editor::{
     effect_panel::tests::{button, drag, frame, frame_with_live, plot, session},
     tests::{find_text_position, test_context, text_position},
 };
+use crate::theme::role;
 
 #[test]
 fn range_handles_commit_once_reset_and_ignore_stale_or_empty_gestures() {
@@ -125,13 +126,19 @@ fn synthetic_modulator_and_carrier_draw_live_bands_and_track_passthrough() {
     let out = readings[1].max(readings[2]);
     assert!(out > 0.);
     text_position(&wide.shapes, &format!("{:.1} dB", 20. * out.log10()));
-    let bars = output.shapes.iter().filter(|shape| {
-        matches!(&shape.shape, Shape::Rect(rect) if rect.fill == SOLO && rect.rect.height() > 1.0)
-    }).count();
+    // VocoderGraph.cs:123, :146
+    let bars = output
+        .shapes
+        .iter()
+        .filter(|shape| {
+            matches!(&shape.shape, Shape::Rect(rect) if rect.fill == role("VizInk")
+            && rect.rect.height() > 1.0)
+        })
+        .count();
     assert!(bars >= 2, "{bars} visible modulator bands");
     assert!(output.shapes.iter().any(|shape| {
         matches!(&shape.shape, Shape::Path(path) if path.points.len() == 16
-            && path.stroke.color == egui::epaint::ColorMode::Solid(MUTED)
+            && path.stroke.color == egui::epaint::ColorMode::Solid(role("TextTertiary"))
             && path.points.windows(2).any(|pair| (pair[0].y - pair[1].y).abs() > 1.0))
     }));
 
