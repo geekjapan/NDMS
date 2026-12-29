@@ -210,7 +210,7 @@ fn visit_track_paths(track: &mut Value, visit: &mut impl FnMut(AssetKind, &mut S
         if let Some(sampler) = instrument.get_mut("sampler") {
             field(sampler, "sample", AssetKind::Sample, visit);
         }
-        for table in ["voiceSamples", "mosaicSamples"] {
+        for table in ["voiceSamples", "mosaicSamples", "rackGrainSamples"] {
             for sample in array(instrument, table) {
                 field(sample, "sample", AssetKind::Sample, visit);
             }

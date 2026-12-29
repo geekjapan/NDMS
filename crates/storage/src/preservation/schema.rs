@@ -180,6 +180,17 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             "sample" => Leaf,
             _ => Opaque,
         },
+        "SamplerDto" | "RackGrainSample" if key == "ndmsPreparedSample" => Object("PreparedSample"),
+        "SamplerDto" | "RackGrainSample" if key == "ndmsGrainSource" => Object("GrainSource"),
+        "PreparedSample" => match key {
+            "sampleId" | "name" | "channels" | "frames" | "sampleRate" | "digest"
+            | "programLoop" => Leaf,
+            _ => Opaque,
+        },
+        "GrainSource" => match key {
+            "id" | "sampleId" => Leaf,
+            _ => Opaque,
+        },
         "RackGrainSample" => match key {
             "deviceIndex" | "chain" | "sample" | "rootNote" => Leaf,
             _ => Opaque,

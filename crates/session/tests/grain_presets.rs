@@ -52,6 +52,35 @@ fn session() -> ProjectSession {
 }
 
 #[test]
+fn saving_replaced_grain_presets_keeps_each_revision_playable() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = session();
+    let mut previous = None;
+    for (index, name) in ["grain/Bit Rain", "grain/Sub Grain"].iter().enumerate() {
+        apply(&mut session, name);
+        let expected = audition(&session);
+        let path = temp.path().join(format!("copy-{index}.nota"));
+        let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+        session.mark_saved_as(saved).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(audition(&reopened), expected);
+        if let Some(previous) = previous {
+            assert_ne!(expected, previous);
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(audition(&session), previous);
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(audition(&session), expected);
+        }
+        previous = Some(expected);
+    }
+    let track = session.track_id(0).unwrap();
+    session.delete_tracks(session.stamp(), &[track]).unwrap();
+    let deleted =
+        ndms_storage::save_as(session.document(), &temp.path().join("deleted.nota")).unwrap();
+    assert_eq!(deleted.manifest()["tracks"], json!([]));
+}
+
+#[test]
 fn bits_presets_install_the_same_pcm_and_recall_distinct_sounds_on_one_undo() {
     let mut session = session();
     let info = |s: &ProjectSession| {

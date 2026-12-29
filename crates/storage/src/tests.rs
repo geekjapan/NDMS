@@ -446,6 +446,32 @@ fn undo_of_a_recording_recognizes_midi_extensions_but_protects_other_fields() {
 }
 
 #[test]
+fn future_fields_in_sample_receipts_still_prevent_lossy_saves() {
+    for key in ["ndmsPreparedSample", "ndmsGrainSource"] {
+        let root = tempdir().unwrap();
+        let before = project(
+            &root.path().join("original.nota"),
+            json!({
+                "formatVersion":39,
+                "tracks":[{"type":1,"name":"Grain","instrument":{"kind":10,"sampler":{(key):{
+                    "sampleId":3,"futureField":{"keep":true}
+                }}}}]
+            }),
+        );
+        let mut edited = before.manifest().clone();
+        edited["tracks"][0]["instrument"]["sampler"][key] = json!({"sampleId":4});
+        let after = before.with_manifest(edited).unwrap();
+        let copy = root.path().join("copy.nota");
+        let result = save_as(&after, &copy);
+        assert!(
+            matches!(&result, Err(SaveError::Metadata(path)) if path.ends_with("/futureField")),
+            "{key}: {result:?}"
+        );
+        assert!(!copy.exists());
+    }
+}
+
+#[test]
 fn edits_that_lose_or_swap_nested_opaque_metadata_are_rejected() {
     let root = tempdir().unwrap();
     let source = project(

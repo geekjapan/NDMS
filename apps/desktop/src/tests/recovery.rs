@@ -1073,6 +1073,77 @@ fn p08_unsupported_instrument_opens_with_an_issue_and_without_playback()
 }
 
 #[test]
+fn crash_recovery_keeps_the_replaced_grain_preset_and_original_copy_separate() {
+    use ndms_session::preset::{GrainSource, PresetTarget, factory_catalog};
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let original = temp.path().join("Track.nota");
+    let ctx = desktop_context();
+    let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    app.perform(Transition::New, &ctx);
+    let apply = |app: &mut Desktop, id: &str, target| {
+        let preset = factory_catalog()
+            .iter()
+            .find(|preset| preset.id == id)
+            .unwrap();
+        app.dispatch(
+            Action::Commands(vec![Command::ApplyDevicePreset {
+                target,
+                patch: preset.patch(true).unwrap(),
+                tag: None,
+            }]),
+            &ctx,
+        );
+    };
+    let index = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"]
+        .as_array()
+        .unwrap()
+        .len();
+    apply(&mut app, "grain/Bit Rain", PresetTarget::NewTrack);
+    assert!(app.save_to(&ctx, &original, false));
+    let track = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .track_id(index)
+        .unwrap();
+    apply(
+        &mut app,
+        "grain/Sub Grain",
+        PresetTarget::InPlace { track, index: 0 },
+    );
+    assert!(app.dirty());
+    app.autosave_at = Some(Instant::now());
+    desktop_frame(&ctx, &mut app, Default::default());
+    drop(app);
+
+    let ctx = desktop_context();
+    let mut restarted = Desktop::initialize(&ctx, vec![], None, Some(state), Default::default());
+    desktop_frame(&ctx, &mut restarted, Default::default());
+    let snapshot = restarted.recovery_offer.as_ref().unwrap().bundle_path();
+    for (path, expected) in [
+        (original.as_path(), GrainSource::Bits),
+        (snapshot, GrainSource::Sub),
+    ] {
+        let document = ProjectDocument::open(path).unwrap();
+        let row = &document.manifest()["tracks"][index]["instrument"]["sampler"];
+        assert_eq!(GrainSource::from_sampler(row), Some(expected));
+        let sample = document
+            .resolve_sample(row["sample"].as_str().unwrap())
+            .unwrap();
+        assert!(sample.is_file());
+    }
+}
+
+#[test]
 fn p08_dismiss_snapshot_persists_after_restart_and_preserves_both_bundles()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;

@@ -106,6 +106,104 @@ fn table(session: &ProjectSession) -> &serde_json::Value {
 }
 
 #[test]
+fn rack_grain_adopts_the_first_saved_copy_and_subsequent_pad_edits() {
+    for outer in [None, Some(1)] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = ProjectSession::new(grain_rack(outer.is_some()));
+        for (index, edit) in [
+            load(0, GrainSource::Bits),
+            load(0, GrainSource::Sub),
+            RackEdit::MoveChain { chain: 0, index: 1 },
+            RackEdit::RemoveChain { chain: 1 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            apply(&mut session, outer, edit);
+            let expected = play(session.document());
+            let path = temp.path().join(format!("take-{index}.nota"));
+            let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+            session.mark_saved_as(saved).unwrap();
+            assert_eq!(session.document().root(), path);
+            assert_eq!(play(session.document()), expected);
+            let reopened = ProjectDocument::open(&path).unwrap();
+            assert_eq!(play(&reopened), expected);
+            session = ProjectSession::new(reopened);
+        }
+    }
+}
+
+#[test]
+fn missing_nested_grain_sample_can_be_relinked_and_saved_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = ProjectSession::new(grain_rack(true));
+    apply(&mut session, Some(1), load(0, GrainSource::Bits));
+    let expected = play(session.document());
+    let path = temp.path().join("before.nota");
+    let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    let source = path.join(table(&session)[0]["sample"].as_str().unwrap());
+    let moved = temp.path().join("moved.wav");
+    std::fs::rename(source, &moved).unwrap();
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let (preview, count) =
+        reopened.prepare_sample_relink()(std::fs::File::open(moved).unwrap()).unwrap();
+    assert_eq!(count, 1);
+    reopened.commit_preview(preview).unwrap();
+    assert_eq!(play(reopened.document()), expected);
+    let copy = temp.path().join("restored.nota");
+    let restored = ndms_storage::save_as(reopened.document(), &copy).unwrap();
+    reopened.mark_saved_as(restored).unwrap();
+    assert_eq!(play(&ProjectDocument::open(&copy).unwrap()), expected);
+}
+
+#[test]
+fn a_recorded_take_can_be_committed_with_an_unsaved_grain_pad() {
+    use ndms_media::Audio;
+    use ndms_project::PreparedAudio;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = ProjectSession::new(grain_rack(false));
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: ndms_session::TrackKind::Audio,
+                name: "Take".into(),
+            }],
+        )
+        .unwrap();
+    apply(&mut session, None, load(0, GrainSource::Bits));
+    let before = play(session.document());
+    let take = PreparedAudio::stage(
+        Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.125; 2]; 4800],
+        }),
+        1,
+    )
+    .unwrap();
+    let (recorded, _) = session
+        .document()
+        .with_prepared_audio_clip(1, take, 0.0)
+        .unwrap();
+    let mut manifest = recorded.manifest().clone();
+    manifest["tracks"][1]["audioClips"][0]["lengthFrames"] = json!(4800);
+    let recorded = recorded.with_manifest(manifest).unwrap();
+    let bundle = ndms_storage::save_as(&recorded, &temp.path().join("take.nota")).unwrap();
+    session
+        .commit_recorded_bundle(session.stamp(), bundle)
+        .unwrap();
+    let mixed = play(session.document());
+    assert_ne!(mixed, before);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(play(session.document()), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(play(session.document()), mixed);
+}
+
+#[test]
 fn rack_grain_load_is_atomic_reversible_and_bound_to_the_pad() {
     for outer in [None, Some(1)] {
         let mut session = ProjectSession::new(grain_rack(outer.is_some()));
