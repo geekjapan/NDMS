@@ -217,31 +217,26 @@ impl CustomPrograms {
                 }
             }
         }
-        let wanted = runtime.saved_state();
+        // Missing slots keep their saved fingerprints. Their empty sample views
+        // yield silence while the other slots and voices continue playing.
         for (i, sample) in entry.samples.iter().enumerate() {
-            if let Some(sample) = sample {
-                if entry.verified_samples {
-                    runtime.set_verified_sample_arc(
-                        i,
-                        sample.rate,
-                        sample.channels,
-                        sample.data.clone(),
-                        sample.fingerprint,
-                    )?;
-                } else {
-                    runtime.set_verified_sample(
-                        i,
-                        sample.rate,
-                        sample.channels,
-                        &sample.data,
-                        sample.fingerprint,
-                    )?;
-                }
-            } else if wanted
-                .sample_fingerprints()
-                .is_some_and(|slots| slots[i] != [0; 32])
-            {
-                return Err(CustomError::Invalid("unresolved sample slot"));
+            let Some(sample) = sample else { continue };
+            if entry.verified_samples {
+                runtime.set_verified_sample_arc(
+                    i,
+                    sample.rate,
+                    sample.channels,
+                    sample.data.clone(),
+                    sample.fingerprint,
+                )?;
+            } else {
+                runtime.set_verified_sample(
+                    i,
+                    sample.rate,
+                    sample.channels,
+                    &sample.data,
+                    sample.fingerprint,
+                )?;
             }
         }
 
