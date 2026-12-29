@@ -760,6 +760,11 @@ pub enum Command {
         clips: Vec<(TrackId, f64, ClipSnapshot)>,
         manual_tempo: Option<f64>,
     },
+    #[serde(skip)]
+    MoveClipBlock {
+        clips: Vec<(ClipId, TrackId, f64)>,
+        manual_tempo: Option<f64>,
+    },
     /// Create one empty track per source, in the order they first occur in the drag.
     #[serde(skip)]
     MoveClipsToNewTracks {

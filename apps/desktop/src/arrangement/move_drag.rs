@@ -142,18 +142,26 @@ impl Arrangement {
             return;
         }
         let offset = row as isize - outline.position(grabbed.track) as isize;
-        let edits = move_targets(song, outline, &scope, delta, offset, |row, start, end| {
-            let left = scale.x(start);
-            preview.push(DragPreview {
-                rect: clip_rect(
-                    left,
-                    scale.x(end).max(left + 1.),
-                    top + rows.top(row),
-                    rows.clip_height(row),
-                ),
-                audio: None,
-            });
-        });
+        let edits = move_targets(
+            song,
+            outline,
+            &scope,
+            delta,
+            offset,
+            session,
+            |row, start, end| {
+                let left = scale.x(start);
+                preview.push(DragPreview {
+                    rect: clip_rect(
+                        left,
+                        scale.x(end).max(left + 1.),
+                        top + rows.top(row),
+                        rows.clip_height(row),
+                    ),
+                    audio: None,
+                });
+            },
+        );
         if released {
             self.clipboard_error =
                 (scope.len() > 1 && edits.is_empty() && (offset != 0 || delta.abs() > 1e-9))

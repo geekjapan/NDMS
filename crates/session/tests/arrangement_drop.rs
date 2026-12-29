@@ -131,6 +131,99 @@ fn new_tracks_keep_the_chain_and_move_only_selected_content_in_one_edit() {
 }
 
 #[test]
+fn lone_offline_audio_can_move_without_decoding_when_nothing_needs_a_span() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":0, "audioClips":[
+        {"sample":"samples/offline-synthetic.wav","lengthFrames":24000,"startBeat":1}
+    ]}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let before = session.document().manifest().clone();
+    let command = session.arrangement_move(vec![(clip, track, 4.)]);
+    let stamp = session.apply(session.stamp(), &[command]).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["audioClips"][0]["startBeat"],
+        4.
+    );
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn block_move_reads_every_lane_before_landing_on_another_source() {
+    let (_temp, mut session) = fixture();
+    let track = session.track_id(1).unwrap();
+    let a = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let b = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+    let note = session.note_id(a, 0);
+    let before = session.document().manifest().clone();
+    let stamp = session
+        .apply(
+            session.stamp(),
+            &[Command::MoveClipBlock {
+                clips: vec![(a, track, 4.), (b, track, 7.)],
+                manual_tempo: None,
+            }],
+        )
+        .unwrap();
+    let after = session.document().manifest().clone();
+    let src = &after["tracks"][1];
+    assert_eq!(src["midiClips"].as_array().unwrap().len(), 3);
+    assert_eq!(src["midiClips"][0]["startBeat"], 4.);
+    assert_eq!(src["midiClips"][1]["startBeat"], 7.);
+    assert_eq!(src["midiClips"][2]["startBeat"], 9.);
+    assert_eq!(
+        src["automation"][0]["points"],
+        json!([
+            {"beat":3.5,"value":0.3}, {"beat":4.,"value":0.4,"curve":0.2}, {"beat":8.,"value":0.2}
+        ])
+    );
+    assert_eq!(session.note_id(a, 0), note);
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn automation_lock_keeps_points_on_the_timeline_for_moves_and_copies() {
+    let (_temp, session) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    manifest["transport"]["automationLock"] = json!(true);
+    let mut session =
+        ProjectSession::new(session.document().clone().with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let track = session.track_id(1).unwrap();
+    let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    for command in [
+        drop_command(&session, 4.),
+        Command::MoveClipBlock {
+            clips: vec![(clip, track, 6.)],
+            manual_tempo: None,
+        },
+        Command::DuplicateClipBlock {
+            clips: vec![(clip, track, 6.)],
+            linked: false,
+            manual_tempo: None,
+        },
+    ] {
+        let stamp = session.apply(session.stamp(), &[command]).unwrap();
+        let rows = &session.document().manifest()["tracks"];
+        for i in [1, 3] {
+            assert_eq!(rows[i]["automation"], before["tracks"][i]["automation"]);
+        }
+        if rows.as_array().unwrap().len() == 7 {
+            assert_eq!(rows[4]["automation"], json!([]));
+            assert_eq!(rows[5]["automation"], json!([]));
+        }
+        session.undo(stamp).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
 fn invalid_last_placement_preserves_all_rows_and_the_redo_stack() {
     let (_temp, mut session) = fixture();
     let before = session.document().manifest().clone();

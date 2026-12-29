@@ -11,11 +11,13 @@ use super::{ClipSnapshot, paste};
 use crate::edit::{Candidate, list, set_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, TrackIdentity};
 use crate::section_edit::{ArrangementClip, SessionMedia};
-use crate::{ClipId, ClipKind, DeviceId, ProjectSession, SessionError, TrackId, TrackKind};
+use crate::{
+    ClipId, ClipKind, Command, DeviceId, ProjectSession, SessionError, TrackId, TrackKind,
+};
 
 const EDGE: f64 = 1e-6;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct AutomationSlice {
     lanes: Vec<Value>,
     bindings: Option<AutomationBindings>,
@@ -223,6 +225,35 @@ pub(crate) enum BlockAction {
     Copy { linked: bool },
 }
 
+impl ProjectSession {
+    /// A lone clip with no automation or neighbours can move even when its media is offline.
+    pub fn arrangement_move(&self, clips: Vec<(ClipId, TrackId, f64)>) -> Command {
+        let tracks = &self.document().manifest()["tracks"];
+        if let &[(clip, track, start_beat)] = clips.as_slice()
+            && let Some(source) = self.current.ids.clip_position(clip)
+            && !source.session
+            && let Some(dest) = self.track_index(track)
+            && self.current.ids.0[dest]
+                .clips(source.kind)
+                .iter()
+                .all(|c| c.id == clip)
+            && rows(&tracks[source.track]["automation"], "automation").is_ok_and(<[_]>::is_empty)
+            && ensure_unfrozen(&tracks[source.track]).is_ok()
+            && ensure_unfrozen(&tracks[dest]).is_ok()
+        {
+            return Command::MoveClip {
+                clip,
+                track,
+                start_beat,
+            };
+        }
+        Command::MoveClipBlock {
+            clips,
+            manual_tempo: self.manual_tempo_bpm(),
+        }
+    }
+}
+
 pub(crate) fn place_block(
     edit: &mut Candidate<'_>,
     clips: &[(ClipId, TrackId, f64)],
@@ -234,7 +265,8 @@ pub(crate) fn place_block(
     let mut seen = BTreeSet::new();
     let mut sources = Vec::with_capacity(clips.len());
     let mut saved = Vec::with_capacity(clips.len());
-    for &(clip, track, _) in clips {
+    let locked = edit.manifest["transport"]["automationLock"] == true;
+    for &(clip, track, start) in clips {
         let pos = edit.clip_position(clip)?;
         if pos.session || !seen.insert(clip) {
             return Err(SessionError::InvalidEdit(
@@ -249,14 +281,19 @@ pub(crate) fn place_block(
         let span = media
             .arrangement_clip(edit.clip(pos), pos.kind, f64::INFINITY)?
             .ok_or(SessionError::InvalidEdit("missing source clip span"))?;
-        let automation = capture_automation(
-            &edit.manifest,
-            &edit.ids.0,
-            pos.track,
-            span.start,
-            span.end,
-            0.,
-        )?;
+        let automation =
+            if locked || (pos.track == destination && (start - span.start).abs() <= 1e-9) {
+                AutomationSlice::default()
+            } else {
+                capture_automation(
+                    &edit.manifest,
+                    &edit.ids.0,
+                    pos.track,
+                    span.start,
+                    span.end,
+                    0.,
+                )?
+            };
         let layout_matches = pos.track == destination
             || src["instrument"]["kind"] == dst["instrument"]["kind"]
                 && rows(&src["devices"], "devices")?

@@ -2898,6 +2898,7 @@ impl Arrangement {
                         &scope,
                         start_beat - clip.start,
                         0,
+                        session,
                         |_, _, _| {},
                     ));
                 }
@@ -3709,6 +3710,7 @@ fn move_targets(
     targets: &[ClipTarget<'_>],
     delta: f64,
     rows: isize,
+    session: &ProjectSession,
     mut preview: impl FnMut(usize, f64, f64),
 ) -> Vec<Command> {
     let delta = targets
@@ -3726,7 +3728,7 @@ fn move_targets(
     if !shift && delta.abs() <= 1e-9 {
         return Vec::new();
     }
-    targets
+    let clips = targets
         .iter()
         .map(|item| {
             let row = outline.position(item.track);
@@ -3741,13 +3743,10 @@ fn move_targets(
                 start_beat,
                 start_beat + (item.clip.end - item.clip.start),
             );
-            Command::MoveClip {
-                clip: item.id,
-                track: song.tracks[outline.rows[row]].id,
-                start_beat,
-            }
+            (item.id, song.tracks[outline.rows[row]].id, start_beat)
         })
-        .collect()
+        .collect();
+    vec![session.arrangement_move(clips)]
 }
 
 fn paint_session_recording(
@@ -4532,9 +4531,15 @@ mod tests {
         let scope = selection.selected_scope(&session, &song);
         let before = session.document().manifest().clone();
         let mut preview = Vec::new();
-        let moves = move_targets(&song, &outline, &scope, 1., 2, |row, start, end| {
-            preview.push((row, start, end))
-        });
+        let moves = move_targets(
+            &song,
+            &outline,
+            &scope,
+            1.,
+            2,
+            &session,
+            |row, start, end| preview.push((row, start, end)),
+        );
         assert_eq!(preview, [(4, 3., 5.), (3, 3., 5.)]);
         session.apply(session.stamp(), &moves).unwrap();
         assert!(array_of_clips(&session, 2).is_empty());
@@ -4550,7 +4555,7 @@ mod tests {
         selection.additional.push((scope[1].id, false));
         let both = selection.selected_scope(&session, &song);
         // The last explicitly selected clip would land outside the arrangement.
-        let moves = move_targets(&song, &outline, &both, 1., 2, |_, _, _| {});
+        let moves = move_targets(&song, &outline, &both, 1., 2, &session, |_, _, _| {});
         session.apply(session.stamp(), &moves).unwrap();
         for t in [2, 3] {
             assert_eq!(array_of_clips(&session, t)[0]["startBeat"], 3.0);
@@ -4560,7 +4565,7 @@ mod tests {
             before["tracks"][4]["midiClips"].as_array().unwrap()
         );
         session.undo(session.stamp()).unwrap();
-        let moves = move_targets(&song, &outline, &both, -4., 1, |_, _, _| {});
+        let moves = move_targets(&song, &outline, &both, -4., 1, &session, |_, _, _| {});
         session.apply(session.stamp(), &moves).unwrap();
         assert!(array_of_clips(&session, 2).is_empty());
         for t in [3, 4] {
@@ -4585,9 +4590,9 @@ mod tests {
         );
         assert_eq!(linked_targets(&session, &song, track, 0, true).len(), 1);
         let outline = Outline::new(&session, &song);
-        assert!(move_targets(&song, &outline, &scope, 0.0, -1, |_, _, _| {}).is_empty());
+        assert!(move_targets(&song, &outline, &scope, 0.0, -1, &session, |_, _, _| {}).is_empty());
         let before = session.document().manifest().clone();
-        let commands = move_targets(&song, &outline, &scope, 3.0, 0, |_, _, _| {});
+        let commands = move_targets(&song, &outline, &scope, 3.0, 0, &session, |_, _, _| {});
         session.apply(session.stamp(), &commands).unwrap();
         for row in [2, 3] {
             assert_eq!(array_of_clips(&session, row)[0]["startBeat"], 5.0);

@@ -584,6 +584,17 @@ impl<'a> Candidate<'a> {
                 start_beat,
                 clip,
             } => crate::clipboard::paste(self, *track, *start_beat, clip)?,
+            MoveClipBlock {
+                clips,
+                manual_tempo,
+            } => {
+                crate::clipboard::place_block(
+                    self,
+                    clips,
+                    crate::clipboard::BlockAction::Move,
+                    *manual_tempo,
+                )?;
+            }
             MoveClipsToNewTracks {
                 clips,
                 manual_tempo,

@@ -600,6 +600,68 @@ fn clip_press(ui: &mut Harness, pos: Pos2, modifiers: Modifiers) {
 }
 
 #[test]
+fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
+    let mut ui = Harness::new(48.);
+    let doc = ProjectDocument::new();
+    let mut data = doc.manifest().clone();
+    data["tracks"] = json!([
+        {"type":1,"name":"Source","instrument":{"kind":0},
+         "midiClips":[{"name":"Moving","startBeat":1,"lengthBeats":2}],
+         "automation":[
+             {"target":0,"points":[{"beat":1.5,"value":0.3,"curve":0.2},{"beat":5,"value":0.6}]},
+             {"target":2,"deviceIndex":-1,"paramIndex":1,"points":[{"beat":2,"value":0.5}]}]},
+        {"type":1,"name":"Destination","instrument":{"kind":1},
+         "midiClips":[{"name":"Bed","startBeat":0,"lengthBeats":8}],
+         "automation":[{"target":0,"points":[{"beat":1,"value":0.1},{"beat":5,"value":0.8}]}]}
+    ]);
+    ui.app.replace(doc.with_manifest(data).unwrap(), &ui.ctx);
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 48.;
+    let initial = ui.frame(vec![]);
+    let a = bounds(control(&initial, "Moving").1).center();
+    let b = a + vec2(3. * 48., ROW);
+    let before = ui.workspace().session.document().manifest().clone();
+    clip_press(&mut ui, a, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(b)]);
+    ui.frame(vec![pointer(b, false)]);
+    ui.frame(vec![]);
+    let workspace = ui.workspace();
+    let after = workspace.session.document().manifest().clone();
+    let src = &after["tracks"][0];
+    let dst = &after["tracks"][1];
+    assert_eq!(src["midiClips"], json!([]));
+    assert_eq!(
+        src["automation"][0]["points"],
+        json!([{"beat":5,"value":0.6}])
+    );
+    assert_eq!(src["automation"][1], before["tracks"][0]["automation"][1]);
+    assert_eq!(
+        dst["automation"][0]["points"],
+        json!([{"beat":1,"value":0.1},{"beat":4.5,"value":0.3,"curve":0.2}])
+    );
+    assert_eq!(dst["automation"].as_array().unwrap().len(), 1);
+    let mut spans: Vec<_> = workspace.song.tracks[1]
+        .clips
+        .iter()
+        .map(|clip| (clip.start, clip.end))
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(spans, [(0., 4.), (4., 6.), (6., 8.)]);
+    let selected = workspace
+        .arrangement
+        .selected_scope(&workspace.session, &workspace.song);
+    assert_eq!(selected[0].clip.title, "Moving");
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &after);
+}
+
+#[test]
 fn dragging_below_the_last_row_previews_then_moves_in_source_order() {
     let mut ui = Harness::new(48.);
     let initial = ui.frame(vec![]);
