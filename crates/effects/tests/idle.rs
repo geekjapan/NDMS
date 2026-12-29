@@ -49,8 +49,10 @@ fn silent_inserts_wait_through_their_own_delay_before_reporting_idle() {
         (4, 4 * RATE as usize),
         (6, 16_384 + 512),
         (7, 16_384),
+        (11, 16_384),
         (13, 16_384),
         (14, 16_384),
+        (15, 16_384),
         (16, 16_384),
         (17, 16_384 + 1024),
         (18, 16_384),
@@ -140,4 +142,56 @@ fn level_waits_for_momentary_loudness_to_decay() {
     assert!(!fx.is_idle());
     silence(&mut fx, 5 * RATE as usize);
     assert!(fx.is_idle());
+}
+
+#[test]
+fn beat_repeat_stays_awake_for_clock_hold_and_manual_trigger() {
+    let mut fx = effect(11);
+    for i in 0..256 {
+        fx.process(
+            &mut [[0.0; 2]; BLOCK],
+            ProcessContext {
+                start_frame: i * BLOCK as u64,
+                beat: i as f64 * BLOCK as f64 / 24_000.0,
+                playing: true,
+                ..STOPPED
+            },
+        );
+    }
+    assert!(!fx.is_idle());
+    silence(&mut fx, 16_385);
+    assert!(fx.is_idle());
+    fx.set_parameter(15, 1.0);
+    assert!(!fx.is_idle());
+    silence(&mut fx, 48_000);
+    assert!(!fx.is_idle());
+    fx.set_parameter(15, 0.0);
+    silence(&mut fx, 16_385);
+    assert!(fx.is_idle());
+    assert!(fx.device_action(1, 0, 0.0));
+    assert!(!fx.is_idle());
+    silence(&mut fx, BLOCK);
+    assert!(!fx.is_idle());
+}
+
+#[test]
+fn strata_waits_for_pending_commands_recording_and_silent_playback() {
+    let mut fx = effect(15);
+    fx.set_parameter(3, 0.0);
+    silence(&mut fx, 16_385);
+    assert!(fx.is_idle());
+    assert!(fx.device_action(0, 0, 0.0));
+    assert!(!fx.is_idle());
+    silence(&mut fx, 32_768);
+    assert!(fx.save_state().is_none());
+    assert!(!fx.is_idle());
+    assert!(fx.device_action(2, 0, 0.0));
+    silence(&mut fx, 32_768);
+    let take = fx.save_state().unwrap();
+    assert_eq!(fx.tail_frames(), u64::MAX);
+    assert!(!fx.is_idle());
+    assert!(fx.device_action(3, 0, 0.0));
+    silence(&mut fx, 16_385);
+    assert!(fx.is_idle());
+    assert_eq!(fx.save_state().unwrap(), take);
 }
