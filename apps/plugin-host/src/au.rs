@@ -959,7 +959,7 @@ impl crate::backend::PluginBackend for Unit {
     fn parameter_text(&mut self, id: u32) -> Result<String, PluginError> {
         self.display_parameter(id)
     }
-    fn take_last_touched(&self) -> Option<u32> {
+    fn take_last_touched(&mut self) -> Option<u32> {
         let id = self
             .gestures
             .as_ref()?
