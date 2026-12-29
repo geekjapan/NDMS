@@ -340,8 +340,9 @@ fn send_note(app: &mut Desktop, on: bool) {
 }
 
 #[test]
-fn f2228_studio_and_approved_playback_stops_finish_the_take_without_firing_its_rule() {
+fn f2228_only_a_recording_stop_fires_the_landing_rule_and_playback_stops_suppress_it() {
     for tool in [
+        "stop_session_record_slot",
         "stop_slot",
         "stop_all_session",
         "back_to_arrangement",
@@ -375,7 +376,8 @@ fn f2228_studio_and_approved_playback_stops_finish_the_take_without_firing_its_r
             app.recording.slot_indicator() == Some((armed, 0, false))
         });
         send_note(&mut app, true);
-        let params = if tool == "stop_slot" {
+        let land = tool == "stop_session_record_slot";
+        let params = if land || tool == "stop_slot" {
             json!({"trackId":armed})
         } else {
             json!({})
@@ -395,11 +397,12 @@ fn f2228_studio_and_approved_playback_stops_finish_the_take_without_firing_its_r
         until(&mut app, &ctx, |app| {
             !app.recording.holds_transport()
                 && (tool != "stop_slot" || active(app, other, 0))
+                && (!land || active(app, other, 1))
                 && app
                     .playback
                     .studio_ready(&app.workspace.as_ref().unwrap().session)
         });
-        assert!(!active(&app, other, 1), "{tool}");
+        assert_eq!(active(&app, other, 1), land, "{tool}");
         assert_eq!(active(&app, other, 0), tool == "stop_slot", "{tool}");
         let session = &mut app.workspace.as_mut().unwrap().session;
         assert_eq!(

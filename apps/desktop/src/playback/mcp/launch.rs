@@ -98,6 +98,19 @@ fn stopped_slot_starts_only_the_session_and_legato_switches_at_half_a_beat() {
             (1, 12000, Some(ndms_engine::SlotCapture::new(0.5, 0.5)))
         ]
     );
+    assert_eq!(
+        dispatch(
+            &mut control,
+            &mut audio,
+            &session,
+            SessionAction::BackToArrangement { track: None }
+        ),
+        SessionOutcome::ReturnedToArrangement
+    );
+    audio.process(&mut frames);
+    assert!(control.snapshot().playing);
+    assert!(!control.snapshot().session_slots_active);
+    assert!(frames[3000..].iter().flatten().any(|v| *v != 0.));
 }
 
 #[test]
