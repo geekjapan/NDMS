@@ -2059,7 +2059,7 @@ impl Desktop {
             return;
         };
         let selected = match plan.target {
-            Target::Track { track, scene, .. } => {
+            Target::Track { track, scene, .. } if track != TrackId::MASTER => {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
@@ -2075,7 +2075,10 @@ impl Desktop {
                     (track, 0)
                 })
             }
-            Target::Master | Target::Rack { .. } | Target::RhythmVoice { .. } => {
+            Target::Master
+            | Target::Track { .. }
+            | Target::Rack { .. }
+            | Target::RhythmVoice { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
@@ -2094,6 +2097,22 @@ impl Desktop {
         ctx.request_repaint();
     }
 
+    /// Give the Custom instruments that the user adds the bundled program, and approve them
+    /// with the edit that follows.
+    fn fill_custom_starters<'a>(
+        &mut self,
+        commands: &'a [Command],
+    ) -> std::borrow::Cow<'a, [Command]> {
+        let (commands, tracks) = custom_devices::starter::fill(commands);
+        if !tracks.is_empty()
+            && let Some(workspace) = &self.workspace
+        {
+            self.playback
+                .expect_custom_starters(&workspace.session, tracks);
+        }
+        commands
+    }
+
     fn edit_device_commands(
         &mut self,
         ctx: &Context,
@@ -2101,6 +2120,7 @@ impl Desktop {
         commands: &[Command],
         manual: bool,
     ) -> bool {
+        let commands = &*self.fill_custom_starters(commands);
         let insertion = commands.iter().find_map(hosted_insertion);
         let destination = match commands {
             [
@@ -2148,6 +2168,7 @@ impl Desktop {
             }
             result
         });
+        self.playback.forget_expected_custom_starters();
         if accepted
             && manual
             && let Some(workspace) = &self.workspace
@@ -3266,6 +3287,29 @@ impl Desktop {
             self.begin_custom_sample(ctx, stamp, device.id, slot, source)?;
             return Ok(None);
         }
+        if let Action::ClearSample {
+            stamp,
+            device,
+            slot,
+        } = action
+        {
+            let clear = ndms_session::Command::SetCustomDeviceSample {
+                device: device.id,
+                slot,
+                wav: None,
+            };
+            let preview = session
+                .preview(stamp, std::slice::from_ref(&clear))
+                .map_err(|error| error.to_string())?;
+            self.playback.cover_own_custom_edit(
+                session,
+                device.id,
+                preview.document(),
+                custom_devices::OwnEdit::Samples,
+            );
+            self.dispatch(crate::Action::Commands(vec![clear]), ctx);
+            return Ok(None);
+        }
         if let Action::Export {
             stamp,
             device,
@@ -3291,6 +3335,7 @@ impl Desktop {
         } = action
         {
             let used = matches!(intent, Card::UseSaved);
+            let renames = matches!(intent, Card::SaveAs(_));
             let preview = self.browser.saved_devices.apply_card(
                 session,
                 stamp,
@@ -3301,6 +3346,14 @@ impl Desktop {
             )?;
             let library = self.browser.saved_devices.card(&review)?;
             if let Some(preview) = preview {
+                if renames {
+                    self.playback.cover_own_custom_edit(
+                        session,
+                        device.id,
+                        preview.document(),
+                        custom_devices::OwnEdit::Rename,
+                    );
+                }
                 let mut accepted = false;
                 self.edit(ctx, |session| {
                     let result = session.commit_preview(preview);

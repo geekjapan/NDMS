@@ -1177,6 +1177,11 @@ pub enum Command {
         kind: i32,
         preset: Option<(crate::preset::PresetPatch, (String, String))>,
     },
+    /// Put the effect that was just appended to the Master at this position.
+    #[serde(skip)]
+    PlaceMasterEffect {
+        index: usize,
+    },
     MoveDevice {
         device: DeviceId,
         index: usize,

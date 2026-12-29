@@ -1107,6 +1107,12 @@ impl BrowserState {
         }
     }
 
+    /// Audio Effects with the keyboard in its search, as Nota's `BrowserView.FocusEffectSearch`.
+    pub(crate) fn focus_effect_search(&mut self) {
+        self.select_tab(Tab::AudioEffects);
+        self.devices.focus_search = true;
+    }
+
     fn select_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tool_bounds = None;

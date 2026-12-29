@@ -6,7 +6,7 @@ use ndms_plugins::{PluginError, PluginId, PluginState};
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
-use crate::device;
+use crate::device::{self, Location};
 use crate::edit::{Candidate, list, object};
 use crate::{DeviceId, DeviceKind, HostedEffect, SessionError, TrackId, identity::Identities};
 
@@ -294,24 +294,28 @@ pub(crate) fn apply_preset(
     if !crate::preset::valid_preset_name(name) {
         return Err(SessionError::InvalidEdit("invalid plug-in preset name"));
     }
-    let kind = if index.is_some() {
-        DeviceKind::Audio
-    } else {
-        DeviceKind::Instrument
-    };
-    let track = edit.track_index(track)?;
-    let device = *edit.ids.0[track]
-        .devices(kind)
-        .get(index.unwrap_or_default())
-        .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
-    let pos = device::position(edit, device)?;
+    let device = match index {
+        Some(index) if track == TrackId::MASTER => edit.ids.master_audio_device_id(index),
+        index => {
+            let kind = if index.is_some() {
+                DeviceKind::Audio
+            } else {
+                DeviceKind::Instrument
+            };
+            let track = edit.track_index(track)?;
+            let devices = edit.ids.0[track].devices(kind);
+            devices.get(index.unwrap_or_default()).copied()
+        }
+    }
+    .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
+    let location = Location::resolve(&edit.ids, device)?;
     if existing.is_some_and(|expected| expected != device)
-        || id(device::get(edit, pos))? != Some(plugin)
+        || id(location.node(&edit.manifest))? != Some(plugin)
     {
         return Err(SessionError::InvalidEdit("plug-in preset target changed"));
     }
     set_state(edit, device, None, bytes)?;
-    device::get_mut(edit, pos)?["preset"] = json!(crate::preset::PresetTag::new(
+    location.get_mut(edit)?["preset"] = json!(crate::preset::PresetTag::new(
         String::new(),
         name.into(),
         Vec::new()

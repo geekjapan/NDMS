@@ -933,6 +933,7 @@ mod tests {
                     review: None,
                     inspected: false,
                     telemetry: None,
+                    needs_approval: false,
                     remembered: false,
                     library: Default::default(),
                     save_name: None,

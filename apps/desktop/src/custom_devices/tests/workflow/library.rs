@@ -8,6 +8,7 @@ use ndms_session::{Command, ProjectSession, TrackKind};
 
 use crate::custom_devices::{
     Review,
+    bundle::PACKAGE_SAMPLE_BYTES,
     export::Destination,
     library::{Card, Library},
 };
@@ -117,6 +118,51 @@ fn f2402_card_saves_renames_uses_saved_version_and_preserves_undo() {
     assert!(destination.device_id(track, DeviceKind::Audio, 0).is_none());
     editor.app.dispatch(crate::Action::Undo, &editor.ctx);
     assert_eq!(project_source(&editor), SECOND);
+}
+
+/// CustomDeviceService.Library.cs:69-88: the new name keeps the permission of the text
+/// it came from, and text that was not allowed still waits.
+#[test]
+fn f2402_save_as_keeps_the_sound_of_an_approved_device_only() {
+    let audio = DeviceKind::Audio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Source.nota");
+    super::super::project_with_effect(&path, FIRST);
+    for approve in [true, false] {
+        let shelf = root.join(format!("library-{approve}"));
+        fs::create_dir(&shelf).unwrap();
+        let mut editor = Editor::open(&path);
+        editor
+            .app
+            .browser
+            .saved_devices
+            .configure(Some(&shelf))
+            .unwrap();
+        editor.click("Custom Audio Effect");
+        editor.click("Inspect saved source");
+        if approve {
+            editor.click("Approve this version");
+            editor.frame(vec![]);
+        }
+        editor.click("Save as…");
+        editor.replace_text("Renamed");
+        editor.click("Save copy");
+        editor.frame(vec![]);
+        let source = Review::read(editor.session(), device(editor.session(), audio))
+            .unwrap()
+            .source
+            .clone();
+        assert!(source.contains("Renamed"));
+        assert_eq!(editor.approved(audio, 0), approve);
+        // The same text from anywhere else needs its own approval.
+        let reopened = root.join(format!("Reopened-{approve}.nota"));
+        assert!(editor.app.save_to(&editor.ctx, &reopened, false));
+        assert!(!Editor::open(&reopened).approved(audio, 0));
+        // The saved copy goes back to the text that was approved here.
+        editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+        assert_eq!(editor.approved(audio, 0), approve);
+    }
 }
 
 #[test]
@@ -242,7 +288,7 @@ fn f2392_ten_minute_sample_roundtrips_through_saved_device_library() {
 #[test]
 #[ignore = "writes and verifies two 128 MiB PCM payloads at 96 kHz"]
 fn f2392_exact_pcm_limit_is_not_charged_for_the_wav_header() {
-    roundtrip_large_sample(96_000, ndms_custom::MAX_SAMPLE_PCM_BYTES as u32, Card::Save);
+    roundtrip_large_sample(96_000, PACKAGE_SAMPLE_BYTES as u32, Card::Save);
 }
 
 fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
@@ -359,35 +405,21 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
     receiver.undo(receiver.stamp()).unwrap();
     assert!(receiver.track_id(0).is_none());
 
-    if pcm_bytes as usize == ndms_custom::MAX_SAMPLE_PCM_BYTES {
-        assert!(
-            session
-                .command_snapshot()
-                .preview_custom_sample(instrument.id, 1, &mono_wav())
-                .is_err()
-        );
-    } else {
+    // A short edit coexists with the large WAV. The slots have no common limit.
+    let edit = Command::SetCustomDeviceSample {
+        device: instrument.id,
+        slot: 1,
+        wav: Some(mono_wav()),
+    };
+    session.apply_manual(session.stamp(), &[edit]).unwrap();
+    let changed = Review::read(&session, instrument).unwrap();
+    if pcm_bytes as usize == PACKAGE_SAMPLE_BYTES {
+        // A device file has one.
         let stamp = session.stamp();
-        assert!(
-            session
-                .apply_manual(
-                    stamp,
-                    &[Command::SetCustomDeviceSample {
-                        device: instrument.id,
-                        slot: 1,
-                        wav: Some(mono_wav()),
-                    }]
-                )
-                .is_err()
-        );
-        assert_eq!(stamp, session.stamp());
-        // A short local edit coexists with the large WAV. Use Saved restores both slots at once.
-        let preview = session
-            .command_snapshot()
-            .preview_custom_sample(instrument.id, 1, &mono_wav())
-            .unwrap();
-        session.commit_preview(preview).unwrap();
-        let changed = Review::read(&session, instrument).unwrap();
+        let saved = reopened.apply_card(&session, stamp, instrument, &changed, None, Card::Save);
+        assert!(saved.err().unwrap().contains("128 MiB"));
+    } else {
+        // Use Saved restores both slots at once.
         let stamp = session.stamp();
         let preview = reopened
             .apply_card(
@@ -1303,12 +1335,17 @@ fn f2402_save_as_keeps_approvals_separate_across_undo_redo_and_reopen() {
     editor.replace_text("Copy");
     editor.click("Save copy");
     editor.frame(vec![]);
-    assert!(!editor.approved(audio, 0));
+    // Nota allows the renamed text when the old text was allowed
+    // (CustomDeviceService.Library.cs:69-88).
+    assert!(editor.approved(audio, 0));
     assert!(!editor.app.playback.save_custom_approvals(&mut storage));
     editor.app.dispatch(crate::Action::Undo, &editor.ctx);
     assert!(editor.approved(audio, 0));
     editor.app.dispatch(crate::Action::Redo, &editor.ctx);
-    assert!(!editor.approved(audio, 0));
+    assert!(editor.approved(audio, 0));
+    let unremembered = root.join("Unremembered.nota");
+    assert!(editor.app.save_to(&editor.ctx, &unremembered, false));
+    assert!(!Editor::open_with_storage(&unremembered, Some(&storage)).approved(audio, 0));
     editor.frame(vec![]);
     editor.click("Approve and remember on this computer");
     editor.frame(vec![]);

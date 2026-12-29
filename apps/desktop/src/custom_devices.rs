@@ -14,13 +14,14 @@ mod remembered;
 mod replacement;
 mod review_targets;
 mod source_share;
+pub(crate) mod starter;
 pub(crate) use replacement::{ApprovedReplacement, ReplacementReview, source_edit};
 pub(crate) use review_targets::{
     RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget, rack_controls,
 };
 pub(crate) use source_share::ReviewedAudioSource;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -92,6 +93,11 @@ pub(crate) enum Action {
         device: Device,
         slot: u8,
         source: crate::browser::AudioDrop,
+    },
+    ClearSample {
+        stamp: Stamp,
+        device: Device,
+        slot: u8,
     },
     Export {
         stamp: Stamp,
@@ -169,7 +175,7 @@ pub(crate) struct Review {
     pub(crate) samples: [[u8; 32]; 8],
     pub(crate) sample_labels: Vec<String>,
     pub(crate) sample_pcm_bytes: Option<usize>,
-    missing_samples: [bool; 8],
+    sample_files: [bundle::SampleInfo; 8],
     generation: u64,
     rack_layout: u64,
     master_chain: Option<ProgramDigest>,
@@ -186,9 +192,21 @@ struct BundleIdentity {
     samples: Option<[[u8; 32]; 8]>,
 }
 
+/// An edit that the user makes on an approved device in this app.
+#[derive(Clone, Copy)]
+pub(crate) enum OwnEdit {
+    Samples,
+    Rename,
+}
+
 struct Consent {
     instance: u64,
     key: Key,
+    /// The versions of this device that the approval covers: the reviewed one and those
+    /// that an [`OwnEdit`] made from it. Undo and redo move between them.
+    covered: BTreeSet<Key>,
+    /// The revision at which an own edit may bring back a sample that was silent.
+    reloads: Option<Stamp>,
     review: Arc<Review>,
     program: Program,
     token: Option<Approval>,
@@ -210,6 +228,62 @@ impl Drop for Consent {
 }
 
 impl Consent {
+    fn build(
+        document: &ProjectDocument,
+        stamp: Stamp,
+        instance: u64,
+        review: Arc<Review>,
+        key: Key,
+        loaded: &[Option<CustomSample>],
+    ) -> Result<Self, String> {
+        let samples = bundle::samples(document, &review, loaded)?;
+        let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
+        let program =
+            Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
+        let mut consent = Self {
+            instance,
+            key,
+            covered: BTreeSet::from([key]),
+            reloads: None,
+            review,
+            program,
+            token: Some(token),
+            outgoing_tail: None,
+            samples,
+            source_lease: Arc::new(()),
+            source_stamp: stamp,
+            deferred_live_audio: false,
+            telemetry: Arc::default(),
+        };
+        let silent = consent.silent_samples().fold(0, |slots, i| slots | 1 << i);
+        consent.telemetry = Arc::new(CustomTelemetry::with_silent_samples(silent));
+        Ok(consent)
+    }
+
+    /// Leave what [`Approvals::refresh`] needs to approve another covered version.
+    fn lapse(&mut self) -> (Target, BTreeSet<Key>, [Option<CustomSample>; 8]) {
+        let covered = std::mem::take(&mut self.covered);
+        (
+            self.review.target,
+            covered,
+            std::mem::take(&mut self.samples),
+        )
+    }
+
+    fn silent_samples(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.samples.len())
+            .filter(|&i| self.review.samples[i] != [0; 32] && self.samples[i].is_none())
+    }
+
+    /// A grant retains its verified PCM if a file disappears. A slot that is silent needs
+    /// verification and loading once its file returns, although its fingerprint is the same.
+    fn needs_sample_reload(&self, now: impl Fn(usize) -> bundle::SampleInfo) -> bool {
+        self.silent_samples().any(|i| {
+            let now = now(i);
+            matches!(now, bundle::SampleInfo::Audio { .. }) && now != self.review.sample_files[i]
+        })
+    }
+
     fn revoke_tail(&mut self) {
         if let Some(token) = self.outgoing_tail.take() {
             token.revoke();
@@ -228,9 +302,10 @@ pub(crate) struct Reviews<'a> {
 pub(crate) struct Approvals {
     active: BTreeMap<GrantKey, Consent>,
     next_instance: u64,
-    // Old render graphs may retain samples after the corresponding grant is revoked.
-    resident_samples: Vec<std::sync::Weak<[f32]>>,
     remembered: Remembered,
+    /// Instruments that the user added here with the bundled program. See [`starter`].
+    starters: BTreeSet<(u64, DeviceId)>,
+    expected_starters: Option<(Stamp, Vec<TrackId>)>,
     review_targets: Option<(Stamp, Vec<ReviewTarget>)>,
 }
 
@@ -290,12 +365,8 @@ pub(crate) fn kind(stage: DeviceKind, value: &Value) -> Option<Kind> {
 impl Approvals {
     pub(crate) fn clear(&mut self) {
         self.active.clear();
-        self.release_unused_samples();
-    }
-
-    pub(crate) fn release_unused_samples(&mut self) {
-        // Weak slice handles keep the PCM allocation alive after the last graph has gone.
-        self.resident_samples.retain(|data| data.strong_count() > 0);
+        self.starters.clear();
+        self.expected_starters = None;
     }
 
     pub(crate) fn load(&mut self, storage: Option<&dyn eframe::Storage>) {
@@ -386,7 +457,15 @@ impl Approvals {
                             if let Ok(key) = review.key()
                                 && self.remembered.keys.contains(&key)
                             {
-                                let _ = self.activate(session, review, key);
+                                // A damaged sample needs the user again after a restart.
+                                if self.activate(session, review, key, &[]).is_ok()
+                                    && self.active[&GrantKey::Track(id)].silent_samples().any(|i| {
+                                        let review = &self.active[&GrantKey::Track(id)].review;
+                                        review.sample_files[i] != bundle::SampleInfo::Missing
+                                    })
+                                {
+                                    self.active.remove(&GrantKey::Track(id));
+                                }
                             }
                         }
                     }
@@ -396,26 +475,88 @@ impl Approvals {
     }
 
     pub(crate) fn refresh(&mut self, session: &ProjectSession) {
+        let now = session.stamp();
+        let mut lapsed = Vec::new();
         self.active.retain(|_, grant| {
             if !grant.review.matches(session) {
+                if grant.covered.len() > 1 && grant.review.generation == now.generation {
+                    lapsed.push(grant.lapse());
+                }
                 return false;
             }
-            if grant.source_stamp != session.stamp() {
-                if grant.review.needs_sample_reload(|i| {
-                    matches!(
-                        bundle::sample_info(session.document(), grant.review.samples[i]),
-                        bundle::SampleInfo::Missing
-                    )
+            if grant.source_stamp != now {
+                if grant.needs_sample_reload(|i| {
+                    bundle::sample_info(session.document(), grant.review.samples[i])
                 }) {
+                    if grant.reloads.is_some_and(|stamp| {
+                        stamp.generation == now.generation && stamp.revision + 1 == now.revision
+                    }) {
+                        lapsed.push(grant.lapse());
+                    }
                     return false;
                 }
                 grant.revoke_tail();
-                grant.source_stamp = session.stamp();
+                grant.source_stamp = now;
                 grant.source_lease = Arc::new(());
             }
             true
         });
+        for (target, covered, samples) in lapsed {
+            if let Ok(review) = Review::read(session, target)
+                && let Ok(key) = review.key()
+                && covered.contains(&key)
+                && self.activate(session, review, key, &samples).is_ok()
+                && let Some(grant) = self.active.get_mut(&target.key())
+            {
+                grant.covered = covered;
+            }
+        }
+        self.approve_starters(session);
         self.restore(session);
+    }
+
+    /// Let the approval of `device` also cover `after`, the previewed result of an edit
+    /// that the user makes on it in this app. Nota trusts a source whatever its samples
+    /// are, and allows the text that Save as renames (CustomDeviceService.cs:408-450,
+    /// CustomDeviceService.Library.cs:69-88). The approval covers that exact version and
+    /// ends with the open project.
+    pub(crate) fn cover_own_edit(
+        &mut self,
+        session: &ProjectSession,
+        device: DeviceId,
+        after: &ProjectDocument,
+        edit: OwnEdit,
+    ) {
+        let Some(grant) = self.active.get_mut(&GrantKey::Track(device)) else {
+            return;
+        };
+        let before = &grant.review;
+        if grant.source_stamp != session.stamp() || !before.matches(session) {
+            return;
+        }
+        let Some((position, _)) = resolve(session, before.target) else {
+            return;
+        };
+        let row = position.get(after.manifest());
+        let Ok(stored) = bundle::read(after, row) else {
+            return;
+        };
+        let kind = grant.program.kind();
+        let review = Review::from_bundle(session, after, before.target, row, stored, kind);
+        let own = match edit {
+            OwnEdit::Samples => {
+                review.identity.source == before.identity.source
+                    && review.identity.program == before.identity.program
+            }
+            OwnEdit::Rename => {
+                review.identity.samples == before.identity.samples
+                    && library::is_renamed(&before.source, &review.source)
+            }
+        };
+        if own && let Ok(key) = review.key() {
+            grant.covered.insert(key);
+            grant.reloads = Some(session.stamp());
+        }
     }
 
     pub(crate) fn apply(
@@ -427,6 +568,7 @@ impl Approvals {
             Action::Inspect { stamp, .. }
             | Action::Export { stamp, .. }
             | Action::LoadSample { stamp, .. }
+            | Action::ClearSample { stamp, .. }
             | Action::Library { stamp, .. }
             | Action::Approve { stamp, .. }
             | Action::Remember { stamp, .. }
@@ -457,7 +599,9 @@ impl Approvals {
                 })
             }
             Action::Export { .. } => Err("Export through the device editor.".into()),
-            Action::LoadSample { .. } => Err("Load the sample through the device editor.".into()),
+            Action::LoadSample { .. } | Action::ClearSample { .. } => {
+                Err("Change the sample through the device editor.".into())
+            }
             Action::Library { .. } => Err("Use the local device library.".into()),
             Action::Approve { review, .. } | Action::Remember { review, .. } => {
                 if !review.matches(session) {
@@ -483,7 +627,7 @@ impl Approvals {
                     }
                 }
                 let device = review.target;
-                let telemetry = self.activate(session, review, key)?;
+                let telemetry = self.activate(session, review, key, &[])?;
                 if remember {
                     self.remembered.changed |= self.remembered.keys.insert(key);
                 }
@@ -500,6 +644,9 @@ impl Approvals {
             Action::ApplyReviewed(..) => unreachable!("handled before dispatch"),
             Action::Revoke { device, .. } => {
                 let active = self.active.remove(&device.key());
+                if let Target::Track(device) = device {
+                    self.starters.remove(&(stamp.generation, device.id));
+                }
                 if !matches!(device, Target::Track(_)) {
                     return Ok(if active.is_some() {
                         Notice::Revoked(device)
@@ -555,13 +702,14 @@ impl Approvals {
         session: &ProjectSession,
         review: Arc<Review>,
         key: Key,
+        loaded: &[Option<CustomSample>],
     ) -> Result<Arc<CustomTelemetry>, String> {
         if let Some(telemetry) = self.telemetry(&review, session.stamp()) {
             return Ok(telemetry.clone());
         }
         let instance = self.next_instance_for(review.target)?;
-        let consent =
-            self.build_consent(session.document(), session.stamp(), instance, review, key)?;
+        let (document, stamp) = (session.document(), session.stamp());
+        let consent = Consent::build(document, stamp, instance, review, key, loaded)?;
         self.next_instance = instance;
         let telemetry = consent.telemetry.clone();
         self.active.insert(consent.review.target.key(), consent);
@@ -575,44 +723,6 @@ impl Approvals {
         self.next_instance
             .checked_add(1)
             .ok_or_else(|| "Custom DSP instance IDs are exhausted.".into())
-    }
-
-    fn build_consent(
-        &mut self,
-        document: &ProjectDocument,
-        stamp: Stamp,
-        instance: u64,
-        review: Arc<Review>,
-        key: Key,
-    ) -> Result<Consent, String> {
-        self.release_unused_samples();
-        let used: usize = self
-            .resident_samples
-            .iter()
-            // A Weak retains the allocation if the render thread drops the last Arc here.
-            .map(|w| w.as_ptr().len() * size_of::<f32>())
-            .sum();
-        // Two fully loaded instruments can overlap their replacements during graph handoff.
-        const BUDGET: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES * 4;
-        let samples = bundle::samples(document, &review, BUDGET.saturating_sub(used))?;
-        let token = Approval::for_reviewed_digest(ProgramDigest::from_bytes(key.program));
-        let program =
-            Program::load(&review.bytes, Some(token.clone())).map_err(|error| error.to_string())?;
-        self.resident_samples
-            .extend(samples.iter().flatten().map(|s| Arc::downgrade(&s.data)));
-        Ok(Consent {
-            instance,
-            key,
-            review,
-            program,
-            token: Some(token),
-            outgoing_tail: None,
-            samples,
-            source_lease: Arc::new(()),
-            source_stamp: stamp,
-            deferred_live_audio: false,
-            telemetry: Arc::new(CustomTelemetry::default()),
-        })
     }
 
     pub(crate) fn reviews(&mut self, session: &ProjectSession) -> Reviews<'_> {
@@ -650,21 +760,25 @@ impl Approvals {
             && grant.review.rack_layout == review.rack_layout
             && grant.review.master_chain == review.master_chain
             && grant.review.identity == review.identity
-            && !grant
-                .review
-                .needs_sample_reload(|i| review.missing_samples[i]))
+            && !grant.needs_sample_reload(|i| review.sample_files[i]))
         .then_some(&grant.telemetry)
     }
 
     pub(crate) fn defer_live_audio(&mut self, target: Target) -> bool {
         if let Some(grant) = self.active.get_mut(&target.key())
-            && grant.program.kind() == Kind::Audio
+            && matches!(grant.program.kind(), Kind::Audio | Kind::Midi)
             && grant.program.latency_frames() == 0
         {
             grant.deferred_live_audio = true;
             return true;
         }
         false
+    }
+
+    pub(crate) fn has_active_voices(&self) -> bool {
+        self.active
+            .values()
+            .any(|grant| grant.telemetry.active_voices() != 0)
     }
 
     pub(crate) fn has_deferred_live_audio(&self) -> bool {
@@ -881,15 +995,6 @@ impl Plan {
 }
 
 impl Review {
-    // A grant retains its verified PCM if a file disappears. A restored slot
-    // needs verification and loading even when its fingerprint hasn't changed.
-    fn needs_sample_reload(&self, still_missing: impl Fn(usize) -> bool) -> bool {
-        self.missing_samples
-            .iter()
-            .enumerate()
-            .any(|(i, &missing)| missing && !still_missing(i))
-    }
-
     pub(crate) fn read(
         session: &ProjectSession,
         target: impl Into<Target>,
@@ -957,7 +1062,7 @@ impl Review {
             .unwrap_or_default();
         use bundle::SampleInfo;
         let mut sample_pcm_bytes = Some(0usize);
-        let mut missing_samples = [false; 8];
+        let mut sample_files = [SampleInfo::Empty; 8];
         let sample_labels = if expected == Kind::Instrument && validation.is_ok() {
             let info = samples.map(|fingerprint| bundle::sample_info(document, fingerprint));
             sample_pcm_bytes = info.iter().try_fold(0usize, |total, slot| match slot {
@@ -965,7 +1070,7 @@ impl Review {
                 SampleInfo::Empty => Some(total),
                 SampleInfo::Missing | SampleInfo::Invalid => None,
             });
-            missing_samples = info.map(|slot| matches!(slot, SampleInfo::Missing));
+            sample_files = info;
             ndms_custom::compiler::sample_names(&source)
                 .unwrap_or_default()
                 .into_iter()
@@ -983,7 +1088,7 @@ impl Review {
         Arc::new(Self {
             target,
             sample_labels,
-            missing_samples,
+            sample_files,
             sample_pcm_bytes,
             source,
             validation,

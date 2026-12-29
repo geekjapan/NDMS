@@ -448,6 +448,34 @@ impl PreparedSampleAssignment {
         self.prepare_with_sampler_program(asset, None)
     }
 
+    /// Fills several drum pads in one edit. Each asset lands on the pad its number of notes
+    /// above the target.
+    pub fn prepare_pads(
+        self,
+        assets: Vec<(u8, PreparedAudio)>,
+    ) -> Result<(EditPreview, TrackId), SessionError> {
+        let mut track = None;
+        let mut preview = self.snapshot.build_preview(
+            self.expected,
+            |candidate| {
+                for (above, asset) in &assets {
+                    let target = self.target.pad_above(*above)?;
+                    let name = &self.published_name;
+                    let on =
+                        prepared_sample::assign(candidate, target, asset.clone(), self.root, name)?;
+                    track = Some(on);
+                }
+                Ok(())
+            },
+            false,
+        )?;
+        let track = track.ok_or(SessionError::InvalidEdit("no sample to load"))?;
+        preview
+            .prepared_samples
+            .extend(assets.into_iter().map(|(_, asset)| asset));
+        Ok((preview, track))
+    }
+
     fn prepare_with_sampler_program(
         self,
         asset: PreparedAudio,
@@ -719,8 +747,14 @@ impl ProjectSession {
 
     /// Resolve a track audio device to the ordered track and insert slot of this revision.
     pub fn audio_device_slot(&self, device: DeviceId) -> Option<(usize, usize)> {
+        let (track, kind, slot) = self.device_slot(device)?;
+        (kind == DeviceKind::Audio).then_some((track, slot))
+    }
+
+    /// The track index, stage and slot of a device outside the Master.
+    pub fn device_slot(&self, device: DeviceId) -> Option<(usize, DeviceKind, usize)> {
         let position = self.current.ids.device_position(device)?;
-        (position.kind == DeviceKind::Audio).then_some((position.track, position.index))
+        Some((position.track, position.kind, position.index))
     }
 
     pub fn rhythm_voice_fx(

@@ -124,9 +124,10 @@ pub(super) enum SavedAction {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) query: String,
+    /// The next frame puts the keyboard in the search with its text selected.
+    pub(super) focus_search: bool,
     pages: [Page; 3],
     last_instrument: Option<(u64, TrackId)>,
-    pub(super) focus_search: bool,
     filter: tags::Filter,
     notice: Option<String>,
     pub(super) tag_editor: tags::Editor,

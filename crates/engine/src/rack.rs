@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ndms_custom::PassedNotes;
 use ndms_effects::{ProcessContext, Processor};
 use ndms_instruments::{Instrument, MosaicReadback, SAMPLE_PLAYHEADS};
 use ndms_midi::{MidiEvent, MidiTimeline};
@@ -551,6 +552,8 @@ enum MidiStage {
     Leaf(usize, MidiChain),
     Rack(usize, Box<MidiRack>),
     Custom(usize, Box<CustomDevice>),
+    /// A Custom effect that waits for its approval. Notes pass it unchanged.
+    Waiting(usize, PassedNotes),
 }
 
 pub(crate) struct TrackMidi {
@@ -574,12 +577,100 @@ impl TrackMidi {
                 (MidiStage::Rack(_, next), MidiStage::Rack(_, old)) => {
                     next.continue_midi_routing_from(old);
                 }
+                (MidiStage::Waiting(_, next), MidiStage::Waiting(_, old)) => {
+                    std::mem::swap(next, old);
+                }
                 _ => {}
             }
         }
     }
 
+    fn custom_stage(&self, device: usize) -> Option<&MidiStage> {
+        self.stages.iter().find(|stage| {
+            matches!(stage, MidiStage::Custom(slot, _) | MidiStage::Waiting(slot, _)
+                if *slot == device)
+        })
+    }
+
+    fn custom_stage_mut(&mut self, device: usize) -> Option<&mut MidiStage> {
+        self.stages.iter_mut().find(|stage| {
+            matches!(stage, MidiStage::Custom(slot, _) | MidiStage::Waiting(slot, _)
+                if *slot == device)
+        })
+    }
+
+    /// Whether every Custom effect here can start or continue while `previous` plays.
+    pub(crate) fn can_attach_custom_from(&self, previous: &Self) -> bool {
+        self.stages.iter().all(|stage| match stage {
+            MidiStage::Custom(slot, next) => match previous.custom_stage(*slot) {
+                Some(MidiStage::Custom(_, old)) => {
+                    next.has_same_grant(old) || next.can_attach_from(old)
+                }
+                Some(MidiStage::Waiting(..)) => next.is_approved() && !next.replacing(),
+                _ => false,
+            },
+            _ => true,
+        })
+    }
+
+    pub(crate) fn replacing_custom(&self) -> usize {
+        self.stages
+            .iter()
+            .filter(|stage| matches!(stage, MidiStage::Custom(_, custom) if custom.replacing()))
+            .count()
+    }
+
+    fn changes_custom_of(&self, previous: &Self) -> bool {
+        self.stages.iter().any(|stage| match stage {
+            MidiStage::Custom(slot, next) => !matches!(previous.custom_stage(*slot),
+                Some(MidiStage::Custom(_, old)) if next.has_same_grant(old)),
+            MidiStage::Waiting(slot, _) => {
+                matches!(previous.custom_stage(*slot), Some(MidiStage::Custom(..)))
+            }
+            _ => false,
+        })
+    }
+
+    /// Swap in the Custom effects that changed and end the notes that the old ones left
+    /// sounding. Every other device keeps its state (CustomMidiEffectDsp.cpp:32-41).
+    fn continue_around_custom(&mut self, previous: &mut Self) {
+        for stage in &mut self.stages {
+            match stage {
+                MidiStage::Leaf(first, chain) => {
+                    let devices = (0..).take_while(|&offset| chain.kind(offset).is_some());
+                    for offset in 0..devices.count() {
+                        if let Some((old, from)) = previous.leaf_mut_at(*first + offset) {
+                            chain.continue_processor(offset, old, from);
+                        }
+                    }
+                }
+                MidiStage::Rack(slot, rack) => {
+                    if let Some(old) = previous.midi_rack_mut(*slot) {
+                        rack.continue_midi_routing_from(old);
+                    }
+                }
+                MidiStage::Custom(slot, next) => match previous.custom_stage_mut(*slot) {
+                    Some(MidiStage::Custom(_, old)) if next.has_same_grant(old) => {
+                        std::mem::swap(next, old);
+                    }
+                    Some(MidiStage::Custom(_, old)) => next.end_midi_notes_of(old),
+                    Some(MidiStage::Waiting(_, passed)) => next.end_passed_midi_notes(passed),
+                    _ => {}
+                },
+                MidiStage::Waiting(slot, next) => {
+                    if let Some(MidiStage::Waiting(_, old)) = previous.custom_stage_mut(*slot) {
+                        std::mem::swap(next, old);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn continue_hosted_attachment(&mut self, previous: &mut Self) {
+        if self.changes_custom_of(previous) {
+            self.continue_around_custom(previous);
+            return;
+        }
         std::mem::swap(self, previous);
         for (active, prepared) in self.stages.iter_mut().zip(&mut previous.stages) {
             if let (
@@ -694,6 +785,19 @@ impl TrackMidi {
                 None
             }
         })
+    }
+
+    pub(crate) fn visit_devices(
+        &self,
+        mut visit: impl FnMut(usize, ndms_midi_effects::MidiEffectKind),
+    ) {
+        for stage in &self.stages {
+            if let MidiStage::Leaf(first, chain) = stage {
+                for (offset, kind) in (0..).map_while(|i| Some((i, chain.kind(i)?))) {
+                    visit(first + offset, kind);
+                }
+            }
+        }
     }
 
     pub(crate) fn visit_racks(&self, mut visit: impl FnMut(usize, &MidiRack)) {
@@ -839,6 +943,8 @@ impl TrackMidi {
                                 &rack_location,
                             )?,
                         ));
+                    } else {
+                        stages.push(MidiStage::Waiting(index, PassedNotes::default()));
                     }
                 }
                 None | Some(Value::Null | Value::Bool(false)) => {
@@ -935,7 +1041,7 @@ impl TrackMidi {
             match stage {
                 MidiStage::Leaf(_, chain) => chain.set_sample_phase(phase),
                 MidiStage::Rack(_, rack) => rack.set_sample_phase(phase),
-                MidiStage::Custom(..) => {}
+                MidiStage::Custom(..) | MidiStage::Waiting(..) => {}
             }
         }
     }
@@ -945,7 +1051,7 @@ impl TrackMidi {
             match stage {
                 MidiStage::Leaf(_, chain) => chain.time_jump(beats),
                 MidiStage::Rack(_, rack) => rack.time_jump(beats),
-                MidiStage::Custom(..) => {}
+                MidiStage::Custom(..) | MidiStage::Waiting(..) => {}
             }
         }
     }
@@ -970,6 +1076,7 @@ impl TrackMidi {
                 MidiStage::Custom(_, custom) => {
                     tail.frames = tail.frames.checked_add(custom.tail_frames())?
                 }
+                MidiStage::Waiting(..) => {}
                 MidiStage::Rack(index, rack) => {
                     let bounds = &self.automation[*index].rack_bounds;
                     tail = rack.tail_with_automation(tail, |chain, slot, param| {
@@ -987,6 +1094,7 @@ impl TrackMidi {
                 MidiStage::Leaf(_, chain) => chain.reset(),
                 MidiStage::Custom(_, custom) => custom.reset(),
                 MidiStage::Rack(_, rack) => rack.reset(),
+                MidiStage::Waiting(_, passed) => passed.clear(),
             }
         }
     }
@@ -1026,6 +1134,7 @@ impl TrackMidi {
             // Keep adjacent leaves in one chain so each device sees the
             // duration produced upstream, including an unknown live duration.
             let automation = match stage {
+                MidiStage::Waiting(..) => &[][..],
                 MidiStage::Leaf(first, chain) => &self.automation[*first..*first + chain.len()],
                 MidiStage::Rack(slot, _) | MidiStage::Custom(slot, _) => {
                     std::slice::from_ref(&self.automation[*slot])
@@ -1107,6 +1216,7 @@ impl MidiStage {
             Self::Leaf(_, chain) => chain.preserves_note_lengths(),
             Self::Rack(_, rack) => rack.preserves_note_lengths(),
             Self::Custom(..) => false,
+            Self::Waiting(..) => true,
         }
     }
 
@@ -1159,7 +1269,7 @@ impl MidiStage {
                 },
             ),
             Self::Custom(_, custom) => {
-                let _ = custom.process_midi_with_track_panic(
+                let _ = custom.process_midi_limited(
                     frames as usize,
                     input,
                     ndms_custom::ProcessContext {
@@ -1168,9 +1278,16 @@ impl MidiStage {
                         bpm,
                         playing: true,
                     },
-                    track_panic,
+                    (note_limit, track_panic),
                     emit,
                 );
+                true
+            }
+            Self::Waiting(_, passed) => {
+                for &event in input {
+                    passed.pass(event, track_panic);
+                    emit(event);
+                }
                 true
             }
             Self::Rack(_, rack) => rack.process_limited_with_replays(

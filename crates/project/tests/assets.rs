@@ -353,7 +353,7 @@ fn custom_sample_sidecar_limit_includes_only_the_wav_header_extra() {
     let path = root.join(&reference);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let file = fs::File::create(&path).unwrap();
-    let limit = 128 * 1024 * 1024 + 44;
+    let limit = 660 * 384_000 * 4 + 44;
     assert_eq!(ndms_project::MAX_CUSTOM_SAMPLE_BYTES, limit - 44);
     file.set_len(limit as u64).unwrap();
     let document = ProjectDocument::open(&root).unwrap();

@@ -123,10 +123,10 @@ impl Control<'_> {
 
     pub(crate) fn follow(&self, ui: &Ui, response: &Response) {
         let held = match self.reset {
-            Command::SetDeviceParameter { device, index, .. } => Some(
-                crate::devices_editor::insert_id(self.session, device)
-                    .map(|insert| (EffectTarget::Insert(insert), index as u32)),
-            ),
+            Command::SetDeviceParameter { .. } => Some(crate::devices_editor::lane_target(
+                self.session,
+                self.target,
+            )),
             Command::SetCustomDeviceParameter { .. } => Some(None),
             _ => None,
         };
@@ -196,7 +196,7 @@ impl Control<'_> {
             if matches!(self.target, AutomationTarget::RackCustom { .. }) {
                 crate::custom_devices::rack_lane(lane) == Some(self.key)
             } else if let Some(name) = name {
-                named_slot(lane, -1) && lane["pluginParamId"] == name
+                named_slot(lane, self.key.1) && lane["pluginParamId"] == name
             } else {
                 AutomationLaneKey::from_lane(lane) == Some(self.key)
                     && lane["pluginParamId"].is_null()
