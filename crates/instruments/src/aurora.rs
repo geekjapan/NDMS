@@ -1328,7 +1328,6 @@ impl VoiceEngine for Aurora {
             lfo.anchor(0.0);
         }
         self.rng = RNG_SEED;
-        self.mod_wheel = self.params[ModWheel];
     }
 
     fn tail_frames(&self) -> u64 {

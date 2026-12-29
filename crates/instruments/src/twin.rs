@@ -1464,7 +1464,6 @@ impl VoiceEngine for Twin {
         self.quiet_frames = 0;
         self.upper_quiet_frames = None;
         self.wheel = 0.0;
-        self.mod_wheel = 0.0;
         self.pressure = 0.0;
         self.slide = 0.0;
         self.clock = 0;

@@ -1049,7 +1049,6 @@ impl VoiceEngine for Sampler {
         self.last_note = None;
         self.random = RANDOM_SEED;
         self.lfo_phase = 0.0;
-        self.mod_wheel = self.params.modwheel;
     }
 
     fn plays_one_shot(&self) -> bool {

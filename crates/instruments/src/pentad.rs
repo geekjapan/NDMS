@@ -920,7 +920,6 @@ impl VoiceEngine for Pentad {
 
     fn reset(&mut self) {
         self.reset_all();
-        self.mod_wheel = self.parameter(Param::ModWheel);
         self.transport = Transport {
             fresh: true,
             ..Transport::default()

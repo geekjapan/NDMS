@@ -242,7 +242,7 @@ fn consort_live_oscillators_and_expression_affect_an_existing_note() {
 }
 
 #[test]
-fn consort_reset_restores_automated_expression_after_temporary_midi_input() {
+fn consort_reset_ends_the_bend_and_pressure_but_keeps_the_mod_wheel() {
     use ndms_midi::MidiEventKind;
     use support::event;
     let mut live = prepared(15, &[]);
@@ -269,6 +269,9 @@ fn consort_reset_restores_automated_expression_after_temporary_midi_input() {
     );
     expected.process(&mut b, &[note(0, 63, 104)]);
     assert_ne!(a, b);
+    // CC1 wrote the control (Consort.cpp:132-136). The others are expression.
+    let mut expected = prepared(15, &[(1, 0.62), (2, 1.0), (3, 0.11), (16, 1.)]);
+    expected.process(&mut b, &[note(0, 63, 104)]);
     live.reset();
     live.process(&mut a, &[note(0, 63, 104)]);
     assert_eq!(a, b);

@@ -392,7 +392,6 @@ impl VoiceEngine for Bass {
         self.release_for_playback_seek();
         self.last_pitch = 0.0;
         self.bend = self.parameters[Param::Bend as usize];
-        self.mod_wheel = self.parameters[Param::ModWheel as usize];
         self.lfo_phase = 0.0;
         self.lfo_hold = 0.0;
         self.rng = RNG_SEED;

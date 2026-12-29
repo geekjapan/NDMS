@@ -1095,3 +1095,37 @@ fn live_pattern_selection_before_a_swung_note_is_still_immediate() {
     assert_eq!(pcm.iter().position(|v| v[0].abs() > 1e-6), Some(4502));
     assert!(pcm[4500..].iter().flatten().any(|v| v.abs() > 0.01));
 }
+
+/// Twin.h:467 keeps the wheel outside the controls, and Twin::resetAll (TwinVoices.cpp:35-81)
+/// leaves it alone. A silent start or jump of the transport resets too (TwinSeq.cpp:341-350).
+#[test]
+fn a_reset_and_a_silent_start_keep_the_mod_wheel() {
+    let state = layout_state(&[("lo.a.vibamt", 1.0)]);
+    let wheel = event(
+        0,
+        MidiEventKind::ControlChange {
+            controller: 1,
+            value: 127,
+        },
+    );
+    let play = |events: &[MidiEvent], prepare: &dyn Fn(&mut Instrument)| {
+        let mut device = new(Some(&state), 48_000).unwrap();
+        device.process(&mut [[0.0; 2]; 64], events);
+        prepare(&mut device);
+        let mut audio = vec![[0.0; 2]; 24_000];
+        device.process(&mut audio, &[on(0, 60)]);
+        audio
+    };
+    let reset = |device: &mut Instrument| device.reset();
+    let start = |device: &mut Instrument| device.set_transport(8.0, 24_000.0, true);
+    for prepare in [&reset as &dyn Fn(&mut Instrument), &start] {
+        let still = play(&[], prepare);
+        let moved = play(&[wheel], prepare);
+        assert!(still != moved, "the vibrato the wheel opened is gone");
+        let mut raised = new(Some(&state), 48_000).unwrap();
+        prepare(&mut raised);
+        let mut expected = vec![[0.0; 2]; 24_000];
+        raised.process(&mut expected, &[wheel, on(0, 60)]);
+        assert!(moved == expected);
+    }
+}

@@ -814,7 +814,8 @@ pub(crate) struct Consort {
     transport_known: bool,
     playing: bool,
     smoothed: Option<Smoothed>,
-    reset_expression: [f32; 3],
+    // The bend and the pressure. The mod wheel is a control and outlasts a reset.
+    reset_expression: [f32; 2],
     circuit_dirty: bool,
     sequence_dirty: bool,
     smoothing: f32,
@@ -869,7 +870,7 @@ impl Consort {
             transport_known: false,
             playing: false,
             smoothed: None,
-            reset_expression: [p.bend, p.modwheel, p.aftertouch],
+            reset_expression: [p.bend, p.aftertouch],
             circuit_dirty: false,
             sequence_dirty: false,
             smoothing: 1.0 - (-1.0 / (0.02 * sr)).exp() as f32,
@@ -1209,8 +1210,10 @@ impl VoiceEngine for Consort {
                 } else {
                     index - 70
                 };
-                if (1..=3).contains(&index) {
-                    self.reset_expression[index - 1] = value;
+                match index {
+                    1 => self.reset_expression[0] = value,
+                    3 => self.reset_expression[1] = value,
+                    _ => {}
                 }
                 let field = Params::FIELDS[at](&mut self.params);
                 if *field != value {
@@ -1527,11 +1530,7 @@ impl VoiceEngine for Consort {
         self.transport_beat = 0.0;
         self.transport_frames = 0;
         self.playing = false;
-        [
-            self.params.bend,
-            self.params.modwheel,
-            self.params.aftertouch,
-        ] = self.reset_expression;
+        [self.params.bend, self.params.aftertouch] = self.reset_expression;
         self.smoothed = None;
         self.lfo = Lfo::default();
         self.noise = Noise(0xa5a5_a5a5);

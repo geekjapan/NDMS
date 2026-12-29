@@ -267,9 +267,59 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
         scope.read(&mut readout);
         assert_eq!(readout[4], 0.5);
     }
+    // The bend is an expression and returns to rest. The mod wheel is a control the
+    // controller wrote (BassSynth.cpp:78-82), so it stays where it was left.
     live.reset();
     scope.read(&mut readout);
-    assert_eq!(readout[4..6], [0.5, 0.0]);
+    assert_eq!(readout[4..6], [0.5, 101.0 / 127.0]);
+}
+
+/// The mod wheel writes the Mod Wheel control itself: WavetableParams.cpp:131, VoltSynth.cpp:126,
+/// BassSynth.cpp:79, OperatorSynth.cpp:68, Monolith.cpp:88, Pentad.cpp:115 and
+/// Consort.cpp:133. No reset takes it back.
+#[test]
+fn a_reset_keeps_the_mod_wheel_a_controller_wrote() {
+    let patches: [(i32, &[(&str, f32)]); 7] = [
+        (5, &[("mtx6_0", 0.75), ("mtx6_1", 0.25)]),
+        (6, &[("fil1lfo", 1.0), ("wheellfo", 1.0)]),
+        (7, &[]),
+        (9, &[]),
+        (13, &[("modmix", 1.0), ("oscmodon", 1.0)]),
+        (14, &[("wmfreqa", 1.0)]),
+        (15, &[]),
+    ];
+    let value = 101.0 / 127.0;
+    let key = note(1, 53, true);
+    let cc = MidiEvent {
+        kind: MidiEventKind::ControlChange {
+            controller: 1,
+            value: 101,
+        },
+        ..key
+    };
+    for (kind, patch) in patches {
+        let render = |synth: &mut Instrument| {
+            let mut audio = vec![[0.0; 2]; 4096];
+            synth.process(&mut audio, &[key]);
+            audio
+        };
+        let mut played = instrument(kind, patch);
+        played.process(&mut [[0.0; 2]; 64], &[cc]);
+        played.reset();
+        let heard = render(&mut played);
+        let written = [patch, &[("modwheel", value)]].concat();
+        assert_eq!(heard, render(&mut instrument(kind, &written)), "{kind}");
+        assert_ne!(heard, render(&mut instrument(kind, patch)), "{kind}");
+        // A lane that takes the control over has the last word.
+        let index = REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == kind)
+            .and_then(|entry| entry.parameters.iter().position(|p| p.id == "modwheel"))
+            .unwrap();
+        played.set_automated_parameter(index, 0.0);
+        played.reset();
+        assert_eq!(render(&mut played), render(&mut instrument(kind, patch)));
+    }
 }
 
 /// The scopes keep the lengths of SamplerState.cpp:13-20, WavetableSynth.cpp:48 and
@@ -291,8 +341,9 @@ fn wheels_follow_the_controller_beside_the_scope() {
         let mut audio = [[0.0; 2]; 256];
         allocation::assert_no_heap(|| live.process(&mut audio, &[cc]));
         assert_eq!(scope.wheels(), Some([0.75, 101.0 / 127.0]), "{kind}");
+        // SamplerVoices.cpp:14, WavetableParams.cpp:131 and VoltSynth.cpp:126 write the control.
         live.reset();
-        assert_eq!(scope.wheels(), Some([0.75, 0.25]), "{kind}");
+        assert_eq!(scope.wheels(), Some([0.75, 101.0 / 127.0]), "{kind}");
     }
     assert_eq!(
         instrument(7, &[]).observe_synth_scope().unwrap().wheels(),
