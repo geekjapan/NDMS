@@ -589,7 +589,7 @@ impl StudioState {
                 return None;
             }
             [Command::SessionSlotToArrangement { .. }, ..]
-            | [Command::PasteClipsToSession { .. }] => {
+            | [Command::PasteSessionSlots { .. } | Command::PasteClipsToSession { .. }] => {
                 if let Some(selection) = self.selection.filter(|kept| kept.stamp == previous) {
                     self.select_target(session, selection.target);
                 }

@@ -214,6 +214,104 @@ fn a_cut_slot_moves_onto_the_timeline_once_in_one_undo_step() {
 }
 
 #[test]
+fn a_pasted_block_moves_past_the_clips_in_its_way_as_one() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    take_all(&mut app, &ctx, ClipClipboardAction::Copy);
+    let before = manifest(&app);
+    let keys = session(&app).track_id(0).unwrap();
+    app.workspace.as_mut().unwrap().arrangement.select(keys);
+    app.dispatch(Action::Seek(3.), &ctx);
+    app.dispatch(Action::ClipClipboard(ClipClipboardAction::Paste), &ctx);
+
+    // At beat 3 A would cover B, so the block moves to beat 6. C had room but moves along.
+    let row = [(0., "A"), (4., "B"), (6., "A"), (10., "B")];
+    assert_eq!(clips(&app, 0), named(&row));
+    assert_eq!(clips(&app, 2), named(&[(0., "C"), (6., "C")]));
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), before);
+}
+
+#[test]
+fn the_paste_becomes_the_selection_and_a_second_one_follows_it() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    take_all(&mut app, &ctx, ClipClipboardAction::Copy);
+    for _ in 0..2 {
+        app.dispatch(Action::Seek(8.), &ctx);
+        app.dispatch(Action::ClipClipboard(ClipClipboardAction::Paste), &ctx);
+    }
+    let row = [
+        (0., "A"),
+        (4., "B"),
+        (8., "A"),
+        (10., "A"),
+        (12., "B"),
+        (14., "B"),
+    ];
+    assert_eq!(clips(&app, 0), named(&row));
+
+    let stamp = session(&app).stamp();
+    app.dispatch(Action::ClipEdit(stamp, ClipEdit::Delete), &ctx);
+    let row = [(0., "A"), (4., "B"), (8., "A"), (12., "B")];
+    assert_eq!(clips(&app, 0), named(&row));
+    assert_eq!(clips(&app, 2), named(&[(0., "C"), (8., "C")]));
+}
+
+#[test]
+fn clips_go_back_to_their_own_tracks_when_no_clip_track_is_selected() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    take_all(&mut app, &ctx, ClipClipboardAction::Cut);
+    app.workspace.as_mut().unwrap().arrangement.select_master();
+    app.dispatch(Action::Seek(8.), &ctx);
+    app.dispatch(Action::ClipClipboard(ClipClipboardAction::Paste), &ctx);
+    assert_eq!(clips(&app, 0), named(&[(8., "A"), (12., "B")]));
+    assert_eq!(clips(&app, 2), named(&[(8., "C")]));
+}
+
+#[test]
+fn a_block_leaves_out_the_clips_its_tracks_cannot_hold() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    take_all(&mut app, &ctx, ClipClipboardAction::Copy);
+    let paste_on = |app: &mut Desktop, track| {
+        let track = session(app).track_id(track).unwrap();
+        app.workspace.as_mut().unwrap().arrangement.select(track);
+        app.dispatch(Action::Seek(8.), &ctx);
+        app.dispatch(Action::ClipClipboard(ClipClipboardAction::Paste), &ctx);
+    };
+    paste_on(&mut app, 2);
+    let row = [(0., "C"), (8., "A"), (12., "B")];
+    assert_eq!(clips(&app, 2), named(&row));
+
+    let before = manifest(&app);
+    paste_on(&mut app, 1);
+    assert_eq!(manifest(&app), before, "an audio track holds none of them");
+    assert_eq!(
+        app.notice.as_ref().unwrap().message,
+        "Paste a MIDI clip onto an instrument track, or an audio clip onto an audio track."
+    );
+}
+
+#[test]
+fn a_slot_copied_across_never_covers_a_clip() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.dispatch(Action::Seek(1.), &ctx);
+    let old = slot(&app, 0, 1);
+    slot_edit(&mut app, &ctx, old, Shortcut::EditCopyAcross);
+    assert_eq!(clips(&app, 0), named(&[(0., "A"), (2., "Old"), (4., "B")]));
+    let notice = &app.notice.as_ref().unwrap().message;
+    assert_eq!(notice, "Copied 1 clip to the Arrangement");
+
+    app.dispatch(Action::Undo, &ctx);
+    let scene = SessionSelection::Scene(1);
+    slot_edit(&mut app, &ctx, scene, Shortcut::EditCopyAcross);
+    assert_eq!(clips(&app, 0), named(&[(0., "A"), (2., "Old"), (4., "B")]));
+}
+
+#[test]
 fn ctrl_v_pastes_clips_while_the_system_clipboard_is_empty() {
     use eframe::egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
 

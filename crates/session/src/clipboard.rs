@@ -55,9 +55,9 @@ impl ClipSnapshot {
         self.0.clip["startBeat"].as_f64().unwrap_or_default()
     }
 
-    /// The copied clip for a Session slot of `track`. Its take lane stays behind when the
-    /// clip leaves its track.
-    pub(crate) fn slot_clip(
+    /// The copied clip as `track` holds it. Its take lane stays behind when the clip leaves
+    /// its track.
+    pub(crate) fn clip_on(
         &self,
         edit: &mut Candidate<'_>,
         track: usize,

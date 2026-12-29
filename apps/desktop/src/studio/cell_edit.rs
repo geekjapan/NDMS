@@ -107,7 +107,7 @@ fn slot_commands(
         return Err("Select a Session clip first.");
     }
     Ok(match id {
-        EditCopyAcross => vec![to_arrangement(track, scene, beat)],
+        EditCopyAcross => to_arrangement(&[track], scene, beat),
         EditDelete => vec![Command::ClearSessionSlot { track, scene }],
         EditDuplicate => {
             let below = SlotAddress {
@@ -147,12 +147,11 @@ fn scene_commands(
             let clips: Vec<_> = (0..project_tracks(session).len())
                 .filter_map(|index| session.track_id(index))
                 .filter(|&track| session.session_clip_id(track, scene).is_some())
-                .map(|track| to_arrangement(track, scene, beat))
                 .collect();
             if clips.is_empty() {
                 return Err("This scene has no clips.");
             }
-            Ok(clips)
+            Ok(to_arrangement(&clips, scene, beat))
         }
         EditDuplicate if scenes < MAX_SCENES => Ok(vec![Command::DuplicateSessionScene { scene }]),
         EditDuplicate => Err("The Session has no room for another scene."),
@@ -162,12 +161,13 @@ fn scene_commands(
     }
 }
 
-fn to_arrangement(track: TrackId, scene: usize, start_beat: f64) -> Command {
-    Command::SessionSlotToArrangement {
-        track,
-        scene,
+/// The scene's clips on these tracks, pasted: they never cover an Arrangement clip.
+fn to_arrangement(tracks: &[TrackId], scene: usize, start_beat: f64) -> Vec<Command> {
+    vec![Command::PasteSessionSlots {
+        slots: tracks.iter().map(|&track| (track, scene, track)).collect(),
         start_beat,
-    }
+        move_slots: false,
+    }]
 }
 
 fn focused_cell() -> egui::Id {

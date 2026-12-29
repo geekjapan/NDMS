@@ -4430,18 +4430,24 @@ impl Desktop {
                     {
                         self.status(message);
                     }
-                    if accepted && let [Command::PasteClipsToSession { clips, .. }] = &commands[..]
-                    {
-                        let text = match clips.len() {
-                            1 => "Pasted 1 clip from the Arrangement",
-                            _ => "Pasted {count} clips from the Arrangement",
-                        };
-                        let language = self.settings.current.ui_language();
-                        self.status(
-                            language
-                                .text(text)
-                                .replace("{count}", &clips.len().to_string()),
-                        );
+                    let transferred = match &commands[..] {
+                        [Command::PasteClipsToSession { clips, .. }] => Some(match clips.len() {
+                            1 => (1, "Pasted 1 clip from the Arrangement"),
+                            count => (count, "Pasted {count} clips from the Arrangement"),
+                        }),
+                        [Command::PasteSessionSlots { slots, .. }]
+                            if self.view == View::Session =>
+                        {
+                            Some(match slots.len() {
+                                1 => (1, "Copied 1 clip to the Arrangement"),
+                                count => (count, "Copied {count} clips to the Arrangement"),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if accepted && let Some((count, text)) = transferred {
+                        let text = self.settings.current.ui_language().text(text);
+                        self.status(text.replace("{count}", &count.to_string()));
                     }
                     if !accepted {
                         self.reject_duplicate(&commands);

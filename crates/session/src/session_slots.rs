@@ -107,21 +107,46 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             land_on_timeline(edit, slot.track, slot.kind, clip, *start_beat)?;
         }
         PasteClipsToSession { clips, scene } => paste_clips(edit, clips, *scene)?,
-        PasteSessionSlot {
-            source,
-            scene,
-            track,
+        PasteClipBlock { clips } => {
+            let mut landings = Vec::with_capacity(clips.len());
+            for (track, start, snapshot) in clips {
+                let track = edit.track_index(*track)?;
+                landings.push(Landing {
+                    track,
+                    kind: snapshot.kind(),
+                    clip: snapshot.clip_on(edit, track)?,
+                    start: *start,
+                });
+            }
+            let shift = shared_shift(edit, &landings)?;
+            for (track, start, snapshot) in clips {
+                crate::clipboard::paste(edit, *track, start + shift, snapshot)?;
+            }
+        }
+        PasteSessionSlots {
+            slots,
             start_beat,
-            move_slot,
+            move_slots,
         } => {
-            let slot = Slot::resolve(edit, *source, *scene)?;
-            let track = edit.track_index(*track)?;
-            edit.clip_track(track, slot.kind)?;
-            let clip = slot_to_clip(edit, slot, track)?;
-            let start = free_start(edit, track, slot.kind, &clip, *start_beat)?;
-            land_on_timeline(edit, track, slot.kind, clip, start)?;
-            if *move_slot {
-                slot.remove(edit)?;
+            let mut landings = Vec::with_capacity(slots.len());
+            for (source, scene, track) in slots {
+                let slot = Slot::resolve(edit, *source, *scene)?;
+                let track = edit.track_index(*track)?;
+                edit.clip_track(track, slot.kind)?;
+                landings.push(Landing {
+                    track,
+                    kind: slot.kind,
+                    clip: slot_to_clip(edit, slot, track)?,
+                    start: *start_beat,
+                });
+            }
+            let shift = shared_shift(edit, &landings)?;
+            for landing in landings {
+                let start = landing.start + shift;
+                land_on_timeline(edit, landing.track, landing.kind, landing.clip, start)?;
+            }
+            for (source, scene, _) in slots.iter().filter(|_| *move_slots) {
+                Slot::resolve(edit, *source, *scene)?.remove(edit)?;
             }
         }
         _ => unreachable!(),
@@ -477,7 +502,7 @@ fn paste_clips(
         }
         let slot = Slot::at_track(edit, track, *row)?;
         slot.require_kind(snapshot.kind())?;
-        let clip = snapshot.slot_clip(edit, track)?;
+        let clip = snapshot.clip_on(edit, track)?;
         let length = clip_length(edit, &clip, slot.kind, None)?;
         let content = clip_to_slot(clip, slot.kind, length)?;
         if slot.index(edit)?.is_some() {
@@ -775,31 +800,41 @@ fn slot_to_clip(
     Ok(clip)
 }
 
-/// The first beat from `start` where the clip covers no other clip on the track.
-fn free_start(
-    edit: &Candidate<'_>,
+/// A clip about to be put on a track.
+struct Landing {
     track: usize,
     kind: ClipKind,
-    clip: &Value,
-    mut start: f64,
-) -> Result<f64, SessionError> {
+    clip: Value,
+    start: f64,
+}
+
+/// How much later the block has to land, as one, so that no clip of it covers another.
+fn shared_shift(edit: &Candidate<'_>, block: &[Landing]) -> Result<f64, SessionError> {
     let mut media = SessionMedia::new(&edit.document, edit.audio_clock()?);
-    let mut spans = Vec::new();
-    for other in items(&edit.manifest["tracks"][track][kind.field()]) {
-        let span = media.arrangement_clip(other, kind, f64::INFINITY)?;
-        spans.extend(span.map(|span| (span.start, span.end)));
+    let mut taken = Vec::with_capacity(block.len());
+    for landing in block {
+        let clips = &edit.manifest["tracks"][landing.track][landing.kind.field()];
+        let mut spans = Vec::new();
+        for clip in items(clips) {
+            let span = media.arrangement_clip(clip, landing.kind, f64::INFINITY)?;
+            spans.extend(span.map(|span| (span.start, span.end)));
+        }
+        taken.push(spans);
     }
+    let mut shift = 0.;
     loop {
-        let end = start + clip_length(edit, clip, kind, Some(start))?;
-        let covered = spans
-            .iter()
-            .filter(|(from, to)| start < *to - 1e-9 && end > *from)
-            .map(|span| span.1)
-            .reduce(f64::max);
-        let Some(next) = covered else {
-            return Ok(start);
-        };
-        start = next;
+        let mut next = shift;
+        for (landing, taken) in block.iter().zip(&taken) {
+            let start = landing.start + shift;
+            let end = start + clip_length(edit, &landing.clip, landing.kind, Some(start))?;
+            for (_, to) in taken.iter().filter(|(from, to)| start < *to && end > *from) {
+                next = f64::max(next, to - landing.start);
+            }
+        }
+        if next <= shift + 1e-9 {
+            return Ok(shift);
+        }
+        shift = next;
     }
 }
 

@@ -833,14 +833,19 @@ pub enum Command {
         clips: Vec<(TrackId, ClipSnapshot)>,
         scene: usize,
     },
-    /// Land one pass of a slot on `track`, after any clips it would cover.
+    /// Land the clips at their beats, or all of them later by the same amount when one
+    /// would cover a clip.
     #[serde(skip)]
-    PasteSessionSlot {
-        source: TrackId,
-        scene: usize,
-        track: TrackId,
+    PasteClipBlock {
+        clips: Vec<(TrackId, f64, ClipSnapshot)>,
+    },
+    /// Land one pass of each slot (its track and scene) on the track that follows it. They
+    /// start together, after any clips one of them would cover.
+    #[serde(skip)]
+    PasteSessionSlots {
+        slots: Vec<(TrackId, usize, TrackId)>,
         start_beat: f64,
-        move_slot: bool,
+        move_slots: bool,
     },
     #[serde(skip)]
     PasteClipRange {

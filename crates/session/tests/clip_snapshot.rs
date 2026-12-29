@@ -978,12 +978,10 @@ fn an_audio_take_pasted_into_another_tracks_slot_plays_without_its_take_lane() {
 
     apply(
         &mut session,
-        &[Command::PasteSessionSlot {
-            source: own,
-            scene: 2,
-            track: other,
+        &[Command::PasteSessionSlots {
+            slots: vec![(own, 2, other)],
             start_beat: 2.,
-            move_slot: true,
+            move_slots: true,
         }],
     );
     let tracks = &session.document().manifest()["tracks"];
@@ -1008,12 +1006,10 @@ fn a_slot_pasted_over_a_clip_lands_after_it() {
     let [source, track] = [0, 1].map(|index| session.track_id(index).unwrap());
     apply(
         &mut session,
-        &[Command::PasteSessionSlot {
-            source,
-            scene: 0,
-            track,
+        &[Command::PasteSessionSlots {
+            slots: vec![(source, 0, track)],
             start_beat: 1.,
-            move_slot: false,
+            move_slots: false,
         }],
     );
     let after = session.document().manifest();
@@ -1023,6 +1019,51 @@ fn a_slot_pasted_over_a_clip_lands_after_it() {
         (&json!(9.), &json!("Loop"))
     );
     assert_eq!(after["tracks"][0], before["tracks"][0]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+/// One second of audio takes one beat at 60 BPM and two at 120.
+#[test]
+fn a_pasted_block_keeps_moving_while_the_tempo_stretches_it_into_a_clip() {
+    let root = Scratch::new();
+    let wav = root.0.join("second.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.; 2]; 48_000],
+    }
+    .write_wav_with_channels(&wav, 1)
+    .unwrap();
+    let wav = wav.canonicalize().unwrap();
+    let doc = ProjectDocument::new()
+        .with_sample_file(&root.0, &wav)
+        .unwrap();
+    let audio = |start: f64| json!({"sample": wav, "startBeat": start, "active": true});
+    let mut manifest = doc.manifest().clone();
+    manifest["master"]["automation"] = json!([{"target": 6, "points": [
+        {"beat": 0, "value": 60}, {"beat": 4, "value": 60},
+        {"beat": 4, "value": 120}, {"beat": 40, "value": 120}
+    ]}]);
+    manifest["tracks"] = json!([
+        {"type": 0, "audioClips": [audio(0.), audio(3.), audio(5.5)]},
+        {"type": 1, "midiClips": [{"startBeat": 1, "lengthBeats": 1, "notes": []}]}
+    ]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    let [audio, midi] = [0, 1].map(|index| session.track_id(index).unwrap());
+    let copy = |track, kind| {
+        let clip = session.clip_id(track, kind, 0).unwrap();
+        session.copy_clip(clip).unwrap()
+    };
+    let clips = vec![
+        (audio, 2.5, copy(audio, ClipKind::Audio)),
+        (midi, 3.5, copy(midi, ClipKind::Midi)),
+    ];
+    apply(&mut session, &[Command::PasteClipBlock { clips }]);
+    // From beat 4 the audio lasts two beats, so it meets the clip at 5.5 as well.
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[0]["audioClips"][3]["startBeat"], 7.5);
+    assert_eq!(tracks[1]["midiClips"][1]["startBeat"], 8.5);
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
 }

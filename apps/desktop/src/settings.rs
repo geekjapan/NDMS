@@ -852,6 +852,10 @@ impl Language {
             "Pasted {count} clips from the Arrangement" => {
                 "アレンジメントのクリップを {count} 個ペーストしました"
             }
+            "Copied 1 clip to the Arrangement" => "クリップ 1 個をアレンジメントにコピーしました",
+            "Copied {count} clips to the Arrangement" => {
+                "クリップ {count} 個をアレンジメントにコピーしました"
+            }
             "Paste onto another slot of the same kind of track." => {
                 "同じ種類のトラックにある別のスロットに貼り付けてください。"
             }

@@ -748,13 +748,11 @@ impl Arrangement {
                 self.has_clip_or_range_selection()
             }
             ClipClipboardAction::Paste => {
-                self.clipboard.holds_slot()
-                    || self.clipboard.holds_block() && self.selection.is_some()
+                self.clipboard.holds_slot() || self.clipboard.holds_block()
             }
             ClipClipboardAction::PasteLinked => {
                 !self.clipboard.range
                     && self.clipboard.holds_block()
-                    && self.selection.is_some()
                     && self
                         .clipboard
                         .block
@@ -774,12 +772,11 @@ impl Arrangement {
         if action == ClipClipboardAction::Paste && self.clipboard.holds_slot() {
             return self.paste_slot(session, song, beat);
         }
-        let selection = self.selection.ok_or("Select a track in the arrangement.")?;
-        let track = song
-            .track(selection.track)
-            .ok_or("The selected track is no longer available.")?;
         let outline = Outline::new(session, song);
         if matches!(action, ClipClipboardAction::Cut | ClipClipboardAction::Copy) {
+            let selection = self.selection.ok_or("Select a track in the arrangement.")?;
+            song.track(selection.track)
+                .ok_or("The selected track is no longer available.")?;
             let cut = action == ClipClipboardAction::Cut;
             if let Some(range) = self.time_range.as_ref() {
                 let covered = self.range_tracks(session, song, range)?;
@@ -842,7 +839,7 @@ impl Arrangement {
                 .iter()
                 .map(|target| target.clip.start)
                 .fold(f64::INFINITY, f64::min);
-            let block = targets
+            let mut block = targets
                 .iter()
                 .map(|target| {
                     let snapshot = session
@@ -855,7 +852,9 @@ impl Arrangement {
                         beat_offset: target.clip.start - first_beat,
                     })
                 })
-                .collect::<Result<_, &'static str>>()?;
+                .collect::<Result<Vec<_>, &'static str>>()?;
+            // The first clip pasted leads the selection, so the next paste starts on its row.
+            block.sort_by_key(|clip| clip.row_offset);
             self.clipboard.take_block(block, false);
             return Ok(targets
                 .iter()
@@ -867,25 +866,39 @@ impl Arrangement {
             return Err("Copy a clip before pasting.");
         }
         let start = self.snap_beat(song, beat);
-        let placements = self
+        let selected = self
+            .selection
+            .and_then(|selection| song.track(selection.track))
+            .filter(|track| self.clipboard.range || holds_clips(track));
+        let placements: Vec<_> = self
             .clipboard
             .block
             .iter()
-            .map(|saved| {
-                let track = outline
-                    .rows
-                    .get(outline.position(track) + saved.row_offset)
-                    .map(|&index| &song.tracks[index])
-                    .ok_or("There are not enough arrangement tracks below the paste position.")?;
-                if !matches!(
+            .filter_map(|saved| {
+                let track = match selected {
+                    Some(top) => {
+                        let row = outline.position(top) + saved.row_offset;
+                        &song.tracks[*outline.rows.get(row)?]
+                    }
+                    None => song.track(saved.snapshot.source_track())?,
+                };
+                matches!(
                     (saved.snapshot.kind(), track.kind),
                     (ClipKind::Audio, "Audio") | (ClipKind::Midi, "MIDI")
-                ) {
-                    return Err("The paste needs matching arrangement track types.");
-                }
-                Ok((track.id, start + saved.beat_offset, saved))
+                )
+                .then_some((track.id, start + saved.beat_offset, saved))
             })
-            .collect::<Result<Vec<_>, &'static str>>()?;
+            .collect();
+        if placements.is_empty() {
+            return Err(PASTE_MISMATCH);
+        }
+        self.pending_copy = Some(PendingCopy {
+            before: session.stamp(),
+            destinations: placements
+                .iter()
+                .map(|&(track, start, _)| (track, start))
+                .collect(),
+        });
         if action == ClipClipboardAction::PasteLinked {
             if self.clipboard.range {
                 return Err("Linked paste requires copied MIDI clips.");
@@ -927,19 +940,17 @@ impl Arrangement {
                 manual_tempo: session.manual_tempo_bpm(),
             }]);
         }
-        Ok(placements
-            .into_iter()
-            .map(|(track, start_beat, saved)| Command::PasteClip {
-                track,
-                start_beat,
-                clip: saved.snapshot.clone(),
-            })
-            .collect())
+        Ok(vec![Command::PasteClipBlock {
+            clips: placements
+                .into_iter()
+                .map(|(track, start, saved)| (track, start, saved.snapshot.clone()))
+                .collect(),
+        }])
     }
 
     /// A copied Session slot onto the selected track, or its own when that holds no clips.
     fn paste_slot(
-        &self,
+        &mut self,
         session: &ProjectSession,
         song: &Song,
         beat: f64,
@@ -952,17 +963,20 @@ impl Arrangement {
         let track = self
             .selection
             .and_then(|selection| song.track(selection.track))
-            .filter(|track| matches!(track.kind, "Audio" | "MIDI"))
+            .filter(|track| holds_clips(track))
             .unwrap_or(source);
         if track.kind != source.kind {
             return Err(PASTE_MISMATCH);
         }
-        Ok(vec![Command::PasteSessionSlot {
-            source: slot.track,
-            scene: slot.scene,
-            track: track.id,
-            start_beat: self.snap_beat(song, beat),
-            move_slot: slot.cut,
+        let start_beat = self.snap_beat(song, beat);
+        self.pending_copy = Some(PendingCopy {
+            before: session.stamp(),
+            destinations: vec![(track.id, start_beat)],
+        });
+        Ok(vec![Command::PasteSessionSlots {
+            slots: vec![(slot.track, slot.scene, track.id)],
+            start_beat,
+            move_slots: slot.cut,
         }])
     }
 
@@ -3933,10 +3947,14 @@ struct DragPreview<'a> {
     audio: Option<(Rect, AudioWaveform<'a>)>,
 }
 
+fn holds_clips(track: &Track) -> bool {
+    matches!(track.kind, "Audio" | "MIDI")
+}
+
 fn clip_tracks(tracks: &[&Track]) -> Vec<TrackId> {
     tracks
         .iter()
-        .filter(|track| matches!(track.kind, "Audio" | "MIDI"))
+        .filter(|track| holds_clips(track))
         .map(|track| track.id)
         .collect()
 }
@@ -5332,12 +5350,15 @@ mod tests {
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &before);
         assert!(!session.can_undo());
+        // The last track takes the slice that fits (ClipClipboardOps.cpp 547-585).
         arrangement.select(song.tracks[4].id);
-        assert!(
-            arrangement
-                .clipboard_commands(&session, &song, 6.0, ClipClipboardAction::Paste)
-                .is_err()
-        );
+        let commands = arrangement
+            .clipboard_commands(&session, &song, 6.0, ClipClipboardAction::Paste)
+            .unwrap();
+        let [Command::PasteClipRange { clips, .. }] = &commands[..] else {
+            panic!("{commands:?}");
+        };
+        assert_eq!((clips.len(), clips[0].0), (1, song.tracks[4].id));
         arrangement.select(track);
         let commands = arrangement
             .clipboard_commands(&session, &song, 6.0, ClipClipboardAction::Paste)
