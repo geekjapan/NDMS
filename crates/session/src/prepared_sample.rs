@@ -2,13 +2,13 @@
 // Sampler program timing follows Nota SamplerState.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::{borrow::Cow, fs::File, path::Path};
+use std::{borrow::Cow, path::Path};
 
 use ndms_instruments::{
     SamplerLoopMode, SamplerSlicePolicy, sampler_controls, sampler_editor_program,
     sampler_program_state,
 };
-use ndms_media::{Audio, WavReader};
+use ndms_media::Audio;
 use ndms_project::{PreparedAudio, PreparedAudioInfo, ProjectDocument};
 use ndms_racks::{Chain, Child, EmbeddedSample, Payload, RackKind, RackState};
 use ndms_transport::TempoMap;
@@ -22,7 +22,6 @@ use crate::{
 };
 
 const SAMPLE_METADATA: &str = "ndmsPreparedSample";
-const MAX_FRAMES: usize = 16_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstrumentSample {
@@ -288,7 +287,7 @@ pub(crate) fn info(
     } else {
         if reference.as_str() != ndms_project::sample_reference(&receipt.digest)
             || !(1..=2).contains(&receipt.channels)
-            || !(1..=MAX_FRAMES).contains(&receipt.frames)
+            || receipt.frames == 0
             || receipt.sample_rate == 0
         {
             return Err(SessionError::InvalidEdit(
@@ -334,9 +333,9 @@ pub(crate) fn assign(
     name: &str,
 ) -> Result<TrackId, SessionError> {
     validate_name(name)?;
-    if root > 127 || asset.audio().frames.len() > MAX_FRAMES {
+    if root > 127 {
         return Err(SessionError::InvalidEdit(
-            "prepared sample exceeds frame or MIDI root bounds",
+            "prepared sample exceeds the MIDI root bounds",
         ));
     }
     if asset.source_channels() > 2
@@ -864,23 +863,12 @@ pub(crate) fn slice_to_drum_rack(
         if let Some((audio, channels)) = edit.document.resident_sample(Path::new(reference)) {
             (Cow::Borrowed(audio.as_ref()), channels)
         } else {
-            let file = File::open(edit.document.resolve_sample(reference)?)?;
-            let mut reader = WavReader::open_bounded(file, (MAX_FRAMES * 16) as u64)?;
-            if !(1..=MAX_FRAMES).contains(&reader.len()) {
-                return Err(SessionError::InvalidEdit("invalid Sampler source length"));
-            }
-            let mut frames = vec![[0.0; 2]; reader.len()];
-            reader.read_frames(0, &mut frames)?;
-            (
-                Cow::Owned(Audio {
-                    sample_rate: reader.sample_rate(),
-                    frames,
-                }),
-                reader.channels(),
-            )
+            let path = edit.document.resolve_sample(reference)?;
+            let (audio, channels) = Audio::read_with_channels(&path)?;
+            (Cow::Owned(audio), channels)
         };
     let count = audio.frames.len();
-    if !(1..=MAX_FRAMES).contains(&count) || audio.sample_rate == 0 || !matches!(channels, 1 | 2) {
+    if count == 0 || audio.sample_rate == 0 || !matches!(channels, 1 | 2) {
         return Err(SessionError::InvalidEdit("invalid Sampler source format"));
     }
     let frame = |value| (f64::from(value) * count as f64).round() as usize;

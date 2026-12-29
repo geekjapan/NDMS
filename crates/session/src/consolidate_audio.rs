@@ -495,7 +495,7 @@ fn sampler_source_region(
     let frame =
         |fraction: f64| offset as usize + (frames as f64 * fraction).round_ties_even() as usize;
     let region = frame(start)..frame(end);
-    if region.is_empty() || region.len() > MAX_BOUNCE_FRAMES {
+    if region.is_empty() {
         return Err(SessionError::InvalidEdit("invalid sampler source length"));
     }
     Ok(region)

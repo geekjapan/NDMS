@@ -88,7 +88,7 @@ fn insert_row(session: &ProjectSession, effect: EffectId) -> &serde_json::Value 
 }
 
 fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
-    let input = ndms_import::decode_preview(path, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
+    let input = ndms_import::decode_preview(path, usize::MAX, || false)
         .map_err(|error| error.to_string())?;
     PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
         .map_err(|error| error.to_string())
