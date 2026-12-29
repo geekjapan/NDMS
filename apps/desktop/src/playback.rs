@@ -334,6 +334,7 @@ impl LiveHostedPlan {
 #[derive(Clone)]
 struct HostedWorker {
     binding: HostedBinding,
+    facts: hosted_loading::CardFacts,
     automation: Option<ndms_mcp::ApprovedHostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
@@ -1144,6 +1145,7 @@ impl HostedPlan {
             let insert = insert.map_err(|error| error.to_string())?;
             workers.push(HostedWorker {
                 binding,
+                facts: hosted_loading::CardFacts::from(&info),
                 automation,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
@@ -5760,12 +5762,17 @@ mod hosted_tests {
                 std::thread::yield_now();
             }
             assert_eq!(playback.mcp_hosted_automation(&session).len(), 1);
+            let facts = playback.track_hosted_facts(&session);
+            let facts = facts.get(&device).unwrap();
+            assert_eq!(facts.parameters, 1);
+            assert_eq!(facts.latency_ms, 0.0);
             playback
                 .snapshot
                 .as_mut()
                 .unwrap()
                 .hosted_callback_exceeds_pipeline = true;
             assert!(playback.mcp_hosted_automation(&session).is_empty());
+            assert!(playback.track_hosted_facts(&session).is_empty());
             playback
                 .snapshot
                 .as_mut()
@@ -5785,6 +5792,19 @@ mod hosted_tests {
 
             let reopened = ProjectSession::new(session.document().clone());
             assert!(!playback.hosted_plan(&reopened)?.is_active());
+            assert!(playback.track_hosted_facts(&reopened).is_empty());
+            session.apply(
+                session.stamp(),
+                &[
+                    Command::RemoveDevice { device },
+                    Command::InsertHostedPlugin {
+                        track,
+                        index: 0,
+                        plugin_id,
+                    },
+                ],
+            )?;
+            assert!(playback.track_hosted_facts(&session).is_empty());
         }
         Ok(())
     }

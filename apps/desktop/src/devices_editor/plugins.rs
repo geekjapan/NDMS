@@ -61,6 +61,7 @@ pub(super) struct PluginInspector {
     save_card_pictures: bool,
     notice: Option<(DeviceId, String)>,
     failed_loads: HashMap<DeviceId, FailedLoad>,
+    pub(super) playback_facts: HashMap<DeviceId, hosted_loading::CardFacts>,
     pub(super) playback_loads: HashMap<(TrackId, DeviceId), hosted_loading::Status>,
     pub(super) playback_load_action: Option<(
         ndms_session::Stamp,
@@ -998,7 +999,13 @@ impl PluginInspector {
                     .and_then(|catalog| catalog.as_ref().ok())
                     .and_then(|catalog| catalog.iter().find(|item| item.id == plugin))
             });
-            card::info(ui, plugin, descriptor, info);
+            let facts = info.map(hosted_loading::CardFacts::from).or_else(|| {
+                self.playback_facts
+                    .get(&card.id)
+                    .copied()
+                    .filter(|_| self.processing_allowed(session, card))
+            });
+            card::info(ui, plugin, descriptor, facts);
             let info_bottom = backdrop.as_ref().map(|picture| picture.bottom(ui));
             full_picture_bottom = info_bottom
                 .filter(|_| modular_small.map_or_else(|| ViewState::load(ui).full, |small| !small));
@@ -1088,7 +1095,14 @@ impl PluginInspector {
                         "Load plug-in parameters to use MIDI Learn mappings for this device.",
                     ));
                 }
-                let parameters = view.full && ui.button("Load plug-in parameters").clicked();
+                if facts.is_none() {
+                    ui.label(theme::secondary(
+                        "Load parameters to see the count and latency.",
+                    ));
+                }
+                let parameters = (view.full || facts.is_none()) && ui.button("Load plug-in parameters")
+                    .on_hover_text("Start the approved plug-in to read its parameters without enabling audio processing.")
+                    .clicked();
                 let native = supports_native_editor(plugin)
                     && open_editor_button(ui, self.pending_open.is_none());
                 if !parameters && !native {

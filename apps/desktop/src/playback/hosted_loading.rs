@@ -12,6 +12,25 @@ use journal::{Journal, Marker};
 const LOAD_WAIT: Duration = Duration::from_secs(30);
 const LOAD_WATCHDOG: Duration = Duration::from_secs(24 * 60 * 60);
 
+#[derive(Clone, Copy)]
+pub(crate) struct CardFacts {
+    pub parameters: usize,
+    pub latency_ms: f64,
+}
+
+impl From<&PluginInfo> for CardFacts {
+    fn from(info: &PluginInfo) -> Self {
+        Self {
+            parameters: info.parameters.len(),
+            latency_ms: if info.sample_rate > 0.0 {
+                1000.0 * f64::from(info.latency_frames) / info.sample_rate
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
 pub(crate) enum Status {
     Loading,
     TimedOut,
@@ -638,6 +657,34 @@ impl Playback {
         let (journal, interrupted) = Journal::open(state_root)?;
         self.hosted_loads.journal = journal;
         Ok(interrupted)
+    }
+
+    pub(crate) fn track_hosted_facts(
+        &self,
+        session: &ProjectSession,
+    ) -> HashMap<DeviceId, CardFacts> {
+        if !self.installed_hosted_workers_ready(session) {
+            return HashMap::new();
+        }
+        self.hosted_workers
+            .iter()
+            .filter_map(|worker| {
+                let binding = &worker.binding;
+                let HostedOwner::Track { track, device } = binding.owner else {
+                    return None;
+                };
+                let (_, node) = session.hosted_device(track, device, binding.id)?;
+                (node["bypassed"] != true
+                    && node["state"].as_str() == binding.state.as_deref()
+                    && self.hosted_permissions.iter().any(|permission| {
+                        permission.owner == binding.owner
+                            && permission.id == binding.id
+                            && permission.generation == session.stamp().generation
+                            && same_binary(permission.binary.as_ref(), binding.binary.as_ref())
+                    }))
+                .then_some((device, worker.facts))
+            })
+            .collect()
     }
 
     pub(crate) fn hosted_load_status(

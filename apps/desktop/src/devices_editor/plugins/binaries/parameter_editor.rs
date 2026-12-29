@@ -154,8 +154,17 @@ fn exercise(format: BinaryFormat, variable: &str, parameter: &str) {
     binaries
         .approved
         .insert(plugin, (descriptor, binary.clone()));
+    let idle = screen.wait("Load parameters to see the count and latency.");
+    assert!(
+        !idle
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("Parameters — · Latency —"))
+    );
+    assert!(screen.app.device_editor.plugins.editor.is_none());
     screen.input("Open editor", None);
     screen.wait("50 %");
+    screen.wait("1 parameters · 0.0 ms latency");
     screen.input(parameter, Some(0.25));
     screen.wait("25 %");
     screen.input("Close editor", None);

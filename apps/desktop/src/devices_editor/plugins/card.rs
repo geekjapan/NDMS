@@ -55,7 +55,7 @@ pub(super) fn info(
     ui: &mut Ui,
     plugin: PluginId,
     descriptor: Option<&PluginDescriptor>,
-    info: Option<&PluginInfo>,
+    facts: Option<super::hosted_loading::CardFacts>,
 ) {
     let vendor = descriptor
         .and_then(|descriptor| descriptor.vendor.as_deref())
@@ -67,17 +67,12 @@ pub(super) fn info(
         PluginId::Vst3(_) => "VST3",
     };
     ui.label(theme::secondary(format!("{vendor} · {format}")));
-    let summary = info.map_or_else(
-        || String::from("Parameters — · Latency —"),
-        |info| {
-            format!(
-                "{} parameters · {:.1} ms latency",
-                info.parameters.len(),
-                1000.0 * f64::from(info.latency_frames) / info.sample_rate
-            )
-        },
-    );
-    ui.label(theme::secondary(summary));
+    if let Some(facts) = facts {
+        ui.label(theme::secondary(format!(
+            "{} parameters · {:.1} ms latency",
+            facts.parameters, facts.latency_ms
+        )));
+    }
 }
 
 impl ParameterCard {
