@@ -2,6 +2,22 @@
 
 use super::*;
 
+pub(super) fn main_pair(requested: ChannelPair, channels: u16) -> ChannelPair {
+    let left = requested.left;
+    let adjacent = ChannelPair {
+        left,
+        right: if requested.right == left {
+            left
+        } else {
+            left.saturating_add(1)
+        },
+    };
+    adjacent
+        .available(channels)
+        .or_else(|| ChannelPair::default().available(channels))
+        .unwrap_or_default()
+}
+
 pub(super) struct Routing {
     physical: OutputConfig,
     latency_ns: u64,

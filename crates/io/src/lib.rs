@@ -1111,6 +1111,69 @@ mod tests {
     }
 
     #[test]
+    fn f2062_saved_main_and_cue_survive_four_to_three_to_four_outputs() {
+        let saved = ChannelPair { left: 2, right: 3 };
+        for channels in [4, 3, 4] {
+            let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+            let (mut control, mut endpoint) = ndms_realtime::connect(
+                renderer,
+                GraphStamp {
+                    generation: 1,
+                    revision: 0,
+                },
+            );
+            let (_, _, mut monitor) = monitor::connect();
+            let counters = Counters::default();
+            let pair = saved.available(channels).unwrap();
+            let config = OutputConfig {
+                device_id: "test:ports".into(),
+                device_name: "Synthetic".into(),
+                sample_rate: 48_000,
+                channels,
+                pair,
+                cue_pair: None,
+                buffer_frames: Some(1),
+                latency_frames: None,
+                sample_format: "f32".into(),
+            };
+            control
+                .play_after_count_in(
+                    2,
+                    Box::new(|main, cue| {
+                        main.fill([0.75, -0.25]);
+                        if let Some(cue) = cue {
+                            cue.fill([0.125, -0.5]);
+                        }
+                    }),
+                )
+                .unwrap();
+            let mut render = || {
+                let mut frame = vec![f32::NAN; usize::from(channels)];
+                write_output(
+                    &mut endpoint,
+                    &mut frame,
+                    &config,
+                    &counters,
+                    &mut monitor,
+                    std::convert::identity,
+                );
+                frame
+            };
+            if channels == 3 {
+                assert_eq!(render(), [0.0, 0.0, 0.25]);
+            } else {
+                assert_eq!(render(), [0.0, 0.0, 0.75, -0.25]);
+            }
+            counters.set_output_pairs(ChannelPair::default(), Some(pair));
+            if channels == 3 {
+                assert_eq!(render(), [0.75, -0.25, -0.1875]);
+            } else {
+                assert_eq!(render(), [0.75, -0.25, 0.125, -0.5]);
+            }
+        }
+    }
+
+    #[test]
     fn f2062_live_pairs_change_on_the_next_block_without_restarting() {
         let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
         let (mut control, mut endpoint) = ndms_realtime::connect(

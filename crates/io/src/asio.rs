@@ -128,22 +128,10 @@ impl Output {
         if channels == 0 {
             return Err(backend_error("start ASIO", "invalid output channel count"));
         }
-        let left = if settings.pair.left < channels {
-            settings.pair.left
-        } else {
-            0
-        };
-        let right = if left + 1 < channels
-            && !(left == settings.pair.left && left == settings.pair.right)
-        {
-            left + 1
-        } else {
-            left
-        };
-        let pair = ChannelPair { left, right };
+        let pair = asio_output::main_pair(settings.pair, channels);
         if let Some(cue) = settings.cue_pair {
             cue.validate(channels)?;
-            if [left, right]
+            if [pair.left, pair.right]
                 .iter()
                 .any(|c| *c == cue.left || *c == cue.right)
             {
