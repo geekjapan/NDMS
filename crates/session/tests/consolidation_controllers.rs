@@ -470,3 +470,78 @@ fn a_loop_expands_discrete_events_with_notes_and_keeps_the_unedited_pattern() {
         );
     }
 }
+
+#[test]
+fn same_beat_points_are_resolved_before_sampling_and_the_merge_stays_editable() {
+    let mut session = fixture(json!([{
+        "startBeat":0,"lengthBeats":3,"notes":[],"controllers":[
+            {"ctl":64,"beats":[1.75,0.25,0.25,2.75],"values":[0,0.25,0.5,0.75]},
+            {"ctl":128,"beats":[0.5,0.5,2.5],"values":[0.75,-0.25,0.75]},
+            {"ctl":129,"beats":[0,1,1,2],"values":[0,0.25,0.875,0.25]}
+        ]
+    }]));
+    consolidate(&mut session, 0.5, 2.5);
+    let [left, right, merged] = clips(&session) else {
+        panic!()
+    };
+    assert_lane(merged, 64, &[0., 1.25], &[0.5, 0.], &[]);
+    assert_lane(merged, 128, &[0., 2.], &[-0.25, 0.], &[]);
+    assert_lane(
+        merged,
+        129,
+        &[0., 0.5, 1.5, 2.],
+        &[0.4375, 0.875, 0.25, 0.25],
+        &[],
+    );
+    assert_lane(left, 64, &[0.25], &[0.5], &[]);
+    assert_lane(right, 128, &[0.], &[0.75], &[]);
+    let after = session.document().manifest().clone();
+    let clip = session
+        .clip_id(session.track_id(0).unwrap(), ClipKind::Midi, 2)
+        .unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetControllerPoint {
+                clip,
+                controller: 128,
+                beat: 1.,
+                value: Some(-0.75),
+            }],
+        )
+        .unwrap();
+    assert_lane(
+        &clips(&session)[2],
+        128,
+        &[0., 1., 2.],
+        &[-0.25, -0.75, 0.],
+        &[],
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn an_inactive_overlap_stays_silent_and_keeps_its_original_clip_and_identity() {
+    let muted = json!({"startBeat":3,"lengthBeats":1,"active":false,
+        "notes":[{"pitch":60,"start":0.25,"length":0.25}],
+        "controllers":[{"ctl":2,"beats":[0],"values":[1]}]
+    });
+    let mut session = fixture(json!([muted, performance()]));
+    let track = session.track_id(0).unwrap();
+    let id = session.clip_id(track, ClipKind::Midi, 0);
+    consolidate(&mut session, 2., 6.);
+    let [preserved, merged] = clips(&session) else {
+        panic!()
+    };
+    assert_eq!(*preserved, muted);
+    assert_eq!(session.clip_id(track, ClipKind::Midi, 0), id);
+    assert_eq!(merged["notes"].as_array().unwrap().len(), 1);
+    assert!(
+        merged["controllers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|lane| lane["ctl"] != 2)
+    );
+}
