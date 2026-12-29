@@ -102,7 +102,7 @@ impl MidiPreview {
     }
 
     pub fn prepare(document: &ProjectDocument, sample_rate: f64) -> Result<Self, RenderError> {
-        let tempo = crate::prepare::playback_tempo(document.manifest())?;
+        let tempo = TempoMap::from_manifest(document.manifest())?;
         Self::prepare_at_tempo(document, sample_rate, &tempo)
     }
 
@@ -152,7 +152,7 @@ impl MidiPreview {
         track: usize,
         scene: usize,
     ) -> Result<Self, RenderError> {
-        let tempo = crate::prepare::playback_tempo(document.manifest())?;
+        let tempo = TempoMap::from_manifest(document.manifest())?;
         let notes = ndms_midi::SlotNotes::prepare(document, &tempo, sample_rate, track, scene)?;
         Ok(Self {
             edit: PreviewEdit::Slot(notes),
@@ -169,7 +169,7 @@ impl MidiPreview {
     ) -> Result<Self, RenderError> {
         let tempo = match manual_tempo {
             Some(bpm) => TempoMap::constant(bpm)?,
-            None => crate::prepare::playback_tempo(document.manifest())?,
+            None => TempoMap::from_manifest(document.manifest())?,
         };
         let mut prepared = Self::prepare_at_tempo(document, sample_rate, &tempo)?;
         if let PreviewEdit::Midi(schedule) = &mut prepared.edit {

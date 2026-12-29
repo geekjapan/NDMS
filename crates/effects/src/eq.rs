@@ -66,11 +66,11 @@ pub(crate) fn prepare(
     let bands = std::array::from_fn(|band| target_band(&params, band, rate));
     let phase = match phase_mode(params[PHASE]) {
         1 => Phase::Natural(Box::default()),
-        2 => Phase::Linear(Box::new(Linear::new(params[QUALITY].round() as usize))),
+        2 => Phase::Linear(Box::new(Linear::prepare(params[QUALITY].round() as usize))),
         _ => Phase::Zero,
     };
     let dsp_rate = phase.rate(rate);
-    Ok(Box::new(Eq {
+    let mut eq = Box::new(Eq {
         params,
         rate,
         phase,
@@ -90,8 +90,12 @@ pub(crate) fn prepare(
         quiet_frames: 0,
         meter: None,
         call: DeviceCall::default(),
-        designed: None,
-    }))
+        kernel_changed: true,
+        kernel_solo: false,
+        heard: false,
+    });
+    eq.update_kernel(0);
+    Ok(eq)
 }
 
 fn clamp_parameter(index: usize, value: f32) -> f32 {
@@ -144,7 +148,7 @@ enum Route {
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Band {
     enabled: bool,
     shape: Shape,
@@ -154,17 +158,13 @@ struct Band {
 }
 
 impl Band {
-    const OFF: Self = Self {
-        enabled: false,
-        shape: Shape::Bell,
-        slope: 0,
-        route: Route::Stereo,
-        controls: [0.0; 3],
-    };
-
     fn frequency(&self) -> f64 {
-        f64::from(exp2(self.controls[0] as f32))
+        frequency_of(self.controls)
     }
+}
+
+fn frequency_of(controls: [f64; 3]) -> f64 {
+    f64::from(exp2(controls[0] as f32))
 }
 
 fn target_band(params: &[f32; PARAMS], band: usize, rate: f64) -> Band {
@@ -326,25 +326,21 @@ impl BandDsp {
     }
 
     fn glide(&mut self, band: Band, ratio: f64, rate: f64, adaptive: bool) {
-        if self
-            .controls
-            .is_some_and(|controls| controls != band.controls)
+        if let Some(controls) = &mut self.controls
+            && *controls != band.controls
         {
-            self.approach(band.controls, ratio);
+            for (index, (current, target)) in controls.iter_mut().zip(band.controls).enumerate() {
+                *current += ratio * (target - *current);
+                if (*current - target).abs() < if index == 1 { 1e-4 } else { 1e-5 } {
+                    *current = target;
+                }
+            }
             self.refresh(band, rate, adaptive);
         }
     }
 
-    /// Move the controls towards their target. A band that was off starts there.
-    fn approach(&mut self, target: [f64; 3], ratio: f64) -> [f64; 3] {
-        let controls = self.controls.get_or_insert(target);
-        for (index, (current, target)) in controls.iter_mut().zip(target).enumerate() {
-            *current += ratio * (target - *current);
-            if (*current - target).abs() < if index == 1 { 1e-4 } else { 1e-5 } {
-                *current = target;
-            }
-        }
-        *controls
+    fn arrived(&self, band: &Band) -> bool {
+        !band.enabled || self.controls == Some(band.controls)
     }
 
     fn settled_identity(&self, band: &Band) -> bool {
@@ -411,51 +407,13 @@ struct Eq {
     quiet_frames: usize,
     meter: Option<Meter>,
     call: DeviceCall,
-    /// The bands and adaptive Q behind the kernel of the linear phase.
-    designed: Option<([Band; BANDS], bool)>,
+    kernel_changed: bool,
+    kernel_solo: bool,
+    /// The linear-phase filter has played a call since it was prepared or reset.
+    heard: bool,
 }
 
 impl Eq {
-    /// Nota moves the bands and designs the kernel once for each call (EqDsp.cpp 254-307).
-    fn follow_linear(&mut self, frames: usize) {
-        let Phase::Linear(linear) = &mut self.phase else {
-            return;
-        };
-        let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
-        let solo = self.params[SOLO].round() >= 1.0;
-        let ratio = if solo {
-            0.0
-        } else {
-            1.0 - (-(frames as f64) / (0.02 * self.rate)).exp()
-        };
-        let mut bands = self.target;
-        for (state, band) in self.bands.iter_mut().zip(&mut bands) {
-            if band.enabled {
-                band.controls = state.approach(band.controls, ratio);
-            } else {
-                state.controls = None;
-            }
-        }
-        // The kernel only delays the input while a band is soloed.
-        let design = if solo {
-            ([Band::OFF; BANDS], false)
-        } else {
-            (bands, adaptive)
-        };
-        if self.designed == Some(design) {
-            return;
-        }
-        self.designed = Some(design);
-        let (bands, adaptive) = design;
-        let coefficients = build_bands(bands, self.rate, adaptive);
-        let matrix = bands
-            .iter()
-            .any(|band| band.enabled && band.route != Route::Stereo);
-        linear.design(matrix, |bin, size| {
-            linear_response(bands, &coefficients, bin, size, self.rate)
-        });
-    }
-
     fn update(&mut self) {
         self.dirty = false;
         self.target = std::array::from_fn(|band| target_band(&self.params, band, self.rate));
@@ -625,6 +583,12 @@ impl Processor for Eq {
     }
 
     fn reset(&mut self) {
+        let settled = !self.kernel_changed
+            && self
+                .bands
+                .iter()
+                .zip(&self.target)
+                .all(|(state, band)| state.arrived(band));
         self.bands = Default::default();
         self.solo = Default::default();
         self.soloed = None;
@@ -638,8 +602,16 @@ impl Processor for Eq {
         }
         match &mut self.phase {
             Phase::Linear(linear) => {
-                linear.reset();
-                self.designed = None;
+                self.heard = false;
+                linear.reset(settled);
+                if settled {
+                    let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
+                    for (state, &band) in self.bands.iter_mut().zip(&self.target) {
+                        state.refresh(band, self.rate, adaptive);
+                    }
+                } else {
+                    self.kernel_changed = true;
+                }
             }
             Phase::Natural(natural) => **natural = Natural::default(),
             Phase::Zero => {}
@@ -708,7 +680,7 @@ impl Processor for Eq {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        !matches!(index as usize, PHASE | QUALITY) && index < self.parameter_count()
+        (index as usize) < PARAMS && !matches!(index as usize, PHASE | QUALITY)
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
@@ -721,6 +693,7 @@ impl Processor for Eq {
             }
             self.params[index] = value;
             self.dirty = true;
+            self.kernel_changed |= matches!(index, 0..=SCALE | ADAPTIVE_Q);
             if let Some(meter) = &self.meter {
                 meter.controls(
                     self.params[59],
@@ -743,10 +716,8 @@ impl Processor for Eq {
         if self.dirty {
             self.update();
         }
-        let call = self.call.enter(frames.len());
-        if self.call.starts() {
-            self.follow_linear(call);
-        }
+        let remaining = self.call.enter(frames.len());
+        self.update_kernel(remaining);
         let sidechain = context
             .sidechain
             .filter(|key| key.frames.len() >= frames.len());
@@ -903,30 +874,83 @@ impl Processor for Eq {
     }
 }
 
+impl Eq {
+    /// Move the bands of the linear-phase filter toward their settings and rewrite its kernel.
+    /// Nota does this at the start of each device call, which has `remaining` frames left.
+    fn update_kernel(&mut self, remaining: usize) {
+        let Phase::Linear(linear) = &mut self.phase else {
+            return;
+        };
+        let solo = self.params[SOLO].round() >= 1.0;
+        let mut write = std::mem::take(&mut self.kernel_changed) || solo != self.kernel_solo;
+        if !write && !self.call.starts() {
+            return;
+        }
+        self.kernel_solo = solo;
+        // The first call starts at the settings that it finds, not at the prepared ones
+        // (`fresh` in EqDsp.cpp 156-162).
+        if remaining > 0 && !std::mem::replace(&mut self.heard, true) && write {
+            linear.reset(false);
+            for state in &mut self.bands {
+                state.controls = None;
+            }
+        }
+        let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
+        if write {
+            for (state, &band) in self.bands.iter_mut().zip(&self.target) {
+                state.refresh(band, self.rate, adaptive);
+            }
+        }
+        if solo {
+            if write {
+                linear.update(false, |_, _, _| [1.0, 0.0, 0.0, 1.0]);
+            }
+            return;
+        }
+        let ratio = 1.0 - (-(remaining as f64) / (0.02 * self.rate)).exp();
+        for (state, &band) in self.bands.iter_mut().zip(&self.target) {
+            if !state.arrived(&band) {
+                state.glide(band, ratio, self.rate, adaptive);
+                write = true;
+            }
+        }
+        if write {
+            let matrix = self
+                .target
+                .iter()
+                .any(|band| band.enabled && band.route != Route::Stereo);
+            linear.update(matrix, |bin, cosine, size| {
+                linear_response(&self.target, &self.bands, (bin, cosine, size), self.rate)
+            });
+        }
+    }
+}
+
 fn linear_response(
-    bands: [Band; BANDS],
-    cascades: &[Cascade; BANDS],
-    bin: usize,
-    size: usize,
+    bands: &[Band; BANDS],
+    states: &[BandDsp; BANDS],
+    (bin, cosine, size): (usize, f64, usize),
     rate: f64,
 ) -> [f32; 4] {
     let step = rate / size as f64;
     let frequency = bin as f64 * step;
-    let omega = TAU * bin as f64 / size as f64;
     let mut matrix = [1.0, 0.0, 0.0, 1.0];
-    for (band, cascade) in bands.into_iter().zip(cascades) {
+    for (band, state) in bands.iter().zip(states) {
         if !band.enabled || band.shape == Shape::AllPass {
             continue;
         }
         let h = if band.slope == 8 && matches!(band.shape, Shape::LowCut | Shape::HighCut) {
             brickwall_gain(
                 frequency,
-                band.frequency(),
+                frequency_of(state.controls.unwrap_or(band.controls)),
                 step,
                 band.shape == Shape::LowCut,
             )
         } else {
-            cascade.magnitude_squared(omega).max(0.0).sqrt()
+            let cascade = &state.cascade;
+            filter::magnitude_squared_at(&cascade.coefficients[..cascade.len], cosine)
+                .max(0.0)
+                .sqrt()
         };
         let [ll, lr, rl, rr] = matrix;
         matrix = match band.route {

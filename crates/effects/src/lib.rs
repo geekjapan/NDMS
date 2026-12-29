@@ -6,8 +6,8 @@ mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{
-    LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
-    accepts_live_action, builtin_actions,
+    LearnedKey, LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
+    accepts_live_action, builtin_actions, commits_learned_key,
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
@@ -29,6 +29,7 @@ mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
+mod song_clock;
 pub use rhythmic::AutoShiftScale;
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
@@ -43,7 +44,8 @@ pub use delay::reverb_comb_wrap_selftest;
 pub use dynamics::ceiling::{TruePeak as TruePeakMeter, TruePeakCoeffs, true_peak_coeffs};
 pub use metadata::{
     MidiKeyMode, ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain,
-    builtin_default_sidechain_tap_pre, builtin_midi_key_mode, builtin_parameters,
+    builtin_default_sidechain_tap_pre, builtin_midi_key_controls, builtin_midi_key_mode,
+    builtin_parameters,
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
@@ -215,6 +217,16 @@ fn take_ramp_frames(ramp: &mut usize, call: usize) -> usize {
     }
 }
 
+/// The longest look-ahead is the slow response of Level.
+const LOOKAHEAD_SECONDS: f64 = 0.020;
+
+/// Controls that move the look-ahead of a device while it plays.
+const LOOKAHEAD: [(&str, &[usize]); 3] = [
+    ("compressor", &[7]),
+    ("ceiling", &[5, 7]),
+    ("auto-gain", &[4, 7]),
+];
+
 /// Hand the meter that readers of `next` already follow to the processor that plays on.
 pub(crate) fn swap_meter<'a, P: Processor, M>(
     next: &mut P,
@@ -249,16 +261,18 @@ pub trait Processor: Send + std::any::Any {
     fn capture_active(&self) -> bool {
         false
     }
-    fn parameter_count(&self) -> u32;
-    fn set_parameter(&mut self, index: u32, value: f32);
-
     /// Start a call of the engine, once its lanes are set. Nota decides here whether the call
     /// hands notes to a device.
     fn begin_call(&mut self) {}
+    fn parameter_count(&self) -> u32;
+    fn set_parameter(&mut self, index: u32, value: f32);
 
     /// Set the held pitch classes for the next processing span on the audio thread.
     /// None means no route; Some(0) means a routed but empty key.
     fn set_midi_key_mask(&mut self, _mask: Option<u16>) {}
+
+    /// Tell which track keys the device. Only its texts mention it.
+    fn set_key_source(&mut self, _track: Option<i64>) {}
 
     fn set_midi_key(&mut self, key: MidiKey) {
         if let MidiKey::PitchClasses(mask) = key {
@@ -351,6 +365,10 @@ pub trait Processor: Send + std::any::Any {
     }
 
     fn utility_gain_match(&self) -> Option<UtilityGain> {
+        None
+    }
+
+    fn learned_key(&self) -> Option<LearnedKey> {
         None
     }
 
@@ -460,12 +478,13 @@ fn reads_state(id: &str) -> bool {
     )
 }
 
-/// Whether a built-in insert accepts this raw control with its saved parameters.
+/// Whether lanes, macros, CV links and controllers can move this raw control of a saved insert.
 pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
-    authored_builtin_kind(device).is_some_and(|kind| builtin_kind_mappable(kind, parameter))
+    authored_builtin_parameters(device)
+        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter))
 }
 
-fn authored_builtin_kind(device: &Value) -> Option<u32> {
+fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     if !device["pluginId"].is_null()
         || device
             .get("bypassed")
@@ -480,23 +499,19 @@ fn authored_builtin_kind(device: &Value) -> Option<u32> {
     };
     (params.len() <= builtin_parameters(kind)?.len()
         && params.iter().all(|value| finite_parameter(value).is_some()))
-    .then_some(kind)
+    .then_some((kind, params))
 }
 
-/// Whether a macro, cable or lane can move this raw control of a built-in kind. Nota refuses the
-/// settings that fix the latency of a device (Device.h 107-119). Color's retired Mode and
-/// Shutter's pattern output drive no DSP.
-pub fn builtin_kind_mappable(kind: u32, parameter: usize) -> bool {
-    const FIXED: [(&str, usize); 3] = [
-        ("utility", 15),
-        ("color", 24),
-        ("shutter", rhythmic::PATTERN_OUT),
-    ];
-    builtin_is_supported(kind)
-        && builtin_id(kind).is_some_and(|id| !FIXED.contains(&(id, parameter)))
-        && builtin_parameters(kind)
-            .and_then(|parameters| parameters.get(parameter))
-            .is_some_and(|info| info.flags & ParameterInfo::CONFIG == 0)
+/// Whether lanes, macros, CV links and controllers can move this raw control. The effect's
+/// other settings do not matter.
+pub fn builtin_parameter_mappable_with(kind: u32, parameter: usize) -> bool {
+    let (Some(id), Some(info)) = (
+        builtin_id(kind).filter(|id| factory(id).is_some()),
+        builtin_parameters(kind).and_then(|parameters| parameters.get(parameter)),
+    ) else {
+        return false;
+    };
+    info.flags & ParameterInfo::CONFIG == 0 && !metadata::configures_latency(id, parameter)
 }
 
 fn finite_parameter(value: &Value) -> Option<f32> {
@@ -531,23 +546,14 @@ struct ParameterState {
     touched: bool,
 }
 
-/// The longest look-ahead is the slow response of Level.
-const LOOKAHEAD_SECONDS: f64 = 0.020;
-
-/// Controls that move the look-ahead of a device while it plays.
-const LOOKAHEAD: [(&str, &[usize]); 3] = [
-    ("compressor", &[7]),
-    ("ceiling", &[5, 7]),
-    ("auto-gain", &[4, 7]),
-];
-
 pub struct Effect {
-    kind: u32,
     parameters: Box<[ParameterState]>,
     id: Option<&'static str>,
     processor: Option<Box<dyn Processor>>,
     sample_rate: f64,
     observation: Option<observation::Observation>,
+    /// Frames that the meters still need to fall to rest.
+    meters_fall: usize,
     actions: Option<ActionQueue>,
     /// Latency that the graph compensates while a control moves the look-ahead of the device.
     lookahead: Option<usize>,
@@ -600,12 +606,12 @@ impl Effect {
             .ok_or_else(|| EffectError::Invalid("bypassed must be a boolean".into()))?;
         if bypassed {
             return Ok(Self {
-                kind: kind as u32,
                 id,
                 processor: None,
                 parameters: Box::default(),
                 sample_rate,
                 observation: None,
+                meters_fall: 0,
                 actions: None,
                 lookahead: None,
             });
@@ -652,11 +658,11 @@ impl Effect {
             .then(|| processor.latency_frames());
         Ok(Self {
             parameters,
-            kind: kind as u32,
             id: Some(id),
             processor: Some(processor),
             sample_rate,
             observation: None,
+            meters_fall: 0,
             actions: None,
             lookahead,
         })
@@ -733,11 +739,8 @@ impl Effect {
     /// device while it plays. The compensation stays, as Nota recomputes it only for an edit
     /// (EngineDeviceParams.cpp 116-131).
     pub fn latency_frames(&self) -> usize {
-        self.lookahead.unwrap_or_else(|| {
-            self.processor
-                .as_deref()
-                .map_or(0, Processor::latency_frames)
-        })
+        self.lookahead
+            .unwrap_or_else(|| self.playing_latency_frames())
     }
 
     /// Latency at the look-ahead that the device plays with now.
@@ -784,13 +787,6 @@ impl Effect {
         )
     }
 
-    /// Whether playback leaves out a lane on this control
-    /// (RenderParameterAutomation.cpp 104 and 131).
-    pub fn ignores_automation(&self, index: u32) -> bool {
-        (index as usize) < self.parameters.len()
-            && !builtin_kind_mappable(self.kind, index as usize)
-    }
-
     pub fn is_idle(&self) -> bool {
         !self.actions.as_ref().is_some_and(ActionQueue::is_pending)
             && self.processor.as_deref().is_none_or(Processor::is_idle)
@@ -801,15 +797,39 @@ impl Effect {
     }
 
     pub fn needs_stopped_idle_render(&self) -> bool {
-        self.processor
-            .as_deref()
-            .is_some_and(Processor::needs_stopped_idle_render)
+        self.meters_fall > 0
+            || self
+                .processor
+                .as_deref()
+                .is_some_and(Processor::needs_stopped_idle_render)
     }
 
     pub fn has_pending_update(&self) -> bool {
-        self.processor
-            .as_deref()
-            .is_some_and(Processor::has_pending_update)
+        self.meters_fall > 0
+            || self
+                .processor
+                .as_deref()
+                .is_some_and(Processor::has_pending_update)
+    }
+
+    /// Nota runs the devices of a stopped song on, so these meters fall to rest there
+    /// (RenderGraphExecutor.cpp:151). The slowest is the short-term loudness of Ceiling, and
+    /// the peaks of Dynamic EQ need four seconds to reach -120 dB.
+    fn follow_meters(&mut self, frames: &[Frame], context: &ProcessContext<'_>) {
+        if self.observation.is_none()
+            || !matches!(
+                self.id,
+                Some("auto-filter" | "ceiling" | "dynamic-eq" | "shutter")
+            )
+        {
+            return;
+        }
+        let key = context.sidechain.map_or(&[][..], |key| key.frames);
+        self.meters_fall = if quiet_audio(frames) && quiet_audio(key) {
+            self.meters_fall.saturating_sub(frames.len())
+        } else {
+            (self.sample_rate * 5.0) as usize
+        };
     }
 
     pub fn cv_output(&self, index: u32) -> Option<f32> {
@@ -820,6 +840,20 @@ impl Effect {
         self.processor
             .as_deref()
             .is_some_and(|processor| processor.supports_parameter(index))
+    }
+
+    /// Whether lanes, macros, CV links and controllers move this control while audio runs.
+    pub fn automates_parameter(&self, index: u32) -> bool {
+        self.supports_parameter(index)
+            && self
+                .id
+                .is_some_and(|id| !metadata::configures_latency(id, index as usize))
+    }
+
+    pub fn parameter_name(&self, index: u32) -> Option<&'static str> {
+        let kind = DEVICE_IDS.iter().position(|id| self.id == Some(id))?;
+        let info = builtin_parameters(kind as u32)?.get(index as usize)?;
+        Some(info.name)
     }
 
     pub fn parameter_index(&self, key: &str) -> Option<u32> {
@@ -859,10 +893,6 @@ impl Effect {
                     == 0
                     && info.minimum < info.maximum
                     && self.supports_parameter(*i as u32)
-                    // The graph compensates the latency of a new look-ahead after the edit.
-                    && !LOOKAHEAD
-                        .iter()
-                        .any(|&(id, moving)| self.id == Some(id) && moving.contains(i))
             })
             .map(|(i, info)| (i as u32, info.minimum..=info.maximum))
             .chain(
@@ -890,13 +920,6 @@ impl Effect {
         }
     }
 
-    /// Start a call of the engine, once its lanes are set.
-    pub fn begin_call(&mut self) {
-        if let Some(processor) = self.processor.as_deref_mut() {
-            processor.begin_call();
-        }
-    }
-
     /// Set a 12-bit MIDI pitch-class mask before rendering the corresponding span.
     /// None restores the device's unrouted behavior.
     pub fn set_midi_key_mask(&mut self, mask: Option<u16>) {
@@ -919,6 +942,13 @@ impl Effect {
         }
     }
 
+    /// Start a call of the engine, once its lanes are set.
+    pub fn begin_call(&mut self) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.begin_call();
+        }
+    }
+
     pub fn set_ramp_frames(&mut self, frames: usize) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_ramp_frames(frames);
@@ -926,6 +956,7 @@ impl Effect {
     }
 
     pub fn skip_silence(&mut self, frames: usize) {
+        self.meters_fall = self.meters_fall.saturating_sub(frames);
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.skip_silence(frames);
         }
@@ -947,6 +978,7 @@ impl Effect {
     }
 
     pub fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        self.follow_meters(frames, &context);
         if let Some(processor) = self.processor.as_deref_mut() {
             if let Some(actions) = &mut self.actions {
                 actions.drain(|action| {
@@ -969,6 +1001,11 @@ impl Effect {
 
     pub fn utility_gain_match(&self) -> Option<UtilityGain> {
         self.processor.as_deref()?.utility_gain_match()
+    }
+
+    /// The key that Learn would set now. None unless it has heard enough.
+    pub fn learned_key(&self) -> Option<LearnedKey> {
+        self.processor.as_deref()?.learned_key()
     }
 
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
@@ -1046,6 +1083,7 @@ impl Effect {
             }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
+        std::mem::swap(&mut self.meters_fall, &mut previous.meters_fall);
     }
 
     /// Continue DSP while keeping the replacement's pre-published observation when possible.
@@ -1068,6 +1106,7 @@ impl Effect {
             });
         }
         std::mem::swap(next, old);
+        std::mem::swap(&mut self.meters_fall, &mut previous.meters_fall);
     }
 
     /// Attach an observer on the control thread before this effect runs.
@@ -1101,6 +1140,13 @@ impl Effect {
         self.processor
             .as_deref()
             .map_or(0, |processor| processor.read_layer_wave(layer, output))
+    }
+
+    /// Tell the texts of this device which track keys it.
+    pub fn set_key_source(&mut self, track: Option<i64>) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_key_source(track);
+        }
     }
 
     /// Format a device-specific label or status on the control thread.

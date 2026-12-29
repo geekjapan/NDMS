@@ -12,7 +12,9 @@ use eframe::egui::{self, Ui};
 use ndms_engine::{RackAddress, RackControl};
 use ndms_project::ProjectDocument;
 use ndms_racks::{HostedEffectAddress, RackKind};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RhythmEdit, Stamp};
+use ndms_session::{
+    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RhythmEdit, Stamp, TrackId,
+};
 use serde_json::{Value, json};
 
 use super::{Card, Chain, Target, controls};
@@ -22,7 +24,7 @@ use crate::{
         effect_panel::preview::Audition,
         grain, mosaic,
         parameters::{Parameter, parameter_groups, parameters},
-        registered_slug, sampler, twin,
+        registered_slug, sampler, sidechain, twin,
     },
     settings::Language,
     theme,
@@ -350,6 +352,12 @@ impl Page {
                     }
                     _ => None,
                 };
+                if address.key_host(parent).is_some()
+                    && sidechain::card_picks_source(self.builtin)
+                    && !effect_panel::is_compact(card, None)
+                {
+                    sidechain::card(ui, chain.session, chain.track, card, &mut edits);
+                }
                 let audition = address.audition(parent, chain);
                 let view = match destination.clone() {
                     Some(destination) => {
@@ -707,6 +715,39 @@ impl Page {
                         commands.push(rack_command(parent.id, outer_chain, edit));
                     }
                 }
+                Command::SetDeviceSidechain { device, source } if device == id => {
+                    address.write_key(parent, source, (None, None), commands);
+                }
+                Command::SetTrackSidechain {
+                    device_index: Some(_),
+                    source,
+                    part,
+                    tap_pre,
+                    gain_db,
+                    ..
+                } if self.stage == DeviceKind::Audio => {
+                    address.write_key(parent, source, (part, tap_pre), commands);
+                    if let (
+                        Some(gain_db),
+                        ChildAddress::Rack {
+                            outer_chain,
+                            chain,
+                            slot,
+                            ..
+                        },
+                    ) = (gain_db, address)
+                    {
+                        commands.push(rack_command(
+                            parent.id,
+                            outer_chain,
+                            RackEdit::SetSidechainGain {
+                                chain,
+                                slot,
+                                gain_db,
+                            },
+                        ));
+                    }
+                }
                 Command::EditAuroraWavetable { device, osc, edit }
                     if device == id && matches!(self.panel, Some(NativePanel::Aurora(_))) =>
                 {
@@ -857,6 +898,7 @@ impl ChildAddress {
                     )
                 };
                 let mut value = json!({"kind": child.kind, "builtinKind": child.kind, "params": child.params, "bypassed": child.bypassed});
+                self.project_key(parent, context, &mut value);
                 let (params, view) =
                     if stage == DeviceKind::Instrument && child.payload.rack().is_none() {
                         let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
@@ -1116,6 +1158,70 @@ impl ChildAddress {
                     root,
                     program,
                     values,
+                },
+            ));
+        }
+    }
+
+    /// The rack whose saved keys (`nestedSidechains`) this audio child uses.
+    fn key_host(self, parent: Card<'_>) -> Option<i32> {
+        match self.rack_audio(parent)?.0 {
+            ndms_engine::RackAddress::Audio(slot) => i32::try_from(slot).ok(),
+            ndms_engine::RackAddress::Instrument => Some(-1),
+            ndms_engine::RackAddress::Drum(outer) => {
+                Some(ndms_racks::grouping::DRUM_BASE - i32::try_from(outer).ok()?)
+            }
+            ndms_engine::RackAddress::Midi(_) => None,
+        }
+    }
+
+    /// Shows the child's saved key under the names that a track insert uses.
+    fn project_key(self, parent: Card<'_>, context: Chain<'_>, value: &mut Value) {
+        let (Some(host), Some((_, chain, slot))) = (self.key_host(parent), self.rack_audio(parent))
+        else {
+            return;
+        };
+        let manifest = context.session.document().manifest();
+        let bus = match context.session.track_index(context.track) {
+            Some(index) => &manifest["tracks"][index],
+            None => &manifest["master"],
+        };
+        let Some(row) = sidechain::rack_row(bus, host, chain, slot) else {
+            return;
+        };
+        for (from, to) in [
+            ("source", "sidechainSource"),
+            ("part", "sidechainPart"),
+            ("tapPre", "sidechainTapPre"),
+            ("gainDb", "sidechainGain"),
+        ] {
+            value[to] = row[from].clone();
+        }
+    }
+
+    fn write_key(
+        self,
+        parent: Card<'_>,
+        source: Option<TrackId>,
+        (part, tap_pre): (Option<u8>, Option<bool>),
+        commands: &mut Vec<Command>,
+    ) {
+        if let Self::Rack {
+            outer_chain,
+            chain,
+            stage: DeviceKind::Audio,
+            slot,
+        } = self
+        {
+            commands.push(rack_command(
+                parent.id,
+                outer_chain,
+                RackEdit::SetSidechain {
+                    chain,
+                    slot,
+                    source,
+                    part,
+                    tap_pre,
                 },
             ));
         }

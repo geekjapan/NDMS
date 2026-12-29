@@ -262,7 +262,7 @@ fn drum_rack_sidechain_detector_listens_only_to_the_selected_pad() {
 }
 
 #[test]
-fn rack_child_with_an_audio_part_key_cannot_switch_to_midi_trigger() {
+fn rack_child_keeps_its_part_key_when_midi_trigger_is_turned_on() {
     use ndms_racks::{Chain, Child, RackKind, RackState};
     use ndms_session::{DeviceKind, RackEdit};
 
@@ -363,29 +363,34 @@ fn rack_child_with_an_audio_part_key_cannot_switch_to_midi_trigger() {
             .apply(session.stamp(), &[route(Some(source), Some(0))])
             .unwrap();
         let saved = session.document().manifest().clone();
-        assert!(
-            session
-                .apply(session.stamp(), std::slice::from_ref(&midi))
-                .is_err()
-        );
-        assert_eq!(session.document().manifest(), &saved);
-        assert!(
-            session
-                .apply(session.stamp(), std::slice::from_ref(&preset))
-                .is_err()
-        );
-        assert_eq!(session.document().manifest(), &saved);
+        let bus = |session: &ProjectSession| {
+            session.document().manifest()["tracks"][0]["nestedSidechains"].clone()
+        };
+        let key = bus(&session);
+        assert_eq!(key[0]["part"], 0);
         for command in [midi, preset] {
-            session
-                .apply(session.stamp(), &[route(None, None), command])
-                .unwrap();
+            // Nota never refuses the switch, and keeps the key (ShutterDeviceBody.cs:686).
+            session.apply(session.stamp(), &[command]).unwrap();
             let state = session.rack_state(rack).unwrap();
-            let rack = if nested {
+            let child = if nested {
                 state.chains[0].instrument.payload.rack().unwrap()
             } else {
                 &state
             };
-            assert_eq!(rack.chains[0].effects[0].params[24], 1.0);
+            assert_eq!(child.chains[0].effects[0].params[24], 1.0);
+            assert_eq!(bus(&session), key);
+            // It refuses a new part while the device reads notes (EngineRouting.cpp:347-348).
+            let playing = session.document().manifest().clone();
+            assert!(
+                session
+                    .apply(session.stamp(), &[route(Some(source), Some(0))])
+                    .is_err()
+            );
+            assert_eq!(session.document().manifest(), &playing);
+            session
+                .apply(session.stamp(), &[route(Some(source), None)])
+                .unwrap();
+            session.undo(session.stamp()).unwrap();
             session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &saved);
         }
@@ -551,4 +556,70 @@ fn hosted_and_builtin_effects_share_the_sixteen_source_limit() {
         .apply(session.stamp(), &[route(session.track_id(16))])
         .unwrap();
     assert_eq!(session.sidechain_routes().len(), 16);
+}
+
+#[test]
+fn every_keyed_rack_child_takes_a_source_and_its_gain_in_one_undo() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{DeviceKind, RackEdit};
+
+    // EngineRack.cpp:314 accepts the audio keys and the notes of Auto Shift, Color and Shifter.
+    for kind in [0, 1, 7, 10, 13, 14, 18, 19, 21, 22, 26, 27, 29, 30] {
+        let mut state = RackState::empty(RackKind::Audio);
+        state.chains.push(Chain {
+            effects: vec![Child {
+                kind,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let (doc, reference, _) = ProjectDocument::new()
+            .with_retained_plugin_state(&state.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({"formatVersion":39, "tracks":[
+                {"type":0, "devices":[{"builtinKind":5, "state":reference}]},
+                {"type":1, "instrument":{"kind":12}},
+            ]}))
+            .unwrap(),
+        );
+        let rack = session
+            .device_id_at_track_index(0, DeviceKind::Audio, 0)
+            .unwrap();
+        let source = session.track_id(1).unwrap();
+        let before = session.document().manifest().clone();
+        let edit = |edit| Command::EditRack { rack, edit };
+        let route = |part| {
+            edit(RackEdit::SetSidechain {
+                chain: 0,
+                slot: 0,
+                source: Some(source),
+                part,
+                tap_pre: None,
+            })
+        };
+        let gain = |gain_db| {
+            edit(RackEdit::SetSidechainGain {
+                chain: 0,
+                slot: 0,
+                gain_db,
+            })
+        };
+        session
+            .apply(session.stamp(), &[route(None), gain(6.)])
+            .unwrap_or_else(|error| panic!("kind {kind}: {error}"));
+        let row = session.document().manifest()["tracks"][0]["nestedSidechains"][0].clone();
+        assert_eq!((&row["source"], &row["gainDb"]), (&json!(1), &json!(6.)));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before, "kind {kind}");
+
+        // A gain needs a source, and Auto Shift, Color and Shifter read only whole tracks.
+        assert!(session.apply(session.stamp(), &[gain(6.)]).is_err());
+        let part = session.apply(session.stamp(), &[route(Some(0))]);
+        assert_eq!(
+            part.is_ok(),
+            !matches!(kind, 10 | 27 | 30),
+            "kind {kind}: {part:?}"
+        );
+    }
 }

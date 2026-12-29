@@ -46,10 +46,9 @@ impl Coefficients {
         Self::new(self.b.map(|value| value * gain), self.a)
     }
 
-    fn magnitude_squared(self, omega: f64) -> f64 {
+    fn magnitude_squared(self, cos: f64) -> f64 {
         let [b0, b1, b2] = self.b;
         let [a1, a2] = self.a;
-        let cos = omega.cos();
         let cos_two = 2.0 * cos * cos - 1.0;
         let num =
             b0 * b0 + b1 * b1 + b2 * b2 + 2.0 * (b0 * b1 + b1 * b2) * cos + 2.0 * b0 * b2 * cos_two;
@@ -70,9 +69,14 @@ impl Coefficients {
 }
 
 pub(crate) fn magnitude_squared(coefficients: &[Coefficients], omega: f64) -> f64 {
+    magnitude_squared_at(coefficients, omega.cos())
+}
+
+/// [`magnitude_squared`] from the cosine of the angular frequency.
+pub(crate) fn magnitude_squared_at(coefficients: &[Coefficients], cosine: f64) -> f64 {
     coefficients
         .iter()
-        .map(|coef| coef.magnitude_squared(omega))
+        .map(|coef| coef.magnitude_squared(cosine))
         .product()
 }
 

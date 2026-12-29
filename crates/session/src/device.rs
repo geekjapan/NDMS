@@ -1206,21 +1206,6 @@ fn write_parameter(
     let code = code(node, kind)?;
     let (min, max) = parameter_range(node, kind, index)?;
     validate_number(value, min, max, "device parameter is outside its range")?;
-    if kind == DeviceKind::Audio
-        && code == 19
-        && node["sidechainPart"].as_u64().is_some()
-        && !DeviceKind::builtin_sidechain_part(code, |control| {
-            if control == index {
-                Some(value as f32)
-            } else {
-                node["params"][control].as_f64().map(|value| value as f32)
-            }
-        })
-    {
-        return Err(SessionError::InvalidEdit(
-            "MIDI sidechain keys require a whole track",
-        ));
-    }
     if kind == DeviceKind::Audio {
         return write_audio_parameter(location.get_mut(edit)?, code, index, value);
     }

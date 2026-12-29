@@ -10,7 +10,7 @@ pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
 pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
-    if let Some(track) = super::super::compact::Controls::new(panel).track {
+    if let Some(track) = panel.key_owner() {
         let label = ui.label(crate::theme::secondary("Sidechain source"));
         panel
             .commands
@@ -173,7 +173,7 @@ pub(super) fn band(
                 let thr = panel.value(base + 6);
                 number(ui, panel, base + 6, "Thresh", thr, (1, " dB"), 0.15);
                 toggle(ui, panel, 109 + selected, "Auto threshold");
-                menu(ui, panel, 84 + selected, "Band key", &["Self", "External"]);
+                band_key(ui, panel, selected);
             });
             if view == VIEW_XL {
                 timing(ui, panel, selected);
@@ -194,6 +194,28 @@ pub(super) fn band(
             }
         }
     });
+}
+
+/// The key of one band. The global sidechain keys every band until one of them takes its own
+/// signal; the others then keep the external key (DynamicEqDeviceBody.cs:331-344).
+pub(super) fn band_key(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {
+    const ALL: usize = 81;
+    const KEY: usize = 84;
+    let all = panel.value(ALL) >= 0.5;
+    let mut external = usize::from(all || panel.value(KEY + selected) >= 0.5);
+    let before = external;
+    let response = choice_box(ui, "Band key", &["Self", "External"], 0..2, &mut external);
+    cv_control(ui, &response, KEY + selected);
+    if external == before {
+        return;
+    }
+    if external == 0 && all {
+        for other in (0..8).filter(|&band| band != selected) {
+            panel.set(KEY + other, 1.0);
+        }
+        panel.set(ALL, 0.0);
+    }
+    panel.set(KEY + selected, external as f64);
 }
 
 fn timing(ui: &mut Ui, panel: &mut Panel<'_>, selected: usize) {

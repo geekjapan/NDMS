@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-use ndms_effects::{CvOutput, ParameterInfo, builtin_parameters};
+use ndms_effects::{CvOutput, builtin_parameter_mappable_with, builtin_parameters};
 use ndms_midi::{MAX_SEGMENT_FRAMES, MidiEvent, MidiEventKind};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_mixer::{
@@ -204,6 +204,7 @@ impl Modulation {
         effects: &mut Effects,
         prepared: &mut [TrackSource],
         sample_rate: f64,
+        skipped: &mut Vec<String>,
     ) -> Result<Option<Self>, RenderError> {
         let root = doc.manifest();
         let tracks = rows(root, "tracks")?;
@@ -284,10 +285,15 @@ impl Modulation {
                     return Ok(index);
                 }
                 let index = ports.len();
-                ports.push(resolver.read(address)?);
+                let port = resolver
+                    .read(address)
+                    .map_err(|_| resolver.notice(address))?;
+                ports.push(port);
                 port_indices.insert(address, index);
-                Ok::<usize, RenderError>(index)
+                Ok::<usize, Option<String>>(index)
             };
+            let missing =
+                || crate::skipped::missing(&strip_name(node_id(strip, tracks.len())), CABLE);
             for entry in rows(row, "cvLinks")? {
                 let row: AuthoredLink = decode(entry, "CV link")?;
                 let from = node_id(strip, tracks.len());
@@ -296,6 +302,10 @@ impl Modulation {
                     index if index >= 0 => NodeId::Track(index as usize),
                     _ => from,
                 };
+                // Its control was never chosen.
+                if row.param < 0 {
+                    continue;
+                }
                 // RenderRoutingPlan.cpp 112-207 leaves an unresolved end inert, so the
                 // other links and the song keep playing. The saved row is not touched.
                 let Ok(target) = address(
@@ -306,6 +316,7 @@ impl Modulation {
                     row.target_slot,
                     row.param,
                 ) else {
+                    skipped.push(missing());
                     continue;
                 };
                 let input = if row.source_kind == 1 {
@@ -317,6 +328,7 @@ impl Modulation {
                         row.source_slot,
                         row.source_param,
                     ) else {
+                        skipped.push(missing());
                         continue;
                     };
                     Some(input)
@@ -335,11 +347,16 @@ impl Modulation {
                     None => indices
                         .get(&(strip, row.source))
                         .copied()
-                        .map(Source::Modulator),
-                    Some(address) => port(address).ok().map(Source::Parameter),
+                        .map(Source::Modulator)
+                        .ok_or(None),
+                    Some(address) => port(address).map(Source::Parameter),
                 };
-                let (Some(source), Ok(target)) = (source, port(target)) else {
-                    continue;
+                let (source, target) = match (source, port(target)) {
+                    (Ok(source), Ok(target)) => (source, target),
+                    (Err(notice), _) | (_, Err(notice)) => {
+                        skipped.push(notice.unwrap_or_else(missing));
+                        continue;
+                    }
                 };
                 links.push(Link {
                     source,
@@ -878,6 +895,16 @@ pub(crate) fn without_cv_links(
         .map_err(|error| invalid(error.to_string()))
 }
 
+/// What a notice calls a saved CV link.
+const CABLE: &str = "CV cable";
+
+fn strip_name(node: NodeId) -> String {
+    match node {
+        NodeId::Track(index) => format!("Track {}", index + 1),
+        NodeId::Master => "Master".into(),
+    }
+}
+
 fn node_id(index: usize, tracks: usize) -> NodeId {
     if index == tracks {
         NodeId::Master
@@ -1056,6 +1083,29 @@ impl PortResolver<'_> {
             TrackSource::Instrument(source) => source.instrument.rack(outer),
             _ => None,
         }
+    }
+
+    /// Why a cable to a control that exists was skipped. None when its device is gone.
+    fn notice(&self, address: Address) -> Option<String> {
+        let parameter = address.parameter;
+        let (location, control) = match address.endpoint {
+            Endpoint::Audio { insert, child } => (
+                format!("{}, insert {}", strip_name(insert.node), insert.slot? + 1),
+                self.effects.control_name(insert, child, parameter)?,
+            ),
+            Endpoint::InstrumentAudio {
+                track,
+                outer,
+                chain,
+                slot,
+            } => (
+                format!("Track {}, chain {}", track + 1, chain + 1),
+                self.instrument_rack(track, outer)?
+                    .chain_control_name(chain, slot, parameter)?,
+            ),
+            _ => return None,
+        };
+        Some(crate::skipped::fixed(&location, &control, CABLE))
     }
 
     fn read(&mut self, address: Address) -> Result<Port, RenderError> {
@@ -1408,16 +1458,12 @@ fn audio_port(
     parameter: u32,
     authored: Option<f32>,
 ) -> Result<(Parameter, f32), RenderError> {
-    let Some(info) = builtin_parameters(kind).and_then(|params| params.get(parameter as usize))
-    else {
-        return Err(unsupported("unavailable audio insert parameter endpoint"));
-    };
-    if info.flags
-        & (ParameterInfo::EDITOR_VIEW | ParameterInfo::CONFIG | ParameterInfo::DISPLAY_STATE)
-        != 0
-    {
-        return Err(unsupported("non-modulatable audio insert parameter"));
-    }
+    // Device.h:112 and RenderRoutingPlan.cpp:176, 204: only a latency setting refuses a cable.
+    // The ports of the patch view hide the editor's own controls (EngineCvTopology.cpp:81).
+    let info = builtin_parameters(kind)
+        .and_then(|params| params.get(parameter as usize))
+        .filter(|_| builtin_parameter_mappable_with(kind, parameter as usize))
+        .ok_or_else(|| unsupported("non-modulatable audio insert parameter"))?;
     let initial = authored
         .unwrap_or(info.default)
         .clamp(info.minimum, info.maximum);

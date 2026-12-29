@@ -353,6 +353,8 @@ impl Strip {
         Ok(strip)
     }
 
+    /// A lane whose target is not on this strip stays in the song and moves nothing, as in
+    /// Nota (EngineAutomation.cpp:88 and 122).
     fn read_automation(&mut self, node: &Value, devices: &[Value]) -> Result<(), MixerError> {
         for lane in list(node, "automation")? {
             if !lane.is_object() {
@@ -363,46 +365,26 @@ impl Strip {
                 continue;
             }
             let target = setting(lane, "target", 0)?;
-            if target == 4 && self.kind == Kind::Instrument {
+            if target == 4 {
                 continue;
             }
             let child = rack_path(lane)?;
             if child.is_some() && target != 2 {
-                return unsupported(format!("{:?} nested automation", self.id));
+                continue;
             }
             match target {
                 0 if self.kind != Kind::Master => self.volume.curve = curve,
                 1 => self.pan.curve = curve,
-                5 => {}
-                6 if self.kind == Kind::Master => {}
-                7 if self.kind == Kind::Instrument => {}
-                target @ (2 | 3) => {
+                2 | 3 => {
                     let slot = setting(lane, "deviceIndex", -1)?;
-                    if target == 3
-                        && slot == -1
-                        && lane["paramIndex"].as_i64() == Some(-1)
-                        && (lane["pluginParamId"].is_null()
-                            || lane["pluginParamId"].as_str() == Some(""))
-                    {
-                        // The legacy indexed API retains an unbound lane for authoring.
+                    let Some((slot, device)) = usize::try_from(slot)
+                        .ok()
+                        .and_then(|slot| Some((slot, devices.get(slot)?)))
+                    else {
                         continue;
-                    }
-                    if target == 3
-                        && slot == -1
-                        && self.kind == Kind::Instrument
-                        && node["instrument"]["kind"]
-                            .as_i64()
-                            .is_some_and(|kind| kind >= 0)
-                    {
-                        // Hosted parameter data remains authored when its instrument is replaced.
+                    };
+                    if child.is_some() && device["builtinKind"].as_i64() != Some(5) {
                         continue;
-                    }
-                    if slot < 0 {
-                        return unsupported(format!("{:?} instrument automation", self.id));
-                    }
-                    let slot = index_field(slot, devices.len(), "automation deviceIndex")?;
-                    if child.is_some() && devices[slot]["builtinKind"].as_i64() != Some(5) {
-                        return unsupported(format!("{:?} nested automation", self.id));
                     }
                     if let Some(effect) = self
                         .effects
@@ -430,7 +412,7 @@ impl Strip {
                         });
                     }
                 }
-                target => return unsupported(format!("{:?} automation target {target}", self.id)),
+                _ => {}
             }
         }
         Ok(())

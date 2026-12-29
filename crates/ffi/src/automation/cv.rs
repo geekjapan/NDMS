@@ -12,7 +12,7 @@ use ndms_midi_effects::MidiEffectKind;
 use ndms_racks::MacroMapping;
 use serde_json::{Value, json};
 
-use super::{Owner, aligned_or_null, builtin_param_is_configuration, list, list_mut, signed};
+use super::{Owner, aligned_or_null, list, list_mut, signed};
 use crate::{
     NotaEngine, NotaResult, access, change,
     state::{Engine, MASTER_TRACK_ID},
@@ -268,18 +268,7 @@ impl Address {
 }
 
 fn audio_param(kind: i32, param: usize) -> bool {
-    let Ok(kind) = u32::try_from(kind) else {
-        return false;
-    };
-    let Some(info) = builtin_parameters(kind).and_then(|parameters| parameters.get(param)) else {
-        return false;
-    };
-    if ndms_effects::builtin_id(kind) == Some("shutter") {
-        return CvOutput::from_parameter(kind, param).is_some()
-            || (info.flags & ndms_effects::ParameterInfo::EDITOR_VIEW == 0
-                && ndms_effects::builtin_kind_mappable(kind, param));
-    }
-    !builtin_param_is_configuration(kind, param, info)
+    u32::try_from(kind).is_ok_and(|kind| ndms_effects::builtin_parameter_mappable_with(kind, param))
 }
 
 fn midi_rack(engine: &Engine, track: i32, device: i32) -> Option<ndms_racks::RackState> {

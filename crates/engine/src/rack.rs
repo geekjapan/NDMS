@@ -828,7 +828,7 @@ impl TrackMidi {
                 }
                 None | Some(Value::Null | Value::Bool(false)) => {
                     let state = load(doc, device, RackKind::Midi, &rack_location)?;
-                    automation[index].prepare_rack(&state, &rack_location)?;
+                    automation[index].prepare_rack(&state);
                     let rack = MidiRack::prepare(&state, rate, tempo)
                         .map_err(|source| error(&rack_location, source))?;
                     stages.push(MidiStage::Rack(index, Box::new(rack)));
@@ -847,6 +847,11 @@ impl TrackMidi {
             stages.push(prepare_leaf(&leaf_track, first)?);
         }
         Ok(Self { stages, automation })
+    }
+
+    /// Notices for the lanes that playback leaves out.
+    pub(crate) fn skipped(&self) -> impl Iterator<Item = &String> {
+        self.automation.iter().flat_map(|device| &device.skipped)
     }
 
     pub(crate) fn custom_cv_value(&self, device: usize, parameter: u32) -> Option<f32> {

@@ -250,6 +250,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
                 continue;
             }
             let label = match (kind, id) {
+                (0 | 13, 0) => "Reset peaks",
                 (2, 0) => "Kill tail",
                 (3, 0) => "Clear loop",
                 (7, 1) => "Reset env",
@@ -324,6 +325,11 @@ impl Panel<'_> {
             .filter_map(|index| self.session.track_id(index))
             .chain([TrackId::MASTER])
             .find(|&track| self.session.device_id(track, stage, slot) == Some(id))
+    }
+
+    /// The track or the Master whose key sources this device can listen to.
+    fn key_owner(&self) -> Option<TrackId> {
+        self.audition.rack_track().or_else(|| self.owner())
     }
 
     fn export_wave(&mut self, name: &'static str, audio: ndms_media::Audio) {

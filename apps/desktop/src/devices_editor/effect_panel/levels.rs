@@ -86,7 +86,7 @@ fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
                 }
             }
             if let Target::Level { .. } = mode
-                && let Some(owner) = panel.owner()
+                && let Some(owner) = panel.key_owner()
             {
                 ui.separator();
                 if ui
@@ -100,28 +100,15 @@ fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
                     });
                     ui.close();
                 }
-                let routes = panel.session.sidechain_routes();
-                let tracks = super::super::array(&panel.session.document().manifest()["tracks"]);
-                for (i, row) in tracks.iter().enumerate() {
-                    let Some(source) = panel.session.track_id(i).filter(|id| *id != owner) else {
-                        continue;
-                    };
-                    let current = panel.card.value["sidechainSource"] == i
-                        && panel.card.value["sidechainPart"].as_u64().is_none();
-                    let available = routes.len() < ndms_session::SIDECHAIN_ROUTE_CAPACITY
-                        || routes.contains(&(i, -1));
-                    let label = format!("Match track · {}", super::super::track_name(row, i));
-                    if ui
-                        .add_enabled(available, egui::Button::selectable(current, label))
-                        .clicked()
-                        && !current
-                    {
-                        panel.commands.push(Command::SetDeviceSidechain {
-                            device: panel.card.id,
-                            source: Some(source),
-                        });
-                        ui.close();
-                    }
+                if let Some(command) = super::super::sidechain::menu_rows(
+                    ui,
+                    panel.session,
+                    owner,
+                    panel.card,
+                    "Match track · ",
+                ) {
+                    panel.commands.push(command);
+                    ui.close();
                 }
             }
         })

@@ -599,7 +599,7 @@ fn compile(points: &[Point]) -> Result<Option<TempoMap>, ndms_transport::TimeErr
             curve: point.curve,
         });
     }
-    Ok(Some(TempoMap::from_points(&source)?))
+    TempoMap::from_points(&source).map(Some)
 }
 
 pub fn capture_profile(manifest: &Value, rate: f64, start: f64) -> Option<Option<Mapping>> {

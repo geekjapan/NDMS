@@ -548,7 +548,7 @@ pub(crate) struct HostedClock {
 impl HostedClock {
     fn prepare(document: &ProjectDocument, rate: f64) -> Result<Self, RenderError> {
         let manifest = document.manifest();
-        let tempo = crate::prepare::playback_tempo(manifest)?;
+        let tempo = TempoMap::from_manifest(manifest)?;
         let loop_region =
             crate::prepare::loop_window(&manifest["transport"], &tempo, rate)?.map(|window| {
                 ndms_plugins::PluginLoop {

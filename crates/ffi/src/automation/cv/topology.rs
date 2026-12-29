@@ -504,9 +504,7 @@ fn audio_ports(kind: i32) -> Vec<u8> {
             .iter()
             .enumerate()
             .map(|(index, param)| {
-                if super::CvOutput::from_parameter(kind, index).is_some() {
-                    2
-                } else if param.flags & ParameterInfo::EDITOR_VIEW == 0
+                if param.flags & ParameterInfo::EDITOR_VIEW == 0
                     && super::audio_param(kind as i32, index)
                 {
                     3
@@ -670,11 +668,12 @@ pub(super) fn first_target_ports(handle: *const NotaEngine, track: i32) -> Vec<u
 }
 
 #[test]
-fn shutter_output_mask_cannot_be_used_as_an_input() {
+fn shutter_controls_are_inputs_and_outputs_except_the_view() {
+    // EngineCvTopology.cpp:71-84 leaves out only configuration and editor-view controls.
     let ports = audio_ports(19);
-    assert_eq!(ports[27], 2);
-    // Only settings that fix a latency refuse a cable (ModulationInternal.h 72, Device.h 112).
+    assert_eq!(ports[27], 3);
     assert_eq!(ports[24], 3);
     assert_eq!(ports[28..60], [3; 32]);
     assert_eq!(ports[16], 3);
+    assert_eq!(ports[60], 0);
 }

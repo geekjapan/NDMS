@@ -26,6 +26,8 @@ pub(crate) struct MidiAutomation {
     lanes: Vec<Lane>,
     cv: std::collections::BTreeMap<usize, [f32; 2]>,
     pub(crate) rack_bounds: RackMidiBounds,
+    /// Lanes that playback leaves out because their control does not move.
+    pub(crate) skipped: Vec<String>,
 }
 
 /// Chain, slot and parameter of a rack's MIDI child.
@@ -36,21 +38,20 @@ type ChildParameter = (usize, usize, usize);
 #[derive(Default)]
 pub(crate) struct RackMidiBounds(std::collections::BTreeMap<ChildParameter, [f32; 2]>);
 
-/// The MIDI child that one mapping of a macro moves, and how far.
+/// The MIDI child that one mapping of a macro moves, and how far. The card's page and a
+/// retired control change no note.
 fn mapped_child(
     rack: &RackState,
     mapping: &ndms_racks::MacroMapping,
     range: [f32; 2],
-) -> Option<Result<(ChildParameter, [f32; 2]), ()>> {
+) -> Option<(ChildParameter, [f32; 2])> {
     let slot = usize::try_from(-1000 - i64::from(mapping.device)).ok()?;
     let (chain, param) = (mapping.chain as usize, mapping.parameter as usize);
     let child = rack.chains.get(chain)?.midi.get(slot)?;
     let kind = MidiEffectKind::ALL.get(child.kind as usize)?;
-    let Some(spec) = kind.cv_parameter(param) else {
-        return Some(Err(()));
-    };
+    let spec = kind.cv_parameter(param)?;
     let [a, b] = range.map(|v| mapping.value(v).clamp(spec.min, spec.max));
-    Some(Ok(((chain, slot, param), [a.min(b), a.max(b)])))
+    Some(((chain, slot, param), [a.min(b), a.max(b)]))
 }
 
 impl RackMidiBounds {
@@ -72,7 +73,7 @@ impl RackMidiBounds {
         }
         for mapping in &rack.mappings {
             if mapping.macro_index == parameter as i32
-                && let Some(Ok((key, range))) = mapped_child(rack, mapping, range)
+                && let Some((key, range)) = mapped_child(rack, mapping, range)
             {
                 widen(key, range);
             }
@@ -85,31 +86,19 @@ impl RackMidiBounds {
         child: Option<(usize, usize)>,
         parameter: usize,
         curve: &Automation,
-        location: &str,
-    ) -> Result<(), RenderError> {
+    ) {
         let range = curve_bounds(curve);
         if let Some((chain, slot)) = child {
             self.0.insert((chain, slot, parameter), range);
-            return Ok(());
+            return;
         }
         for mapping in &rack.mappings {
-            if mapping.macro_index != parameter as i32 {
-                continue;
-            }
-            match mapped_child(rack, mapping, range) {
-                Some(Ok((key, range))) => {
-                    self.0.insert(key, range);
-                }
-                Some(Err(())) => {
-                    return Err(RenderError::Unsupported {
-                        location: location.into(),
-                        feature: "MIDI rack macro automation parameter".into(),
-                    });
-                }
-                None => {}
+            if mapping.macro_index == parameter as i32
+                && let Some((key, range)) = mapped_child(rack, mapping, range)
+            {
+                self.0.insert(key, range);
             }
         }
-        Ok(())
     }
 
     pub(crate) fn get(&self, chain: usize, slot: usize, param: usize) -> Option<[f32; 2]> {
@@ -204,7 +193,7 @@ impl MidiAutomation {
             let mut kind = device["kind"].as_i64();
             if let Some((chain, slot)) = child {
                 if kind != Some(6) {
-                    return Err(invalid());
+                    continue;
                 }
                 if let std::collections::btree_map::Entry::Vacant(entry) = racks.entry(index) {
                     entry.insert(crate::rack::load(
@@ -223,7 +212,7 @@ impl MidiAutomation {
                 };
                 kind = Some(i64::from(device.kind));
             }
-            let within_device = match kind {
+            let moves = match kind {
                 Some(7) if child.is_none() => {
                     if device["ndmsCustomDisabled"] == true
                         || parameter >= ndms_custom::MAX_PARAMETERS
@@ -238,11 +227,19 @@ impl MidiAutomation {
                     .is_some_and(|kind| kind.automation_parameter_playable(parameter)),
                 None => false,
             };
-            if !within_device {
-                return Err(RenderError::Unsupported {
-                    location: location.into(),
-                    feature: "MIDI effect automation parameter".into(),
-                });
+            if !moves {
+                let control = kind
+                    .and_then(|kind| MidiEffectKind::ALL.get(kind as usize))
+                    .map_or_else(
+                        || format!("Parameter {}", parameter + 1),
+                        |kind| crate::skipped::midi_control(*kind, parameter),
+                    );
+                groups[index].skipped.push(crate::skipped::fixed(
+                    &format!("{location}, MIDI effect {}", index + 1),
+                    &control,
+                    "automation",
+                ));
+                continue;
             }
             if !valid_points(kind == Some(0) && parameter == 2, &points) {
                 return Err(invalid());
@@ -266,16 +263,11 @@ impl MidiAutomation {
         Ok(groups)
     }
 
-    pub(crate) fn prepare_rack(
-        &mut self,
-        rack: &RackState,
-        location: &str,
-    ) -> Result<(), RenderError> {
+    pub(crate) fn prepare_rack(&mut self, rack: &RackState) {
         for lane in &self.lanes {
             self.rack_bounds
-                .insert(rack, lane.child, lane.parameter, &lane.curve, location)?;
+                .insert(rack, lane.child, lane.parameter, &lane.curve);
         }
-        Ok(())
     }
 
     pub(crate) fn reserve_cv(&mut self, parameter: usize, range: [f32; 2]) {

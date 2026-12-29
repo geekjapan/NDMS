@@ -90,7 +90,7 @@ fn algorithm(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) -> usize {
 const GAIN: Scale = Scale::Linear(48., -24.);
 
 fn processing(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    if let Some(track) = controls.track {
+    if let Some(track) = panel.key_owner() {
         let label = ui.label("AUX source");
         panel
             .commands

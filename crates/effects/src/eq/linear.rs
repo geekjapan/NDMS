@@ -95,31 +95,29 @@ impl Fft {
 type Spectrum = [Complex; PARTITION];
 type StereoSpectrum = [Spectrum; 2];
 
-/// One set of kernel partitions. An empty bank is the silence before the first design, which
-/// Nota fades from after each start (EqLinearPhase.cpp prepare).
-struct Bank {
-    kernel: Vec<[Spectrum; 4]>,
+/// The partitions of one filter.
+struct Kernel {
+    parts: Vec<[Spectrum; 4]>,
     matrix: bool,
-    empty: bool,
 }
 
-/// Memory for a new kernel, so that a moving control designs it without allocating.
+/// Buffers that turn a magnitude response into a kernel without using the heap.
 struct Design {
     fft: Fft,
     window: Vec<f32>,
-    magnitude: Vec<[f32; 4]>,
-    synthesized: Vec<Complex>,
+    cosines: Vec<f64>,
+    response: Vec<[f32; 4]>,
+    impulse: Vec<Complex>,
 }
 
 pub(super) struct Linear {
     fft: Fft,
-    banks: [Bank; 2],
-    active: usize,
-    /// Blend the other bank into the active one over the next partition.
-    crossfade: bool,
     design: Design,
+    kernels: [Kernel; 2],
+    active: usize,
+    /// The next partition fades from the other kernel to the active one.
+    fade: bool,
     input: Vec<StereoSpectrum>,
-    scratch: StereoSpectrum,
     latest: [Frame; PARTITION],
     output: [Frame; HOP],
     part: usize,
@@ -128,37 +126,37 @@ pub(super) struct Linear {
 }
 
 impl Linear {
-    pub(super) fn new(quality: usize) -> Self {
+    /// Allocate a filter that stays silent until the first [`Self::update`].
+    pub(super) fn prepare(quality: usize) -> Self {
         let latency: usize = 512 << quality;
         let size = latency * 4;
         let center = latency - HOP;
         let taps = 2 * center + 1;
         let parts = taps.div_ceil(HOP);
         let denominator = bessel_i0(7.5);
-        let window = (0..taps)
-            .map(|tap| {
-                let offset = (tap as f64 - center as f64) / center as f64;
-                (bessel_i0(7.5 * (1.0 - offset * offset).sqrt()) / denominator) as f32
-            })
-            .collect();
-        let bank = || Bank {
-            kernel: vec![[[Complex::default(); PARTITION]; 4]; parts],
-            matrix: false,
-            empty: true,
-        };
         Self {
             fft: Fft::new(PARTITION),
-            banks: [bank(), bank()],
-            active: 0,
-            crossfade: false,
             design: Design {
                 fft: Fft::new(size),
-                window,
-                magnitude: vec![[0.0; 4]; size / 2 + 1],
-                synthesized: vec![Complex::default(); size],
+                window: (0..taps)
+                    .map(|tap| {
+                        let offset = (tap as f64 - center as f64) / center as f64;
+                        (bessel_i0(7.5 * (1.0 - offset * offset).sqrt()) / denominator) as f32
+                    })
+                    .collect(),
+                cosines: (0..=size / 2)
+                    .map(|bin| (TAU * bin as f64 / size as f64).cos())
+                    .collect(),
+                response: vec![[0.0; 4]; size / 2 + 1],
+                impulse: vec![Complex::default(); size],
             },
+            kernels: std::array::from_fn(|_| Kernel {
+                parts: vec![[[Complex::default(); PARTITION]; 4]; parts],
+                matrix: false,
+            }),
+            active: 0,
+            fade: false,
             input: vec![[[Complex::default(); PARTITION]; 2]; parts],
-            scratch: [[Complex::default(); PARTITION]; 2],
             latest: [[0.0; 2]; PARTITION],
             output: [[0.0; 2]; HOP],
             part: 0,
@@ -167,45 +165,49 @@ impl Linear {
         }
     }
 
-    /// Design the kernel from the response at each bin and fade to it over the next partition.
-    /// Like Nota, the fade starts from the bank designed before this one, heard or not
-    /// (EqLinearPhase.cpp updateKernels and process).
-    pub(super) fn design(
+    /// Write the kernel that is not in use and change to it at the next partition, with a fade.
+    /// `response` gets the bin, the cosine of its angular frequency and the synthesis size.
+    /// Without `matrix`, both channels use the first of its four gains.
+    pub(super) fn update(
         &mut self,
         matrix: bool,
-        mut response: impl FnMut(usize, usize) -> [f32; 4],
+        mut response: impl FnMut(usize, f64, usize) -> [f32; 4],
     ) {
-        let Design {
-            fft,
-            window,
-            magnitude,
-            synthesized,
-        } = &mut self.design;
-        let size = synthesized.len();
+        let size = self.design.impulse.len();
+        let taps = self.design.window.len();
         let center = self.latency - HOP;
-        for (bin, magnitude) in magnitude.iter_mut().enumerate() {
-            *magnitude = response(bin, size);
+        for (bin, (gains, cosine)) in self
+            .design
+            .response
+            .iter_mut()
+            .zip(&self.design.cosines)
+            .enumerate()
+        {
+            *gains = response(bin, *cosine, size);
         }
         self.active = 1 - self.active;
-        self.crossfade = true;
-        let bank = &mut self.banks[self.active];
-        bank.matrix = matrix;
-        bank.empty = false;
-        for channel in if matrix { &[0, 1, 2, 3][..] } else { &[0][..] } {
-            for (bin, spec) in synthesized.iter_mut().enumerate() {
-                *spec = Complex {
-                    real: magnitude[bin.min(size - bin)][*channel],
+        self.fade = true;
+        let kernel = &mut self.kernels[self.active];
+        kernel.matrix = matrix;
+        for channel in 0..if matrix { 4 } else { 1 } {
+            for (bin, value) in self.design.impulse.iter_mut().enumerate() {
+                *value = Complex {
+                    real: self.design.response[bin.min(size - bin)][channel],
                     imaginary: 0.0,
                 };
             }
-            fft.transform(synthesized, true);
-            for (part, kernels) in bank.kernel.iter_mut().enumerate() {
-                let spectrum = &mut kernels[*channel];
+            self.design.fft.transform(&mut self.design.impulse, true);
+            for (part, kernels) in kernel.parts.iter_mut().enumerate() {
+                let spectrum = &mut kernels[channel];
                 spectrum.fill(Complex::default());
-                let taps = window[part * HOP..].iter().enumerate();
-                for (coef, (tap, window)) in spectrum[..HOP].iter_mut().zip(taps) {
-                    let index = part * HOP + tap;
-                    coef.real = synthesized[(index + size - center) % size].real * window;
+                let base = part * HOP;
+                for (tap, coef) in spectrum[..HOP].iter_mut().enumerate() {
+                    let index = base + tap;
+                    if index >= taps {
+                        break;
+                    }
+                    coef.real = self.design.impulse[(index + size - center) % size].real
+                        * self.design.window[index];
                 }
                 self.fft.transform(spectrum, false);
             }
@@ -220,16 +222,20 @@ impl Linear {
         (self.latency - HOP) as u64
     }
 
-    pub(super) fn reset(&mut self) {
+    /// Forget the audio and fade in from silence, as after preparation. Without `keep`, also
+    /// forget the kernel. The filter is then silent until the next [`Self::update`].
+    pub(super) fn reset(&mut self, keep: bool) {
         self.latest.fill([0.0; 2]);
         self.output.fill([0.0; 2]);
         self.input.fill([[Complex::default(); PARTITION]; 2]);
         self.part = 0;
         self.offset = 0;
-        for bank in &mut self.banks {
-            bank.empty = true;
+        for (index, kernel) in self.kernels.iter_mut().enumerate() {
+            if !keep || index != self.active {
+                kernel.parts.fill([[Complex::default(); PARTITION]; 4]);
+            }
         }
-        self.crossfade = false;
+        self.fade = true;
     }
 
     pub(super) fn run(&mut self, input: Frame) -> Frame {
@@ -255,54 +261,46 @@ impl Linear {
             self.fft.transform(spectrum, false);
         }
         self.latest.copy_within(HOP.., 0);
-        self.convolve(self.active);
-        for (channel, spectrum) in self.scratch.iter().enumerate() {
-            for (frame, value) in self.output.iter_mut().zip(&spectrum[HOP..]) {
-                frame[channel] = value.real;
-            }
-        }
-        if std::mem::take(&mut self.crossfade) {
-            self.convolve(1 - self.active);
-            for (channel, spectrum) in self.scratch.iter().enumerate() {
-                for (index, (frame, old)) in
-                    self.output.iter_mut().zip(&spectrum[HOP..]).enumerate()
-                {
-                    let t = (index + 1) as f32 / HOP as f32;
-                    frame[channel] = old.real * (1.0 - t) + frame[channel] * t;
+        self.output = self.convolve(self.active);
+        if std::mem::take(&mut self.fade) {
+            let previous = self.convolve(1 - self.active);
+            for (index, (frame, previous)) in self.output.iter_mut().zip(previous).enumerate() {
+                let t = (index + 1) as f32 / HOP as f32;
+                for (sample, previous) in frame.iter_mut().zip(previous) {
+                    *sample = previous * (1.0 - t) + *sample * t;
                 }
             }
         }
         self.part = (self.part + 1) % self.input.len();
     }
 
-    /// Leave the partition's output of one bank in the second half of `scratch`.
-    fn convolve(&mut self, bank: usize) {
-        for spectrum in &mut self.scratch {
-            spectrum.fill(Complex::default());
-        }
-        let bank = &self.banks[bank];
-        if bank.empty {
-            return;
-        }
-        let parts = self.input.len();
-        for (delay, kernel) in bank.kernel.iter().enumerate() {
-            let input = &self.input[(parts + self.part - delay) % parts];
+    /// Filter the newest partition with one of the kernels.
+    fn convolve(&self, kernel: usize) -> [Frame; HOP] {
+        let Kernel { parts, matrix } = &self.kernels[kernel];
+        let mut sums: StereoSpectrum = [[Complex::default(); PARTITION]; 2];
+        for (delay, kernel) in parts.iter().enumerate() {
+            let input = &self.input[(parts.len() + self.part - delay) % parts.len()];
             for bin in 0..PARTITION {
                 let left = input[0][bin];
                 let right = input[1][bin];
-                self.scratch[0][bin].accumulate(kernel[0][bin].multiply(left));
-                if bank.matrix {
-                    self.scratch[0][bin].accumulate(kernel[1][bin].multiply(right));
-                    self.scratch[1][bin].accumulate(kernel[2][bin].multiply(left));
-                    self.scratch[1][bin].accumulate(kernel[3][bin].multiply(right));
+                sums[0][bin].accumulate(kernel[0][bin].multiply(left));
+                if *matrix {
+                    sums[0][bin].accumulate(kernel[1][bin].multiply(right));
+                    sums[1][bin].accumulate(kernel[2][bin].multiply(left));
+                    sums[1][bin].accumulate(kernel[3][bin].multiply(right));
                 } else {
-                    self.scratch[1][bin].accumulate(kernel[0][bin].multiply(right));
+                    sums[1][bin].accumulate(kernel[0][bin].multiply(right));
                 }
             }
         }
-        for spectrum in &mut self.scratch {
+        let mut output = [[0.0; 2]; HOP];
+        for (channel, spectrum) in sums.iter_mut().enumerate() {
             self.fft.transform(spectrum, true);
+            for (frame, value) in output.iter_mut().zip(&spectrum[HOP..]) {
+                frame[channel] = value.real;
+            }
         }
+        output
     }
 }
 

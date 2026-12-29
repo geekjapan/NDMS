@@ -111,6 +111,7 @@ pub(super) fn prepare(
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
     let mut lens = Lens {
+        key_source: None,
         params: DEFAULTS,
         rate: spec.sample_rate,
         capture: None,
@@ -126,6 +127,8 @@ const TRACE: usize = 512;
 static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(0);
 
 struct Lens {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     params: [f32; 43],
     rate: f64,
     capture: Option<Capture>,
@@ -694,6 +697,10 @@ impl Readback {
 }
 
 impl Processor for Lens {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn device_text_observed(
         &self,
         id: i32,
@@ -782,7 +789,13 @@ impl Processor for Lens {
                 } else {
                     "free"
                 };
-                let key = if sc[20] >= 0.5 { "arriving" } else { "none" };
+                let key = if sc[20] >= 0.5 {
+                    "arriving"
+                } else if self.key_source.is_some() {
+                    "routed, silent"
+                } else {
+                    "none"
+                };
                 let shown = if p[39] >= 0.5 { "" } else { " (hidden)" };
                 let layout = if p[41] >= 0.5 { "stacked" } else { "overlay" };
                 Some(format!(

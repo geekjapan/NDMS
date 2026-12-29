@@ -99,7 +99,18 @@ struct LevelMeter {
     output_points: [[f32; 3]; 2],
     limiter_peak: f32,
     limiter_now: f32,
+    /// The limiter's reduction, averaged like the loudness that it lowers.
+    limiter_average: f32,
     silent: bool,
+}
+
+impl LevelMeter {
+    fn new() -> Self {
+        Self {
+            correlation: [1.0e-7; 3],
+            ..Self::default()
+        }
+    }
 }
 
 struct Limiter {
@@ -168,6 +179,8 @@ impl Limiter {
 }
 
 pub(super) struct AutoGain {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     gate: SleepGate,
     /// The decaying levels where a sleeping call began.
     slept_from: [f64; 4],
@@ -187,6 +200,7 @@ pub(super) struct AutoGain {
 impl AutoGain {
     pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
         Ok(Self {
+            key_source: None,
             gate: SleepGate::default(),
             slept_from: [0.0; 4],
             gate_energy: 0.0,
@@ -198,7 +212,7 @@ impl AutoGain {
             correction: 0.0,
             current_target: -14.0,
             limiter: Limiter::new((rate * 0.020).ceil() as usize + 5),
-            meter: LevelMeter::default(),
+            meter: LevelMeter::new(),
         })
     }
 
@@ -264,7 +278,6 @@ impl AutoGain {
         let width = self.latency_frames().saturating_sub(1);
         let correlation = 1.0 - retain(self.rate, 0.4);
         let peak_decay = retain(self.rate, 1.0) as f32;
-        let mut limiter_now: f32 = 0.0;
         if width != self.limiter.width {
             self.limiter.reset(width);
         }
@@ -353,23 +366,27 @@ impl AutoGain {
                     *stat += (target - *stat) * correlation;
                 }
                 let peak = true_peak(&mut meter.output_points, *frame);
-                meter.true_peak = peak.max(meter.true_peak * peak_decay);
+                meter.true_peak = peak.max(meter.true_peak * 0.9995);
                 let limiter_gain = if width > 0 {
                     (self.limiter.average_sum / self.limiter.width as f64) as f32
                 } else {
                     1.0
                 };
                 let reduction = -20.0 * limiter_gain.clamp(1e-6, 1.0).log10();
-                limiter_now = limiter_now.max(reduction);
+                meter.limiter_now = reduction;
+                meter.limiter_average += (reduction - meter.limiter_average) * measured as f32;
                 meter.limiter_peak = reduction.max(meter.limiter_peak * peak_decay);
                 meter.silent = silent;
             }
         }
-        self.meter.limiter_now = limiter_now;
     }
 }
 
 impl Processor for AutoGain {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn is_idle(&self) -> bool {
         self.gate.is_asleep()
             && self.meter.silent
@@ -385,7 +402,11 @@ impl Processor for AutoGain {
         let p = self.params;
         let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
             [(p[1] * 2.0).round() as usize];
-        let mut text = format!("target {:.1} LUFS - {scale}", -36.0 + p[0] * 36.0);
+        let mut text = match self.key_source {
+            Some(track) => format!("target = the reference track ({track})"),
+            None => format!("target {:.1} LUFS", -36.0 + p[0] * 36.0),
+        };
+        let _ = write!(text, " - {scale}");
         let fast = p[4] < 0.5;
         if p[2] >= 0.5 {
             let speed = if fast { "fast" } else { "slow" };
@@ -452,8 +473,9 @@ impl Processor for AutoGain {
             t[12],
             t[4],
             t[8],
-            t[13].max(0.0),
-            t[20].max(0.0),
+            // Adding zero drops the sign of -0.
+            t[13].max(0.0) + 0.0,
+            t[20].max(0.0) + 0.0,
             level(t[5]),
             t[6],
             t[16]
@@ -546,24 +568,18 @@ impl Processor for AutoGain {
         };
         let applied = self.correction + trim - meter.limiter_now;
         let output_level = if self.input.primed {
-            measured + applied
+            measured + self.correction + trim - meter.limiter_average
         } else {
             -120.0
         };
-        let desired = if p[2] < 0.5 {
-            ((p[9] - 0.5) * 48.0).clamp(-max, max)
-        } else if self.input.primed {
-            (self.current_target - measured).clamp(-max, max)
-        } else {
-            self.correction
-        };
+        let wanted = self.current_target - measured;
         let [ll, rr, lr] = meter.correlation;
         let corr = (lr / (ll * rr).max(1e-12).sqrt()).clamp(-1.0, 1.0);
-        let clamp = if p[2] < 0.5 || !self.input.primed {
+        let clamp = if p[2] < 0.5 {
             0.0
-        } else if self.current_target - measured > max {
+        } else if wanted > max {
             1.0
-        } else if self.current_target - measured < -max {
+        } else if wanted < -max {
             2.0
         } else {
             0.0
@@ -581,7 +597,7 @@ impl Processor for AutoGain {
             } else {
                 -120.0
             },
-            desired + trim,
+            wanted.clamp(-max, max) + trim,
             measured,
             output_level,
             lufs(meter.output[0]),
@@ -603,7 +619,7 @@ impl Processor for AutoGain {
 
     fn reset(&mut self) {
         self.gate = SleepGate::default();
-        self.meter = LevelMeter::default();
+        self.meter = LevelMeter::new();
         self.input = Level::default();
         self.reference = Level::default();
         self.correction = 0.0;
@@ -621,6 +637,10 @@ impl Processor for AutoGain {
             self.params[index] = spec.clamp(value);
             self.gate.stay_awake();
         }
+    }
+
+    fn supports_parameter(&self, index: u32) -> bool {
+        index < self.parameter_count()
     }
 
     fn parameter_index(&self, key: &str) -> Option<u32> {
