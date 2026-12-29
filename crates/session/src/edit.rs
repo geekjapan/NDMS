@@ -1001,19 +1001,7 @@ impl<'a> Candidate<'a> {
                 )?;
             }
             UngroupDeviceCard { rack } => {
-                let pos = crate::device::position(self, *rack)?;
-                use ndms_racks::grouping::Family;
-                let family = match pos.kind {
-                    crate::DeviceKind::Audio => Family::Effect,
-                    crate::DeviceKind::Midi => Family::Midi,
-                    crate::DeviceKind::Instrument => Family::Instrument,
-                };
-                self.ungroup_rack(
-                    Some(self.ids.0[pos.track].id),
-                    family,
-                    pos.index,
-                    Scope::DeviceCards,
-                )?;
+                self.ungroup_device_card(*rack)?;
             }
             GroupDevices {
                 track,
