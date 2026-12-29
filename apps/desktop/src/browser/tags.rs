@@ -27,6 +27,15 @@ const PALETTE: [(&str, [u8; 3]); 10] = [
 struct Tag {
     title: String,
     color: [u8; 3],
+    /// Grows with every new tag. Tags saved before it was kept share 0 and sort by title.
+    #[serde(default)]
+    made: u64,
+}
+
+impl Tag {
+    fn order(&self) -> (u64, String) {
+        (self.made, normalize(&self.title))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -52,6 +61,7 @@ impl From<Stored> for Library {
                 .or_insert_with(|| Tag {
                     title: name.clone(),
                     color: PALETTE[0].1,
+                    made: 0,
                 });
         }
         Self {
@@ -67,24 +77,28 @@ impl Library {
     }
 
     pub(super) fn assigned_tags(&self, key: &str) -> impl Iterator<Item = (&str, Color32)> {
-        self.tags
+        let mut tags: Vec<_> = self
+            .tags
             .get(key)
             .into_iter()
             .flatten()
             .filter_map(|id| self.tag_definitions.get(id))
-            .map(|tag| {
-                let [r, g, b] = tag.color;
-                (tag.title.as_str(), Color32::from_rgb(r, g, b))
-            })
+            .collect();
+        tags.sort_by_cached_key(|tag| tag.order());
+        tags.into_iter().map(|tag| {
+            let [r, g, b] = tag.color;
+            (tag.title.as_str(), Color32::from_rgb(r, g, b))
+        })
     }
 
+    /// The tags in the order in which they were made, as IBrowserLibrary.Tags lists them.
     fn choices(&self) -> Vec<(&str, &Tag)> {
         let mut tags: Vec<_> = self
             .tag_definitions
             .iter()
             .map(|(id, tag)| (id.as_str(), tag))
             .collect();
-        tags.sort_by_cached_key(|(_, tag)| normalize(&tag.title));
+        tags.sort_by_cached_key(|(_, tag)| tag.order());
         tags
     }
 
@@ -120,11 +134,23 @@ impl Library {
                 .find(|id| !self.tag_definitions.contains_key(id))
                 .expect("available tag ID")
         });
+        let made = self.tag_definitions.get(&id).map_or_else(
+            || {
+                1 + self
+                    .tag_definitions
+                    .values()
+                    .map(|tag| tag.made)
+                    .max()
+                    .unwrap_or(0)
+            },
+            |tag| tag.made,
+        );
         self.tag_definitions.insert(
             id.clone(),
             Tag {
                 title: title.into(),
                 color,
+                made,
             },
         );
         Ok(id)
