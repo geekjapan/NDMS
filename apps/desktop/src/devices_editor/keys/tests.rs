@@ -77,6 +77,12 @@ impl Harness {
         self.session.apply(self.session.stamp(), edits).unwrap();
     }
 
+    fn pick(&mut self, label: &str) {
+        let pos = editor::text_position(&self.frame(vec![]).0, label);
+        let edits = self.click(pos);
+        self.apply(&edits);
+    }
+
     fn set(&mut self, id: &str, value: f64) {
         let device = self
             .session
@@ -130,6 +136,70 @@ fn instrument(session: &ProjectSession) -> &Value {
 
 fn values(session: &ProjectSession) -> Vec<f32> {
     ndms_instruments::read_parameter_values(session.document(), instrument(session)).unwrap()
+}
+
+#[test]
+fn f1264_model_pick_restores_only_the_voicing_in_one_edit() {
+    let mut ui = Harness::new("keys/Bark Lead");
+    ui.set("pupos", 1.0);
+    for (name, model, sym, dist, cab) in [
+        ("Reed", 2. / 3., 0.5, 0.28, 2. / 3.),
+        ("Clav", 1., 0.5, 0.5, 1.),
+        ("Suitcase", 1. / 3., 0.64, 0.46, 1. / 3.),
+        ("Tine", 0., 0.6, 0.4, 1.),
+    ] {
+        let before = values(&ui.session);
+        ui.pick(name);
+        let mut expected = before.clone();
+        for (id, value) in [("model", model), ("sym", sym), ("dist", dist), ("cab", cab)] {
+            expected[index(id)] = value;
+        }
+        assert_eq!(values(&ui.session), expected, "{name}");
+        editor::text_position(&ui.frame(vec![]).0, &format!("Pickup · {name}"));
+        assert_eq!(instrument(&ui.session)["preset"]["id"], "keys/Bark Lead");
+        ui.session.undo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), before);
+        ui.session.redo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), expected);
+    }
+}
+
+#[test]
+fn f1264_compact_reselect_revoices_after_individual_edits_but_raw_model_does_not() {
+    let mut ui = Harness::new("keys/200A Classic");
+    ui.pick("S");
+    assert_eq!(values(&ui.session)[index("view")], 1.);
+    let small = ui.frame(vec![]).0;
+    assert!(editor::find_text_position(&small, "FX").is_none());
+    ui.pick("Case");
+    let defaults = values(&ui.session);
+    assert_eq!(defaults[index("model")], 1. / 3.);
+    let plot = bounds(&ui.frame(vec![]).0, 60.).shrink(PADDING);
+    let changes = ui.click(plot.right_top());
+    ui.apply(&changes);
+    ui.pick("L");
+    ui.pick("FX");
+    ui.pick("Off");
+    ui.pick("S");
+    let manual = values(&ui.session);
+    assert_eq!(manual[index("sym")], 1.);
+    assert_eq!(manual[index("dist")], 0.);
+    assert_eq!(manual[index("cab")], 0.);
+    ui.pick("Case");
+    assert_eq!(values(&ui.session), defaults);
+    let case = editor::text_position(&ui.frame(vec![]).0, "Case");
+    assert!(ui.click(case).is_empty());
+    ui.session.undo(ui.session.stamp()).unwrap();
+    assert_eq!(values(&ui.session), manual);
+    ui.session.redo(ui.session.stamp()).unwrap();
+    assert_eq!(values(&ui.session), defaults);
+    ui.pick("L");
+    editor::text_position(&ui.frame(vec![]).0, "Cabinet");
+    ui.set("model", 1.);
+    let mut expected = defaults;
+    expected[index("view")] = 0.;
+    expected[index("model")] = 1.;
+    assert_eq!(values(&ui.session), expected);
 }
 
 #[test]

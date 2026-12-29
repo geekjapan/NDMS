@@ -3,18 +3,11 @@
 // KeysInstrumentCard and KeysTremView at ea4778c2.
 
 use super::*;
-use crate::devices_editor::parameters::{instrument_control, record_touch};
+use crate::devices_editor::parameters::record_touch;
 use egui::{Align, Layout, RichText, pos2, vec2};
 
-pub(super) struct Panel<'a> {
-    pub card: Card<'a>,
-    pub chain: Chain<'a>,
-    pub parameter: &'a dyn Fn(&str) -> Option<(usize, f64)>,
-    pub commands: &'a mut Vec<Command>,
-}
-
 impl Panel<'_> {
-    pub fn show(&mut self, ui: &mut Ui, phase: Option<f32>) {
+    pub(super) fn fx(&mut self, ui: &mut Ui, phase: Option<f32>) {
         let gap = 4.0;
         let width = ui.available_width();
         let widths = [80.0, 62.0, 62.0, 72.0, 92.0];
@@ -103,22 +96,6 @@ impl Panel<'_> {
                     body(self, ui);
                 });
         });
-    }
-
-    fn value(&self, id: &str) -> f64 {
-        (self.parameter)(id).map_or(0.0, |(_, value)| value)
-    }
-
-    fn set(&mut self, id: &str, value: f64) {
-        if let Some((index, current)) = (self.parameter)(id)
-            && (value - current).abs() > 1e-7
-        {
-            self.commands.push(Command::SetDeviceParameter {
-                device: self.card.id,
-                index,
-                value,
-            });
-        }
     }
 
     fn number(&mut self, ui: &mut Ui, id: &str, label: &str, min: f64, max: f64) {

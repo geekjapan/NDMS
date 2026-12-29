@@ -1132,14 +1132,14 @@ impl DeviceEditor {
                 cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
             })
             .and_then(|cached| cached.values.as_ref());
-        let volt_view = (card.stage == DeviceKind::Instrument && kind(card) == Some(volt::KIND))
-            .then(|| {
-                window::controls::instrument_view(
-                    volt::KIND,
-                    instrument?.as_ref().ok().map(Vec::as_slice),
-                )
-            })
-            .flatten();
+        let instrument_view = |builtin| {
+            if card.stage != DeviceKind::Instrument || kind(card) != Some(builtin) {
+                return None;
+            }
+            window::controls::instrument_view(builtin, instrument?.as_deref().ok())
+        };
+        let volt_view = instrument_view(volt::KIND);
+        let keys_view = instrument_view(keys::KIND).filter(|_| !in_window);
         let effect_view = (!in_window)
             .then(|| effect_panel::compact_view(card))
             .flatten();
@@ -1172,6 +1172,8 @@ impl DeviceEditor {
                 {
                     ui.available_width()
                         .min(effect_panel::shutter::preferred_width(card.value))
+                } else if matches!(keys_view, Some((_, true))) {
+                    ui.available_width().min(260.0)
                 } else if let Some((_, small)) = effect_view {
                     ui.available_width().min(if small { 260.0 } else { 700.0 })
                 } else {
@@ -1213,8 +1215,9 @@ impl DeviceEditor {
                         title
                     })
                     .inner
-                } else if let Some((index, small)) =
-                    effect_view.or(volt_view.filter(|_| !in_window))
+                } else if let Some((index, small)) = effect_view
+                    .or(keys_view)
+                    .or(volt_view.filter(|_| !in_window))
                 {
                     ui.horizontal(|ui| {
                         let title = title(ui, (ui.available_width() - 58.0).max(0.0));

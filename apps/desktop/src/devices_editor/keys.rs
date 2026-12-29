@@ -9,12 +9,44 @@ use ndms_session::{Command, Stamp};
 
 use super::{
     Card, Chain,
-    parameters::{Parameter, graph_entry, units::Quantity},
+    parameters::{Parameter, graph_entry, instrument_control, units::Quantity},
 };
 use crate::{mixer, theme};
 
 pub(super) const KIND: i32 = 16;
-const MODELS: [&str; 4] = ["Tine", "Suitcase", "Reed", "Clav"];
+struct Model {
+    name: &'static str,
+    symmetry: f64,
+    distance: f64,
+    cabinet: f64,
+}
+
+const MODELS: [Model; 4] = [
+    Model {
+        name: "Tine",
+        symmetry: 0.6,
+        distance: 0.4,
+        cabinet: 1.0,
+    },
+    Model {
+        name: "Suitcase",
+        symmetry: 0.64,
+        distance: 0.46,
+        cabinet: 1.0 / 3.0,
+    },
+    Model {
+        name: "Reed",
+        symmetry: 0.5,
+        distance: 0.28,
+        cabinet: 2.0 / 3.0,
+    },
+    Model {
+        name: "Clav",
+        symmetry: 0.5,
+        distance: 0.5,
+        cabinet: 1.0,
+    },
+];
 const POSITIONS: [&str; 3] = ["Upper", "Both", "Lower"];
 const PADDING: f32 = 8.0;
 const HEIGHT: f32 = 104.0;
@@ -27,6 +59,52 @@ mod tests;
 struct Drag {
     stamp: Stamp,
     last_frame: u64,
+}
+
+struct Panel<'a> {
+    card: Card<'a>,
+    chain: Chain<'a>,
+    parameter: &'a dyn Fn(&str) -> Option<(usize, f64)>,
+    commands: &'a mut Vec<Command>,
+}
+
+impl Panel<'_> {
+    fn value(&self, id: &str) -> f64 {
+        (self.parameter)(id).map_or(0.0, |(_, value)| value)
+    }
+
+    fn set(&mut self, id: &str, value: f64) {
+        if let Some((index, current)) = (self.parameter)(id)
+            && current as f32 != value as f32
+        {
+            self.commands.push(Command::SetDeviceParameter {
+                device: self.card.id,
+                index,
+                value,
+            });
+        }
+    }
+
+    fn models(&mut self, ui: &mut Ui, index: usize, current: usize, compact: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, model) in MODELS.iter().enumerate() {
+                let label = if compact && i == 1 {
+                    "Case"
+                } else {
+                    model.name
+                };
+                let response = ui.selectable_label(i == current, label);
+                instrument_control(ui, &response, self.card, self.chain, index);
+                if response.clicked() {
+                    self.set("model", i as f64 / 3.0);
+                    self.set("sym", model.symmetry);
+                    self.set("dist", model.distance);
+                    self.set("cab", model.cabinet);
+                }
+            }
+        });
+    }
 }
 
 pub(super) fn show(
@@ -48,7 +126,7 @@ pub(super) fn show(
         let value = params.get(index)?.value();
         value.is_finite().then_some((index, value.clamp(0.0, 1.0)))
     };
-    let Some((_, model)) = parameter("model") else {
+    let Some((model_index, model)) = parameter("model") else {
         return;
     };
     let Some((_, view)) = parameter("view") else {
@@ -57,6 +135,12 @@ pub(super) fn show(
     let model = (model * 3.0).round() as usize;
     let compact = view >= 0.5;
     let stamp = chain.session.stamp();
+    let mut panel = Panel {
+        card,
+        chain,
+        parameter: &parameter,
+        commands,
+    };
     if !compact {
         let tab = ui.make_persistent_id(("keys-fx", card.id, stamp.generation));
         let mut fx = ui.data(|data| data.get_temp::<bool>(tab).unwrap_or_default());
@@ -68,17 +152,12 @@ pub(super) fn show(
         if fx {
             let phase = live.and_then(|(scope, _, _)| scope.get(5).copied());
             ui.push_id((tab, stamp.revision), |ui| {
-                fx::Panel {
-                    card,
-                    chain,
-                    parameter: &parameter,
-                    commands,
-                }
-                .show(ui, phase);
+                panel.fx(ui, phase);
             });
             return;
         }
     }
+    panel.models(ui, model_index, model, compact);
     let mut edit = |index, value| {
         commands.push(Command::SetDeviceParameter {
             device: card.id,
@@ -88,7 +167,7 @@ pub(super) fn show(
     };
 
     ui.push_id(("keys-pickup", card.id, stamp.generation), |ui| {
-        ui.label(format!("Pickup · {}", MODELS[model]));
+        ui.label(format!("Pickup · {}", MODELS[model].name));
         let height = if compact { 60.0 } else { HEIGHT };
         let size = egui::vec2(ui.available_width(), height);
         if model == 3 {
