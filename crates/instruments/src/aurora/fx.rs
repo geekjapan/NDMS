@@ -8,6 +8,26 @@ use crate::dsp::{exp_map, phase_wrap, steps, tanh_precise};
 
 use super::params::{Param::*, Params};
 
+const REVERB_TAIL: f64 = 11.0;
+const SHORT_TAIL: f64 = 0.05;
+
+pub(crate) fn automation_release(id: &str, peak: f32, sample_rate: f64) -> u64 {
+    let frames = |seconds: f64| (sample_rate * seconds).ceil() as u64;
+    let release =
+        |value| crate::dsp::release_frames(crate::dsp::rate(value, 0.002, 4., sample_rate));
+    // The engine takes the maximum across lanes, so each bound must cover
+    // the combination of a longer release and an effect opened on a dry patch.
+    match id {
+        "release" => release(peak.clamp(0., 1.)).saturating_add(frames(SHORT_TAIL)),
+        "fxreverb" if peak > 1e-4 => release(1.).saturating_add(frames(REVERB_TAIL)),
+        "fxreverbon" if peak > 0.5 => release(1.).saturating_add(frames(REVERB_TAIL)),
+        "fxchorus" if peak > 1e-4 => frames(SHORT_TAIL),
+        "fxchoruson" | "fxdriveon" if peak > 0.5 => frames(SHORT_TAIL),
+        "fxtone" => frames(SHORT_TAIL),
+        _ => 0,
+    }
+}
+
 struct Delay {
     buffer: Vec<f32>,
     index: usize,
@@ -67,58 +87,66 @@ impl Effects {
         } else {
             0.0
         };
+        self.drive_mode = steps(p[FxDriveMode], 2.);
+        self.tone = if p[FxDriveOn] > 0.5 {
+            (p[FxTone] - 0.5) * 2.
+        } else {
+            0.
+        };
         self.drive = drive;
         self.drive_normalization = 1.0 / tanh_precise((1.0 + drive * 8.0) * 0.7 + 1.0);
+    }
+
+    pub(super) fn set_chorus(&mut self, p: &Params) {
+        self.chorus = if p[FxChorusOn] > 0.5 { p[FxChorus] } else { 0. };
+        self.chorus_voices = 1 << steps(p[FxChorusVoices], 2.);
+        self.chorus_increment = exp_map(p[FxChorusRate], 0.1, 6.) / self.sample_rate;
+    }
+
+    pub(super) fn set_reverb(&mut self, p: &Params) {
+        let mode = steps(p[FxReverbMode], 2.);
+        let feedback = [0.76, 0.86, 0.83][mode];
+        self.reverb = if p[FxReverbOn] > 0.5 { p[FxReverb] } else { 0. };
+        self.reverb_feedback = (feedback + (p[FxReverbSize] - 0.5) * 0.16).clamp(0.5, 0.96);
+        self.reverb_damping = [0.45, 0.72, 0.18][mode];
     }
 
     pub(super) fn set_gain(&mut self, value: f32) {
         self.gain = value;
     }
+
     pub(super) fn set_pan(&mut self, value: f32) {
-        let angle = value * std::f32::consts::FRAC_PI_2;
+        let pan = (value - 0.5) * 2.;
+        let angle = (pan + 1.) * 0.25 * std::f32::consts::PI;
         self.pan = [angle.cos(), angle.sin()];
     }
 
     pub(super) fn new(p: &Params, drive_modifier: f64, sample_rate: f64) -> Self {
-        let pan = (p[OutPan] - 0.5) * 2.0;
-        let pan_angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
-        let tone = if p[FxDriveOn] > 0.5 {
-            (p[FxTone] - 0.5) * 2.0
-        } else {
-            0.0
-        };
-        let reverb_mode = steps(p[FxReverbMode], 2.0);
-        let feedback = [0.76, 0.86, 0.83][reverb_mode];
         let delay = |length| Delay::new((length * sample_rate / 44_100.0) as usize + 1);
         let mut effects = Self {
-            pan: [pan_angle.cos(), pan_angle.sin()],
+            pan: [0.; 2],
             gain: p[Gain],
             drive: 0.,
-            drive_mode: steps(p[FxDriveMode], 2.0),
+            drive_mode: 0,
             drive_normalization: 1.,
-            tone,
+            tone: 0.,
             tone_state: [0.0; 2],
-            chorus: if p[FxChorusOn] > 0.5 {
-                p[FxChorus]
-            } else {
-                0.0
-            },
-            chorus_voices: 1 << steps(p[FxChorusVoices], 2.0),
-            chorus_increment: exp_map(p[FxChorusRate], 0.1, 6.0) / sample_rate,
+            chorus: 0.,
+            chorus_voices: 1,
+            chorus_increment: 0.,
             chorus_phase: 0.0,
             chorus_delay: Delay::new((sample_rate * 0.05) as usize + 2),
-            reverb: if p[FxReverbOn] > 0.5 {
-                p[FxReverb]
-            } else {
-                0.0
-            },
-            reverb_feedback: (feedback + (p[FxReverbSize] - 0.5) * 0.16).clamp(0.5, 0.96),
-            reverb_damping: [0.45, 0.72, 0.18][reverb_mode],
+            reverb: 0.,
+            reverb_feedback: 0.,
+            reverb_damping: 0.,
             comb: [1116.0, 1188.0, 1277.0, 1356.0].map(delay),
             allpass: [556.0, 441.0].map(delay),
             sample_rate,
         };
         effects.set_drive(p, drive_modifier);
+        effects.set_pan(p[OutPan]);
+        effects.set_chorus(p);
+        effects.set_reverb(p);
         effects
     }
 
@@ -138,9 +166,9 @@ impl Effects {
 
     pub(super) fn tail_frames(&self) -> u64 {
         let seconds = if self.reverb > 1e-4 {
-            11.0
+            REVERB_TAIL
         } else if self.chorus > 1e-4 || self.tone != 0.0 {
-            0.05
+            SHORT_TAIL
         } else {
             0.0
         };

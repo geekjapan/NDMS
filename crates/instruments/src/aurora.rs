@@ -7,6 +7,7 @@ mod fx;
 mod parallel;
 mod params;
 mod table;
+pub(crate) use fx::automation_release;
 pub use table::aurora_table_hash;
 pub(crate) use table::split_parameter_state;
 
@@ -976,13 +977,13 @@ impl VoiceEngine for Aurora {
         let Some(parameter) = PARAMETERS.get(index) else {
             return;
         };
-        self.quiet_frames = 0;
         if index == ModWheel as usize {
             self.mod_wheel = value;
         }
         if self.params.0[index] == value {
             return;
         }
+        self.quiet_frames = 0;
         self.params.0[index] = value;
         if (MATRIX_BASE..MACRO_BASE).contains(&index) {
             self.matrix_changed = true;
@@ -1020,6 +1021,15 @@ impl VoiceEngine for Aurora {
             "unison" | "unidetune" | "unispread" => self.unison_changed = true,
             "suboct" => patch.sub_ratio = p.sub_ratio(),
             "subwave" => patch.sub_wave = steps(value, 2.),
+            "fxdrive" | "fxdriveon" | "fxdrivemode" | "fxtone" => {
+                self.effects.set_drive(p, patch.macros.drive)
+            }
+            "fxchorus" | "fxchoruson" | "fxchorusrate" | "fxchorusvoices" => {
+                self.effects.set_chorus(p)
+            }
+            "fxreverb" | "fxreverbon" | "fxreverbmode" | "fxreverbsize" => {
+                self.effects.set_reverb(p)
+            }
             "gain" => self.effects.set_gain(value),
             "outpan" => self.effects.set_pan(value),
             "mono" => patch.mono = value > 0.5,

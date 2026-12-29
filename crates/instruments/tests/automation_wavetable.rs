@@ -41,7 +41,7 @@ fn set(device: &mut Instrument, values: &[(&str, f32)]) {
 #[test]
 fn held_note_matches_nota_across_control_changes() {
     let mut device = prepare(FACTORY);
-    let mut pcm = vec![[0.; 2]; 1147];
+    let mut pcm = vec![[0.; 2]; 8192];
     device.set_transport(1.5, 24000., true);
     no_allocations(|| {
         device.process(&mut pcm[..513], &[note(0, 69, 127)]);
@@ -78,7 +78,55 @@ fn held_note_matches_nota_across_control_changes() {
                 ("dcurve", 0.5),
             ],
         );
-        device.process(&mut pcm[868..], &[]);
+        device.process(&mut pcm[868..1147], &[]);
+        set(
+            &mut device,
+            &[
+                ("fxdrive", 0.56),
+                ("fxtone", 0.31),
+                ("fxchorus", 0.74),
+                ("fxreverb", 0.9),
+                ("envexp", 1.),
+                ("dcurve", 0.41),
+                ("bend", 0.53),
+                ("bendrange", 0.75),
+            ],
+        );
+        device.process(&mut pcm[1147..1983], &[]);
+        set(
+            &mut device,
+            &[
+                ("fxchorusvoices", 1.),
+                ("fxdrivemode", 0.5),
+                ("fxreverbmode", 0.5),
+                ("fxreverbsize", 0.96),
+                ("mac7dest", 10. / 11.),
+                ("mtx4_0", 0.5),
+                ("unispread", 0.),
+            ],
+        );
+        device.process(&mut pcm[1983..2351], &[]);
+        set(
+            &mut device,
+            &[
+                ("unispread", 0.73),
+                ("fxchoruson", 0.),
+                ("fxreverbon", 0.),
+                ("mtx3_2", 0.5),
+            ],
+        );
+        device.process(&mut pcm[2351..2794], &[]);
+        set(
+            &mut device,
+            &[
+                ("fxchoruson", 1.),
+                ("fxreverbon", 1.),
+                ("fxdriveon", 0.),
+                ("lfo1shape", 1.),
+                ("release", 0.46),
+            ],
+        );
+        device.process(&mut pcm[2794..], &[note(0, 69, 0)]);
     });
     // WavetableSynth::render at ea4778c2, 48 kHz, note 69, velocity 1.
     for (frame, expected) in [
@@ -91,6 +139,19 @@ fn held_note_matches_nota_across_control_changes() {
         (868, [0.0901837, 0.10008079]),
         (952, [-0.10662379, -0.043279245]),
         (1146, [0.03260474, 0.024280451]),
+        (1147, [0.085587315, 0.06499259]),
+        (1520, [0.056619264, 0.09866975]),
+        (1982, [0.07189163, 0.09425048]),
+        (1983, [0.08961124, 0.09268513]),
+        (2122, [0.2001789, 0.18213214]),
+        (2351, [0.23952825, 0.23952828]),
+        (2500, [0.21351309, 0.22823802]),
+        (2794, [0.15501021, 0.07434089]),
+        (3600, [0.02294349, 0.02182075]),
+        (4050, [0.01709345, 0.016365735]),
+        (5399, [-0.003134972, -0.003183168]),
+        (6500, [0.003926425, 0.003926425]),
+        (8191, [0.01933488, 0.01933488]),
     ] {
         for (actual, expected) in pcm[frame].into_iter().zip(expected) {
             assert!(
@@ -210,4 +271,24 @@ fn matrix_connections_can_all_be_enabled_and_removed_while_playing() {
         synth.process(&mut one, &[note(0, 69, 127)]);
         assert_eq!(one, two);
     });
+}
+
+#[test]
+fn a_dry_preset_can_open_chorus_and_reverb_during_a_long_release() {
+    use ndms_instruments::automation_release_frames;
+    let tail = |id, value| automation_release_frames(5, index(id), value, RATE as f64);
+    let mut device = prepare(FACTORY);
+    let dry = device.tail_frames();
+    let mut pcm = vec![[0.; 2]; 32000];
+    device.process(&mut pcm[..1501], &[note(0, 69, 127)]);
+    set(&mut device, &[("fxchorus", 1.), ("fxchorusrate", 0.72)]);
+    assert!(device.tail_frames() > dry);
+    assert!(dry + tail("fxchorus", 1.) >= device.tail_frames());
+    set(&mut device, &[("fxreverb", 1.), ("release", 1.)]);
+    assert!(dry + tail("fxreverb", 1.).max(tail("release", 1.)) >= device.tail_frames());
+    assert!(dry + tail("fxreverbon", 1.) >= device.tail_frames());
+    set(&mut device, &[("release", 0.)]);
+    device.process(&mut pcm[1501..], &[note(0, 69, 0)]);
+    assert_eq!(device.active_voices(), Some(0));
+    assert!(pcm[28000..].iter().flatten().any(|x| x.abs() > 1e-5));
 }

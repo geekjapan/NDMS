@@ -144,7 +144,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (13, _) if monolith::automatable(index) => Some(id),
         (14, _) if pentad::automatable(index) => Some(id),
         (15, _) if consort::automatable(index) => Some(id),
-        (5, _) if !id.starts_with("fx") => Some(id),
+        (5, _) => Some(id),
         (12, "bank" | "bank_switch" | "volume")
         | (
             16,
@@ -162,7 +162,7 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
         (0, Some("release")) => (0.002, 3.0),
         (1 | 17, Some("release")) => (0.002, 6.),
-        (5, Some("release")) => (0.002, 4.),
+        (5, Some(id)) => return aurora::automation_release(id, peak, sample_rate),
         // Flux's single envelope control shortens the release as its value rises.
         // Listen and Space can open the three-second reverb even on a dry preset.
         (11, Some("env" | "listen" | "space")) => {
