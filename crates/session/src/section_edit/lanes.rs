@@ -311,7 +311,55 @@ fn settle_joins(points: &mut Vec<Point<'_>>) -> Result<(), SessionError> {
     Ok(())
 }
 
-pub(super) fn slice_envelope(
+pub(crate) struct ClipEnvelope<'a>(Vec<Point<'a>>);
+
+impl<'a> ClipEnvelope<'a> {
+    pub(crate) fn read(clip: &'a Value, field: &'static str) -> Result<Self, SessionError> {
+        Ok(Self(points(&clip[field], field)?))
+    }
+
+    pub(crate) fn gain(&self, beat: f64) -> Option<f32> {
+        (!self.0.is_empty()).then(|| value_at(&self.0, beat, false).clamp(0., 1.) as f32)
+    }
+
+    pub(crate) fn append_volume(
+        &self,
+        output: &mut Vec<Value>,
+        origin: f64,
+        start: f64,
+        from: f64,
+        to: f64,
+    ) {
+        let points = &self.0;
+        let end = to - origin;
+        let edge = |at: f64| {
+            if points.is_empty() {
+                return json!({"beat":at-start,"value":1.});
+            }
+            let local = at - origin;
+            let mut point = project(points, local, end, 0., exact_row(points, local));
+            point.beat = at - start;
+            point.into_row()
+        };
+        output.push(edge(from));
+        for p in points {
+            let at = origin + p.beat;
+            if at > from && at < to {
+                output.push(
+                    Point {
+                        beat: at - start,
+                        curve: piece_curve(points, p.beat, end),
+                        ..*p
+                    }
+                    .into_row(),
+                );
+            }
+        }
+        output.push(edge(to));
+    }
+}
+
+pub(crate) fn slice_envelope(
     clip: &mut Value,
     field: &'static str,
     from: f64,

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use crate::identity::{ClipIdentity, items};
-use crate::section_edit::{ControllerMerge, slice_controllers};
+use crate::section_edit::{ClipEnvelope, ControllerMerge, slice_controllers, slice_envelope};
 use crate::{ClipKind, SessionError, TrackId};
 
 use super::{
@@ -117,6 +117,12 @@ fn merge(
     let mut name = None;
     let mut notes = Vec::new();
     let mut controllers = ControllerMerge::default();
+    let mut volume = Vec::new();
+    let mut cursor = start;
+    let has_volume = sources
+        .iter()
+        .any(|source| !items(&source.clip["volumeEnvelope"]).is_empty());
+    let unity = |at: f64| json!({"beat":at-start,"value":1.});
     for source in sources {
         let clip = source.clip;
         if extensions(clip)? != extra {
@@ -124,12 +130,15 @@ fn merge(
                 "MIDI consolidation would lose differing clip metadata",
             ));
         }
-        for field in ["velocityEnvelope", "volumeEnvelope", "events"] {
-            if !rows(clip, field)?.is_empty() {
-                return Err(SessionError::InvalidEdit(
-                    "MIDI consolidation of clips with curves or events is unavailable",
-                ));
-            }
+        if !rows(clip, "events")?.is_empty() {
+            return Err(SessionError::InvalidEdit(
+                "MIDI consolidation of discrete events is unavailable",
+            ));
+        }
+        if !rows(clip, "velocityEnvelope")?.is_empty() && rows(clip, "notes")?.is_empty() {
+            return Err(SessionError::InvalidEdit(
+                "MIDI consolidation would lose a velocity envelope without notes",
+            ));
         }
         if let Some(value) = clip.get("name").filter(|value| !value.is_null()) {
             let value = value
@@ -154,7 +163,10 @@ fn merge(
         }
         let content = rows(clip, "notes")?;
         if clip["active"].as_bool() != Some(true) {
-            if !content.is_empty() || !rows(clip, "controllers")?.is_empty() {
+            if !content.is_empty()
+                || !rows(clip, "controllers")?.is_empty()
+                || !rows(clip, "volumeEnvelope")?.is_empty()
+            {
                 return Err(SessionError::InvalidEdit(
                     "MIDI consolidation would lose inactive clip content",
                 ));
@@ -164,6 +176,15 @@ fn merge(
         let a = source.start.max(start);
         let b = source.end.min(end);
         controllers.append(clip, a - source.start, b - source.start, a - start)?;
+        let envelope = ClipEnvelope::read(clip, "volumeEnvelope")?;
+        let volume_start = a.max(cursor);
+        if has_volume && b > volume_start {
+            if volume_start > cursor {
+                volume.extend([unity(cursor), unity(volume_start)]);
+            }
+            envelope.append_volume(&mut volume, source.start, start, volume_start, b);
+            cursor = b;
+        }
         if content.is_empty() {
             continue;
         }
@@ -178,6 +199,12 @@ fn merge(
         result.insert("name".to_owned(), json!(name));
     }
     result.insert("notes".to_owned(), Value::Array(notes));
+    if has_volume {
+        if cursor < end {
+            volume.extend([unity(cursor), unity(end)]);
+        }
+        result.insert("volumeEnvelope".to_owned(), Value::Array(volume));
+    }
     let controllers = controllers.finish();
     if !controllers.is_empty() {
         result.insert("controllers".to_owned(), Value::Array(controllers));
@@ -218,6 +245,7 @@ fn remainder(source: &Source<'_>, start: f64, end: f64) -> Result<Value, Session
     let local_start = start - source.start;
     set_number(&mut clip, "startBeat", start, 0.)?;
     set_number(&mut clip, "lengthBeats", length, 0.)?;
+    slice_envelope(&mut clip, "volumeEnvelope", local_start, end - source.start)?;
     if let Some(timing) = &source.loop_timing {
         let offset = timing.offset + local_start;
         if !offset.is_finite() {
@@ -228,6 +256,12 @@ fn remainder(source: &Source<'_>, start: f64, end: f64) -> Result<Value, Session
             set_number(&mut clip["loop"], "duration", length, 0.)?;
         }
     } else {
+        slice_envelope(
+            &mut clip,
+            "velocityEnvelope",
+            local_start,
+            end - source.start,
+        )?;
         slice_controllers(&mut clip, local_start, end - source.start)?;
         let fields = super::object(&mut clip, "MIDI clip")?;
         fields.remove("clipSourceId");
@@ -278,6 +312,7 @@ fn append_notes(
             "MIDI consolidation exceeds note limit",
         ));
     }
+    let velocity = ClipEnvelope::read(source.clip, "velocityEnvelope")?;
     let mut timings = Vec::with_capacity(notes.len());
     let mut seen = Vec::with_capacity(notes.len());
     for note in notes {
@@ -290,7 +325,17 @@ fn append_notes(
                 "unsupported MIDI note timing or probability",
             ));
         }
-        timings.push((onset, duration));
+        let scaled = velocity
+            .gain(onset)
+            .map(|gain| {
+                let velocity = number(note, "velocity", Some(1.))?;
+                if !(0.0..=1.0).contains(&velocity) {
+                    return Err(SessionError::MalformedField("velocity"));
+                }
+                Ok(f64::from(velocity as f32 * gain))
+            })
+            .transpose()?;
+        timings.push((onset, duration, scaled));
         let retained = if source.loop_timing.is_some() {
             has_left || has_right
         } else {
@@ -314,7 +359,7 @@ fn append_notes(
         }
         let low = begin + offset;
         let high = low + (range_end - local).min(available);
-        for (index, (note, &(onset, duration))) in notes.iter().zip(&timings).enumerate() {
+        for (index, (note, &(onset, duration, scaled))) in notes.iter().zip(&timings).enumerate() {
             let left = onset.max(low);
             let right = (onset + duration).min(high);
             let beat = (source.start + local) + (left - low);
@@ -335,6 +380,9 @@ fn append_notes(
             validate_note_expression_length(note, duration)?;
             set_number(&mut moved, "start", beat - start, 0.)?;
             set_number(&mut moved, "length", duration, 0.)?;
+            if let Some(value) = scaled {
+                set_number(&mut moved, "velocity", value, 1.)?;
+            }
             if output.len() == MAX_EVENTS {
                 return Err(SessionError::InvalidEdit(
                     "MIDI consolidation exceeds note limit",
