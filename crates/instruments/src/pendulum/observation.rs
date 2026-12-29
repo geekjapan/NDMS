@@ -116,7 +116,9 @@ impl Generated {
 }
 
 fn sixteenth(beat: f64) -> i64 {
-    (beat * 4.0).floor() as i64
+    // Quantized notes land exactly on a cell's edge, where the sum of block and frame
+    // beats can fall just short. The margin is far below one frame at any tempo.
+    (beat * 4.0 + 1e-6).floor() as i64
 }
 
 fn history_index(slot: i64) -> usize {
@@ -168,12 +170,16 @@ impl Pendulum {
             } else {
                 distance / (increment.abs() * self.rate)
             };
+            // A released chord can leave the ball on a degree that no longer exists.
+            let playing = ball.last_degree.is_some_and(|d| d < self.held_count);
             let at = BALL_AT + index * BALL_WIDTH;
             values[at..at + BALL_WIDTH].copy_from_slice(&[
                 phase as f32,
                 position(phase, self.controls.motion) as f32,
                 (rate * 0.5) as f32,
-                ball.pitch.map_or(-128.0, |pitch| pitch as f32),
+                ball.pitch
+                    .filter(|_| playing)
+                    .map_or(-128.0, |pitch| pitch as f32),
                 direction,
                 seconds as f32,
             ]);
