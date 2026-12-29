@@ -714,3 +714,102 @@ fn mcp_delay_summary_uses_running_tempo_and_delay_times() {
         }
     });
 }
+
+#[test]
+fn mcp_eq_profiles_return_peaks_and_spectra_only_for_observed_inserts() {
+    use ndms_effects::{Effect, ProcessContext};
+    use ndms_session::DeviceKind;
+
+    let devices = json!([{"builtinKind":16,"params":[0.5,0.5,0.5]},{"builtinKind":0}]);
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,"devices":devices}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let mut effects = Vec::new();
+    let mut observers = Vec::new();
+    for index in 0..2 {
+        let id = session.device_id(track, DeviceKind::Audio, index).unwrap();
+        let mut effect = Effect::prepare(&devices[index], 48_000, 256).unwrap();
+        observers.push((id, 48_000., effect.enable_observation().unwrap()));
+        for block in 0..64 {
+            let start = block * 256;
+            let mut tone = [[0.; 2]; 256];
+            for (i, frame) in tone.iter_mut().enumerate() {
+                *frame =
+                    [(0.25 * (std::f64::consts::TAU * (start + i) as f64 / 48.).sin()) as f32; 2];
+            }
+            effect.process(
+                &mut tone,
+                ProcessContext {
+                    start_frame: start as u64,
+                    beat: start as f64 / 24_000.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+        effects.push(effect);
+    }
+    server.set_effect_observers(session.stamp(), observers);
+    owner(&mut server, &mut session, |client| {
+        for (index, spectra) in [
+            (0, &["spectrum"][..]),
+            (1, &["inputSpectrum", "outputSpectrum"][..]),
+        ] {
+            let state = result(&client.tool(
+                "get_device_state",
+                json!({"device":{"track":track,"chain":"audio","index":index}}),
+                None,
+            ));
+            let values = &state["readouts"];
+            assert_eq!(values["live"], state["reading"]);
+            assert!(
+                state["reading"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("in -12.0 dBFS")
+            );
+            assert_eq!(values["inputPeakDb"], -12.);
+            assert_eq!(values["outputPeakDb"], -12.);
+            assert_eq!(values["sampleRate"], 48_000.);
+            if index == 0 {
+                assert!(values["bands"][1]["levelDb"].as_f64().unwrap() > -15.);
+                assert_eq!(values["bands"][1]["gainNowDb"], 0.);
+            }
+            assert_eq!(values["spectrumValid"], true);
+            for name in spectra {
+                let bands = values[*name].as_array().unwrap();
+                assert_eq!(bands.len(), 24);
+                let loudest = bands
+                    .iter()
+                    .max_by(|a, b| {
+                        a["db"]
+                            .as_f64()
+                            .unwrap()
+                            .total_cmp(&b["db"].as_f64().unwrap())
+                    })
+                    .unwrap();
+                assert!(
+                    (850.0..1150.0).contains(&loudest["hz"].as_f64().unwrap()),
+                    "{loudest}"
+                );
+                assert!(loudest["db"].as_f64().unwrap() > -20.);
+            }
+        }
+    });
+    server.set_effect_observers(session.stamp(), []);
+    owner(&mut server, &mut session, |client| {
+        let state = result(&client.tool(
+            "get_device_state",
+            json!({"device":{"track":track,"chain":"audio"}}),
+            None,
+        ));
+        assert_eq!(state["reading"], "");
+        assert_eq!(state["readouts"]["inputPeakDb"], -120);
+        assert_eq!(state["readouts"]["spectrumValid"], false);
+    });
+}
