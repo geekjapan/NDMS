@@ -379,6 +379,10 @@ impl Playback {
             super::stamp(session),
             renderer.observe_mixer_levels().unwrap(),
         ));
+        self.track_peaks = Some((
+            super::stamp(session),
+            crate::studio::RoutingMeters::observe(&mut renderer, session),
+        ));
         self.unpublished_non_routing_edit = None;
         renderer
     }
