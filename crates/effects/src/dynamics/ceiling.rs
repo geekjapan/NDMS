@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 use super::{
     Biquad, Delay, Param, PeakWindow, Ramp, follow, initial, param, parameter_index, retain,
 };
-use crate::idle::QuietFrames;
+use crate::idle::{DeviceCall, QuietFrames};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 
 mod observation;
@@ -91,6 +91,7 @@ pub(super) struct Ceiling {
     block_reduction: f32,
     delay: Delay,
     ramp: Ramp,
+    call: DeviceCall,
     highpass: [[f32; 2]; 4],
     coeffs: TruePeakCoeffs,
     true_peaks: [TruePeak; 2],
@@ -115,6 +116,7 @@ impl Ceiling {
             block_reduction: 0.0,
             delay: Delay::new(capacity),
             ramp: Ramp::default(),
+            call: DeviceCall::default(),
             highpass: [[0.0; 2]; 4],
             coeffs: true_peak_coeffs(),
             true_peaks: [TruePeak::default(); 2],
@@ -134,10 +136,15 @@ impl Processor for Ceiling {
         self.quiet.elapsed(0)
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.call.announce(frames);
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
+        let ramp = self.call.enter(frames.len());
         let [
             ceiling,
             gain,
@@ -156,8 +163,10 @@ impl Processor for Ceiling {
         let ceiling = db_gain(ceiling);
         let attack = retain(self.rate, f64::from([0.20f32, 2.0, 0.6][character]) * 0.001);
         let release_ms = release * [1.0, 0.65, 2.6][character];
-        let mut effective_release_ms = release_ms;
-        let mut release = retain(self.rate, f64::from(release_ms) * 0.001);
+        if self.call.starts() || auto <= 0.5 {
+            self.release_now = release_ms;
+        }
+        let mut release = retain(self.rate, f64::from(self.release_now) * 0.001);
         let soft = character == 2;
         let tp = tp > 0.5;
         let delay_frames = self.latency_frames();
@@ -180,7 +189,7 @@ impl Processor for Ceiling {
         let silent = crate::quiet_audio(frames)
             && key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
         let key_gain = key.map_or(1.0, |key| db_gain(key.gain_db));
-        self.ramp.begin(db_gain(gain), frames.len());
+        self.ramp.begin(db_gain(gain), ramp);
         let required = |peak: f32| if peak > ceiling { ceiling / peak } else { 1.0 };
 
         self.block_reduction = 0.0;
@@ -188,11 +197,12 @@ impl Processor for Ceiling {
             meter.begin();
         }
         for (index, frame) in frames.iter_mut().enumerate() {
-            if index & 15 == 0 && auto > 0.5 {
+            let position = self.call.offset() + index;
+            if position & 15 == 0 && auto > 0.5 {
                 let depth = ((self.reduction - 1.0) / 6.0).clamp(0.0, 1.0);
                 let next = release_ms * (1.0 + 4.0 * depth);
-                if index == 0 || (next - effective_release_ms).abs() > 0.01 {
-                    effective_release_ms = next;
+                if position == 0 || (next - self.release_now).abs() > 0.01 {
+                    self.release_now = next;
                     release = retain(self.rate, f64::from(next) * 0.001);
                 }
             }
@@ -265,7 +275,7 @@ impl Processor for Ceiling {
                         limited,
                         reduction: self.reduction,
                         ceiling,
-                        release: effective_release_ms,
+                        release: self.release_now,
                         clipped: before_clamp
                             .iter()
                             .any(|sample| sample.abs() > ceiling * 1.0001),
@@ -274,7 +284,6 @@ impl Processor for Ceiling {
                 );
             }
         }
-        self.release_now = effective_release_ms;
         if let Some(meter) = &mut self.meter {
             meter.end(self.block_reduction);
         }

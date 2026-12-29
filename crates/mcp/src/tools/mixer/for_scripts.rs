@@ -279,7 +279,7 @@ impl LiveReadPublication {
             outputs: self.output.as_ref().map(|(port, _)| port.listing()),
             controller: self.controller.clone(),
             fonts: self.fonts.as_deref().map(|names| json!(names)),
-            presets: self.presets.as_ref().map(|p| p.listing()),
+            presets: self.presets.as_ref().map(|p| p.script_listing()),
             user_preset_edits: self
                 .presets
                 .as_ref()

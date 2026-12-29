@@ -1556,6 +1556,15 @@ fn f0463_menu_moves_unapproved_and_custom_effects_with_their_automation() {
 
 #[test]
 fn f0463_focused_header_groups_and_ungroups_without_grouping_tracks() {
+    group_keys(egui::Key::G)
+}
+
+#[test]
+fn f2154_device_key_is_independent_of_track_key() {
+    group_keys(egui::Key::J)
+}
+
+fn group_keys(key: egui::Key) {
     use crate::{Desktop, View, Workspace};
     let mut ui = Inspector::new();
     let mut app = Desktop::empty(None, vec![]);
@@ -1566,6 +1575,13 @@ fn f0463_focused_header_groups_and_ungroups_without_grouping_tracks() {
             {"builtinKind":-1,"pluginId":"missing","pluginName":"Absent","bypassed":true}]},{"type":0}]
     })).unwrap(),&ui.ctx,false));
     let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    if key != egui::Key::G {
+        app.settings.current = serde_json::from_value(json!({"shortcuts":{
+          "devices.group":egui::KeyboardShortcut::new(Modifiers::COMMAND,key),
+          "devices.ungroup":egui::KeyboardShortcut::new(Modifiers::COMMAND|Modifiers::SHIFT,key)
+        }}))
+        .unwrap();
+    }
     for (label, shift) in [("Absent", false), ("Audio Effect Rack", true)] {
         let session = &app.workspace.as_ref().unwrap().session;
         ui.click(
@@ -1585,7 +1601,7 @@ fn f0463_focused_header_groups_and_ungroups_without_grouping_tracks() {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 1200.0))),
             events: [true, false]
                 .map(|pressed| Event::Key {
-                    key: egui::Key::G,
+                    key,
                     physical_key: None,
                     pressed,
                     repeat: false,

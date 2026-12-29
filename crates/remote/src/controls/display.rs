@@ -109,7 +109,7 @@ impl MacroFrame {
             if let Some(picture) = &page.picture {
                 picture.draw(&mut dots);
                 if let Some(readback) = &page.readback {
-                    picture::draw_readback(&mut dots, readback);
+                    picture.draw_readback(&mut dots, readback);
                 }
             } else {
                 for (slot, height) in page.heights.iter().enumerate() {

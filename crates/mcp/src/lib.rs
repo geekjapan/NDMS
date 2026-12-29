@@ -36,8 +36,8 @@ mod mosaic_packs;
 pub use mosaic_packs::{
     MosaicPackAction, MosaicPresetDocument, MosaicPresetKind, MosaicPresetLoadWork,
     MosaicPresetPlan, MosaicPresetRow, MosaicPresetSelection, PreparedMosaicPreset, mosaic_escape,
-    mosaic_pack_folders, prepare_mosaic_factory, valid_mosaic_label, valid_mosaic_sample_path,
-    valid_mosaic_storage_directory,
+    mosaic_pack_folders, mosaic_unescape, prepare_mosaic_factory, valid_mosaic_label,
+    valid_mosaic_sample_path, valid_mosaic_storage_directory,
 };
 mod scene_capture;
 mod script_tools;

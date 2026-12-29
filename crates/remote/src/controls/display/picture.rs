@@ -11,7 +11,49 @@ use dedicated::Dedicated;
 const TOP: usize = 9;
 const BOTTOM: usize = HEIGHT - 2;
 const MID: usize = (TOP + BOTTOM) / 2;
+/// Last column of a filter that shares its page with an envelope.
+const HALF: usize = 74;
 type Dots = [u8; WIDTH * HEIGHT];
+
+/// A filter's magnitude, with frequencies as a fraction of the way from 20 Hz to 20 kHz.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::controls) struct Response {
+    cutoff: f64,
+    resonance: f64,
+    /// 1 high-pass, 2 band-pass, 3 notch, otherwise low-pass.
+    mode: u8,
+    steep: bool,
+}
+
+impl Response {
+    fn db(self, x: f64) -> f64 {
+        let ratio = 1000_f64.powf(x - self.cutoff);
+        let q = 0.5 + self.resonance * 11.0;
+        let real = 1.0 - ratio * ratio;
+        let imag = ratio / q;
+        let numerator = match self.mode {
+            1 => ratio * ratio,
+            2 => imag,
+            3 => real.abs(),
+            _ => 1.0,
+        };
+        let magnitude = numerator / real.hypot(imag);
+        let db = 20.0 * magnitude.max(1e-5).log10();
+        if self.steep && self.mode != 3 {
+            2.0 * db
+        } else {
+            db
+        }
+    }
+
+    /// The response from +18 dB at the top of the graph to -42 dB at the bottom.
+    fn draw(self, dots: &mut Dots, start: usize, end: usize, level: u8, gain: f64) {
+        let gain = 20.0 * gain.log10();
+        curve(dots, start, end, level, |x| {
+            (42.0 + self.db(x) + gain) / 60.0
+        });
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub(in crate::controls) enum Picture {
@@ -19,14 +61,20 @@ pub(in crate::controls) enum Picture {
         cutoff: f64,
         resonance: f64,
         morph: f64,
-        envelope: Option<[f64; 4]>,
     },
     VoltFilter {
-        cutoff: f64,
-        resonance: f64,
-        mode: u8,
-        steep: bool,
+        filter: Response,
         envelope: [f64; 4],
+    },
+    /// An instrument's filter, which its live spectrum passes through.
+    Voice {
+        filter: Response,
+        envelope: [f64; 4],
+    },
+    /// The same filter across the whole page, driven by 1 to 1.5 times.
+    Tone {
+        filter: Response,
+        gain: f64,
     },
     BandPass {
         low: f64,
@@ -90,7 +138,7 @@ impl Picture {
                 ControlBinding::DeviceParameter { min, max, .. } => {
                     min + (max - min) * knob.normalized.clamp(0.0, 1.0)
                 }
-                ControlBinding::RackMacro { .. } => knob.normalized,
+                _ => knob.normalized,
             })
         };
         let time = match readback {
@@ -165,12 +213,7 @@ impl Picture {
                 ),
             ])
         };
-        let filter = |cutoff, resonance, morph, envelope| Self::Filter {
-            cutoff,
-            resonance,
-            morph,
-            envelope,
-        };
+        let step = |name, steps: f64| (n(&[name], 0.0) * steps).round() as usize;
         let sweep = || Self::Sweep {
             rate: n(
                 &[
@@ -212,12 +255,11 @@ impl Picture {
                 ])
             })),
             _ if page >= authored_pages => return None,
-            (DisplayDevice::Audio("auto-filter"), 0) => filter(
-                n(&["Freq"], 0.55),
-                n(&["Res"], 0.1),
-                n(&["Morph"], 0.0),
-                None,
-            ),
+            (DisplayDevice::Audio("auto-filter"), 0) => Self::Filter {
+                cutoff: n(&["Freq"], 0.55),
+                resonance: n(&["Res"], 0.1),
+                morph: n(&["Morph"], 0.0),
+            },
             (DisplayDevice::Audio("compressor"), 0) => Self::Transfer {
                 threshold: raw("Thresh", -18.0),
                 ratio: raw("Ratio", 3.0).max(1.0),
@@ -313,59 +355,62 @@ impl Picture {
             },
             (DisplayDevice::Audio("auto-filter" | "reverb" | "delay"), 1)
             | (DisplayDevice::Audio("chorus" | "flanger" | "auto-pan"), 0) => sweep(),
-            (DisplayDevice::Instrument(_), 0) => {
-                let cutoff = opt(&[
-                    "cutoff",
-                    "fil1freq",
-                    "filtfreq",
-                    "filterfreq",
-                    "filtercutoff",
-                    "Filter Cutoff",
-                    "Filter Freq",
-                    "Filter 1 Freq",
-                    "filter_freq",
-                    "filfreq",
-                ]);
-                if let Some(cutoff) = cutoff {
-                    filter(
-                        cutoff,
-                        n(
-                            &[
-                                "resonance",
-                                "reso",
-                                "fil1reso",
-                                "filterreso",
-                                "Filter Resonance",
-                                "Filter Reso",
-                                "filreso",
-                                "emph",
-                            ],
-                            0.1,
-                        ),
-                        0.0,
-                        env(),
-                    )
+            (
+                DisplayDevice::Instrument(
+                    instrument @ ("synth" | "sampler" | "mosaic" | "volt" | "bass" | "monolith"
+                    | "pentad" | "consort"),
+                ),
+                0,
+            ) => {
+                let mode = match instrument {
+                    "volt" => step("fil1type", 3.0),
+                    "bass" => step("filtype", 3.0),
+                    // These count from "off", which the pinned page draws as low-pass.
+                    "synth" => step("filtype", 3.0).saturating_sub(1),
+                    "sampler" | "mosaic" => step("filtertype", 3.0).saturating_sub(1),
+                    _ => 0,
+                };
+                let envelope = if instrument == "monolith" {
+                    let [attack, decay, sustain] =
+                        [("fattack", 0.0), ("fdecay", 0.35), ("fsustain", 0.7)]
+                            .map(|(name, fallback)| n(&[name], fallback));
+                    [attack, decay, sustain, decay]
                 } else {
-                    Self::Envelope(env()?)
+                    env()?
+                };
+                Self::Voice {
+                    filter: Response {
+                        cutoff: n(&["cutoff", "fil1freq", "filfreq"], 1.0),
+                        resonance: n(&["resonance", "reso", "fil1reso", "filreso", "emph"], 0.1),
+                        mode: mode as u8,
+                        steep: n(&["fil1slope", "filslope"], 0.0) >= 0.5,
+                    },
+                    envelope,
                 }
             }
-            (DisplayDevice::Instrument("twin"), 2) => filter(
-                n(&["lo.a.mmcut"], 1.0),
-                n(&["lo.a.mmres"], 0.0),
-                n(&["lo.a.mmmode"], 0.0),
-                Some([
+            (DisplayDevice::Instrument("twin"), 2) => Self::Voice {
+                filter: Response {
+                    cutoff: n(&["lo.a.mmcut"], 1.0),
+                    resonance: n(&["lo.a.mmres"], 0.0),
+                    // Twin counts low-, band- and high-pass, then notch.
+                    mode: [0, 2, 1, 3][step("lo.a.mmmode", 3.0)],
+                    steep: false,
+                },
+                envelope: [
                     n(&["lo.a.aenva"], 0.0),
                     n(&["lo.a.aenvd"], 0.4),
                     n(&["lo.a.aenvs"], 1.0),
                     n(&["lo.a.aenvr"], 0.25),
-                ]),
-            ),
+                ],
+            },
             (DisplayDevice::Instrument("grain"), 1) => Self::Envelope(env()?),
             (DisplayDevice::Instrument("volt"), 2) => Self::VoltFilter {
-                cutoff: log_frequency(n(&["fil2freq"], 0.7), 20.0, 18_000.0),
-                resonance: n(&["fil2reso"], 0.15),
-                mode: (3.0 * n(&["fil2type"], 0.0)).round() as u8,
-                steep: n(&["fil2slope"], 0.0) >= 0.5,
+                filter: Response {
+                    cutoff: log_frequency(n(&["fil2freq"], 0.7), 20.0, 18_000.0),
+                    resonance: n(&["fil2reso"], 0.15),
+                    mode: step("fil2type", 3.0) as u8,
+                    steep: n(&["fil2slope"], 0.0) >= 0.5,
+                },
                 envelope: [
                     n(&["fattack"], 0.02),
                     n(&["fdecay"], 0.4),
@@ -374,12 +419,15 @@ impl Picture {
                 ],
             },
             (DisplayDevice::Instrument("volt"), 3) => sweep(),
-            (DisplayDevice::Instrument("aurora"), 3) => filter(
-                n(&["cutoff"], 0.55),
-                n(&["resonance"], 0.1),
-                n(&["fil1type"], 0.0),
-                None,
-            ),
+            (DisplayDevice::Instrument("aurora"), 3) => Self::Tone {
+                filter: Response {
+                    cutoff: n(&["cutoff"], 0.55),
+                    resonance: n(&["resonance"], 0.1),
+                    mode: step("fil1type", 4.0) as u8,
+                    steep: false,
+                },
+                gain: 1.0 + n(&["fxdrive"], 0.0) * 0.5,
+            },
             (DisplayDevice::Instrument("keys"), 1) => {
                 let mut bands = [None; 8];
                 bands[0] = Some([frequency(120.0), (n(&["bass"], 0.5) - 0.5) * 24.0, 0.7, 1.0]);
@@ -424,6 +472,10 @@ impl Picture {
             (Self::Transfer { .. }, DisplayReadback::GainReduction(_))
                 | (Self::Tail { .. }, DisplayReadback::ReverbTail(_))
                 | (
+                    Self::Voice { .. } | Self::Tone { .. },
+                    DisplayReadback::Spectrum(_)
+                )
+                | (
                     Self::Notes { .. }
                         | Self::Dedicated(Dedicated::Arp { .. } | Dedicated::Length { .. }),
                     DisplayReadback::MidiNotes { .. }
@@ -437,50 +489,38 @@ impl Picture {
                 cutoff,
                 resonance,
                 morph,
-                envelope,
-            } => {
-                let end = if envelope.is_some() { 64 } else { WIDTH };
-                let slope = |x: f64| (1.0 + ((x - cutoff) * 26.0).exp()).recip();
-                curve(dots, 0, end, 13, |x| {
-                    let low = slope(x);
-                    let response = if morph < 0.33 {
-                        low
-                    } else if morph < 0.66 {
-                        low * (1.0 - low) * 3.0
-                    } else {
-                        1.0 - low
-                    };
-                    0.18 + response * 0.64
-                        + resonance * 0.28 * (-180.0 * (x - cutoff).powi(2)).exp()
-                });
-                if let Some(envelope) = envelope {
-                    adsr(dots, 66, WIDTH - 1, envelope);
-                }
-            }
-            Self::VoltFilter {
-                cutoff,
-                resonance,
-                mode,
-                steep,
-                envelope,
-            } => {
-                adsr(dots, 0, 74, envelope);
+            } => curve(dots, 0, WIDTH, 13, |x| {
+                let low = (1.0 + ((x - cutoff) * 26.0).exp()).recip();
+                let response = if morph < 0.33 {
+                    low
+                } else if morph < 0.66 {
+                    low * (1.0 - low) * 3.0
+                } else {
+                    1.0 - low
+                };
+                0.18 + response * 0.64 + resonance * 0.28 * (-180.0 * (x - cutoff).powi(2)).exp()
+            }),
+            Self::VoltFilter { filter, envelope } => {
+                adsr(dots, 0, HALF, envelope);
                 line(dots, [78, TOP], [78, BOTTOM], 2);
-                curve(dots, 81, WIDTH, 9, |x| {
-                    let ratio = 1000_f64.powf(x - cutoff);
-                    let q = 0.5 + resonance * 11.0;
-                    let real = 1.0 - ratio * ratio;
-                    let imag = ratio / q;
-                    let numerator = match mode {
-                        1 => ratio * ratio,
-                        2 => imag,
-                        3 => real.abs(),
-                        _ => 1.0,
-                    };
-                    let magnitude = numerator / real.hypot(imag);
-                    let db = 20.0 * magnitude.max(1e-5).log10();
-                    (42.0 + if steep && mode != 3 { 2.0 * db } else { db }) / 60.0
-                });
+                filter.draw(dots, 81, WIDTH, 9, 1.0);
+            }
+            Self::Voice { filter, envelope } => {
+                filter.draw(dots, 0, HALF + 1, 13, 1.0);
+                dotted(dots, column(filter.cutoff, HALF), 5);
+                line(dots, [78, TOP], [78, BOTTOM], 2);
+                adsr(dots, 81, WIDTH - 1, envelope);
+            }
+            Self::Tone { filter, gain } => {
+                for x in (0..WIDTH).step_by(2) {
+                    line(dots, [x, row(0.7)], [x, row(0.7)], 1);
+                }
+                for hz in [100.0, 1000.0, 10_000.0] {
+                    let x = column(frequency(hz), WIDTH - 1);
+                    line(dots, [x, BOTTOM - 1], [x, BOTTOM], 4);
+                }
+                filter.draw(dots, 0, WIDTH, 13, gain);
+                dotted(dots, column(filter.cutoff, WIDTH - 1), 5);
             }
             Self::BandPass { low, high } => curve(dots, 0, WIDTH, 13, |x| {
                 0.15 + 0.7 / ((1.0 + ((low - x) * 28.0).exp()) * (1.0 + ((x - high) * 28.0).exp()))
@@ -590,6 +630,52 @@ impl Picture {
             }
         }
     }
+
+    pub(super) fn draw_readback(&self, dots: &mut Dots, reading: &DisplayReadback) {
+        match *reading {
+            DisplayReadback::ForgeElapsed(_) => {}
+            DisplayReadback::GainReduction(reduction) => {
+                let height = usize::from(reduction).min(BOTTOM - TOP);
+                for x in WIDTH - 3..WIDTH {
+                    line(dots, [x, TOP], [x, TOP + height], 8);
+                }
+            }
+            DisplayReadback::Spectrum(bands) => {
+                let (filter, last) = match *self {
+                    Self::Voice { filter, .. } => (filter, HALF),
+                    Self::Tone { filter, .. } => (filter, WIDTH - 1),
+                    _ => return,
+                };
+                for x in (0..=last).step_by(2) {
+                    let band = f64::from(bands[x * bands.len() / (last + 1)]);
+                    let db = band + filter.db(x as f64 / last as f64);
+                    if db > -89.0 {
+                        line(dots, [x, row(1.0 + db / 90.0)], [x, BOTTOM], 3);
+                    }
+                }
+            }
+            DisplayReadback::ReverbTail(levels) => {
+                for (index, pair) in levels.windows(2).enumerate() {
+                    if let [Some(a), Some(b)] = pair {
+                        line(
+                            dots,
+                            [2 * index, row(f64::from(*a) / 37.0)],
+                            [2 * index + 2, row(f64::from(*b) / 37.0)],
+                            9,
+                        );
+                    }
+                }
+            }
+            DisplayReadback::MidiNotes { input, output } => {
+                for (pitch, x, level) in [(input, 112, 7), (output, 123, 15)] {
+                    if let Some(pitch) = pitch {
+                        let y = row(f64::from(pitch % 12) / 11.0);
+                        line(dots, [x, y], [x + 4, y], level);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn log_frequency(normalized: f64, low: f64, high: f64) -> f64 {
@@ -598,6 +684,16 @@ fn log_frequency(normalized: f64, low: f64, high: f64) -> f64 {
 
 fn frequency(hz: f64) -> f64 {
     (hz.clamp(20.0, 20_000.0) / 20.0).log10() / 3.0
+}
+
+fn column(frequency: f64, last: usize) -> usize {
+    (frequency.clamp(0.0, 1.0) * last as f64).round() as usize
+}
+
+fn dotted(dots: &mut Dots, x: usize, level: u8) {
+    for y in (TOP..=BOTTOM).filter(|y| y % 2 == 0) {
+        line(dots, [x, y], [x, y], level);
+    }
 }
 
 fn row(value: f64) -> usize {
@@ -636,37 +732,5 @@ fn line(dots: &mut Dots, [x0, y0]: [usize; 2], [x1, y1]: [usize; 2], level: u8) 
         let x = (x0 * (steps - step) + x1 * step + steps / 2) / steps;
         let y = (y0 * (steps - step) + y1 * step + steps / 2) / steps;
         dots[y * WIDTH + x] = dots[y * WIDTH + x].max(level);
-    }
-}
-
-pub(super) fn draw_readback(dots: &mut Dots, reading: &DisplayReadback) {
-    match *reading {
-        DisplayReadback::ForgeElapsed(_) => {}
-        DisplayReadback::GainReduction(reduction) => {
-            let height = usize::from(reduction).min(BOTTOM - TOP);
-            for x in WIDTH - 3..WIDTH {
-                line(dots, [x, TOP], [x, TOP + height], 8);
-            }
-        }
-        DisplayReadback::ReverbTail(levels) => {
-            for (index, pair) in levels.windows(2).enumerate() {
-                if let [Some(a), Some(b)] = pair {
-                    line(
-                        dots,
-                        [2 * index, row(f64::from(*a) / 37.0)],
-                        [2 * index + 2, row(f64::from(*b) / 37.0)],
-                        9,
-                    );
-                }
-            }
-        }
-        DisplayReadback::MidiNotes { input, output } => {
-            for (pitch, x, level) in [(input, 112, 7), (output, 123, 15)] {
-                if let Some(pitch) = pitch {
-                    let y = row(f64::from(pitch % 12) / 11.0);
-                    line(dots, [x, y], [x + 4, y], level);
-                }
-            }
-        }
     }
 }

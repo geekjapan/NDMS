@@ -650,9 +650,11 @@ fn kit_tools_factory_loads_use_owner_review_and_preserve_rhythm_steps() {
                 permit: bool| {
         let stamp = session.stamp();
         thread::scope(|scope| {
-            let request = scope.spawn(move || client.tool(tool, args, None));
-            let deadline = Instant::now() + TIMEOUT;
-            while !request.is_finished() && Instant::now() < deadline {
+            let params = json!({"name": tool, "arguments": args});
+            let request =
+                scope.spawn(move || client.request_within(REVIEW_TIMEOUT, "tools/call", params));
+            // Rendering 16 pads takes as long as the machine needs. The reply marks the end.
+            while !request.is_finished() {
                 server.poll_with_host_requests(
                     session,
                     TransportView::default(),

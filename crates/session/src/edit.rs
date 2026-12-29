@@ -935,6 +935,7 @@ impl<'a> Candidate<'a> {
             | RemoveDevice { .. }
             | ApplyDevicePreset { .. }
             | ApplyRackPreset { .. }
+            | ApplyCustomPreset { .. }
             | SetBuiltinDeviceParameters { .. }
             | SetDeviceParameter { .. }
             | EditAuroraWavetable { .. }
