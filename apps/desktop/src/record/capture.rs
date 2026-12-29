@@ -3206,24 +3206,27 @@ mod tests {
         source.frames[pulse_frame] = pulse;
         source.write_wav(&scratch.path().join("pulse.wav")).unwrap();
 
-        for (name, node, gain, existing_track) in [
+        for (name, node, gain, existing_track, stop) in [
             (
                 "group",
                 NodeId::Track(1),
                 group_gain,
                 Some(json!({"type": 0, "groupId": 1, "monitor": true})),
+                Action::Stop,
             ),
             (
                 "return",
                 NodeId::Track(2),
                 return_gain,
                 Some(json!({"type": 0, "sends": [1.0], "monitor": true})),
+                Action::PlayStop,
             ),
             (
                 "master",
                 NodeId::Master,
                 (group_gain + return_gain) * 0.5,
                 None,
+                Action::PlayPause,
             ),
         ] {
             let mut tracks = vec![
@@ -3286,7 +3289,7 @@ mod tests {
             let session = &app.workspace.as_ref().unwrap().session;
             let before = session.document().manifest().clone();
             app.playback.connect_recording_test_clock(session);
-            app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+            app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
             let until = Instant::now() + Duration::from_secs(5);
             loop {
                 app.recording_tick(&ctx);
@@ -3300,7 +3303,11 @@ mod tests {
                 assert!(Instant::now() < until);
                 std::thread::sleep(Duration::from_millis(1));
             }
-            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            app.dispatch(stop, &ctx);
+            assert!(
+                matches!(&app.recording.phase, Phase::Capturing(capture) if capture.stopping()),
+                "{name} transport did not stop the recording"
+            );
             while !matches!(app.recording.phase, Phase::Review(_)) {
                 app.recording_tick(&ctx);
                 assert!(
@@ -3313,6 +3320,8 @@ mod tests {
             let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
                 unreachable!();
             };
+            assert!(!app.playback.playing);
+            assert_eq!(app.playback.beat, 0.0);
             assert!(review.report.problem.is_none());
             let [take] = review.recording.takes() else {
                 panic!("expected one {name} take");
@@ -3360,6 +3369,7 @@ mod tests {
                 Audio::read(&audio_path).unwrap().frames == expected,
                 "landed {name} PCM"
             );
+            let saved = session.document().manifest().clone();
             app.dispatch(Action::Undo, &ctx);
             let session = &app.workspace.as_ref().unwrap().session;
             let mut after = session.document().manifest().clone();
@@ -3367,6 +3377,18 @@ mod tests {
                 before["tracks"][0]["audioClips"][0]["sample"].clone();
             assert_eq!(after, before, "{name} undo");
             assert!(session.can_redo());
+            app.dispatch(Action::Redo, &ctx);
+            let restored = app.workspace.as_ref().unwrap().session.document();
+            assert_eq!(restored.manifest(), &saved, "{name} redo");
+            let sample = restored.manifest()["tracks"][index]["audioClips"][0]["sample"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                Audio::read(&restored.resolve_sample(sample).unwrap())
+                    .unwrap()
+                    .frames,
+                expected
+            );
         }
     }
 
