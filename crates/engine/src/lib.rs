@@ -1003,7 +1003,7 @@ impl Renderer {
         let old_beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
         let phase = window.start_phase;
         if self.midi.as_mut().is_some_and(|midi| {
-            midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase)
+            midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase, self.position)
         }) {
             let jump = start_beat - old_beat;
             for track in &mut self.tracks {
@@ -1019,7 +1019,7 @@ impl Renderer {
                 }
             }
             if let Some(midi) = &mut self.midi {
-                midi.wrap_arrangement(start, phase, self.position);
+                midi.seek(start, phase, false, false);
             }
         }
         if let Some(modulation) = &mut self.modulation {

@@ -496,6 +496,9 @@ impl ProjectSession {
             };
             owner["automation"][lane]["points"] = Value::Array(Vec::new());
         }
+        if self.tempo_overridden() {
+            super::mapping::place_starts(&mut manifest, None)?;
+        }
         Ok(Cow::Owned(document.with_manifest(manifest)?))
     }
 

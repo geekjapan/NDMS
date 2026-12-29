@@ -242,6 +242,72 @@ fn f0138_transport_drags_commit_one_edit_and_preserve_legacy_meter_parts() {
 }
 
 #[test]
+fn f0075_bpm_entry_keeps_the_exported_sample_through_history_and_reopen() {
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Tempo.nota");
+    std::fs::create_dir_all(bundle.join("samples")).unwrap();
+    let mut audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.; 2]; 12_000],
+    };
+    audio.frames[257] = [0.5, -0.25];
+    audio.write_wav(&bundle.join("samples/pulse.wav")).unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["tracks"] = json!([{"type": 0, "audioClips": [
+        {"sample":"samples/pulse.wav", "startBeat":8, "lengthFrames":12000}
+    ]}]);
+    std::fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+    let export = |doc: &ProjectDocument, name: &str| {
+        let path = folder.path().join(name);
+        ndms_export::export_mix(
+            doc,
+            &path,
+            &ndms_export::ExportOptions {
+                sample_rate: 48_000,
+                block_size: 127,
+                ..Default::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        ndms_media::Audio::read(&path).unwrap().frames
+    };
+    let original = ProjectDocument::open(&bundle).unwrap();
+    let before = export(&original, "before.wav");
+    assert_eq!(before.iter().position(|f| *f != [0.; 2]), Some(192_257));
+
+    let mut ui = Harness::new(original);
+    let field = bounds(node(&ui.frame(vec![]), BPM).1).center();
+    ui.click(field);
+    ui.frame(vec![Event::Text("60".into())]);
+    ui.frame(vec![Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    let check = |ui: &Harness, bpm: f64, beat: f64| {
+        let song = ui.session().document().manifest();
+        assert_eq!(song["transport"]["bpm"].as_f64(), Some(bpm));
+        assert_eq!(
+            song["tracks"][0]["audioClips"][0]["startBeat"].as_f64(),
+            Some(beat)
+        );
+    };
+    check(&ui, 60., 4.);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    check(&ui, 120., 8.);
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    check(&ui, 60., 4.);
+    let saved = folder.path().join("Reopen.nota");
+    ndms_storage::save_as(ui.session().document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    assert!(export(&reopened, "after.wav") == before);
+}
+
+#[test]
 fn f0138_meter_map_owns_the_active_signature_and_bpm_typing_keeps_precision() {
     let doc = ProjectDocument::new();
     let mut manifest = doc.manifest().clone();

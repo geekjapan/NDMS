@@ -2,11 +2,15 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Source-clock retention follows Nota's boundary tempo mapping at ea4778c2.
 
+use std::{borrow::Cow, collections::BTreeSet};
+
+use ndms_engine::freeze_blob::FrozenState;
+use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap, TempoMapping, TempoPoint, TimeError};
 use serde_json::{Value, json};
 
 use super::{automation_owner_mut, insert_lane};
-use crate::edit::{Candidate, list, validate_number, validate_position};
+use crate::edit::{Candidate, list, set_number, validate_number, validate_position};
 use crate::{SessionError, SessionMedia};
 
 pub(crate) fn apply(
@@ -116,6 +120,170 @@ pub(crate) fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
             return Err(SessionError::InvalidEdit(
                 "render looped audio before tempo mapping",
             ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn place_for_bpm(
+    document: &mut Cow<'_, ProjectDocument>,
+    manifest: &mut Value,
+    bpm: f64,
+) -> Result<(), SessionError> {
+    let clock = TempoMap::from_manifest(manifest)?;
+    let from = clock.bpm_at(0.);
+    if clock.has_tempo_lane() || from == bpm {
+        return Ok(());
+    }
+    let mut replaced = BTreeSet::new();
+    if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
+        for (index, track) in tracks.iter_mut().enumerate() {
+            place_audio_clips(track, from, bpm)?;
+            if let Some(reference) = track["frozenState"].as_str().filter(|s| !s.is_empty())
+                && track["type"].as_i64().unwrap_or(0) == 0
+                && track["audioClips"].as_array().is_some_and(|clips| {
+                    !clips.is_empty() && clips.iter().all(|clip| !warped(clip))
+                })
+                && let Some(state) = FrozenState::retain_bpm(document, index, reference, from)
+                    .map_err(|_| SessionError::InvalidEdit("cannot preserve frozen audio timing"))?
+            {
+                let (next, name, _) = document.with_retained_plugin_state(state.bytes())?;
+                replaced.insert(reference.to_owned());
+                *document = Cow::Owned(next);
+                track["frozenState"] = Value::String(name);
+            }
+        }
+    }
+    if !replaced.is_empty() {
+        document
+            .to_mut()
+            .prune_staged_plugin_states(manifest, replaced);
+    }
+    Ok(())
+}
+
+pub(crate) fn place_audio_clips(track: &mut Value, from: f64, to: f64) -> Result<(), SessionError> {
+    let ratio = to / from;
+    if let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) {
+        for clip in clips {
+            if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
+                let beat = time * to / 60.0;
+                validate_position(beat)?;
+                set_number(clip, "startBeat", beat, 0.)?;
+                continue;
+            }
+            if !keeps_time(clip) {
+                continue;
+            }
+            scale_beats(clip, &["startBeat"], ratio)?;
+            for name in ["volumeEnvelope", "panEnvelope"] {
+                if let Some(points) = clip.get_mut(name).and_then(Value::as_array_mut) {
+                    for point in points {
+                        scale_beats(point, &["beat"], ratio)?;
+                    }
+                }
+            }
+            for (name, fields) in [
+                ("adsr", &["attack", "decay", "release"][..]),
+                ("loop", &["begin", "end", "offset", "duration"][..]),
+                ("loopTiming", &["offset", "duration"][..]),
+            ] {
+                if let Some(node) = clip.get_mut(name) {
+                    scale_beats(node, fields, ratio)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scale_beats(
+    row: &mut Value,
+    fields: &[&str],
+    ratio: f64,
+) -> Result<(), SessionError> {
+    for field in fields {
+        if let Some(slot) = row.get_mut(field)
+            && let Some(number) = slot.as_f64()
+        {
+            let scaled = number * ratio;
+            if !scaled.is_finite() {
+                return Err(SessionError::InvalidEdit(
+                    "audio position exceeds the tempo range",
+                ));
+            }
+            if number != scaled {
+                *slot = json!(scaled);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn warped(clip: &Value) -> bool {
+    clip["warpEnabled"]
+        .as_bool()
+        .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0)
+}
+
+fn keeps_time(clip: &Value) -> bool {
+    !warped(clip) && clip["retainedTiming"].is_null()
+}
+
+pub(super) fn edit_lane(
+    manifest: &mut Value,
+    tempo: bool,
+    edit: impl FnOnce(&mut Value) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
+    if !tempo {
+        return edit(manifest);
+    }
+    let from = TempoMap::from_manifest(manifest)?;
+    edit(manifest)?;
+    place_starts(manifest, Some(from))
+}
+
+pub(super) fn place_starts(
+    manifest: &mut Value,
+    mut from: Option<TempoMap>,
+) -> Result<(), SessionError> {
+    let mut to = TempoMap::from_manifest(manifest)?;
+    if from.as_ref() == Some(&to) {
+        return Ok(());
+    }
+    let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if !tracks.iter().any(|t| {
+        t["audioClips"]
+            .as_array()
+            .is_some_and(|clips| !clips.is_empty())
+    }) {
+        return Ok(());
+    }
+    // A unit sample rate expresses both directions of the playback table in seconds.
+    if let Some(clock) = &mut from {
+        clock.prepare_playback();
+    }
+    to.prepare_playback();
+    for track in tracks {
+        let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for clip in clips {
+            let seconds = if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
+                time
+            } else if let Some(from) = &from
+                && keeps_time(clip)
+                && let Some(beat) = clip["startBeat"].as_f64()
+            {
+                from.playback_sample_at(beat, 1.)
+            } else {
+                continue;
+            };
+            let beat = to.playback_beat_at_sample(seconds, 1.);
+            validate_position(beat)?;
+            set_number(clip, "startBeat", beat, 0.)?;
         }
     }
     Ok(())

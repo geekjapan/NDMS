@@ -1082,6 +1082,79 @@ fn session_loop_seam_starts_waiting_slot_and_keeps_its_note_through_next_wrap() 
 }
 
 #[test]
+fn short_wraps_release_and_replay_only_arrangement_switches_without_allocating() {
+    use crate::ArticulationAction::{KeyOff, KeyOn};
+    let map = json!({
+        "format":"nota-articulation-map","version":1,"articulations":[
+            {"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":100}]},
+            {"id":2,"trigger":"momentary","actions":[{"kind":"keyswitch","data1":30,"data2":100}]}
+        ]
+    });
+    let midi = timeline(
+        json!([
+            {"type":1,"articulationMap":map,"midiClips":[{"lengthBeats":2,"notes":[
+                {"pitch":60,"start":0,"length":1,"articulation":1}
+            ]}]},
+            {"type":1,"articulationMap":map,"sessionSlots":[{"scene":0,"lengthBeats":4,"notes":[
+                {"pitch":67,"start":0,"length":0.25,"articulation":2}
+            ]}]}
+        ]),
+        json!({"launchQuant":0}),
+    );
+    for session in [false, true] {
+        let mut player = midi.new_player();
+        if session {
+            player.queue_slot(&midi, 1, 0).unwrap();
+        }
+        let mut edges = Vec::with_capacity(16);
+        let collect = |edges: &mut Vec<_>, event: MidiEvent| {
+            if let MidiEventKind::ArticulationAction(action) = event.kind {
+                edges.push((event.track, event.frame_offset, action));
+            }
+        };
+        player
+            .process(&midi, 10, |event| collect(&mut edges, event))
+            .unwrap();
+        assert_eq!(edges.len(), if session { 2 } else { 1 });
+        for _ in 0..4 {
+            edges.clear();
+            ALLOCATOR_CALLS.set(0);
+            if session {
+                player.wrap_session(0);
+            } else {
+                player.wrap_arrangement(0, None);
+            }
+            player
+                .process(&midi, 10, |event| {
+                    assert_ne!(event.kind, MidiEventKind::AllNotesOff);
+                    collect(&mut edges, event);
+                })
+                .unwrap();
+            assert_eq!(ALLOCATOR_CALLS.get(), 0);
+            assert!(
+                matches!(
+                    edges.as_slice(),
+                    [
+                        (0, 0, KeyOff { pitch: 24, .. }),
+                        (0, 0, KeyOn { pitch: 24, .. })
+                    ]
+                ),
+                "{edges:?}"
+            );
+        }
+        edges.clear();
+        player
+            .process(&midi, 100, |event| collect(&mut edges, event))
+            .unwrap();
+        assert_eq!(edges.len(), if session { 2 } else { 1 });
+        assert!(matches!(edges[0], (0, 10, KeyOff { pitch: 24, .. })));
+        if session {
+            assert!(matches!(edges[1], (1, 75, KeyOff { pitch: 30, .. })));
+        }
+    }
+}
+
+#[test]
 fn scene_at_the_rendered_block_end_can_no_longer_be_cancelled() {
     let midi = scene_fixture();
     let mut player = midi.new_player();

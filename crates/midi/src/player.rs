@@ -1228,7 +1228,10 @@ impl MidiPlayer {
         phase: f64,
         indexed_seam: Option<u64>,
     ) {
-        self.seek_with_phase(landing, phase);
+        self.return_to_arrangement();
+        self.set_arrangement_position(landing, phase);
+        self.restore_articulation = false;
+        self.session_seam = true;
         self.indexed_seam = indexed_seam;
     }
 
@@ -1573,6 +1576,8 @@ impl MidiPlayer {
             }
 
             if std::mem::take(&mut self.session_seam) {
+                self.articulation
+                    .end_pass(|track| matches!(self.sources[track], Source::Arrangement));
                 for (source, chase) in self.sources.iter().zip(&mut self.chase) {
                     *chase |= matches!(source, Source::Arrangement);
                 }
