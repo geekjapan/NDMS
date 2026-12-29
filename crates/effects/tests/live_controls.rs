@@ -317,7 +317,12 @@ fn controls_that_change_latency_or_a_kernel_move_like_the_pinned_devices() {
         HEAP_OPERATIONS.set(Some(0));
         play(&mut effect, case.moves, case.call, &mut audio);
         assert_eq!(HEAP_OPERATIONS.take(), Some(0), "{}", case.name);
-        assert_eq!(effect.latency_frames(), case.latency, "{}", case.name);
+        assert_eq!(
+            effect.playing_latency_frames(),
+            case.latency,
+            "{}",
+            case.name
+        );
         for &(frame, expected) in case.samples {
             for (actual, expected) in audio[frame].into_iter().zip(expected) {
                 assert!(
