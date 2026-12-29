@@ -272,12 +272,36 @@ impl Gain {
     }
 }
 
+/// Nota learns the macros of a track's racks and of no nested one (RackCardView.cs:689).
+pub(super) fn macros(id: DeviceId, rack: &RackState) -> impl Iterator<Item = Parameter> + '_ {
+    let values = rack.macro_values.iter().enumerate();
+    values.map(move |(index, value)| Parameter {
+        id,
+        index,
+        name: format!("Macro {}", index + 1),
+        current: f64::from(*value),
+        min: 0.0,
+        max: 1.0,
+    })
+}
+
 pub(super) fn choices(
     root: &RackState,
     host: Target,
     host_slot: usize,
     choices: &mut Vec<(Target, String)>,
 ) {
+    choices.extend(macros(host.id, root).map(|parameter| {
+        let target = Target {
+            child: Some(ChildPath::Macro),
+            index: parameter.index,
+            ..host
+        };
+        (
+            target,
+            format!("{} Rack · {}", host_slot + 1, parameter.name),
+        )
+    }));
     if root.kind != RackKind::Midi {
         let mut add = |path: Gain| {
             let target = Target {

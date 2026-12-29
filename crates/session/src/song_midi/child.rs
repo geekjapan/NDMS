@@ -24,6 +24,9 @@ const CUSTOM_EFFECT: i32 = 28;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ChildMidiTarget {
     RackVolume,
+    Macro {
+        index: usize,
+    },
     ChainGain {
         chain: usize,
     },
@@ -59,6 +62,8 @@ impl ChildMidiTarget {
         let place = |device: usize| i64::try_from(device).ok();
         let (kind, device, parameter, sub) = match self {
             Self::RackVolume => (11, i64::from(host), None, None),
+            // A macro is a plug-in parameter of its rack (RackCardView.cs, `MacroCell`).
+            Self::Macro { index } => (1, i64::from(host), Some(index), None),
             Self::ChainGain { chain } => (12, i64::from(host), Some(chain), None),
             Self::Effect {
                 outer,
@@ -129,6 +134,12 @@ impl ChildMidiTarget {
             })
         };
         Some(match row["Kind"].as_u64()? {
+            1 => (
+                device()?,
+                Self::Macro {
+                    index: parameter()?,
+                },
+            ),
             11 => (device()?, Self::RackVolume),
             12 => (
                 device()?,
@@ -209,6 +220,10 @@ impl Hosts {
             .as_ref()?;
         match target {
             ChildMidiTarget::RackVolume => (rack.kind != RackKind::Midi).then_some(None),
+            ChildMidiTarget::Macro { index } => {
+                let code = device::code(node, position.kind).ok().map(i64::from);
+                (index < rack.macro_values.len()).then_some(code)
+            }
             ChildMidiTarget::ChainGain { chain } => {
                 (rack.kind != RackKind::Midi && chain < rack.chains.len()).then_some(None)
             }
@@ -234,6 +249,16 @@ impl Hosts {
             ChildMidiTarget::VoiceEffect { .. } => None,
         }
     }
+}
+
+/// A row of kind 1 is a macro on a rack, and a control of its own on any other instrument.
+pub(super) fn is_rack(node: &Value, kind: DeviceKind) -> bool {
+    let racks: &[i32] = match kind {
+        DeviceKind::Instrument => &[3, 4],
+        DeviceKind::Audio => &[5],
+        DeviceKind::Midi => &[6],
+    };
+    device::code(node, kind).is_ok_and(|code| racks.contains(&code))
 }
 
 fn nested(rack: &RackState, outer: Option<usize>) -> Option<&RackState> {
@@ -270,7 +295,9 @@ impl RackScope {
     /// The part of a target that belongs to this rack, with its chain.
     fn chain(&self, target: ChildMidiTarget) -> Option<usize> {
         let (outer, chain) = match target {
-            ChildMidiTarget::RackVolume | ChildMidiTarget::VoiceEffect { .. } => return None,
+            ChildMidiTarget::RackVolume
+            | ChildMidiTarget::Macro { .. }
+            | ChildMidiTarget::VoiceEffect { .. } => return None,
             ChildMidiTarget::ChainGain { chain } => (None, chain),
             ChildMidiTarget::Effect { outer, chain, .. }
             | ChildMidiTarget::Instrument { outer, chain, .. } => (outer, chain),
@@ -283,7 +310,9 @@ impl RackScope {
 
     fn set_chain(&self, target: &mut ChildMidiTarget, new: usize) {
         match target {
-            ChildMidiTarget::RackVolume | ChildMidiTarget::VoiceEffect { .. } => {}
+            ChildMidiTarget::RackVolume
+            | ChildMidiTarget::Macro { .. }
+            | ChildMidiTarget::VoiceEffect { .. } => {}
             ChildMidiTarget::ChainGain { chain } => *chain = new,
             ChildMidiTarget::Effect { outer, chain, .. }
             | ChildMidiTarget::Instrument { outer, chain, .. } => match outer {

@@ -82,6 +82,33 @@ fn builtin(node: &Value, kind: DeviceKind) -> Option<i64> {
     .as_i64()
 }
 
+/// The controls of a built-in instrument that a saved id can name.
+fn instrument_controls(code: i64) -> Option<&'static ndms_instruments::Registration> {
+    ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| i64::from(entry.kind) == code)
+}
+
+/// An instrument's control is found by its saved id, because its number can change
+/// (MidiLearnService.cs, `PluginParamIndex`). Twin's numbers moved before ids were saved.
+fn instrument_parameter(row: &Value, code: i64) -> Option<usize> {
+    let number = row_index(row, "ParamIndex")?;
+    let Some(entry) = instrument_controls(code) else {
+        return Some(number);
+    };
+    Some(match row["ParamId"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) => entry
+            .parameters
+            .iter()
+            .position(|parameter| parameter.id == id)
+            .unwrap_or(number),
+        None if entry.slug == "twin" => {
+            ndms_instruments::twin_authoring::twin_parameter_from_v1(number)
+        }
+        None => number,
+    })
+}
+
 fn allowed(target: ControllerTarget) -> bool {
     matches!(
         target,
@@ -130,7 +157,14 @@ impl ProjectSession {
             .filter_map(move |row| {
                 let mapping = read_control(row, &self.current.ids)?;
                 let kind = row["Kind"].as_i64()?;
-                let target = if let Some((pos, target)) = child::position(row) {
+                let target = if let Some((pos, target)) =
+                    child::position(row).filter(|(pos, target)| {
+                        !matches!(target, ChildMidiTarget::Macro { .. })
+                            || child::is_rack(
+                                device::node(self.document().manifest(), *pos),
+                                pos.kind,
+                            )
+                    }) {
                     let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
                     let code =
                         hosts.builtin(self.document(), self.document().manifest(), pos, target)?;
@@ -143,10 +177,6 @@ impl ProjectSession {
                     let device = self.device_id_at_track_index(pos.track, pos.kind, pos.index)?;
                     let node = device::node(self.document().manifest(), pos);
                     let code = builtin(node, pos.kind)?;
-                    // The instrument mapping path currently supports Custom controls only.
-                    if pos.kind == DeviceKind::Instrument && code != 20 {
-                        return None;
-                    }
                     if row.get("NdmsBuiltin").is_some_and(|k| k != code) {
                         return None;
                     }
@@ -154,9 +184,14 @@ impl ProjectSession {
                         Some(c) => Some(serde_json::from_value(c.clone()).ok()?),
                         None => None,
                     };
+                    let parameter = if pos.kind == DeviceKind::Instrument {
+                        instrument_parameter(row, code)?
+                    } else {
+                        row_index(row, "ParamIndex")?
+                    };
                     SongMidiTarget::Device {
                         device,
-                        parameter: row_index(row, "ParamIndex")?,
+                        parameter,
                         custom,
                     }
                 } else {
@@ -213,7 +248,11 @@ pub(crate) fn edit(
             let code = builtin(device::get(candidate, pos), pos.kind)
                 .ok_or(SessionError::InvalidEdit("missing built-in device"))?;
             let (kind, slot) = device_fields(pos.kind, pos.index);
-            if parameter > i32::MAX as usize || (pos.kind == DeviceKind::Instrument && code != 20) {
+            if parameter > i32::MAX as usize
+                || (pos.kind == DeviceKind::Instrument
+                    && code != 20
+                    && instrument_controls(code).is_none_or(|i| parameter >= i.parameters.len()))
+            {
                 return Err(SessionError::InvalidEdit("invalid device mapping"));
             }
             (
@@ -256,7 +295,12 @@ pub(crate) fn edit(
         r["Kind"] == kind
             && r.get("TrackIndex").map_or(Some(-1), Value::as_i64) == Some(track)
             && r.get("DeviceIndex").map_or(Some(-1), Value::as_i64) == Some(slot)
-            && r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param)
+            && match builtin {
+                Some(code) if kind == 1 && sub < 0 && custom.is_none() => {
+                    instrument_parameter(r, code).map(|index| index as i64) == Some(param)
+                }
+                _ => r.get("ParamIndex").map_or(Some(-1), Value::as_i64) == Some(param),
+            }
             && (sub < 0 || r["Sub"].as_i64() == Some(sub))
             && read_control(r, ids).is_some()
     };
@@ -277,6 +321,18 @@ pub(crate) fn edit(
             // CustomInstrument::pluginParamId is the authored parameter name.
             update["ParamId"] = json!(name);
         }
+    }
+    if let SongMidiTarget::Child {
+        target: ChildMidiTarget::Macro { index },
+        ..
+    } = target
+    {
+        update["ParamId"] = json!(format!("macro{}", index + 1));
+    } else if kind == 1
+        && custom.is_none()
+        && let Some(entry) = builtin.and_then(instrument_controls)
+    {
+        update["ParamId"] = json!(entry.parameters[param as usize].id);
     }
     if sub >= 0 {
         update["Sub"] = json!(sub);

@@ -387,6 +387,7 @@ fn f1037_gamepad_mappings_learned_into_a_song_work_on_another_computer() {
         (LearnTarget::Transport(Transport::Stop), hand(&[1], 0.0)),
     ] {
         c.learn_target(target);
+        input.catch_up();
         input.drive(&mut c, &mut session, 16, &moved);
         assert!(c.pending.is_none() && c.profile_action.is_none());
         input.drive(&mut c, &mut session, 16, &hand(&[], 0.0));
@@ -1396,7 +1397,9 @@ fn rack_controls_learned_into_a_song_work_after_it_is_opened_elsewhere() {
     let mut c = controller();
     let ctx = context();
     frame(&mut c, &session, &ctx, Some("Save MIDI Learn in song"));
+    // One poll edits a device's own controls before those inside racks.
     let learned = [
+        (1, "1 Rhythm · v0_tune", "v0_tune"),
         (0, "1 Rack · Gain", "Rack Volume"),
         (0, "1 Rack · Chain 2 · Gain", "Chain Volume"),
         (0, "1 Rack · Chain 1 · 2 Utility · Gain", "Gain"),
@@ -1409,6 +1412,8 @@ fn rack_controls_learned_into_a_song_work_after_it_is_opened_elsewhere() {
         ),
         (0, "1 Rack · Chain 1 · 1 Velocity · Drive", "Drive"),
         (1, "Rhythm · Voice 2 · 1 Utility · Gain", "Gain"),
+        // The MIDI Effect Rack comes first here too.
+        (0, "1 Rack · Macro 3", "Macro 3"),
     ];
     let choices = |session: &ProjectSession| {
         (0..2)
@@ -1471,6 +1476,11 @@ fn rack_controls_learned_into_a_song_work_after_it_is_opened_elsewhere() {
             .rhythm_voice_fx(session.track_id(1).unwrap(), 1)
             .unwrap();
         json!([
+            ndms_instruments::read_parameter_values(
+                session.document(),
+                &session.document().manifest()["tracks"][1]["instrument"]
+            )
+            .unwrap(),
             split.volume,
             split.chains[1].gain,
             split.chains[0].effects[1].params,
@@ -1478,7 +1488,8 @@ fn rack_controls_learned_into_a_song_work_after_it_is_opened_elsewhere() {
             pad.effects[0].params,
             format!("{:?}", pad.instrument),
             notes.chains[0].midi[0].params,
-            voice[0].parameters
+            voice[0].parameters,
+            notes.macro_values,
         ])
     };
     let before = values(&reopened);
@@ -1505,10 +1516,11 @@ fn rack_controls_learned_into_a_song_work_after_it_is_opened_elsewhere() {
         }
     }
     let after = values(&reopened);
-    assert_eq!((&after[0], &after[1]), (&json!(2.0), &json!(2.0)));
-    assert_eq!(after[2][0], 24.0);
-    assert_eq!(after[4][0], 24.0);
-    assert_eq!(after[7][0], 24.0);
+    assert_eq!((&after[1], &after[2]), (&json!(2.0), &json!(2.0)));
+    assert_eq!(after[3][0], 24.0);
+    assert_eq!(after[5][0], 24.0);
+    assert_eq!(after[8][0], 24.0);
+    assert_eq!(after[9][2], 1.0);
     for _ in &commands {
         reopened.undo(reopened.stamp()).unwrap();
     }

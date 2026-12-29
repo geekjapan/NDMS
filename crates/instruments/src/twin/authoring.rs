@@ -128,6 +128,15 @@ pub fn motion_target(index: usize) -> bool {
     super::automation::motion_target(index)
 }
 
+/// Where a control numbered by Twin's first layout is now.
+pub fn twin_parameter_from_v1(index: usize) -> usize {
+    if index < LEGACY_COUNT {
+        from_legacy(index)
+    } else {
+        index
+    }
+}
+
 pub fn twin_parameter_index(id: &str) -> Option<usize> {
     PARAMETERS.iter().position(|parameter| parameter.id == id)
 }

@@ -34,6 +34,11 @@ impl Input {
         }
     }
 
+    /// A press after learning starts is stamped after it, however long the frames before it took.
+    pub(super) fn catch_up(&mut self) {
+        self.now = self.now.max(midi_host_time());
+    }
+
     pub(super) fn sample(&mut self, elapsed_ms: u64, samples: &[Sample<'_>]) {
         self.now += elapsed_ms * self.ticks_per_ms;
         self.source.sample(samples, self.now);

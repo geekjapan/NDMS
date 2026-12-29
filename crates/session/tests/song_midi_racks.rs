@@ -574,3 +574,121 @@ fn rows_of_a_missing_or_different_child_are_kept_but_not_used() {
         assert_eq!(session.stamp(), stamp);
     }
 }
+
+#[test]
+fn an_instruments_own_controls_and_rack_macros_are_saved_as_plug_in_parameters() {
+    // InstrumentCardEditing.cs:65-66 and RackCardView.cs:689, with MidiLearnService.cs:510-520.
+    let mut session = project();
+    let split = device(&session, 0, DeviceKind::Instrument, 0);
+    let bus = device(&session, 0, DeviceKind::Audio, 1);
+    let notes = device(&session, 0, DeviceKind::Midi, 0);
+    let beat = device(&session, 1, DeviceKind::Instrument, 0);
+    let on_rack = |device, index| SongMidiTarget::Child {
+        device,
+        target: Inner::Macro { index },
+    };
+    let own = |parameter| SongMidiTarget::Device {
+        device: beat,
+        parameter,
+        custom: None,
+    };
+    let targets = [
+        on_rack(split, 2),
+        on_rack(bus, 7),
+        on_rack(notes, 0),
+        own(3),
+    ];
+    for (number, target) in targets.iter().enumerate() {
+        learn(&mut session, *target, number as u8);
+    }
+    let addresses = [
+        json!([1, 0, -1, 2, null, 0]),
+        json!([1, 0, 1, 7, null, 1]),
+        json!([1, 0, -1000, 0, null, 2]),
+        json!([1, 1, -1, 3, null, 3]),
+    ];
+    assert_eq!(rows(&session), addresses);
+    assert_eq!(learned(&session), targets);
+    let rhythm = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 12)
+        .unwrap();
+    let ids: Vec<_> = session
+        .document()
+        .midi_map_rows()
+        .iter()
+        .map(|row| row["ParamId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["macro3", "macro8", "macro1", rhythm.parameters[3].id]);
+
+    // The effect rack takes its macro along, and drops it when it goes.
+    apply(
+        &mut session,
+        Command::MoveDevice {
+            device: bus,
+            index: 0,
+        },
+    );
+    assert_eq!(rows(&session)[1], json!([1, 0, 0, 7, null, 1]));
+    assert_eq!(learned(&session), targets);
+    apply(&mut session, Command::RemoveDevice { device: bus });
+    assert_eq!(learned(&session), [targets[0], targets[2], targets[3]]);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(rows(&session), addresses);
+
+    // Another version of the instrument may number the control differently.
+    let mut document = session.document().clone();
+    document.edit_midi_map().unwrap()[3]["ParamIndex"] = json!(9);
+    let mut moved = ProjectSession::new(document);
+    let target = moved.song_midi_mappings().last().unwrap().target;
+    assert!(matches!(
+        target,
+        SongMidiTarget::Device { parameter: 3, .. }
+    ));
+    learn(&mut moved, target, 70);
+    assert_eq!(rows(&moved).len(), 4);
+    assert_eq!(rows(&moved)[3], json!([1, 1, -1, 3, null, 70]));
+
+    let last = rhythm.parameters.len();
+    let refused = Command::SetSongMidiMapping {
+        target: own(last),
+        mapping: Some(LaunchMapping::new(LaunchSource::Cc {
+            channel: 0,
+            number: 1,
+        })),
+        name: "None".into(),
+    };
+    assert!(session.apply_manual(session.stamp(), &[refused]).is_err());
+}
+
+#[test]
+fn a_twin_control_from_its_first_layout_is_found_where_it_is_now() {
+    // MidiLearnService.cs:510-513. Files from before 0.60 save no id.
+    let twin = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.slug == "twin")
+        .unwrap();
+    let old = twin.parameters.len() / 2;
+    let now = ndms_instruments::twin_authoring::twin_parameter_from_v1(old);
+    assert_ne!(old, now);
+    let mut document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "name": "Pad", "instrument": {"kind": twin.kind}}]
+        }))
+        .unwrap();
+    let row = json!({"Kind": 1, "TrackIndex": 0, "DeviceIndex": -1, "ParamIndex": old,
+        "SourceKind": 0, "Channel": 0, "Number": 20});
+    document.edit_midi_map().unwrap().extend([row]);
+    let parameter = |document: &ProjectDocument| {
+        let session = ProjectSession::new(document.clone());
+        match session.song_midi_mappings().next().unwrap().target {
+            SongMidiTarget::Device { parameter, .. } => parameter,
+            target => panic!("{target:?}"),
+        }
+    };
+    assert_eq!(parameter(&document), now);
+    document.edit_midi_map().unwrap()[0]["ParamId"] = json!(twin.parameters[old].id);
+    assert_eq!(parameter(&document), old);
+}

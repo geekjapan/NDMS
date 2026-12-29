@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{TrackLocation, tracks};
-use crate::devices_editor::{device_name, learnable_effect_parameters, stage_values};
+use crate::devices_editor::{
+    device_name, instrument_control_kind, learnable_effect_parameters, stage_values,
+};
 use crate::midi_monitor::hosted;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +44,8 @@ enum ChildPath {
     Custom(custom::Path),
     Rack(rack::Path),
     Gain(rack::Gain),
+    /// The rack's own macro at the target's index.
+    Macro,
     Rhythm(rhythm::Path),
 }
 
@@ -51,6 +55,7 @@ impl ChildPath {
             Self::Custom(path) => path.label(),
             Self::Rack(path) => format!("Rack · {}", path.label()),
             Self::Gain(path) => path.label(),
+            Self::Macro => "Rack".into(),
             Self::Rhythm(path) => path.label(),
         }
     }
@@ -65,6 +70,10 @@ impl ChildPath {
             Self::Custom(path) => path.read(session, track, id),
             Self::Rack(path) => path.read(session, id),
             Self::Gain(path) => path.read(session, id).map(|parameter| vec![parameter]),
+            Self::Macro => {
+                let rack = session.rack_state(id).ok()?;
+                Some(rack::macros(id, &rack).collect())
+            }
             Self::Rhythm(path) => path.read(session, track, id),
         }
     }
@@ -78,6 +87,7 @@ impl Target {
         let inner = match self.child {
             Some(ChildPath::Rack(path)) => Some(path.song(self.stage, self.index)?),
             Some(ChildPath::Gain(path)) => Some(path.song()),
+            Some(ChildPath::Macro) => Some(ChildMidiTarget::Macro { index: self.index }),
             Some(ChildPath::Rhythm(path)) => Some(path.song(self.index)),
             Some(ChildPath::Custom(_)) | None => None,
         };
@@ -135,6 +145,7 @@ impl Target {
             ChildMidiTarget::ChainGain { chain } => {
                 (ChildPath::Gain(rack::Gain::at(rack?, Some(chain))?), 0)
             }
+            ChildMidiTarget::Macro { index } => rack.map(|_| (ChildPath::Macro, index))?,
             ChildMidiTarget::Effect {
                 outer,
                 chain,
@@ -299,6 +310,14 @@ impl Target {
             ChildPath::Custom(path) => path.command(self.id, value),
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
+            ChildPath::Macro => ndms_session::Command::EditRack {
+                rack: self.id,
+                edit: ndms_session::RackEdit::SetMacro {
+                    index: self.index,
+                    value: Some(value),
+                    name: None,
+                },
+            },
             ChildPath::Rhythm(path) => path.command(self.track, self.index, value),
         })
     }
@@ -311,7 +330,9 @@ impl Target {
                 .into_iter()
                 .find(|p| p.index == self.index);
         }
-        parameters(self.id, self.stage, node).find(|p| p.index == self.index)
+        own_parameters(session, self.id, self.stage, node)
+            .into_iter()
+            .find(|p| p.index == self.index)
     }
 }
 
@@ -347,6 +368,43 @@ fn parameters(id: DeviceId, stage: DeviceKind, node: &Value) -> impl Iterator<It
     })
 }
 
+fn own_parameters(
+    session: &ProjectSession,
+    id: DeviceId,
+    stage: DeviceKind,
+    node: &Value,
+) -> Vec<Parameter> {
+    if stage != DeviceKind::Instrument {
+        return parameters(id, stage, node).collect();
+    }
+    // An instrument takes a control's 0 to 1 as it is (ControlApplier.cs:131-134).
+    let registration = instrument_control_kind(node).and_then(|kind| {
+        let mut entries = ndms_instruments::REGISTRATIONS.iter();
+        entries.find(|entry| entry.kind == kind)
+    });
+    let Some(entry) = registration else {
+        return Vec::new();
+    };
+    let values = ndms_instruments::read_parameter_values(session.document(), node);
+    entry
+        .parameters
+        .iter()
+        .zip(values.unwrap_or_default())
+        .enumerate()
+        .filter(|(_, (parameter, value))| parameter.id != "view" && (0.0..=1.0).contains(value))
+        .map(|(index, (parameter, value))| Parameter {
+            id,
+            index,
+            name: ndms_instruments::parameter_name(entry.kind, index)
+                .unwrap_or(parameter.id)
+                .to_owned(),
+            current: value.into(),
+            min: 0.0,
+            max: 1.0,
+        })
+        .collect()
+}
+
 fn kind(stage: DeviceKind, node: &Value) -> Option<Kind> {
     if !node["pluginId"].is_null() {
         return Some(Kind::Hosted(node["pluginId"].as_str()?.parse().ok()?));
@@ -364,7 +422,7 @@ fn name(stage: DeviceKind, kind: i32) -> Option<String> {
         DeviceKind::Midi => ndms_midi_effects::MidiEffectKind::ALL
             .get(usize::try_from(kind).ok()?)
             .map(|effect| effect.slug()),
-        DeviceKind::Instrument => None,
+        DeviceKind::Instrument => crate::devices_editor::registered_slug(stage, kind),
     }
     .map(device_name)
 }
@@ -402,7 +460,6 @@ pub(in crate::midi_monitor) fn choices(
             }
             if stage == DeviceKind::Instrument && kind == 12 {
                 rhythm::choices(session, host, &mut choices);
-                continue;
             }
             if matches!(
                 (stage, kind),
@@ -416,7 +473,8 @@ pub(in crate::midi_monitor) fn choices(
             let Some(name) = name(stage, kind) else {
                 continue;
             };
-            choices.extend(parameters(id, stage, node).map(|p| {
+            let own = own_parameters(session, id, stage, node);
+            choices.extend(own.into_iter().map(|p| {
                 let target = Target {
                     index: p.index,
                     ..host
@@ -439,6 +497,8 @@ pub(super) struct Location {
     child: Option<rack::Path>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rack_gain: Option<rack::Gain>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rack_macro: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rhythm_fx: Option<rhythm::Path>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -456,6 +516,7 @@ impl Location {
         self.child
             .map(ChildPath::Rack)
             .or_else(|| self.rack_gain.map(ChildPath::Gain))
+            .or_else(|| self.rack_macro.then_some(ChildPath::Macro))
             .or_else(|| self.rhythm_fx.map(ChildPath::Rhythm))
             .or_else(|| self.custom.map(ChildPath::Custom))
     }
@@ -486,6 +547,7 @@ impl Location {
                 Some(ChildPath::Gain(path)) => Some(path),
                 _ => None,
             },
+            rack_macro: target.child == Some(ChildPath::Macro),
             custom: match target.child {
                 Some(ChildPath::Custom(path)) => Some(path),
                 _ => None,

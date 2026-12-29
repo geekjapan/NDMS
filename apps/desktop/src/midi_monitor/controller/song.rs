@@ -487,7 +487,7 @@ fn place(target: ChildMidiTarget) -> String {
         None => format!("Chain {}", chain + 1),
     };
     match target {
-        ChildMidiTarget::RackVolume => "Rack".into(),
+        ChildMidiTarget::RackVolume | ChildMidiTarget::Macro { .. } => "Rack".into(),
         ChildMidiTarget::ChainGain { chain: index } => format!("Rack · {}", chain(None, index)),
         ChildMidiTarget::Effect {
             outer,
