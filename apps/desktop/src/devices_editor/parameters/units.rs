@@ -28,6 +28,7 @@ pub(in crate::devices_editor) enum Quantity {
     Square(f64, &'static str),
     SignedHz,
     GateFloor,
+    VelocityCurve,
     AboveRatio,
     BelowRatio,
     Choices(&'static [&'static str]),
@@ -143,6 +144,14 @@ impl Quantity {
                     16f64.powf((raw - 0.5).abs())
                 );
             }
+            Self::VelocityCurve => {
+                let amount = ((raw - 0.5) * 200.).round_ties_even() as i32;
+                return match amount.cmp(&0) {
+                    std::cmp::Ordering::Equal => "0 linear".to_owned(),
+                    std::cmp::Ordering::Greater => format!("+{amount} hard"),
+                    std::cmp::Ordering::Less => format!("{amount} soft"),
+                };
+            }
             Self::GateFloor if raw <= 0.001 => return "−∞ dB".to_owned(),
             Self::GateFloor => (raw * 70. - 70., "dB", 1),
             Self::SignedHz => {
@@ -193,6 +202,22 @@ impl Quantity {
                 };
                 return Some(raw.clamp(0., 1.));
             }
+            Self::VelocityCurve => {
+                let text = text.trim().to_ascii_lowercase();
+                let number = text
+                    .strip_suffix("soft")
+                    .or_else(|| text.strip_suffix("hard"))
+                    .or_else(|| text.strip_suffix("linear"))
+                    .unwrap_or(&text);
+                let value = parse_parameter_quantity(number, "")?.round_ties_even();
+                if (text.ends_with("soft") && value >= 0.)
+                    || (text.ends_with("hard") && value <= 0.)
+                    || (text.ends_with("linear") && value != 0.)
+                {
+                    return None;
+                }
+                return Some((0.5 + value / 200.).clamp(0., 1.));
+            }
             Self::GateFloor => {
                 if matches!(
                     text.trim()
@@ -232,7 +257,11 @@ impl Quantity {
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::AboveRatio | Self::BelowRatio | Self::Choices(_) | Self::Sixteenths { .. } => {
+            Self::VelocityCurve
+            | Self::AboveRatio
+            | Self::BelowRatio
+            | Self::Choices(_)
+            | Self::Sixteenths { .. } => {
                 unreachable!()
             }
         };
