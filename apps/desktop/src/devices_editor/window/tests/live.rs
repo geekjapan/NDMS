@@ -19,6 +19,8 @@ use crate::{
     settings::Language,
 };
 
+mod themes;
+
 /// A project whose first track is playing, with one child window open.
 struct Bench {
     ctx: egui::Context,
