@@ -445,10 +445,11 @@ fn pattern(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             base[origin.0],
         );
         steps = stroke.steps;
+        let stroke_gesture = super::Gesture { reset: false, ..g };
+        for (i, &step) in steps[..count].iter().enumerate() {
+            panel.edit(stroke_gesture, FIRST_STEP + i, f64::from(step));
+        }
         if g.commit {
-            for (i, &step) in steps[..count].iter().enumerate() {
-                panel.set(FIRST_STEP + i, f64::from(step));
-            }
             ui.data_mut(|d| d.remove::<PatternStroke>(id));
         } else {
             ui.data_mut(|d| d.insert_temp(id, stroke));
@@ -739,6 +740,90 @@ mod tests {
         assert_eq!(song.document().manifest(), &before);
         song.redo(song.stamp()).unwrap();
         assert_eq!(song.document().manifest(), &after);
+    }
+
+    #[test]
+    fn recording_a_pattern_stroke_keeps_intermediate_steps_in_one_undo() {
+        use crate::{Action, Desktop, Workspace};
+
+        let ctx = test_context();
+        let song = session(19);
+        let before = song.document().manifest().clone();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(song.document().clone(), &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        tab(&ctx, &app.workspace.as_ref().unwrap().session, "Pattern");
+        let mut stroke = |beat, events| {
+            app.playback.beat = beat;
+            let song = &app.workspace.as_ref().unwrap().session;
+            let stamp = song.stamp();
+            app.publish_graph_recording(&ctx);
+            let (output, commands) = frame(&ctx, song, events);
+            app.record_parameter_drags(&ctx);
+            if !commands.is_empty() {
+                app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+            }
+            app.finish_parameter_pointer(&ctx);
+            output
+        };
+        let rect = plot(&stroke(1.0, vec![]));
+        let point = |column: f32, value: f32| {
+            egui::pos2(
+                egui::lerp(rect.x_range(), (column + 0.5) / 16.0),
+                egui::lerp(rect.y_range(), 1.0 - value),
+            )
+        };
+        let start = point(0.0, 1.0);
+        let end = point(1.0, 0.5);
+        stroke(2.0, vec![Event::PointerMoved(start), button(start, true)]);
+        stroke(2.0, vec![Event::PointerMoved(point(0.0, 0.25))]);
+        stroke(3.0, vec![Event::PointerMoved(point(0.0, 0.75))]);
+        stroke(4.0, vec![Event::PointerMoved(end)]);
+        stroke(5.0, vec![button(end, false)]);
+        let document = || {
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()
+        };
+        let lanes = document()["tracks"][0]["automation"].as_array().unwrap();
+        assert_eq!(lanes.len(), 2);
+        let recorded = |index, beat, value| {
+            lanes.iter().any(|lane| {
+                lane["paramIndex"] == index
+                    && lane["points"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&serde_json::json!({"beat":beat, "value":value}))
+            })
+        };
+        assert!(recorded(28, 2.0, 0.25), "{lanes:?}");
+        assert!(recorded(28, 3.0, 0.75));
+        assert!(recorded(29, 4.0, 0.5));
+        let after = document().clone();
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &after
+        );
     }
 
     #[test]
