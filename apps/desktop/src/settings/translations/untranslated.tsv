@@ -16,7 +16,6 @@ open	ASIO timing already includes the latencies reported by the driver. If you p
 open	Accept MCP JavaScript, tool patch and DSP drafts
 open	Act · Project edits
 open	Actions are sent in this order.
-open	Active
 open	Add MIDI action
 open	Add a Mosaic track to the current project.
 open	Add a Return track to route a send.
@@ -370,7 +369,6 @@ open	Location
 open	Lock
 open	Lock envelopes to keep automation in place when moving or copying clips
 open	Lookahead set to Auto · no buffered tracks in the current mix.
-open	Loop clip
 open	Loop source
 open	Loop takes
 open	Loopback only
@@ -1019,7 +1017,6 @@ raw	Can delete project content. Destructive edits require confirmation.
 raw	Cancel
 raw	Cancel Learn
 raw	Cancel download
-raw	Cancel launch
 raw	Cancel rename
 raw	Cancel wiring
 raw	Capture {} · slice {:.0} ms
@@ -1691,6 +1688,7 @@ raw	Oscillators
 raw	Out +
 raw	Out {}
 raw	Output
+raw	Output of {name} · {text}
 raw	Output stage
 raw	Output {port}
 raw	Output {}
@@ -1839,7 +1837,6 @@ raw	Record Session launches
 raw	Record a rest and advance
 raw	Record arms the selected track or the last recordable track.
 raw	Record opens the selected inputs.
-raw	Record · {} beats
 raw	Recorded tempo. Drag to adjust or click to enter BPM.
 raw	Recorder request completed.
 raw	Recorder request completed. {}

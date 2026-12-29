@@ -183,7 +183,8 @@ fn f0903_external_audio_drop_places_each_format_at_the_same_beat_and_restores_pc
     assert_eq!(tracks[0]["audioClips"][0]["startBeat"], 0.);
     s.undo(s.stamp()).unwrap();
     assert_eq!(s.document().manifest(), &before);
-    drop_audio_files(&ctx, &mut app, egui::pos2(318., header.y), &files);
+    // Beat 4 beside a header 252 wide (ArrangementView.Sizing.cs:41).
+    drop_audio_files(&ctx, &mut app, egui::pos2(366., header.y), &files);
     assert!(app.browser.importing_audio());
     let pending = timeline_frame(&ctx, &mut app, Default::default());
     for path in &files {
@@ -396,7 +397,8 @@ fn f0945_dropped_loop_shows_processing_track_and_commits_in_one_undo() {
     let original = app.workspace.as_ref().unwrap().session.stamp();
     let _ = timeline_frame(&ctx, &mut app, Default::default());
 
-    let pos = egui::pos2(318.0, 254.0);
+    // Beat 4 beside a header 252 wide (ArrangementView.Sizing.cs:41).
+    let pos = egui::pos2(366.0, 254.0);
     let _ = timeline_frame(
         &ctx,
         &mut app,

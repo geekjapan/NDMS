@@ -904,6 +904,8 @@ impl<'a> Candidate<'a> {
             | StretchMidiClip { .. }
             | TrimMidiClipStart { .. }
             | MakeMidiLoopOccurrenceUnique { .. }
+            | MakeAudioLoopOccurrenceUnique { .. }
+            | SetClipName { .. }
             | SetAudioClipTrim { .. }
             | SplitMidiClipAtBeat { .. }
             | SplitAudioClip { .. }
