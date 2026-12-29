@@ -381,6 +381,16 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
             repeats.feedback = panel.edit(g, FEEDBACK, next);
         }
     }
+    // DelayViews.cs:148,156,254
+    let lane_at = |at: egui::Pos2| usize::from(at.y >= rect.center().y);
+    let held = plot.gesture.map(|g| {
+        if linked && !repeats.ping {
+            0
+        } else {
+            lane_at(g.start)
+        }
+    });
+    let hot = held.or_else(|| plot.response.hover_pos().map(lane_at));
 
     let p = ui.painter().with_clip_rect(plot.rect);
     if repeats.frozen {
@@ -501,7 +511,8 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
         p.vline(rect.left(), top..=base, Stroke::new(1.4, dry));
         let mut last_label = f32::NEG_INFINITY;
         for (i, (sec, db)) in repeats.echoes(lane).enumerate() {
-            let ink = if sounding == Some(i) {
+            let lit = i == 0 && hot == Some(lane);
+            let ink = if lit || sounding == Some(i) {
                 role("AccentBright")
             } else if lane == 0 {
                 role("VizInk")
@@ -515,7 +526,7 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
                 Stroke::new(if sounding == Some(i) { 2.4 } else { 1.6 }, ink),
             );
             if i == 0 {
-                handle(&p, at, true);
+                handle(&p, at, held == Some(lane));
             } else {
                 p.circle_filled(at, 2.0, ink);
             }
@@ -524,11 +535,12 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
                 && at.x - last_label >= 32.0
                 && rect.right() - at.x >= 24.0
             {
-                axis(
-                    &p,
+                p.text(
                     at + egui::vec2(5.0, -1.0),
                     Align2::LEFT_BOTTOM,
                     format!("{db:.0}"),
+                    egui::FontId::monospace(9.0),
+                    role(if lit { "AccentBright" } else { "TextAxis" }), // DelayViews.cs:266
                 );
                 last_label = at.x;
             }
@@ -580,7 +592,7 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     };
     let rect = plot.rect.shrink2(egui::vec2(7.0, 16.0));
-    let [low, high] = graph::edit_cuts(
+    let ([low, high], held) = graph::edit_cuts(
         ui,
         panel,
         &plot,
@@ -628,8 +640,8 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
             .collect(),
         Stroke::new(1.8, role("AccentBright")), // FilterGraphBase.cs:129
     ));
-    handle(&p, lo, low.0 > 0.001);
-    handle(&p, hi, high.0 < 0.999);
+    handle(&p, lo, held == Some(0));
+    handle(&p, hi, held == Some(1));
     ui.horizontal_wrapped(|ui| {
         let low_label = if low.0 <= 0.001 {
             "off".to_owned()
