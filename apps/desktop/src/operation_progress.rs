@@ -125,7 +125,7 @@ impl Desktop {
                 }
                 let width = ui.available_width().min(90.0);
                 if width > 0.0 {
-                    if let Some((_, progress)) = self.browser.audio_import_progress() {
+                    if let Some(progress) = self.browser.audio_import_progress() {
                         ui.add(
                             egui::ProgressBar::new(progress)
                                 .desired_width(width)

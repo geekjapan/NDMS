@@ -9,6 +9,7 @@ mod factory_presets;
 mod folders;
 #[cfg(test)]
 mod import_graph_tests;
+mod import_progress;
 #[cfg(test)]
 mod import_progress_tests;
 pub(crate) mod kit_samples;
@@ -42,7 +43,7 @@ use std::time::Duration;
 use eframe::egui::{self, AtomExt, Context, Sense, Stroke, Ui, vec2};
 #[cfg(test)]
 use eframe::egui::{Rect, pos2};
-use ndms_import::AudioMetadata;
+use import_progress::ImportPreview;
 use ndms_session::{
     AudioImportTarget, ClipId, Command, DeviceKind, PreparedSampleTarget, ProjectSession, Stamp,
     TrackId,
@@ -212,15 +213,14 @@ struct Pending {
     source: PathBuf,
     original_source: Option<PathBuf>,
     destination: Destination,
-    progress: Arc<Mutex<Option<(AudioMetadata, u64)>>>,
+    progress: Arc<Mutex<ImportPreview>>,
 }
 
 pub(crate) struct PendingAudioTrack<'a> {
     pub track: Option<TrackId>,
     pub name: std::borrow::Cow<'a, str>,
     pub beat: f64,
-    pub duration_seconds: Option<f64>,
-    pub progress: Option<f32>,
+    pub preview: ImportPreview,
 }
 
 struct ImportGraphNotice {
@@ -739,13 +739,8 @@ impl BrowserState {
         }
     }
 
-    pub(crate) fn audio_import_progress(&self) -> Option<(f64, f32)> {
-        let (metadata, completed) = (*self.pending.as_ref()?.progress.lock().ok()?)?;
-        let total = metadata.frames?;
-        Some((
-            total as f64 / f64::from(metadata.sample_rate),
-            crate::operation_progress::fraction(completed, total)?,
-        ))
+    pub(crate) fn audio_import_progress(&self) -> Option<f32> {
+        self.pending.as_ref()?.progress.lock().ok()?.fraction
     }
 
     fn pending_audio_track(&self, stamp: Stamp) -> Option<PendingAudioTrack<'_>> {
@@ -758,13 +753,11 @@ impl BrowserState {
             AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
             AudioImportTarget::Session { .. } => return None,
         };
-        let (duration_seconds, progress) = self.audio_import_progress().unzip();
         Some(PendingAudioTrack {
             track,
             name: pending.source.file_name()?.to_string_lossy(),
             beat,
-            duration_seconds,
-            progress,
+            preview: pending.progress.lock().ok()?.clone(),
         })
     }
 
@@ -3082,26 +3075,14 @@ impl BrowserState {
             .filter(|_| self.preferences.match_key)
             .map(|key| (key.tonic(), key.is_minor()));
         let warp_loops = self.preferences.warp_loops != Some(false);
-        let progress = Arc::new(Mutex::new(None));
+        let progress = Arc::new(Mutex::new(ImportPreview::default()));
         let worker_progress = Arc::downgrade(&progress);
         let worker_source = original_source.clone();
         let job = std::thread::Builder::new()
             .name("ndms-audio-import".into())
             .spawn(move || {
-                let staged = ndms_import::stage_import_with_progress(
-                    &canonical,
-                    &root,
-                    |metadata, completed| {
-                        let progress = worker_progress
-                            .upgrade()
-                            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted))?;
-                        if let Ok(mut progress) = progress.try_lock() {
-                            *progress = Some((metadata, completed));
-                        }
-                        Ok(())
-                    },
-                )
-                .map_err(|error| format!("Audio import failed: {error}"))?;
+                let staged = import_progress::stage(&canonical, &root, worker_progress)
+                    .map_err(|error| format!("Audio import failed: {error}"))?;
                 let (tempo, transpose) = staged.facts.adjustments(warp_loops, project_key);
                 snapshot
                     .preview_local_audio(

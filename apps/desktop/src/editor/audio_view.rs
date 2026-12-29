@@ -21,6 +21,30 @@ pub(crate) fn waveform(
     source_at: impl Fn(f32) -> f64,
     level_at: impl Fn(f32) -> f32,
 ) {
+    waveform_columns(painter, area, style, ink, |left, right| {
+        let x = (left + right) * 0.5;
+        let a = source_at(left);
+        let b = source_at(right);
+        let (start, end) = (a.min(b), a.max(b));
+        let gain = level_at(x).max(0.0);
+        if style == WaveformStyle::Smooth {
+            wave.smooth_statistics(start, end)
+        } else {
+            let first = start.floor() as usize;
+            let end = (end.ceil() as usize).max(first.saturating_add(1));
+            wave.statistics(first, end)
+        }
+        .map(|value| value * gain)
+    });
+}
+
+pub(crate) fn waveform_columns(
+    painter: &Painter,
+    area: Rect,
+    style: WaveformStyle,
+    ink: Color32,
+    levels: impl Fn(f32, f32) -> [f32; 3],
+) {
     let painter = painter.with_clip_rect(area);
     let visible = painter.clip_rect();
     if !visible.is_positive() {
@@ -59,18 +83,7 @@ pub(crate) fn waveform(
             continue;
         }
         let x = (left + right) * 0.5;
-        let a = source_at(left);
-        let b = source_at(right);
-        let (start, end) = (a.min(b), a.max(b));
-        let gain = level_at(x).max(0.0);
-        let [lo, hi, rms] = if style == WaveformStyle::Smooth {
-            wave.smooth_statistics(start, end)
-        } else {
-            let first = start.floor() as usize;
-            let end = (end.ceil() as usize).max(first.saturating_add(1));
-            wave.statistics(first, end)
-        }
-        .map(|value| value * gain);
+        let [lo, hi, rms] = levels(left, right);
         let lo = lo.clamp(-1.0, 1.0);
         let hi = hi.clamp(-1.0, 1.0);
         let y = |v| mid - amp * v;

@@ -3913,7 +3913,8 @@ fn paint_pending_audio_clip(
     pending: &PendingAudioTrack<'_>,
     color: usize,
 ) {
-    let end = pending
+    let preview = &pending.preview;
+    let end = preview
         .duration_seconds
         .map_or(pending.beat + 4.0, |seconds| {
             clock.beat_at_seconds(clock.seconds_at(pending.beat) + seconds)
@@ -3931,12 +3932,34 @@ fn paint_pending_audio_clip(
     let painter = ui.painter().with_clip_rect(visible);
     let tone = track_color(color);
     painter.rect_filled(clip, 4.0, tone.gamma_multiply(0.22));
-    if let Some(fraction) = pending.progress {
+    if let Some(fraction) = preview.fraction {
         let fill = Rect::from_min_max(
             clip.min,
             pos2(egui::lerp(clip.x_range(), fraction), clip.bottom()),
         );
         painter.rect_filled(fill, 4.0, tone.gamma_multiply(0.30));
+    }
+    let area = waveform_rect(clip);
+    if area.is_positive() && !preview.peaks.is_empty() {
+        let mut ready = area;
+        ready.max.x = egui::lerp(area.x_range(), preview.fraction.unwrap_or(1.0));
+        let bucket = |x: f32| f64::from((x - area.left()) / area.width()) * preview.peak_count;
+        audio_view::waveform_columns(
+            &painter.with_clip_rect(ready),
+            area,
+            waveform_style(),
+            themed(INK),
+            |a, b| {
+                let first = bucket(a).floor() as usize;
+                let last = (bucket(b).ceil() as usize).min(preview.peaks.len());
+                let mut levels = [0.0f32; 3];
+                for &[lo, hi] in &preview.peaks[first.min(last)..last] {
+                    levels[0] = levels[0].min(lo);
+                    levels[1] = levels[1].max(hi);
+                }
+                levels
+            },
+        );
     }
     painter.text(
         pos2(visible.left() + 6.0, visible.top() + 5.0),
