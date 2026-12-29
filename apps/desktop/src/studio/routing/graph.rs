@@ -420,7 +420,9 @@ impl Editor {
                     if let (Some(from), Some(to)) =
                         (anchor(wire.from, true), anchor(wire.to, false))
                     {
-                        let color = if wire.editable || wire.from.1 == Jack::Cv {
+                        let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
+                            theme::DANGER
+                        } else if wire.editable || wire.from.1 == Jack::Cv {
                             wire.from.1.color()
                         } else {
                             theme::LINE
@@ -454,13 +456,27 @@ impl Editor {
                     });
                     let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
                     let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
+                    let title_text = if matches!(node.id, NodeId::MissingMidi(..))
+                        && language == Language::Japanese
+                    {
+                        std::borrow::Cow::Owned(
+                            node.title
+                                .replace("Missing MIDI source", "不明な MIDI 送信元"),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(node.title.as_str())
+                    };
                     let header_response = ui.interact(
                         header,
                         ui.id().with((node.id, "header")),
                         Sense::click_and_drag(),
                     );
                     header_response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &node.title)
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            title_text.as_ref(),
+                        )
                     });
                     let grip_response = ui
                         .interact(grip, ui.id().with((node.id, "resize")), Sense::drag())
@@ -502,7 +518,7 @@ impl Editor {
                     text.text(
                         header.left_center() + egui::vec2(10.0, 0.0),
                         Align2::LEFT_CENTER,
-                        &node.title,
+                        title_text.as_ref(),
                         theme::readable(13.0),
                         theme::INK,
                     );
