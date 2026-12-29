@@ -31,6 +31,7 @@ pub(crate) struct InstrumentAutomation {
     release: u64,
     additive_tail: bool,
     lanes: Vec<Lane>,
+    aurora_bends: Vec<Lane>,
 }
 
 impl InstrumentAutomation {
@@ -46,6 +47,7 @@ impl InstrumentAutomation {
             release: 0,
             additive_tail: false,
             lanes: Vec::new(),
+            aurora_bends: Vec::new(),
         };
         if !matches!(
             instrument,
@@ -158,7 +160,18 @@ impl InstrumentAutomation {
             }
             let curve = Automation::new(points)
                 .map_err(|_| error("invalid instrument automation curve"))?;
-            if prepared.lanes.iter().any(|lane| lane.address == address) {
+            let target_kind = match (address, &rack) {
+                (Address::ChainInstrument(chain, _), Some(rack)) => {
+                    i64::from(rack.chains[chain].instrument.kind)
+                }
+                _ => kind,
+            };
+            let lanes = if target_kind == 5 && id == "bend" {
+                &mut prepared.aurora_bends
+            } else {
+                &mut prepared.lanes
+            };
+            if lanes.iter().any(|lane| lane.address == address) {
                 return Err(error("duplicate built-in instrument automation parameter"));
             }
             let peak = curve.points().iter().map(|p| p.value).fold(0.0, f32::max);
@@ -174,9 +187,8 @@ impl InstrumentAutomation {
                         ));
             };
             match (address, &rack) {
-                (Address::Instrument(index), _) => include(kind as i32, index, peak),
-                (Address::ChainInstrument(chain, index), Some(rack)) => {
-                    include(rack.chains[chain].instrument.kind, index, peak);
+                (Address::Instrument(index) | Address::ChainInstrument(_, index), _) => {
+                    include(target_kind as i32, index, peak);
                 }
                 (Address::Macro(index), Some(rack)) => {
                     let low = curve.points().iter().map(|p| p.value).fold(1.0, f32::min);
@@ -195,7 +207,7 @@ impl InstrumentAutomation {
                 }
                 _ => {}
             }
-            prepared.lanes.push(Lane {
+            lanes.push(Lane {
                 address,
                 curve,
                 applied: None,
@@ -218,18 +230,52 @@ impl InstrumentAutomation {
     }
 
     pub(crate) fn driven_by_cv(&mut self, parameter: usize) {
-        self.lanes
-            .retain(|lane| lane.address != Address::Instrument(parameter));
+        for lanes in [&mut self.lanes, &mut self.aurora_bends] {
+            lanes.retain(|lane| lane.address != Address::Instrument(parameter));
+        }
     }
 
     pub(crate) fn active(&self) -> bool {
-        !self.lanes.is_empty()
+        !self.lanes.is_empty() || !self.aurora_bends.is_empty()
     }
 
     pub(crate) fn applied(&self, index: usize) -> Option<f32> {
-        self.lanes.iter().find(|lane| {
+        self.lanes.iter().chain(&self.aurora_bends).find(|lane| {
             matches!(lane.address, Address::Instrument(at) | Address::Macro(at) if at == index)
         })?.applied
+    }
+
+    pub(crate) fn fill_aurora_bends(
+        &mut self,
+        instrument: &mut TrackInstrument,
+        clock: AutomationClock<'_>,
+        frame: u64,
+        span: usize,
+    ) {
+        const { assert!(crate::MIX_FRAMES <= ndms_instruments::AURORA_BEND_FRAMES) }
+        for lane in &mut self.aurora_bends {
+            let block = match (lane.address, &mut *instrument) {
+                (Address::Instrument(_), TrackInstrument::Leaf(leaf)) => {
+                    leaf.aurora_bend_block(span)
+                }
+                (Address::ChainInstrument(chain, _), TrackInstrument::Rack(rack, _)) => {
+                    rack.chain_aurora_bend_block(chain, span)
+                }
+                _ => None,
+            };
+            let Some(block) = block else { continue };
+            let points = lane.curve.points();
+            let last = points.last().unwrap();
+            if points.len() == 1 || clock.beat(frame) >= last.beat {
+                block.fill(last.value.clamp(0.0, 1.0));
+            } else {
+                for (offset, value) in block.iter_mut().enumerate() {
+                    let beat = clock.beat(frame.saturating_add(offset as u64));
+                    *value = lane.curve.value_at(beat).clamp(0.0, 1.0);
+                }
+            }
+            lane.applied = block.last().copied();
+        }
     }
 
     pub(crate) fn apply(

@@ -116,6 +116,7 @@ impl FilterSmoothing {
 
 #[derive(Clone, Copy, Default)]
 struct Modulation {
+    bend: f64,
     lfo: [f64; 2],
     filters: [FilterValues; 2],
 }
@@ -413,7 +414,46 @@ struct Patch {
     mono: bool,
 }
 
+pub const AURORA_BEND_FRAMES: usize = 256;
+
+fn bend_ratio(value: f32, range: f32) -> f64 {
+    pitch_ratio((f64::from(value) - 0.5) * 2.0 * f64::from(range))
+}
+
+struct BendBlock {
+    values: [f32; AURORA_BEND_FRAMES],
+    pending: std::ops::Range<usize>,
+    cursor: usize,
+    last: (f32, f32),
+    ratio: f64,
+}
+
+impl BendBlock {
+    fn begin_render(&mut self, frames: usize) {
+        // MIDI can split the block. Sleeping and early-exit slices still consume their time.
+        self.cursor = self.pending.start;
+        self.pending.start = (self.cursor + frames).min(self.pending.end);
+    }
+
+    fn next(&mut self, patch: &Patch) -> f64 {
+        if self.cursor == self.pending.start {
+            return patch.bend;
+        }
+        let value = self.values[self.cursor].clamp(0.0, 1.0);
+        self.cursor += 1;
+        if !value.is_finite() {
+            return patch.bend;
+        }
+        if self.last != (value, patch.bend_range) {
+            self.last = (value, patch.bend_range);
+            self.ratio = bend_ratio(value, patch.bend_range);
+        }
+        self.ratio
+    }
+}
+
 pub(crate) struct Aurora {
+    bend_block: BendBlock,
     patch: Patch,
     tables: &'static [f32],
     voices: [Voice; VOICES],
@@ -597,7 +637,7 @@ impl Aurora {
             macros,
             static_pitch: [None; 2],
             matrix,
-            bend: pitch_ratio((f64::from(p[Bend]) - 0.5) * 2.0 * f64::from(bend_range)),
+            bend: bend_ratio(p[Bend], bend_range),
             bend_range,
             expression_coefficient: expression_coeff(sample_rate),
             mono: p[MonoMode] > 0.5,
@@ -628,6 +668,13 @@ impl Aurora {
             global: [0.0; 3],
             mod_wheel: p[ModWheel],
             midi_bend: 0.,
+            bend_block: BendBlock {
+                values: [0.5; AURORA_BEND_FRAMES],
+                pending: 0..0,
+                cursor: 0,
+                last: (0.5, 0.0),
+                ratio: 1.0,
+            },
             params: p,
             matrix_changed: false,
             macros_changed: false,
@@ -725,6 +772,7 @@ impl Aurora {
     }
 
     fn begin_render(&mut self, frames: usize) -> Option<[f64; 2]> {
+        self.bend_block.begin_render(frames);
         if self.matrix_changed || self.macros_changed || self.unison_changed {
             self.update_modulation();
         }
@@ -781,6 +829,7 @@ impl Aurora {
 
     fn tick_modulation(&mut self, increment: [f64; 2]) -> Modulation {
         Modulation {
+            bend: self.bend_block.next(&self.patch),
             filters: self.smoothing.tick(),
             lfo: [
                 self.lfo[0].tick(increment[0]),
@@ -888,7 +937,7 @@ impl Patch {
         mod_wheel: f32,
         tables: &[f32],
     ) -> [f32; 2] {
-        let Modulation { lfo, filters } = modulation;
+        let Modulation { bend, lfo, filters } = modulation;
         voice.envelope[0].tick_tracked(&self.envelope[0]);
         if voice.envelope[0].stage == Stage::Off {
             return [0.0; 2];
@@ -907,8 +956,7 @@ impl Patch {
         } else {
             pitch_ratio(expression_bend)
         };
-        let base =
-            voice.frequency * self.inverse_sample_rate * pitch(0) * self.bend * expression_ratio;
+        let base = voice.frequency * self.inverse_sample_rate * pitch(0) * bend * expression_ratio;
         let inc = [
             base * self.oscillator[0].ratio,
             base * self.oscillator[1].ratio * pitch(1),
@@ -973,6 +1021,12 @@ impl Patch {
 }
 
 impl VoiceEngine for Aurora {
+    fn aurora_bend_block(&mut self, frames: usize) -> Option<&mut [f32]> {
+        let values = self.bend_block.values.get_mut(..frames)?;
+        self.bend_block.pending = 0..frames;
+        Some(values)
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let Some(parameter) = PARAMETERS.get(index) else {
             return;
@@ -1036,9 +1090,7 @@ impl VoiceEngine for Aurora {
             "bend" | "bendrange" => {
                 patch.bend_range = self.params.bend_range();
                 self.global[0] = self.midi_bend * patch.bend_range;
-                patch.bend = pitch_ratio(
-                    (f64::from(self.params[Bend]) - 0.5) * 2.0 * f64::from(patch.bend_range),
-                );
+                patch.bend = bend_ratio(self.params[Bend], patch.bend_range);
             }
             "lfo1rate" | "lfo2rate" => lfo.hz = exp_map(value, 0.05, 20.),
             "lfo1depth" | "lfo2depth" => lfo.depth = value,
@@ -1212,11 +1264,12 @@ impl VoiceEngine for Aurora {
     }
 
     fn release_for_playback_seek(&mut self) {
+        self.bend_block.pending = 0..0;
         self.stop_notes();
     }
 
     fn reset(&mut self) {
-        self.stop_notes();
+        self.release_for_playback_seek();
         self.effects.reset();
         self.smoothing.current = None;
         self.transport = Transport::default();

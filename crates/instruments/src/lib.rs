@@ -35,7 +35,7 @@ mod volt;
 pub use scope::InstrumentScope;
 use scope::{ScopeTiming, SynthScope};
 
-pub use aurora::{aurora_table_hash, authoring as aurora_authoring};
+pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
@@ -218,6 +218,10 @@ pub(crate) trait VoiceEngine: Send {
     }
 
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
+
+    fn aurora_bend_block(&mut self, _: usize) -> Option<&mut [f32]> {
+        None
+    }
 
     fn event(&mut self, event: &MidiEvent);
     fn render(&mut self, output: &mut [[f32; 2]]);
@@ -689,6 +693,12 @@ impl Instrument {
         }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
+    }
+
+    /// Fill the next Aurora block with normalized bend values, one per frame.
+    /// Returns None for other devices or blocks longer than AURORA_BEND_FRAMES.
+    pub fn aurora_bend_block(&mut self, frames: usize) -> Option<&mut [f32]> {
+        self.device.as_mut()?.aurora_bend_block(frames)
     }
 
     /// Update a control that was validated for built-in instrument automation.
