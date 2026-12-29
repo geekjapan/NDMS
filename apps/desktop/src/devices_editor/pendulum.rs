@@ -45,6 +45,8 @@ pub(super) fn show(
     actions: Option<&ActionSender>,
 ) {
     let stamp = chain.session.stamp();
+    let recording = crate::record::parameters::graph_recording(ui.ctx(), stamp)
+        && chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id);
     ui.push_id(("pendulum", card.id, stamp.generation), |ui| {
         let tab_id = ui.id().with("tab");
         let mut tab = ui
@@ -130,9 +132,6 @@ pub(super) fn show(
                 ui.horizontal_wrapped(|ui| {
                     controls.toggle(ui, 21, "Hold");
                     controls.toggle(ui, 22, "Restart on first note");
-                    let recording = crate::record::parameters::graph_recording(ui.ctx(), stamp)
-                        && chain.session.device_id(chain.track, card.stage, card.slot)
-                            == Some(card.id);
                     let reset = ui.add_enabled(
                         actions.is_some() || recording,
                         egui::Button::new("Reset phase"),
@@ -161,7 +160,7 @@ pub(super) fn show(
                     {
                         let response = ui.selectable_label(index == selected, *wave);
                         instrument_control(ui, &response, card, chain, 15);
-                        if response.clicked() && index != selected {
+                        if response.clicked() && (recording || index != selected) {
                             controls.set(15, index as f64 / 4.0);
                         }
                     }
@@ -215,7 +214,7 @@ pub(super) fn show(
                         controls.set(20, value);
                     }
                     if ui.button("Reset spread and scale").clicked() {
-                        controls.reset(&[8, 13, 19, 20, 23, 24]);
+                        controls.reset(&[8, 13, 19, 20, 23, 24], recording);
                     }
                 });
             }
@@ -243,14 +242,15 @@ impl Controls<'_, '_> {
         });
     }
 
-    fn reset(&mut self, indices: &[usize]) {
+    fn reset(&mut self, indices: &[usize], recording: bool) {
         let registration = ndms_instruments::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == KIND)
             .expect("registered Pendulum");
         for &index in indices {
             let value = f64::from(registration.parameters[index].default);
-            if self.value(index) != value {
+            // The lane may be moving even if the saved control is already at its default.
+            if recording || self.value(index) != value {
                 self.set(index, value);
             }
         }
