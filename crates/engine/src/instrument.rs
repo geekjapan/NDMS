@@ -1401,11 +1401,6 @@ impl MidiRender {
             return false;
         }
         std::mem::swap(&mut self.player, &mut previous.player);
-        if !map.same_signature {
-            // A scene and an edit set the same signature, and the later one counts
-            // (session/EngineSessionScenes.cpp 379, core/EngineTransport.cpp 184).
-            self.player.release_scene_meter();
-        }
         self.take_releases(previous, tracks);
         self.mode = previous.mode;
         self.dispatched_stops = previous.dispatched_stops;

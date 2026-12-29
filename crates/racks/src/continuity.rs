@@ -389,7 +389,8 @@ impl InstrumentRack {
         }
         if let (Some(next), Some(old)) = (&mut self.mono, &mut previous.mono) {
             swap(&mut next.pressed, &mut old.pressed);
-            (next.total, next.remaining) = (old.total, old.remaining);
+            next.total = old.total;
+            next.remaining = old.remaining;
             next.bend = old.bend;
         }
         for (index, next) in self.branches.iter_mut().enumerate() {

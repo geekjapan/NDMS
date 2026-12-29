@@ -395,6 +395,8 @@ pub struct Instrument {
     // Initially authored values, then the last values applied by the timeline. A graph
     // arriving without a former lane must restore its authored value on the held voice.
     control_values: Box<[f32]>,
+    // Some devices prepare their values only so that a released preview can return to them.
+    follows_control_edits: bool,
     previewed: Vec<usize>,
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
@@ -431,6 +433,7 @@ impl Instrument {
             kind: None,
             device,
             control_values: Box::default(),
+            follows_control_edits: true,
             previewed: Vec::new(),
             actions: None,
             pitch_wheel: None,
@@ -613,26 +616,22 @@ impl Instrument {
         let mut instrument = Self::with_device(Some(device));
         instrument.kind = Some(registration.kind);
         if registration.kind == grain::REGISTRATION.kind {
-            instrument.control_values =
-                Box::new(grain::Grain::parameters(&node["sampler"], state)?);
+            instrument
+                .prepare_previews(grain::Grain::parameters(&node["sampler"], state)?.to_vec());
         } else if supports_control_edits(registration.kind)
             && registration.kind != rhythm::REGISTRATION.kind
         {
-            let values = if registration.kind == sampler::REGISTRATION.kind {
+            instrument.prepare_previews(if registration.kind == sampler::REGISTRATION.kind {
                 sampler::read_parameter_values(&node["sampler"], state)?
             } else {
                 parameter_values(registration.kind, state)?
-            };
-            if matches!(state_source, StateSource::Inline(_)) {
-                instrument.prepare_previews(values);
-            } else {
-                instrument.control_values = values.into_boxed_slice();
-            }
+            });
         } else if matches!(state_source, StateSource::Inline(_))
             && registration.kind != rhythm::REGISTRATION.kind
         {
             instrument
                 .prepare_previews(parameter_values(registration.kind, state).unwrap_or_default());
+            instrument.follows_control_edits = false;
         }
         Ok(instrument)
     }
@@ -831,7 +830,9 @@ impl Instrument {
                 .and_then(VoiceEngine::rhythm_mut),
         ) {
             old.restore_controls(next);
-        } else if let Some(device) = &mut previous.device {
+        } else if self.follows_control_edits
+            && let Some(device) = &mut previous.device
+        {
             for (index, (&next, &old)) in self
                 .control_values
                 .iter()

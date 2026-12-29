@@ -601,13 +601,6 @@ impl AudioRack {
         }
     }
 
-    /// Set the signature's numerator for the next processing span.
-    pub fn set_bar_numerator(&mut self, numerator: u32) {
-        for device in self.chains.iter_mut().flat_map(|chain| &mut chain.devices) {
-            device.set_bar_numerator(numerator);
-        }
-    }
-
     /// Let go of the keys that `keyed` does not name by chain and slot.
     pub fn disconnect_midi_keys(&mut self, keyed: impl Fn(usize, usize) -> bool) {
         for (index, chain) in self.chains.iter_mut().enumerate() {
@@ -618,6 +611,13 @@ impl AudioRack {
                     device.disconnect_midi_key();
                 }
             }
+        }
+    }
+
+    /// Set the signature's numerator for the next processing span.
+    pub fn set_bar_numerator(&mut self, numerator: u32) {
+        for device in self.chains.iter_mut().flat_map(|chain| &mut chain.devices) {
+            device.set_bar_numerator(numerator);
         }
     }
 

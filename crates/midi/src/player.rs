@@ -773,9 +773,9 @@ impl MidiPlayer {
         self.scene_meter
     }
 
-    /// Follow the project's own signature again, which an edit set after the scene did.
-    pub fn release_scene_meter(&mut self) {
-        self.scene_meter = None;
+    /// The signature that a scene set before this player took over.
+    pub fn set_scene_meter(&mut self, meter: Option<SessionMeter>) {
+        self.scene_meter = meter;
     }
 
     pub fn active_scene(&self) -> Option<usize> {
