@@ -5,21 +5,28 @@ pub struct LegacyVst3<'a> {
     uid: u32,
 }
 
+/// Split `<format>-<name>-<file hash>-<class number>`, the plug-in identifier of Nota's files.
+/// The file hash belongs to the computer that wrote the file, so it identifies nothing here.
+pub fn split_identifier<'a>(format: &str, identifier: &'a str) -> Option<(&'a str, u32)> {
+    let (prefix, uid) = identifier
+        .strip_prefix(format)?
+        .strip_prefix('-')?
+        .rsplit_once('-')?;
+    let (name, hash) = prefix.rsplit_once('-')?;
+    if name.trim().is_empty()
+        || ![hash, uid].iter().all(|word| {
+            (1..=8).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return None;
+    }
+    Some((name, u32::from_str_radix(uid, 16).ok()?))
+}
+
 impl<'a> LegacyVst3<'a> {
     pub fn parse(identifier: &'a str) -> Option<Self> {
-        let (prefix, uid) = identifier.strip_prefix("VST3-")?.rsplit_once('-')?;
-        let (name, hash) = prefix.rsplit_once('-')?;
-        if name.trim().is_empty()
-            || ![hash, uid].iter().all(|word| {
-                (1..=8).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-        {
-            return None;
-        }
-        Some(Self {
-            name,
-            uid: u32::from_str_radix(uid, 16).ok()?,
-        })
+        let (name, uid) = split_identifier("VST3", identifier)?;
+        Some(Self { name, uid })
     }
 
     pub fn matches_id(&self, identifier: &str) -> bool {

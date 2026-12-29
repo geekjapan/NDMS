@@ -4900,6 +4900,9 @@ impl Desktop {
         let workspace = self.workspace.as_mut()?;
         let previous = workspace.session.stamp();
         let track = workspace.selected_track();
+        let editor = &self.device_editor;
+        self.browser
+            .link_plugin_presets(|| editor.browser_plugin_catalog(previous.generation));
         let import = self
             .browser
             .pump(ctx, &mut workspace.session, track, self.playback.beat);

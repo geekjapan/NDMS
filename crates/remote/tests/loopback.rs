@@ -1202,7 +1202,8 @@ fn remote_transport_uses_project_meter_and_hand_tempo_takeover() {
     let initial = phone.until(|packet| packet["t"] == "tp");
     assert_eq!(initial["loop"], false);
     assert_eq!(initial["le"], 12.0);
-    assert_eq!(initial["bpm"], 90.0);
+    // The tempo that plays, rounded to two decimals (TempoMap.h:195, RemoteHub.State.cs:367).
+    assert_eq!(initial["bpm"], 90.02);
 
     phone.send(json!({"t": "loop", "on": true}));
     phone.send(json!({"t": "seek", "v": 3.0}));

@@ -2026,7 +2026,7 @@ impl Core {
                 if let Ok(tempo) = session.playback_tempo()
                     && transport.tempo() != &tempo
                 {
-                    let bpm = tempo.bpm_at(transport.position_beats());
+                    let bpm = tempo.clock_bpm(transport.position_beats());
                     if transport.set_tempo(tempo).is_ok() {
                         return Some(HostAction::Tempo { bpm });
                     }

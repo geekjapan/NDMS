@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Expected results follow Nota PresetService.cs at ea4778c2: Capture (26-134),
-// ApplyInPlace (771-870) and ApplyBandText (757-764).
+// ApplyInPlace (771-868) and ApplyBandText (746-753).
 
 use std::sync::Arc;
 
@@ -192,14 +192,18 @@ fn install_master(session: &mut ProjectSession, patch: &PresetPatch) {
 fn effect_state_round_trips_onto_new_and_existing_devices() {
     let text = annotations(&[(1, "Mud", "Cut here\n二行目"), (7, "", "Only a note")]);
     let other = annotations(&[(4, "Gone", "Replaced")]);
-    for (kind, saved, old, restored) in [
-        (0, text.as_slice(), other.as_slice(), Some(text.as_slice())),
-        (13, &text, &other, Some(&text)),
-        // Nota's Fusion takes a restored state without keeping it (Device.h:92-93).
-        (29, b"fusion state", b"older", None),
+    for (kind, saved, old, restored, added) in [
+        (0, &text[..], &other[..], &text[..], Some(&text[..])),
+        (13, &text, &other, &text, Some(&text)),
+        // Nota's Fusion takes a restored state without looking at it (Device.h:92-93). The song
+        // keeps its own bytes, and a new device gets none.
+        (29, b"fusion state", b"older", b"older", None),
     ] {
         let (source, track) = effect(kind, Some(saved));
-        let (builtin, values) = preset::capture(&source, track, DeviceKind::Audio, 0).unwrap();
+        let (builtin, mut values) = preset::capture(&source, track, DeviceKind::Audio, 0).unwrap();
+        if kind == 29 {
+            values[0] = 0.25;
+        }
         let captured = preset::capture_effect_state(&source, track, 0).unwrap();
         assert_eq!(&captured[..], saved);
         let patch = PresetPatch::from_values(DeviceKind::Audio, builtin, &raw(&values))
@@ -215,16 +219,16 @@ fn effect_state_round_trips_onto_new_and_existing_devices() {
             PresetTarget::InPlace { track, index: 0 },
             &patch,
         );
-        assert_eq!(state_of(&session, 0).as_deref(), restored);
+        assert_eq!(state_of(&session, 0).as_deref(), Some(restored));
         session.undo(session.stamp()).unwrap();
         assert_eq!(state_of(&session, 0).as_deref(), Some(old));
         session.redo(session.stamp()).unwrap();
-        assert_eq!(state_of(&session, 0).as_deref(), restored);
+        assert_eq!(state_of(&session, 0).as_deref(), Some(restored));
         install(&mut session, PresetTarget::Append(track), &patch);
-        assert_eq!(state_of(&session, 1).as_deref(), restored);
+        assert_eq!(state_of(&session, 1).as_deref(), added);
         install_master(&mut session, &patch);
         let master = &session.document().manifest()["master"]["devices"][0];
-        assert_eq!(state(&session, master).as_deref(), restored);
+        assert_eq!(state(&session, master).as_deref(), added);
         ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
     }
     let blank = annotations(&[]);
@@ -480,10 +484,19 @@ fn custom_presets_restore_values_scripts_and_samples_without_approving_them() {
             .for_each(|wav| wav.truncate(20));
         let mut unscripted = captured.clone();
         unscripted.scripts.clear();
+        // Nota places a device without its script, and it waits (PresetService.cs:886-905).
         let stamp = fresh.stamp();
-        assert!(fresh.apply(stamp, &[apply(target, &unscripted)]).is_err());
-        assert_eq!(fresh.stamp(), stamp);
-        fresh.apply(stamp, &[apply(target, &damaged)]).unwrap();
+        fresh.apply(stamp, &[apply(target, &unscripted)]).unwrap();
+        assert!(fresh.document().manifest()["scripting"]["devices"].is_null());
+        let track = fresh.track_id(usize::from(kind == DeviceKind::Instrument));
+        assert_eq!(
+            CustomPreset::capture(&fresh, track.unwrap(), kind, 0).unwrap(),
+            unscripted
+        );
+        fresh.undo(fresh.stamp()).unwrap();
+        fresh
+            .apply(fresh.stamp(), &[apply(target, &damaged)])
+            .unwrap();
         let track = fresh
             .track_id(usize::from(kind == DeviceKind::Instrument))
             .unwrap();
@@ -500,4 +513,90 @@ fn custom_presets_restore_values_scripts_and_samples_without_approving_them() {
         };
         assert!(row["ndmsCustomProgram"].is_null(), "{row}");
     }
+}
+
+#[test]
+fn a_song_keeps_the_state_that_no_built_in_reads() {
+    // Every audio effect except the two that keep recorded audio, and every MIDI effect.
+    let audio = (0..31).filter(|kind| {
+        ndms_effects::builtin_is_supported(*kind)
+            && !matches!(ndms_effects::builtin_id(*kind), Some("strata" | "chamber"))
+    });
+    for kind in audio {
+        let (mut session, track) = effect(kind, Some(b"kept bytes"));
+        let kept = |session: &ProjectSession| state_of(session, 0);
+        ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let index = ndms_effects::builtin_parameters(kind)
+            .unwrap()
+            .iter()
+            .position(|info| info.minimum < info.maximum)
+            .unwrap();
+        let info = ndms_effects::builtin_parameters(kind).unwrap()[index];
+        let value = f64::from(if info.default == info.maximum {
+            info.minimum
+        } else {
+            info.maximum
+        });
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            kept(&session).as_deref(),
+            Some(&b"kept bytes"[..]),
+            "{kind}"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("kept.nota");
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        assert_eq!(
+            kept(&reopened).as_deref(),
+            Some(&b"kept bytes"[..]),
+            "{kind}"
+        );
+        ndms_engine::Renderer::prepare(reopened.document(), 48_000).unwrap();
+    }
+}
+
+#[test]
+fn a_song_keeps_the_state_that_no_midi_effect_reads() {
+    let (document, reference) = ProjectDocument::new()
+        .with_plugin_state(b"kept bytes")
+        .unwrap();
+    let rows: Vec<_> = ndms_midi_effects::MidiEffectKind::ALL
+        .iter()
+        .enumerate()
+        .map(|(kind, _)| json!({"kind": kind, "params": [], "state": reference}))
+        .collect();
+    let document = document
+        .with_manifest(json!({"formatVersion": 39, "tracks": [
+            {"type": 1, "instrument": {"kind": 0}, "midiEffects": rows}
+        ]}))
+        .unwrap();
+    let session = ProjectSession::new(document);
+    ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("kept.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let effects = reopened.document().manifest()["tracks"][0]["midiEffects"]
+        .as_array()
+        .unwrap();
+    assert_eq!(effects.len(), ndms_midi_effects::MidiEffectKind::ALL.len());
+    for effect in effects {
+        assert_eq!(
+            state(&reopened, effect).as_deref(),
+            Some(&b"kept bytes"[..])
+        );
+    }
+    ndms_engine::Renderer::prepare(reopened.document(), 48_000).unwrap();
 }

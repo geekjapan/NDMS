@@ -5,6 +5,7 @@ use eframe::egui::{
     RichText, Stroke, TextStyle, Vec2, Visuals,
 };
 
+mod accent;
 mod builtin;
 mod glyph;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
@@ -19,12 +20,14 @@ pub(crate) use typography::mock_fonts;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use typography::use_installed_fonts;
 pub(crate) mod user;
+pub(crate) use accent::invalid_custom_accent;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,
-    accent_colors, contrast_ink, device_card_text, invalid_custom_accent, solid_clips,
-    waveform_style,
+    contrast_ink, device_card_text, solid_clips, waveform_style,
 };
-pub(crate) use preview::{CardPreview, RadiusStep, SkinPreview, radius, role_color, templates};
+pub(crate) use preview::{
+    CardPreview, RadiusStep, SkinPreview, radius, role_color, templates, theme_colors,
+};
 
 pub const BASE: Color32 = Color32::from_rgb(20, 22, 25);
 pub const CANVAS: Color32 = Color32::from_rgb(24, 26, 29);
@@ -285,6 +288,16 @@ pub(crate) fn worn_surface(fill: Color32, classic: bool) -> Color32 {
         .unwrap_or_else(|| surface(fill, classic))
 }
 
+/// The accent and its quiet fill as a theme with these colors wears the choice. None when the theme
+/// keeps its own.
+pub(crate) fn worn_accent(
+    colors: &serde_json::Value,
+    (accent, custom): (Accent, [u8; 3]),
+) -> Option<[Color32; 2]> {
+    let worn = accent::AccentShades::worn(colors, accent, custom)?;
+    Some([worn.accent, worn.soft])
+}
+
 pub(crate) fn corner_radii(classic: bool) -> (u8, u8) {
     if classic { (3, 3) } else { (8, 4) }
 }
@@ -296,8 +309,13 @@ pub fn apply(ctx: &egui::Context, classic: bool) {
 pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: Appearance) {
     let palette = appearance.active(ctx.system_theme());
     let light = palette.is_some_and(Palette::is_light);
-    builtin::wear(classic, appearance, palette);
-    preview::set_builtin_roles(palette, classic, appearance.accent == Accent::Orange);
+    let worn = accent::AccentShades::worn(
+        preview::theme_colors(palette, classic),
+        appearance.accent,
+        appearance.custom_accent,
+    );
+    builtin::wear(classic, appearance, palette, worn);
+    preview::set_builtin_roles(palette, classic, worn);
     typography::wear(ctx, typography::Typography::stock(classic));
     ctx.set_theme(if light {
         egui::Theme::Light
@@ -424,6 +442,42 @@ mod accessibility_tests {
         assert!(ctx.memory(|m| m.has_focus(id)));
         frame(vec![Event::Text("検索".into())], true);
         assert_eq!(value, "検索");
+    }
+
+    #[test]
+    fn f1898_a_theme_file_can_change_the_bright_accent_and_the_curve_ink() {
+        let ctx = egui::Context::default();
+        let look = ndms_mcp::AppearanceLook::New;
+        let mut draft = templates().studio.data().clone();
+        draft["colors"]["AccentBright"] = serde_json::json!("#52DDB2");
+        draft["colors"]["VizInk"] = serde_json::json!("#112233");
+        let file = ndms_mcp::ThemeDraft::parse(&draft.to_string()).unwrap();
+        assert!(SkinPreview::applicable(look, &file));
+        let roles = || ["AccentBright", "VizInk"].map(|role| role_color(role, AMBER));
+        let shades = |hexes: [[u8; 3]; 2]| hexes.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+
+        install_offscreen(&ctx, false);
+        let normal = roles();
+        let preview = SkinPreview::apply(&ctx, look, &file, true).unwrap();
+        assert_eq!(roles(), shades([[0x52, 0xDD, 0xB2], [0x11, 0x22, 0x33]]));
+        drop(preview);
+        assert_eq!(roles(), normal);
+
+        // A chosen accent re-colors the file's own bright accent and leaves its other colors
+        // (Accent.cs:150-166).
+        let appearance = Appearance {
+            accent: Accent::Sky,
+            ..Default::default()
+        };
+        apply_appearance(&ctx, false, appearance);
+        let colors = &file.data()["colors"];
+        let sky = accent::AccentShades::worn(colors, Accent::Sky, [0; 3]).unwrap();
+        assert_ne!(sky.bright, Color32::from_rgb(0x52, 0xDD, 0xB2));
+        let preview = SkinPreview::apply(&ctx, look, &file, false).unwrap();
+        assert_eq!(roles(), [sky.bright, Color32::from_rgb(0x11, 0x22, 0x33)]);
+        assert_eq!(color(AMBER), sky.accent);
+        assert_eq!(color(AMBER_WELL), sky.soft);
+        drop(preview);
     }
 
     #[test]

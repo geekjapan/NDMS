@@ -3223,7 +3223,7 @@ impl Arrangement {
         let edge_at = |point: Pos2| {
             // Keep the existing warp and loop title grip for moves and sampler drops.
             if audio_trim
-                && !trims_source_frames(authored)
+                && !audio_trim_supported(authored)
                 && point.y < (rect.top() + 17.).min(rect.center().y)
             {
                 return None;
@@ -3892,7 +3892,7 @@ impl Arrangement {
                     &edit,
                     selected || response.is_some_and(egui::Response::hovered),
                     detail,
-                    song.tempo.bpm_at(self.playhead),
+                    song.tempo.clock_bpm(self.playhead),
                 );
             }
         }
@@ -4426,9 +4426,6 @@ pub(crate) fn clip_document<'a>(
 }
 
 fn arrangement_trim_supported(clip: &Value) -> bool {
-    if !clip["takeId"].is_null() {
-        return false;
-    }
     if !clip["loop"].is_null() {
         return midi_loop(clip).is_some_and(|region| region.duration.is_some_and(|d| d > 0.));
     }
@@ -4436,20 +4433,16 @@ fn arrangement_trim_supported(clip: &Value) -> bool {
         && (clip["warpSourceWindow"].is_null() || clip["warpEnabled"].as_i64().unwrap_or(0) != 0)
 }
 
+/// The clip plays its source at its own speed once, so its edges are source frames.
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
     ndms_session::audio_warp_editable(clip) && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
 }
 
-/// The clip plays its source at its own speed once, so its edges are source frames.
-fn trims_source_frames(clip: &Value) -> bool {
-    audio_trim_supported(clip)
-        || !clip["retainedTiming"].is_null()
-            && clip["loop"].is_null()
-            && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
-}
-
 pub(crate) fn audio_split_supported(clip: &Value) -> bool {
-    audio_trim_supported(clip) && clip["volumeEnvelope"].is_null() && clip["panEnvelope"].is_null()
+    audio_trim_supported(clip)
+        && ["volumeEnvelope", "panEnvelope", "retainedTiming"]
+            .iter()
+            .all(|field| clip[*field].is_null())
 }
 
 struct TrimEdit<'a> {
@@ -4522,7 +4515,7 @@ fn trim_clip<'a>(
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
             let kept = !authored["retainedTiming"].is_null();
-            if !trims_source_frames(authored) {
+            if !audio_trim_supported(authored) {
                 let audio =
                     AudioWaveform::read(item, wave, authored, clip.start, clip.end - clip.start);
                 return audio.trim_playback(item, edge, target, authored);

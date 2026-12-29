@@ -153,9 +153,10 @@ fn legacy_states_and_latency() {
     assert_eq!(output[520], [0.25, -0.2]);
 
     for kind in [10, 11, 19] {
+        // These effects read no state. Nota drops it without a check (Device.h:92-93).
         assert!(
             Effect::prepare_with_state(&json!({"builtinKind": kind}), Some(&[1]), SAMPLE_RATE, 128)
-                .is_err()
+                .is_ok()
         );
     }
 }

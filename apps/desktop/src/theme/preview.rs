@@ -10,6 +10,7 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke, Style};
 use ndms_mcp::{AppearanceLook, ThemeDraft, ThemeTemplates, theme_template};
 use serde_json::{Value, json};
 
+use super::accent::AccentShades;
 use super::track_palette::{RETURN_A, RETURN_B, SHADE_DOWN, SHADE_UP};
 use super::typography::{self, Typography};
 use super::{
@@ -119,7 +120,29 @@ thread_local! {
     static MAPPING: RefCell<Option<PalettePatch>> = const { RefCell::new(None) };
 }
 
-pub(super) fn set_builtin_roles(palette: Option<Palette>, classic: bool, theme_accent: bool) {
+/// The file of the theme in use. Without a palette that is the look's own.
+pub(crate) fn theme_colors(palette: Option<Palette>, classic: bool) -> &'static Value {
+    static LOOKS: OnceLock<Arc<ThemeTemplates>> = OnceLock::new();
+    let data = palette.map_or_else(
+        || {
+            let looks = LOOKS.get_or_init(templates);
+            if classic {
+                &looks.classic
+            } else {
+                &looks.studio
+            }
+            .data()
+        },
+        |palette| palette.data(classic),
+    );
+    &data["colors"]
+}
+
+pub(super) fn set_builtin_roles(
+    palette: Option<Palette>,
+    classic: bool,
+    worn: Option<AccentShades>,
+) {
     BUILTIN_ROLES.with_borrow_mut(|roles| {
         roles.clear();
         if let Some(palette) = palette {
@@ -129,11 +152,12 @@ pub(super) fn set_builtin_roles(palette: Option<Palette>, classic: bool, theme_a
                 .into_iter()
                 .chain(CONTROL_ROLES)
             {
-                // A chosen accent replaces the theme's own shades of it.
-                if theme_accent || !["TextOnAccent", "AccentBright"].contains(&role) {
-                    roles.insert(role, file_color(colors, role).expect("bundled Nota color"));
-                }
+                roles.insert(role, file_color(colors, role).expect("bundled Nota color"));
             }
+        }
+        if let Some(worn) = worn {
+            roles.insert("AccentBright", worn.bright);
+            roles.insert("TextOnAccent", worn.ink);
         }
     });
 }
@@ -278,14 +302,19 @@ impl SkinPreview {
         mut patch: PalettePatch,
         theme_accent: bool,
     ) -> Self {
-        if !theme_accent {
-            patch.role_colors.remove("TextOnAccent");
+        let colors = &theme.data()["colors"];
+        if !theme_accent
+            && let Some(shades) =
+                super::builtin::accent_on(colors).or_else(|| AccentShades::of_theme(colors))
+        {
             let classic = look == AppearanceLook::Classic;
-            for stock in [AMBER, AMBER_WELL] {
-                let user = super::worn_surface(stock, classic);
-                patch.colors.insert(stock.to_array(), user);
-                patch.colors.insert(user.to_array(), user);
+            for (stock, shade) in [(AMBER, shades.accent), (AMBER_WELL, shades.soft)] {
+                for color in [stock, super::surface(stock, classic), shade] {
+                    patch.colors.insert(color.to_array(), shade);
+                }
             }
+            patch.role_colors.insert("AccentBright", shades.bright);
+            patch.role_colors.insert("TextOnAccent", shades.ink);
         }
         let light = super::user::is_light(theme);
         let previous_preference = ctx.options(|options| options.theme_preference);
@@ -377,7 +406,7 @@ fn role_names(classic: bool) -> impl Iterator<Item = &'static str> {
     paint_roles(classic)
         .into_iter()
         .map(|(role, _)| role)
-        .chain(["WellTrack", "SurfaceDeep"])
+        .chain(["WellTrack", "SurfaceDeep", "VizInk", "AccentBright"])
 }
 
 fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
@@ -414,7 +443,7 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     let mut patch = palette_patch(look, theme, |name| {
         !unchanged(base, name)
             || match name {
-                "TextOnAccent" => !unchanged(base, "Accent"),
+                "TextOnAccent" | "AccentBright" => !unchanged(base, "Accent"),
                 "SurfaceActive" => !unchanged(base, "AccentSoft"),
                 _ => false,
             }
@@ -450,7 +479,7 @@ fn palette_patch(
     })
 }
 
-fn file_color(colors: &Value, role: &str) -> Option<Color32> {
+pub(super) fn file_color(colors: &Value, role: &str) -> Option<Color32> {
     let hex = colors[role].as_str()?.strip_prefix('#')?;
     let shade = u32::from_str_radix(hex, 16).ok()?;
     let alpha = if hex.len() == 8 {
@@ -494,13 +523,12 @@ impl CardPreview {
             card: shade("SurfaceCard"),
             text: shade("TextPrimary"),
             muted: shade("TextMuted"),
-            accent: appearance
-                .accent
-                .override_color(appearance.custom_accent)
-                .map_or_else(
-                    || shade("Accent"),
-                    |accent| super::builtin::readable_accent(accent, panel),
-                ),
+            accent: AccentShades::worn(
+                &data["colors"],
+                appearance.accent,
+                appearance.custom_accent,
+            )
+            .map_or_else(|| shade("Accent"), |worn| worn.accent),
             tracks: ["Track1", "Track2", "Track3", "Track4"].map(shade),
             field_radius: radii.pixels(RadiusStep::Field, field),
             card_radius: radii.pixels(RadiusStep::Card, field),

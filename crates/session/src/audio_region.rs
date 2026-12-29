@@ -5,20 +5,32 @@
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
-use crate::audio_clock::{beat_at_seconds, seconds_at};
-
 /// A tempo mapping leaves a clip on its own timing until the clip's geometry changes
 /// (retainedGeometryChanged, Track.h:142).
 pub fn end_moved_timing(original: &Value, edited: &mut Value) {
+    let number = |clip: &Value, key: &str| clip[key].as_f64().unwrap_or(0.);
+    let markers = |clip: &Value| -> Vec<_> {
+        let rows = clip["warpMarkers"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        rows.iter()
+            .map(|marker| ["beat", "src"].map(|key| number(marker, key)))
+            .collect()
+    };
     let moved = [
         "startBeat",
         "sourceOffsetFrames",
         "lengthFrames",
+        "pitchSemitones",
+        "warpEnabled",
         "warpPlayStart",
         "warpPlayEnd",
+        "warpBeats",
     ]
     .iter()
-    .any(|&key| original[key].as_f64().unwrap_or(0.) != edited[key].as_f64().unwrap_or(0.));
+    .any(|key| number(original, key) != number(edited, key))
+        || original["sample"] != edited["sample"]
+        || markers(original) != markers(edited);
     if moved && let Some(fields) = edited.as_object_mut() {
         fields.remove("retainedTiming");
     }
@@ -50,10 +62,7 @@ impl AudioRegion {
     }
 
     pub fn end_beat(&self, clock: &TempoMap, source: &AudioSource) -> f64 {
-        beat_at_seconds(
-            clock,
-            seconds_at(clock, self.start_beat) + self.frames / source.rate,
-        )
+        clock.beat_at_seconds(clock.seconds_at(self.start_beat) + self.frames / source.rate)
     }
 
     /// Drag either edge to the requested beats, as far as the file reaches. The audio stays
@@ -62,12 +71,12 @@ impl AudioRegion {
         let requested_end = start + length;
         let rate = source.rate;
         let total = source.frames as f64;
-        let head_seconds = seconds_at(clock, self.start_beat);
-        let change = (seconds_at(clock, start) - head_seconds) * rate;
-        let earlier = |frames: f64| beat_at_seconds(clock, (head_seconds - frames / rate).max(0.0));
+        let head_seconds = clock.seconds_at(self.start_beat);
+        let change = (clock.seconds_at(start) - head_seconds) * rate;
+        let earlier = |frames: f64| clock.beat_at_seconds((head_seconds - frames / rate).max(0.0));
         let frames = |start: f64| {
             let end = requested_end.max(start + MIN_BEATS);
-            ((seconds_at(clock, end) - seconds_at(clock, start)) * rate).round()
+            ((clock.seconds_at(end) - clock.seconds_at(start)) * rate).round()
         };
         if source.reversed {
             // The audible head of a reversed clip is the end of its source region.

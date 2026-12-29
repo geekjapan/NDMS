@@ -137,11 +137,15 @@ struct UserTheme {
 }
 
 impl UserTheme {
-    fn from_draft(draft: &ndms_mcp::ThemeDraft) -> Self {
+    fn from_draft(draft: &ndms_mcp::ThemeDraft, accent: (theme::Accent, [u8; 3])) -> Self {
         let data = draft.data();
         let scale = data["radius"]["scale"].as_f64().unwrap_or(1.0);
+        let worn = theme::worn_accent(&data["colors"], accent);
         Self {
             colors: THEME_COLORS.map(|(token, ..)| {
+                if let Some(color) = accent_token(worn, token) {
+                    return Some(color);
+                }
                 let digits = data["colors"][token].as_str()?.strip_prefix('#')?;
                 let value = u32::from_str_radix(digits, 16).ok()?;
                 let alpha = if digits.len() == 8 {
@@ -163,6 +167,16 @@ impl UserTheme {
             }),
             font: data["font"]["family"].as_str().map(str::to_owned),
         }
+    }
+}
+
+/// Both of the phone's picks wear the accent (Nota MainWindow.Remote.cs 116-125).
+fn accent_token(worn: Option<[Color32; 2]>, token: &str) -> Option<Color32> {
+    let [accent, soft] = worn?;
+    match token {
+        "Accent" => Some(accent),
+        "AccentSoft" => Some(soft),
+        _ => None,
     }
 }
 
@@ -214,8 +228,10 @@ impl Appearance {
             .appearance
             .active(ctx.system_theme())
             .is_some_and(theme::Palette::is_light);
-        appearance.user =
-            [false, true].map(|light| settings.user_theme(light).map(UserTheme::from_draft));
+        appearance.user = [false, true].map(|light| {
+            let draft = settings.user_theme(light)?;
+            Some(UserTheme::from_draft(draft, appearance.accent))
+        });
         appearance
     }
 }
@@ -468,13 +484,17 @@ fn theme_packet(appearance: &Appearance) -> Value {
         } else {
             appearance.dark_pick
         };
+        let worn = theme::worn_accent(theme::theme_colors(pick, classic), appearance.accent);
         let colors = std::array::from_fn(|index| {
             let token = THEME_COLORS[index].0;
+            if let Some(color) = accent_token(worn, token) {
+                return css(color);
+            }
             let alternate = pick.and_then(|pick| pick.data(classic)["colors"][token].as_str());
             alternate.unwrap_or(&fallback[index]).to_owned()
         });
         let entry = theme_entry(name, !light, classic, colors, [card, field]);
-        let (id, mut entry) = if let Some(user) = &appearance.user[usize::from(light)] {
+        if let Some(user) = &appearance.user[usize::from(light)] {
             let id = if light {
                 "ndms-skin-light"
             } else {
@@ -497,23 +517,12 @@ fn theme_packet(appearance: &Appearance) -> Value {
             if let Some(font) = &user.font {
                 entry["font"] = json!(font);
             }
-            (id, entry)
+            themes[id] = entry;
+            id
         } else {
-            (built_in, entry)
-        };
-        // Both of the phone's picks wear the accent (Nota MainWindow.Remote.cs 116-125).
-        let (accent, custom) = appearance.accent;
-        if let Some(colors) = entry["c"]["Panel"]
-            .as_str()
-            .and_then(|panel| Color32::from_hex(panel).ok())
-            .and_then(|panel| theme::accent_colors(accent, custom, panel))
-        {
-            for (token, color) in ["Accent", "AccentSoft"].into_iter().zip(colors) {
-                entry["c"][token] = json!(css(color));
-            }
+            themes[built_in] = entry;
+            built_in
         }
-        themes[id] = entry;
-        id
     });
     let active = if let Some((colors, radii)) = appearance.skin {
         themes["ndms-skin"] = theme_entry("NDMS skin", true, classic, colors.map(css), radii);
@@ -2336,35 +2345,43 @@ mod tests {
 
     /// Nota MainWindow.Remote.cs 109-131: the worn theme and both of the phone's picks take the
     /// accent, and a new accent sends them again.
+    /// The colors that Nota's Accent.cs prints for these themes, as in `theme::accent`.
     #[test]
     fn f0787_the_phone_wears_the_chosen_accent() {
-        let look = |accent, custom| Appearance {
-            light_pick: Some(theme::Palette::StudioLight),
-            accent: (accent, custom),
+        use theme::{Accent, Palette};
+        let look = |accent, light, user| Appearance {
+            dark_pick: Some(Palette::StudioDark),
+            light_pick: Some(light),
+            accent,
+            user,
             ..Appearance::new(false, None)
         };
-        let colors = |look: &Appearance, light: &str| {
+        let colors = |look: &Appearance| {
             let packet = theme_packet(look);
-            let worn = &packet["th"][packet[light].as_str().unwrap()]["c"];
-            ["Accent", "AccentSoft", "Panel"].map(|token| worn[token].as_str().unwrap().to_owned())
+            ["dark", "light"].map(|side| {
+                let worn = &packet["th"][packet[side].as_str().unwrap()]["c"];
+                ["Accent", "AccentSoft"].map(|token| worn[token].as_str().unwrap().to_owned())
+            })
         };
-        let own = look(theme::Accent::Orange, [0; 3]);
-        let sky = look(theme::Accent::Sky, [0; 3]);
-        assert!(own != sky, "a new accent is a new look");
-        assert_eq!(colors(&sky, "dark")[0], "#43A8DE");
-        for light in ["dark", "light"] {
-            let [accent, soft, panel] = colors(&own, light);
-            let [worn, worn_soft, worn_panel] = colors(&sky, light);
-            assert!(
-                accent != worn && soft != worn_soft,
-                "{light}: {worn} {worn_soft}"
-            );
-            assert_eq!(panel, worn_panel);
-        }
-        let custom = look(theme::Accent::Custom, [240, 200, 90]);
-        assert_eq!(colors(&custom, "dark")[0], "#F0C85A");
-        // Three to one against the light panel, as on the computer.
-        assert_ne!(colors(&custom, "light")[0], "#F0C85A");
+        let own = look((Accent::Orange, [0; 3]), Palette::EmberPaper, [None, None]);
+        let violet = look((Accent::Violet, [0; 3]), Palette::EmberPaper, [None, None]);
+        assert!(own != violet, "a new accent is a new look");
+        assert_eq!(
+            colors(&violet),
+            [["#BEA8FE", "#413A4D"], ["#8C6FD4", "#E2DAF2"]]
+        );
+        // A rust too close to one theme's record red leaves that theme its own accent.
+        let rust = (Accent::Custom, [0x88, 0x33, 0x11]);
+        let [dark, light] = colors(&look(rust, Palette::EmberPaper, [None, None]));
+        assert_eq!(dark, ["#8D3716", "#4A3A32"]);
+        assert_eq!(light, colors(&own)[1]);
+        // A theme file wears it too.
+        let file = |accent| UserTheme::from_draft(&theme::templates().studio, accent);
+        let plain = (Accent::Orange, [0; 3]);
+        let user = |accent| look(accent, Palette::StudioLight, [Some(file(accent)), None]);
+        let [filed, _] = colors(&user((Accent::Violet, [0; 3])));
+        assert_eq!(filed, ["#BEA8FE", "#413A4D"]);
+        assert_ne!(colors(&user(plain))[0], filed);
     }
 
     #[test]

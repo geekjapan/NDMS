@@ -2,10 +2,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use ndms_transport::{TempoMap, TempoPoint};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::ops::Range;
 
-use crate::{ClipError, ClipTempo, finite, invalid, list, sample_value};
+use crate::{
+    ClipError, ClipTempo, finite, invalid, list, sample_value, setting, source_region, warp,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RetainedWarpSource {
@@ -109,4 +111,83 @@ impl Retained {
             (&self.clock, self.original_start, 0.0)
         }
     }
+}
+
+/// The ordinary clip that sounds like `clip` does where it plays now. A clip that keeps its own
+/// timing plays at seconds of the song and counts its material on an older tempo, so nothing that
+/// is cut from it and put elsewhere can carry that timing. This one follows the project instead.
+/// While the tempo is steady on both clocks the two sound the same; on a curve the markers stay
+/// within half a source frame. `source_frames` is the length of the whole audio file.
+pub fn on_project_clock(
+    clip: &Value,
+    source_frames: usize,
+    project: &TempoMap,
+) -> Result<Value, ClipError> {
+    let mut result = clip.clone();
+    let Some(kept) = Retained::prepare(&clip["retainedTiming"])? else {
+        return Ok(result);
+    };
+    let project = &ClipTempo::prepare(project)?;
+    let head = project.beat_at(kept.seconds.start);
+    let fields = result
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected a clip object"))?;
+    fields.remove("retainedTiming");
+    fields.insert("startBeat".into(), json!(head));
+
+    if !clip["loop"].is_null() {
+        // A loop repeats on the project's grid already. Its source ran at the kept tempo, so it
+        // sounds higher or lower by the ratio of the two.
+        let begin = finite(&clip["loop"], "begin", 0.0)?;
+        let end = finite(&clip["loop"], "end", 0.0)?;
+        let turn = |clock: &ClipTempo, from: f64| {
+            clock.seconds_at(from + end) - clock.seconds_at(from + begin)
+        };
+        let anchor = head - finite(&clip["loopTiming"], "offset", 0.0)?;
+        let ratio = turn(&kept.clock, kept.original_start) / turn(project, anchor);
+        if ratio.is_finite() && ratio > 0.0 && (ratio - 1.0).abs() > 1e-9 {
+            let pitch = f64::from(sample_value(clip, "pitchSemitones", 0.0)?);
+            result["pitchSemitones"] = json!(12.0_f64.mul_add(ratio.log2(), pitch));
+        }
+        return Ok(result);
+    }
+
+    // Beats that the shape counts from the clip's start, on either clock.
+    let origin = kept.clock.seconds_at(kept.original_start);
+    let moved = |beat: f64| {
+        let elapsed = kept.clock.seconds_at(kept.original_start + beat) - origin;
+        project.beat_at(kept.seconds.start + elapsed) - head
+    };
+    for name in ["volumeEnvelope", "panEnvelope"] {
+        if let Some(points) = result[name].as_array_mut() {
+            for point in points {
+                point["beat"] = json!(moved(finite(point, "beat", 0.0)?));
+            }
+        }
+    }
+    if result["adsr"].is_object() {
+        let stage = |name| finite(&clip["adsr"], name, 0.0);
+        let (attack, decay, release) = (stage("attack")?, stage("decay")?, stage("release")?);
+        let length = kept
+            .clock
+            .beat_at(origin + (kept.seconds.end - kept.seconds.start))
+            - kept.original_start;
+        for (name, from, to) in [
+            ("attack", 0.0, attack),
+            ("decay", attack, attack + decay),
+            ("release", length - release, length),
+        ] {
+            result["adsr"][name] = json!(if to > from {
+                moved(to) - moved(from)
+            } else {
+                0.0
+            });
+        }
+    }
+    if setting(clip, "warpEnabled", 0_i32)? != 0 {
+        let (offset, length) = source_region(clip, source_frames)?;
+        let region = offset..offset + length as f64;
+        warp::follow_project(&mut result, &kept, project, region, source_frames)?;
+    }
+    Ok(result)
 }

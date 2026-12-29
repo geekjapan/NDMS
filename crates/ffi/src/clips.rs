@@ -8,24 +8,35 @@ mod consolidate;
 mod levels;
 mod media;
 mod occurrence;
+#[cfg(test)]
+mod range_copy_tests;
 mod ranges;
+#[cfg(test)]
+mod record_over_tests;
+#[cfg(test)]
+mod take_edge_tests;
 mod takes;
 #[cfg(test)]
 pub(crate) mod tempo_table_tests;
 mod warp;
+#[cfg(test)]
+mod warp_edit_tests;
 
 pub(crate) use arrangement::{reshape_midi_time, slice_clip as slice_arrangement};
 pub(crate) use clipboard::Clipboard;
 pub(crate) use levels::nota_clip_get_peaks;
 pub(crate) use takes::comp_take;
 
+use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 use std::mem::size_of;
 use std::ptr;
 
+use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::state::Engine;
+use crate::transport::placement::warped;
 use crate::{NotaClipInfo, NotaEngine, NotaResult, access, change};
 
 const INVALID: NotaResult = NotaResult::InvalidArg;
@@ -161,6 +172,17 @@ impl ClipAddress {
         }
     }
 
+    /// The clock that counts this audio clip's source frames. A Session slot and a warped clip
+    /// count the tempo at the playhead, not the lane (ClipHelpers.h:28).
+    fn source_clock(self, engine: &Engine) -> Result<Cow<'_, TempoMap>, NotaResult> {
+        if self.slot || warped(self.get(engine)) {
+            return TempoMap::constant(engine.bpm())
+                .map(Cow::Owned)
+                .map_err(|_| INVALID);
+        }
+        Ok(Cow::Borrowed(engine.tempo()))
+    }
+
     pub(crate) fn get(self, engine: &Engine) -> &Value {
         self.content(engine.document().manifest())
     }
@@ -187,6 +209,16 @@ impl ClipAddress {
     }
 }
 
+/// The clips of an audio track without what plays between two beats.
+pub(crate) fn overwrite_audio(
+    engine: &crate::state::Engine,
+    clips: &[Value],
+    from: f64,
+    to: f64,
+) -> Result<Vec<Value>, NotaResult> {
+    arrangement::overwrite(engine, AUDIO, clips, from, to)
+}
+
 pub(crate) fn snapshot_info(engine: &Engine, track: i32, clip: i32) -> Option<NotaClipInfo> {
     let address = ClipAddress::resolve(engine, track, clip).ok()?;
     let clip = address.get(engine);
@@ -198,8 +230,16 @@ pub(crate) fn snapshot_info(engine: &Engine, track: i32, clip: i32) -> Option<No
         engine.sample_by_path(path)?;
     }
     let start_beat = field(clip, "startBeat", 0.);
+    // Kept timing measures a warped clip. The length of any other is the frames that it plays
+    // (clipInfo, TrackLifecycle.cpp:146).
+    let mut clip = Cow::Borrowed(clip);
+    if clip["warpEnabled"].as_i64().unwrap_or(0) == 0 && clip["loop"].is_null() {
+        clip.to_mut()
+            .as_object_mut()
+            .map(|fields| fields.remove("retainedTiming"));
+    }
     let length_beats =
-        arrangement::clip_end(engine, address.kind, clip).map_or(0., |end| end - start_beat);
+        arrangement::clip_end(engine, address.kind, &clip).map_or(0., |end| end - start_beat);
     Some(NotaClipInfo {
         start_beat,
         length_beats,
