@@ -6,8 +6,8 @@ use std::ops::Range;
 
 use ndms_instruments::{
     Instrument, MOSAIC_SAMPLE_PREFIX, MosaicLayout, MosaicZoneLayout, MosaicZoneSample,
-    REGISTRATIONS, mosaic_zone_layout, read_mosaic_zone_sample, with_mosaic_program,
-    with_parameter_value,
+    REGISTRATIONS, mosaic_program_lines, mosaic_zone_layout, read_mosaic_zone_sample,
+    with_mosaic_program, with_parameter_value,
 };
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Payload, RackKind, RackState};
@@ -27,7 +27,6 @@ pub use preset_load::{PreparedFactoryMosaicPreset, PreparedMosaicPresetProgram};
 
 pub(crate) const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
 const MAX_PROGRAM_FILES: usize = 4096;
 
 fn authoring_program(state: Option<&[u8]>) -> Result<&str, SessionError> {
@@ -69,7 +68,7 @@ fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), Sess
     let mut seen = vec![false; samples.len()];
     let mut zones = 0;
     let mut version = false;
-    for line in program.lines() {
+    for line in mosaic_program_lines(program) {
         let mut fields = line.split_ascii_whitespace();
         match fields.next() {
             Some("mosaic") if !version && fields.next() == Some("1") => version = true,
@@ -95,7 +94,7 @@ fn validate_install(program: &str, samples: &[PreparedAudio]) -> Result<(), Sess
     let frames = samples.iter().fold(0usize, |total, asset| {
         total.saturating_add(asset.audio().frames.len())
     });
-    if frames > MAX_PCM_FRAMES {
+    if frames > ndms_instruments::MAX_MOSAIC_PCM_FRAMES {
         return Err(SessionError::InvalidEdit(
             "Mosaic program exceeds its PCM frame limit",
         ));
@@ -876,7 +875,9 @@ fn bundle_slot_tokens(text: &str) -> Option<ProgramFiles> {
         if fields.next() != Some("file") {
             continue;
         }
-        let source = fields.next()?;
+        let Some(source) = fields.next() else {
+            continue;
+        };
         let source = fields
             .find_map(|field| field.strip_prefix("copy="))
             .unwrap_or(source);
@@ -914,13 +915,13 @@ pub(crate) fn apply_rack(
 }
 
 fn script_mosaic_snapshot(text: &str) -> Result<String, SessionError> {
-    ndms_instruments::mosaic_program_summary(text)?;
+    let mut zones = mosaic_zone_layout(text)?.into_iter();
     if text.is_empty() {
         return Ok(String::new());
     }
 
     let mut snapshot = String::from("mosaic 1\n");
-    for line in text.lines() {
+    for line in mosaic_program_lines(text) {
         let mut fields = line.split_ascii_whitespace();
         let Some(record) = fields.next() else {
             continue;
@@ -929,13 +930,17 @@ fn script_mosaic_snapshot(text: &str) -> Result<String, SessionError> {
             "file" => snapshot.push_str("file x\n"),
             "group" | "zone" => {
                 snapshot.push_str(record);
+                if record == "zone"
+                    && let Some(zone) = zones.next()
+                {
+                    snapshot.push_str(&format!(" f={}", zone.file));
+                }
                 // Keep only fields used to compute summaries or validate edits.
                 for field in fields {
                     if let Some((key, value)) = field.split_once('=')
                         && matches!(
                             key,
-                            "f" | "g"
-                                | "klo"
+                            "g" | "klo"
                                 | "khi"
                                 | "vlo"
                                 | "vhi"
@@ -1118,7 +1123,7 @@ impl ProgramLines {
             };
         }
         let mut program = Self {
-            lines: text.lines().map(str::to_owned).collect(),
+            lines: mosaic_program_lines(text).map(str::to_owned).collect(),
         };
         if program.count("group") == 0 {
             program.lines.push("group name=Group%201".into());

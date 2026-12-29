@@ -95,7 +95,7 @@ impl MosaicLayout {
         }
         let key = source.samples[0].disk_key(path.to_owned(), &metadata);
         let mut font = SoundFont::read(file)?;
-        let mut remaining = MAX_PCM_FRAMES;
+        let mut remaining = MAX_MOSAIC_PCM_FRAMES;
         let mut samples = Vec::with_capacity(source.samples.len());
         for sample in &source.samples {
             check()?;
@@ -147,7 +147,7 @@ impl MosaicLayout {
         }
         let mut output = String::with_capacity(current.len());
         let mut files = source.files.iter();
-        for line in current.lines() {
+        for line in mosaic_program_lines(current) {
             let mut fields = line.split_ascii_whitespace();
             match fields.next() {
                 Some("source") => {

@@ -225,38 +225,107 @@ fn mosaic_scope_reports_original_zone_ids_and_pedal_while_a_file_is_missing() {
     });
 }
 
+// MosaicProgram.cpp 24-116: a record it does not know and a zone that points nowhere are left out,
+// and the rest of the program loads.
+#[test]
+fn unknown_records_and_stray_zones_leave_the_rest_of_the_program_playable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    sample(&root.join("fixture.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let known = "file fixture.wav\ngroup gain=-3\nzone f=0 root=60 klo=60 khi=60\n\
+                 zone f=0 root=72 klo=72 khi=72\n";
+    let newer = "mosaic 2\nsparkle depth=3\nfile\nfile fixture.wav\ngroup gain=-3\nzone klo=1\n\
+                 zone f=-1 klo=2\nzone f=0 root=60 klo=60 khi=60\nzone f=1 klo=3\nzone f=1e99\n\
+                 curve 1 2 3\nzone f=0 g=9 root=72 klo=72 khi=72\n";
+    let render = |text: &str| {
+        let doc = open(root, &instrument, &state(&[], text));
+        let mut device = Instrument::prepare(&doc, &track(instrument.clone()), RATE).unwrap();
+        let assets = device.mosaic_readback().unwrap();
+        assert_eq!(
+            [assets.file_count(), assets.zone_count(), assets.missing],
+            [1, 2, 0]
+        );
+        let mut audio = [[0.0; 2]; 256];
+        device.process(&mut audio, &[note_on(60), note_on(72)]);
+        audio
+    };
+    let expected = render(known);
+    assert!(expected.iter().flatten().any(|v| v.abs() > 0.01));
+    assert_eq!(render(newer), expected);
+    let layout = ndms_instruments::MosaicLayout::read(newer).unwrap();
+    assert_eq!(
+        layout.zones,
+        ndms_instruments::MosaicLayout::read(known).unwrap().zones
+    );
+}
+
+// MosaicProgram.cpp 163-233: every file that does not decode adds one to `missing`.
+#[test]
+fn damaged_and_missing_files_are_counted_while_the_other_zones_play() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    sample(&root.join("fixture.wav"));
+    let whole = fs::read(root.join("fixture.wav")).unwrap();
+    fs::write(root.join("cut.wav"), &whole[..whole.len() - 6]).unwrap();
+    fs::write(root.join("header.wav"), &whole[..30]).unwrap();
+    fs::write(root.join("text.wav"), b"not audio").unwrap();
+    fs::write(root.join("cut.sf2"), &SOUNDFONT[..120]).unwrap();
+    fs::write(root.join("whole.sf2"), SOUNDFONT).unwrap();
+    let program = "mosaic 1\nfile absent.wav\nfile cut.wav\nfile header.wav\nfile text.wav\n\
+        file cut.sf2 sf2=0\nfile cut.sf2 sf2=1\nfile whole.sf2 sf2=900\nfile whole.sf2 sf2=0\n\
+        file fixture.wav\nzone f=0 klo=1 khi=1\nzone f=1 klo=2 khi=2\nzone f=4 klo=3 khi=3\n\
+        zone f=7 root=61 klo=61 khi=61\nzone f=8 root=60 klo=60 khi=60\n";
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let doc = open(root, &instrument, &state(&[], program));
+    let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = reports.clone();
+    let loader = ndms_instruments::MosaicLoader::new(Default::default(), move |_, progress| {
+        sink.lock().unwrap().push(progress);
+    });
+    let mut device = loader
+        .prepare_track(&doc, &track(instrument), 0, RATE.into())
+        .unwrap();
+    let last = *reports.lock().unwrap().last().unwrap();
+    assert_eq!([last.files_done, last.files_total], [9, 9]);
+    assert_eq!(last.disk_done, last.disk_total);
+    let assets = device.mosaic_readback().unwrap();
+    assert_eq!([assets.file_count(), assets.missing], [9, 7]);
+    assert_eq!(
+        (0..5)
+            .map(|zone| assets.zone(zone).is_some())
+            .collect::<Vec<_>>(),
+        [false, false, false, true, true]
+    );
+    for (pitch, sounds) in [(1, false), (2, false), (3, false), (61, true), (60, true)] {
+        let mut audio = [[0.0; 2]; 256];
+        device.reset();
+        device.process(&mut audio, &[note_on(pitch)]);
+        assert_eq!(
+            audio.iter().flatten().any(|v| v.abs() > 0.001),
+            sounds,
+            "{pitch}"
+        );
+    }
+}
+
 #[test]
 fn mosaic_rejects_malformed_or_unavailable_state() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
-    for invalid in [
-        LEGACY[..LEGACY.len() - 1].to_vec(),
-        state(&[f32::NAN], ""),
-        state(&[], "mosaic 2\n"),
-        state(&[], "mosaic 1\nzone f=5\n"),
-    ] {
+    for invalid in [LEGACY[..LEGACY.len() - 1].to_vec(), state(&[f32::NAN], "")] {
         let doc = open(root, &instrument, &invalid);
         assert!(matches!(
             Instrument::prepare(&doc, &track(instrument.clone()), RATE),
             Err(InstrumentError::Invalid(_) | InstrumentError::Unsupported(_))
         ));
     }
-    for program in [
-        "mosaic 1\nfile samples:../hidden.wav\nzone f=0\n",
-        "mosaic 1\nfile absent.wav\nzone f=0\n",
-    ] {
-        let doc = open(root, &instrument, &state(&[], program));
-        assert!(matches!(
-            Instrument::prepare(&doc, &track(instrument.clone()), RATE),
-            Err(InstrumentError::Asset(_))
-        ));
-    }
-    fs::write(root.join("oracle.sf2"), &SOUNDFONT[..120]).unwrap();
-    let doc = open(root, &instrument, &state(&[], SF2_PROGRAM));
+    let program = "mosaic 1\nfile samples:../hidden.wav\nzone f=0\n";
+    let doc = open(root, &instrument, &state(&[], program));
     assert!(matches!(
         Instrument::prepare(&doc, &track(instrument), RATE),
-        Err(InstrumentError::Invalid(_))
+        Err(InstrumentError::Asset(_))
     ));
 }
 

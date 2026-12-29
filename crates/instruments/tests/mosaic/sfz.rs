@@ -27,7 +27,7 @@ fn sfz_requires_complete_numbers_and_valid_note_names() {
 }
 
 #[test]
-fn saved_mosaic_reads_numeric_prefixes_and_defaults_without_relaxing_limits() {
+fn saved_mosaic_reads_numeric_prefixes_and_defaults_and_bounds_what_it_plays() {
     let text = "mosaic 1\nfile tone.wav\ngroup gain=bad seq=3steps\n\
         zone f=0 root=unset klo=+62.9x khi=-. vlo=3,5 vhi= seq=2x gain=-.25E+1dB tune=4.5e-1c pan=.5.6\n";
     let layout = ndms_instruments::MosaicLayout::read(text).unwrap();
@@ -39,9 +39,27 @@ fn saved_mosaic_reads_numeric_prefixes_and_defaults_without_relaxing_limits() {
     assert_eq!(zone.root, 60);
     assert_eq!(zone.step, 2);
     assert_eq!([zone.gain_db, zone.tune_cents, zone.pan], [-2.5, 0.45, 0.5]);
-    for field in ["gain=100dB", "tune=1e999", "pan=1e80"] {
-        let text = format!("mosaic 1\nfile tone.wav\nzone f=0 {field}\n");
-        assert!(ndms_instruments::MosaicLayout::read(&text).is_err());
+    // Nota reads any number (MosaicProgram.h 107-136, MosaicProgram.cpp 71-104).
+    let bundle = tempfile::tempdir().unwrap();
+    super::fixtures::sample(&bundle.path().join("tone.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    for (field, read) in [
+        ("gain=100dB", [100.0, 0.0, 0.0]),
+        ("gain=-1e999", [f32::MIN, 0.0, 0.0]),
+        ("tune=1e999", [0.0, f32::MAX, 0.0]),
+        ("tune=0e999", [0.0; 3]),
+        ("pan=1e80", [0.0, 0.0, 1.0]),
+        ("e=1e999 s=1e999 ls=1e300 le=1e999 lm=1 xf=1e99", [0.0; 3]),
+    ] {
+        let text = format!("mosaic 1\nfile tone.wav\ngroup gain=1e999\nzone f=0 {field}\n");
+        let zone = ndms_instruments::MosaicLayout::read(&text).unwrap().zones[0];
+        assert_eq!([zone.gain_db, zone.tune_cents, zone.pan], read, "{field}");
+        let doc = super::fixtures::open(bundle.path(), &instrument, &crate::state(&[], &text));
+        let track = super::fixtures::track(instrument.clone());
+        let mut device = Instrument::prepare(&doc, &track, super::fixtures::RATE).unwrap();
+        let mut audio = [[0.0; 2]; 512];
+        device.process(&mut audio, &[super::fixtures::note_on(60)]);
+        assert!(audio.iter().flatten().all(|v| v.is_finite()), "{field}");
     }
 }
 

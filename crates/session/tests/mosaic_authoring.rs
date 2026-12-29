@@ -336,3 +336,61 @@ fn mosaic_group_exclusion_applies_to_attack_and_release_only_in_the_selected_gro
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.mosaic_layout(track).unwrap(), edited);
 }
+
+// Nota drops a pathless file and a zone without a file when it reads the program
+// (MosaicProgram.cs), so its edits and its zone numbers skip them.
+#[test]
+fn edits_and_scripts_number_only_the_zones_that_are_loaded() {
+    use ndms_instruments::with_mosaic_program;
+    use ndms_session::{MosaicEdit, MosaicZoneEdit};
+
+    let program = "mosaic 2\nfile\nfile samples:a.wav\ngroup name=Main\nzone f=7 root=1\n\
+                   zone f=0kept root=60\nsparkle x=1\nzone root=2\nzone f=0 root=62\n";
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&with_mosaic_program(None, program).unwrap())
+        .unwrap();
+    let document = document
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":17,"state":state}}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let roots = |session: &ProjectSession| {
+        session
+            .mosaic_zone_layout(track)
+            .unwrap()
+            .iter()
+            .map(|zone| (zone.file, zone.root))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(roots(&session), [(0, 60), (0, 62)]);
+
+    let change = MosaicZoneEdit {
+        root: Some(72),
+        ..Default::default()
+    };
+    let mut script = session.script_mosaic_snapshot(track, 128 * 1024).unwrap();
+    let edit = MosaicEdit::Zone {
+        index: 1,
+        changes: Some(change),
+    };
+    edit.stage_script(&mut script).unwrap();
+    let staged = ndms_instruments::mosaic_zone_layout(&script).unwrap();
+    session
+        .edit_mosaic_zone(session.stamp(), track, 1, Some(&change))
+        .unwrap();
+    assert_eq!(roots(&session), [(0, 60), (0, 72)]);
+    assert_eq!(staged, session.mosaic_zone_layout(track).unwrap());
+    session
+        .edit_mosaic_zone(session.stamp(), track, 0, None)
+        .unwrap();
+    assert_eq!(roots(&session), [(0, 72)]);
+    let instrument = &session.document().manifest()["tracks"][0]["instrument"];
+    let state = session
+        .document()
+        .resolve_bundle_file(instrument["state"].as_str().unwrap())
+        .unwrap();
+    let state = std::fs::read(state).unwrap();
+    let text = ndms_instruments::mosaic_program_text(Some(&state)).unwrap();
+    assert!(text.contains("sparkle x=1"), "{text}");
+}
