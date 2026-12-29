@@ -6,7 +6,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ndms_project::windows_files::{file_identity, lock_directory, move_file, open_dependency};
+use ndms_project::windows_files::{
+    file_identity, lock_publish_directory, move_file, open_dependency,
+};
 
 use super::{FileType, invalid, temporary_name};
 
@@ -21,7 +23,7 @@ pub(in super::super) struct Directory {
 
 impl Directory {
     pub(in super::super) fn open(path: &Path) -> io::Result<Self> {
-        let handles = lock_directory(path, false)?;
+        let handles = lock_publish_directory(path, false)?;
         // The drive itself is not a Mosaic library.
         if !(2..=65).contains(&handles.len()) {
             return Err(invalid());

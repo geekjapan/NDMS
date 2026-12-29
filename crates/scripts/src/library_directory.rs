@@ -28,7 +28,7 @@ impl LibraryDirectory {
         let handle = open_directory(path, create)?;
         #[cfg(windows)]
         let (handle, ancestors) = {
-            let mut handles = ndms_project::windows_files::lock_directory(path, create)?;
+            let mut handles = ndms_project::windows_files::lock_publish_directory(path, create)?;
             (handles.pop().expect("checked drive handle"), handles)
         };
         #[cfg(not(any(unix, windows)))]

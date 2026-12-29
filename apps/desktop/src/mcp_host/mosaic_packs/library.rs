@@ -289,6 +289,22 @@ struct Pack {
     root: Directory,
 }
 
+/// Whether Windows can store a folder under this name. A pack name such as "Vol. 1." cannot, and
+/// its ID names the folder instead.
+fn windows_folder_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or_default().trim_end();
+    let device = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|device| base.eq_ignore_ascii_case(device))
+        || base.len() == 4
+            && base.is_char_boundary(3)
+            && ["com", "lpt"]
+                .iter()
+                .any(|port| base[..3].eq_ignore_ascii_case(port))
+            && base.as_bytes()[3].is_ascii_digit();
+    !device && !name.ends_with(['.', ' ']) && !name.contains(['<', '>', ':', '"', '|', '?', '*'])
+}
+
 fn installed(samples: &Directory, budget: &mut usize) -> io::Result<Vec<Pack>> {
     let mut packs = Vec::new();
     let mut seen = BTreeSet::new();
@@ -356,7 +372,10 @@ fn installed(samples: &Directory, budget: &mut usize) -> io::Result<Vec<Pack>> {
             return Err(invalid());
         }
         let root = samples.child(&item.directory)?;
-        let folder = if valid_mosaic_label(&item.name) && folders.insert(item.name.to_lowercase()) {
+        let folder = if valid_mosaic_label(&item.name)
+            && (!cfg!(windows) || windows_folder_name(&item.name))
+            && folders.insert(item.name.to_lowercase())
+        {
             item.name
         } else if folders.insert(id.to_lowercase()) {
             id.clone()
@@ -583,6 +602,26 @@ mod tests {
         }
         .write_wav_with_channels(path, 1)
         .unwrap();
+    }
+
+    #[test]
+    fn names_that_windows_cannot_store_do_not_name_a_folder() {
+        for name in [
+            "Keys",
+            "Vol. 1",
+            "Console",
+            "Comet",
+            "COM",
+            "冬の弦",
+            "Lpté",
+        ] {
+            assert!(windows_folder_name(name), "{name}");
+        }
+        for name in [
+            "Who?", "Vol. 1.", "Pads ", "A|B", "\"Q\"", "con", "Aux.v2", "COM1", "lpt9.x",
+        ] {
+            assert!(!windows_folder_name(name), "{name}");
+        }
     }
 
     #[test]
