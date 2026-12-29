@@ -1555,13 +1555,6 @@ impl<'a> Candidate<'a> {
                         "audio take clips cannot change tracks",
                     ));
                 }
-                if start != clip["startBeat"].as_f64().unwrap_or(0.)
-                    && !clip["retainedTiming"].is_null()
-                {
-                    return Err(SessionError::InvalidEdit(
-                        "audio clips with retained timing cannot change beat",
-                    ));
-                }
             }
         }
         Ok(())
@@ -1577,10 +1570,10 @@ impl<'a> Candidate<'a> {
         let destination = self.track_index(track)?;
         self.validate_placement(source, destination, start)?;
         if source.track == destination {
-            set_number(self.clip_mut(source)?, "startBeat", start, 0.)?;
+            place(self.clip_mut(source)?, start)?;
         } else {
             let (mut clip, identity) = self.remove_clip(source)?;
-            set_number(&mut clip, "startBeat", start, 0.)?;
+            place(&mut clip, start)?;
             list(&mut self.tracks_mut()?[destination], source.kind.field())?.push(clip);
             self.ids.0[destination]
                 .clips_mut(source.kind)
@@ -1608,7 +1601,7 @@ impl<'a> Candidate<'a> {
         } else {
             object(&mut clip, "clip")?.remove("clipSourceId");
         }
-        set_number(&mut clip, "startBeat", start, 0.)?;
+        place(&mut clip, start)?;
         self.insert_clip(destination, source.kind, clip)
     }
 
@@ -2457,6 +2450,15 @@ pub(crate) fn list<'a>(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or(SessionError::MalformedField(field))
+}
+
+/// Put a clip on a beat. An audio clip that keeps its own timing keeps it only on the beat that the
+/// timing belongs to (placeAudioClip, ClipArrangementOps.cpp:33).
+pub(crate) fn place(clip: &mut Value, start: f64) -> Result<(), SessionError> {
+    if clip["startBeat"].as_f64().unwrap_or(0.) != start {
+        object(clip, "clip")?.remove("retainedTiming");
+    }
+    set_number(clip, "startBeat", start, 0.)
 }
 
 pub(crate) fn set_number(

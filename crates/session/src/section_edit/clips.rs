@@ -667,22 +667,27 @@ impl AudioPlacement {
         self.span.end
     }
 
+    /// None when a clip on its own timing holds no whole frame between the two beats.
     pub(crate) fn remainder(
         &self,
         original: &Value,
         tempo: &TempoMap,
         from: f64,
         to: f64,
-    ) -> Result<Value, SessionError> {
-        if self.retained {
-            return Err(SessionError::InvalidEdit(
-                "consolidation cannot trim retained audio timing",
-            ));
-        }
+    ) -> Result<Option<Value>, SessionError> {
         let mut piece = original.clone();
-        slice_audio(&mut piece, self, tempo, from, to, AudioSlice::Section)?;
+        // What is left of a clip on its own timing stays on it, as an overwrite leaves it
+        // (audioOverwriteRange, ClipHelpers.h:311).
+        let mode = if self.retained {
+            AudioSlice::Overwrite
+        } else {
+            AudioSlice::Section
+        };
+        if !slice_audio(&mut piece, self, tempo, from, to, mode)? {
+            return Ok(None);
+        }
         set_number(&mut piece, "startBeat", from, 0.)?;
-        Ok(piece)
+        Ok(Some(piece))
     }
 }
 

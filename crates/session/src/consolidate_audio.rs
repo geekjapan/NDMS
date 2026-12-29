@@ -143,13 +143,20 @@ impl AudioConsolidation {
                 continue;
             };
             validate_source(row)?;
-            let has_left = placement.start() < self.start - EDGE;
-            if has_left {
-                clips.push(placement.remainder(row, &self.tempo, placement.start(), self.start)?);
+            let left = if placement.start() < self.start - EDGE {
+                placement.remainder(row, &self.tempo, placement.start(), self.start)?
+            } else {
+                None
+            };
+            let has_left = left.is_some();
+            if let Some(left) = left {
+                clips.push(left);
                 identities.push(id.clone());
             }
-            if placement.end() > self.end + EDGE {
-                let right = placement.remainder(row, &self.tempo, self.end, placement.end())?;
+            if placement.end() > self.end + EDGE
+                && let Some(right) =
+                    placement.remainder(row, &self.tempo, self.end, placement.end())?
+            {
                 identities.push(if has_left {
                     ClipIdentity::from_clip(&right)
                 } else {
