@@ -49,7 +49,7 @@ pub(super) fn summary(ui: &mut Ui, layout: &MosaicLayout, zone: MosaicZoneLayout
         format!("{root} · {layer}")
     };
     ui.add(
-        egui::Label::new(egui::RichText::new(&chip).color(theme::color(theme::AMBER))).truncate(),
+        egui::Label::new(egui::RichText::new(&chip).color(theme::role("AccentBright"))).truncate(),
     )
     .on_hover_text(chip);
     let [lo, hi] = zone.keys;

@@ -749,7 +749,7 @@ fn mosaic_waveform_edits_four_markers_with_undo_and_persistence() {
                 _ => None,
             }) {
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                    Shape::LineSegment { points, stroke } if stroke.color == theme::color(theme::MUTED)
+                    Shape::LineSegment { points, stroke } if stroke.color == theme::role("VizInk") // SamplerViews.cs:541
                         && rect.contains(points[0]) && points[0].y != points[1].y)));
                 let tree = output.platform_output.accesskit_update.unwrap();
                 for name in ["Sample start", "Sample end", "Loop start", "Loop end"] {
@@ -888,7 +888,7 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
         }) {
             assert_eq!(node.numeric_value(), Some(frames as f64));
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                Shape::LineSegment { points, stroke } if stroke.color == theme::color(theme::MUTED)
+                Shape::LineSegment { points, stroke } if stroke.color == theme::role("VizInk") // SamplerViews.cs:541
                     && (points[0].y - points[1].y).abs() > 45.0)));
             break *field;
         }
