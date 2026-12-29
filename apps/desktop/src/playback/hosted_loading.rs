@@ -1731,7 +1731,9 @@ pub(super) mod tests {
         };
         wait(&mut app, &|app| {
             let session = &app.workspace.as_ref().unwrap().session;
-            app.playback.playing && app.playback.device_meters(session).is_some()
+            app.playback.playing
+                && app.playback.beat > 0.0
+                && app.playback.device_meters(session).is_some()
         });
         let strata = |id| EffectTarget {
             stamp: checked,
