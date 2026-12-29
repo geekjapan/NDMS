@@ -150,12 +150,14 @@ fn mapping_again_keeps_the_original_curved_audio_clock() {
         {"beat":0.0,"value":120.0,"curve":0.5}, {"beat":3.0,"value":160.0,"curve":0.0}
     ]}]});
     let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
-    let original = session.playback_tempo().unwrap();
+    let mut original = session.playback_tempo().unwrap();
+    original.prepare_playback();
     let stamp = session.apply(session.stamp(), &[map_to(0.8)]).unwrap();
     let first = &session.document().manifest()["tracks"][0]["audioClips"][1]["retainedTiming"];
     assert_eq!(first["tempoPoints"][0]["curve"], 0.5);
-    assert_eq!(first["startSeconds"], original.seconds_at(2.0));
-    assert_eq!(first["endSeconds"], original.seconds_at(3.0));
+    // Nota reads the interpolated table its clips play on, not the exact curve.
+    assert_eq!(first["startSeconds"], original.playback_sample_at(2.0, 1.0));
+    assert_eq!(first["endSeconds"], original.playback_sample_at(3.0, 1.0));
     let first = first.clone();
     session.apply(stamp, &[map_to(0.7)]).unwrap();
     assert_eq!(

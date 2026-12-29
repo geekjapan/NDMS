@@ -6,6 +6,7 @@ use ndms_transport::{MeterMap, TempoMap, TempoMapping, TempoPoint, TimeError};
 use serde_json::{Value, json};
 
 use super::{automation_owner_mut, insert_lane};
+use crate::audio_clock::{beat_at_seconds, seconds_at};
 use crate::edit::{Candidate, list, validate_number, validate_position};
 use crate::{SessionError, SessionMedia};
 
@@ -21,12 +22,12 @@ pub(crate) fn apply(
     }
     let meter = MeterMap::from_manifest(&edit.manifest)?;
     let next_bar = meter.beat_at_bar(meter.bar_at_beat(beat).saturating_add(1));
-    let original = TempoMap::from_manifest(&edit.manifest)?;
+    let mut original = TempoMap::from_manifest(&edit.manifest)?;
     let mapping = TempoMapping::new(&edit.manifest, beat, next_bar)?;
     let Some((_, candidate)) = mapping.preview(seconds, sample_rate) else {
         return Err(TimeError::Tempo.into());
     };
-    let Some(candidate) = candidate else {
+    let Some(mut candidate) = candidate else {
         return Ok(());
     };
     validate_audio(&edit.manifest)?;
@@ -36,6 +37,8 @@ pub(crate) fn apply(
     } else {
         json!([])
     };
+    original.prepare_playback();
+    candidate.map.prepare_playback();
     let mut media = SessionMedia::new(&edit.document, original.clone());
     for track in edit
         .manifest
@@ -62,7 +65,7 @@ pub(crate) fn apply(
             let before = take["originBeat"]
                 .as_f64()
                 .ok_or(SessionError::MalformedField("originBeat"))?;
-            let after = candidate.map.beat_at_seconds(original.seconds_at(before));
+            let after = beat_at_seconds(&candidate.map, seconds_at(&original, before));
             validate_number(after, -1e8, 1e8, "invalid take position for tempo mapping")?;
             take["originBeat"] = json!(after);
         }

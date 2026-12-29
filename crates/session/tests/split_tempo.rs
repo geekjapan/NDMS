@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Expected edits were measured from Nota's own engine at ea4778c2.
+
+use std::path::Path;
+
+use ndms_engine::Renderer;
+use ndms_media::Audio;
+use ndms_project::ProjectDocument;
+use ndms_session::{ClipKind, Command, ProjectSession};
+use serde_json::{Value, json};
+
+const RATE: u32 = 48_000;
+
+fn ramp() -> Value {
+    json!([{"beat":0.,"value":90.,"curve":0.}, {"beat":1.,"value":90.,"curve":-0.4_f32},
+        {"beat":5.,"value":163.,"curve":0.}])
+}
+
+fn jumps() -> Value {
+    json!([{"beat":0.,"value":150.}, {"beat":2.,"value":150.}, {"beat":2.,"value":75.},
+        {"beat":4.,"value":131.7_f32,"curve":0.5}, {"beat":6.,"value":60.}])
+}
+
+fn with(mut base: Value, extra: Value) -> Value {
+    base.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    base
+}
+
+fn plain() -> Value {
+    json!({"startBeat":0.1875})
+}
+
+fn warped() -> Value {
+    json!({"startBeat":0.25, "warpEnabled":1, "warpMode":5, "warpBeats":6.,
+        "warpMarkers":[{"beat":0.,"src":0.}, {"beat":1.8,"src":40_000.}, {"beat":6.,"src":96_000.}]})
+}
+
+fn shaped() -> Value {
+    json!({"adsr":{"attack":0.3,"decay":0.2,"sustain":0.75,"release":0.4,
+            "attackCurve":0.1,"decayCurve":0.2,"releaseCurve":-0.3},
+        "volumeEnvelope":[{"beat":0.,"value":0.8}, {"beat":2.,"value":0.4,"curve":0.3},
+            {"beat":5.,"value":1.}]})
+}
+
+/// The clip followed `ramp`, then the song's tempo grid was mapped again.
+fn retained(start: f64, seconds: [f64; 2]) -> Value {
+    json!({"retainedTiming":{"originalStartBeat":start, "flatBpm":120.,
+        "startSeconds":seconds[0], "endSeconds":seconds[1], "tempoPoints":ramp()}})
+}
+
+fn remapped() -> Value {
+    let (first, second) = (111.425_796_508_789_06, 102.363_540_649_414_06);
+    json!([{"beat":0.,"value":90.}, {"beat":1.,"value":90.}, {"beat":1.,"value":first},
+        {"beat":3.,"value":first}, {"beat":3.,"value":second}, {"beat":5.,"value":second},
+        {"beat":5.,"value":163.}])
+}
+
+/// Two seconds of deterministic noise on a project at 120 BPM.
+fn project(clip: Value, lane: &Value) -> (tempfile::TempDir, ProjectSession) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let path = dir.join("source.wav");
+    let mut seed = 7_u32;
+    let frames = (0..2 * RATE)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            [(seed >> 16) as f32 / 131_072. - 0.25; 2]
+        })
+        .collect();
+    Audio {
+        sample_rate: RATE,
+        frames,
+    }
+    .write_wav(&path)
+    .unwrap();
+    let document = ProjectDocument::new()
+        .with_sample_file(&dir, &path)
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["transport"]["bpm"] = json!(120.);
+    if !lane.is_null() {
+        manifest["master"]["automation"] = json!([{"target":6,"points":lane}]);
+    }
+    let clip = with(json!({"sample":path,"active":true}), clip);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[clip]}]);
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    (root, session)
+}
+
+/// Cut from the last beat to the first, as a range split does.
+fn split(session: &mut ProjectSession, beats: &[f64], fade_at_cut: bool) {
+    let clip = session
+        .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+        .unwrap();
+    let commands: Vec<_> = beats
+        .iter()
+        .rev()
+        .map(|&beat| Command::SplitAudioClipAtBeat {
+            clip,
+            beat,
+            fade_at_cut,
+        })
+        .collect();
+    session.apply(session.stamp(), &commands).unwrap();
+}
+
+/// In song order, whichever cut came first.
+fn clips(session: &ProjectSession) -> Vec<Value> {
+    let mut clips = session.document().manifest()["tracks"][0]["audioClips"]
+        .as_array()
+        .unwrap()
+        .clone();
+    clips.sort_by(|a, b| {
+        let start = |clip: &Value| clip["startBeat"].as_f64().unwrap();
+        start(a).total_cmp(&start(b))
+    });
+    clips
+}
+
+fn near(actual: &Value, expected: f64) {
+    let actual = actual.as_f64().unwrap_or(0.);
+    assert!(
+        (actual - expected).abs() < 1e-9,
+        "expected {expected}, got {actual}"
+    );
+}
+
+fn fades(clip: &Value, attack: f64, release: f64) {
+    near(&clip["adsr"]["attack"], attack);
+    near(&clip["adsr"]["release"], release);
+}
+
+fn render(document: &ProjectDocument) -> Vec<[f32; 2]> {
+    Renderer::prepare(document, RATE)
+        .unwrap()
+        .render(4 * RATE as usize, 512)
+        .unwrap()
+        .frames
+}
+
+fn loudest_difference(a: &[[f32; 2]], b: &[[f32; 2]]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+        .fold(0., f32::max)
+}
+
+/// Undo, redo and a saved copy all give back the same clips and samples.
+fn assert_reproducible(
+    session: &mut ProjectSession,
+    root: &Path,
+    before: &Value,
+    uncut: &[[f32; 2]],
+) {
+    let edited = session.document().manifest().clone();
+    let audio = render(session.document());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), before);
+    assert_eq!(render(session.document()), uncut);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    assert_eq!(render(session.document()), audio);
+    let saved = root.join("split.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    let rows = |manifest: &Value| {
+        let clips = manifest["tracks"][0]["audioClips"].as_array().unwrap();
+        clips.clone()
+    };
+    for (saved, clip) in rows(reopened.manifest()).iter().zip(rows(&edited)) {
+        for (key, value) in clip.as_object().unwrap() {
+            if key != "sample" {
+                assert_eq!(&saved[key], value, "{key}");
+            }
+        }
+    }
+    assert_eq!(render(&reopened), audio);
+}
+
+#[test]
+fn warped_cuts_fade_at_the_project_tempo_wherever_the_lane_is() {
+    let flat = json!([{"beat":0.,"value":90.}]);
+    for (lane, from, to) in [
+        (ramp(), 1.5, 2.5),
+        (flat, 1.5, 2.5),
+        (jumps(), 2., 4.),
+        (Value::Null, 1.7123, 2.5),
+    ] {
+        for reversed in [false, true] {
+            let clip = with(warped(), json!({"reversed":reversed}));
+            let (_root, mut session) = project(clip, &lane);
+            split(&mut session, &[from, to], true);
+            let [left, middle, right] = &clips(&session)[..] else {
+                panic!("expected three clips");
+            };
+            // 4 ms at 120 BPM.
+            fades(left, 0., 0.008);
+            fades(middle, 0.008, 0.008);
+            fades(right, 0.008, 0.);
+            near(&middle["startBeat"], from);
+            near(&right["startBeat"], to);
+            // A reversed clip plays its six warped beats from the end.
+            let (head, tail, played) = if reversed {
+                ("warpPlayEnd", "warpPlayStart", [6.25 - from, 6.25 - to])
+            } else {
+                ("warpPlayStart", "warpPlayEnd", [from - 0.25, to - 0.25])
+            };
+            near(&left[tail], played[0]);
+            near(&middle[head], played[0]);
+            near(&middle[tail], played[1]);
+            near(&right[head], played[1]);
+        }
+    }
+}
+
+#[test]
+fn a_cut_beside_an_edge_leaves_half_the_piece_unfaded() {
+    for (from, left, right) in [(0.255, 0.0025, 0.008), (6.245, 0.008, 0.0025)] {
+        let (_root, mut session) = project(warped(), &ramp());
+        split(&mut session, &[from], true);
+        fades(&clips(&session)[0], 0., left);
+        fades(&clips(&session)[1], right, 0.);
+    }
+    // The clip's own attack, decay and release come first where the piece is shorter than them.
+    for (from, left, right) in [
+        (0.7, [0.3, 0.2, 0.], [0.008, 0., 0.4]),
+        (6.24, [0.3, 0.2, 0.008], [0., 0., 0.4]),
+    ] {
+        let (_root, mut session) = project(with(warped(), shaped()), &ramp());
+        split(&mut session, &[from], true);
+        for (clip, expected) in clips(&session).iter().zip([left, right]) {
+            for (stage, beats) in ["attack", "decay", "release"].iter().zip(expected) {
+                near(&clip["adsr"][stage], beats);
+            }
+        }
+    }
+}
+
+#[test]
+fn both_halves_of_a_loop_keep_the_whole_clips_adsr() {
+    let looped = json!({"loop":{"begin":0.25,"end":1.75,"offset":0.5,"duration":5.}});
+    for lane in [ramp(), Value::Null] {
+        let (_root, mut session) = project(with(with(warped(), shaped()), looped.clone()), &lane);
+        let adsr = clips(&session)[0]["adsr"].clone();
+        split(&mut session, &[1.5, 2.5], true);
+        assert_eq!(clips(&session).len(), 3);
+        for clip in clips(&session) {
+            assert_eq!(clip["adsr"], adsr);
+        }
+    }
+}
+
+#[test]
+fn unwarped_cuts_drop_the_partial_source_frame() {
+    let lane90 = json!([{"beat":0.,"value":90.}]);
+    for (lane, beat, frame) in [(ramp(), 1.7, 48_141), (lane90, 1.7123, 48_793)] {
+        for extra in [json!({}), shaped()] {
+            let (_root, mut session) = project(with(plain(), extra), &lane);
+            split(&mut session, &[beat], true);
+            let [left, right] = &clips(&session)[..] else {
+                panic!("expected two clips");
+            };
+            assert_eq!(left["lengthFrames"], frame);
+            near(&right["sourceOffsetFrames"], f64::from(frame));
+            assert_eq!(right["lengthFrames"], 96_000 - frame);
+            // Less than one source frame before the requested beat.
+            let start = right["startBeat"].as_f64().unwrap();
+            assert!((0. ..5e-5).contains(&(beat - start)), "{start}");
+        }
+    }
+    for extra in [json!({}), shaped()] {
+        let (_root, mut session) = project(with(plain(), extra), &ramp());
+        split(&mut session, &[1.3, 2.7], true);
+        let [left, middle, right] = &clips(&session)[..] else {
+            panic!("expected three clips");
+        };
+        assert_eq!(left["lengthFrames"], 35_557);
+        near(&middle["sourceOffsetFrames"], 35_557.);
+        assert_eq!(middle["lengthFrames"], 78_400 - 35_557);
+        near(&right["sourceOffsetFrames"], 78_400.);
+        assert_eq!(right["lengthFrames"], 17_600);
+    }
+}
+
+#[test]
+fn a_held_tempo_decides_where_the_cut_falls() {
+    for extra in [json!({}), shaped()] {
+        let (root, mut session) = project(with(plain(), extra), &ramp());
+        for bpm in [78., 77.] {
+            session
+                .apply_with_manual_tempo(session.stamp(), &[Command::SetTempo { bpm }])
+                .unwrap();
+        }
+        assert_eq!(session.manual_tempo_bpm(), Some(77.));
+        let before = session.document().manifest().clone();
+        let uncut = render(session.document());
+        split(&mut session, &[1.7], true);
+        let [left, right] = &clips(&session)[..] else {
+            panic!("expected two clips");
+        };
+        assert_eq!(left["lengthFrames"], 56_571);
+        near(&right["sourceOffsetFrames"], 56_571.);
+        near(&right["adsr"]["attack"], 0.004 * 77. / 60.);
+        assert_reproducible(&mut session, root.path(), &before, &uncut);
+    }
+}
+
+#[test]
+fn retained_clips_are_cut_on_the_clock_they_were_recorded_with() {
+    let clip = with(warped(), retained(0.25, [1. / 6., 3.376_031_700_982_149_4]));
+    let (_root, mut session) = project(clip, &remapped());
+    split(&mut session, &[1.5], true);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    near(&left["warpPlayEnd"], 1.156_379_600_644);
+    near(&left["retainedTiming"]["endSeconds"], 0.935_904_140_752);
+    fades(left, 0., 0.008);
+    near(&right["startBeat"], 1.5);
+    near(&right["warpPlayStart"], 1.156_379_600_644);
+    near(
+        &right["retainedTiming"]["originalStartBeat"],
+        1.406_379_600_644,
+    );
+    fades(right, 0.008, 0.);
+
+    // The last 160 frames are shorter than two fades, measured in the clip's own beats.
+    let (_root, mut session) =
+        project(with(plain(), retained(0.1875, [0.125, 2.125])), &remapped());
+    split(&mut session, &[3.645], true);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    assert_eq!(left["lengthFrames"], 95_840);
+    near(
+        &right["retainedTiming"]["originalStartBeat"],
+        3.320_725_634_494,
+    );
+    near(&right["adsr"]["attack"], 0.002_954_223_172_9);
+}
+
+#[test]
+fn unfaded_cuts_play_like_the_uncut_clip_and_survive_undo_and_saving() {
+    let held = retained(0.25, [1. / 6., 3.376_031_700_982_149_4]);
+    let cases = [
+        (warped(), ramp(), 1.5, 2.5),
+        (warped(), jumps(), 2., 4.),
+        (
+            with(warped(), json!({"pitchSemitones":3.})),
+            ramp(),
+            1.3,
+            2.7,
+        ),
+        (with(warped(), held), remapped(), 1.5, 2.5),
+        (plain(), ramp(), 1.3, 2.7),
+        (plain(), jumps(), 1.3, 2.3),
+    ];
+    for (clip, lane, from, to) in cases {
+        for reversed in [false, true] {
+            let clip = with(clip.clone(), json!({"reversed":reversed}));
+            let (root, mut session) = project(clip, &lane);
+            let before = session.document().manifest().clone();
+            let uncut = render(session.document());
+            split(&mut session, &[from, to], false);
+            assert_eq!(clips(&session).len(), 3);
+            let difference = loudest_difference(&render(session.document()), &uncut);
+            // Warped halves match exactly; unwarped ones measured 1.8e-5 apart at most.
+            assert!(difference < 5e-5, "{lane} {reversed}: {difference}");
+            if reversed {
+                assert_reproducible(&mut session, root.path(), &before, &uncut);
+            }
+        }
+    }
+}

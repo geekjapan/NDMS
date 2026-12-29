@@ -3,6 +3,7 @@
 pub mod articulation;
 mod assets;
 mod audio_analysis;
+mod audio_clock;
 pub use audio_analysis::{AudioAnalysisEdit, AudioAnalysisReceipt, AudioClipAnalysis};
 mod clip_edit;
 mod clipboard;
