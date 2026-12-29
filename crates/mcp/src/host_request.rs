@@ -1028,45 +1028,30 @@ fn export_action(name: &str, args: &Value) -> Result<ExportRequest, String> {
     };
     let suggested_name = args[display_field].as_str().filter(|name| export_name(name))
         .ok_or("Suggest one file or folder name without a path. The project owner selects the destination.")?;
-    let format = match args["format"]
-        .as_str()
-        .unwrap_or("wav")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "wav" => ExportFormat::Wav,
+    let text = |field: &str| {
+        args[field]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    // An unknown name or number falls back as in the original (ExportTools.cs:23-57). The owner
+    // reviews the outcome before anything is written.
+    let format = match text("format").as_str() {
         "flac" => ExportFormat::Flac,
         "mp3" => ExportFormat::Mp3,
-        _ => return Err("Export format must be wav, flac or mp3".into()),
+        _ => ExportFormat::Wav,
     };
-    let depth = match args["bitDepth"]
-        .as_str()
-        .unwrap_or("float32")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let depth = match text("bitDepth").as_str() {
         "pcm16" | "16" => ExportDepth::Pcm16,
         "pcm24" | "24" => ExportDepth::Pcm24,
-        "float32" if format == ExportFormat::Flac => ExportDepth::Pcm24,
-        "float32" => ExportDepth::Float32,
-        _ => return Err("Export depth must be pcm16, pcm24 or float32".into()),
+        _ if format == ExportFormat::Flac => ExportDepth::Pcm24,
+        _ => ExportDepth::Float32,
     };
-    let (start_beat, total_beats) = (
-        args["startBeat"].as_f64().unwrap_or(0.),
-        args["totalBeats"].as_f64().unwrap_or(0.),
-    );
-    if !(0.0..=1e6).contains(&start_beat) || !(0.25..=4096.0).contains(&total_beats) {
-        return Err(
-            "Export needs startBeat from 0 to 1000000 and totalBeats from 0.25 to 4096".into(),
-        );
-    }
-    let bitrate_kbps = if args["bitrateKbps"].is_null() {
-        320
-    } else {
-        match args["bitrateKbps"].as_u64() {
-            Some(rate @ (128 | 192 | 256 | 320)) => rate as u16,
-            _ => return Err("Export bitrate must be 128, 192, 256 or 320".into()),
-        }
+    let start_beat = args["startBeat"].as_f64().unwrap_or(0.).max(0.);
+    let total_beats = args["totalBeats"].as_f64().unwrap_or(0.).max(0.25);
+    let bitrate_kbps = match args["bitrateKbps"].as_u64() {
+        Some(rate @ (128 | 192 | 256)) => rate as u16,
+        _ => 320,
     };
     Ok(ExportRequest {
         kind,

@@ -594,12 +594,7 @@ mod tests {
                 }
             }
         }
-        for args in [
-            "{path:'../x',totalBeats:1}",
-            "{path:'a',totalBeats:4097}",
-            "{path:'a',totalBeats:NaN}",
-            "{path:'a',totalBeats:1,bitrateKbps:129}",
-        ] {
+        for args in ["{path:'../x',totalBeats:1}", "{path:'a',totalBeats:NaN}"] {
             assert!(
                 run(
                     &["export_master"],

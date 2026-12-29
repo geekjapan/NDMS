@@ -2736,8 +2736,8 @@ fn midi_and_instrument_rack_edits_use_their_own_canonical_addresses() {
 fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() {
     use ndms_mcp::{
         DownloadCatalog, DownloadEntry, DownloadOperation, DownloadResult, DownloadSource,
-        DownloadStatus, ExportKind, HostAction, HostOutcome, HostRequestError, SessionAction,
-        SessionActionKind,
+        DownloadStatus, ExportDepth, ExportFormat, ExportKind, HostAction, HostOutcome,
+        HostRequestError, SessionAction, SessionActionKind,
     };
 
     let mut session = ProjectSession::new(ProjectDocument::new());
@@ -2789,6 +2789,12 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
     server.set_download_requests_enabled(true);
     let client = Client(server.local_addr());
     let mut actions = Vec::new();
+    let mut expected_exports = [
+        (4.0, ExportFormat::Wav, ExportDepth::Float32),
+        (6000.0, ExportFormat::Wav, ExportDepth::Float32),
+        (0.25, ExportFormat::Flac, ExportDepth::Pcm24),
+    ]
+    .into_iter();
     thread::scope(|scope| {
         let request = scope.spawn(|| {
             let launch = json!({"trackId":track,"scene":0});
@@ -2816,14 +2822,17 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
                     client.tool("export_master", json!({"path":path,"totalBeats":4}), None);
                 assert_eq!(invalid["result"]["isError"], true);
             }
-            assert_eq!(
-                result(&client.tool(
-                    "export_master",
-                    json!({"path":"Mix.wav","totalBeats":4}),
-                    None
-                )),
-                "synthetic-mix"
-            );
+            for args in [
+                json!({"path":"Mix.wav","totalBeats":4}),
+                json!({"path":"Mix.wav","totalBeats":6000,"startBeat":-1,"format":"aiff",
+                       "bitDepth":"pcm32","bitrateKbps":999}),
+                json!({"path":"Mix.wav","totalBeats":0,"format":"FLAC","bitDepth":"other"}),
+            ] {
+                assert_eq!(
+                    result(&client.tool("export_master", args, None)),
+                    "synthetic-mix"
+                );
+            }
             let denied = client.tool(
                 "export_stems",
                 json!({"folder":"Stems","totalBeats":4}),
@@ -2885,6 +2894,12 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
                         }
                         HostAction::Export(export) if export.kind == ExportKind::Master => {
                             assert_eq!(export.suggested_name, "Mix.wav");
+                            // ExportTools.cs:23-57: unknown values fall back to the defaults.
+                            let (total_beats, format, depth) = expected_exports.next().unwrap();
+                            assert_eq!(export.start_beat, 0.0);
+                            assert_eq!(export.total_beats, total_beats);
+                            assert_eq!((export.format, export.depth), (format, depth));
+                            assert_eq!(export.bitrate_kbps, 320);
                             Ok(HostOutcome::ExportedMaster {
                                 receipt: "synthetic-mix".into(),
                             })
@@ -2909,7 +2924,7 @@ fn approved_host_requests_are_typed_and_never_dispatch_untrusted_destinations() 
         }
         request.join().unwrap();
     });
-    assert_eq!(actions.len(), 5);
+    assert_eq!(actions.len(), 7);
 }
 
 #[test]

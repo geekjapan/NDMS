@@ -9,6 +9,7 @@ use ndms_mcp::{
     ExportDepth, ExportFormat as RequestedFormat, ExportKind, ExportRequest, HostAction,
     HostOutcome, HostRequest, HostRequestError, McpServer, SessionActionKind,
 };
+use ndms_project::ProjectDocument;
 use ndms_session::ProjectSession;
 
 use crate::{Desktop, ExportDraft, files::ExportMode, playback::Playback};
@@ -410,6 +411,11 @@ impl Grants {
     }
 }
 
+fn has_stems(document: &ProjectDocument) -> bool {
+    let tracks = document.manifest()["tracks"].as_array();
+    tracks.is_some_and(|tracks| tracks.iter().any(|track| track["type"] != 2))
+}
+
 fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
     let format = match (spec.format, spec.depth) {
         (RequestedFormat::Wav, ExportDepth::Float32) => ExportFormat::WavF32,
@@ -780,6 +786,12 @@ impl Desktop {
                 }
             }
             HostAction::PluginEditor(_) => self.mcp.host.plugins.submit(request, stamp),
+            // Nothing to write, so nothing to approve (AudioExporter.cs:89-123).
+            HostAction::Export(spec)
+                if spec.kind == ExportKind::Stems && !has_stems(workspace.session.document()) =>
+            {
+                request.finish(Ok(HostOutcome::ExportedStems { count: 0 }), stamp);
+            }
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
             }
