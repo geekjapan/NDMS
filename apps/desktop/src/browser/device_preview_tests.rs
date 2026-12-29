@@ -553,3 +553,179 @@ fn same_name_factory_rows_show_the_device_that_produced_the_preview() {
     let session = &desktop.workspace.as_ref().unwrap().session;
     assert!(!session.can_undo() && session.track_id(0).is_none());
 }
+
+fn editable_target(ctx: &Context, tab: Tab) -> Desktop {
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.browser_visible = true;
+    app.show_inspector = false;
+    app.browser.tab = tab;
+    app.workspace = Some(Workspace::new(ProjectDocument::new(), ctx, false));
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Instrument,
+                name: "Target".into(),
+            }],
+        )
+        .unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetVolume { track, value: 0.25 }],
+        )
+        .unwrap();
+    session.undo(session.stamp()).unwrap();
+    session.mark_saved();
+    app.workspace.as_mut().unwrap().refresh();
+    app.dispatch(Action::SelectTrack(track), ctx);
+    app.playback.beat = 7.5;
+    app
+}
+
+fn row_click(ctx: &Context, app: &mut Desktop, pos: Pos2, alt: bool) {
+    desktop_draw(ctx, app, pointer(pos, egui::PointerButton::Primary, true));
+    desktop_draw(
+        ctx,
+        app,
+        vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers {
+                alt,
+                ..Default::default()
+            },
+        }],
+    );
+}
+
+fn press_key(ctx: &Context, app: &mut Desktop, key: egui::Key) {
+    for pressed in [true, false] {
+        desktop_draw(
+            ctx,
+            app,
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+}
+
+fn assert_stopped(ctx: &Context, app: &mut Desktop) {
+    let workspace = app.workspace.as_mut().unwrap();
+    let track = workspace.selected_track();
+    assert!(
+        !app.browser
+            .pump_with_audition(ctx, &mut workspace.session, track, 0.0, |_, _| {
+                panic!("unexpected preview")
+            })
+            .unwrap()
+    );
+    assert!(!app.playback.playing);
+    assert_eq!(app.playback.beat, 7.5);
+}
+
+#[test]
+fn f1817_selecting_an_editable_row_keeps_the_song_clean_until_double_click() {
+    for (tab, query, label, array, field, kind) in [
+        (
+            Tab::AudioEffects,
+            "Master Til",
+            "EQ-8",
+            "devices",
+            "builtinKind",
+            0,
+        ),
+        (
+            Tab::AudioEffects,
+            "Master Til",
+            "Master Tilt",
+            "devices",
+            "builtinKind",
+            0,
+        ),
+        (Tab::MidiEffects, "Ar", "Arp", "midiEffects", "kind", 0),
+    ] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, tab);
+        app.browser.preferences.preset_preview.auto = true;
+        search_devices(&ctx, &mut app, query);
+        let output = desktop_draw(&ctx, &mut app, vec![]);
+        let pos = text_position(&output, label).unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        row_click(&ctx, &mut app, pos, false);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().session.stamp(),
+            stamp,
+            "{label}"
+        );
+        prepared_audio(&ctx, &mut app);
+        let workspace = app.workspace.as_ref().unwrap();
+        let session = &workspace.session;
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(workspace.selected_track(), Some(track));
+        assert!(!session.is_dirty() && session.can_undo() && session.can_redo());
+        row_click(&ctx, &mut app, pos, false);
+        assert_stopped(&ctx, &mut app);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1, "{label}");
+        let after = session.document().manifest().clone();
+        let added = &after["tracks"][0][array];
+        assert_eq!(added.as_array().unwrap().len(), 1);
+        assert_eq!(added[0][field], kind);
+        if label == "Master Tilt" {
+            assert_eq!(
+                ndms_session::preset::state(session, track, ndms_session::DeviceKind::Audio, 0).id,
+                "eq/Master Tilt"
+            );
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1817_space_after_pointer_selection_only_toggles_the_preview() {
+    for (tab, query, label) in [
+        (Tab::Instruments, "Auror", "Aurora"),
+        (Tab::AudioEffects, "Master Til", "Master Tilt"),
+        (Tab::MidiEffects, "Ar", "Arp"),
+        (Tab::Instruments, "Kompak", "Kompakt"),
+    ] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, tab);
+        let output = search_devices(&ctx, &mut app, query);
+        let pos = text_position(&output, label).unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        row_click(&ctx, &mut app, pos, false);
+        assert_stopped(&ctx, &mut app);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().session.stamp(),
+            stamp,
+            "{label}"
+        );
+        press_key(&ctx, &mut app, egui::Key::Space);
+        prepared_audio(&ctx, &mut app);
+        press_key(&ctx, &mut app, egui::Key::Space);
+        assert_stopped(&ctx, &mut app);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.is_dirty() && session.can_undo() && session.can_redo());
+    }
+}
