@@ -17,6 +17,9 @@ pub enum ControllerTarget {
     Mute(TrackId),
     Solo(TrackId),
     Cue(TrackId),
+    Arm(TrackId),
+    Select(TrackId),
+    Send(TrackId, u8),
     CueLevel,
     Master,
     Play,
@@ -54,6 +57,9 @@ impl ControllerTarget {
             Self::Loop => (17, None),
             Self::Rewind => (18, None),
             Self::Forward => (19, None),
+            Self::Arm(t) => (20, Some(t)),
+            Self::Select(t) => (21, Some(t)),
+            Self::Send(t, _) => (22, Some(t)),
         }
     }
 
@@ -65,6 +71,8 @@ impl ControllerTarget {
             5 => Self::Mute(track()?),
             6 => Self::Solo(track()?),
             15 => Self::Cue(track()?),
+            20 => Self::Arm(track()?),
+            21 => Self::Select(track()?),
             _ if index != -1 => return None,
             7 => Self::Master,
             8 => Self::Play,
@@ -79,15 +87,21 @@ impl ControllerTarget {
     }
 }
 
-fn address(target: &Value) -> Option<(i64, i64)> {
-    for field in ["param", "device", "sub"] {
+fn address(target: &Value) -> Option<(i64, i64, i64)> {
+    let kind = target["kind"].as_i64()?;
+    let param = target.get("param").map_or(Some(-1), Value::as_i64)?;
+    if !matches!((kind, param), (22, 0..=3) | (_, -1)) {
+        return None;
+    }
+    for field in ["device", "sub"] {
         if target.get(field).is_some_and(|v| v != -1) {
             return None;
         }
     }
     Some((
-        target["kind"].as_i64()?,
+        kind,
         target.get("track").map_or(Some(-1), Value::as_i64)?,
+        param,
     ))
 }
 
@@ -97,7 +111,13 @@ impl ProjectSession {
             return vec![];
         };
         let resolve = |v: &Value| {
-            let (kind, index) = address(v)?;
+            let (kind, index, param) = address(v)?;
+            if kind == 22 {
+                return Some(ControllerTarget::Send(
+                    self.track_id(usize::try_from(index).ok()?)?,
+                    u8::try_from(param).ok()?,
+                ));
+            }
             if index == -1 && file["global"] != true {
                 return None;
             }
@@ -143,6 +163,11 @@ pub(crate) fn edit(
     change: &ControllerOverride,
 ) -> Result<(), SessionError> {
     let (kind, track) = target.address();
+    let param = match target {
+        ControllerTarget::Send(_, bus @ 0..=3) => i64::from(bus),
+        ControllerTarget::Send(..) => return Err(SessionError::InvalidEdit("invalid send bus")),
+        _ => -1,
+    };
     let index = track
         .map(|id| candidate.track_index(id))
         .transpose()?
@@ -153,20 +178,20 @@ pub(crate) fn edit(
         .ok_or(SessionError::InvalidEdit(
             "cannot edit unreadable controller overrides",
         ))?;
-    let matches = |t: &Value| address(t) == Some((kind, index));
+    let matches = |t: &Value| address(t) == Some((kind, index, param));
     if file["global"] != true {
         // A project without its own copy does not activate stale track-free rows.
         for key in ["pin", "unbind"] {
             if let Some(rows) = file.get_mut(key).and_then(Value::as_array_mut) {
                 rows.retain(|r| {
                     let target = if key == "pin" { &r["target"] } else { r };
-                    !matches!(address(target), Some((7..=10 | 16..=19, -1)))
+                    !matches!(address(target), Some((7..=10 | 16..=19, -1, -1)))
                 });
             }
         }
         file["global"] = json!(true);
     }
-    let dto = json!({"kind":kind,"track":index,"param":-1,"device":-1,"sub":-1});
+    let dto = json!({"kind":kind,"track":index,"param":param,"device":-1,"sub":-1});
     let fields = file.as_object_mut().unwrap();
     let unbinds = fields
         .entry("unbind")
