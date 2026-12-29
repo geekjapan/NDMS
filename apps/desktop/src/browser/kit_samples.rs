@@ -82,7 +82,17 @@ pub(crate) struct Sound {
     pad: usize,
 }
 
+impl PartialEq for Sound {
+    fn eq(&self, other: &Self) -> bool {
+        self.kit.id == other.kit.id && self.pad == other.pad
+    }
+}
+
 impl Sound {
+    pub(super) fn demo_name(self) -> String {
+        format!("{} · {}.wav", self.kit.name, self.name())
+    }
+
     pub(crate) fn find(path: &Path) -> Option<Self> {
         let folder = folder(path.parent()?)?;
         let pad = folder.entries.iter().position(|entry| entry.path == path)?;

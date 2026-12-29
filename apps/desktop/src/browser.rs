@@ -2011,13 +2011,17 @@ impl BrowserState {
         self.sample_player.select(selection, auto);
     }
 
+    fn can_preview_effect_sample(&self, path: &Path) -> bool {
+        kit_samples::Sound::find(path).is_some()
+            || (supported(path) && self.in_approved_folder(path))
+    }
+
     fn select_sample(&mut self, selected: Option<PathBuf>) {
         if self.selected != selected {
             self.tag_input.clear();
             self.stop_audition();
             if let Some(path) = &selected
-                && supported(path)
-                && self.in_approved_folder(path)
+                && self.can_preview_effect_sample(path)
             {
                 self.preset_preview.sample = Some(path.clone());
             }
@@ -2494,19 +2498,13 @@ impl BrowserState {
         if let Some(plan) = current {
             plan.show_info(ui, displayed);
         }
-        let preferences = &mut self.preferences.preset_preview;
         let mut source_changed = false;
         let sample_name = current
             .filter(|plan| plan.preview.effect_kind().is_some())
             .and(self.preset_preview.sample.as_ref())
-            .filter(|path| {
-                self.preferences
-                    .roots
-                    .iter()
-                    .chain(&self.pack_roots)
-                    .any(|root| path.starts_with(root))
-            })
+            .filter(|path| self.can_preview_effect_sample(path))
             .map(|path| audition::SampleInput::new(path.clone()).name());
+        let preferences = &mut self.preferences.preset_preview;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             ui.spacing_mut().button_padding.x = 4.;
@@ -2625,7 +2623,7 @@ impl BrowserState {
                     self.preset_preview
                         .sample
                         .as_ref()
-                        .filter(|path| self.in_approved_folder(path))
+                        .filter(|path| self.can_preview_effect_sample(path))
                         .map(|path| audition::SampleInput::new(path.clone()))
                 } else {
                     None

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use ndms_media::Audio;
 use serde::{Deserialize, Serialize};
 
+use super::super::kit_samples::Sound;
 use super::{
     super::sample_index::{Signature, signature},
     SAMPLE_RATE, preset_phrase, render,
@@ -32,39 +33,52 @@ pub(in crate::browser) enum Demo {
 }
 
 #[derive(Clone, PartialEq)]
-pub(in crate::browser) struct SampleInput {
-    path: PathBuf,
-    signature: Option<Signature>,
+pub(in crate::browser) enum SampleInput {
+    Kit(Sound),
+    File {
+        path: PathBuf,
+        signature: Option<Signature>,
+    },
 }
 
 impl SampleInput {
     pub(in crate::browser) fn new(path: PathBuf) -> Self {
-        Self {
+        if let Some(sound) = Sound::find(&path) {
+            return Self::Kit(sound);
+        }
+        Self::File {
             signature: signature(&path),
             path,
         }
     }
 
     pub(in crate::browser) fn name(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        match self {
+            Self::Kit(sound) => sound.demo_name(),
+            Self::File { path, .. } => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        }
     }
 
     fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
-        let expected = self
-            .signature
-            .ok_or("The selected Files sample is unavailable.")?;
-        if signature(&self.path) != Some(expected) {
+        let (path, expected) = match self {
+            Self::Kit(sound) => return Ok(sound.render().0),
+            Self::File { path, signature } => (
+                path,
+                signature.ok_or("The selected Files sample is unavailable.")?,
+            ),
+        };
+        if signature(&path) != Some(expected) {
             return Err("The selected Files sample changed.".into());
         }
         const MAX_SAMPLE_FRAMES: usize = 8 * 192_000;
         let use_input =
-            ndms_import::decode_preview(&self.path, MAX_SAMPLE_FRAMES, || cancelled.load(Relaxed))
+            ndms_import::decode_preview(&path, MAX_SAMPLE_FRAMES, || cancelled.load(Relaxed))
                 .map_err(|error| error.to_string())?;
-        if signature(&self.path) != Some(expected) {
+        if signature(&path) != Some(expected) {
             return Err("The selected Files sample changed while decoding.".into());
         }
         let audio = use_input.audio;
