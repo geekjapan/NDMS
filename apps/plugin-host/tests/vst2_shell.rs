@@ -41,7 +41,7 @@ fn open(approval: &ApprovedBinary, id: PluginId) -> Result<PluginHost, ndms_plug
 /// Vst2ScanBackend.cpp lists every plug-in that a shell can create under the shell's name for it.
 #[test]
 #[ignore = "requires the self-built VST2 shell"]
-fn f1677_a_vst2_shell_lists_each_plugin_it_can_create() {
+fn f1676_a_vst2_shell_lists_each_plugin_it_can_create() {
     let catalog = scan(&approve("NDMS_TEST_VST2_SHELL"));
     let descriptor = |id, name: &str, category: &str, instrument| PluginDescriptor {
         sidechain: None,
@@ -63,7 +63,7 @@ fn f1677_a_vst2_shell_lists_each_plugin_it_can_create() {
 
 #[test]
 #[ignore = "requires the self-built VST2 shell"]
-fn f1677_a_shell_without_working_plugins_is_listed_itself() {
+fn f1676_a_shell_without_working_plugins_is_listed_itself() {
     let catalog = scan(&approve("NDMS_TEST_VST2_EMPTY_SHELL"));
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].id, SHELL);
@@ -73,7 +73,7 @@ fn f1677_a_shell_without_working_plugins_is_listed_itself() {
 
 #[test]
 #[ignore = "requires the self-built VST2 shell"]
-fn f1677_each_shell_plugin_loads_processes_and_restores_only_its_own_state() {
+fn f1676_each_shell_plugin_loads_processes_and_restores_only_its_own_state() {
     let approval = approve("NDMS_TEST_VST2_SHELL");
     let silence = [[0.0; 2]; BLOCK_FRAMES];
     let input = [[1.0, -0.5]; BLOCK_FRAMES];

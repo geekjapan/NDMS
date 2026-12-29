@@ -536,7 +536,7 @@ fn f1728_vst3_moves_play_without_an_editor() {
 
 #[test]
 #[ignore = "requires the self-built VST2 shell and sibling workers"]
-fn f1677_plugins_from_one_vst2_shell_play_together_and_keep_their_own_state() {
+fn f1676_plugins_from_one_vst2_shell_play_together_and_keep_their_own_state() {
     moves_play_without_an_editor(BinaryFormat::Vst2, Place::Shell);
 }
 

@@ -358,6 +358,7 @@ fn losing_a_grant_during_drag_and_removing_a_selected_effect_cannot_write_volume
     assert_eq!(panel.ui.session().document().manifest(), &edited);
 }
 
+/// Nota: "Two points on one beat make a step" (ClipSectionOps.cpp:87).
 #[test]
 fn two_effect_points_on_one_beat_make_a_step() {
     let mut panel = Panel::new();

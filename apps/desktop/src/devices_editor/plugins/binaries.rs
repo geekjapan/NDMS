@@ -11,7 +11,9 @@ use ndms_plugins::{
 };
 use ndms_session::{Command, ProjectSession, TrackId};
 
-use super::{POLL, WORKER_TIMEOUT, worker};
+#[cfg(test)]
+use super::WORKER_TIMEOUT;
+use super::{POLL, worker};
 use crate::devices_editor::BinarySelection;
 use crate::settings::{
     Language,
@@ -1777,6 +1779,7 @@ mod tests {
                 .poll_with_worker(&ctx, Some(session), || Ok(worker.to_owned()));
         };
         let finish = |editor: &mut DeviceEditor, session: &ProjectSession| {
+            // An unresponsive scanner ends after the 30 seconds of OutOfProcessScanner.h:19.
             let deadline = Instant::now() + inventory::PROBE_TIMEOUT + WORKER_TIMEOUT;
             while editor.plugins.binaries.scanner.is_some() {
                 assert!(Instant::now() < deadline, "scan did not complete");
@@ -1834,7 +1837,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the self-built slow VST2 shell and the NDMS scanner"]
-    fn f1677_one_approval_lists_every_plugin_of_a_vst2_shell_until_the_file_changes() {
+    fn f1676_one_approval_lists_every_plugin_of_a_vst2_shell_until_the_file_changes() {
         use crate::devices_editor::{
             DeviceEditor,
             tests::{frame, test_context, text_position},
