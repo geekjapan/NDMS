@@ -7,7 +7,6 @@ use std::fs::File;
 
 use ndms_media::WavReader;
 use ndms_project::ProjectDocument;
-use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::audio_clock::{split_fade_beats, whole_frames};
@@ -806,8 +805,7 @@ fn stretch_midi(clip: &mut Value, start: f64, length: f64) -> Result<(), Session
 fn split_midi(edit: &mut Candidate<'_>, clip: ClipId, at: f64) -> Result<(), SessionError> {
     let pos = position(edit, clip, ClipKind::Midi)?;
     let source = edit.clip(pos);
-    let mut media =
-        crate::SessionMedia::new(&edit.document, TempoMap::from_manifest(&edit.manifest)?);
+    let mut media = crate::SessionMedia::new(&edit.document, edit.audio_clock()?);
     let span = media
         .arrangement_clip(source, ClipKind::Midi, f64::INFINITY)?
         .ok_or(SessionError::InvalidEdit("clip has no played region"))?;
@@ -1327,7 +1325,7 @@ fn take_start(edit: &Candidate<'_>, take: &Value) -> Result<Value, SessionError>
         .ok_or(SessionError::MalformedField("take.lengthFrames"))?;
     let wav = WavReader::open(File::open(edit.document.resolve_sample(sample)?)?)?;
     check_region(offset.floor(), length, wav.len() as u64)?;
-    let clock = TempoMap::from_manifest(&edit.manifest)?;
+    let clock = edit.audio_clock()?;
     // Nota AudioTake::beatAtFrame anchors source frame zero at originBeat.
     let start =
         clock.beat_at_seconds(clock.seconds_at(origin) + offset / f64::from(wav.sample_rate()));

@@ -55,7 +55,7 @@ pub(super) fn comp(
     let index = audio_track(edit, track)?;
     let row = &edit.manifest["tracks"][index];
     let take = &row["takes"][take_index(row, id)?];
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let tempo = edit.audio_clock()?;
     let source = audio_geometry(&edit.document, take)?;
     let origin = take_clock(take, &tempo)?;
     let offset = take["sourceOffsetFrames"]
@@ -126,7 +126,7 @@ pub(super) fn delete(
 ) -> Result<(), SessionError> {
     let index = audio_track(edit, track)?;
     let selected = take_index(&edit.manifest["tracks"][index], id)?;
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let tempo = edit.audio_clock()?;
     let row = &mut edit.manifest["tracks"][index];
     let joins = joins(&edit.document, &tempo, row)?;
     list(row, "takes")?.remove(selected);
@@ -288,7 +288,7 @@ pub(super) fn flatten(edit: &mut Candidate<'_>, track: TrackId) -> Result<(), Se
         take_groups.insert(id, (group, take));
         origins.entry(group).or_insert(take);
     }
-    let tempo = TempoMap::from_manifest(&edit.manifest)?;
+    let tempo = edit.audio_clock()?;
     let clips = items(&row[AUDIO.field()]);
     let joins = joins(&edit.document, &tempo, row)?;
     let mut groups = BTreeMap::<_, Vec<_>>::new();

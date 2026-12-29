@@ -435,6 +435,7 @@ pub struct PreparedSampleAssignment {
     target: PreparedSampleTarget,
     root: u8,
     published_name: String,
+    manual_automation: std::collections::HashSet<ManualTarget>,
 }
 
 impl PreparedSampleAssignment {
@@ -452,6 +453,7 @@ impl PreparedSampleAssignment {
         let mut preview = self.snapshot.build_preview(
             self.expected,
             |candidate| {
+                candidate.automation_overrides = Some(&self.manual_automation);
                 let select = match self.target {
                     PreparedSampleTarget::RhythmVoice { track, voice } => {
                         Some(Command::EditRhythm {
@@ -796,6 +798,7 @@ impl ProjectSession {
             target,
             root,
             published_name: published_name.to_owned(),
+            manual_automation: self.manual_automation.clone(),
         })
     }
 
@@ -1468,6 +1471,7 @@ impl CommandSnapshot {
         let mut destination = None;
         let mut local_audio_backing = None;
         let mut preview = self.current.build_preview(self.stamp, |candidate| {
+            candidate.automation_overrides = Some(&self.manual_automation);
             let (approved, backing, file) = candidate.document.with_staged_wav(staging_root, wav_path)?;
             let absolute = backing.path();
             let sample = absolute.to_str().ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?.to_owned();

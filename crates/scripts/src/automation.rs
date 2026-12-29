@@ -557,7 +557,6 @@ mod editing {
             }).collect::<Vec<_>>()))
         }
 
-        #[cfg(feature = "worker")]
         pub(crate) fn reenable(
             &mut self,
             project: &mut ProjectView,

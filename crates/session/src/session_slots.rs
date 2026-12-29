@@ -5,7 +5,6 @@
 use std::path::Path;
 
 use ndms_project::{PreparedAudio, ProjectDocument};
-use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -69,13 +68,14 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let content = &mut edit.manifest["tracks"][slot.track][SLOTS][index];
             set_number(content, "lengthBeats", *length_beats, 4.)?;
         }
-        ArrangementClipToSession { clip, scene } => {
-            copy_arrangement_clip(edit, edit.clip_position(*clip)?, *scene, None)?;
+        ArrangementClipToSession { clip, scene, bpm } => {
+            copy_arrangement_clip(edit, edit.clip_position(*clip)?, *scene, *bpm, None)?;
         }
         ArrangementClipToSessionAt {
             track,
             index,
             scene,
+            bpm,
             expected_length,
         } => {
             let track = edit.track_index(*track)?;
@@ -93,7 +93,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 index,
                 session: false,
             };
-            copy_arrangement_clip(edit, pos, *scene, Some(*expected_length))?;
+            copy_arrangement_clip(edit, pos, *scene, *bpm, Some(*expected_length))?;
         }
         SessionSlotToArrangement {
             track,
@@ -162,7 +162,8 @@ pub(crate) fn add_prepared_audio(
     let slot = Slot::resolve(edit, track, scene)?;
     slot.require_kind(ClipKind::Audio)?;
     validate_number(beat, 0.0, MAX_BEAT, "invalid Session import beat")?;
-    let tempo = TempoMap::from_manifest(&edit.manifest)
+    let tempo = edit
+        .audio_clock()
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
     let info = asset.info();
     let length = info.frames as f64 / f64::from(info.sample_rate) * tempo.clock_bpm(beat) / 60.0;
@@ -215,7 +216,8 @@ pub(crate) fn insert_imported_audio(
     let slot = Slot::resolve(edit, track, scene)?;
     slot.require_kind(ClipKind::Audio)?;
     slot.vacant(edit)?;
-    let tempo = TempoMap::from_manifest(&edit.manifest)
+    let tempo = edit
+        .audio_clock()
         .map_err(|_| SessionError::InvalidEdit("invalid Session import tempo"))?;
     clip["lengthFrames"] = json!(frames);
     let length = audio_duration(&clip, frames, sample_rate)?.beats(tempo.clock_bpm(beat));
@@ -561,6 +563,7 @@ fn copy_arrangement_clip(
     edit: &mut Candidate<'_>,
     pos: ClipPosition,
     scene: usize,
+    bpm: f64,
     expected_length: Option<f64>,
 ) -> Result<(), SessionError> {
     let target = Slot::at_track(edit, pos.track, scene)?;
@@ -590,9 +593,9 @@ fn copy_arrangement_clip(
                 return Err(missing);
             }
             let duration = SessionAudioDuration::capture(&edit.document, &clip).ok_or(missing)?;
-            duration.beats(number(&edit.manifest["transport"], "bpm", 120.)?)
+            duration.beats(bpm)
         }
-        ClipKind::Audio => audio_clip_length(edit, &clip, None)?,
+        ClipKind::Audio => clip_duration(edit, &clip)?.beats(bpm),
     };
     validate_number(
         length,
@@ -693,7 +696,13 @@ fn copy_to_arrangement(
             if let Some(name) = source.get("name").filter(|name| !name.is_null()) {
                 fields.insert("name".into(), name.clone());
             }
-            audio_clip_length(edit, &clip, Some(start))?
+            match clip_duration(edit, &clip)? {
+                SessionAudioDuration::Beats(beats) => beats,
+                SessionAudioDuration::Seconds(seconds) => {
+                    let clock = edit.audio_clock()?;
+                    clock.beat_at_seconds(clock.seconds_at(start) + seconds) - start
+                }
+            }
         }
     };
     validate_span(start, length)?;
@@ -709,23 +718,9 @@ fn copy_to_arrangement(
     edit.insert_clip(slot.track, slot.kind, clip)
 }
 
-fn audio_clip_length(
-    edit: &Candidate<'_>,
-    clip: &Value,
-    arrangement_start: Option<f64>,
-) -> Result<f64, SessionError> {
+fn clip_duration(edit: &Candidate<'_>, clip: &Value) -> Result<SessionAudioDuration, SessionError> {
     let geometry = audio_geometry(&edit.document, clip)?;
-    match audio_duration(clip, geometry.frames, geometry.sample_rate)? {
-        SessionAudioDuration::Beats(beats) => Ok(beats),
-        SessionAudioDuration::Seconds(seconds) => {
-            if let Some(start) = arrangement_start {
-                let map = TempoMap::from_manifest(&edit.manifest)?;
-                return Ok(map.beat_at_seconds(map.seconds_at(start) + seconds) - start);
-            }
-            let bpm = number(&edit.manifest["transport"], "bpm", 120.)?;
-            Ok(seconds * bpm / 60.)
-        }
-    }
+    audio_duration(clip, geometry.frames, geometry.sample_rate)
 }
 
 /// The source duration of an arrangement audio clip before placing it in a Session slot.

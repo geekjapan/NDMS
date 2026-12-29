@@ -900,3 +900,112 @@ fn an_edge_edit_ends_the_kept_timing_as_nota_does() {
         assert_eq!(clip["retainedTiming"].is_object(), stays);
     }
 }
+
+fn hold(session: &mut ProjectSession, bpm: f64) {
+    session
+        .apply_with_manual_tempo(session.stamp(), &[Command::SetTempo { bpm }])
+        .unwrap();
+}
+
+// Nota measures a slot at the tempo that plays (EngineSession.cpp:84, EngineSessionSlots.cpp:384),
+// which on this curve is 92.3 BPM at beat 1.7.
+#[test]
+fn a_slot_lasts_as_long_as_its_clip_plays_at_the_playhead() {
+    use ndms_session::PreparedSampleTarget::SessionAudioSlot;
+    for (held, bpm, beats) in [
+        (None, 92.325_267_379_532_7, 3.077_508_912_651_1),
+        (Some(101.5), 101.5, 3.383_333_333_333_3),
+    ] {
+        let (_root, mut session) = project(json!({"startBeat":0.25}), &ramp());
+        if let Some(bpm) = held {
+            hold(&mut session, bpm);
+        }
+        let playing = session.playing_bpm(1.7).unwrap();
+        near(&json!(playing), bpm);
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        let copy = Command::ArrangementClipToSession {
+            clip,
+            scene: 0,
+            bpm: playing,
+        };
+        session.apply(session.stamp(), &[copy]).unwrap();
+        let file = Audio {
+            sample_rate: RATE,
+            frames: vec![[0.25; 2]; 2 * RATE as usize],
+        };
+        let file = ndms_project::PreparedAudio::stage(file.into(), 2).unwrap();
+        let slot = SessionAudioSlot {
+            track,
+            scene: 1,
+            beat: 1.7,
+        };
+        session
+            .assign_prepared_sample(session.stamp(), slot, file, 60, "Sample 1")
+            .unwrap();
+        for slot in 0..2 {
+            let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+            near(&slots[slot]["lengthBeats"], beats);
+        }
+    }
+}
+
+// Under a held 77 BPM Nota has no tempo map, so every edit below measures at 77 BPM.
+#[test]
+fn a_held_tempo_decides_what_a_consolidation_replaces() {
+    let (_root, mut session) = project(json!({"startBeat":0.25}), &ramp());
+    hold(&mut session, 77.);
+    let consolidate = Command::ConsolidateClips {
+        tracks: vec![session.track_id(0).unwrap()],
+        start_beat: 0.9,
+        end_beat: 2.3,
+        sample_rate: RATE,
+    };
+    session.apply(session.stamp(), &[consolidate]).unwrap();
+    let [left, bounce, right] = &clips(&session)[..] else {
+        panic!("expected three clips");
+    };
+    assert_eq!(left["lengthFrames"], 24_311);
+    near(&bounce["startBeat"], 0.9);
+    let sample = Path::new(bounce["sample"].as_str().unwrap());
+    let audio = session.document().prepared_audio(sample).unwrap();
+    assert_eq!(audio.info().frames, 52_364);
+    near(&right["startBeat"], 2.3);
+    near(&right["sourceOffsetFrames"], 76_675.);
+    assert_eq!(right["lengthFrames"], 19_325);
+}
+
+#[test]
+fn a_held_tempo_decides_which_part_of_a_take_plays() {
+    let (_root, session) = project(json!({"startBeat":0.25}), &ramp());
+    let mut manifest = session.document().manifest().clone();
+    let sample = manifest["tracks"][0]["audioClips"][0]["sample"].take();
+    manifest["tracks"][0]["audioClips"] = json!([]);
+    manifest["tracks"][0]["takes"] = json!([
+        {"id":1,"group":1,"sample":sample,"originBeat":0.25,"sourceOffsetFrames":1000,"lengthFrames":90000},
+        {"id":2,"group":1,"sample":sample,"originBeat":0.25,"sourceOffsetFrames":0,"lengthFrames":80000}
+    ]);
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    hold(&mut session, 77.);
+    let track = session.track_id(0).unwrap();
+    let comp = |take_id, start, end| Command::CompAudioTake {
+        track,
+        take_id,
+        beats: Some([start, end]),
+    };
+    session
+        .apply(session.stamp(), &[comp(1, 0.6, 2.4)])
+        .unwrap();
+    let whole = clips(&session);
+    near(&whole[0]["startBeat"], 0.600_002_430_555_6);
+    near(&whole[0]["sourceOffsetFrames"], 13_091.);
+    assert_eq!(whole[0]["lengthFrames"], 67_325);
+    session
+        .apply(session.stamp(), &[comp(2, 1.5, 2.7)])
+        .unwrap();
+    let parts = clips(&session);
+    assert_eq!(parts[0]["lengthFrames"], 33_662);
+    near(&parts[1]["startBeat"], 1.499_993_402_777_8);
+    near(&parts[1]["sourceOffsetFrames"], 46_753.);
+    assert_eq!(parts[1]["lengthFrames"], 33_247);
+}

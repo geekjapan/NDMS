@@ -543,7 +543,7 @@ impl<'a> Candidate<'a> {
                         0 => {
                             if audio.is_none() {
                                 audio = Some(crate::consolidate_audio::AudioConsolidation::new(
-                                    &self.manifest,
+                                    self.audio_clock()?,
                                     start,
                                     *end_beat,
                                     *sample_rate,

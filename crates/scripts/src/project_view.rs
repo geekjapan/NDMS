@@ -538,6 +538,26 @@ impl Transport {
 }
 
 impl ProjectView {
+    pub(crate) fn hold_tempo(&mut self, bpm: f64) {
+        self.transport.bpm = bpm;
+        self.tempo_override_requested = true;
+        self.tempo_automated = false;
+    }
+
+    pub(crate) fn reenable_automation(
+        &mut self,
+        track_id: u32,
+        lane_index: Option<i32>,
+    ) -> Result<usize, &'static str> {
+        let index = lane_index.and_then(|index| usize::try_from(index).ok());
+        let mut automation = std::mem::take(&mut self.automation);
+        let resumed = automation.reenable(self, track_id, index);
+        self.automation = automation;
+        resumed
+    }
+}
+
+impl ProjectView {
     pub(crate) fn native_instrument_kind(&self, id: u32) -> Option<i32> {
         let track = self.tracks.iter().find(|track| track.id == id)?;
         (track.editable_instrument && track.instrument_kind >= 0).then_some(track.instrument_kind)
@@ -940,12 +960,7 @@ impl ProjectView {
                 self.key = key;
                 return;
             }
-            Edit::SetTempo { bpm } => {
-                self.transport.bpm = bpm;
-                self.tempo_override_requested = true;
-                self.tempo_automated = false;
-                return;
-            }
+            Edit::SetTempo { bpm } => return self.hold_tempo(bpm),
             Edit::MoveSection { .. }
             | Edit::DuplicateSectionWithContent { .. }
             | Edit::DeleteSectionWithContent { .. } => {
