@@ -89,6 +89,30 @@ fn devices_that_cannot_sound_alone_do_not_offer_play() {
 
 #[test]
 fn changing_selection_before_dispatch_cancels_the_queued_preview_even_with_the_same_name() {
+    check_cancel_on_move(|| {
+        ["aurora/Warm Pad", "pentad/Warm Pad"].map(|id| {
+            rows::Item::Factory(factory_catalog().iter().find(|row| row.id == id).unwrap())
+        })
+    });
+}
+
+#[test]
+fn fresh_drum_devices_and_explicit_kit_rows_keep_distinct_selections() {
+    let kit = ndms_instruments::factory_kits::factory_kits()
+        .iter()
+        .find(|kit| kit.id == "kompakt")
+        .unwrap();
+    for (kind, name) in [(4, "Drum Rack"), (12, "Rhythm")] {
+        check_cancel_on_move(|| {
+            [
+                rows::Item::Builtin(name.into(), DeviceKind::Instrument, kind),
+                rows::Item::Kit(kit, kind == 12),
+            ]
+        });
+    }
+}
+
+fn check_cancel_on_move(items: impl Fn() -> [rows::Item; 2]) {
     use super::super::BrowserState;
     let ctx = Context::default();
     let mut browser = BrowserState::default();
@@ -99,10 +123,8 @@ fn changing_selection_before_dispatch_cancels_the_queued_preview_even_with_the_s
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut rows = rows::Rows::new(None);
-                for id in ["aurora/Warm Pad", "pentad/Warm Pad"] {
-                    let preset = factory_catalog().iter().find(|row| row.id == id).unwrap();
-                    rows.items
-                        .push((egui::Id::new(id), rows::Item::Factory(preset)));
+                for (i, item) in items().into_iter().enumerate() {
+                    rows.items.push((ui.id().with(i), item));
                 }
                 let id = rows.items[index].0;
                 rows.selection = Some(id);
