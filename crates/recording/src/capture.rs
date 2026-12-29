@@ -379,6 +379,7 @@ impl SessionInput {
 
 pub struct Recorder {
     midi_passes: Option<crate::passes::Passes>,
+    preview_modes: std::collections::BTreeMap<u64, bool>,
     control_events: Producer<Event>,
     directory: PathBuf,
     shared: Arc<Shared>,
@@ -402,6 +403,29 @@ impl Recorder {
 
     pub fn take_previews(&self) -> Option<Vec<TakePreview>> {
         Some(self.previews.as_ref()?.try_lock().ok()?.clone())
+    }
+
+    /// A Replace pass only supersedes earlier passes once a key goes down on any armed lane.
+    pub fn preview_replace_start(&self, previews: &[TakePreview], now: u64) -> Option<u64> {
+        let passes = self
+            .shared
+            .rolling
+            .get()
+            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        previews
+            .iter()
+            .flat_map(TakePreview::notes)
+            .filter(|note| note.start <= now)
+            .filter_map(|note| passes.capture_start(passes.pass_at(note.start)))
+            .filter(|&frame| {
+                frame > self.shared.bounds().start
+                    && self
+                        .preview_modes
+                        .range(..=frame)
+                        .next_back()
+                        .is_some_and(|(_, replace)| *replace)
+            })
+            .max()
     }
 
     /// Persist callback acknowledgement so recovery can retain lead-in MIDI even if no
@@ -441,7 +465,9 @@ impl Recorder {
         };
         self.control_events
             .push(Event::LoopMode { frame, replace })
-            .map_err(|_| RecordingError::Worker)
+            .map_err(|_| RecordingError::Worker)?;
+        self.preview_modes.insert(frame, replace);
+        Ok(())
     }
 
     pub fn rolling_ready(&self) -> bool {
@@ -537,7 +563,13 @@ pub fn open_arrangement_with_midi_previews(
     let mut previews = config
         .midi
         .iter()
-        .map(|route| TakePreview::new(route.track, config.begin(), None))
+        .map(|route| {
+            if config.loop_frames.is_some() || resolve.is_some() {
+                TakePreview::loop_midi(route.track, config.begin())
+            } else {
+                TakePreview::new(route.track, config.begin(), None)
+            }
+        })
         .collect::<Vec<_>>();
     previews.sort_unstable_by_key(TakePreview::track);
     open_with_span(recovery_parent, config, manual_bpm, resolve, previews)
@@ -633,6 +665,10 @@ fn open_with_span(
         .loop_frames
         .filter(|_| !config.midi.is_empty())
         .map(|_| config.midi_passes());
+    let replace = config
+        .midi
+        .iter()
+        .any(|route| matches!(route.mode, crate::MidiMode::Replace));
     let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
     let preview_state = (!previews.is_empty()).then(|| Arc::new(Mutex::new(previews.clone())));
@@ -726,6 +762,7 @@ fn open_with_span(
         })?;
     let recorder = Recorder {
         midi_passes,
+        preview_modes: [(0, replace)].into(),
         control_events,
         directory,
         shared,

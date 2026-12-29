@@ -1641,6 +1641,14 @@ impl Capture {
         Some((self.recorder.take_preview()?, self.now))
     }
 
+    pub(super) fn loop_preview_active(&self, stamp: Stamp) -> bool {
+        self.origin.stamp == stamp
+            && self.span.loop_frames.is_some()
+            && !self.stopping()
+            && !self.count_in_waiting
+            && self.arrangement_beat().is_some()
+    }
+
     pub(super) fn arrangement_midi_previews(
         &self,
         session: &ProjectSession,
@@ -1670,13 +1678,11 @@ impl Capture {
         if self.awaiting_punch() {
             return Vec::new();
         }
+        let replace = self.recorder.preview_replace_start(&previews, self.now);
         previews
             .into_iter()
             .filter_map(|preview| {
-                let track = session.track_id(preview.track())?;
-                Some(MidiTake::arrangement(
-                    track, &preview, self.span, now, self.rate, tempo,
-                ))
+                MidiTake::arrangement(session, &preview, self.span, now, self.rate, tempo, replace)
             })
             .collect()
     }

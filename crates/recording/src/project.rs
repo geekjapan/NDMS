@@ -18,6 +18,18 @@ use serde_json::{Value, json};
 use crate::spool::{Event, Recording, Take};
 use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap};
 
+/// The editable clip under the punch cursor, shared by the live roll and final placement.
+pub fn midi_recording_target(clips: &[Value], cue: f64) -> Option<usize> {
+    clips.iter().position(|clip| {
+        let start = clip["startBeat"].as_f64().unwrap_or(0.0);
+        let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
+        (start..end).contains(&cue)
+            && clip["active"].as_bool().unwrap_or(true)
+            && clip["loop"].is_null()
+            && clip["clipSourceId"].is_null()
+    })
+}
+
 impl Recording {
     fn take_tempo(&self, document: &ProjectDocument) -> Result<TempoMap, RecordingError> {
         Ok(match self.manual_bpm {
@@ -622,14 +634,7 @@ impl Recording {
                 .map(|take| timeline.beat(take.start_frame + take.frame_count))
                 .fold(song_start, f64::max);
             let clips = array(&mut track["midiClips"])?;
-            let existing = clips.iter().position(|clip| {
-                let start = clip["startBeat"].as_f64().unwrap_or(0.0);
-                let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
-                (start..end).contains(&cue)
-                    && clip["active"].as_bool().unwrap_or(true)
-                    && clip["loop"].is_null()
-                    && clip["clipSourceId"].is_null()
-            });
+            let existing = midi_recording_target(clips, cue);
             let clip = if let Some(index) = existing {
                 &mut clips[index]
             } else {

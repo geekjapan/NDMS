@@ -55,6 +55,7 @@ pub(crate) struct RecordingState {
     devices: Option<Vec<AudioDeviceInfo>>,
     settings: Settings,
     phase: Phase,
+    loop_preview: live_midi::LoopPreview,
     message: Option<String>,
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
@@ -924,6 +925,7 @@ impl Desktop {
             });
             receive
         });
+        self.update_loop_preview(ctx);
     }
 
     fn recording_tick_with(

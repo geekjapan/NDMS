@@ -14,7 +14,7 @@ fn render(document: &ProjectDocument) -> Vec<[f32; 2]> {
     pcm
 }
 
-fn stop_take(app: &mut Desktop, ctx: &Context) {
+pub(super) fn stop_take(app: &mut Desktop, ctx: &Context) {
     app.dispatch(Action::Recording(RecordingAction::Stop), ctx);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while app.recording.capturing() {
@@ -117,6 +117,95 @@ fn f0694_stop_lands_in_the_open_song_and_save_as_preserves_the_single_undo() {
             before.manifest()
         );
     }
+}
+
+#[test]
+fn f0700_a_silent_second_lap_plays_the_first_take_before_stop() {
+    use super::live_midi::tests::event;
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":1},
+            "tracks":[{"type":1,"armed":true,"instrument":{"kind":0}}]
+        }))
+        .unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let (take, mut input) = Capture::synthetic_midi_preview(
+        tmp.path(),
+        session,
+        ndms_recording::RecordingSpan {
+            start: 0,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: Some(24_000),
+            project_loop: Some(ProjectLoop {
+                start_frame: 0,
+                audio_first_frame: 0,
+            }),
+        },
+        &[0],
+        true,
+    );
+    app.playback.connect_recording_test_clock(session);
+    let (rate, mut bus) = app
+        .playback
+        .prepare_arrangement_bus(session, ndms_engine::NodeId::Master)
+        .unwrap();
+    assert_eq!(rate, 48_000);
+    app.recording.phase = Phase::Capturing(Box::new(take));
+    app.playback.play_recording_test_clock();
+    let mut pcm = vec![[0.; 2]; 48_000];
+    let mut read = 0;
+    let mut events = [(6_000, false), (12_000, true)].into_iter().peekable();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while read < pcm.len() {
+        read += bus.read(&mut pcm[read..]);
+        while let Some(&(frame, released)) = events.peek()
+            && frame <= read as u64
+        {
+            assert_eq!(
+                input.push(stamp.generation, frame, &[event(0, released)]),
+                1
+            );
+            events.next();
+        }
+        let Phase::Capturing(capture) = &mut app.recording.phase else {
+            panic!()
+        };
+        capture.preview_test_clock(read as u64);
+        app.recording_tick(&ctx);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{read} {:?}",
+            bus.fault()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(bus.dropped_frames(), 0);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert!(pcm[..30_000].iter().flatten().all(|s| *s == 0.));
+    assert!(
+        pcm[30_000..36_000]
+            .iter()
+            .flatten()
+            .any(|s| s.abs() > 0.001),
+        "the second lap was silent"
+    );
+    assert!(app.recording.midi_takes(session)[0].has_midi_notes());
+    stop_take(&mut app, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
