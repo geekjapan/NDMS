@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{InputTime, RecordingConfig, RecordingSpan, spool::MAX_TAKES};
+use crate::{InputTime, LoopRegion, RecordingConfig, RecordingSpan, spool::MAX_TAKES};
 
 /// Project loop positions at the recording sample rate.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -23,6 +23,21 @@ pub(crate) struct Passes {
 }
 
 impl Passes {
+    /// The laps after a tempo edit on `frame`.
+    pub(crate) fn landing(frame: u64, region: LoopRegion) -> Self {
+        Self {
+            begin: frame,
+            first_start: region.landing,
+            loop_start: region.start,
+            first_frames: region.remaining,
+            loop_frames: region.frames,
+        }
+    }
+
+    pub(crate) fn begin(self) -> u64 {
+        self.begin
+    }
+
     pub(crate) fn pass_at(self, frame: u64) -> u64 {
         let offset = frame.saturating_sub(self.begin);
         if offset < self.first_frames {
@@ -150,7 +165,7 @@ impl RecordingConfig {
 }
 
 impl Passes {
-    fn new(
+    pub(crate) fn new(
         begin: u64,
         loop_frames: Option<u64>,
         project_loop: Option<ProjectLoop>,

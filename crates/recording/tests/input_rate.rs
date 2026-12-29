@@ -10,10 +10,11 @@ mod journal;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use ndms_recording::{
-    AudioRoute, InputTime, MidiMode, MidiRoute, ProjectLoop, Recording, RecordingConfig,
-    RecordingSpan, Source, open, open_rolling, open_with_take_preview, recover,
+    AudioRoute, InputTime, LoopRegion, MidiMode, MidiRoute, ProjectLoop, ProjectTempo, Recording,
+    RecordingConfig, RecordingSpan, Source, open, open_rolling, open_with_manual_tempo,
+    open_with_take_preview, recover,
 };
-use ndms_session::{ProjectSession, SessionTakePlan};
+use ndms_session::{Command, ProjectSession, SessionTakePlan};
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
@@ -249,6 +250,82 @@ fn loop_passes_share_every_seam_and_the_comp_plays_the_newest_pass_at_each_posit
         let origin = track["takes"][0]["originBeat"].as_f64().unwrap();
         let cue_beat = tempo.frame_to_beat(cue, clock);
         assert!((origin - cue_beat).abs() <= BPM / 60.0 * 0.5 / f64::from(rate) + 1e-9);
+    }
+}
+
+/// Audio laps keep the time they were played at and are laid out from the loop start at the new
+/// tempo (EngineRecordingAudio.cpp 344-404).
+#[test]
+fn a_tempo_edit_keeps_every_lap_of_an_input_at_another_rate() {
+    const EDITED: f64 = 120.0;
+    for (clock, rate) in rate_pairs() {
+        let time = InputTime::new(clock, rate);
+        let folder = tempfile::tempdir().unwrap();
+        let tempo = TempoMap::constant(BPM).unwrap();
+        let [region, end] = [1.0, 2.0].map(|beat| tempo.beat_to_frame(beat, clock));
+        let step = end - region;
+        let mut plan = config(clock, device(rate));
+        plan.start_frame = region;
+        plan.loop_frames = Some(step);
+        plan.project_loop = Some(ProjectLoop {
+            start_frame: region,
+            audio_first_frame: region,
+        });
+        plan.session_slots = true;
+        let edit = region + step / 2;
+        let map = TempoMap::constant(EDITED).unwrap();
+        let (beat, landing) = LoopRegion::keep_time(&map, [1.0, 2.0], clock, edit);
+        let change = ProjectTempo {
+            frame: edit,
+            beat,
+            bpm: EDITED,
+            previous: Some(BPM),
+            held: false,
+            region: Some(landing),
+        };
+        let stop = region + 2 * step + step / 3;
+        let (mut stream, mut recorder) = open_with_manual_tempo(folder.path(), plan, None).unwrap();
+        push(&mut stream.audio[0], time, region..stop, rate);
+        recorder.follow_loop(&change).unwrap();
+        assert!(stream.session.project_tempo(GENERATION, change));
+        let recording = recorder.finish(stop).unwrap();
+        assert_eq!(recording.takes().len(), 3);
+        let joined = (recording.takes().iter())
+            .flat_map(|take| Audio::read(&take.audio[0].path).unwrap().frames)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            joined,
+            signals(time.input_frame(region)..time.input_frame(stop), rate)
+        );
+
+        let mut session = song();
+        session
+            .apply_manual(session.stamp(), &[Command::SetTempo { bpm: EDITED }])
+            .unwrap();
+        let landed = recording
+            .prepare_for_adoption(&session, session.stamp())
+            .unwrap()
+            .0;
+        let track = &landed.manifest()["tracks"][0];
+        let number = |value: &Value| value.as_f64().unwrap();
+        let first = tempo.frame_to_beat(region, clock);
+        let beats = |frames: f64| first + frames / f64::from(rate) * EDITED / 60.0;
+        for take in track["takes"].as_array().unwrap() {
+            assert!((number(&take["originBeat"]) - first).abs() < 1e-9);
+        }
+        let mut clips = track["audioClips"].as_array().unwrap().clone();
+        clips.sort_by(|a, b| number(&a["startBeat"]).total_cmp(&number(&b["startBeat"])));
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0]["sourceOffsetFrames"], 0);
+        assert_eq!(clips[1]["sourceOffsetFrames"], clips[0]["lengthFrames"]);
+        for clip in &clips {
+            let expected = beats(number(&clip["sourceOffsetFrames"]));
+            let start = number(&clip["startBeat"]);
+            assert!(
+                (start - expected).abs() < 1e-9,
+                "{clock} {rate}: {start} {expected}"
+            );
+        }
     }
 }
 

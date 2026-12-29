@@ -151,6 +151,7 @@ fn audio_keeps_its_time_and_midi_its_beats_when_the_project_tempo_changes_inside
         bpm,
         previous: Some(previous),
         held: false,
+        region: None,
     };
     // Second 3 is beat 6 at 120 BPM and beat 7.5 at 150 BPM. The take ends on second 3.8.
     // At 60 BPM the playhead lands before the note and before the take, on beat 3.4.
@@ -226,6 +227,7 @@ fn a_crash_before_the_tempo_was_saved_places_the_take_in_the_old_project() {
         bpm: 150.,
         previous: Some(120.),
         held: false,
+        region: None,
     };
     for take in take(root.path(), None, (4., 120.), &[change], START + 96_000) {
         let session = project(json!([]));
@@ -272,6 +274,7 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
             bpm: 150.,
             previous: manual,
             held: true,
+            region: None,
         };
         let opening = (start, clock.bpm_at(start));
         let mut changes = vec![change];
@@ -284,6 +287,7 @@ fn a_tempo_held_over_the_lane_leaves_the_audio_start_on_its_beat() {
                 bpm: 100.,
                 previous: Some(150.),
                 held: true,
+                region: None,
             });
             release = next + 9_600. * 100. / (60. * f64::from(RATE));
         }
@@ -336,6 +340,7 @@ fn a_scene_tempo_after_the_edit_still_writes_its_step_from_the_new_project_tempo
             bpm: 150.,
             previous: Some(120.),
             held: false,
+            region: None,
         }
     ));
     let scene = START + 48_000 + 38_400;
@@ -399,6 +404,7 @@ fn an_edit_after_a_scene_tempo_returns_the_take_to_the_project_tempo() {
                     bpm: 150.,
                     previous: Some(120.),
                     held: false,
+                    region: None,
                 }
             ));
             for (frame, on) in [(scene, true), (edit, false), (edit + 19_200, true)] {
@@ -497,6 +503,7 @@ fn moves_after_a_slower_tempo_start_a_second_range_where_the_playhead_lands() {
             bpm: 60.,
             previous: Some(120.),
             held: false,
+            region: None,
         }
     ));
     for (frame, event) in [
@@ -591,6 +598,7 @@ fn a_slot_that_was_launched_before_the_take_keeps_its_own_beats_through_a_tempo_
             bpm: 150.,
             previous: Some(120.),
             held: false,
+            region: None,
         }
     ));
     let finished = recorder.finish(start + 19_200).unwrap();
@@ -618,6 +626,7 @@ fn a_tempo_set_as_the_take_stops_moves_only_the_audio_start() {
         bpm: 150.,
         previous: Some(120.),
         held: false,
+        region: None,
     };
     let [finished, _] = take(root.path(), None, (4., 120.), &[change], end);
     for take in [&finished, &recover(finished.directory()).unwrap()] {

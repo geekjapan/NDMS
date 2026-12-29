@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
-use crate::{InputTime, MidiMode, RecordingError, SessionSpan, SessionWrap, SlotTempo};
+use crate::{
+    InputTime, LoopClock, MidiMode, RecordingConfig, RecordingError, SessionSpan, SessionWrap,
+    SlotTempo,
+};
 
 /// The length of a note that ends before the beat it started on, as Nota's foldMidiLane gives it.
 pub const RETURNED_NOTE_BEATS: f64 = 0.1;
@@ -258,9 +261,11 @@ impl Recording {
         let mut manifest = document.manifest().clone();
         let mut opening_bpm = None;
         let end = selected.capture_start + selected.frame_count;
-        // An edit on the last boundary moves the take without playing in it.
+        // An edit on the last boundary moves the take without playing in it. Every lap of a loop
+        // take lands, whichever one plays.
+        let project_loop = self.config.project_loop.is_some();
         let events = &self.events[..self.events.partition_point(|event| match event {
-            Event::ProjectTempo(change) => change.frame <= end,
+            Event::ProjectTempo(change) => project_loop || change.frame <= end,
             event => event.frame() < end,
         })];
         let edit = events.iter().rev().find_map(|event| match event {
@@ -271,7 +276,9 @@ impl Recording {
             Some(change) => change.held.then_some(change.bpm),
             None => self.manual_bpm,
         };
-        if self.config.session_slots && (edit.is_some() || !timeline.map.has_tempo_lane()) {
+        if edit.is_some() && project_loop {
+            timeline.follow_loop(&self.config, &self.events)?;
+        } else if self.config.session_slots && (edit.is_some() || !timeline.map.has_tempo_lane()) {
             let incomplete = self.stats().dropped_session_events > 0;
             if let Some(bpm) = manual_bpm {
                 // A held lane stays intact. The live clock still determines the recorded spans.
@@ -539,9 +546,12 @@ impl Recording {
             .map(|take| take.start_frame + take.frame_count)
             .max()
             .unwrap_or(0);
-        let returns = (timeline.returns(0..=end))
+        let mut returns = (timeline.returns(0..=end))
             .map(|(frame, ..)| frame)
             .collect::<Vec<_>>();
+        if timeline.laps.is_some() {
+            returns.extend(takes.iter().skip(1).map(|take| take.start_frame));
+        }
         let turned = !returns.is_empty();
         let mut written = BTreeSet::new();
         for (controller, sweep) in sweeps {
@@ -623,7 +633,22 @@ impl Recording {
     ) -> Result<BTreeMap<usize, Vec<MidiPlacement>>, RecordingError> {
         let mut input = BTreeMap::new();
         let midi_takes;
-        let takes = if self.config.project_loop.is_some() && !self.config.audio.is_empty() {
+        let takes = if let Some(laps) = &timeline.laps {
+            let last = self.takes.last().ok_or(RecordingError::Empty)?;
+            midi_takes = (laps
+                .clock
+                .laps(last.capture_start + last.frame_count)?
+                .into_iter())
+            .zip(0..)
+            .map(|(frames, lap)| Take {
+                start_frame: frames.start + lap,
+                frame_count: frames.end - frames.start,
+                capture_start: frames.start,
+                audio: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+            &midi_takes
+        } else if self.config.project_loop.is_some() && !self.config.audio.is_empty() {
             let passes = self.config.midi_passes();
             let last = self.takes.last().ok_or(RecordingError::Empty)?;
             let end = last.capture_start + last.frame_count;
@@ -776,7 +801,13 @@ impl Recording {
                     timeline.beat(frame)
                 }
             };
-            let linear_span = wraps.is_empty().then(|| {
+            let lap_spans = timeline.played_laps(start..stop, launch, capture)?;
+            let wraps = if timeline.laps.is_some() {
+                &[]
+            } else {
+                &wraps[..]
+            };
+            let linear_span = (wraps.is_empty() && timeline.laps.is_none()).then(|| {
                 let clock = (&timeline.anchors[..], timeline.rate, &timeline.map);
                 let span = SessionSpan::played(
                     launch,
@@ -789,7 +820,7 @@ impl Recording {
                 (span, start..stop)
             });
             let wrap_spans =
-                SessionWrap::captured_spans(&wraps, launch..stop, start..stop, capture, |frame| {
+                SessionWrap::captured_spans(wraps, launch..stop, start..stop, capture, |frame| {
                     timeline.map.frame_to_beat(frame, timeline.rate)
                 });
             let length = slot["lengthBeats"].as_f64().unwrap_or(4.0);
@@ -797,6 +828,7 @@ impl Recording {
             for (mut span, frames) in linear_span
                 .into_iter()
                 .chain(wrap_spans.filter(|_| !wraps.is_empty()))
+                .chain(lap_spans)
             {
                 if !looping {
                     span.end_beat = span.end_beat.min(span.start_beat + length - span.phase);
@@ -964,12 +996,16 @@ pub struct ProjectTempo {
     pub previous: Option<f64>,
     /// The new tempo is held over a Tempo lane, which keeps the project laid out as it was.
     pub held: bool,
+    /// Where a take over the song loop goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<crate::LoopRegion>,
 }
 
 impl ProjectTempo {
     pub(crate) fn valid(&self) -> bool {
         crate::spool::valid_session_tempo(self.beat, self.bpm)
             && self.previous.is_none_or(|bpm| (1.0..=999.0).contains(&bpm))
+            && self.region.is_none_or(|region| region.valid())
     }
 }
 
@@ -987,6 +1023,14 @@ struct Timeline {
     anchors: Vec<SessionTempoAnchor>,
     session_tempo: Option<TempoMap>,
     retimed: Option<Retimed>,
+    laps: Option<Laps>,
+}
+
+/// The laps of an edited loop take. Its MIDI frames are unrolled, and `map` is the opening clock.
+struct Laps {
+    clock: LoopClock,
+    /// The loop start on the opening clock, from which every audio lap is laid out.
+    audio_start: u64,
 }
 
 impl Timeline {
@@ -997,6 +1041,7 @@ impl Timeline {
             anchors: Vec::new(),
             session_tempo: None,
             retimed: None,
+            laps: None,
         }
     }
 
@@ -1016,29 +1061,54 @@ impl Timeline {
     }
 
     fn beat(&self, frame: u64) -> f64 {
-        SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map)
+        match &self.laps {
+            Some(laps) => laps.clock.unrolled_beat(&self.map, frame),
+            None => SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map),
+        }
     }
 
     /// The beat that lies a number of input frames after a clock frame.
     fn source_beat(&self, origin: u64, input_frames: i64, time: InputTime) -> f64 {
         let (frames, fraction) = time.clock_position(input_frames);
         let frame = origin.saturating_add_signed(frames);
-        let beat = self.beat(frame);
+        let beat = self.audio_beat(frame, 0);
         if fraction == 0.0 {
             return beat;
         }
-        beat + fraction * (self.beat(frame + 1) - beat)
+        beat + fraction * (self.audio_beat(frame + 1, 0) - beat)
     }
 
     fn returns(&self, frames: RangeInclusive<u64>) -> impl Iterator<Item = (u64, f64, f64)> + '_ {
-        SessionTempoAnchor::returns(&self.anchors, frames, self.rate)
+        let anchored = SessionTempoAnchor::returns(&self.anchors, frames.clone(), self.rate);
+        let laps = self.laps.iter();
+        anchored.chain(
+            laps.flat_map(|laps| laps.clock.unrolled_returns(&self.map))
+                .filter(move |(frame, ..)| frames.contains(frame)),
+        )
     }
 
     /// The last beat that `frames` reach, before or after a slower tempo.
     fn last_beat(&self, frames: Range<u64>) -> f64 {
+        let end = match &self.laps {
+            Some(laps) => laps.clock.unrolled_end(&self.map, frames.end),
+            None => self.beat(frames.end),
+        };
         self.returns(frames.start..=frames.end)
             .map(|(_, left, _)| left)
-            .fold(self.beat(frames.end), f64::max)
+            .fold(end, f64::max)
+    }
+
+    /// What a Session slot launched on frame `launch` played in each lap of an edited loop take.
+    fn played_laps(
+        &self,
+        frames: Range<u64>,
+        launch: u64,
+        capture: Option<ndms_midi::SlotCapture>,
+    ) -> Result<Vec<(SessionSpan, Range<u64>)>, RecordingError> {
+        match &self.laps {
+            Some(laps) => laps.clock.slot_spans(&self.map, launch, frames, capture),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// A note's length. The playhead can land before the note's start while it is held.
@@ -1054,6 +1124,18 @@ impl Timeline {
     /// Audio keeps the time it was played at, so its start moves with an edited project tempo.
     /// A tempo held over the lane moves nothing.
     fn audio_beat(&self, start: u64, frames: u64) -> f64 {
+        if let Some(laps) = &self.laps {
+            // EngineRecordingAudio.cpp 344-404 lays every lap out from the loop start.
+            return match self.retimed.as_ref().and_then(|take| take.bpm) {
+                None => self.map.frame_to_beat(start + frames, self.rate),
+                Some(bpm) => {
+                    // A take that starts before the loop has its first lap there.
+                    let offset = (start + frames) as f64 - laps.audio_start as f64;
+                    self.map.frame_to_beat(laps.audio_start, self.rate)
+                        + offset * bpm / (60.0 * f64::from(self.rate))
+                }
+            };
+        }
         match &self.retimed {
             None => self.beat(start + frames),
             Some(Retimed { bpm: None, .. }) => self.map.frame_to_beat(start + frames, self.rate),
@@ -1079,6 +1161,48 @@ impl Timeline {
             };
             beat + offset as f64 * bpm / (60.0 * f64::from(self.rate))
         }
+    }
+
+    /// Follow the tempo edits of a take over the song loop.
+    fn follow_loop(
+        &mut self,
+        config: &RecordingConfig,
+        events: &[Event],
+    ) -> Result<(), RecordingError> {
+        let changes = || {
+            events.iter().filter_map(|event| match event {
+                Event::ProjectTempo(change) => Some(change),
+                _ => None,
+            })
+        };
+        let (Some(first), Some(last), Some(region)) =
+            (changes().next(), changes().next_back(), config.project_loop)
+        else {
+            return Ok(());
+        };
+        let lane = self.map.has_tempo_lane();
+        let bpm = if last.held {
+            last.bpm
+        } else {
+            self.map.bpm_at(0.0)
+        };
+        if let Some(previous) = first.previous {
+            self.map = TempoMap::constant(previous)?;
+        }
+        let begin = self.map.frame_to_beat(config.begin(), self.rate);
+        self.retimed = Some(Retimed {
+            opening_bpm: self.map.bpm_at(begin),
+            bpm: (!lane).then_some(bpm),
+            held: last.held,
+        });
+        if last.held {
+            self.session_tempo = Some(TempoMap::constant(bpm)?);
+        }
+        self.laps = Some(Laps {
+            clock: LoopClock::from_journal(config, changes())?,
+            audio_start: region.start_frame,
+        });
+        Ok(())
     }
 
     fn capture_tempo(
@@ -1270,7 +1394,7 @@ type NoteKey = (u8, u8, u64);
 #[derive(Clone)]
 pub struct MidiReplay {
     pub(crate) lanes: Vec<Arc<VecDeque<Event>>>,
-    pub(crate) passes: crate::passes::Passes,
+    pub(crate) laps: LoopClock,
     pub(crate) last: u64,
     pub(crate) latest: u64,
     pub(crate) replace: Option<u64>,
@@ -1293,7 +1417,7 @@ impl MidiReplay {
                 .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
-    /// Build a temporary playback document. The session and recovery files are untouched.
+    /// Build a temporary playback document. `tempo` played before the first edit of the take. The session and recovery files are untouched.
     pub fn prepare(
         &self,
         document: &ProjectDocument,
@@ -1303,27 +1427,36 @@ impl MidiReplay {
         if self.last >= crate::spool::MAX_TAKES as u64 {
             return Err(RecordingError::TakeSize);
         }
-        let timeline = Timeline::new(tempo.clone(), rate);
+        let mut timeline = Timeline::new(tempo.clone(), rate);
+        let edited = self.laps.edited();
+        if edited {
+            timeline.laps = Some(Laps {
+                clock: self.laps.clone(),
+                audio_start: 0,
+            });
+        }
         let mut manifest = document.manifest().clone();
         let tracks = array(&mut manifest["tracks"])?;
         let mut pass = RecordedPass::default();
         let mut takes = Vec::new();
         for index in 0..=self.last {
-            let capture_start = self
-                .passes
-                .capture_start(index)
-                .ok_or(RecordingError::TakeSize)?;
+            let lap = |index| self.laps.lap_start(index).ok_or(RecordingError::TakeSize);
+            let capture_start = lap(index)?;
             takes.push(Take {
-                start_frame: self.passes.arrangement_start(index),
+                start_frame: if edited {
+                    capture_start + index
+                } else {
+                    (self.laps.lap_position(index)).ok_or(RecordingError::TakeSize)?
+                },
                 capture_start,
-                frame_count: self.passes.capacity(index),
+                frame_count: lap(index + 1)? - capture_start,
                 audio: Vec::new(),
             });
         }
         let cue = timeline.beat(takes[0].start_frame);
         let first = self
             .replace
-            .map_or(0, |frame| self.passes.pass_at(frame) as usize);
+            .map_or(0, |frame| self.laps.lap_at(frame) as usize);
         for lane in &self.lanes {
             let mut events: Vec<_> = lane
                 .iter()
@@ -1442,6 +1575,11 @@ impl MidiLane<'_> {
         let song_end = takes[first..]
             .iter()
             .map(|take| timeline.last_beat(take.start_frame..take.start_frame + take.frame_count))
+            .chain(
+                messages
+                    .iter()
+                    .map(|message| message.last_note_end(timeline)),
+            )
             .fold(song_start, f64::max);
         let clips = array(&mut track["midiClips"])?;
         let existing = midi_recording_target(clips, cue);
@@ -1480,6 +1618,13 @@ struct MidiPlacement {
 impl MidiPlacement {
     fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.controllers.is_empty() && self.events.is_empty()
+    }
+
+    /// A note can end past the last beat of its take where a tempo edit moved the playhead.
+    fn last_note_end(&self, timeline: &Timeline) -> f64 {
+        let start = timeline.beat(self.start_frame);
+        let end = |note: &Value| Some(note["start"].as_f64()? + note["length"].as_f64()?);
+        (self.notes.iter().filter_map(end)).fold(start, |last, end| last.max(start + end))
     }
 
     /// Where a slower tempo takes the playhead back during this take, from the take's start.
