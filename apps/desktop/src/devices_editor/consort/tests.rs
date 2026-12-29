@@ -106,6 +106,125 @@ fn f1257_musical_inputs_preserve_native_scales_and_reject_incompatible_units() {
     }
 }
 
+impl Harness {
+    fn press(&mut self, label: &str) -> Vec<Command> {
+        let (frame, pending) = self.frame(vec![]);
+        assert!(pending.is_empty());
+        self.click(&frame, label).1
+    }
+
+    fn edit(&mut self, label: &str, id: &str, expected: f32) {
+        let edits = self.press(label);
+        self.check_edit(edits, id, expected);
+    }
+
+    fn check_edit(&mut self, edits: Vec<Command>, id: &str, expected: f32) {
+        assert_eq!(edits.len(), 1, "{id} {edits:?}");
+        let mut values = instrument_values(&self.session);
+        self.apply(&edits);
+        let index = parameter_index(id);
+        let result = instrument_values(&self.session);
+        assert!(
+            (result[index] - expected).abs() < 1e-6,
+            "{id} {} != {expected}",
+            result[index]
+        );
+        values[index] = result[index];
+        assert_eq!(result, values, "{id} affected another control");
+    }
+
+    fn type_value(&mut self, initial: &str, text: &str) -> Vec<Command> {
+        use crate::devices_editor::effect_panel::tests::key;
+        let (frame, _) = self.frame(vec![]);
+        assert!(
+            self.frame(alt_click(position(&frame, initial)))
+                .1
+                .is_empty()
+        );
+        self.frame(vec![]);
+        assert!(self.ctx.wants_keyboard_input(), "{initial}");
+        assert!(self.frame(vec![Event::Text(text.into())]).1.is_empty());
+        self.frame(key(egui::Key::Enter, Modifiers::NONE)).1
+    }
+
+    fn type_edit(&mut self, initial: &str, text: &str, id: &str, expected: f32) {
+        let edits = self.type_value(initial, text);
+        self.check_edit(edits, id, expected);
+    }
+}
+
+#[test]
+fn f1257_oscillators_mixer_and_drive_preserve_the_patch_and_sequence() {
+    let mut h = Harness::new(780.);
+    h.seed(&[
+        ("sp8", 0.67),
+        ("c1src", 1. / 63.),
+        ("c1dst", 6. / 63.),
+        ("c1amt", 0.65),
+    ]);
+    let before = instrument_values(&h.session);
+    let (frame, _) = h.frame(vec![]);
+    for label in [
+        "Osc · Mix",
+        "Master",
+        "8′",
+        "+0.05 st",
+        "−0.04 st",
+        "+0.08 st",
+        "PWM",
+        "Noise",
+        "EXT",
+    ] {
+        position(&frame, label);
+    }
+    h.edit("Pulse", "o1wave", 1.);
+    h.edit("Sync → 1", "o2sync", 1.);
+    h.edit("Sync → 3", "o4sync", 1.);
+    h.edit("Pink", "noisecolor", 1.);
+    h.edit("Mixer drive", "mixdrive", 1.);
+    h.type_edit("8′", "16", "o1oct", 0.25);
+    h.type_edit("−0.04 st", "-3.50 st", "o3freq", 0.25);
+    h.type_edit("7.5", "5", "mix1", 0.5);
+    h.type_edit("40%", "80%", "pw", 0.8);
+    let after = instrument_values(&h.session);
+    for _ in 0..9 {
+        h.session.undo(h.session.stamp()).unwrap();
+    }
+    assert_eq!(instrument_values(&h.session), before);
+    for _ in 0..9 {
+        h.session.redo(h.session.stamp()).unwrap();
+    }
+    assert_eq!(instrument_values(&h.session), after);
+}
+
+#[test]
+fn f1257_narrow_oscillator_drag_commits_once_and_cancels_after_revision() {
+    let mut h = Harness::new(248.);
+    let (frame, _) = h.frame(vec![]);
+    let start = position(&frame, "+0.05 st");
+    let before = instrument_values(&h.session);
+    let edits = h.drag(start, start - egui::vec2(0., 35.));
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter{index, value,..}] if *index == parameter_index("o2freq") && *value > 0.6)
+    );
+    h.apply(&edits);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
+    h.frame(vec![]);
+    h.frame(vec![Event::PointerMoved(start), pointer(start, true)]);
+    assert!(
+        h.frame(vec![Event::PointerMoved(start - egui::vec2(0., 45.))])
+            .1
+            .is_empty()
+    );
+    h.seed(&[("o2freq", 0.17)]);
+    assert!(h.frame(vec![pointer(start, false)]).1.is_empty());
+    assert_eq!(
+        instrument_values(&h.session)[parameter_index("o2freq")],
+        0.17
+    );
+}
+
 struct Harness {
     session: ProjectSession,
     editor: DeviceEditor,

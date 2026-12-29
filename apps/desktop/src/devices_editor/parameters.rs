@@ -85,6 +85,13 @@ impl Parameter {
         self.value
     }
 
+    pub(super) fn physical(&self) -> Option<(&str, Quantity, f64)> {
+        match self.control {
+            Control::Physical(quantity, default) => Some((&self.name, quantity, default)),
+            _ => None,
+        }
+    }
+
     pub(super) fn snapshot(&self) -> Option<(usize, f64)> {
         self.snapshot.then_some((self.index, self.value))
     }

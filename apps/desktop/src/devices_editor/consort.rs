@@ -192,6 +192,28 @@ struct Patch {
 }
 
 impl Patch {
+    fn indicator(&self, ui: &mut Ui, jacks: &[Jack]) -> bool {
+        let route = self
+            .cables
+            .iter()
+            .map(|c| c.route)
+            .find(|r| jacks.iter().any(|&jack| r.touches(jack)));
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(12., 14.), Sense::hover());
+        if let Some(route) = route {
+            ui.painter()
+                .circle_filled(rect.center(), 4., theme::color(route.color()));
+            response.on_hover_text(route.name());
+        } else {
+            ui.painter().circle_stroke(
+                rect.center(),
+                4.,
+                Stroke::new(1., theme::color(theme::MUTED)),
+            );
+            response.on_hover_text(jacks[0].description(false));
+        }
+        route.is_some()
+    }
+
     fn read(params: &[Parameter]) -> Option<Self> {
         let registration = ndms_instruments::REGISTRATIONS
             .iter()
@@ -378,7 +400,7 @@ impl Interaction {
 struct State {
     view: View,
     voicing: bool,
-    sequencer: bool,
+    panel: Panel,
     brush: sequence::Step,
     rows: [usize; 5],
     columns: [usize; 5],
@@ -391,7 +413,7 @@ impl Default for State {
         Self {
             view: View::Summary,
             voicing: false,
-            sequencer: false,
+            panel: Panel::Oscillators,
             brush: sequence::Step::Note,
             rows: [1, 2, 10, 6, 15],
             columns: [4, 9, 16, 10, 14],
@@ -399,6 +421,12 @@ impl Default for State {
             full: false,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Oscillators,
+    Sequencer,
 }
 
 fn voices(ui: &mut Ui, scope: &[f32]) {
@@ -494,8 +522,9 @@ pub(super) fn show(
         }
         voices(ui, scope);
         ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut state.panel, Panel::Oscillators, "Osc · Mix");
+            ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
             ui.toggle_value(&mut state.voicing, "Voice / Output");
-            ui.toggle_value(&mut state.sequencer, "Sequencer");
         });
         let mut controls = Controls {
             card,
@@ -505,11 +534,12 @@ pub(super) fn show(
         if state.voicing {
             ui.push_id(stamp.revision, |ui| controls.voicing(ui, params, scope));
         }
-        if state.sequencer {
+        if state.panel == Panel::Sequencer {
             sequence::show(ui, &mut controls, params, &mut state, scope);
         } else {
             state.interaction.paint = None;
             state.interaction.pitch = None;
+            controls.oscillators(ui, params, &patch);
         }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {

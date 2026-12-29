@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
-use crate::devices_editor::parameters::instrument_control;
+use crate::devices_editor::parameters::{
+    focus::Scope, instrument_control, record_touch, units::Quantity,
+};
 
 pub(super) struct Controls<'a, 'b> {
     pub card: Card<'a>,
@@ -12,6 +14,171 @@ pub(super) struct Controls<'a, 'b> {
 }
 
 impl Controls<'_, '_> {
+    pub(super) fn field(&mut self, ui: &mut Ui, p: &Parameter, label: &str) {
+        let Some((name, quantity, default)) = p.physical() else {
+            return;
+        };
+        let stamp = self.chain.session.stamp();
+        let scope = Scope::new(ui, self.card.id, stamp);
+        let caption = (!label.is_empty()).then(|| ui.label(theme::secondary(label)));
+        let (edit, mut response, touch) =
+            scope.field(ui, p.index, name, quantity, p.value(), default);
+        if let Some(caption) = caption {
+            response = response.labelled_by(caption.id);
+        }
+        record_touch(ui, self.card, self.chain, p.index, touch);
+        instrument_control(ui, &response, self.card, self.chain, p.index);
+        if let Some(value) = edit {
+            self.set(p, value);
+        }
+    }
+
+    pub(super) fn options(&mut self, ui: &mut Ui, p: &Parameter) {
+        if let Some((_, Quantity::Choices(options), _)) = p.physical() {
+            self.choices(ui, p, options);
+        }
+    }
+
+    pub(super) fn slider(&mut self, ui: &mut Ui, p: &Parameter, label: &str) {
+        let Some((name, scale, default)) = p.physical() else {
+            return;
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(153., ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().slider_width = 60.;
+                ui.spacing_mut().item_spacing.x = 3.;
+                let caption = ui.add_sized([40., 18.], egui::Label::new(theme::secondary(label)));
+                let stamp = self.chain.session.stamp();
+                let key = ui.id().with(("consort-slider", p.index));
+                let preview = ui
+                    .data(|data| data.get_temp::<(Stamp, f64)>(key))
+                    .filter(|(start, _)| *start == stamp);
+                let mut value = preview.map_or(p.value(), |(_, v)| v);
+                let response = ui
+                    .add(
+                        egui::Slider::new(&mut value, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .labelled_by(caption.id)
+                    .on_hover_text(name);
+                instrument_control(ui, &response, self.card, self.chain, p.index);
+                let cancel = ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape))
+                    || !response.enabled()
+                    || ((response.dragged() || response.drag_stopped())
+                        && !response.drag_started()
+                        && preview.is_none());
+                if !cancel {
+                    record_touch(
+                        ui,
+                        self.card,
+                        self.chain,
+                        p.index,
+                        crate::mixer::pointer_touch(ui, &response, value, p.value()),
+                    );
+                }
+                if !cancel && response.dragged() {
+                    ui.data_mut(|d| d.insert_temp(key, (stamp, value)));
+                } else {
+                    ui.data_mut(|d| d.remove::<(Stamp, f64)>(key));
+                    if !cancel && response.double_clicked() {
+                        self.set(p, default);
+                    } else if !cancel && (response.changed() || response.drag_stopped()) {
+                        self.set(p, value);
+                    }
+                }
+                if response.dragged() && !cancel {
+                    ui.label(scale.format(value));
+                } else {
+                    self.field(ui, p, "");
+                }
+            },
+        );
+    }
+
+    pub(super) fn oscillators(&mut self, ui: &mut Ui, params: &[Parameter], patch: &Patch) {
+        let Some(
+            [
+                oct1,
+                wave1,
+                oct2,
+                freq2,
+                wave2,
+                sync2,
+                oct3,
+                freq3,
+                wave3,
+                oct4,
+                freq4,
+                wave4,
+                sync4,
+                pwm,
+                mix1,
+                mix2,
+                mix3,
+                mix4,
+                noise,
+                ext,
+                color,
+                drive,
+            ],
+        ) = params.get(17..39)
+        else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            self.slider(ui, pwm, "PWM");
+            self.toggle(ui, drive, "Mixer drive");
+            self.options(ui, color);
+        });
+        for (i, (oct, freq, wave, sync)) in [
+            (oct1, None, wave1, None),
+            (oct2, Some(freq2), wave2, Some((sync2, "Sync → 1"))),
+            (oct3, Some(freq3), wave3, None),
+            (oct4, Some(freq4), wave4, Some((sync4, "Sync → 3"))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                ui.strong(format!("Osc {}", i + 1));
+                self.field(ui, oct, "");
+                if let Some(freq) = freq {
+                    self.field(ui, freq, "");
+                } else {
+                    ui.label(theme::secondary("Master"));
+                }
+                self.options(ui, wave);
+                patch.indicator(ui, &[I(5 + i), I(4)]);
+                if let Some((param, label)) = sync {
+                    self.toggle(ui, param, label);
+                }
+            });
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            for (param, label) in [
+                (mix1, "Osc 1"),
+                (mix3, "Osc 3"),
+                (noise, "Noise"),
+                (mix2, "Osc 2"),
+                (mix4, "Osc 4"),
+                (ext, "EXT"),
+            ] {
+                self.slider(ui, param, label);
+            }
+            let patched = patch.indicator(ui, &[I(19)]);
+            ui.label(theme::secondary(if patched {
+                "EXT · patched"
+            } else {
+                "EXT · VCA feedback"
+            }));
+        });
+    }
+
     pub(super) fn set(&mut self, p: &Parameter, value: f64) {
         if (p.value() - value).abs() > 1e-7 {
             self.commands.push(Command::SetDeviceParameter {
