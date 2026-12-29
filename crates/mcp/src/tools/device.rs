@@ -1067,9 +1067,6 @@ pub(super) fn edit(
     if name == "set_instrument_sidechain" {
         return instrument_sidechain_edit(args, session, stamp);
     }
-    if name == "move_device_to_track" {
-        return transfer_device(args, session, stamp);
-    }
     let track = super::track_id(args)?;
     if track == TrackId::MASTER
         && !matches!(
@@ -1227,10 +1224,11 @@ fn sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, Strin
     }))
 }
 
-fn transfer_device(
+pub(crate) fn transfer_device(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    plugins: Option<&crate::plugin_tools::PluginPublication>,
 ) -> Result<Value, String> {
     let source = super::track_id(args)?;
     let kind = match args["chain"].as_str() {
@@ -1260,7 +1258,18 @@ fn transfer_device(
         usize::try_from(requested).unwrap_or(end).min(end)
     };
     let result = session
-        .transfer_device(stamp, device, target, insert, args["copy"] == true)
+        .transfer_device(
+            stamp,
+            device,
+            target,
+            insert,
+            args["copy"] == true,
+            |plugin, kind| {
+                plugins.is_some_and(|catalog| {
+                    catalog.generation == stamp.generation && catalog.permits_transfer(plugin, kind)
+                })
+            },
+        )
         .map_err(session_error)?;
     Ok(
         json!({"index":insert,"sidechainCleared":result.sidechain_cleared,
@@ -1574,13 +1583,13 @@ fn arp_transfer_reports_only_actual_cc_detachments() {
     let before = session.document().manifest().clone();
     let call = |session: &mut ProjectSession, index, copy| {
         let stamp = session.stamp();
-        edit(
-            "move_device_to_track",
+        transfer_device(
             &json!({
                 "trackId":source,"targetTrackId":target,"chain":"midi","index":index,"copy":copy
             }),
             session,
             stamp,
+            None,
         )
     };
     assert!(call(&mut session, 1, true).is_err());

@@ -776,7 +776,7 @@ static TOOLS: &[Tool] = &[
     tool!("list_devices", ["devices"], Read, "List a track's audio insert effects.", "trackId":"integer"),
     tool!("add_device", ["devices"], Change, "Add a supported built-in audio effect and return its index.", "trackId":"integer", "kind":"integer"),
     tool!("remove_device", ["devices"], Destroy, "Remove an insert device.", "trackId":"integer", "deviceIndex":"integer"),
-    tool!("move_device_to_track", ["devices"], Change, "Move or copy a built-in device to another track in one undo step. Master (0) accepts audio effects. Out-of-range positions append. An instrument replaces the target instrument and a move also removes the source track. Moves carry device automation. Copies carry no automation. linksDropped reports detached CC and modulation routes.", "trackId":"integer","chain":"string","index":"integer","targetTrackId":"integer","atIndex":"integer?" = -1,"copy":"boolean?" = false),
+    tool!("move_device_to_track", ["devices"], Change, "Move or copy a device to another track in one undo step. Plug-ins require catalog sharing and edit permission. Playback requires separate approval at the destination. Master (0) accepts audio effects. Out-of-range positions append. An instrument replaces the target instrument and a move also removes the source track. Moves carry device automation. Copies carry no automation. linksDropped reports detached CC and modulation routes.", "trackId":"integer","chain":"string","index":"integer","targetTrackId":"integer","atIndex":"integer?" = -1,"copy":"boolean?" = false),
     tool!("move_device", ["devices"], Change, "Reorder an insert device.", "trackId":"integer", "fromIndex":"integer", "toIndex":"integer"),
     tool!("set_device_bypass", ["devices"], Change, "Bypass an insert effect. Index -1 addresses the instrument.", "trackId":"integer", "deviceIndex":"integer", "bypassed":"boolean"),
     tool!(
@@ -1449,7 +1449,6 @@ pub(crate) fn edit(
         | "set_track_instrument"
         | "set_device_sidechain"
         | "set_instrument_sidechain"
-        | "move_device_to_track"
         | "duplicate_effect_rack_chain"
         | "duplicate_midi_rack_chain"
         | "move_midi_rack_chain_device"

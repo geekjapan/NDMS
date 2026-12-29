@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use ndms_session::{DeviceKind, TrackId};
+use ndms_mcp::{ApprovedPlugin, PluginPermissions};
+use ndms_session::{DeviceKind, PluginId, RackEdit, TrackId};
 
 fn fixture(manifest: Value) -> ProjectSession {
     ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap())
@@ -286,4 +287,339 @@ fn arp_copy_clears_all_fields_of_a_nested_cc_address() {
         tracks[1]["midiEffects"][0],
         json!({"kind":0,"ccDestDevice":-1,"ccDestParam":-1,"ccDepth":0.375})
     );
+}
+
+const FX: PluginId = PluginId::Vst2(0x2345);
+const SYNTH: PluginId = PluginId::Vst3([0x31; 16]);
+
+fn publish(
+    server: &mut McpServer,
+    session: &ProjectSession,
+    entries: &[(PluginId, bool)],
+    edit_project: bool,
+) {
+    let entries = entries
+        .iter()
+        .map(|&(id, instrument)| ApprovedPlugin::new(id, "Fixture".into(), instrument, 1).unwrap())
+        .collect();
+    server.set_plugin_catalog(
+        session.stamp().generation,
+        Some(entries),
+        PluginPermissions {
+            edit_project,
+            ..Default::default()
+        },
+    );
+}
+
+fn reject(server: &mut McpServer, session: &mut ProjectSession, args: Value) {
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    owner(server, session, |client| {
+        let reply = client.tool("move_device_to_track", args, None);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    });
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn hosted_fx_requires_matching_project_edits_and_arrives_bypassed_on_master() {
+    for copy in [true, false] {
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&[0, 7, 0, 255])
+            .unwrap();
+        let mut session = ProjectSession::new(doc.with_manifest(json!({"formatVersion":39,
+            "tracks":[{"type":0,"devices":[{"builtinKind":-1,"pluginId":FX,"bypassed":false,
+                        "state":state,"pluginName":"Fixture","opaque":{"v":7}}],
+                "automation":[{"target":3,"deviceIndex":0,"pluginParamId":"vst2-p0","points":[{"beat":1,"value":0.3}]}]}]})).unwrap());
+        let source = session.track_id(0).unwrap();
+        let old = session.device_id(source, DeviceKind::Audio, 0).unwrap();
+        let before = session.document().manifest().clone();
+        let mut server =
+            McpServer::start_with_toolsets(0, Toolsets::parse("devices,plugins").unwrap()).unwrap();
+        let args =
+            json!({"trackId":source,"targetTrackId":0,"chain":"audio","index":0,"copy":copy});
+        reject(&mut server, &mut session, args.clone());
+        publish(&mut server, &session, &[(FX, false)], false);
+        reject(&mut server, &mut session, args.clone());
+        publish(
+            &mut server,
+            &session,
+            &[(PluginId::Vst2(0x2346), false)],
+            true,
+        );
+        reject(&mut server, &mut session, args.clone());
+        publish(&mut server, &session, &[(FX, false)], true);
+        owner(&mut server, &mut session, |client| {
+            assert_eq!(
+                result(&client.tool("move_device_to_track", args, None)),
+                json!({"index":0,"linksDropped":false,"sidechainCleared":false,"sourceTrackRemoved":false})
+            );
+        });
+        let after = session.document().manifest().clone();
+        let placed = session.master_audio_device_id(0).unwrap();
+        assert_ne!(old, placed);
+        let mut expected = before["tracks"][0]["devices"][0].clone();
+        expected["bypassed"] = json!(true);
+        assert_eq!(after["master"]["devices"][0], expected);
+        if copy {
+            assert_eq!(after["tracks"], before["tracks"]);
+            assert!(after["master"]["automation"].is_null());
+        } else {
+            assert_eq!(
+                after["master"]["automation"],
+                before["tracks"][0]["automation"]
+            );
+            assert!(session.hosted_device(source, old, FX).is_none());
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.hosted_device(source, old, FX).is_some());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.master_audio_device_id(0), Some(placed));
+        let back =
+            json!({"trackId":0,"targetTrackId":source,"chain":"audio","index":0,"atIndex":0});
+        owner(&mut server, &mut session, |client| {
+            assert_eq!(
+                result(&client.tool("move_device_to_track", back, None))["index"],
+                0
+            );
+        });
+        assert_ne!(session.device_id(source, DeviceKind::Audio, 0), Some(old));
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["devices"][0],
+            expected
+        );
+    }
+}
+
+#[test]
+fn hosted_instrument_checks_replacement_and_every_insert_removed_with_the_track() {
+    for copy in [true, false] {
+        let other = PluginId::Vst3([0x32; 16]);
+        let mut session = fixture(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":-1,"pluginId":SYNTH,"bypassed":false},"devices":[{"builtinKind":-1,"pluginId":FX}],
+             "automation":[{"target":3,"deviceIndex":-1,"pluginParamId":"gain","paramIndex":3,"points":[{"beat":0,"value":0.9}]}]},
+            {"type":1,"instrument":{"kind":-1,"pluginId":other,"bypassed":false},
+             "automation":[{"target":3,"deviceIndex":-1,"pluginParamId":"gain","paramIndex":1,"points":[]}]}]}));
+        let (source, target) = (session.track_id(0).unwrap(), session.track_id(1).unwrap());
+        let old = session
+            .device_id(source, DeviceKind::Instrument, 0)
+            .unwrap();
+        let replaced = session
+            .device_id(target, DeviceKind::Instrument, 0)
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let mut server =
+            McpServer::start_with_toolsets(0, Toolsets::parse("plugins,devices").unwrap()).unwrap();
+        let args = json!({"trackId":source,"targetTrackId":target,"chain":"instrument","index":9,"copy":copy});
+        for catalog in [
+            vec![(SYNTH, false), (other, true), (FX, false)],
+            vec![(SYNTH, true), (FX, false)],
+        ] {
+            publish(&mut server, &session, &catalog, true);
+            reject(&mut server, &mut session, args.clone());
+        }
+        publish(&mut server, &session, &[(SYNTH, true), (other, true)], true);
+        if !copy {
+            reject(&mut server, &mut session, args.clone());
+            publish(
+                &mut server,
+                &session,
+                &[(SYNTH, true), (other, true), (FX, false)],
+                true,
+            );
+        }
+        owner(&mut server, &mut session, |client| {
+            assert_eq!(
+                result(&client.tool("move_device_to_track", args, None))["sourceTrackRemoved"],
+                !copy
+            );
+        });
+        let placed = session
+            .device_id(target, DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_ne!(old, placed);
+        assert_ne!(replaced, placed);
+        assert!(session.hosted_device(target, replaced, other).is_none());
+        assert_eq!(
+            session.hosted_device(target, placed, SYNTH).unwrap().1["bypassed"],
+            true
+        );
+        let after = session.document().manifest().clone();
+        assert_eq!(
+            after["tracks"][usize::from(copy)]["automation"],
+            before["tracks"][usize::from(copy)]["automation"]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(session.hosted_device(target, replaced, other).is_some());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn rack_transfer_resets_child_approval_and_preserves_the_saved_rack() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    for copy in [true, false] {
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains.push(Chain {
+            effects: vec![Child {
+                plugin_id: FX.to_string(),
+                payload: Payload::Bytes(vec![0, 4, 255]),
+                bypassed: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":0,"devices":[{"builtinKind":5,"state":state}]},{"type":0}]}))
+                .unwrap(),
+        );
+        let source = session.track_id(0).unwrap();
+        let target = session.track_id(1).unwrap();
+        let rack = session.device_id(source, DeviceKind::Audio, 0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::ActivateHostedEffect {
+                        chain: 0,
+                        slot: 0,
+                        plugin_id: FX,
+                    },
+                }],
+            )
+            .unwrap();
+        let child = session.rack_effect_id(rack, 0, 0).unwrap();
+        let saved = session.rack_state(rack).unwrap();
+        let before = session.document().manifest().clone();
+        let args =
+            json!({"trackId":source,"targetTrackId":target,"chain":"audio","index":0,"copy":copy});
+        let mut server =
+            McpServer::start_with_toolsets(0, Toolsets::parse("plugins,devices").unwrap()).unwrap();
+        reject(&mut server, &mut session, args.clone());
+        publish(&mut server, &session, &[(FX, false)], true);
+        owner(&mut server, &mut session, |client| {
+            assert_eq!(
+                result(&client.tool("move_device_to_track", args, None))["index"],
+                0
+            );
+        });
+        let placed = session.device_id(target, DeviceKind::Audio, 0).unwrap();
+        assert_eq!(placed == rack, !copy);
+        assert_eq!(session.rack_state(placed).unwrap(), saved);
+        assert!(session.rack_effect_id(placed, 0, 0).is_none());
+        assert!(
+            session
+                .hosted_rack_effect(target, placed, child, FX)
+                .is_none()
+        );
+        assert_eq!(
+            session
+                .hosted_rack_effect(source, rack, child, FX)
+                .is_some(),
+            copy
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(
+            session
+                .hosted_rack_effect(source, rack, child, FX)
+                .is_some()
+        );
+        session.redo(session.stamp()).unwrap();
+        assert!(session.rack_effect_id(placed, 0, 0).is_none());
+    }
+}
+
+#[test]
+fn nested_drum_in_an_instrument_rack_checks_each_hosted_child_and_custom_code() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        instrument: Child {
+            plugin_id: SYNTH.to_string(),
+            payload: Payload::Bytes(vec![1, 2, 7]),
+            ..Default::default()
+        },
+        effects: vec![Child {
+            plugin_id: FX.to_string(),
+            payload: Payload::Bytes(vec![9, 13]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut custom = RackState::empty(RackKind::Audio);
+    custom.chains.push(Chain {
+        effects: vec![Child {
+            kind: 28,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let (doc, code) = doc.with_plugin_state(&custom.encode().unwrap()).unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({"formatVersion":39,"tracks":[
+        {"type":1,"instrument":{"kind":3,"state":state}}, {"type":1,"instrument":{"kind":-2}},
+        {"type":0,"devices":[{"builtinKind":5,"state":code},{"builtinKind":28},
+            {"builtinKind":4,"pluginId":FX},{"builtinKind":-1,"pluginId":FX,"state":"/invalid"}]}]})).unwrap());
+    let source = session.track_id(0).unwrap();
+    let target = session.track_id(1).unwrap();
+    let other = session.track_id(2).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins,devices").unwrap()).unwrap();
+    let args =
+        json!({"trackId":source,"targetTrackId":target,"chain":"instrument","index":0,"copy":true});
+    for entry in [(SYNTH, true), (FX, false)] {
+        publish(&mut server, &session, &[entry], true);
+        reject(&mut server, &mut session, args.clone());
+    }
+    publish(&mut server, &session, &[(SYNTH, true), (FX, false)], true);
+    for index in 0..4 {
+        reject(
+            &mut server,
+            &mut session,
+            json!({"trackId":other,"targetTrackId":target,"chain":"audio","index":index,"copy":true}),
+        );
+    }
+    for copy in [true, false] {
+        let mut args = args.clone();
+        args["copy"] = json!(copy);
+        owner(&mut server, &mut session, |client| {
+            assert_eq!(
+                result(&client.tool("move_device_to_track", args, None))["sourceTrackRemoved"],
+                !copy
+            );
+        });
+        let id = session
+            .device_id(target, DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(session.rack_state(id).unwrap(), rack);
+        let address = ndms_session::RackHostedAddress {
+            drum: Some(0),
+            chain: 0,
+            slot: None,
+        };
+        assert!(session.rack_hosted_id(id, address).is_none());
+        session.undo(session.stamp()).unwrap();
+    }
 }

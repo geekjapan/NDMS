@@ -34,6 +34,7 @@ pub(crate) struct Call {
     pub target: Target,
     pub arguments: Value,
     pub expected: Option<Stamp>,
+    transfer_catalog: Option<std::sync::Arc<crate::plugin_tools::PluginPublication>>,
     toolsets: Toolsets,
 }
 
@@ -227,6 +228,7 @@ pub(crate) fn dispatch(
                     arguments,
                     expected,
                     toolsets: *toolsets,
+                    transfer_catalog: None,
                 });
             } else {
                 return invalid("Unknown or disabled tool");
@@ -258,6 +260,7 @@ pub(crate) fn dispatch(
                         arguments,
                         expected,
                         toolsets: *toolsets,
+                        transfer_catalog: None,
                     }),
                     Ok(Err(validation)) => Dispatch::Reply(tool_response(id, Ok(validation), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
@@ -328,6 +331,7 @@ pub(crate) fn dispatch(
                         arguments,
                         expected,
                         toolsets: *toolsets,
+                        transfer_catalog: None,
                     }),
                     Ok(None) => Dispatch::Reply(tool_response(id, Ok(json!(-1)), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message.into()), None)),
@@ -354,6 +358,7 @@ pub(crate) fn dispatch(
                         arguments,
                         expected,
                         toolsets: *toolsets,
+                        transfer_catalog: None,
                     }),
                     Err(result) => Dispatch::Reply(tool_response(id, Ok(result), None)),
                 };
@@ -374,6 +379,7 @@ pub(crate) fn dispatch(
                         arguments,
                         expected,
                         toolsets: *toolsets,
+                        transfer_catalog: None,
                     }),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
                 };
@@ -406,6 +412,12 @@ pub(crate) fn dispatch(
                 arguments,
                 expected,
                 toolsets: *toolsets,
+                transfer_catalog: catalogs
+                    .host
+                    .plugins
+                    .as_ref()
+                    .filter(|_| tool.name == "move_device_to_track")
+                    .cloned(),
             });
         }
         _ => return Dispatch::Reply(error(id, -32601, "Method not found")),
@@ -490,6 +502,23 @@ impl Call {
             }
             Access::Change | Access::Destroy | Access::MonitorControl => {
                 match self.expected.or(observed) {
+                    Some(stamp)
+                        if stamp == session.stamp() && tool.name == "move_device_to_track" =>
+                    {
+                        let plugins = self.transfer_catalog.as_ref().filter(|grant| {
+                            published
+                                .host
+                                .plugins
+                                .as_ref()
+                                .is_some_and(|current| std::sync::Arc::ptr_eq(grant, current))
+                        });
+                        tools::device::transfer_device(
+                            &self.arguments,
+                            session,
+                            stamp,
+                            plugins.map(AsRef::as_ref),
+                        )
+                    }
                     Some(stamp)
                         if stamp == session.stamp() && tool.name == "set_automation_points" =>
                     {
@@ -1331,5 +1360,65 @@ mod tests {
             json!({"trackId":track,"outputUid":"synthetic"}),
         );
         assert!(matches!(routed, Dispatch::Reply(reply) if reply["error"].is_object()));
+    }
+    #[test]
+    fn queued_device_transfer_requires_the_original_publication_and_project() {
+        use crate::plugin_tools::{ApprovedPlugin, PluginPermissions, PluginPublication};
+        use ndms_session::PluginId;
+        let id = PluginId::Vst2(0x2345);
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion":39,
+        "tracks":[{"type":0,"devices":[{"builtinKind":-1,"pluginId":id}]},{"type":0}]}))
+                .unwrap(),
+        );
+        let stamp = session.stamp();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"move_device_to_track","arguments":{"trackId":session.track_id(0).unwrap(),
+            "chain":"audio","index":0,"targetTrackId":session.track_id(1).unwrap()},"_meta":{(EXPECTED_KEY):stamp}}});
+        let catalog = |generation, revision| {
+            let mut catalogs = LocalCatalogs::default();
+            catalogs.host.plugins = Some(std::sync::Arc::new(PluginPublication::new(
+                generation,
+                vec![ApprovedPlugin::new(id, "Fixture".into(), false, revision).unwrap()],
+                PluginPermissions {
+                    edit_project: true,
+                    ..Default::default()
+                },
+                0,
+            )));
+            catalogs
+        };
+        let initial = catalog(stamp.generation, 1);
+        let replaced = catalog(stamp.generation, 2);
+        let wrong_project = catalog(stamp.generation + 1, 1);
+        let absent = LocalCatalogs::default();
+        for (queued, current, permitted) in [
+            (&initial, &absent, false),
+            (&absent, &initial, false),
+            (&initial, &replaced, false),
+            (&wrong_project, &wrong_project, false),
+            (&initial, &initial, true),
+        ] {
+            let Dispatch::Project(call) = dispatch(
+                request.to_string().as_bytes(),
+                &Toolsets::parse("devices,plugins").unwrap(),
+                &Publications::default(),
+                true,
+                queued,
+            ) else {
+                panic!("expected a project tool")
+            };
+            let reply = call.run(
+                &mut session,
+                &mut TransportView::default(),
+                None,
+                current,
+                48000,
+                |_, _, _| unreachable!(),
+            );
+            assert_eq!(reply["result"]["isError"], !permitted, "{reply}");
+            assert_eq!(session.stamp() == stamp, !permitted);
+        }
     }
 }

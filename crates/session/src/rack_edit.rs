@@ -38,7 +38,7 @@ pub(super) fn read_at(
     read_bounded(document, node, position.into(), &mut Default::default())
 }
 
-fn read_bounded(
+pub(crate) fn read_bounded(
     document: &ProjectDocument,
     node: &Value,
     position: Location,

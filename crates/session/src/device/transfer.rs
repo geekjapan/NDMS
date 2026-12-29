@@ -3,13 +3,13 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_midi_effects::MidiEffectKind;
-use ndms_racks::{grouping::paths, links::LinkOwner};
+use ndms_racks::{RackReadBudget, RackState, grouping::paths, links::LinkOwner};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
 use crate::identity::{DevicePosition, items};
 use crate::rack_transactions::midi_learn;
-use crate::{Command, DeviceId, DeviceKind, ProjectSession, SessionError, TrackId};
+use crate::{Command, DeviceId, DeviceKind, PluginId, ProjectSession, SessionError, TrackId};
 
 use super::{
     Address, Location, automation_address, bus_mut, clipboard::DeviceSnapshot, code, decode_index,
@@ -61,7 +61,8 @@ pub(super) enum Policy {
 }
 
 impl ProjectSession {
-    /// Transfer in one history step and report detached routes to the caller.
+    /// Transfer in one history step. The caller can authorize placement by plug-in
+    /// ID and role, but playback still needs fresh approval at the destination.
     pub fn transfer_device(
         &mut self,
         expected: crate::Stamp,
@@ -69,12 +70,45 @@ impl ProjectSession {
         track: TrackId,
         index: usize,
         copy: bool,
+        approved: impl Fn(PluginId, DeviceKind) -> bool,
     ) -> Result<DeviceTransferResult, SessionError> {
         self.check_stamp(expected)?;
+        let location = Location::resolve(&self.current.ids, device)?;
+        let mut budget = RackReadBudget::default();
+        let mut check =
+            |position: Location| check_placement(self, position, &mut budget, &approved);
+        check(location)?;
+        if location.kind() == DeviceKind::Instrument {
+            let target = self
+                .track_index(track)
+                .ok_or(SessionError::UnknownTrack(track))?;
+            check(Location::Track(DevicePosition {
+                track: target,
+                kind: DeviceKind::Instrument,
+                index: 0,
+            }))?;
+            if !copy {
+                // An instrument move also removes all inserts on the source track.
+                let source = location.track()?.track;
+                for kind in [DeviceKind::Audio, DeviceKind::Midi] {
+                    for index in 0..self.current.ids.0[source].devices(kind).len() {
+                        check(Location::Track(DevicePosition {
+                            track: source,
+                            kind,
+                            index,
+                        }))?;
+                    }
+                }
+            }
+        }
         let mut result = DeviceTransferResult::default();
         let preview = self.build_preview(
             expected,
             |edit| {
+                if !copy {
+                    // Rack child IDs are local playback permissions, never project data.
+                    edit.ids.1.remove(&device);
+                }
                 result = transfer(edit, device, track, index, copy, Policy::Report)?;
                 Ok(())
             },
@@ -83,6 +117,91 @@ impl ProjectSession {
         self.commit_preview(preview)?;
         Ok(result)
     }
+}
+
+fn check_placement(
+    session: &ProjectSession,
+    location: Location,
+    budget: &mut RackReadBudget,
+    approved: &dyn Fn(PluginId, DeviceKind) -> bool,
+) -> Result<(), SessionError> {
+    let kind = location.kind();
+    let document = session.document();
+    let row = location.node(document.manifest());
+    if kind == DeviceKind::Instrument && !row.is_object() && !row.is_null() {
+        return Err(SessionError::MalformedField("instrument"));
+    }
+    if let Some(plugin) = crate::hosted::id(row)? {
+        if !crate::hosted::supports(row, kind, plugin) || !approved(plugin, kind) {
+            return Err(unapproved());
+        }
+        for field in ["state", "preview"] {
+            if !row[field].is_null()
+                && !row[field]
+                    .as_str()
+                    .is_some_and(|path| path.is_empty() || path.starts_with("plugin-states/"))
+            {
+                return Err(SessionError::InvalidEdit("invalid plug-in state reference"));
+            }
+        }
+        return Ok(());
+    }
+    let code = code(row, kind)?;
+    match (kind, code) {
+        (DeviceKind::Audio, 5) | (DeviceKind::Midi, 6) | (DeviceKind::Instrument, 3 | 4) => {
+            let rack = crate::rack_edit::read_bounded(document, row, location, budget)?;
+            check_rack(&rack, approved)
+        }
+        (DeviceKind::Instrument, -2) => Ok(()),
+        (DeviceKind::Instrument, n)
+            if u32::try_from(n).is_ok_and(DeviceKind::supports_builtin_instrument) =>
+        {
+            Ok(())
+        }
+        _ if kind.supports_builtin_effect(code) => Ok(()),
+        _ => Err(SessionError::InvalidEdit("unsupported device transfer")),
+    }
+}
+
+fn check_rack(
+    rack: &RackState,
+    approved: &dyn Fn(PluginId, DeviceKind) -> bool,
+) -> Result<(), SessionError> {
+    for chain in &rack.chains {
+        let children = std::iter::once((DeviceKind::Instrument, &chain.instrument))
+            .chain(chain.effects.iter().map(|child| (DeviceKind::Audio, child)))
+            .chain(chain.midi.iter().map(|child| (DeviceKind::Midi, child)));
+        for (kind, child) in children {
+            if !child.plugin_id.is_empty() {
+                let plugin = child.plugin_id.parse().map_err(|_| unapproved())?;
+                if child.kind != -1
+                    || child.payload.bytes().is_none()
+                    || kind == DeviceKind::Midi
+                    || !approved(plugin, kind)
+                {
+                    return Err(unapproved());
+                }
+            }
+            if matches!(
+                (kind, child.kind),
+                (DeviceKind::Audio, 28) | (DeviceKind::Instrument, 20) | (DeviceKind::Midi, 7)
+            ) {
+                return Err(SessionError::InvalidEdit(
+                    "Custom devices require local review",
+                ));
+            }
+            if let Some(inner) = child.payload.rack() {
+                check_rack(inner, approved)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unapproved() -> SessionError {
+    SessionError::InvalidEdit(
+        "device transfer needs project edit permission for every affected plug-in",
+    )
 }
 
 pub(super) fn transfer(
@@ -138,7 +257,7 @@ pub(super) fn transfer(
     if let (Some(source), LinkOwner::Track(destination)) = (source, destination)
         && kind == DeviceKind::Instrument
     {
-        if policy != Policy::Card {
+        if policy == Policy::Strict {
             validate_builtin_instrument_replacement(edit, source.track)?;
         }
         result.links_dropped = transfer_instrument(edit, source, destination, copy, policy)?;
@@ -159,10 +278,10 @@ pub(super) fn transfer(
     }
     let old_track = bus_mut(&mut edit.manifest, owner);
     let effect = &old_track[field(kind)][slot];
-    if policy != Policy::Card && defaults(kind, code(effect, kind)?).is_none() {
+    if policy == Policy::Strict && defaults(kind, code(effect, kind)?).is_none() {
         return Err(SessionError::InvalidEdit("effect kind is unavailable"));
     }
-    let mut effect = transfer_row(effect);
+    let mut effect = transfer_row(effect, policy);
     if kind == DeviceKind::Midi && has_cc_destination(&effect) {
         let nested = policy == Policy::Report
             && effect["kind"] == MidiEffectKind::Arpeggiator as i32
@@ -220,7 +339,13 @@ pub(super) fn transfer(
             result.links_dropped = true;
         }
         list(bus_mut(&mut edit.manifest, owner), field(kind))?.remove(slot);
-        effect_ids(edit, owner, kind).remove(slot)
+        let original = effect_ids(edit, owner, kind).remove(slot);
+        if policy == Policy::Report && !effect["pluginId"].is_null() {
+            // A round trip must not revive a previous playback or state grant.
+            DeviceId::new()
+        } else {
+            original
+        }
     };
 
     let mapping = (0..target_count)
@@ -276,8 +401,11 @@ fn resume_lane(lane: &mut Value) {
 }
 
 // Runtime handles belong to the old track and must never grant access on the new one.
-fn transfer_row(row: &Value) -> Value {
+fn transfer_row(row: &Value, policy: Policy) -> Value {
     let mut row = row.clone();
+    if policy == Policy::Report && !row["pluginId"].is_null() {
+        row["bypassed"] = json!(true);
+    }
     if let Some(fields) = row.as_object_mut() {
         fields.remove("ndmsCustomInstance");
         fields.remove("ndmsCustomProgram");
@@ -292,9 +420,11 @@ fn transfer_instrument(
     copy: bool,
     policy: Policy,
 ) -> Result<bool, SessionError> {
-    validate_builtin_instrument_replacement(edit, destination)?;
+    if policy != Policy::Report {
+        validate_builtin_instrument_replacement(edit, destination)?;
+    }
     let links = (policy != Policy::Report).then(|| modulation_count(&edit.manifest));
-    let mut instrument = transfer_row(get(edit, source));
+    let mut instrument = transfer_row(get(edit, source), policy);
     if instrument["kind"] == -2 {
         return Err(SessionError::InvalidEdit("source instrument is empty"));
     }
@@ -383,13 +513,14 @@ fn transfer_instrument(
     }
     let source_identity = &edit.ids.0[source.track];
     let source_track = source_identity.id;
-    let instrument_id = if copy {
-        DeviceId::new()
-    } else {
-        source_identity
-            .instrument
-            .expect("identity came from an instrument")
-    };
+    let instrument_id =
+        if copy || (policy == Policy::Report && !target["instrument"]["pluginId"].is_null()) {
+            DeviceId::new()
+        } else {
+            source_identity
+                .instrument
+                .expect("identity came from an instrument")
+        };
     edit.ids.0[destination].instrument = Some(instrument_id);
     if !copy {
         edit.apply_all(&[Command::DeleteTrack {
