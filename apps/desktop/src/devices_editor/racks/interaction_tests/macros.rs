@@ -522,3 +522,87 @@ fn direct_mapping_reads_the_loop_switch_of_an_embedded_sampler() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.rack_state(rack).unwrap(), before);
 }
+
+#[test]
+fn map_mode_leaves_unapproved_hosted_children_bypassed() {
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let plugin_id = ndms_plugins::PluginId::Vst3([23; 16]);
+    let title = format!("{plugin_id} · Bypassed");
+    apply(
+        &mut session,
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::AddHostedEffect {
+                chain: 0,
+                plugin_id,
+            },
+        }],
+    );
+    let before = session.rack_state(rack).unwrap();
+    assert!(before.chains[0].effects[0].bypassed);
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in [
+        "Macros",
+        "Macro 1",
+        "Map",
+        "Chain 1",
+        &title,
+        "No available controls.",
+        "Done",
+    ] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
+
+#[test]
+fn direct_mapping_to_a_nested_drum_macro_preserves_the_other_slots() {
+    let (mut session, track, rack) = graph_rack(DeviceKind::Instrument, 3);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::SetChainInstrument {
+                chain: 0,
+                instrument_kind: 4,
+            }),
+            edit(RackEdit::SetMacro {
+                index: 0,
+                name: None,
+                value: Some(0.75),
+            }),
+        ],
+    );
+    let before = session.rack_state(rack).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1", "Drum Rack"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let edits = click(&ctx, &mut editor, &session, track, "Macro 2");
+    apply(&mut session, &edits);
+    let after = session.rack_state(rack).unwrap();
+    let target = after.mappings[0];
+    assert_eq!((target.chain, target.device, target.parameter), (0, -1, 1));
+    let drum = after.chains[0].instrument.payload.rack().unwrap();
+    let mut expected = before.chains[0]
+        .instrument
+        .payload
+        .rack()
+        .unwrap()
+        .macro_values;
+    expected[1] = 0.75 * 0.3;
+    assert_eq!(drum.macro_values, expected);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
