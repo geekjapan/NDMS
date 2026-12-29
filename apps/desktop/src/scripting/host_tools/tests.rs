@@ -177,7 +177,11 @@ fn project_with_frames(
 }
 
 fn host_button(app: &mut Desktop, ctx: &Context, label: &str) {
-    use egui::accesskit::{ActionRequest, NodeId, Role};
+    host_control(app, ctx, label, egui::accesskit::Role::Button);
+}
+
+fn host_control(app: &mut Desktop, ctx: &Context, label: &str, role: egui::accesskit::Role) {
+    use egui::accesskit::{ActionRequest, NodeId};
     let mut frame = |click: Option<NodeId>| {
         ctx.run(
             egui::RawInput {
@@ -204,7 +208,7 @@ fn host_button(app: &mut Desktop, ctx: &Context, label: &str) {
     let nodes = frame(None).platform_output.accesskit_update.unwrap().nodes;
     let target = nodes
         .iter()
-        .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+        .find(|(_, node)| node.role() == role && node.label() == Some(label))
         .unwrap_or_else(|| panic!("Missing host button {label}"))
         .0;
     frame(Some(target));
@@ -643,4 +647,73 @@ fn f2315_script_scan_creates_only_missing_presets_after_review() {
     assert_eq!(fs::read_to_string(output).unwrap(), saved);
     assert_eq!(fs::read(wave).unwrap(), original);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+#[ignore = "requires Python 3 for local fixtures and sibling ndms-script-host"]
+fn f2315_script_packages_only_apply_the_selected_managed_items() {
+    use egui::accesskit::Role;
+    for (source, kind, label, file) in [
+        (" PAcKs ", "packs", "First approved pack", "alpha.wav"),
+        ("SKILLS", "skills", "First approved skill", "SKILL.md"),
+    ] {
+        let (root, ctx, mut app) = audio_project(
+            br#"
+            tool({can:"destroy",run({op,source,ids}){return nota[op]({source,ids});}});
+        "#,
+        );
+        let root = root.path().canonicalize().unwrap();
+        let store = app.share_script_download_fixture(&root, kind);
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        let foreign = root.join("keep");
+        std::fs::write(&foreign, b"keep").unwrap();
+        app.tick_mcp(&ctx);
+        let install =
+            json!({"op":"install_downloads","source":source,"ids":[" alpha ","bravo","alpha"]});
+        let remove = json!({"op":"remove_downloads","source":source,"ids":["alpha"]});
+        assert!(run(&mut app, &ctx, install.clone()).is_none());
+        grant(&mut app, "install_downloads");
+        assert!(run(&mut app, &ctx, remove.clone()).is_none());
+        submit(&mut app, &ctx, install.clone());
+        host_button(&mut app, &ctx, "Decline");
+        finish_review(&mut app, &ctx);
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        assert!(store.installed().unwrap().is_empty());
+        submit(&mut app, &ctx, install);
+        host_control(&mut app, &ctx, label, Role::CheckBox);
+        assert!(store.installed().unwrap().is_empty());
+        host_button(&mut app, &ctx, "Install selected (1)");
+        finish_review(&mut app, &ctx);
+        assert_eq!(
+            result(&app),
+            &json!([{"id":"alpha","outcome":"installed"},{"id":"bravo","outcome":"denied"}])
+        );
+        let items = store.installed().unwrap();
+        assert_eq!(items.len(), 1);
+        let path = store.data_path(&items[0]).join(file);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+
+        app.tick_mcp(&ctx);
+        grant(&mut app, "remove_downloads");
+        let mut unknown = remove.clone();
+        unknown["ids"] = json!(["keep"]);
+        let id = run(&mut app, &ctx, unknown).unwrap();
+        dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
+        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        submit(&mut app, &ctx, remove.clone());
+        host_button(&mut app, &ctx, "Decline");
+        finish_review(&mut app, &ctx);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        submit(&mut app, &ctx, remove);
+        host_control(&mut app, &ctx, label, Role::CheckBox);
+        assert!(path.exists());
+        host_button(&mut app, &ctx, "Remove selected (1)");
+        finish_review(&mut app, &ctx);
+        assert_eq!(result(&app), &json!([{"id":"alpha","outcome":"removed"}]));
+        assert!(!path.exists());
+        assert!(store.installed().unwrap().is_empty());
+        assert_eq!(std::fs::read(foreign).unwrap(), b"keep");
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
 }

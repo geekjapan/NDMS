@@ -10,22 +10,69 @@ const SCRIPT_TOOLS: &[&str] = &[
     "export_stems",
     "convert_audio_to_midi",
     "separate_stems",
+    "install_downloads",
+    "remove_downloads",
     "save_preset",
     "scan_sample_packs",
 ];
 
 type ScriptReply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
 
-fn bind(
-    name: &str,
-    arguments: &mut Value,
-    tools: &Toolsets,
-    host: &HostPublications,
-) -> Result<HostAction, String> {
+fn normalize_downloads(args: &mut Value) -> Result<(), String> {
+    let source = match args["source"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "samples" | "packs" => "packs",
+        "skills" => "skills",
+        _ => return Err("Choose a shared local pack or skill catalog".into()),
+    };
+    args["source"] = json!(source);
+    let ids = args["ids"].as_array_mut().ok_or("Expected download IDs")?;
+    let skills = source == "skills";
+    let limit = if skills { 20 } else { 10 };
+    if ids.is_empty() || ids.len() > limit {
+        return Err("Invalid download count".into());
+    }
+    let mut clean = Vec::new();
+    for id in ids.iter() {
+        let id = id.as_str().ok_or("Expected a download ID")?.trim();
+        if id.is_empty()
+            || (skills && (!(2..=63).contains(&id.len()) || id.starts_with('-')))
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            return Err("Invalid local download ID".into());
+        }
+        if !clean.iter().any(|v: &Value| v == id) {
+            clean.push(json!(id));
+        }
+    }
+    *ids = clean;
+    Ok(())
+}
+
+fn bind(name: &str, arguments: &mut Value, tools: &Toolsets) -> Result<(), String> {
     let tool = tools::catalog(tools)
         .find(|tool| tool.name == name && SCRIPT_TOOLS.contains(&name))
         .ok_or("Unknown script host operation")?;
     tool.bind(arguments)?;
+    if matches!(name, "install_downloads" | "remove_downloads") {
+        normalize_downloads(arguments)?;
+    }
+    Ok(())
+}
+
+fn action(
+    name: &str,
+    arguments: &Value,
+    tools: &Toolsets,
+    host: &HostPublications,
+) -> Result<HostAction, String> {
     if name == "scan_sample_packs" {
         return Ok(HostAction::MosaicPack(crate::MosaicPackAction::Scan));
     }
@@ -35,13 +82,12 @@ fn bind(
 impl McpServer {
     /// Validate in the isolated worker without a server, project or device access.
     pub fn bind_script_host_arguments(name: &str, arguments: &mut Value) -> Result<(), String> {
-        bind(
-            name,
-            arguments,
-            &Toolsets::default(),
-            &HostPublications::default(),
-        )
-        .map(|_| ())
+        let tools = Toolsets::default();
+        bind(name, arguments, &tools)?;
+        if matches!(name, "install_downloads" | "remove_downloads") {
+            return Ok(());
+        }
+        action(name, arguments, &tools, &HostPublications::default()).map(|_| ())
     }
 
     /// The owner chooses a subset of this publication for the reviewed local script.
@@ -58,6 +104,10 @@ impl McpServer {
                     .filter(|name| {
                         SCRIPT_TOOLS.contains(name)
                             && host.enabled(name)
+                            && (!matches!(*name, "install_downloads" | "remove_downloads")
+                                || host.catalog.as_ref().is_some_and(|catalog| {
+                                    catalog.offers_script_download(name, &self.toolsets)
+                                }))
                             && (crate::AnalysisKind::tool(name).is_none()
                                 || host.analysis_generation == Some(stamp.generation))
                     }),
@@ -81,8 +131,10 @@ impl McpServer {
             .ok_or("Script host permission or project changed")?;
         let action = {
             let catalogs = self.catalogs.lock().expect("MCP catalog lock");
-            bind(tool, &mut arguments, &self.toolsets, &catalogs.host)?
+            bind(tool, &mut arguments, &self.toolsets)?;
+            action(tool, &arguments, &self.toolsets, &catalogs.host)?
         };
+        let downloads = matches!(action, HostAction::Downloads(_));
         let (reply, mut receiver) = oneshot::channel();
         let request = HostRequest {
             rpc_id: Value::Null,
@@ -95,7 +147,7 @@ impl McpServer {
             reply,
         };
         let poll = Box::new(move || match receiver.try_recv() {
-            Ok(reply) => Some(decode_reply(reply)),
+            Ok(reply) => Some(decode_reply(reply, downloads)),
             Err(oneshot::error::TryRecvError::Empty) => None,
             Err(oneshot::error::TryRecvError::Closed) => {
                 Some(Err(HostRequestError::Disconnected.message().into()))
@@ -105,7 +157,7 @@ impl McpServer {
     }
 }
 
-fn decode_reply(reply: Value) -> Result<(Stamp, Value), String> {
+fn decode_reply(reply: Value, downloads: bool) -> Result<(Stamp, Value), String> {
     let result = &reply["result"];
     let invalid = "Invalid host receipt";
     let text = result["content"][0]["text"].as_str().ok_or(invalid)?;
@@ -114,7 +166,19 @@ fn decode_reply(reply: Value) -> Result<(Stamp, Value), String> {
     }
     let stamp = serde_json::from_value(result["_meta"]["ndms.dev/projectStamp"].clone())
         .map_err(|_| invalid)?;
-    let value = serde_json::from_str(text).map_err(|_| invalid)?;
+    let mut value: Value = serde_json::from_str(text).map_err(|_| invalid)?;
+    if downloads {
+        // The desktop MCP receipt uses status/skipped. CatalogBridge returns outcome/denied.
+        for row in value.as_array_mut().ok_or(invalid)? {
+            let status = row["status"].as_str().ok_or(invalid)?;
+            let outcome = if status == "skipped" {
+                "denied"
+            } else {
+                status
+            };
+            *row = json!({"id":row["id"], "outcome":outcome});
+        }
+    }
     Ok((stamp, value))
 }
 
@@ -122,6 +186,54 @@ fn decode_reply(reply: Value) -> Result<(Stamp, Value), String> {
 mod tests {
     use super::*;
     use crate::{ControllerAction, ControllerGrants, HostOutcome};
+
+    #[test]
+    fn script_downloads_use_pinned_names_limits_and_only_current_managed_items() {
+        use crate::{DownloadEntry, DownloadSource};
+        let mut session = ProjectSession::new(ndms_project::ProjectDocument::new());
+        let mut server =
+            McpServer::start_with_toolsets(0, Toolsets::parse("scripting,library").unwrap())
+                .unwrap();
+        server.poll(&mut session);
+        let stamp = session.stamp();
+        let entry = DownloadEntry {
+            source: DownloadSource::Packs,
+            id: "local".into(),
+            name: "Local test".into(),
+            version: "1".into(),
+            installed_version: None,
+            available: true,
+        };
+        server.set_download_requests_enabled(true);
+        server.set_download_catalog(Some(
+            DownloadCatalog::new(vec![entry.clone()], true).unwrap(),
+        ));
+        assert!(server.script_host_tools(stamp).1.is_empty());
+        server.set_download_catalog(Some(DownloadCatalog::new(vec![entry], false).unwrap()));
+        let (version, names) = server.script_host_tools(stamp);
+        assert_eq!(names, ["install_downloads"]);
+        let call = |name, args| server.script_host_request(stamp, version, name, args);
+        let args = json!({"source":"samples","ids":["local"]});
+        for name in ["INSTALL_DOWNLOADS", "remove_downloads"] {
+            assert!(call(name, args.clone()).is_err());
+        }
+        for bad in [
+            json!({"source":"packs","ids":["local"],"Update":true}),
+            json!({"source":"packs","ids":["LOCAL"]}),
+            json!({"source":"packs","ids":["../local"]}),
+            json!({"source":"packs","ids":["local","missing"]}),
+            json!({"source":"packs","ids":vec!["local";11]}),
+            json!({"source":"skills","ids":["local"]}),
+            json!({"source":"plugins","ids":["local"]}),
+        ] {
+            assert!(call(names[0], bad).is_err());
+        }
+        let (request, mut result) = call(names[0], args).unwrap();
+        server.set_download_request_permissions(false, true);
+        assert!(request.is_cancelled());
+        drop(request);
+        assert!(result().unwrap().is_err());
+    }
 
     #[test]
     fn local_requests_intersect_unique_catalog_entries_with_enabled_toolsets() {

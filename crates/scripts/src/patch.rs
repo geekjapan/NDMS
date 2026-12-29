@@ -878,6 +878,7 @@ impl<'a> Graph<'a> {
                                     | ("draft_custom_device", "request")
                                     | ("read_user_tool", "id")
                                     | ("list_downloads", "filter" | "refresh")
+                                    | ("install_downloads", "update")
                                     | ("load_mosaic_preset", "trackId" | "folder" | "chain")
                                     | ("import_sfz", "trackId" | "controllers")
                                     | ("import_sf2", "trackId" | "preset")

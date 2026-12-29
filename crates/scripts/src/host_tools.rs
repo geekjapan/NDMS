@@ -15,6 +15,8 @@ pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("scan_sample_packs", &[]),
 ];
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("install_downloads", &["source", "ids", "update"]),
+    ("remove_downloads", &["source", "ids"]),
     ("save_preset", &["trackId", "deviceIndex", "displayName"]),
     (
         "export_master",

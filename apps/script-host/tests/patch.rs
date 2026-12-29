@@ -412,6 +412,14 @@ fn local_host_blocks_use_mcp_defaults_and_require_one_live_grant_on_run() {
             json!({"trackId":1,"deviceIndex":-1,"displayName":"Fixture"}),
         ),
         ("scan_sample_packs", json!({})),
+        (
+            "install_downloads",
+            json!({"source":"packs","ids":["alpha"]}),
+        ),
+        (
+            "remove_downloads",
+            json!({"source":"skills","ids":["alpha"]}),
+        ),
     ] {
         let mut patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
             "blocks":[{"id":"start","type":"event.run"},
@@ -440,6 +448,11 @@ fn local_host_blocks_use_mcp_defaults_and_require_one_live_grant_on_run() {
             assert_eq!(args["format"], "wav");
         } else if name == "convert_audio_to_midi" {
             assert_eq!(args["mode"], "harmony");
+        } else if name == "install_downloads" {
+            assert_eq!(
+                *args,
+                json!({"source":"packs","ids":["alpha"],"update":false})
+            );
         } else {
             assert_eq!(*args, params);
         }

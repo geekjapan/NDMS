@@ -50,6 +50,8 @@ impl Access {
                         "export_stems" => "Request a stem export to a new folder",
                         "convert_audio_to_midi" => "Request local audio to MIDI conversion",
                         "separate_stems" => "Request local stem separation",
+                        "install_downloads" => "Request local skill or sample pack installation",
+                        "remove_downloads" => "Request removal of managed skills or sample packs",
                         "save_preset" => "Request a new Browser preset",
                         "scan_sample_packs" => "Request Mosaic presets for installed packs",
                         _ => continue,
@@ -72,6 +74,18 @@ impl Access {
 }
 
 pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2] {
+    if matches!(name, "install_downloads" | "remove_downloads") {
+        ui.strong(if name == "remove_downloads" {
+            "Review removal of managed packages?"
+        } else {
+            "Review a local package install or update?"
+        });
+        ui.monospace(args.to_string());
+        ui.label(
+            "Select each package in the next dialog. Project undo does not cover package changes.",
+        );
+        return ["Review packages", "Cancel"];
+    }
     if name == "save_preset" {
         ui.strong("Review a new Browser preset?");
         ui.monospace(args.to_string());
