@@ -95,28 +95,8 @@ impl StreamedAudio {
 
     /// Compute the bundle reference from the private WAV, independent of its filename.
     pub fn sample_reference(&self) -> Result<String, ProjectError> {
-        let source = self.source();
-        if source.frames == 0 {
-            return Err(ProjectError::InvalidManifest("empty sample".into()));
-        }
-        let mut digest = sample_digest(source.channels, source.sample_rate, source.frames);
-        let mut block = Audio {
-            sample_rate: source.sample_rate,
-            frames: vec![[0.0; 2]; source.frames.min(4096)],
-        };
-        let mut offset = 0;
-        while offset < source.frames {
-            block.frames.truncate(source.frames - offset);
-            let read = source
-                .read_frames(offset, &mut block.frames)
-                .map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
-            if read != block.frames.len() {
-                return Err(ProjectError::InvalidManifest("truncated WAV".into()));
-            }
-            hash_pcm(&mut digest, &block, source.channels);
-            offset += read;
-        }
-        Ok(crate::sample_reference(&digest.finalize().into()))
+        let info = PreparedAudioInfo::from_disk(self.source(), None)?;
+        Ok(crate::sample_reference(&info.digest))
     }
 
     pub fn decode(&self) -> Result<PreparedAudio, ProjectError> {
@@ -452,6 +432,48 @@ fn read_info(path: &Path) -> Result<PreparedAudioInfo, ProjectError> {
 }
 
 impl PreparedAudioInfo {
+    /// Hash blocks in v39 order and optionally write the same frames as a float WAV.
+    pub fn from_disk(
+        source: &DiskAudio,
+        mut output: Option<&mut File>,
+    ) -> Result<Self, ProjectError> {
+        if source.frames == 0 {
+            return Err(ProjectError::InvalidManifest("empty sample".into()));
+        }
+        if let Some(output) = &mut output {
+            Audio::write_wav_header(output, source.sample_rate, source.frames, source.channels)
+                .map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
+        }
+        let mut digest = sample_digest(source.channels, source.sample_rate, source.frames);
+        let mut block = Audio {
+            sample_rate: source.sample_rate,
+            frames: vec![[0.0; 2]; source.frames.min(4096)],
+        };
+        let mut offset = 0;
+        while offset < source.frames {
+            block.frames.truncate(source.frames - offset);
+            let read = source
+                .read_frames(offset, &mut block.frames)
+                .map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
+            if read != block.frames.len() {
+                return Err(ProjectError::InvalidManifest("truncated WAV".into()));
+            }
+            hash_pcm(&mut digest, &block, source.channels);
+            if let Some(output) = &mut output {
+                block
+                    .write_wav_pcm(output, source.channels)
+                    .map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
+            }
+            offset += read;
+        }
+        Ok(Self {
+            channels: source.channels,
+            sample_rate: source.sample_rate,
+            frames: source.frames,
+            digest: digest.finalize().into(),
+        })
+    }
+
     /// Hash the decoded channels exactly as Nota v39 names sample files.
     pub fn from_pcm(audio: &Audio, channels: u16) -> Option<Self> {
         if !(1..=2).contains(&channels) {

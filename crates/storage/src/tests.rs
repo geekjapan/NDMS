@@ -1078,3 +1078,45 @@ fn interrupted_save_as_keeps_the_source_or_a_complete_new_bundle() {
         }
     }
 }
+
+#[test]
+fn long_wav_save_uses_the_existing_pcm_digest_and_rejects_a_corrupt_last_block() {
+    use ndms_media::Audio;
+    use ndms_project::PreparedAudioInfo;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let root = tempdir().unwrap();
+    let path = root.path().join("synthetic.wav");
+    let audio = Audio {
+        sample_rate: 48000,
+        frames: vec![[0.25, -0.5]; 1_048_579],
+    };
+    audio.write_wav(&path).unwrap();
+    let name =
+        ndms_project::sample_reference(&PreparedAudioInfo::from_pcm(&audio, 2).unwrap().digest);
+    let original = ProjectDocument::new()
+        .with_sample_file(root.path(), &path)
+        .unwrap();
+    let (_, selected) = original.sample_files().next().unwrap();
+    let mut manifest = original.manifest().clone();
+    manifest["tracks"] = json!([{"type": 0, "audioClips": [{"sample": selected}]}]);
+    let original = original.with_manifest(manifest).unwrap();
+    let saved = save_as(&original, &root.path().join("long.nota")).unwrap();
+    let again = save_as(&saved, &root.path().join("again.nota")).unwrap();
+    for doc in [saved, again] {
+        assert_eq!(doc.manifest()["tracks"][0]["audioClips"][0]["sample"], name);
+        assert_eq!(
+            Audio::read(&doc.resolve_sample(&name).unwrap())
+                .unwrap()
+                .frames,
+            audio.frames
+        );
+    }
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::End(-4)).unwrap();
+    file.write_all(&f32::NAN.to_le_bytes()).unwrap();
+    drop(file);
+    let dest = root.path().join("invalid.nota");
+    assert!(save_as(&original, &dest).is_err());
+    assert!(!dest.exists());
+}
