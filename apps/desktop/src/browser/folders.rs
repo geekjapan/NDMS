@@ -209,7 +209,8 @@ impl BrowserState {
                 self.dirty = true;
             }
             Action::Reveal(root)
-                if self.in_approved_folder(&root) && self.files.indexed_folder(&root) =>
+                if self.in_approved_folder(&root) && self.files.indexed_folder(&root)
+                    || self.files.listed_folder(&root) =>
             {
                 let mut child = reveal_command(&root)?
                     .spawn()
@@ -222,6 +223,14 @@ impl BrowserState {
                     self.preferences.roots.remove(index);
                     if !self.preferences.roots.contains(&root) {
                         self.preferences.folder_labels.remove(&root);
+                        if self
+                            .preferences
+                            .browse_folder
+                            .as_ref()
+                            .is_some_and(|p| p.starts_with(&root))
+                        {
+                            self.preferences.browse_folder = None;
+                        }
                         if was_default {
                             let remaining = &self.preferences.roots;
                             self.preferences.default_folder =
@@ -243,7 +252,7 @@ impl BrowserState {
         ui.label(theme::strong("Sample folders", 15.0));
         ui.horizontal_wrapped(|ui| {
             if ui.add(theme::quiet_button("Add folder…")).clicked() {
-                self.requests.push(Request::ChooseFolder(None));
+                self.requests.push(Request::ChooseFolder);
             }
             if self.preferences.roots.is_empty()
                 && let Some(path) = self.samples_location()

@@ -18,6 +18,9 @@ use super::{AUDIO_EXTENSIONS, is_midi, presets::Preset};
 #[serde(default)]
 pub(super) struct Preferences {
     pub(super) roots: Vec<PathBuf>,
+    pub(super) browse_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) browse_folder: Option<PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) folder_labels: BTreeMap<PathBuf, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,6 +367,14 @@ pub(super) struct Scan {
 }
 
 pub(super) fn scan(root: &Path) -> io::Result<Scan> {
+    read_directory(root, true)
+}
+
+pub(super) fn list_folder(root: &Path) -> io::Result<Scan> {
+    read_directory(root, false)
+}
+
+fn read_directory(root: &Path, recursive: bool) -> io::Result<Scan> {
     if fs::canonicalize(root)? != root {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -389,7 +400,9 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 continue;
             }
         };
-        directories.push(folder.clone());
+        if recursive {
+            directories.push(folder.clone());
+        }
         let mut others = Vec::new();
         for item in items {
             let Ok(item) = item else {
@@ -422,7 +435,11 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             };
             let path = item.path();
             if kind.is_dir() {
-                folders.push(path);
+                if recursive {
+                    folders.push(path);
+                } else {
+                    directories.push(path);
+                }
                 continue;
             }
             if !kind.is_file() {
@@ -457,6 +474,9 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
         if !others.is_empty() {
             other_files.insert(folder, others);
         }
+    }
+    if !recursive {
+        directories.sort_by_cached_key(|p| normalize(super::navigation::name(p)));
     }
     files.sort_by(|a, b| {
         a.query_text
