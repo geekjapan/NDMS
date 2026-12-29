@@ -5,6 +5,7 @@ use super::*;
 use crate::custom_devices::{self, Review, ReviewLocation, ReviewTarget};
 use crate::playback::Playback;
 use crate::scripting::ScriptPanel;
+use crate::settings::loc;
 use ndms_session::{ProjectSession, Stamp};
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ fn show_saved_review(
     let Some(review) = ui.ctx().data(|data| data.get_temp::<Arc<SavedReview>>(id)) else {
         return;
     };
-    if review.stamp != stamp || ui.button("Close custom device review").clicked() {
+    if review.stamp != stamp || ui.button(loc("Close custom device review")).clicked() {
         ui.ctx()
             .data_mut(|data| data.remove::<Arc<SavedReview>>(id));
         return;
@@ -93,7 +94,7 @@ fn show_saved_review(
                             telemetry.load() * 100.0
                         )));
                         if ui
-                            .add_enabled(can_change, egui::Button::new("Revoke approval"))
+                            .add_enabled(can_change, egui::Button::new(loc("Revoke approval")))
                             .clicked()
                         {
                             Some(custom_devices::Action::Revoke {
@@ -104,7 +105,10 @@ fn show_saved_review(
                             ui.colored_label(crate::theme::WARNING, status.message);
                             (status.can_clear
                                 && ui
-                                    .add_enabled(can_change, egui::Button::new("Clear DSP fault"))
+                                    .add_enabled(
+                                        can_change,
+                                        egui::Button::new(loc("Clear DSP fault")),
+                                    )
                                     .clicked())
                             .then_some(custom_devices::Action::ClearFault {
                                 stamp,
@@ -114,10 +118,10 @@ fn show_saved_review(
                             None
                         }
                     } else {
-                        ui.add_enabled(can_change, egui::Button::new("Approve this version"))
-                            .on_hover_text(
+                        ui.add_enabled(can_change, egui::Button::new(loc("Approve this version")))
+                            .on_hover_text(loc(
                                 "Allow only this effect and version in the open project.",
-                            )
+                            ))
                             .clicked()
                             .then(|| custom_devices::Action::Approve {
                                 stamp,

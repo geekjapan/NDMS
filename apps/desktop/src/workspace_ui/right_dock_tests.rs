@@ -762,6 +762,13 @@ fn f2024_manual_search_uses_the_active_translation_and_english_fallback() {
     view.app
         .settings
         .apply_startup_language_override(Some(std::ffi::OsStr::new("ja")));
+    // Asking leaves an empty field behind (Nota AssistantView.cs 327 at ea4778c2).
+    view.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: AccessAction::Focus,
+        target: search,
+        data: None,
+    })]);
+    view.frame(vec![Event::Text("palette".into())]);
     view.activate("Search");
     assert!(view.frame(vec![]).iter().any(|(_, n)| {
         n.value()
@@ -783,7 +790,8 @@ fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
     let search = nodes
         .iter()
         .find_map(|(_, node)| {
-            (node.role() == Role::TextInput && node.placeholder() == Some("Search manual"))
+            // The question may have several lines (Nota AssistantView.cs 73-77 at ea4778c2).
+            (node.role() == Role::MultilineTextInput && node.placeholder() == Some("Search manual"))
                 .then(|| node.bounds())
                 .flatten()
         })

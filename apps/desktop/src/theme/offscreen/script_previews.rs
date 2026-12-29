@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     sync::{
         Arc, Weak,
@@ -105,8 +106,8 @@ impl ScriptPreviews {
             return;
         }
         let dismiss = ui.horizontal_wrapped(|ui| {
-            ui.strong("Theme preview");
-            ui.add(crate::theme::quiet_button("Dismiss preview"))
+            ui.strong(loc("Theme preview"));
+            ui.add(crate::theme::quiet_button(loc("Dismiss preview")))
                 .clicked()
         });
         if dismiss.inner {
@@ -134,7 +135,7 @@ impl ScriptPreviews {
         }
         match &preview.status {
             Status::Rendering(_) => {
-                ui.label("Rendering theme preview…");
+                ui.label(loc("Rendering theme preview…"));
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
             Status::Ready(images) => {
@@ -142,7 +143,7 @@ impl ScriptPreviews {
                 if unknown.as_array().is_some_and(|items| !items.is_empty()) {
                     ui.label(format!("Unknown surfaces {unknown}"));
                 }
-                ui.collapsing("Preview details", |ui| {
+                ui.collapsing(loc("Preview details"), |ui| {
                     ui.monospace(preview.summary.to_string());
                 });
                 egui::ScrollArea::vertical()
@@ -162,7 +163,7 @@ impl ScriptPreviews {
                     });
             }
             Status::Failed => {
-                ui.label("Could not render the theme preview.");
+                ui.label(loc("Could not render the theme preview."));
             }
         }
     }

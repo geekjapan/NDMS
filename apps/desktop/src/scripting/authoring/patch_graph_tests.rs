@@ -1194,7 +1194,7 @@ fn f2310_one_menu_opens_project_and_library_scripts_and_saves_the_text_it_leaves
     };
     app.click("Open a script");
     // The library is listed without opening it first.
-    assert!(app.sees("In this project") && app.sees("Script library") && app.sees("Shared"));
+    assert!(app.sees("In this project") && app.sees("Library") && app.sees("Shared"));
     app.click("First · Not approved");
     let review = app.panel.review.as_ref().unwrap();
     assert_eq!(review.bundle.project_index(), Some(0));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -68,8 +69,8 @@ impl Console {
             return;
         }
         ui.horizontal(|ui| {
-            ui.label("Console");
-            if ui.small_button("Clear console").clicked() {
+            ui.label(loc("Console"));
+            if ui.small_button(loc("Clear console")).clicked() {
                 self.rows.clear();
             }
         });

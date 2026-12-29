@@ -7,6 +7,7 @@ use eframe::egui::{self, Button, ScrollArea, Ui};
 use ndms_session::ProjectSession;
 
 use super::{Entry, Intent, ScriptPanel, display_source, entries, library};
+use crate::settings::{Translation, loc};
 use crate::theme;
 
 #[derive(Default)]
@@ -52,9 +53,10 @@ impl ScriptPanel {
             (None, Some(review)) => Some(review.bundle.name()),
             (None, None) => None,
         };
+        let text = Translation::shared(ui.ctx());
         let label = current.map_or_else(
-            || "Open a script".to_owned(),
-            |name| format!("Script: {}", display_source(name)),
+            || loc("Open a script").to_owned(),
+            |name| text.format("Script: {0}", &[&display_source(name)]),
         );
         let shown = ui
             .add_enabled_ui(!busy, |ui| {
@@ -84,7 +86,7 @@ impl ScriptPanel {
         ui.set_min_width(240.);
         ui.add(
             egui::TextEdit::singleline(&mut menu.search)
-                .hint_text("Find in all scripts")
+                .hint_text(loc("Find in all scripts"))
                 .desired_width(f32::INFINITY),
         );
         let query = menu.search.trim().to_lowercase();
@@ -102,30 +104,30 @@ impl ScriptPanel {
             .collect();
         if project.is_empty() && library.is_empty() {
             ui.label(theme::secondary(if query.is_empty() {
-                "No scripts yet."
+                loc("No scripts yet")
             } else {
-                "No matching scripts."
+                loc("Nothing found")
             }));
         }
         let mut picked = None;
         ScrollArea::vertical().max_height(320.).show(ui, |ui| {
             if !project.is_empty() {
-                ui.label(theme::secondary("In this project"));
+                ui.label(theme::secondary(loc("In this project")));
             }
             for (index, entry) in project {
                 let state = match entry.0["id"].as_str() {
-                    Some(id) if self.has_mcp_draft(id) => "Draft",
-                    _ => self.row_status(entry, index),
+                    Some(id) if self.has_mcp_draft(id) => loc("Draft"),
+                    _ => loc(self.row_status(entry, index)),
                 };
                 if row(ui, entry.label(), state, entry.kind().is_ok()) {
                     picked = Some(Item::Project(index));
                 }
             }
             if !library.is_empty() {
-                ui.label(theme::secondary("Script library"));
+                ui.label(theme::secondary(loc("Library")));
             }
             for entry in library {
-                if row(ui, entry.name(), entry.state(), true) {
+                if row(ui, entry.name(), loc(entry.state()), true) {
                     picked = Some(Item::Library(entry.clone()));
                 }
             }

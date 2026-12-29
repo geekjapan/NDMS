@@ -5,6 +5,7 @@ use std::{borrow::Cow, ops::Range};
 use eframe::egui::{self, Align, Align2, FontId, Galley, Pos2, Rect, TextEdit, Ui, pos2};
 use ndms_scripts::javascript_line_breaks;
 
+use crate::settings::Translation;
 use crate::theme;
 
 mod syntax;
@@ -87,12 +88,11 @@ pub(super) fn status(ctx: &egui::Context, editor: egui::Id, source: &str) -> Str
         .map_or(source, |(offset, _)| &source[..offset]);
     let start = javascript_line_breaks(before).last().unwrap_or(0);
     let lines = javascript_line_breaks(source).count() + 1;
-    format!(
-        "{lines} {} · Ln {}, Col {}",
-        if lines == 1 { "line" } else { "lines" },
-        javascript_line_breaks(before).count() + 1,
-        before[start..].chars().count() + 1,
-    )
+    let line = javascript_line_breaks(before).count() + 1;
+    let column = before[start..].chars().count() + 1;
+    let text = Translation::shared(ctx);
+    let place = text.format("Ln {0}, Col {1}", &[&line.to_string(), &column.to_string()]);
+    format!("{} · {place}", text.count("{0} lines", "{0} line", lines))
 }
 
 fn display_editor_text(source: &str) -> Cow<'_, str> {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Palette and tool form workflow adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1112,8 +1113,9 @@ impl Contents<'_> {
                 ui.label(question);
                 ui.horizontal(|ui| {
                     let focused = ctx.input(input_focused);
-                    let cancel = ui.add_enabled(focused, egui::Button::new("Cancel"));
-                    let replace = ui.add_enabled(focused && !ime, egui::Button::new("Replace"));
+                    let cancel = ui.add_enabled(focused, egui::Button::new(loc("Cancel")));
+                    let replace =
+                        ui.add_enabled(focused && !ime, egui::Button::new(loc("Replace")));
                     if cancel.clicked() && (!ime || cancel.clicked_by(egui::PointerButton::Primary))
                     {
                         palette.replacement = None;
@@ -1387,7 +1389,7 @@ impl Palette {
             self.selected_tool = None;
             self.selected_device = None;
             self.selected_navigation = None;
-            ui.label("No matching results");
+            ui.label(loc("No matching results"));
             return None;
         }
         if let Some(selected) = &self.selected_tool
@@ -1495,7 +1497,7 @@ impl Palette {
         theme::palette::results(ui, self.settings_only).show(ui, |ui| {
             for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
                 if recent_count > 0 && index == 0 {
-                    ui.strong("Recent");
+                    ui.strong(loc("Recent"));
                 } else if recent_count > 0 && index == recent_count {
                     ui.separator();
                 }
@@ -1556,7 +1558,7 @@ impl Palette {
                 if matches!(item, ResultItem::Transform { .. }) {
                     row = row
                         .on_hover_text(description)
-                        .on_disabled_hover_text("Select a MIDI clip");
+                        .on_disabled_hover_text(loc("Select a MIDI clip"));
                 }
                 if (query_changed || movement != 0) && index == self.index {
                     row.scroll_to_me(None);
@@ -1760,7 +1762,7 @@ impl Form {
             ui.colored_label(theme::DANGER, error);
         }
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.button(loc("Cancel")).clicked() {
                 return FormOutcome::Cancel;
             }
             let run = ui
@@ -1851,7 +1853,7 @@ impl Field {
                 egui::TextEdit::singleline(number)
                     .char_limit(32)
                     .desired_width(80.0)
-                    .hint_text("Default"),
+                    .hint_text(loc("Default")),
             ),
             Self::Range { value, min, max } => {
                 let slider = egui::Slider::new(value, *min..=*max);
@@ -1861,7 +1863,7 @@ impl Field {
                     slider
                 })
             }
-            Self::Toggle(value) => ui.checkbox(value, "Yes"),
+            Self::Toggle(value) => ui.checkbox(value, loc("Yes")),
             Self::Choice(value) => {
                 egui::ComboBox::from_id_salt("choice")
                     .selected_text(value.as_str())
@@ -1888,7 +1890,7 @@ impl Field {
                 egui::ComboBox::from_id_salt("track")
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(value, None, "Selected track");
+                        ui.selectable_value(value, None, loc("Selected track"));
                         for (id, name) in tracks {
                             ui.selectable_value(value, Some(id), name);
                         }

@@ -6,6 +6,7 @@ use ndms_scripts::{ParameterKind, ToolAccess, ToolDeclaration, ToolParameter};
 use serde_json::Value;
 
 use super::display_source;
+use crate::settings::{Translation, loc};
 use crate::theme;
 
 /// Where an approved tool can be started from.
@@ -17,18 +18,18 @@ pub(super) struct Places {
 pub(super) fn show(ui: &mut Ui, tool: &ToolDeclaration, places: Places) {
     ui.label(theme::strong(display_source(&tool.name), 14.0));
     if tool.description.is_empty() {
-        ui.label(theme::secondary("No description"));
+        ui.label(theme::secondary(loc("No description")));
     } else {
         ui.label(display_source(&tool.description));
     }
     ui.label(match tool.can {
-        ToolAccess::Read => "Can: Read",
-        ToolAccess::Change => "Can: Change",
-        ToolAccess::Destroy => "Can: Destroy",
+        ToolAccess::Read => loc("Can: Read"),
+        ToolAccess::Change => loc("Can: Change"),
+        ToolAccess::Destroy => loc("Can: Destroy"),
     });
-    ui.label(theme::secondary("Parameters"));
+    ui.label(theme::secondary(loc("Parameters")));
     if tool.params.is_empty() {
-        ui.label(theme::secondary("No parameters"));
+        ui.label(theme::secondary(loc("No parameters")));
     }
     for (name, parameter) in tool.ordered_params() {
         let mut row = format!("{} · {}", display_source(name), kind(parameter));
@@ -40,11 +41,12 @@ pub(super) fn show(ui: &mut Ui, tool: &ToolDeclaration, places: Places) {
             row.on_hover_text(display_source(description));
         }
     }
-    ui.label(theme::secondary("Run from"));
+    ui.label(theme::secondary(loc("Run from")));
     ui.label(match (places.local, places.mcp) {
-        (_, true) => format!("Palette, keys, MIDI and MCP as {}", tool.mcp_name()),
-        (true, false) => "Palette, keys and MIDI. Not published to MCP.".into(),
-        (false, false) => "This panel, after approval".into(),
+        (_, true) => Translation::shared(ui.ctx())
+            .format("Palette, keys, MIDI and MCP as {0}", &[&tool.mcp_name()]),
+        (true, false) => loc("Palette, keys and MIDI. Not published to MCP.").into(),
+        (false, false) => loc("This panel, after approval").into(),
     });
 }
 
@@ -62,24 +64,24 @@ fn kind(parameter: &ToolParameter) -> String {
             let unit = parameter.unit.as_deref();
             match (parameter.min, parameter.max) {
                 (Some(min), Some(max)) => format!("{}–{}", number(min, None), number(max, unit)),
-                _ => "Number".into(),
+                _ => loc("Number").into(),
             }
         }
-        ParameterKind::Bool => "Yes/no".into(),
+        ParameterKind::Bool => loc("Yes/no").into(),
         ParameterKind::Choice => {
             display_source(&parameter.options.as_deref().unwrap_or_default().join(" / "))
         }
-        ParameterKind::Text => "Text".into(),
-        ParameterKind::Track => "Track".into(),
-        ParameterKind::Clip => "Clip".into(),
-        ParameterKind::Device => "Device".into(),
+        ParameterKind::Text => loc("Text").into(),
+        ParameterKind::Track => loc("Track").into(),
+        ParameterKind::Clip => loc("Clip").into(),
+        ParameterKind::Device => loc("Device").into(),
     }
 }
 
 fn default(parameter: &ToolParameter) -> Option<String> {
     Some(match parameter.default.as_ref()? {
         Value::Null => return None,
-        Value::Bool(value) => if *value { "Yes" } else { "No" }.into(),
+        Value::Bool(value) => if *value { loc("Yes") } else { loc("No") }.into(),
         Value::Number(value) => number(value.as_f64()?, parameter.unit.as_deref()),
         Value::String(value) => display_source(value),
         other => display_source(&other.to_string()),

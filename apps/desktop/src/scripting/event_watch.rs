@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::playback::{GraphChange, ListenerGraph, cv_monitors::CvReadback};
+use crate::settings::{Translation, loc};
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
@@ -552,7 +553,9 @@ impl EventWatch {
     ) -> Option<Intent> {
         let stop = ui
             .horizontal_wrapped(|ui| {
-                let stop = ui.add(theme::quiet_button("Stop event watch")).clicked();
+                let stop = ui
+                    .add(theme::quiet_button(loc("Stop event watch")))
+                    .clicked();
                 if listening
                     .run
                     .as_ref()
@@ -578,19 +581,19 @@ impl Listening {
     fn state(&self, watch: &EventWatch, slot: usize) -> (&'static str, ListenerStatus) {
         let status = watch.status[slot].clone();
         let state = if status.disabled() {
-            "Disabled"
+            loc("Disabled")
         } else if self
             .run
             .as_ref()
             .is_some_and(|run| run.watch == watch.id && run.slot == slot)
         {
-            "Running"
+            loc("Running")
         } else if self.queue.iter().any(|item| {
             matches!(item, Queued::Handler(call) if call.watch == watch.id && call.slot == slot)
         }) {
-            "Queued"
+            loc("Queued")
         } else {
-            "Listening"
+            loc("Listening")
         };
         (state, status)
     }
@@ -605,11 +608,11 @@ impl Listening {
             }
             Ok(completion) => {
                 let text = if matches!(completion.effect, CompletionEffect::ProjectEdit) {
-                    "Listener changes kept without an Undo step."
+                    loc("Listener changes kept without an Undo step.")
                 } else if self.overlay.document(session).is_some() {
-                    "Temporary preview updated."
+                    loc("Temporary preview updated.")
                 } else {
-                    "Script completed without edits."
+                    loc("Script completed without edits.")
                 };
                 ui.colored_label(theme::GREEN, text);
             }
@@ -620,25 +623,24 @@ impl Listening {
         let Some(preview) = self.overlay.document(session) else {
             return;
         };
-        ui.label("Temporary project preview");
-        ui.label("Temporary changes clear when playback or the event watch stops. Starting playback keeps those made while it was stopped.");
+        ui.label(loc("Temporary project preview"));
+        ui.label(loc("Temporary changes clear when playback or the event watch stops. Starting playback keeps those made while it was stopped."));
+        let text = Translation::shared(ui.ctx());
         let before = session.document().manifest();
         let after = preview.manifest();
         let transport = &after["transport"];
         if let Some(bpm) = self.overlay.tempo(session) {
-            ui.label(format!("Preview tempo {bpm} BPM"));
+            ui.label(text.format("Preview tempo {0} BPM", &[&bpm.to_string()]));
         }
         if ["loopOn", "loopStart", "loopEnd"]
             .iter()
             .any(|&key| transport[key] != before["transport"][key])
         {
             if transport["loopOn"] == true {
-                ui.label(format!(
-                    "Preview loop {} – {} beats",
-                    transport["loopStart"], transport["loopEnd"]
-                ));
+                let [start, end] = ["loopStart", "loopEnd"].map(|key| transport[key].to_string());
+                ui.label(text.format("Preview loop {0} – {1} beats", &[&start, &end]));
             } else {
-                ui.label("Preview loop off");
+                ui.label(loc("Preview loop off"));
             }
         }
         for (index, track) in crate::song::array(&after["tracks"]).iter().enumerate() {
@@ -647,11 +649,9 @@ impl Listening {
                 if *level != previous[bus]
                     && let Some(value) = level.as_f64()
                 {
-                    ui.label(format!(
-                        "Track {} · Send {} · {value:.2}",
-                        index + 1,
-                        bus + 1
-                    ));
+                    let [track, send] = [index, bus].map(|index| (index + 1).to_string());
+                    let level = format!("{value:.2}");
+                    ui.label(text.format("Track {0} · Send {1} · {2}", &[&track, &send, &level]));
                 }
             }
         }
@@ -665,17 +665,20 @@ pub(super) fn show_declared(ui: &mut Ui, specs: &[ListenerSpec]) {
 }
 
 fn show_listeners(ui: &mut Ui, specs: &[ListenerSpec], state: Option<ListenerState<'_>>) {
-    ui.label(theme::strong("Listens to", 14.0));
+    let text = Translation::shared(ui.ctx());
+    ui.label(theme::strong(loc("Listens to"), 14.0));
     for (index, spec) in specs.iter().enumerate() {
         ui.add_space(4.0);
-        let (label, status) =
-            state.map_or_else(|| ("Off", ListenerStatus::default()), |state| state(index));
+        let (label, status) = state.map_or_else(
+            || (loc("Off"), ListenerStatus::default()),
+            |state| state(index),
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::strong(&spec.event, 13.0));
             ui.label(theme::secondary(label));
         });
         let condition = if spec.filter.is_empty() {
-            "Any".to_owned()
+            loc("Any").to_owned()
         } else {
             spec.filter
                 .iter()
@@ -683,17 +686,17 @@ fn show_listeners(ui: &mut Ui, specs: &[ListenerSpec], state: Option<ListenerSta
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        ui.label(format!("Condition: {condition}"));
+        ui.label(text.format("Condition: {0}", &[&condition]));
         ui.label(match spec.on_stop {
-            StopMode::Restore => "On stop: Restore",
-            StopMode::Keep => "On stop: Keep",
+            StopMode::Restore => loc("On stop: Restore"),
+            StopMode::Keep => loc("On stop: Keep"),
         });
         if status.failures > 0 {
             ui.colored_label(
                 theme::WARNING,
-                format!(
-                    "Consecutive failures: {} / {FAILURE_LIMIT}",
-                    status.failures
+                text.format(
+                    "Consecutive failures: {0} / {1}",
+                    &[&status.failures.to_string(), &FAILURE_LIMIT.to_string()],
                 ),
             );
             ui.add(egui::Label::new(theme::secondary(&status.last_error)).truncate())
@@ -1210,18 +1213,21 @@ impl ScriptPanel {
             .peekable();
         others.peek()?;
         let mut stop = None;
-        ui.label(theme::secondary("Listening while this project is open"));
+        let text = Translation::shared(ui.ctx());
+        ui.label(theme::secondary(loc(
+            "Listening while this project is open",
+        )));
         for watch in others {
             let name = display_source(watch.bundle().name());
             ui.push_id(("listening", watch.id), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&name);
-                    let button = ui.add(theme::quiet_button("Stop"));
+                    let button = ui.add(theme::quiet_button(loc("Stop")));
                     button.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::WidgetType::Button,
                             true,
-                            format!("Stop listening with {name}"),
+                            text.format("Stop listening with {0}", &[&name]),
                         )
                     });
                     if button.clicked() {

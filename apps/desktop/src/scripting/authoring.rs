@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::{Translation, loc};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -317,7 +318,7 @@ impl Draft {
                     review.show_original = !review.show_original;
                 }
                 if review.show_original {
-                    ui.label("Saved source");
+                    ui.label(loc("Saved source"));
                     ScrollArea::vertical()
                         .id_salt("saved-script-source")
                         .max_height(300.0)
@@ -330,10 +331,12 @@ impl Draft {
             if matches!(review.state, ReviewState::Withdrawn) {
                 ui.colored_label(
                     theme::DANGER,
-                    "Proposal withdrawn. Copy your edits before closing.",
+                    loc("Proposal withdrawn. Copy your edits before closing."),
                 );
             } else {
-                ui.label("Review the source before saving. Running requires separate approval.");
+                ui.label(loc(
+                    "Review the source before saving. Running requires separate approval.",
+                ));
             }
         }
         if self.asset.kind != ScriptAssetKind::ToolPatch {
@@ -344,7 +347,7 @@ impl Draft {
         let mcp_review = self.mcp_review.as_ref();
         let asset = &mut self.asset;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Name");
+            ui.label(loc("Name"));
             crate::theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut asset.name).desired_width(180.0),
@@ -367,11 +370,11 @@ impl Draft {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut asset.enabled, "Enabled");
-            ui.label("Version");
+            ui.checkbox(&mut asset.enabled, loc("Enabled"));
+            ui.label(loc("Version"));
             ui.add(egui::DragValue::new(&mut asset.version).range(1..=i32::MAX as u32));
         });
-        ui.collapsing("Author and description", |ui| {
+        ui.collapsing(loc("Author and description"), |ui| {
             optional_text(ui, "Author", &mut asset.author);
             optional_text(ui, "Description", &mut asset.description);
         });
@@ -383,11 +386,11 @@ impl Draft {
         }
         if asset.kind == ScriptAssetKind::ToolPatch {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.patch_graph.raw, false, "Patch graph");
-                ui.selectable_value(&mut self.patch_graph.raw, true, "JSON source");
+                ui.selectable_value(&mut self.patch_graph.raw, false, loc("Patch graph"));
+                ui.selectable_value(&mut self.patch_graph.raw, true, loc("JSON source"));
                 if mcp_review.is_none() && !self.patch_graph.raw && self.reviewed.is_some() {
-                    ui.checkbox(&mut self.save_graph_edits, "Save each graph edit")
-                        .on_hover_text("Save valid graph changes, Undo and Redo in this project. Each change ends approval.");
+                    ui.checkbox(&mut self.save_graph_edits, loc("Save each graph edit"))
+                        .on_hover_text(loc("Save valid graph changes, Undo and Redo in this project. Each change ends approval."));
                 }
             });
             if !self.patch_graph.raw {
@@ -428,12 +431,14 @@ impl Draft {
                 });
             if let Some(editor) = *source_editor {
                 let text = super::code_editor::status(ui.ctx(), editor, &asset.source);
+                let version = Translation::shared(ui.ctx())
+                    .format("Version {0}", &[&asset.version.to_string()]);
                 let draft = if mcp_review.is_some() {
-                    " · Draft"
+                    format!(" · {}", loc("Draft"))
                 } else {
-                    ""
+                    String::new()
                 };
-                let text = format!("{text} · Version {}{draft}", asset.version);
+                let text = format!("{text} · {version}{draft}");
                 ui.label(theme::secondary(text));
             }
         }
@@ -455,31 +460,31 @@ impl Draft {
                     mcp_review.is_none_or(|review| !matches!(review.state, ReviewState::Withdrawn)),
                     theme::primary_button("Save to project"),
                 )
-                .on_hover_text("Save and close the editor")
+                .on_hover_text(loc("Save and close the editor"))
                 .clicked()
             {
                 intent = Some(Intent::SaveDraft);
             }
             if new_source && library_available && session.document().root().is_absolute() && asset.enabled
-                && ui.add(theme::quiet_button("Save and remember on this PC"))
-                    .on_hover_text("Save your new script to the project. Approve these bytes and store a local copy for review. No MCP sharing.")
+                && ui.add(theme::quiet_button(loc("Save and remember on this PC")))
+                    .on_hover_text(loc("Save your new script to the project. Approve these bytes and store a local copy for review. No MCP sharing."))
                     .clicked()
             {
                 intent = Some(Intent::SaveAndRemember(Box::new(asset.clone())));
             }
             if mcp_review.is_some_and(|review| !matches!(review.state, ReviewState::Withdrawn))
-                && ui.add(theme::quiet_button("Keep for later"))
-                    .on_hover_text("Close the review and keep the draft with your edits.")
+                && ui.add(theme::quiet_button(loc("Keep for later")))
+                    .on_hover_text(loc("Close the review and keep the draft with your edits."))
                     .clicked()
             {
                 intent = Some(Intent::HoldMcpDraft);
             }
-            if ui.add(theme::quiet_button("Cancel")).clicked() {
+            if ui.add(theme::quiet_button(loc("Cancel"))).clicked() {
                 intent = Some(Intent::DiscardDraft);
             }
             if is_existing
                 && mcp_review.is_none()
-                && ui.add(theme::quiet_button("Remove…")).clicked()
+                && ui.add(theme::quiet_button(loc("Remove…"))).clicked()
             {
                 self.confirming_removal = true;
             }
@@ -489,11 +494,14 @@ impl Draft {
         }
         if self.confirming_removal {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Remove this script from the project?");
-                if ui.add(theme::quiet_button("Confirm removal")).clicked() {
+                ui.label(loc("Remove this script from the project?"));
+                if ui
+                    .add(theme::quiet_button(loc("Confirm removal")))
+                    .clicked()
+                {
                     intent = Some(Intent::RemoveDraft);
                 }
-                if ui.add(theme::quiet_button("Keep script")).clicked() {
+                if ui.add(theme::quiet_button(loc("Keep script"))).clicked() {
                     self.confirming_removal = false;
                 }
             });
@@ -515,7 +523,9 @@ impl Draft {
                     *intent = Some(action);
                 }
             }
-            if ui.add(theme::quiet_button("Export .notatool…")).clicked()
+            if ui
+                .add(theme::quiet_button(loc("Export .notatool…")))
+                .clicked()
                 && let Some(path) = library::choose_export(&self.asset.id)
                 && let Some((destination, _)) =
                     Confirmation::select(&mut self.export, path, self.asset.clone())
@@ -531,16 +541,18 @@ impl Draft {
         if let Some((_, tool)) = &self.library_twin
             && self.asset.source != tool.source()
         {
-            ui.collapsing("Changes between library and editor", |ui| {
+            ui.collapsing(loc("Changes between library and editor"), |ui| {
                 line_diff::show(ui, tool.source(), &self.asset.source);
             });
             ui.horizontal_wrapped(|ui| {
-                if ui.add(theme::quiet_button("Update library")).clicked() {
+                if ui.add(theme::quiet_button(loc("Update library"))).clicked() {
                     *intent = Some(Intent::UpdateLibrary);
                 }
                 if self.original.is_some()
                     && ui
-                        .add(theme::quiet_button("Review library version for project"))
+                        .add(theme::quiet_button(loc(
+                            "Review library version for project",
+                        )))
                         .clicked()
                 {
                     *intent = Some(Intent::UseLibraryVersion);
@@ -1003,7 +1015,7 @@ impl ScriptPanel {
                     ));
                     if ui
                         .add_enabled(!self.busy() && !active_editor, theme::quiet_button(label))
-                        .on_disabled_hover_text("Finish editing before opening this draft.")
+                        .on_disabled_hover_text(loc("Finish editing before opening this draft."))
                         .clicked()
                     {
                         *intent = Some(Intent::ReviewMcpDraft(draft.item.id.clone()));
