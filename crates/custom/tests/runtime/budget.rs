@@ -110,6 +110,37 @@ fn f2356_f2392_verified_loop_cost_is_inclusive_at_4096_per_sample() {
 }
 
 #[test]
+fn f2356_f2392_independent_frames_share_dispatch_cost_like_nota() {
+    for (kind, voices, role) in [(Kind::Audio, 0, 2), (Kind::Instrument, 64, 9)] {
+        // Eight groups of 32 frames fit the runtime budget. Dispatching the
+        // verified NOPs separately for every frame would stop both programs.
+        let ops = [
+            opcode(44, 0, 0, 0, 0x3_0100),
+            opcode(0, 0, 0, 0, 0),
+            opcode(0, 0, 0, 0, 0),
+            opcode(0, 0, 0, 0, 0),
+            opcode(2, 0, 0, 0, 0),
+            opcode(8, 0, 0, 0, 0),
+            opcode(8, 0, 0, 0, 1),
+        ];
+        let mut dsp = load(&program(kind, voices, role, 1, &[0.125], &ops))
+            .prepare(RATE, 256)
+            .unwrap();
+        let mut block = [[0.0; 2]; 256];
+        if kind == Kind::Audio {
+            realtime(|| dsp.process_audio(&mut block, None, context(0))).unwrap();
+            assert_eq!(block, [[0.125; 2]; 256]);
+        } else {
+            let events: Vec<_> = (0..8)
+                .map(|i| midi(true, 0, 32 + i, 127, u64::from(i) + 1))
+                .collect();
+            realtime(|| dsp.process_instrument(&mut block, &events, context(0))).unwrap();
+            assert_eq!(block, [[1.0; 2]; 256]);
+        }
+    }
+}
+
+#[test]
 fn f2356_f2392_repeated_nops_exhaust_the_runtime_budget_and_latch_the_fault() {
     let nop = opcode(0, 0, 0, 0, 0);
     let ops = [
