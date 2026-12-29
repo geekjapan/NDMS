@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod cv_edit;
+mod modulators;
 pub(crate) use cv_edit::apply_cv_edit;
 pub use cv_edit::{CvEdit, CvInput, CvRouteRef, CvRouteSource};
+pub use modulators::ModulatorField;
 
 use crate::{
     DeviceId, DeviceKind, ProjectSession, SessionError, TrackId,
@@ -20,6 +22,12 @@ use crate::{
 pub enum CvOwner {
     Track { track: TrackId },
     Master,
+}
+
+impl From<TrackId> for CvOwner {
+    fn from(track: TrackId) -> Self {
+        Self::Track { track }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

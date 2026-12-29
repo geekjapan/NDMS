@@ -132,7 +132,7 @@ pub use session_scenes::{
 };
 pub use studio::{
     CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvRouteRef,
-    CvRouteSource,
+    CvRouteSource, ModulatorField,
 };
 
 use std::collections::{HashMap, VecDeque};
