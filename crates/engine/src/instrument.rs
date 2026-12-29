@@ -446,6 +446,8 @@ pub(crate) struct MidiRender {
     pub player: MidiPlayer,
     mode: Schedule,
     preview_capacity: bool,
+    /// A preview phrase can leave instruments at rest while the clock still advances.
+    pub(crate) instruments_idle: bool,
     preview_releases: Vec<MidiEvent>,
     dispatched_stops: bool,
     loop_releases: Option<Vec<MidiEvent>>,
@@ -520,6 +522,7 @@ impl MidiRender {
             player,
             mode: Schedule::Indexed,
             preview_capacity,
+            instruments_idle: false,
             preview_releases: allocated(
                 tracks
                     .len()
@@ -1653,7 +1656,7 @@ impl MidiRender {
             },
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
-            stopped: self.live.preview,
+            stopped: self.live.preview || self.instruments_idle,
             scene_meter: self.player.scene_meter(),
             ..keys
         };

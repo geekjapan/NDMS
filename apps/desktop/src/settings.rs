@@ -978,6 +978,16 @@ impl Language {
             "Narrow grid" => "グリッドを細かく",
             "Widen grid" => "グリッドを粗く",
             "Triplets" => "三連符",
+            "Dotted" => "付点",
+            "Snap" => "スナップ",
+            "Snap is off" => "スナップは無効です",
+            "Snap resolution is finer than the visible grid" => {
+                "スナップの間隔は、表示中のグリッドより細かくなっています"
+            }
+            "Grid resolution and snap" => "グリッドの間隔とスナップ",
+            "Enable Warp to snap samples." => {
+                "サンプルをスナップするには、ワープを有効にしてください。"
+            }
             "Snap to grid" => "グリッドにスナップ",
             "Adaptive grid" => "自動グリッド",
             "Toggle sections" => "セクション表示切替",
@@ -1234,6 +1244,9 @@ impl Language {
             "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
+            crate::FINISH_RECORDING => {
+                "録音を終了してから、プロジェクトや再生位置を変更してください。"
+            }
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
             }
@@ -1902,7 +1915,6 @@ impl Language {
             "Project version history" => "プロジェクトの版履歴",
             "Options" => "オプション",
             "Choose…" => "選択…",
-            "Snap" => "スナップ",
             "Playhead beat" => "再生位置の拍",
             "Hide mixer" => "ミキサーを隠す",
             "Slot settings" => "スロットの設定",
@@ -3049,9 +3061,6 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
-                        | GridTriplets
-                        | GridSnap
-                        | GridAdaptive
                 ) && matches!(event, Event::Key { repeat: true, .. }))
             {
                 found.get_or_insert(*key);
@@ -3059,6 +3068,43 @@ impl Preferences {
             !matches
         });
         found
+    }
+
+    /// Grid keys as Nota runs them while they are held. The main window repeats the key its menu
+    /// carries and runs any other key once per press. A floating window repeats every key.
+    pub(crate) fn consume_grid(
+        &self,
+        input: &mut InputState,
+        command: Shortcut,
+        floating: bool,
+    ) -> bool {
+        let bindings = self.bindings(command);
+        let menu_key = bindings
+            .into_iter()
+            .flatten()
+            .next()
+            .filter(|binding| fits_menu(*binding));
+        let mut runs = false;
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            let Some(binding) = bindings.into_iter().flatten().find(|binding| {
+                *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+            }) else {
+                return true;
+            };
+            runs |= !repeat || floating || menu_key == Some(binding);
+            false
+        });
+        runs
     }
 
     pub(crate) fn consume_browser(&self, input: &mut InputState, command: Shortcut) -> bool {
@@ -3080,6 +3126,19 @@ impl Preferences {
         }
         None
     }
+}
+
+/// A chord or a bare F1–F12, the keys a menu item can show.
+fn fits_menu(binding: KeyboardShortcut) -> bool {
+    use Key::{F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12};
+    let modifiers = binding.modifiers;
+    modifiers.command
+        || modifiers.ctrl
+        || modifiers.alt
+        || matches!(
+            binding.logical_key,
+            F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12
+        )
 }
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {
@@ -5403,6 +5462,7 @@ mod tests {
                 meter: &meter,
                 settings,
                 zoom: 32.0,
+                bar: 4.0,
             }
             .snap(beat)
         };

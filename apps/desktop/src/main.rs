@@ -62,6 +62,7 @@ use song::{Assets, Song};
 
 const APP_ID: &str = "ndms.desktop";
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
+const FINISH_RECORDING: &str = "Finish recording before changing the project or transport.";
 
 fn main() -> eframe::Result {
     #[cfg(windows)]
@@ -970,6 +971,15 @@ impl Desktop {
             message: message.into(),
             error: false,
         });
+    }
+
+    /// Says in the status line that a command does nothing until the take is finished.
+    fn waits_for_recording(&mut self) -> bool {
+        let busy = self.recording.busy();
+        if busy {
+            self.status(self.settings.current.ui_language().text(FINISH_RECORDING));
+        }
+        busy
     }
 
     fn error(&mut self, task: &str, error: impl std::fmt::Display) {
@@ -3222,7 +3232,7 @@ impl Desktop {
             if let Action::PanelCommands(_, commands) = &action {
                 self.reject_duplicate(commands);
             }
-            self.status("Finish recording before changing the project or transport.");
+            self.status(self.settings.current.ui_language().text(FINISH_RECORDING));
             return;
         }
         match action {
@@ -3536,7 +3546,7 @@ impl Desktop {
             }
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
             Action::ClipEdit(stamp, edit) => {
-                if !self.arrangement_visible() || self.recording.busy() {
+                if !self.arrangement_visible() || self.waits_for_recording() {
                     return;
                 }
                 let Some(workspace) = &mut self.workspace else {
@@ -3764,7 +3774,7 @@ impl Desktop {
             Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
-                if self.recording.busy() || self.view != View::Arrangement {
+                if self.view != View::Arrangement || self.waits_for_recording() {
                     return;
                 }
                 let Some(ws) = &mut self.workspace else {
@@ -3866,7 +3876,7 @@ impl Desktop {
                 self.open_envelope_command(target, command, ctx);
             }
             Action::RunPaletteTool(action) => {
-                if self.palette_available() && !self.recording.busy() {
+                if self.palette_available() && !self.waits_for_recording() {
                     self.scripts_visible = true;
                     let id = egui::Id::new("Scripts").with("collapsing");
                     let mut state =
@@ -4258,7 +4268,7 @@ impl Desktop {
                 }
             }
             Action::ToggleMetronome => {
-                if !self.recording.busy() {
+                if !self.waits_for_recording() {
                     self.edit(ctx, |session| {
                         let enabled = session.document().manifest()["transport"]["metronomeOn"]
                             .as_bool()

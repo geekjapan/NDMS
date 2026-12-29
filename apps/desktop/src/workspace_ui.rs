@@ -231,18 +231,9 @@ impl Desktop {
         if let Some(scale) = workspace.editor.grid_scale.filter(|_| clip_active) {
             return Some((GridTarget::Clip, scale));
         }
-        let arrangement = &workspace.arrangement;
         Some((
             GridTarget::Arrangement,
-            GridScale {
-                zoom: arrangement.pixels_per_beat,
-                bar: workspace
-                    .song
-                    .meter
-                    .at_beat(arrangement.first_beat)
-                    .marker
-                    .beats_per_bar(),
-            },
+            workspace.arrangement.edit_grid(&workspace.song).scale(),
         ))
     }
 
@@ -254,7 +245,7 @@ impl Desktop {
         let grid = self.settings.current.grid_mut(target);
         grid.apply(id);
         let label = if grid.snap {
-            grid.resolution_label(scale)
+            grid.resolution_label(scale, &tr)
         } else {
             tr.text("Snap off").to_owned()
         };
@@ -279,7 +270,9 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
         crate::settings::editor_keys::install(ctx, &self.settings.current);
-        documentation::set_language(ctx, &self.settings.preview().translation());
+        let translation = self.settings.preview().translation();
+        documentation::set_language(ctx, &translation);
+        translation.share(ctx);
         if !self.assistant_visible() {
             self.assistant.end_manual_walk();
         }
@@ -2281,6 +2274,9 @@ impl Desktop {
             },
         );
         let active = workspace.editor.is_floating() && floating;
+        if active {
+            detached_keys::grid(ctx, window_shortcuts, &mut window_actions);
+        }
         if active && editing {
             detached_keys::edits(ctx, window_shortcuts, &mut window_actions);
         }
@@ -2662,10 +2658,13 @@ impl Desktop {
     }
 
     pub(super) fn device_editing_blocked(&self) -> bool {
+        self.recording.capturing() || self.device_window_blocked()
+    }
+
+    pub(super) fn device_window_blocked(&self) -> bool {
         self.modal.is_some()
             || self.operation_modal_active()
             || self.settings.is_open()
-            || self.recording.capturing()
             || self.after_export.is_some()
             || self.exit_approved
     }
@@ -2719,7 +2718,10 @@ impl Desktop {
                         &mut window_actions,
                     );
                 } else if toggle.is_none() {
-                    detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    detached_keys::grid(ctx, shortcuts, &mut window_actions);
+                    if !blocked {
+                        detached_keys::edits(ctx, shortcuts, &mut window_actions);
+                    }
                     if let Some(contents) = &contents {
                         palette_action = contents.show(
                             ctx,
@@ -2736,13 +2738,15 @@ impl Desktop {
                                 true,
                             );
                         }
-                        crate::palette::UndoNotice::show(
-                            &mut self.palette_undo,
-                            ctx,
-                            &mut window_actions,
-                            workspace.session.stamp(),
-                            language,
-                        );
+                        if !blocked {
+                            crate::palette::UndoNotice::show(
+                                &mut self.palette_undo,
+                                ctx,
+                                &mut window_actions,
+                                workspace.session.stamp(),
+                                language,
+                            );
+                        }
                     }
                 }
             },
@@ -2751,7 +2755,7 @@ impl Desktop {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }
         actions.extend(window_actions);
-        if target != self.device_editor.detached_target() || !palette_available || blocked {
+        if target != self.device_editor.detached_target() || !palette_available {
             if hosting {
                 self.forget_palette_host();
             }

@@ -2629,6 +2629,34 @@ fn f0138_q_and_strength_restart_on_the_roll_bar_even_across_meter_changes() {
 }
 
 #[test]
+fn f0268_the_roll_zooms_out_to_six_pixels_a_beat() {
+    let mut roll = Roll::new();
+    roll.editor.zoom = 1.0;
+    roll.frame(vec![]);
+    assert_eq!(roll.editor.zoom, 6.0);
+}
+
+#[test]
+fn f0268_the_project_numerator_picks_the_roll_step_in_every_meter_region() {
+    let mut roll = Roll::new();
+    let mut manifest = roll.session.document().manifest().clone();
+    let transport = &mut manifest["transport"];
+    transport["timeSigNumerator"] = json!(4);
+    transport["timeSigDenominator"] = json!(4);
+    transport["meterMarkers"] = json!([{"bar":0,"numerator":2,"denominator":4}]);
+    roll.session = ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
+    roll.selection.track = roll.session.track_id(0).unwrap();
+    let assets = Assets::empty(false);
+    let song = Song::read(&roll.session, &assets);
+    let target = SelectedClip::resolve(&roll.session, &song, roll.selection).unwrap();
+    // At 6 px per beat Auto picks one bar from 4/4. A 2/4 bar would need two.
+    roll.editor.zoom = 6.0;
+    let at = |beat: f64| roll.editor.snap(target, beat - target.clip.start);
+    assert_eq!(at(1.7) + target.clip.start, 2.0);
+    assert_eq!(at(5.7) + target.clip.start, 6.0);
+}
+
+#[test]
 fn f0138_q_ignores_detailed_transform_amount_swing_and_ends() {
     let mut roll = Roll::with_note_fixture(false, |notes| {
         notes[2]["start"] = json!(2.69);
