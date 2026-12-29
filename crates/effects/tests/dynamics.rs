@@ -334,7 +334,8 @@ fn fixed_native_scenarios_preserve_latency_and_reset() {
 }
 
 #[test]
-fn delay_is_audible_and_sound_controls_reject_latency_modulation() {
+fn delay_is_audible_and_only_dynamic_eq_rejects_latency_modulation() {
+    // Of these, only DynamicEq.h:117 overrides isLatencyConfigurationParam (Device.h:112).
     for (device, latency_parameter, latency) in [
         (
             json!({"builtinKind":1,"params":[-18,1,10,120,0,6,100,4]}),
@@ -346,8 +347,12 @@ fn delay_is_audible_and_sound_controls_reject_latency_modulation() {
         (json!({"builtinKind":18}), 7, 961),
     ] {
         let mut effect = Effect::prepare(&device, 48_000, 127).unwrap();
-        assert!(!effect.supports_parameter(latency_parameter));
+        let fixed = device["builtinKind"] == 13;
+        assert_eq!(effect.supports_parameter(latency_parameter), !fixed);
         effect.set_parameter(latency_parameter, 0.0);
+        assert_eq!(effect.latency_frames(), if fixed { latency } else { 0 });
+        let authored = device["params"][latency_parameter as usize].as_f64();
+        effect.set_parameter(latency_parameter, authored.unwrap_or(1.0) as f32);
         assert_eq!(effect.latency_frames(), latency);
         let mut audio = vec![[0.0; 2]; 1300];
         audio[0] = [0.025, -0.025];

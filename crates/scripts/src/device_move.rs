@@ -160,16 +160,9 @@ fn arp_link_dropped(
     // Owner replay validates the combined commands against the session.
     if check_mode {
         let mappable = target
-            .and_then(|target| {
-                target
-                    .parameters
-                    .as_ref()
-                    .map(|parameters| (target.kind, parameters))
-            })
-            .map_or(route.initially_mappable, |(kind, parameters)| {
-                ndms_session::arp_cc_parameter_mappable(kind as u32, route.parameter, |index| {
-                    parameters.get(index).map(|&value| value as f32)
-                })
+            .filter(|target| target.parameters.is_some())
+            .map_or(route.initially_mappable, |target| {
+                ndms_session::arp_cc_parameter_mappable(target.kind as u32, route.parameter)
             });
         if !mappable {
             return Err("device transfer would disconnect a CC or modulation route");

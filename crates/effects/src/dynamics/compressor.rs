@@ -431,7 +431,7 @@ impl Processor for Compressor {
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
-        index < self.parameter_count() && index != 7
+        index < self.parameter_count()
     }
 
     fn parameter_index(&self, key: &str) -> Option<u32> {

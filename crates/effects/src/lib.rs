@@ -429,19 +429,10 @@ pub fn builtin_is_supported(kind: u32) -> bool {
     builtin_id(kind).and_then(factory).is_some()
 }
 
-/// Whether a built-in insert accepts this raw control with its saved parameters.
+/// Whether lanes, macros, CV links and controllers can move this raw control of a saved insert.
 pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
-    authored_builtin_parameters(device).is_some_and(|(kind, params)| {
-        builtin_parameter_mappable_with(kind, parameter, |index| {
-            params.get(index).and_then(finite_parameter)
-        })
-    })
-}
-
-/// Whether a saved built-in address can be mapped in its default mode.
-pub fn builtin_parameter_mappable_in_default_mode(device: &Value, parameter: usize) -> bool {
     authored_builtin_parameters(device)
-        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter, |_| None))
+        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter))
 }
 
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
@@ -463,36 +454,16 @@ fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     .then_some((kind, params))
 }
 
-/// Whether the raw parameter is mappable with the provided finite authored controls.
-pub fn builtin_parameter_mappable_with(
-    kind: u32,
-    parameter: usize,
-    authored: impl FnOnce(usize) -> Option<f32>,
-) -> bool {
-    if builtin_parameters(kind)
-        .and_then(|params| params.get(parameter))
-        .is_none_or(|info| info.flags & ParameterInfo::CONFIG != 0)
-    {
+/// Whether lanes, macros, CV links and controllers can move this raw control. The effect's
+/// other settings do not matter.
+pub fn builtin_parameter_mappable_with(kind: u32, parameter: usize) -> bool {
+    let (Some(id), Some(info)) = (
+        builtin_id(kind).filter(|id| factory(id).is_some()),
+        builtin_parameters(kind).and_then(|parameters| parameters.get(parameter)),
+    ) else {
         return false;
-    }
-    match builtin_id(kind) {
-        Some("eq") => eq::supports_authored_parameter(parameter, authored),
-        Some("compressor") => parameter != 7,
-        Some("utility") => parameter != 15,
-        Some("auto-shift") => true,
-        Some("dynamic-eq") => parameter != 135,
-        Some("ceiling") => !matches!(parameter, 5 | 7),
-        Some("auto-gain") => !matches!(parameter, 4 | 7),
-        Some("shutter") => rhythmic::shutter_supports_authored_parameter(parameter, authored),
-        Some("color") => !matches!(parameter, 22 | 24 | 28 | 31),
-        Some("fusion") => !matches!(parameter, 4 | 5),
-        Some(
-            "chamber" | "reverb" | "delay" | "amp" | "auto-filter" | "vintage" | "auto-pan"
-            | "beat-repeat" | "crush" | "strata" | "eq3" | "forge" | "prism" | "lens" | "flanger"
-            | "phaser" | "chorus" | "vocoder" | "shifter",
-        ) => true,
-        _ => false,
-    }
+    };
+    info.flags & ParameterInfo::CONFIG == 0 && !metadata::configures_latency(id, parameter)
 }
 
 fn finite_parameter(value: &Value) -> Option<f32> {
@@ -710,6 +681,14 @@ impl Effect {
         self.processor
             .as_deref()
             .is_some_and(|processor| processor.supports_parameter(index))
+    }
+
+    /// Whether lanes, macros, CV links and controllers move this control while audio runs.
+    pub fn automates_parameter(&self, index: u32) -> bool {
+        self.supports_parameter(index)
+            && self
+                .id
+                .is_some_and(|id| !metadata::configures_latency(id, index as usize))
     }
 
     pub fn parameter_index(&self, key: &str) -> Option<u32> {

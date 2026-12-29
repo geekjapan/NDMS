@@ -652,10 +652,7 @@ impl ProjectSession {
         let source = self.arp_cc_source(device)?;
         let track = &self.document().manifest()["tracks"][source.track];
         let (slot, parameter) = arp_cc_transfer_address(track, source.index)?;
-        if !ndms_effects::builtin_parameter_mappable_in_default_mode(
-            &track["devices"][slot],
-            parameter,
-        ) {
+        if !ndms_effects::builtin_parameter_mappable(&track["devices"][slot], parameter) {
             return None;
         }
         let id = self.device_id_at_track_index(source.track, DeviceKind::Audio, slot)?;

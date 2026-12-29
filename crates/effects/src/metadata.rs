@@ -81,6 +81,19 @@ pub fn builtin_midi_key_mode(
     }
 }
 
+/// Whether the control sets up the effect's delay. Only an edit by a person changes it. Lanes,
+/// macros, CV links and controllers leave it alone, as in Nota's `isLatencyConfigurationParam`.
+pub(crate) fn configures_latency(id: &str, parameter: usize) -> bool {
+    matches!(
+        (id, parameter),
+        ("eq", 64 | 65)
+            | ("utility", 15)
+            | ("dynamic-eq", 135)
+            | ("color", 22 | 28 | 31)
+            | ("fusion", 4 | 5)
+    )
+}
+
 /// Whether the builtin accepts routed MIDI instead of a PCM key.
 pub fn builtin_accepts_midi_key(kind: u32) -> bool {
     builtin_midi_key_mode(kind, |_| None).is_some()

@@ -505,9 +505,10 @@ fn shutter_pattern_out_follows_native_map_idle_wake_volume_and_off() {
     }
     let mut shutter = prepare(19, &params, SAMPLE_RATE);
     assert_eq!(shutter.cv_output(28), None);
-    assert!(!shutter.supports_parameter(27));
+    // Shutter.cpp:518 stores any control. The next block writes the pattern's value over it.
+    assert!(shutter.supports_parameter(27));
     shutter.set_parameter(27, 0.0);
-    assert_eq!(shutter.cv_output(27), Some(1.0));
+    assert_eq!(shutter.cv_output(27), Some(0.0));
     for n in 0..=390 {
         if n == 380 {
             shutter.set_parameter(16, 0.5);

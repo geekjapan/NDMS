@@ -12,7 +12,7 @@ use ndms_midi_effects::MidiEffectKind;
 use ndms_racks::MacroMapping;
 use serde_json::{Value, json};
 
-use super::{Owner, aligned_or_null, builtin_param_is_configuration, list, list_mut, signed};
+use super::{Owner, aligned_or_null, list, list_mut, signed};
 use crate::{
     NotaEngine, NotaResult, access, change,
     state::{Engine, MASTER_TRACK_ID},
@@ -208,9 +208,7 @@ impl Address {
             0 => usize::try_from(self.slot)
                 .ok()
                 .and_then(|slot| chain.effects.get(slot))
-                .is_some_and(|child| {
-                    audio_param(child.kind, param, |i| child.params.get(i).copied())
-                }),
+                .is_some_and(|child| audio_param(child.kind, param)),
             1 => self.slot == -1 && child_instrument_param(&chain.instrument, param),
             2 => usize::try_from(i64::from(MIDI_SLOT_BASE) - i64::from(self.slot))
                 .ok()
@@ -243,11 +241,7 @@ impl Address {
         match self.kind {
             0 => row["devices"]
                 .get(self.device as usize)
-                .is_some_and(|device| {
-                    audio_param(signed(&device["builtinKind"], 0), param, |i| {
-                        device["params"][i].as_f64().map(|v| v as f32)
-                    })
-                }),
+                .is_some_and(|device| audio_param(signed(&device["builtinKind"], 0), param)),
             1 if matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4)) => {
                 self.device == -1
                     && crate::rack::read_rack(engine, self.track, -1)
@@ -273,19 +267,8 @@ impl Address {
     }
 }
 
-fn audio_param(kind: i32, param: usize, authored: impl FnOnce(usize) -> Option<f32>) -> bool {
-    let Ok(kind) = u32::try_from(kind) else {
-        return false;
-    };
-    let Some(info) = builtin_parameters(kind).and_then(|parameters| parameters.get(param)) else {
-        return false;
-    };
-    if ndms_effects::builtin_id(kind) == Some("shutter") {
-        return CvOutput::from_parameter(kind, param).is_some()
-            || (info.flags & ndms_effects::ParameterInfo::EDITOR_VIEW == 0
-                && ndms_effects::builtin_parameter_mappable_with(kind, param, authored));
-    }
-    !builtin_param_is_configuration(kind, param, info)
+fn audio_param(kind: i32, param: usize) -> bool {
+    u32::try_from(kind).is_ok_and(|kind| ndms_effects::builtin_parameter_mappable_with(kind, param))
 }
 
 fn midi_rack(engine: &Engine, track: i32, device: i32) -> Option<ndms_racks::RackState> {
