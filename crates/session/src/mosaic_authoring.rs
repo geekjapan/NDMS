@@ -865,8 +865,11 @@ fn bundle_slot_tokens(text: &str) -> Option<ProgramFiles> {
             continue;
         }
         let source = fields.next()?;
+        let source = fields
+            .find_map(|field| field.strip_prefix("copy="))
+            .unwrap_or(source);
         if let Some(slot) = ndms_instruments::mosaic_bundle_sample_index(source).ok()? {
-            let at = start + line.find(source)?;
+            let at = start + (source.as_ptr() as usize - line.as_ptr() as usize);
             tokens.slots.push((at..at + source.len(), slot));
         } else {
             tokens.has_direct_files = true;

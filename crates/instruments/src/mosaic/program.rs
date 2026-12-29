@@ -231,9 +231,18 @@ struct Reference {
     index: i32,
     pre: u64,
     post: u64,
+    copy: Option<usize>,
 }
 
 impl Reference {
+    fn playback(mut self) -> Self {
+        if let Some(slot) = self.copy.take() {
+            self.reference = format!("{MOSAIC_SAMPLE_PREFIX}{slot}");
+            self.index = -1;
+        }
+        self
+    }
+
     fn disk_key(&self, path: PathBuf, metadata: &std::fs::Metadata) -> MosaicSourceKey {
         MosaicSourceKey {
             canonical_path: path,
@@ -416,12 +425,25 @@ impl Program {
                         .clone()
                         .next()
                         .ok_or(InstrumentError::Invalid("Mosaic sample reference"))?;
-                    let sample = int("sf2", -1.0)?;
+                    let mut copies = fields
+                        .clone()
+                        .skip(1)
+                        .filter_map(|v| v.strip_prefix("copy="));
+                    let copy = if let Some(token) = copies.next() {
+                        Some(
+                            bundle_sample_index(token)?
+                                .filter(|_| copies.next().is_none())
+                                .ok_or(InstrumentError::Invalid("Mosaic copy reference"))?,
+                        )
+                    } else {
+                        None
+                    };
                     references.push(Reference {
                         reference: unescape(reference)?,
-                        index: sample,
+                        index: int("sf2", -1.0)?,
                         pre: values("pre", 0.0)?.max(0.0) as u64,
                         post: values("post", 0.0)?.max(0.0) as u64,
+                        copy,
                     });
                 }
                 "group" => program.groups.push(Group {
@@ -567,7 +589,8 @@ impl Program {
         loading: Option<(&MosaicLoader, MosaicAddress)>,
     ) -> Result<Self, InstrumentError> {
         let (program, references) = Self::parse(text)?;
-        program.load(doc, references, sample_references, loading)
+        let sources = references.into_iter().map(Reference::playback).collect();
+        program.load(doc, sources, sample_references, loading)
     }
 
     pub(super) fn zone_sample(
@@ -581,7 +604,7 @@ impl Program {
             .zones
             .get(index)
             .ok_or(InstrumentError::Invalid("unknown Mosaic zone"))?;
-        let reference = references.swap_remove(zone.file);
+        let reference = references.swap_remove(zone.file).playback();
         let source = if reference.index < 0 {
             let name = reference.name(sample_references)?;
             if name.starts_with("data:") {
