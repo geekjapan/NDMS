@@ -23,6 +23,8 @@ struct SavedLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     master_height: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    tempo_lane_range: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     automation_shown: Option<Vec<i64>>,
 }
 
@@ -38,6 +40,7 @@ struct SavedHeight {
 impl Arrangement {
     pub(crate) fn load_layout(&mut self, root: &Path, song: &Song) {
         self.sizing = Sizing::default();
+        self.tempo_lane.range = None;
         self.restore_lanes(song, None);
         match read(root, SIDECAR) {
             Ok(Some(bytes)) => {
@@ -46,6 +49,11 @@ impl Arrangement {
                     if let Some(height) = layout.master_height {
                         self.sizing.master = height.clamp(MIN_ROW, MAX_ROW);
                     }
+                    let legacy = std::cell::LazyCell::new(|| legacy_layout(root));
+                    self.tempo_lane.range = layout
+                        .tempo_lane_range
+                        .filter(valid_tempo_range)
+                        .or_else(|| legacy.as_ref().and_then(legacy_tempo_range));
                     for row in layout.track_heights {
                         if let Some(track) = song.tracks.get(row.index)
                             && row.kind == track.kind
@@ -58,13 +66,14 @@ impl Arrangement {
                     }
                     let shown = layout
                         .automation_shown
-                        .or_else(|| legacy_layout(root).as_ref().and_then(legacy_shown));
+                        .or_else(|| legacy.as_ref().and_then(legacy_shown));
                     self.restore_lanes(song, shown.as_deref());
                     self.sizing.managed = true;
                 }
             }
             Ok(None) => {
                 if let Some(legacy) = legacy_layout(root) {
+                    self.tempo_lane.range = legacy_tempo_range(&legacy);
                     self.restore_lanes(song, legacy_shown(&legacy).as_deref());
                     if let Some(width) = legacy["headerWidth"].as_f64() {
                         self.sizing.header =
@@ -104,6 +113,7 @@ impl Arrangement {
             version: 1,
             header_width: self.sizing.header,
             master_height: (self.sizing.master != ROW).then_some(self.sizing.master),
+            tempo_lane_range: self.tempo_lane.range,
             automation_shown: self.saved_lanes(song),
             track_heights: song
                 .tracks
@@ -146,6 +156,18 @@ impl Arrangement {
         self.sizing.managed = true;
         Ok(())
     }
+}
+
+fn valid_tempo_range([low, high]: &[f64; 2]) -> bool {
+    *low >= 20. && *high <= 300. && *high - *low >= 1.
+}
+
+fn legacy_tempo_range(layout: &Value) -> Option<[f64; 2]> {
+    Some([
+        layout["tempoLaneMin"].as_f64()?,
+        layout["tempoLaneMax"].as_f64()?,
+    ])
+    .filter(valid_tempo_range)
 }
 
 fn legacy_layout(root: &Path) -> Option<Value> {

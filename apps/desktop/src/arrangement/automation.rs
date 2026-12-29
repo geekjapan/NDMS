@@ -45,6 +45,29 @@ pub(crate) fn automation_notice(
 }
 
 impl Arrangement {
+    pub(crate) fn prepare_hosted_automation(
+        &mut self,
+        session: &ProjectSession,
+        playback: &crate::playback::Playback,
+        _editor: &crate::devices_editor::DeviceEditor,
+    ) {
+        self.lanes.approved = playback.mcp_hosted_automation(session);
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if let Some(surface) = _editor.hosted_midi_surface(session)
+            && self
+                .automation
+                .shows(self.automation_mode, Some(surface.device.track))
+        {
+            self.lanes.prepare_card(session, surface);
+        }
+    }
+
     pub(super) fn lock_envelopes(
         &self,
         ui: &mut Ui,

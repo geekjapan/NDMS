@@ -84,7 +84,7 @@ fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
     lanes.begin(&session);
     let owner = Owner::new(&session, track);
     let row = lanes.rows.entry(owner.id()).or_default();
-    assert_eq!(row.parameter(&owner), PATTERN_TARGET);
+    assert_eq!(row.parameter(&owner), Some(PATTERN_TARGET));
     assert!(row.resolve(&owner, PATTERN_TARGET).is_some());
 
     session
@@ -396,7 +396,7 @@ fn automation_picker_moves_marked_parameters_first_and_keeps_target_identity() {
 
     let _ = frame(vec![click(*automated)]);
     let row = lanes.rows.get_mut(&owner.id()).unwrap();
-    let selected = row.parameter(&owner);
+    let selected = row.parameter(&owner).unwrap();
     let resolved = row.resolve(&owner, selected).unwrap();
     let track_id = owner.id().unwrap();
     let device = session.device_id(track_id, DeviceKind::Audio, 0).unwrap();
@@ -410,7 +410,7 @@ fn automation_picker_moves_marked_parameters_first_and_keeps_target_identity() {
     lanes.begin(&session);
     let owner = Owner::new(&session, track);
     let row = lanes.rows.get_mut(&owner.id()).unwrap();
-    let selected = row.parameter(&owner);
+    let selected = row.parameter(&owner).unwrap();
     assert_eq!(selected, Address(2, 1, 16));
     assert_eq!(
         row.resolve(&owner, selected).unwrap().lane.target,

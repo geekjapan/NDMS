@@ -156,6 +156,7 @@ enum Resize {
     Master {
         start: f32,
         y: f32,
+        direction: f32,
     },
     Rows {
         start: f32,
@@ -257,31 +258,52 @@ impl Sizing {
         }
     }
 
-    pub(super) fn master_handle(&mut self, ui: &Ui, header: Rect) {
-        if header.width() <= SEAM || header.height() <= SEAM {
+    pub(super) fn master_handles(&mut self, ui: &Ui, header: Rect, lane: Rect) {
+        if header.height() <= SEAM {
             return;
         }
         let mut grip = header.shrink2(vec2(SEAM / 2.0, 0.0));
         grip.max.y = grip.min.y + SEAM;
-        let response = resize_handle(
-            ui,
-            grip,
-            "arrangement-master-height",
-            "Arrangement row height for Master",
-            ResizeHandle::Master,
-        );
-        let step = resize_key(ui, &response, egui::Key::ArrowDown, egui::Key::ArrowUp);
-        if reset(&response) || step.is_some() {
-            if self.set_master_height(step.map_or(ROW, |step| self.master + step)) {
-                ui.ctx().request_repaint();
+        let bottom =
+            Rect::from_x_y_ranges(lane.x_range(), lane.bottom() - SEAM / 2.0..=lane.bottom());
+        for (grip, id, label, handle, direction, default) in [
+            (
+                grip,
+                "arrangement-master-height",
+                "Arrangement row height for Master",
+                ResizeHandle::Master,
+                -1.,
+                ROW,
+            ),
+            (
+                bottom,
+                "arrangement-master-lane-height",
+                "Master lane height",
+                ResizeHandle::Lane,
+                1.,
+                MIN_ROW,
+            ),
+        ] {
+            if !grip.is_positive() {
+                continue;
             }
-        } else if response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(pos) = ui.input(|input| input.pointer.press_origin())
-        {
-            self.gesture = Some(Resize::Master {
-                start: header.height(),
-                y: pos.y,
-            });
+            let response = resize_handle(ui, grip, id, label, handle);
+            let step = resize_key(ui, &response, egui::Key::ArrowUp, egui::Key::ArrowDown);
+            if reset(&response) || step.is_some() {
+                if self
+                    .set_master_height(step.map_or(default, |step| self.master + direction * step))
+                {
+                    ui.ctx().request_repaint();
+                }
+            } else if response.drag_started_by(egui::PointerButton::Primary)
+                && let Some(pos) = ui.input(|input| input.pointer.press_origin())
+            {
+                self.gesture = Some(Resize::Master {
+                    start: header.height(),
+                    y: pos.y,
+                    direction,
+                });
+            }
         }
     }
 
@@ -322,9 +344,11 @@ impl Sizing {
                     x,
                     direction,
                 } => self.set_header(start + direction * (pos.x - x)),
-                Resize::Master { start, y } => {
-                    self.set_master_height(snap_height(start + y - pos.y))
-                }
+                Resize::Master {
+                    start,
+                    y,
+                    direction,
+                } => self.set_master_height(snap_height(start + direction * (pos.y - y))),
                 Resize::Rows {
                     start,
                     y,
@@ -430,10 +454,10 @@ impl Arrangement {
         (width - self.sizing.header_width(width)).max(1.0)
     }
 
-    pub(super) fn row_resize_handle(
+    pub(super) fn row_resize_handles(
         &mut self,
         ui: &Ui,
-        header: Rect,
+        (header, lane): (Rect, Rect),
         track: &Track,
         song: &Song,
         outline: &Outline,
@@ -445,20 +469,41 @@ impl Arrangement {
             TrackHeadersSide::Left => grip.max.x -= SEAM / 2.0,
             TrackHeadersSide::Right => grip.min.x += SEAM / 2.0,
         }
-        let response = resize_handle(
+        let header_response = resize_handle(
             ui,
             grip,
             ("arrangement-row-height", track.id),
             &format!("Arrangement row height for {}", track.title),
             ResizeHandle::Track,
         );
-        let step = resize_key(ui, &response, egui::Key::ArrowUp, egui::Key::ArrowDown);
-        let reset = reset(&response);
-        let start_drag = response.drag_started_by(egui::PointerButton::Primary);
+        let lane_response = resize_handle(
+            ui,
+            Rect::from_center_size(lane.center_bottom(), vec2(lane.width(), SEAM)),
+            ("arrangement-lane-height", track.id),
+            &format!("{} lane height", track.title),
+            ResizeHandle::Lane,
+        );
+        let step = [&header_response, &lane_response]
+            .into_iter()
+            .find_map(|response| {
+                resize_key(ui, response, egui::Key::ArrowUp, egui::Key::ArrowDown)
+            });
+        let reset_lane = reset(&lane_response);
+        let reset = reset_lane || reset(&header_response);
+        let start_drag =
+            (header_response | lane_response).drag_started_by(egui::PointerButton::Primary);
         if !reset && step.is_none() && !start_drag {
             return;
         }
-        let selected = self.header_selection(song, outline);
+        let selected = if track.kind == "Return" {
+            outline.rows[outline.regular_count..]
+                .iter()
+                .map(|&index| song.tracks[index].id)
+                .filter(|&id| self.headers.selected(id))
+                .collect()
+        } else {
+            self.header_selection(song, outline)
+        };
         let all = start_drag && track.kind != "Return" && ui.input(|input| input.modifiers.alt);
         let moving_edges = if all {
             outline.position(track) + 1
@@ -481,7 +526,16 @@ impl Arrangement {
         };
         let start = self.sizing.height(track.id);
         if reset || step.is_some() {
-            let height = step.map_or(ROW, |step| (start + step).clamp(MIN_ROW, MAX_ROW));
+            let default = if reset_lane {
+                if track.kind == "Return" {
+                    MIN_ROW
+                } else {
+                    ROW_PRESETS[1]
+                }
+            } else {
+                ROW
+            };
+            let height = step.map_or(default, |step| (start + step).clamp(MIN_ROW, MAX_ROW));
             if self.sizing.set_heights(&targets, height) {
                 ui.ctx().request_repaint();
             }
@@ -507,6 +561,7 @@ enum ResizeHandle {
     Column,
     Track,
     Master,
+    Lane,
 }
 
 fn resize_handle(
@@ -528,6 +583,9 @@ fn resize_handle(
         }
         ResizeHandle::Master => {
             "Drag the top edge or use Up/Down arrows to resize. Double-click or press Enter to reset."
+        }
+        ResizeHandle::Lane => {
+            "Drag the bottom edge or use Up/Down arrows to resize. Double-click or press Enter to reset."
         }
     };
     let response = response
@@ -565,6 +623,7 @@ fn resize_handle(
         } else {
             let y = match handle {
                 ResizeHandle::Master => grip.top() + 1.0,
+                ResizeHandle::Lane => grip.center().y,
                 _ => grip.bottom() - 1.0,
             };
             ui.painter().hline(grip.x_range(), y, stroke);

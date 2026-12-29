@@ -418,16 +418,22 @@ impl Arrangement {
         track: &Track,
     ) {
         let modifiers = ui.input(|input| input.modifiers);
+        let same_section = |other: &Track| (other.kind == "Return") == (track.kind == "Return");
         let previous = self
             .selection
             .and_then(|selection| song.track(selection.track))
-            .filter(|track| track.kind != "Return");
-        let anchor = self.headers.anchor.or(previous.map(|track| track.id));
+            .filter(|track| same_section(track));
+        let anchor = self
+            .headers
+            .anchor
+            .filter(|id| song.track(*id).is_some_and(same_section))
+            .or(previous.map(|track| track.id));
         let mut selected = std::mem::take(&mut self.headers.selected);
         let mut primary = Some(track.id);
-        if track.kind == "Return" {
+        if previous.is_none() {
             selected.clear();
-        } else if modifiers.shift
+        }
+        if modifiers.shift
             && let Some(anchor) = anchor.and_then(|id| song.track(id))
         {
             let first = outline.position(anchor);
@@ -458,9 +464,7 @@ impl Arrangement {
             self.master_selected = false;
         }
         self.headers.selected = selected;
-        self.headers.anchor = if track.kind == "Return" {
-            None
-        } else if modifiers.shift {
+        self.headers.anchor = if modifiers.shift {
             anchor.or(Some(track.id))
         } else {
             Some(track.id)
