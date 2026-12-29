@@ -451,7 +451,7 @@ pub(crate) fn script_pattern(
     check_instrument(instrument)?;
     check_state_reference(instrument)?;
     // shortcut: larger native states have no script snapshot until bounded prefix decoding is available.
-    let bytes = super::read_native_state_with_limit(document, instrument, 256 * 1024)?
+    let bytes = super::read_instrument_state(document, instrument, 256 * 1024)?
         .unwrap_or_else(initial_bytes);
     let layout = Layout::parse(&bytes)?;
     Ok(ScriptRhythmPattern::decode(&bytes, layout))

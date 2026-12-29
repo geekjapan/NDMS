@@ -208,7 +208,7 @@ fn track_mosaic_state(
             "track needs a native Mosaic instrument",
         ));
     }
-    crate::device::read_native_state_with_limit(
+    crate::device::read_instrument_state(
         document,
         &node["instrument"],
         (MAX_PROGRAM_BYTES + 4096) as u64,
@@ -1079,7 +1079,7 @@ impl ProjectSession {
                 "track needs a native Mosaic instrument",
             ));
         }
-        let state = crate::device::read_native_state_with_limit(
+        let state = crate::device::read_instrument_state(
             self.document(),
             &track["instrument"],
             max_state_bytes,

@@ -24,7 +24,8 @@ use crate::{
 };
 
 use super::{
-    code, field, get, instrument::install_instrument, node, position, read_native_state_with_limit,
+    code, field, get, instrument::install_instrument, node, position, read_effect_state, read_instrument_state,
+    read_native_state_with_limit,
     remap, validate_builtin_instrument_replacement, validate_sidechain_capacity,
     validate_sidechain_part,
 };
@@ -276,8 +277,14 @@ impl ProjectSession {
                         None => Vec::new(),
                     }
                 };
-                let state = read_native_state_with_limit(self.document(), row, budget.0)?
-                    .unwrap_or_default();
+                let state = match pos.kind {
+                    DeviceKind::Instrument => read_instrument_state(self.document(), row, budget.0),
+                    DeviceKind::Audio => read_effect_state(self.document(), row, budget.0),
+                    DeviceKind::Midi => {
+                        read_native_state_with_limit(self.document(), row, budget.0)
+                    }
+                }?
+                .unwrap_or_default();
                 let state = if pos.kind == DeviceKind::Instrument
                     && builtin == AURORA
                     && !row["wavetables"].is_null()
@@ -302,7 +309,7 @@ impl ProjectSession {
                     let root = if state.is_empty() {
                         RackState::empty(kind)
                     } else {
-                        RackState::decode(kind, &state)?
+                        RackState::decode_readable(kind, &state)?
                     };
                     let host = rack_edit::host(pos)?;
                     let bus = &manifest["tracks"][pos.track];

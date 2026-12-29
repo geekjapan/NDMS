@@ -443,7 +443,7 @@ fn raw_parameter_commands_preserve_patterns_restore_sound_and_round_trip() {
 }
 
 #[test]
-fn raw_write_migrates_legacy_motion_indexes_and_refuses_unreadable_state() {
+fn raw_write_migrates_legacy_motion_indexes_and_edits_the_readable_state() {
     use ndms_session::DeviceKind;
 
     let removed = [
@@ -511,19 +511,22 @@ fn raw_write_migrates_legacy_motion_indexes_and_refuses_unreadable_state() {
     let (mut broken, track) = new(&FACTORY[..FACTORY.len() - 10]);
     let stamp = broken.stamp();
     let device = broken.device_id(track, DeviceKind::Instrument, 0).unwrap();
-    assert!(
-        broken
-            .apply(
-                stamp,
-                &[Command::SetDeviceParameter {
-                    device,
-                    index: 0,
-                    value: 0.5,
-                }]
-            )
-            .is_err()
-    );
-    assert_eq!(broken.stamp(), stamp);
+    // Nota edits what it could read (Twin.cpp 757-804). The damaged bytes come back with Undo.
+    broken
+        .apply(
+            stamp,
+            &[Command::SetDeviceParameter {
+                device,
+                index: 0,
+                value: 0.5,
+            }],
+        )
+        .unwrap();
+    let values = ndms_instruments::parameter_values(18, Some(&state(&broken))).unwrap();
+    let mut expected = ndms_instruments::parameter_values(18, Some(FACTORY)).unwrap();
+    expected[0] = 0.5;
+    assert_eq!(values, expected);
+    broken.undo(broken.stamp()).unwrap();
     assert_eq!(state(&broken), FACTORY[..FACTORY.len() - 10]);
 
     let doc = ProjectDocument::new();

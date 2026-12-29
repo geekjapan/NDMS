@@ -661,7 +661,7 @@ pub(super) fn renderer(
             });
         }
     }
-    let damaged = crate::damaged::notices(manifest, &prepared, &effects);
+    let damaged = crate::damaged::notices(doc, &prepared, &effects);
     let renderer = Renderer {
         external_midi_clock: None,
         sample_rate,

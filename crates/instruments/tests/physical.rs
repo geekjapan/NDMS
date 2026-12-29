@@ -66,8 +66,14 @@ fn bounds_state_stops_pedal_and_resets_repeatably() {
         assert_eq!(value.default.to_le_bytes(), expected);
     }
     for state in [data([f32::NAN]), vec![0; 3], vec![0; DEFAULT.len() + 4]] {
+        // Nota plays the readable part of a song's state (PhysicalSynth.cpp 111-120).
+        assert!(
+            prepare(2, &state, 39, RATE)
+                .unwrap()
+                .state_was_damaged()
+        );
         assert!(matches!(
-            prepare(2, &state, 39, RATE),
+            ndms_instruments::parameter_values(2, Some(&state)),
             Err(InstrumentError::Invalid(_))
         ));
     }

@@ -2,7 +2,7 @@
 
 //! A song may carry state for a device that keeps none. Nota's `setState` does nothing there
 //! (Device.h:92-93 and MidiDevice.h:72-73 at ea4778c2), so the song plays as if it had no state.
-//! Chamber and Strata keep recorded audio in theirs. NDMS still reports a damaged one.
+//! Chamber and Strata keep recorded audio in theirs. `damaged_state.rs` covers a damaged one.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -139,13 +139,14 @@ fn only_recorded_audio_is_checked(refused: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         devices,
-        BTreeSet::from(["chamber", "strata"]),
+        // Chamber.cpp 642-685 and Strata.cpp 371-423 skip bytes that they cannot read.
+        BTreeSet::new(),
         "{refused:#?}"
     );
 }
 
 #[test]
-fn a_missing_state_file_matters_only_to_the_effects_that_read_it() {
+fn a_missing_state_file_is_reported_only_for_the_effects_that_read_it() {
     let song = Song::new();
     for (kind, name) in effect_kinds() {
         let mut track = Song::audio_track();
@@ -154,9 +155,11 @@ fn a_missing_state_file_matters_only_to_the_effects_that_read_it() {
             .doc
             .with_manifest(json!({"formatVersion":39,"tracks":[track]}))
             .unwrap();
+        // Nota opens the song with an empty state (ProjectService.cs 1642-1646).
+        let renderer = Renderer::prepare(&doc, RATE).unwrap();
         assert_eq!(
-            Renderer::prepare(&doc, RATE).is_ok(),
-            !ndms_effects::builtin_reads_state(kind as u32),
+            renderer.damaged_devices().len(),
+            usize::from(ndms_effects::builtin_reads_state(kind as u32)),
             "{name}"
         );
     }

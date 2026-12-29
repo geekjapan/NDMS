@@ -1500,6 +1500,10 @@ fn load_saved(
     else {
         return Ok((None, false));
     };
+    if path.replace('\\', "/").starts_with("plugin-states/") && doc.lacks_state_file(path) {
+        // Nota reads a missing file as no state (ProjectService.cs 1642-1646).
+        return Ok((None, true));
+    }
     let bytes = read_state(doc, path)?;
     let kind = i32::try_from(read_kind(instrument)?).unwrap_or(-1);
     let (bytes, damaged) = recovery::recovered(kind, bytes);

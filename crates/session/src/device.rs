@@ -413,7 +413,7 @@ fn read_sampler_state(
     edit: &Candidate<'_>,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    read_native_state_with_limit(&edit.document, instrument, 4096)
+    read_instrument_state(&edit.document, instrument, 4096)
 }
 
 fn store_sampler_state(
@@ -932,7 +932,7 @@ impl DeviceKind {
                     return None;
                 }
                 // shortcut: larger native states have no script snapshot until parameter-only decoding is available.
-                let state = read_native_state_with_limit(document, node, 256 * 1024).ok()?;
+                let state = read_instrument_state(document, node, 256 * 1024).ok()?;
                 if kind == 10 {
                     ndms_instruments::grain_controls(&node["sampler"], state.as_deref()).ok()?
                 } else {
@@ -1835,7 +1835,58 @@ pub(crate) fn read_native_state_from(
     document: &ndms_project::ProjectDocument,
     instrument: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    read_native_state_with_limit(document, instrument, 128 * 1024 * 1024)
+    read_instrument_state(document, instrument, 128 * 1024 * 1024)
+}
+
+/// The state that a built-in instrument plays from. Of a damaged state this is the readable part,
+/// so an edit builds on what the owner hears. The song keeps the damaged bytes until then.
+pub(crate) fn read_instrument_state(
+    document: &ndms_project::ProjectDocument,
+    instrument: &Value,
+    max_state_bytes: u64,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    let kind = instrument["kind"].as_i64().unwrap_or_default();
+    let kind = i32::try_from(kind).ok().filter(|_| !is_hosted(instrument));
+    read_built_in_state(document, instrument, max_state_bytes, |bytes| {
+        ndms_instruments::recover_state(kind?, bytes)
+    })
+}
+
+/// The same for a built-in effect. Only Chamber and Strata hold state that can be damaged.
+pub(crate) fn read_effect_state(
+    document: &ndms_project::ProjectDocument,
+    effect: &Value,
+    max_state_bytes: u64,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    let kind = effect["builtinKind"].as_u64();
+    let kind = kind.filter(|_| !is_hosted(effect));
+    read_built_in_state(document, effect, max_state_bytes, |bytes| {
+        ndms_effects::recover_state(u32::try_from(kind?).ok()?, bytes)
+    })
+}
+
+fn is_hosted(node: &Value) -> bool {
+    node["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+}
+
+fn read_built_in_state(
+    document: &ndms_project::ProjectDocument,
+    node: &Value,
+    max_state_bytes: u64,
+    recover: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    if node["state"]
+        .as_str()
+        .is_some_and(|reference| document.lacks_state_file(reference))
+        && !is_hosted(node)
+    {
+        // Nota reads a missing file as no state (ProjectService.cs 1642-1646).
+        return Ok(None);
+    }
+    let state = read_native_state_with_limit(document, node, max_state_bytes)?;
+    Ok(state
+        .map(|bytes| recover(&bytes).unwrap_or(bytes))
+        .filter(|bytes| !bytes.is_empty()))
 }
 
 pub(crate) fn read_native_state_with_limit(

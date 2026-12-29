@@ -543,7 +543,7 @@ pub struct Effect {
     sample_rate: f64,
     observation: Option<observation::Observation>,
     actions: Option<ActionQueue>,
-    state_damaged: bool,
+    damaged_kind: Option<u32>,
 }
 
 impl std::fmt::Debug for Effect {
@@ -573,20 +573,20 @@ impl Effect {
         sample_rate: impl Into<f64>,
         max_block: usize,
     ) -> Result<Self, EffectError> {
-        let recovered = device["builtinKind"]
-            .as_u64()
-            .and_then(|kind| u32::try_from(kind).ok())
+        let kind = device["builtinKind"].as_u64();
+        let kind = kind.and_then(|kind| u32::try_from(kind).ok());
+        let recovered = kind
             .zip(bytes)
             .and_then(|(kind, bytes)| recover_state(kind, bytes));
         let state = recovered.as_deref().or(bytes);
         let mut effect = Self::prepare_with_state(device, state, sample_rate, max_block)?;
-        effect.state_damaged = recovered.is_some();
+        effect.damaged_kind = kind.filter(|_| recovered.is_some());
         Ok(effect)
     }
 
-    /// Whether the song's saved state was damaged and only its readable part is used.
-    pub fn state_was_damaged(&self) -> bool {
-        self.state_damaged
+    /// The kind of an effect whose saved state was damaged, so that only its readable part is used.
+    pub fn damaged_kind(&self) -> Option<u32> {
+        self.damaged_kind
     }
 
     pub fn prepare_with_state(
@@ -623,7 +623,7 @@ impl Effect {
                 sample_rate,
                 observation: None,
                 actions: None,
-                state_damaged: false,
+                damaged_kind: None,
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
@@ -669,7 +669,7 @@ impl Effect {
             sample_rate,
             observation: None,
             actions: None,
-            state_damaged: false,
+            damaged_kind: None,
         })
     }
 

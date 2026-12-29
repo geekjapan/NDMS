@@ -356,7 +356,7 @@ pub(crate) fn capture(
 ) -> Result<ScriptRhythmControls, SessionError> {
     check_instrument(instrument)?;
     check_state_reference(instrument)?;
-    let bytes = super::super::read_native_state_with_limit(document, instrument, 256 * 1024)?
+    let bytes = super::super::read_instrument_state(document, instrument, 256 * 1024)?
         .unwrap_or_else(initial_bytes);
     capture_bytes(&bytes, voice_samples(instrument)?)
 }

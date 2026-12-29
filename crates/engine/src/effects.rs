@@ -541,16 +541,14 @@ impl Effects {
             NodeId::Track(track) => self.tracks.get(track),
             NodeId::Master => Some(&self.master),
         };
-        for insert in strip.into_iter().flatten().flatten() {
+        for insert in strip.into_iter().flatten() {
             match insert {
-                Insert::Leaf(effect) if effect.state_was_damaged() => {
-                    let kind = (0..).map_while(|kind| Some((kind, ndms_effects::builtin_id(kind)?)));
-                    if let Some((kind, _)) = kind.into_iter().find(|(_, id)| Some(*id) == effect.id())
-                    {
+                Some(Insert::Leaf(effect)) => {
+                    if let Some(kind) = effect.damaged_kind() {
                         found(None, ndms_racks::DamagedKind::Effect(kind));
                     }
                 }
-                Insert::Rack(rack) => {
+                Some(Insert::Rack(rack)) => {
                     for child in rack.damaged_devices() {
                         found(Some(&child.chain), child.device);
                     }
@@ -1787,6 +1785,13 @@ fn prepare_insert(
         // Not opened at all, so a missing file does not matter either.
         _ if !ndms_effects::builtin_reads_state(kind) => None,
         None | Some(Value::Null) => None,
+        // Nota reads a missing file as no state (ProjectService.cs 1642-1646).
+        Some(Value::String(path))
+            if path.replace('\\', "/").starts_with("plugin-states/")
+                && doc.lacks_state_file(path) =>
+        {
+            Some(Vec::new())
+        }
         Some(Value::String(path)) if !path.is_empty() => Some(read_state(doc, path, location)?),
         Some(_) => {
             return Err(invalid(

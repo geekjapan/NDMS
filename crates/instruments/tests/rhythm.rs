@@ -317,7 +317,10 @@ fn pad_parameters_are_independent_and_closed_hat_chokes_open_hat() {
 
 #[test]
 fn malformed_and_unsafe_pad_sources_are_errors() {
-    assert!(new(Some(&STATE[..1024]), Value::Null, 48000).is_err());
+    // Nota plays the readable part of a song's state (RhythmMachine.cpp 499-545).
+    let damaged = new(Some(&STATE[..1024]), Value::Null, 48000).unwrap();
+    assert!(damaged.state_was_damaged());
+    assert!(parameter_values(12, Some(&STATE[..1024])).is_err());
     for rows in [
         json!([{"voice":0,"sample":42}]),
         json!([{"voice":0,"sample":"../outside.wav"}]),

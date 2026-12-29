@@ -339,8 +339,11 @@ fn mosaic_rejects_malformed_or_unavailable_state() {
     let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
     for invalid in [LEGACY[..LEGACY.len() - 1].to_vec(), state(&[f32::NAN], "")] {
         let doc = open(root, &instrument, &invalid);
+        // Nota plays the readable part of a song's state (Mosaic.cpp 190-215).
+        let damaged = Instrument::prepare(&doc, &track(instrument.clone()), RATE).unwrap();
+        assert!(damaged.state_was_damaged());
         assert!(matches!(
-            Instrument::prepare(&doc, &track(instrument.clone()), RATE),
+            Instrument::prepare_with_state(&doc, &instrument, Some(&invalid), RATE),
             Err(InstrumentError::Invalid(_) | InstrumentError::Unsupported(_))
         ));
     }

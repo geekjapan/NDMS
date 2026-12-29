@@ -1372,7 +1372,9 @@ pub(crate) fn recover_state(bytes: &[u8]) -> Option<Vec<u8>> {
         read_state(bytes)
             .is_ok_and(|(params, text)| intact(params, &PARAMETERS) && Program::is_readable(text))
     };
-    if is_readable(bytes) {
+    let too_large =
+        |bytes: &[u8]| read_state(bytes).is_ok_and(|(_, text)| Program::exceeds_limits(text));
+    if is_readable(bytes) || too_large(bytes) {
         return None;
     }
     let mut reader = Reader(bytes);

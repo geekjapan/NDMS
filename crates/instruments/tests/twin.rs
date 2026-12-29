@@ -237,7 +237,10 @@ fn saved_single_step_and_motion_lane_match_native() {
         max < 1e-4 && relative_rms < 1e-3,
         "max {max}, relative RMS {relative_rms}"
     );
-    assert!(new(Some(&INIT[..123]), 48000).is_err());
+    // Nota plays the readable part of a song's state (Twin.cpp 757-804).
+    let damaged = new(Some(&INIT[..123]), 48000).unwrap();
+    assert!(damaged.state_was_damaged());
+    assert!(ndms_instruments::parameter_values(18, Some(&INIT[..123])).is_err());
 }
 
 #[test]

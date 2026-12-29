@@ -10,7 +10,7 @@ use ndms_project::{MAX_STATE_BYTES, PreparedAudio, PreparedAudioInfo};
 use serde_json::Value;
 
 use super::{PresetPatch, UNSUPPORTED, read_node};
-use crate::device::{code, get, read_native_state_with_limit, store_sampler_state};
+use crate::device::{code, get, read_instrument_state, store_sampler_state};
 use crate::edit::Candidate;
 use crate::identity::DevicePosition;
 use crate::prepared_sample::InstrumentSample;
@@ -111,7 +111,7 @@ impl SamplerPreset {
             return Err(UNSUPPORTED);
         }
         let sampler = &instrument["sampler"];
-        let state = read_native_state_with_limit(
+        let state = read_instrument_state(
             session.document(),
             instrument,
             MAX_SAMPLER_STATE_BYTES as u64,

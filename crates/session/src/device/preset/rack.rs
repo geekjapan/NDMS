@@ -339,6 +339,7 @@ pub fn capture_rack(
     let builtin = device::code(node, kind)?;
     rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
     let mut state = rack_edit::read_at(document, node, position)?;
+    state.forget_damage();
     let mut custom_sources = BTreeMap::new();
     let mut remaining = MAX_STATE_BYTES;
     make_portable(&mut state, &mut |saved| {

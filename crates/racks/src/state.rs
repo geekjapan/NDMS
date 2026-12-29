@@ -276,6 +276,26 @@ impl RackState {
         Ok(rack)
     }
 
+    /// Decodes a rack that leaves its song, in a copy or a preset. The damaged bytes stay behind.
+    pub fn decode_readable(kind: RackKind, bytes: &[u8]) -> Result<Self, RackError> {
+        let mut rack = Self::decode_saved(kind, bytes)?;
+        rack.forget_damage();
+        Ok(rack)
+    }
+
+    /// Keeps only the readable part of each damaged device.
+    pub fn forget_damage(&mut self) {
+        for chain in &mut self.chains {
+            chain.instrument.damaged = None;
+            if let Payload::Rack(rack) = &mut chain.instrument.payload {
+                rack.forget_damage();
+            }
+            for effect in &mut chain.effects {
+                effect.damaged = None;
+            }
+        }
+    }
+
     fn recover_devices(&mut self) {
         for chain in &mut self.chains {
             let instrument = &mut chain.instrument;
