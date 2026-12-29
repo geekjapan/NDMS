@@ -310,6 +310,9 @@ impl Panel<'_> {
                 let change = crate::mixer::finish_gesture(ui, key, original, value, &response);
                 self.bind(ui, index, &response, change, touch);
             } else {
+                if response.dragged() {
+                    ui.ctx().stop_dragging();
+                }
                 ui.data_mut(|d| d.remove::<f64>(key));
             }
             if response.dragged() {
@@ -317,6 +320,13 @@ impl Panel<'_> {
             } else {
                 self.field(ui, id, "");
             }
+        });
+    }
+
+    fn slider_row(&mut self, ui: &mut Ui, id: &'static str, label: &str) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::secondary(label));
+            self.slider(ui, id, true);
         });
     }
 
@@ -399,7 +409,8 @@ impl Panel<'_> {
 
     fn oscillators(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            self.field(ui, "drift", "Vintage drift");
+            ui.label(theme::secondary("Vintage drift"));
+            self.slider(ui, "drift", true);
             self.reroll(ui);
         });
         for (name, oct, semi, fine, pw) in [
@@ -482,12 +493,14 @@ impl Panel<'_> {
                 self.toggle(ui, id, name);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            self.field(ui, "velamp", "Vel → amp");
-            self.field(ui, "velfilt", "Vel → filt");
-            self.field(ui, "atcutoff", "AT → cut");
-            self.field(ui, "atlfo", "AT → LFO");
-        });
+        for (id, label) in [
+            ("velamp", "Vel → amp"),
+            ("velfilt", "Vel → filt"),
+            ("atcutoff", "AT → cut"),
+            ("atlfo", "AT → LFO"),
+        ] {
+            self.slider_row(ui, id, label);
+        }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::strong("LFO", 12.));
@@ -554,7 +567,7 @@ impl Panel<'_> {
             }
             Right::Output => {
                 ui.horizontal_wrapped(|ui| self.field(ui, "volume", "Volume"));
-                ui.horizontal_wrapped(|ui| self.field(ui, "spread", "Spread"));
+                self.slider_row(ui, "spread", "Spread");
                 ui.horizontal_wrapped(|ui| self.field(ui, "bend", "Pitch bend"));
                 ui.horizontal_wrapped(|ui| self.field(ui, "bendrange", "Bend range"));
                 ui.horizontal_wrapped(|ui| {
@@ -586,8 +599,8 @@ impl Panel<'_> {
                     self.field(ui, "seed", "Seed");
                     self.reroll(ui);
                 });
-                ui.horizontal_wrapped(|ui| self.field(ui, "tune", "Tune"));
-                ui.horizontal_wrapped(|ui| self.field(ui, "aftertouch", "Aftertouch"));
+                self.slider_row(ui, "tune", "Tune");
+                self.slider_row(ui, "aftertouch", "Aftertouch");
             }
         });
     }

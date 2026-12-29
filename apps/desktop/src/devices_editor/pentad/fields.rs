@@ -246,7 +246,9 @@ impl Format {
                 None,
             );
         }
-        let preview = ui.next_auto_id().with("preview");
+        let field = ui.next_auto_id();
+        let was_editing = ui.memory(|m| m.has_focus(field));
+        let preview = field.with("preview");
         let mut raw = ui.data(|d| d.get_temp::<f64>(preview)).unwrap_or(original);
         let response = ui
             .add(
@@ -270,12 +272,15 @@ impl Format {
             info
         });
         if ui.input(|i| !i.focused || i.key_pressed(egui::Key::Escape)) {
+            if response.dragged() {
+                ui.ctx().stop_dragging();
+            }
             ui.data_mut(|d| d.remove::<f64>(preview));
             response.surrender_focus();
             return (None, response, None);
         }
         let mut next = mixer::finish_gesture(ui, preview, original, raw, &response);
-        if response.double_clicked() {
+        if was_editing && response.double_clicked() {
             response.surrender_focus();
             next = Some(default);
         }

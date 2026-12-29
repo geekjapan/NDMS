@@ -42,11 +42,16 @@ struct Dock {
 
 impl Dock {
     fn new() -> Self {
-        let mut dock=Self{
-            ctx:editor::test_context(), editor:DeviceEditor::default(),
-            session:ProjectSession::new(ProjectDocument::new().with_manifest(json!({
-                "formatVersion":39,"tracks":[{"name":"Lab","type":1,"instrument":{"kind":14}}]
-            })).unwrap())
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [{"name": "Lab", "type": 1, "instrument": {"kind": 14}}]
+            }))
+            .unwrap();
+        let mut dock = Self {
+            ctx: editor::test_context(),
+            editor: DeviceEditor::default(),
+            session: ProjectSession::new(document),
         };
         dock.press("Pentad");
         dock
@@ -452,6 +457,22 @@ fn pentad_wave_switches_sum_and_a_mixer_drag_commits_once() {
     );
     let end = egui::pos2((slider.x0 + 2.) as f32, start.y);
     let before = values(&dock.session);
+    let cancel = Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for events in [
+        vec![Event::PointerMoved(start), button(start, true)],
+        vec![Event::PointerMoved(end)],
+        vec![cancel],
+        vec![Event::PointerMoved(start.lerp(end, 0.5))],
+        vec![button(end, false)],
+    ] {
+        assert!(dock.frame(events).1.is_empty());
+    }
     assert!(
         dock.frame(vec![Event::PointerMoved(start), button(start, true)])
             .1
@@ -481,6 +502,7 @@ fn pentad_wide_card_bends_live_audio_then_returns_to_center_without_a_project_ed
     control.play();
     let mut preview = VoltBendPreview::default();
     let track = dock.session.track_id(0);
+    dock.ctx.enable_accesskit();
     let mut draw = |events| {
         let mut edits = Vec::new();
         let out = dock.ctx.run(
@@ -503,14 +525,26 @@ fn pentad_wide_card_bends_live_audio_then_returns_to_center_without_a_project_ed
         );
         assert!(edits.is_empty());
         audio.process(&mut [[0.; 2]; 128]);
-        (out.shapes, control.delivered_controller(0, 128))
+        (out, control.delivered_controller(0, 128))
     };
     let (open, _) = draw(vec![]);
-    let pitch = editor::text_position(&open, "Pitch");
-    let mid = editor::text_position(&open, "Oscillators");
-    let right = editor::text_position(&open, "Mixer");
+    let pitch = editor::text_position(&open.shapes, "Pitch");
+    let mid = editor::text_position(&open.shapes, "Oscillators");
+    let right = editor::text_position(&open.shapes, "Mixer");
     assert!(pitch.x < mid.x && mid.x < right.x && (right.y - mid.y).abs() < 1.);
-    let up = egui::pos2(pitch.x - 5., pitch.y - 56.);
+    let wheel = open
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find_map(|(_, node)| {
+            (node.role() == egui::accesskit::Role::Slider && node.numeric_value()? == 8192.)
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("centered pitch wheel");
+    let up = egui::pos2(((wheel.x0 + wheel.x1) * 0.5) as f32, wheel.y0 as f32 + 6.);
     let (_, sent) = draw(vec![Event::PointerMoved(up), button(up, true)]);
     assert!(sent.is_some_and(|v| v > 0.5), "{sent:?}");
     let (_, sent) = draw(vec![button(up, false)]);
@@ -555,4 +589,27 @@ fn pentad_filter_drag_is_a_single_history_item() {
     assert_eq!(values(&dock.session), before);
     dock.session.redo(dock.session.stamp()).unwrap();
     assert_eq!(values(&dock.session), edited);
+}
+
+#[test]
+fn pentad_drift_hex_seed_and_white_pink_switch_control_rendered_audio() {
+    let mut dock = Dock::new();
+    let default_audio = render(&dock.session);
+    dock.type_value("25%", "60%", "drift", 0.6);
+    assert_ne!(default_audio, render(&dock.session));
+    dock.press("Voices");
+    dock.type_value("#800000", "#C0FFEE", "seed", 0xc0ffee as f32 / 16777215.);
+    dock.position("#C0FFEE");
+    let quiet = render(&dock.session);
+    dock.press("Filter");
+    dock.press("Mixer");
+    dock.change("Pink", "noisecolor", 1.);
+    assert_eq!(quiet, render(&dock.session));
+    dock.type_value("0.0", "5.5", "mixnoise", 0.55);
+    let pink = render(&dock.session);
+    assert_ne!(quiet, pink);
+    dock.change("White", "noisecolor", 0.);
+    assert_ne!(pink, render(&dock.session));
+    dock.session.undo(dock.session.stamp()).unwrap();
+    assert_eq!(pink, render(&dock.session));
 }
