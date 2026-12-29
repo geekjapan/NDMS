@@ -11,6 +11,7 @@ use std::{
 mod appearance;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
+pub(crate) use clip_keys::{default_key, shown_key};
 mod connections;
 pub(crate) mod editor_keys;
 pub(crate) mod graphics;
@@ -18,6 +19,7 @@ pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
+pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
 pub(crate) use translations::Translation;
@@ -733,6 +735,46 @@ impl Language {
         }
         match english {
             "File" => "ファイル",
+            "Copy" => "コピー",
+            "Cut" => "カット",
+            "Paste" => "ペースト",
+            "Paste and replace" => "ペーストして置き換え",
+            "Launch" => "起動",
+            "Cancel launch" => "起動を取り消す",
+            "Stop scene" => "シーンを停止",
+            "Record here" => "ここに録音",
+            "Insert scene below" => "下にシーンを挿入",
+            "Capture playing clips below" => "再生中のクリップを下に取り込む",
+            "Copy scene to Arrangement" => "シーンをアレンジメントにコピー",
+            "Duplicate scene" => "シーンを複製",
+            "Delete scene" => "シーンを削除",
+            "Copy to Arrangement" => "アレンジメントにコピー",
+            "Bypass follow actions" => "フォローアクションを無効にする",
+            "Restore follow actions" => "フォローアクションを有効に戻す",
+            "New MIDI clip" => "MIDI クリップを作成",
+            "Add stop button" => "停止ボタンを追加",
+            "Remove stop button" => "停止ボタンを外す",
+            "Duplicate below" => "下に複製",
+            "Delete clip" => "クリップを削除",
+            "MIDI clip" => "MIDI クリップ",
+            "Audio clip" => "オーディオクリップ",
+            "{count} clips" => "{count} 個のクリップ",
+            "Activate" => "有効にする",
+            "Deactivate" => "無効にする",
+            "Select a scene or slot first." => "先にシーンかスロットを選んでください。",
+            "Select a Session clip first." => "先にセッションのクリップを選んでください。",
+            "Copy a Session clip first." => "先にセッションのクリップをコピーしてください。",
+            "Paste onto another slot of the same kind of track." => {
+                "同じ種類のトラックにある別のスロットに貼り付けてください。"
+            }
+            "The slot below is taken." => "下のスロットは使用中です。",
+            "This scene has no clips." => "このシーンにはクリップがありません。",
+            "The Session has no room for another scene." => {
+                "セッションにはこれ以上シーンを追加できません。"
+            }
+            "A Session keeps at least one scene." => {
+                "セッションには少なくとも 1 つのシーンが必要です。"
+            }
             "Edit" => "編集",
             "Audio envelope" => "オーディオエンベロープ",
             "Select all envelope points" => "エンベロープの全点を選択",
@@ -774,6 +816,7 @@ impl Language {
             "Denominator" => "拍子の分母",
             "Delete marker" => "マーカーを削除",
             "Apply meter" => "拍子を適用",
+            "This bar already has a time signature." => "この小節にはすでに拍子があります。",
             "+ Add" => "+ 追加",
             "Add a time signature at the playhead" => "再生ヘッドの位置に拍子を追加",
             "Edit time signature at bar" => "拍子を編集する小節",
@@ -1876,7 +1919,20 @@ impl Language {
             "Piano roll, arrangement, Session and the detail panel" => {
                 "ピアノロール、アレンジ、セッション、詳細パネル"
             }
-            "Project version history" => "プロジェクトの版履歴",
+            "Project version history and where files are kept" => {
+                "プロジェクトの版履歴とファイルの保存先"
+            }
+            "Where NDMS keeps its files" => "NDMS のファイルの保存先",
+            "No folder is available, so nothing is kept between launches." => {
+                "使えるフォルダーがないため、次の起動まで何も残りません。"
+            }
+            "Logs" => "ログ",
+            "Autosaves and crash recovery" => "自動保存と復旧",
+            "Unfinished recordings" => "途中で終わった録音",
+            "Show in {manager}" => "{manager} で表示",
+            "To keep all of these elsewhere, start NDMS with {variable} set to that folder." => {
+                "別の場所にまとめて移すには、{variable} にそのフォルダーを指定して NDMS を起動します。"
+            }
             "Customize keyboard shortcuts" => "キーボードショートカットの設定",
             "Output format, CPU check and audio playback" => {
                 "出力形式、CPU チェックとオーディオ再生"
@@ -2881,7 +2937,11 @@ impl Page {
                 "Piano roll, arrangement, Session and the detail panel",
                 '✏',
             ),
-            Self::Library => ("Library", "Project version history", '☰'),
+            Self::Library => (
+                "Library",
+                "Project version history and where files are kept",
+                '☰',
+            ),
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
@@ -3232,6 +3292,7 @@ pub struct Settings {
     user_skin: Option<theme::SkinPreview>,
     system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
+    storage_error: Option<String>,
     themes: theme::user::UserThemes,
     catalog_themes: theme::user::CatalogThemes,
 }
@@ -4006,7 +4067,7 @@ impl Settings {
                                         session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
-                                        self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
+                                        self.plugin_scan_root.as_ref().map(|root| root.join(storage::LOGS)),
                                     ) {
                                         self.plugin_scan_editor.search(roots, lang, true);
                                     }
@@ -4047,6 +4108,15 @@ impl Settings {
                                     can_change_storage,
                                     &mut connection_panel,
                                 );
+                                if self.page == Page::Library {
+                                    ui.separator();
+                                    storage::show(
+                                        ui,
+                                        &translation,
+                                        self.plugin_scan_root.as_deref(),
+                                        &mut self.storage_error,
+                                    );
+                                }
                                 if self.page == Page::Midi {
                                     refresh_midi = midi_input_choices(
                                         ui,

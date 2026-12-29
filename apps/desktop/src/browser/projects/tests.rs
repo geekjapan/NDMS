@@ -300,6 +300,77 @@ fn summaries_survive_restart_and_invalidate_on_changed_or_invalid_manifests() {
     assert!(invalid[&path].summary.is_none());
 }
 
+#[test]
+fn f1788_lengths_use_the_project_tempo_and_empty_projects_show_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let write = |name: &str, manifest: serde_json::Value| {
+        let path = bundle(&root, name, 120, 1_000_000_000);
+        fs::write(path.join("project.json"), manifest.to_string()).unwrap();
+        path
+    };
+    // The lane halves the tempo from beat 8; Nota still counts 32 beats at the project's 120 BPM.
+    let lane = json!({"automation": [{"target": 6, "points": [
+        {"beat": 0, "value": 120}, {"beat": 8, "value": 120}, {"beat": 8, "value": 60}
+    ]}]});
+    let midi = |length: f64| json!({"startBeat": 0, "lengthBeats": length, "notes": []});
+    let varied = write(
+        "Varied tempo",
+        json!({"formatVersion": 39, "transport": {"bpm": 120}, "master": lane,
+            "tracks": [{"type": 1, "midiClips": [midi(32.)]}]}),
+    );
+    let audio = write(
+        "Audio after the tempo change",
+        json!({"formatVersion": 39, "transport": {"bpm": 120}, "master": lane,
+            "tracks": [{"type": 0, "audioClips": [{"startBeat": 16, "sample": "samples/take.wav"}]}]}),
+    );
+    fs::create_dir(audio.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 8000,
+        frames: vec![[0.0; 2]; 8000 * 4],
+    }
+    .write_wav(&audio.join("samples/take.wav"))
+    .unwrap();
+    let half = write(
+        "Half second",
+        json!({"formatVersion": 39, "transport": {"bpm": 120},
+            "tracks": [{"type": 1, "midiClips": [midi(5.)]}]}),
+    );
+    let empty = write(
+        "Empty",
+        json!({"formatVersion": 39, "transport": {"bpm": 120}, "tracks": [{"type": 1}]}),
+    );
+
+    let sources = Sources {
+        folder: Some(root.clone()),
+        ..Default::default()
+    };
+    let projects = read_projects(&sources, &Cache::new(), &AtomicBool::default());
+    let shown = |path: &Path| {
+        let detail = projects[path].detail();
+        detail.split_once("120 BPM").unwrap().1.to_owned()
+    };
+    assert_eq!(shown(&varied), " · 0:16 · 1 track");
+    assert_eq!(shown(&audio), " · 0:12 · 1 track");
+    assert_eq!(shown(&half), " · 0:02 · 1 track");
+    assert_eq!(shown(&empty), " · 1 track");
+
+    // Summaries written before this rule held seconds along the tempo lane.
+    let cache = root.join("cache.json");
+    save_cache(&cache, &projects).unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    let summary = &mut old[varied.to_str().unwrap()]["summary"];
+    summary.as_object_mut().unwrap().remove("length_beats");
+    summary["seconds"] = json!(28.);
+    fs::write(&cache, old.to_string()).unwrap();
+    let reread = read_projects(
+        &sources,
+        &load_cache(&cache).unwrap_or_default(),
+        &AtomicBool::default(),
+    );
+    assert!(reread[&varied].detail().ends_with(" · 0:16 · 1 track"));
+}
+
 #[cfg(unix)]
 #[test]
 fn projects_discovery_ignores_symlinked_bundles_and_manifest_targets() {

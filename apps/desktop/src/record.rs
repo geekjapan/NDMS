@@ -224,7 +224,7 @@ impl RecordingState {
 
     pub(crate) fn with_recovery_root(root: Option<&Path>) -> Self {
         Self {
-            recovery_root: root.map(|root| root.join("recordings")),
+            recovery_root: root.map(|root| root.join(crate::settings::storage::RECORDINGS)),
             ..Self::default()
         }
     }

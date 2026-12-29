@@ -19,6 +19,7 @@ use super::{
     is_plugin, kind, rack_kind, stage_values, track_name,
     transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
 };
+use crate::theme::menu;
 
 #[derive(Default)]
 pub(super) struct ChainSelection {
@@ -809,9 +810,14 @@ impl DeviceEditor {
             .iter()
             .any(|clip| takes_snapshot(chain, &selected, &snapshots, clip));
         if multiple {
-            crate::theme::menu::header(ui, &format!("{} devices selected", selected.len()), "");
+            menu::header(
+                ui,
+                &format!("{} devices selected", selected.len()),
+                None,
+                "",
+            );
         } else {
-            crate::theme::menu::header(ui, &card_name(card), &format!("#{}", card.slot + 1));
+            menu::header(ui, &card_name(card), None, &format!("#{}", card.slot + 1));
             single_device(self, ui);
         }
         if let Some(action) = clipboard::menu(ui, can_copy, can_paste, can_duplicate, false) {
@@ -915,7 +921,7 @@ impl DeviceEditor {
         } else {
             "Remove"
         };
-        if crate::theme::menu::delete(ui, label, !selected.is_empty()) {
+        if menu::delete(ui, menu::Object::Device, label, !selected.is_empty()) {
             self.remove_cards(chain, &selected, commands);
         }
     }

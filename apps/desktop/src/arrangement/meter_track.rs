@@ -63,6 +63,7 @@ impl Draft {
         &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
+        stored: &[MeterRegion],
         language: Language,
         open: &mut bool,
     ) -> Option<Command> {
@@ -135,6 +136,13 @@ impl Draft {
             .inner
         });
         let command = response?.inner?;
+        if let Command::SetMeterMarker { from_bar, bar, .. } = command
+            && from_bar != Some(bar)
+            && stored.iter().any(|region| region.marker.bar == bar)
+        {
+            self.error = Some(tr("This bar already has a time signature.").into());
+            return None;
+        }
         match session.preview(session.stamp(), std::slice::from_ref(&command)) {
             Ok(_) => Some(command),
             Err(error) => {
@@ -286,7 +294,7 @@ impl MeterTrack {
         match gesture {
             Gesture::Edit(draft) => {
                 let mut open = true;
-                let command = draft.show(ui, session, language, &mut open);
+                let command = draft.show(ui, session, stored, language, &mut open);
                 if !open || command.is_some() {
                     self.gesture = None;
                 }
