@@ -474,6 +474,15 @@ mod tests {
         lane.spent += time(1);
         assert!(!lane.can_start_page(grant));
 
+        // At 80% serial load the quarter-period floor leaves 125 µs per lane.
+        shared.grant_device_time(lookahead_time(period, time(800)));
+        let grant = shared.device_grant.load(Ordering::Relaxed);
+        assert!(lane.can_start_page(grant));
+        lane.spent += time(124);
+        assert!(lane.can_start_page(grant));
+        lane.spent += time(1);
+        assert!(!lane.can_start_page(grant));
+
         shared.grant_device_time(lookahead_time(period, time(1200)));
         assert!(!lane.can_start_page(shared.device_grant.load(Ordering::Relaxed)));
         shared.grant_device_time(lookahead_time(period, time(400)));
