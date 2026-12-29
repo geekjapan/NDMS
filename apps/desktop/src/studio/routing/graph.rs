@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -198,6 +199,15 @@ impl Editor {
         let approval_revision = devices.plugin_approval_revision();
         let graph_changed = view_changed
             || self.approval_revision != approval_revision
+            || self.projection.as_ref().is_some_and(|(_, graph)| {
+                graph.cv_ports.len() != devices.cv_ports.len()
+                    || graph.cv_ports.iter().any(|(id, ports)| {
+                        devices
+                            .cv_ports
+                            .get(id)
+                            .is_none_or(|now| !Arc::ptr_eq(now, ports))
+                    })
+            })
             || self
                 .projection
                 .as_ref()

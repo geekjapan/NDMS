@@ -3,7 +3,7 @@
 use super::{ProjectSession, StudioInput, Surface, accesskit, egui, json, pointer, project};
 
 impl Surface {
-    fn has(&self, name: &str) -> bool {
+    pub(super) fn has(&self, name: &str) -> bool {
         self.tree
             .nodes
             .iter()

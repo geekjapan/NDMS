@@ -203,6 +203,8 @@ pub(crate) struct DeviceEditor {
     instrument_menu: Option<(Stamp, TrackId, Option<InstrumentMenu>)>,
     instrument_transfer: Option<transfer::InstrumentTransfer>,
     instrument_values: Option<InstrumentValues>,
+    /// The controls that running instrument plug-ins offer to CV cables.
+    pub(crate) cv_ports: crate::studio::CvPorts,
     aurora: aurora::Editor,
     sampler: sampler::Editor,
     rhythm_waveform: sampler::source::Source,
@@ -653,6 +655,9 @@ impl DeviceEditor {
         });
         self.plugins.rack_parameters = session.map_or_else(Default::default, |session| {
             playback.rack_hosted_parameters(session)
+        });
+        self.cv_ports = session.map_or_else(Default::default, |session| {
+            playback.instrument_cv_ports(session)
         });
     }
 

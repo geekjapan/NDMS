@@ -10,6 +10,7 @@ use ndms_session::{Command, CvDevice, DeviceId, DeviceKind, ProjectSession, Trac
 use super::super::{Strip, index, label, send_gain, track_for_index};
 use crate::devices_editor::{device_name, registered_slug};
 use crate::song::array;
+use crate::studio::CvPorts;
 use crate::theme;
 
 mod cv;
@@ -143,6 +144,7 @@ pub(super) struct Graph {
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
     pub(super) cv_devices: BTreeMap<NodeId, CvDevice>,
+    pub(super) cv_ports: CvPorts,
 }
 
 impl Graph {
@@ -162,7 +164,10 @@ impl Graph {
     ) -> Self {
         use Jack::*;
         let mut racks = racks::Reader::new(session, global);
-        let mut graph = Self::default();
+        let mut graph = Self {
+            cv_ports: editor.map_or_else(Default::default, |editor| editor.cv_ports.clone()),
+            ..Self::default()
+        };
         let mut instruments = Vec::new();
         let mut sidechains = Vec::new();
         for (track_index, strip) in strips.iter().enumerate() {

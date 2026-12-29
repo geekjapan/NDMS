@@ -7,6 +7,8 @@ use std::{borrow::Cow, collections::BTreeMap};
 use ndms_session::{CvDevice, CvLinkIdentity, CvOwner, DeviceKind, ProjectSession, TrackId};
 use serde_json::Value;
 
+use crate::studio::cv::port;
+
 use super::{Graph, Jack, Node, NodeId, Strip, Wire, array, index};
 
 #[derive(Clone)]
@@ -41,7 +43,13 @@ impl Graph {
                 }
                 _ => continue,
             };
-            if session.cv_parameters(device).next().is_some() {
+            let plugin = match device {
+                CvDevice::Track { id } => self.cv_ports.get(&id),
+                CvDevice::Master { .. } => None,
+            };
+            if plugin.is_some_and(|ports| !ports.is_empty())
+                || session.cv_parameters(device).next().is_some()
+            {
                 self.cv_devices.insert(node.id, device);
                 node.inputs.push(Jack::Cv);
                 if match node.id {
@@ -139,7 +147,7 @@ impl Graph {
         for (track, channel) in channel_owners {
             let owner = track.map_or(CvOwner::Master, |track| CvOwner::Track { track });
             for (index, entry) in array(&channel["cvLinks"]).iter().enumerate() {
-                if let Some((from, to, link)) =
+                if let Some((from, to, mut link)) =
                     cv_route(session, track, channel, owner, index, entry)
                     && let (Some(&from_index), Some(&to_index)) = (nodes.get(&from), nodes.get(&to))
                 {
@@ -148,6 +156,9 @@ impl Graph {
                     }
                     if !self.nodes[to_index].inputs.contains(&Jack::Cv) {
                         self.nodes[to_index].inputs.push(Jack::Cv);
+                    }
+                    if let Some(port) = port(&self.cv_ports, link.identity.target()) {
+                        link.target = Cow::Owned(port.name.clone());
                     }
                     self.wires.push(Wire {
                         from: (from, Jack::Cv),

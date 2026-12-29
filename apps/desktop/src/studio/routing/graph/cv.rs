@@ -10,6 +10,7 @@ use ndms_session::{
 
 use super::model::{CvLink, Graph, Jack, Node, NodeId, Port};
 use super::{Language, StudioInput};
+use crate::studio::cv::{CvPort, port};
 
 #[derive(Clone, Copy)]
 pub(super) enum Patch {
@@ -57,15 +58,19 @@ pub(super) fn direct_parameter(
         return None;
     };
     let &device = graph.cv_devices.get(&node)?;
-    session
-        .cv_parameters(device)
-        .any(|(index, _)| index == parameter)
-        .then_some(Command::EditCv {
-            edit: CvEdit::Connect {
-                source,
-                target: CvParameter { device, parameter },
-            },
-        })
+    let target = CvParameter { device, parameter };
+    let base = port(&graph.cv_ports, target).map(|port| port.value);
+    (base.is_some()
+        || session
+            .cv_parameters(device)
+            .any(|(index, _)| index == parameter))
+    .then_some(Command::EditCv {
+        edit: CvEdit::Connect {
+            source,
+            target,
+            base,
+        },
+    })
 }
 
 /// ParamPickerModel.cs:135-147 numbers a blank name and tells equal names apart.
@@ -92,6 +97,15 @@ fn entry_name(
     seen.insert(format!("{key} ({copy})"), 1);
     seen.insert(key, copy);
     format!("{name} ({copy})")
+}
+
+fn plugin_info(port: &CvPort) -> CvParameterInfo {
+    CvParameterInfo {
+        name: port.name.clone().into(),
+        minimum: 0.0,
+        maximum: 1.0,
+        default: 0.0,
+    }
 }
 
 fn owner(track: Option<TrackId>) -> CvOwner {
@@ -401,7 +415,14 @@ impl Editor {
                     };
                     match picker.pick {
                         Pick::Source(_) => session.cv_source_parameters(*device).for_each(append),
-                        Pick::Target(_) => session.cv_parameters(*device).for_each(append),
+                        Pick::Target(_) => match *device {
+                            CvDevice::Track { id } if graph.cv_ports.contains_key(&id) => graph
+                                .cv_ports[&id]
+                                .iter()
+                                .map(|port| (port.index, plugin_info(port)))
+                                .for_each(append),
+                            device => session.cv_parameters(device).for_each(append),
+                        },
                     }
                 }
                 if parameters.is_empty() {
@@ -469,20 +490,25 @@ impl Editor {
                         self.patch = Some(patch);
                     }
                 }
-                Pick::Target(Patch::From(source)) => push(
-                    input,
-                    CvEdit::Connect {
-                        source,
-                        target: endpoint,
-                    },
-                ),
-                Pick::Target(Patch::Reconnect(route)) => push(
-                    input,
-                    CvEdit::Reconnect {
-                        route,
-                        target: endpoint,
-                    },
-                ),
+                Pick::Target(patch) => {
+                    let base = port(&graph.cv_ports, endpoint).map(|port| port.value);
+                    let target = endpoint;
+                    push(
+                        input,
+                        match patch {
+                            Patch::From(source) => CvEdit::Connect {
+                                source,
+                                target,
+                                base,
+                            },
+                            Patch::Reconnect(route) => CvEdit::Reconnect {
+                                route,
+                                target,
+                                base,
+                            },
+                        },
+                    );
+                }
             }
         }
     }

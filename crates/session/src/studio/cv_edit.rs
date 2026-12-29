@@ -50,7 +50,7 @@ impl CvInput {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CvEdit {
     #[serde(skip)]
@@ -62,10 +62,15 @@ pub enum CvEdit {
     Connect {
         source: CvRouteSource,
         target: CvParameter,
+        /// The normalized value of a plug-in's control, which only the running plug-in knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<f64>,
     },
     Reconnect {
         route: CvRouteRef,
         target: CvParameter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<f64>,
     },
     Remove {
         route: CvRouteRef,
@@ -260,6 +265,14 @@ impl ParameterDevice<'_> {
         ndms_racks::read_state(document, self.rack_kind()?, self.row["state"].as_str()).ok()
     }
 
+    /// An instrument plug-in. Its controls are known only while it is loaded.
+    fn is_hosted_instrument(self) -> bool {
+        self.kind == DeviceKind::Instrument
+            && self.row["pluginId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+    }
+
     fn parameter_count(self) -> usize {
         match self.kind {
             _ if self.rack_kind().is_some() => MACROS,
@@ -326,6 +339,15 @@ impl ParameterDevice<'_> {
                     audio_parameter(params, index)
                 };
                 info.map(self::port)
+            }
+            DeviceKind::Instrument if self.is_hosted_instrument() => {
+                i32::try_from(index).ok()?;
+                Some(CvParameterInfo {
+                    name: format!("Parameter {}", index + 1).into(),
+                    minimum: 0.0,
+                    maximum: 1.0,
+                    default: 0.0,
+                })
             }
             DeviceKind::Instrument => {
                 let entry = self.instrument()?;
@@ -518,12 +540,24 @@ fn connect(
     owner: Option<usize>,
     source: CvSource,
     target: CvParameter,
+    plugin_base: Option<f64>,
     replace: Option<(usize, CvLinkIdentity)>,
 ) -> Result<(), SessionError> {
     let device = locate_device(&edit.manifest, &edit.ids, target.device).ok_or(ENDPOINT)?;
-    let initial = device
-        .value(&edit.document, target.parameter)
-        .ok_or(ENDPOINT)?;
+    let initial = if device.is_hosted_instrument() {
+        device
+            .parameter(target.parameter, Port::Target, true)
+            .ok_or(ENDPOINT)?;
+        plugin_base
+            .filter(|base| (0.0..=1.0).contains(base))
+            .ok_or(SessionError::InvalidEdit(
+                "Load the plug-in before connecting CV to it",
+            ))?
+    } else {
+        device
+            .value(&edit.document, target.parameter)
+            .ok_or(ENDPOINT)?
+    };
     let destination = device.track;
     let (kind, slot) = device.target_address();
     if replace.is_some_and(|(_, link)| link.target == target) {
@@ -645,7 +679,11 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
             }
             modulators.push(json!({"id": id, "kind": kind}));
         }
-        CvEdit::Connect { source, target } => {
+        CvEdit::Connect {
+            source,
+            target,
+            base,
+        } => {
             let (owner, source) = match source {
                 CvRouteSource::Modulator { owner, id } => {
                     let track = owner.track_index(&edit.ids)?;
@@ -662,11 +700,16 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
                     (device.track, CvSource::Parameter(endpoint))
                 }
             };
-            connect(edit, owner, source, target, None)?;
+            connect(edit, owner, source, target, base, None)?;
         }
-        CvEdit::Reconnect { route, target } => {
+        CvEdit::Reconnect {
+            route,
+            target,
+            base,
+        } => {
             let (owner, link) = live_route(edit, route)?;
-            connect(edit, owner, link.source, target, Some((route.index, link)))?;
+            let replace = Some((route.index, link));
+            connect(edit, owner, link.source, target, base, replace)?;
         }
         CvEdit::Remove { route } => {
             let (owner, _) = live_route(edit, route)?;
@@ -729,6 +772,7 @@ mod tests {
                             device,
                             parameter: 5,
                         },
+                        base: None,
                     },
                 }],
             )
@@ -779,6 +823,7 @@ mod tests {
             edit: CvEdit::Connect {
                 source: CvRouteSource::Modulator { owner, id: 1 },
                 target,
+                base: None,
             },
         };
         let before = session.stamp();
@@ -792,7 +837,8 @@ mod tests {
                     &[Command::EditCv {
                         edit: CvEdit::Connect {
                             source: CvRouteSource::Parameter { endpoint: drive },
-                            target: cutoff
+                            target: cutoff,
+                            base: None
                         }
                     }]
                 )
@@ -839,6 +885,7 @@ mod tests {
                     edit: CvEdit::Reconnect {
                         route,
                         target: cutoff,
+                        base: None,
                     },
                 }],
             )
@@ -926,6 +973,7 @@ mod tests {
                 edit: CvEdit::Connect {
                     source: CvRouteSource::Modulator { owner, id: 1 },
                     target: CvParameter { device, parameter },
+                    base: None,
                 },
             };
             session.apply(session.stamp(), &[connect]).unwrap();
@@ -978,6 +1026,7 @@ mod tests {
                     edit: CvEdit::Connect {
                         source: CvRouteSource::Modulator { owner, id: 1 },
                         target: CvParameter { device, parameter },
+                        base: None,
                     },
                 };
                 session.apply(session.stamp(), &[connect]).unwrap();
@@ -1004,6 +1053,100 @@ mod tests {
                 session.undo(session.stamp()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_plugin_instrument_takes_a_cable_with_the_value_the_running_plugin_reported() {
+        let project = ProjectDocument::new();
+        let mut manifest = project.manifest().clone();
+        let plugin = "vst3:4e444d53544553544e4f544556335431";
+        manifest["tracks"] = json!([
+            {"type":1, "instrument":{"kind":-1,"pluginId":plugin,"name":"Synthetic"},
+             "modulators":[{"id":1,"kind":0},{"id":2,"kind":4}]}
+        ]);
+        let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let owner = CvOwner::Track { track };
+        let device = CvDevice::Track {
+            id: session.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+        };
+        // The session cannot name the controls. The app adds them from the running plug-in.
+        assert_eq!(session.cv_parameters(device).count(), 0);
+        let connect = |id, parameter, base| Command::EditCv {
+            edit: CvEdit::Connect {
+                source: CvRouteSource::Modulator { owner, id },
+                target: CvParameter { device, parameter },
+                base,
+            },
+        };
+        let before = session.document().manifest().clone();
+        for base in [None, Some(-0.1), Some(1.1), Some(f64::NAN)] {
+            let edit = connect(1, 4, base);
+            assert!(session.apply(session.stamp(), &[edit]).is_err());
+        }
+        assert_eq!(session.document().manifest(), &before);
+        session
+            .apply(session.stamp(), &[connect(1, 4, Some(0.375))])
+            .unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"],
+            json!([{"source":1,"targetTrack":-1,"targetKind":1,"device":-1,"param":4,"base":0.375}])
+        );
+        // A second cable starts from the first one's base, as EngineModulation.cpp:251-266 does.
+        session
+            .apply(session.stamp(), &[connect(2, 4, Some(0.9))])
+            .unwrap();
+        let saved = session.document().manifest().clone();
+        assert_eq!(saved["tracks"][0]["cvLinks"][1]["base"], 0.375);
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap().join("Cables.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reloaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(
+            reloaded.document().manifest()["tracks"][0]["cvLinks"],
+            saved["tracks"][0]["cvLinks"]
+        );
+        let reopened = CvOwner::Track {
+            track: reloaded.track_id(0).unwrap(),
+        };
+        let (link, info) = reloaded.cv_link(reopened, 0).unwrap();
+        assert_eq!((link.target().parameter, &*info.name), (4, "Parameter 5"));
+
+        let (expected, _) = session.cv_link(owner, 0).unwrap();
+        let route = CvRouteRef {
+            owner,
+            index: 0,
+            expected,
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditCv {
+                    edit: CvEdit::Reconnect {
+                        route,
+                        target: CvParameter {
+                            device,
+                            parameter: 0,
+                        },
+                        base: Some(0.625),
+                    },
+                }],
+            )
+            .unwrap();
+        let moved = &session.document().manifest()["tracks"][0]["cvLinks"][0];
+        assert_eq!(
+            (&moved["param"], &moved["base"]),
+            (&json!(0), &json!(0.625))
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &saved);
+        session.undo(session.stamp()).unwrap();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &saved);
     }
 
     #[test]
@@ -1055,6 +1198,7 @@ mod tests {
                         device,
                         parameter: 1,
                     },
+                    base: None,
                 },
             };
             session.apply(session.stamp(), &[connect]).unwrap();
@@ -1085,6 +1229,7 @@ mod tests {
                     endpoint: endpoint(source),
                 },
                 target: endpoint(target),
+                base: None,
             },
         };
         session
@@ -1155,6 +1300,7 @@ mod tests {
                     device: CvDevice::Track { id: to },
                     parameter: input,
                 },
+                base: None,
             },
         }
     }
