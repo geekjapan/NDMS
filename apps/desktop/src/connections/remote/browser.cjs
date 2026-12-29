@@ -39,6 +39,37 @@ async function exercise(browser) {
   assert.equal(new URL(page.url()).hash, '');
 
   const button = name => page.getByRole('button', { name, exact: true });
+  if (scenario === 'rack') {
+    await button('Keys').tap();
+    await button('Scale').tap();
+    const expressive = button('Expressive');
+    assert.equal(await expressive.count(), 0);
+    await step('add');
+    await expressive.tap();
+    await button('Keyboard').tap();
+    assert.equal(await expressive.getAttribute('aria-pressed'), 'true');
+    const key = page.locator('.keys-white').first();
+    const box = await key.boundingBox();
+    const pitch = Number(await key.getAttribute('data-pitch'));
+    const bent = ws.waitForEvent('framesent', { predicate: ({ payload }) => {
+      const packet = JSON.parse(payload);
+      return packet.t === 'x' && packet.p === pitch && packet.d === 0 && packet.v > 1;
+    } });
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height * .85);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 1.5, box.y + box.height * .7);
+    await bent;
+    await page.mouse.up();
+    await step('undo');
+    await expressive.waitFor({ state: 'detached' });
+    await step('redo');
+    await expressive.waitFor();
+    assert.equal(await expressive.getAttribute('aria-pressed'), 'true');
+    await button('Chords').tap();
+    assert.equal(await expressive.count(), 0);
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (scenario === 'automation') {
     const range = (selector, value) => page.locator(selector).evaluate((input, v) => {
       input.value = String(v);

@@ -1058,7 +1058,7 @@ fn remote_transport_uses_project_meter_and_hand_tempo_takeover() {
 }
 
 #[test]
-fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
+fn pinned_drum_pads_and_mpe_follow_native_instruments_and_rack_edits() {
     use ndms_session::{Command, DeviceKind, RackEdit};
 
     let document = ProjectDocument::new()
@@ -1067,7 +1067,8 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
             "tracks": [
                 {"type":1,"instrument":{"kind":4}},
                 {"type":1,"instrument":{"kind":12}},
-                {"type":1,"instrument":{"kind":0}}
+                {"type":1,"instrument":{"kind":0}},
+                {"type":1,"instrument":{"kind":3}}
             ]
         }))
         .unwrap();
@@ -1100,6 +1101,9 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
     assert_eq!(project["tracks"][2]["kind"], "inst");
     assert!(project["tracks"][2]["pads"].is_null());
 
+    assert_eq!(project["tracks"][2]["mpe"], true);
+    assert!(project["tracks"][3].get("mpe").is_none());
+
     let edits = [
         RackEdit::AddChain {
             instrument_kind: Some(1),
@@ -1120,6 +1124,30 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
     let updated =
         phone.until(|packet| packet["t"] == "proj" && packet["rev"] == session.stamp().revision);
     assert_eq!(updated["tracks"][0]["pads"], json!([[61, "Brush"]]));
+    assert!(updated["tracks"][0].get("mpe").is_none());
+
+    let rack = session
+        .device_id(session.track_id(3).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    for kind in [7, 0] {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: Some(kind),
+                    },
+                }],
+            )
+            .unwrap();
+        hub.tick(&mut session, &mut transport, |_| {});
+        let project = phone.until(|p| p["t"] == "proj" && p["rev"] == session.stamp().revision);
+        assert_eq!(
+            project["tracks"][3].get("mpe").and_then(Value::as_bool),
+            (kind == 0).then_some(true)
+        );
+    }
 }
 
 #[test]

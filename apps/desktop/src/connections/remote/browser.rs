@@ -479,3 +479,51 @@ fn f0772_remote_chromium_learns_then_records_phone_automation_with_one_undo() {
         &saved
     );
 }
+
+#[test]
+#[ignore = "requires Node.js, Playwright and Chromium"]
+fn f0820_remote_chromium_follows_rack_mpe_after_edits_undo_and_redo() {
+    use ndms_session::{Command, RackEdit};
+
+    let (mut app, ctx) = hardware_for_test(json!({
+        "formatVersion":39,"tracks":[{"type":1,"name":"Synthetic rack","instrument":{"kind":3}}]
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut after = None;
+    let steps = exercise(&mut app, &ctx, "rack", |app, step| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(
+            app.remote.hub.active_clients()[0].device.access,
+            Access::PlayNotes
+        );
+        match step {
+            "add" => {
+                session
+                    .apply_manual(
+                        session.stamp(),
+                        &[Command::EditRack {
+                            rack,
+                            edit: RackEdit::AddChain {
+                                instrument_kind: Some(0),
+                            },
+                        }],
+                    )
+                    .unwrap();
+                after = Some(session.document().manifest().clone());
+            }
+            "undo" => {
+                session.undo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), &before);
+            }
+            "redo" => {
+                session.redo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), after.as_ref().unwrap());
+            }
+            _ => panic!("unexpected browser step"),
+        }
+    });
+    assert_eq!(steps, ["add", "undo", "redo"]);
+}

@@ -773,3 +773,31 @@ pub extern "C" fn nota_instrument_param_default(
             .map_or(0.0, |parameter| parameter.default)
     })
 }
+
+#[test]
+fn f0820_mpe_follows_the_instruments_in_each_rack_chain() {
+    use crate::{
+        nota_engine_create, nota_engine_destroy,
+        rack::{
+            nota_engine_add_instrument_rack_track, nota_rack_add_chain, nota_rack_remove_chain,
+        },
+        rack_dev::nota_rackdev_add_chain,
+    };
+
+    let engine = nota_engine_create();
+    let track = nota_engine_add_instrument_rack_track(engine);
+    assert!(track > 0);
+    let supports = || nota_track_instrument_supports_mpe(engine, track);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rack_add_chain(engine, track, 7), 0);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rack_add_chain(engine, track, 0), 1);
+    assert_eq!(supports(), 1);
+    assert_eq!(nota_rack_remove_chain(engine, track, 1), 1);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rack_add_chain(engine, track, 4), 1);
+    assert_eq!(supports(), 0);
+    assert_eq!(nota_rackdev_add_chain(engine, track, -100_001, 1), 0);
+    assert_eq!(supports(), 1);
+    nota_engine_destroy(engine);
+}
