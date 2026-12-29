@@ -568,3 +568,50 @@ fn held_keys_outlast_edits_elsewhere_and_a_press_during_an_edit_sounds() {
         }
     }
 }
+
+/// Nota launches on the running tracks at once (session/EngineSession.cpp 187-228).
+#[test]
+fn a_clip_launched_around_an_edit_starts_where_its_scene_is_now() {
+    let edits: [fn(&Run) -> Command; 3] = [
+        |run| Command::DeleteTrack {
+            track: run.track(0),
+        },
+        |_| Command::InsertSessionScene { scene: 0 },
+        |run| Command::SetVolume {
+            track: run.track(0),
+            value: 0.5,
+        },
+    ];
+    for edit in edits {
+        for launched_first in [true, false] {
+            let mut run = Run::new(song());
+            run.play(BEFORE);
+            let track = run.track(1);
+            let command = edit(&run);
+            let name = format!("{command:?}, launched first: {launched_first}");
+            let launch = |scene| Action::Studio(StudioPlayback::LaunchSlot { track, scene });
+            if launched_first {
+                // The callback has not run since the launch when the edit is published.
+                run.app.dispatch(launch(1), &run.ctx);
+                run.app
+                    .dispatch(Action::Commands(vec![command.clone()]), &run.ctx);
+            } else {
+                run.app
+                    .dispatch(Action::Commands(vec![command.clone()]), &run.ctx);
+                let moved = matches!(command, Command::InsertSessionScene { .. });
+                run.app.dispatch(launch(1 + usize::from(moved)), &run.ctx);
+            }
+            assert!(run.playback().pending.is_some(), "{name}");
+            run.app.playback.wait_for_prepared_graph();
+            run.tick();
+            run.play(8);
+            let row = run.session().track_index(track).unwrap();
+            let scene = match command {
+                Command::InsertSessionScene { .. } => 2,
+                _ => 1,
+            };
+            assert_eq!(run.slots(), [(row, Some(scene))], "{name}");
+            assert!(run.app.modal.is_none(), "{name}");
+        }
+    }
+}

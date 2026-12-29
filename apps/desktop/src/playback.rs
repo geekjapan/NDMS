@@ -357,9 +357,11 @@ struct HostedWorker {
 #[derive(Clone)]
 struct HostedWorker;
 
-struct RoutingRelease {
+/// Session actions that wait for the graph of an edit. Nota acts on the running tracks at once
+/// (session/EngineSession.cpp 187-228).
+struct WaitingActions {
     target: GraphStamp,
-    slot: Option<(TrackId, usize)>,
+    actions: Vec<StudioPlayback>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -934,7 +936,7 @@ pub struct Playback {
     unpublished_edit: Option<GraphChange>,
     /// Faders the running graph took over from a later revision, until a new graph replaces it.
     held_mix: Vec<(ndms_session::AutomationTarget, f64)>,
-    routing_release: Option<RoutingRelease>,
+    waiting_actions: Option<WaitingActions>,
     route: OutputRoute,
     preferred: device_settings::Preference,
     output_pairs: BTreeMap<String, OutputPairs>,
@@ -2383,7 +2385,7 @@ impl Playback {
         self.route = route;
         self.restore_click_output();
         self.graph_target = Some(stamp);
-        self.routing_release = None;
+        self.waiting_actions = None;
         self.unpublished_edit = None;
         self.snapshot = None;
         self.slots.clear();
@@ -2540,7 +2542,7 @@ impl Playback {
     pub fn pause(&mut self, tempo: &TempoMap) {
         self.transport_changed();
         self.cancel_mapped_session();
-        self.routing_release = None;
+        self.waiting_actions = None;
         self.external_midi.playing(false);
         if let Some(snapshot) = self.output.as_ref().map(Output::snapshot)
             && snapshot.playing
@@ -2633,7 +2635,7 @@ impl Playback {
     fn stop_at(&mut self, beat: f64) {
         self.transport_changed();
         self.cancel_mapped_session();
-        self.routing_release = None;
+        self.waiting_actions = None;
         self.external_midi.playing(false);
         if self.connecting_output() {
             self.pending = None;
@@ -2653,7 +2655,7 @@ impl Playback {
     pub fn seek(&mut self, beat: f64) {
         self.transport_changed();
         self.cancel_mapped_session();
-        self.routing_release = None;
+        self.waiting_actions = None;
         self.beat = beat.clamp(0.0, 1.0e9);
         self.arrangement_play_anchor = self.beat;
         if let Some(output) = &mut self.output {
@@ -2834,7 +2836,7 @@ impl Playback {
             self.mixer_reader.as_mut().map(|v| &mut v.0),
             self.stereo.as_mut().map(|v| &mut v.0),
             self.render_extent.as_mut().map(|v| &mut v.0),
-            self.routing_release.as_mut().map(|v| &mut v.target),
+            self.waiting_actions.as_mut().map(|v| &mut v.target),
         ]
         .into_iter()
         .flatten()
@@ -2920,7 +2922,7 @@ impl Playback {
                 return false;
             }
         }
-        let previous_release = self.routing_release.take();
+        let waiting = self.waiting_actions.take();
         self.withdraw_device_action();
         // Unpublished revisions are folded into this graph even when their preparation failed.
         if let Some(prior) = self.unpublished_edit {
@@ -2974,13 +2976,10 @@ impl Playback {
                 let hold_continues = change.continues()
                     || matches!(change, GraphChange::ListenerTempo | GraphChange::TakeTempo);
                 if hold_continues {
-                    let slot = previous_release
-                        .filter(|release| {
-                            release.target.generation == target.generation
-                                && release.target.revision.checked_add(1) == Some(target.revision)
-                        })
-                        .and_then(|release| release.slot);
-                    self.routing_release = Some(RoutingRelease { target, slot });
+                    let actions = waiting
+                        .filter(|waiting| waiting.target.generation == target.generation)
+                        .map_or_else(Vec::new, |waiting| waiting.actions);
+                    self.waiting_actions = Some(WaitingActions { target, actions });
                 } else {
                     self.slots.clear();
                     self.slot_cursor = 0;
@@ -3060,7 +3059,7 @@ impl Playback {
         self.cancel_mapped_session();
         self.selecting_mapped_output = false;
         self.preparing = false;
-        self.routing_release = None;
+        self.waiting_actions = None;
         self.error = Some(if self.playing {
             format!("Previous mix still playing. {error}")
         } else {
@@ -3267,6 +3266,15 @@ impl Playback {
         };
         let map = (change.and(self.published.as_ref())).and_then(|old| source.after(old));
         let slots = map.as_ref().map(|map| self.slots_after(session, map));
+        // The callback may not have seen these yet.
+        let actions: Vec<_> = (map.iter())
+            .flat_map(|map| {
+                (self.studio_requests.iter()).filter_map(|(&id, request)| match request {
+                    Some(StudioRequest::Local(action)) => Some((id, action.after(map))),
+                    _ => None,
+                })
+            })
+            .collect();
         // A hosted attach inherits the live MIDI route at the callback boundary.
         if hosted_attach.is_some() {
             self.external_midi.inherit_clock(&mut renderer);
@@ -3433,6 +3441,9 @@ impl Playback {
                                     target_os = "windows"
                                 ))]
                                 self.midi_input.follow(previous, target, Some(tracks));
+                            }
+                            for (id, action) in actions {
+                                (self.studio_requests).insert(id, action.map(StudioRequest::Local));
                             }
                             if let Some(slots) = slots {
                                 // The answers arrive together with the new graph.
@@ -3646,21 +3657,6 @@ impl Playback {
         if let Some(clock) = output.control().take_scene_clock() {
             scene_clock::Pending::add(&mut self.scene_clock, clock, session);
         }
-        if self
-            .routing_release
-            .as_ref()
-            .is_some_and(|release| release.target == snapshot.stamp)
-            && let Some(release) = self.routing_release.take()
-            && let Some((track, scene)) = release.slot
-            && let Some(index) = session.track_index(track)
-        {
-            match output.control().release_slot(snapshot.stamp, index, scene) {
-                Ok(request) => {
-                    self.studio_requests.insert(request, None);
-                }
-                Err(error) => self.error = Some(error.to_string()),
-            }
-        }
         self.remote_levels = self
             .track_peaks
             .as_ref()
@@ -3690,10 +3686,12 @@ impl Playback {
             session,
             unavailable,
         );
+        let mut stale = Vec::new();
         let (launches, superseded_strata) = poll_studio(
             output.control(),
             session,
             &mut self.studio_requests,
+            &mut stale,
             &mut self.device_action,
             &mut self.scene_snapshot,
             &mut self.slots,
@@ -3707,6 +3705,10 @@ impl Playback {
             self.external_midi.playing(true);
             self.playing = true;
         }
+        self.send_waiting_actions(session, snapshot.stamp, stale);
+        let Some(output) = &mut self.output else {
+            return;
+        };
         request_slot_state(
             output.control(),
             session,
@@ -4195,11 +4197,11 @@ impl Playback {
             return Err("Wait for a current audio graph before sending Session actions.".into());
         }
         if current.stamp != expected {
-            if let StudioPlayback::ReleaseSlot { track, scene } = action
-                && let Some(release) = &mut self.routing_release
-                && release.target == expected
+            if let Some(waiting) = &mut self.waiting_actions
+                && waiting.target == expected
+                && waiting.actions.len() < 128
             {
-                release.slot = Some((track, scene));
+                waiting.actions.push(action);
                 self.transport_changed();
                 return Ok(());
             }
@@ -4261,6 +4263,29 @@ impl Playback {
         self.transport_changed();
         self.error = None;
         Ok(())
+    }
+
+    /// Send what waited for the running graph, behind the actions that an edit overtook.
+    fn send_waiting_actions(
+        &mut self,
+        session: &ProjectSession,
+        running: GraphStamp,
+        mut actions: Vec<StudioPlayback>,
+    ) {
+        if running != stamp(session) {
+            if let Some(waiting) = &mut self.waiting_actions {
+                waiting.actions.splice(..0, actions);
+            }
+            return;
+        }
+        if let Some(waiting) = self.waiting_actions.take() {
+            actions.extend(waiting.actions);
+        }
+        for action in actions {
+            if let Err(error) = self.studio_action(session, action) {
+                self.error = Some(error);
+            }
+        }
     }
 
     fn input_snapshot(&mut self) -> Option<(u32, Snapshot)> {
@@ -4691,6 +4716,7 @@ fn poll_studio(
     control: &mut ndms_realtime::Control,
     session: &mut ProjectSession,
     requests: &mut HashMap<SessionRequestId, Option<StudioRequest>>,
+    stale: &mut Vec<StudioPlayback>,
     device_action: &mut Option<device_actions::Pending>,
     scene_snapshot: &mut Option<scene_capture::Pending>,
     slots: &mut BTreeMap<usize, SlotState>,
@@ -4735,6 +4761,14 @@ fn poll_studio(
                     _ => Ok(()),
                 };
                 let _ = reply.try_send(result);
+            }
+            // An edit went live first.
+            Some(StudioRequest::Local(action))
+                if receipt.outcome == SessionOutcome::Stale
+                    && receipt.stamp.generation == stamp(session).generation =>
+            {
+                stale.push(action);
+                continue;
             }
             Some(StudioRequest::Local(action))
                 if receipt.stamp == stamp(session)
