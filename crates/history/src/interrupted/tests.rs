@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::previous::tests::{bpm, change, song, tree};
 use crate::{
-    Replacement, RetainedKind, WorkingCopy, read_history, restore_interrupted_save, retained_copies,
+    RecoveryStore, Replacement, RetainedKind, WorkingCopy, read_history, restore_interrupted_save,
+    retained_copies,
 };
 
 const STEP: &str = "NDMS_SAVE_TEST_STEP";
@@ -443,4 +444,78 @@ fn a_save_in_steps_follows_every_rule_of_a_swap() {
     assert!(run.status.success(), "{report}");
     assert!(report.contains("previous::tests::unrecorded_saves_keep_only_the_newest_copy ... ok"));
     assert!(report.contains("switch::stale_review_and_stale_disk_generation_are_rejected ... ok"));
+}
+
+/// The next start knows the project only from this note, because no list names it.
+#[test]
+fn the_next_start_finds_a_save_whose_project_is_missing() {
+    let save = Save::stopped("save", "moved");
+    let state = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::new(&state.path().join("recovery"));
+    let notes = || {
+        fs::read_dir(state.path().join("recovery"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_str().unwrap().starts_with("saving-")
+            })
+            .count()
+    };
+    assert!(store.unfinished_saves().is_empty());
+
+    // A save that ends takes its note back.
+    let other = save.temp.path().join("Other.nota");
+    drop(store.begin_save(&other).unwrap());
+    assert_eq!(notes(), 0);
+
+    // This process stopped before it could.
+    std::mem::forget(store.begin_save(&save.project).unwrap());
+    assert_eq!(notes(), 1);
+    assert!(!save.project.exists());
+
+    // With a damaged record nothing moves, and the note stays for a later start.
+    let record = fs::read(save.record()).unwrap();
+    fs::write(save.record(), b"{").unwrap();
+    let all = save.everything();
+    for _ in 0..2 {
+        let mut found = store.unfinished_saves();
+        let (project, result) = found.pop().unwrap();
+        assert!(found.is_empty());
+        assert_eq!(project, save.project);
+        assert!(interrupted(result.map(Some)).contains(&save.record()));
+        assert_eq!(save.everything(), all);
+        assert_eq!(notes(), 1);
+    }
+
+    fs::write(save.record(), record).unwrap();
+    let previous = save.folder().join(BUNDLE);
+    let found = store.unfinished_saves();
+    assert!(
+        matches!(
+            found.as_slice(),
+            [(project, Ok(RestoredSave { state: RestoredState::New, other: Some(other), .. }))]
+                if *project == save.project && *other == previous
+        ),
+        "{found:?}"
+    );
+    assert_eq!(tree(&previous), save.before);
+    assert_eq!(bpm(&save.project), 140);
+    assert_eq!(notes(), 0);
+    assert!(store.unfinished_saves().is_empty());
+}
+
+#[test]
+fn a_start_leaves_a_save_that_still_runs_alone() {
+    let mut save = Save::start("save", "moved", true);
+    let state = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::new(&state.path().join("recovery"));
+    let note = store.begin_save(&save.project).unwrap();
+    let all = save.everything();
+    assert!(store.unfinished_saves().is_empty());
+    assert_eq!(save.everything(), all);
+    assert_eq!(save.finish(), "saved");
+    // The note is still there, but nothing is left to do.
+    assert!(store.unfinished_saves().is_empty());
+    drop(note);
+    assert_eq!(bpm(&save.project), 140);
 }
