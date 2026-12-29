@@ -481,6 +481,7 @@ enum Action {
     ShowWorkspaceView(View),
     RunPaletteCommand(settings::Shortcut, ndms_session::Stamp, egui::ViewportId),
     ImportCustomDevice,
+    ImportPreset,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
     NavigatePaletteTrack(u64, Option<TrackId>, bool),
@@ -3790,6 +3791,7 @@ impl Desktop {
                 self.run_palette_command(command, stamp, host, ctx);
             }
             Action::ImportCustomDevice => self.browser.request_device_import(),
+            Action::ImportPreset => self.browser.request_preset_import(),
             Action::TogglePalette => self.toggle_palette(ctx),
             Action::InsertPaletteItem(insert) => self.insert_palette_item(insert, ctx),
             Action::NavigatePaletteTrack(generation, track, devices) => {

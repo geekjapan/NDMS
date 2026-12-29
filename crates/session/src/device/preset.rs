@@ -2,7 +2,10 @@
 // Preset semantics adapted from Nota DAW PresetService.cs and PresetEdit.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use ndms_effects::ParameterInfo;
 use ndms_instruments::aurora_authoring::{KIND as AURORA, PresetTables};
@@ -25,6 +28,13 @@ pub(crate) use grain::GrainInput;
 pub use grain::{GrainSample, GrainSource};
 mod sampler;
 pub use sampler::{MAX_SAMPLER_STATE_BYTES, SamplerPreset, SamplerSource};
+mod effect;
+pub use effect::{MAX_EFFECT_STATE_BYTES, capture_effect_state};
+mod mosaic;
+pub use mosaic::MosaicPreset;
+mod custom;
+pub(super) use custom::apply as apply_custom;
+pub use custom::{CustomPreset, custom_preset_kind, is_custom};
 mod rack;
 pub(super) use rack::apply as apply_rack;
 pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
@@ -56,6 +66,11 @@ pub struct PresetPatch {
     aurora_tables: Option<PresetTables>,
     #[serde(skip)]
     twin_patterns: Option<PresetPatterns>,
+    /// EQ band text or Fusion state. Empty EQ text clears the labels on the device.
+    #[serde(skip)]
+    effect_state: Arc<[u8]>,
+    #[serde(skip)]
+    mosaic: Option<Arc<MosaicPreset>>,
 }
 
 #[derive(Deserialize)]
@@ -254,12 +269,40 @@ fn controls(kind: DeviceKind, builtin: i32) -> Option<Vec<Control>> {
 }
 
 impl PresetPatch {
+    fn controls_only(kind: DeviceKind, builtin_kind: i32, values: Vec<Option<f32>>) -> Self {
+        Self {
+            kind,
+            builtin_kind,
+            values,
+            grain_source: None,
+            grain_sample: None,
+            sampler: None,
+            aurora_tables: None,
+            twin_patterns: None,
+            effect_state: [].into(),
+            mosaic: None,
+        }
+    }
+
     pub fn instrument_track_name(&self) -> Option<&'static str> {
         (self.kind == DeviceKind::Instrument).then_some(())?;
         ndms_instruments::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == self.builtin_kind)
             .map(|entry| entry.slug)
+    }
+
+    /// Stored values by the names in Nota preset files. View settings are not part of a sound.
+    pub fn named_values(&self) -> Option<BTreeMap<String, f32>> {
+        let controls = controls(self.kind, self.builtin_kind)?;
+        (controls.len() == self.values.len()).then(|| {
+            controls
+                .into_iter()
+                .zip(&self.values)
+                .filter(|(control, _)| control.editable)
+                .filter_map(|(control, value)| Some((control.name.into_owned(), (*value)?)))
+                .collect()
+        })
     }
 
     pub fn with_twin_patterns(mut self, patterns: PresetPatterns) -> Option<Self> {
@@ -295,16 +338,7 @@ impl PresetPatch {
                 }
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Self {
-            kind,
-            builtin_kind,
-            values,
-            grain_source: None,
-            grain_sample: None,
-            sampler: None,
-            aurora_tables: None,
-            twin_patterns: None,
-        })
+        Some(Self::controls_only(kind, builtin_kind, values))
     }
 
     pub fn factory(
@@ -344,9 +378,15 @@ impl PresetPatch {
                     .and_then(|key| named.get(key))
             });
             matched |= lookup.is_some();
+            // Trim, loop and voice regions belong to the loaded samples.
             let preserve_region = kind == DeviceKind::Instrument
-                && builtin_kind == 1
-                && matches!(name, "start" | "end" | "loopstart" | "loopend");
+                && match builtin_kind {
+                    1 => matches!(name, "start" | "end" | "loopstart" | "loopend"),
+                    12 => ["_start", "_length", "_reverse"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix)),
+                    _ => false,
+                };
             let value = if !control.editable {
                 None
             } else if let Some(value) = lookup {
@@ -361,16 +401,7 @@ impl PresetPatch {
             };
             values.push(value);
         }
-        (matched || named.is_empty()).then_some(Self {
-            kind,
-            builtin_kind,
-            values,
-            grain_source: None,
-            grain_sample: None,
-            sampler: None,
-            aurora_tables: None,
-            twin_patterns: None,
-        })
+        (matched || named.is_empty()).then_some(Self::controls_only(kind, builtin_kind, values))
     }
 }
 
@@ -430,8 +461,9 @@ fn read_node(
 
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
     let builtin = code(device, kind)?;
-    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=11 | 13..=16 | 18))
-        || (kind == DeviceKind::Audio && (builtin == 15 || !device["state"].is_null()))
+    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=18))
+        || (kind == DeviceKind::Audio
+            && (builtin == 15 || !device["state"].is_null() && !effect::has_state(kind, builtin)))
     {
         return Err(UNSUPPORTED);
     }
@@ -554,6 +586,9 @@ impl PresetPatch {
                 && (self.kind != DeviceKind::Instrument || self.builtin_kind != 10)
             || self.sampler.is_some()
                 && (self.kind != DeviceKind::Instrument || self.builtin_kind != 1)
+            || self.mosaic.is_some()
+                && (self.kind != DeviceKind::Instrument
+                    || self.builtin_kind != crate::mosaic_authoring::MOSAIC)
             || controls.len() != self.values.len()
             || controls
                 .iter()
@@ -562,7 +597,7 @@ impl PresetPatch {
         {
             return Err(SessionError::InvalidEdit("invalid preset parameters"));
         }
-        Ok(())
+        effect::validate(self.kind, self.builtin_kind, &self.effect_state)
     }
 
     pub fn rack_parameters(&self) -> Option<Vec<(usize, f32)>> {
@@ -570,7 +605,9 @@ impl PresetPatch {
         (self.aurora_tables.is_none()
             && self.grain_input().is_none()
             && self.sampler.is_none()
-            && self.twin_patterns.is_none())
+            && self.twin_patterns.is_none()
+            // Nota leaves the band text of an EQ in a rack alone. A Fusion ignores its state.
+            && self.mosaic.is_none())
         .then(|| {
             self.values
                 .iter()
@@ -582,7 +619,7 @@ impl PresetPatch {
 }
 
 pub(super) fn apply_master(
-    edit: &Candidate<'_>,
+    edit: &mut Candidate<'_>,
     builtin: i32,
     row: &mut Value,
     patch: &PresetPatch,
@@ -599,6 +636,10 @@ pub(super) fn apply_master(
         }
     }
     row["params"] = json!(values);
+    let state = effect::stored(builtin, &patch.effect_state);
+    if !state.is_empty() {
+        row["state"] = json!(edit.stage_tracked_state(state)?);
+    }
     row[TAG] = json!(PresetTag::new(tag.0.clone(), tag.1.clone(), values));
     Ok(())
 }
@@ -704,7 +745,11 @@ pub(super) fn apply(
         let mut edited = None;
         for (index, (&before, &value)) in current.iter().zip(&patch.values).enumerate() {
             let requested = value.or_else(|| legacy.get(index).copied());
-            if let Some(value) = requested.filter(|&value| before != value) {
+            // Setting a Rhythm macro moves its targets, even from the same macro value.
+            let drives_targets = builtin == 12
+                && original.is_some()
+                && (super::rhythm::MACRO_START..super::rhythm::BANK_PARAM).contains(&index);
+            if let Some(value) = requested.filter(|&value| before != value || drives_targets) {
                 edited = Some(ndms_instruments::with_parameter_value(
                     builtin,
                     edited.as_deref().or(original.as_deref()),
@@ -719,11 +764,18 @@ pub(super) fn apply(
         if !legacy.is_empty() {
             object(&mut get_mut(edit, pos)?["sampler"], "sampler")?.remove("params");
         }
+        if let Some(mosaic) = &patch.mosaic {
+            let id = edit.ids.0[track].id;
+            mosaic.apply(edit, id)?;
+        }
     } else {
         for (index, value) in patch.values.iter().enumerate() {
             if let Some(value) = value {
                 set_parameter(edit, pos, index, f64::from(*value))?;
             }
+        }
+        if effect::has_state(kind, builtin) {
+            effect::apply(edit, pos, &patch.effect_state)?;
         }
     }
     if let Some((id, name)) = tag {

@@ -272,6 +272,8 @@ pub enum Shortcut {
     FadeSplits,
     #[serde(rename = "device.importSaved")]
     ImportCustom,
+    #[serde(rename = "device.importPreset")]
+    ImportPreset,
     #[serde(rename = "view.scripts")]
     ShowScripts,
     #[serde(rename = "device.focusNext")]
@@ -941,6 +943,7 @@ impl Language {
             "Edit selected clips together" => "選択したクリップをまとめて編集",
             "Fade at splits" => "分割点をフェード",
             "Import custom device…" => "カスタムデバイスを読み込み",
+            "Import preset…" => "プリセットを読み込み",
             "Focus next device" => "次のデバイスを選択",
             "Focus previous device" => "前のデバイスを選択",
             "Duplicate clips" => "クリップを複製",
