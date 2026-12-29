@@ -6,6 +6,9 @@ use serde_json::json;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+#[path = "spectral/fusion_switch.rs"]
+mod fusion_switch;
+
 struct AudioAllocator;
 
 thread_local! {
