@@ -109,7 +109,8 @@ impl Grounded {
 pub(super) enum Reply {
     Message(Turn),
     Act(Target, String),
-    Tool(Box<Call>),
+    /// What the model wrote beside its calls, and the first of them.
+    Tool(Option<Turn>, Box<Call>),
 }
 
 /// One request as previewed.
@@ -377,19 +378,20 @@ impl LocalPanel {
             return;
         };
         run.progress(ui);
-        ui.label(format!(
-            "Review the result before sending it to {destination}."
-        ));
+        ui.label(if run.unsent_results().count() == 1 {
+            format!("Review the result before sending it to {destination}.")
+        } else {
+            format!("Review the results before sending them to {destination}.")
+        });
         egui::ScrollArea::vertical()
             .id_salt(("continue-preview", run.chat.steps()))
             .max_height(160.)
             .show(ui, |ui| {
-                let messages = run.chat.messages();
-                if let Some(result) = messages.last().and_then(|m| m["content"].as_str()) {
+                for result in run.unsent_results() {
                     ui.monospace(result);
                 }
                 ui.collapsing("All messages and tools to send", |ui| {
-                    for message in messages {
+                    for message in run.chat.messages() {
                         ui.monospace(serde_json::to_string_pretty(message).unwrap());
                     }
                     run.offer.definitions(ui);
@@ -592,7 +594,7 @@ impl LocalPanel {
                     None => "No track is selected. Work on tracks you create.".into(),
                 };
                 format!(
-                    "Propose one tool call at a time. Use apply_edits for related mix changes. Answer in text when done. {selected} Request: {request}"
+                    "Use apply_edits for related mix changes. Answer in text when done. {selected} Request: {request}"
                 )
             }
         };
@@ -649,12 +651,7 @@ impl LocalPanel {
     ) {
         self.pinned.clear();
         let tools = offer.as_ref().map(|o| o.tools.clone()).unwrap_or_default();
-        let run = offer.map(|offer| Run {
-            offer,
-            chat: chat.clone(),
-            grounding: grounding.clone(),
-            send: false,
-        });
+        let run = offer.map(|offer| Run::new(offer, chat.clone(), grounding.clone()));
         self.start(
             |updates, cancellation| Pending {
                 target,
@@ -742,19 +739,21 @@ impl LocalPanel {
             model.set_patience(Patience::WARM);
         }
         match result {
-            Ok(ModelReply::ToolCall {
-                id,
-                name,
-                arguments,
-            }) => {
+            Ok(ModelReply::Tools { text, calls }) => {
                 self.learn_tools(ToolSupport::Yes);
                 let mut run = pending.run.take()?;
                 run.chat.answered();
-                let call = run.proposal(id, &name, arguments);
-                if call.is_none() {
-                    self.status = Some("The model asked for a tool that is no longer shared.");
+                let question = run.offer.question.clone();
+                let words = (!text.trim().is_empty())
+                    .then(|| Turn::message(question, pending.grounding.cite(&text)));
+                run.take(text, calls);
+                match run.next_call() {
+                    Ok(call) => Some(Reply::Tool(words.map(Turn::before_tools), Box::new(call))),
+                    Err(reason) => {
+                        self.status = Some(reason);
+                        words.map(Reply::Message)
+                    }
                 }
-                call.map(|call| Reply::Tool(Box::new(call)))
             }
             Ok(ModelReply::Text(answer)) => match pending.target {
                 Some(target) if pending.run.is_none() => Some(Reply::Act(target, answer)),

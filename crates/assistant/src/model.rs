@@ -21,13 +21,23 @@ const MAX_PROMPT_BYTES: usize = 4096;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
+#[derive(Debug, PartialEq)]
 pub enum ModelReply {
     Text(String),
-    ToolCall {
-        id: Option<String>,
-        name: String,
-        arguments: Value,
+    /// The calls the model asked for, in its order, and the words it wrote beside them.
+    Tools {
+        text: String,
+        calls: Vec<ToolCall>,
     },
+}
+
+/// One function call as the model wrote it. Whoever runs it checks that the tool was offered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    /// `None` when the model did not write a JSON object.
+    pub arguments: Option<Value>,
 }
 
 impl ToolDescriptor {
@@ -161,7 +171,7 @@ impl ChatModel {
         }
         match self.exchange(body, cancel, &mut |_| (), ChatModel::read_text)? {
             ModelReply::Text(text) => Ok(text),
-            ModelReply::ToolCall { .. } => Err(AssistantError::InvalidModelResponse),
+            ModelReply::Tools { .. } => Err(AssistantError::InvalidModelResponse),
         }
     }
 
@@ -285,22 +295,23 @@ fn whole_message(protocol: ModelProtocol, bytes: &[u8]) -> Result<Message, Assis
     .ok_or(AssistantError::InvalidModelResponse)
 }
 
-fn parse_call(call: &Value, tools: &[ToolDescriptor]) -> Result<ModelReply, AssistantError> {
+fn parse_call(call: &Value) -> Result<ToolCall, AssistantError> {
     if call.get("type").is_some_and(|kind| kind != "function") {
         return Err(AssistantError::InvalidModelResponse);
     }
     let function = &call["function"];
     let name = function["name"]
         .as_str()
-        .filter(|name| tools.iter().any(|tool| tool.name == *name))
+        .filter(|name| valid_name(name))
         .ok_or(AssistantError::InvalidModelResponse)?;
-    let arguments: Value = match &function["arguments"] {
-        Value::String(text) => {
-            serde_json::from_str(text).map_err(|_| AssistantError::InvalidModelResponse)?
-        }
+    let arguments = match &function["arguments"] {
+        // A tool without parameters may come with no arguments at all.
+        Value::Null => json!({}),
+        Value::String(text) if text.trim().is_empty() => json!({}),
+        Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
         value => value.clone(),
     };
-    if !arguments.is_object() || arguments.to_string().len() > MAX_REPLY_BYTES {
+    if arguments.to_string().len() > MAX_REPLY_BYTES {
         return Err(AssistantError::InvalidModelResponse);
     }
     let id = match &call["id"] {
@@ -312,10 +323,10 @@ fn parse_call(call: &Value, tools: &[ToolDescriptor]) -> Result<ModelReply, Assi
         }
         _ => return Err(AssistantError::InvalidModelResponse),
     };
-    Ok(ModelReply::ToolCall {
+    Ok(ToolCall {
         id,
         name: name.to_owned(),
-        arguments,
+        arguments: Some(arguments).filter(Value::is_object),
     })
 }
 

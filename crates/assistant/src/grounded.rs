@@ -70,7 +70,7 @@ impl Grounding {
                 });
                 text.push_str(
                     "Use them: look before acting (get_overview lists the tracks, devices and clips with their ids), \
-                     use the ids the tools return, and call one tool at a time. \
+                     use the ids the tools return, and call one tool at a time when a call needs an earlier result. \
                      When no offered tool fits, call find_tools with English keywords to find more. ",
                 );
                 if mode == Mode::Act {

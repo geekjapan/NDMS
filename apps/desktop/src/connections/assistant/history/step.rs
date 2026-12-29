@@ -43,6 +43,7 @@ impl Turn {
     ) -> Self {
         Self {
             question,
+            before_tools: false,
             answer: String::new(),
             step: Some(Step {
                 tool,

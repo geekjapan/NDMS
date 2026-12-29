@@ -250,9 +250,12 @@ impl AssistantPanel {
             },
         ) {
             match reply {
-                local::Reply::Tool(call) => {
-                    self.tool = Some(call);
+                local::Reply::Tool(words, call) => {
                     self.status = None;
+                    if let Some(Err(words)) = words.map(|words| self.history.record(words)) {
+                        self.local.show_unsaved_answer(words);
+                    }
+                    self.tool = Some(call);
                 }
                 local::Reply::Act(target, reply) => {
                     if let Some(session) = session {

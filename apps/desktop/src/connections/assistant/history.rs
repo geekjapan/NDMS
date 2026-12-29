@@ -29,6 +29,9 @@ pub(super) struct Turn {
     pub(super) answer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     step: Option<step::Step>,
+    /// The model wrote this beside its tool calls, so the same request goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    before_tools: bool,
 }
 
 impl Turn {
@@ -37,13 +40,21 @@ impl Turn {
             question,
             answer,
             step: None,
+            before_tools: false,
+        }
+    }
+
+    pub(super) fn before_tools(self) -> Self {
+        Self {
+            before_tools: true,
+            ..self
         }
     }
 
     fn valid(&self) -> bool {
         valid_text(&self.question, MAX_QUESTION)
             && match &self.step {
-                Some(step) => self.answer.is_empty() && step.valid(),
+                Some(step) => self.answer.is_empty() && !self.before_tools && step.valid(),
                 None => valid_text(&self.answer, MAX_ANSWER),
             }
     }
@@ -252,7 +263,9 @@ impl History {
             let answer = match &turn.step {
                 Some(step) => step.for_model(),
                 None => {
-                    asked = None;
+                    if !turn.before_tools {
+                        asked = None;
+                    }
                     turn.answer.clone()
                 }
             };

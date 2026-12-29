@@ -143,7 +143,7 @@ impl Fixture {
         self.frame(vec![egui::Event::Text(text.into())]);
     }
 
-    fn shows(&mut self, text: &str) -> bool {
+    pub(super) fn shows(&mut self, text: &str) -> bool {
         control(&self.frame(vec![]), text).is_some()
     }
 

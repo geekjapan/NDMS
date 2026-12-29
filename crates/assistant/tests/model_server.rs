@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ndms_assistant::{
     ApiKey, AssistantError, Cancellation, ChatModel, Conversation, ModelAddress, ModelProtocol,
-    ModelReply, ModelServer, Patience, ToolDescriptor, ToolSupport,
+    ModelReply, ModelServer, Patience, ToolCall, ToolDescriptor, ToolSupport,
 };
 use serde_json::{Value, json};
 
@@ -108,6 +108,14 @@ fn tool() -> ToolDescriptor {
         description: "Read the tempo".into(),
         schema: json!({"type":"object"}),
         read_only: true,
+    }
+}
+
+fn call(id: Option<&str>, name: &str, arguments: Value) -> ToolCall {
+    ToolCall {
+        id: id.map(str::to_owned),
+        name: name.into(),
+        arguments: Some(arguments),
     }
 }
 
@@ -318,7 +326,7 @@ fn text_arrives_before_the_server_finishes_in_both_protocols() {
 }
 
 #[test]
-fn a_tool_call_is_assembled_from_its_pieces() {
+fn tool_calls_are_assembled_from_their_pieces() {
     let (listener, model) = listen(ModelProtocol::OpenAi);
     let fixture = thread::spawn(move || {
         let (mut stream, _) = accept(&listener);
@@ -350,20 +358,23 @@ fn a_tool_call_is_assembled_from_its_pieces() {
         chat.reply(&[tool()], &Cancellation::default(), &mut |_| ())
             .unwrap()
     };
-    let ModelReply::ToolCall {
-        id,
-        name,
-        arguments,
-    } = send()
-    else {
+    // Nota runs the calls of one reply in order and keeps the words beside them
+    // (ModelResponder.cs:189-206).
+    let ModelReply::Tools { text, calls } = send() else {
+        panic!("expected tool calls");
+    };
+    assert_eq!(text, "Checking.");
+    assert_eq!(
+        calls,
+        [
+            call(Some("a1"), "get_transport", json!({"now":true})),
+            call(Some("a2"), "undo", json!({})),
+        ]
+    );
+    let ModelReply::Tools { calls, .. } = send() else {
         panic!("expected a tool call");
     };
-    assert_eq!(id.as_deref(), Some("a1"));
-    assert_eq!(
-        (name.as_str(), arguments),
-        ("get_transport", json!({"now":true}))
-    );
-    assert!(matches!(send(), ModelReply::ToolCall { arguments, .. } if arguments == json!({})));
+    assert_eq!(calls, [call(None, "get_transport", json!({}))]);
     fixture.join().unwrap();
 }
 
@@ -550,7 +561,8 @@ fn a_long_chat_is_trimmed_before_the_preview() {
     assert_eq!(kept[4]["content"], "Question");
 
     for _ in 0..3 {
-        chat.push_result(None, "get_transport", &json!({}), &json!("y".repeat(4000)))
+        let read = call(None, "get_transport", json!({}));
+        chat.push_results("", &[(read, json!("y".repeat(4000)))])
             .unwrap();
         chat.fit(&[tool()]);
     }
@@ -571,4 +583,112 @@ fn a_long_chat_is_trimmed_before_the_preview() {
         .unwrap();
     tight.fit(&[]);
     assert_eq!(tight.messages().len(), 2);
+}
+
+#[test]
+fn f2032_the_results_of_one_reply_go_back_as_one_exchange() {
+    for protocol in [ModelProtocol::OpenAi, ModelProtocol::Ollama] {
+        let (_listener, model) = listen(protocol);
+        let mut chat = ask(&model);
+        chat.push_results(
+            "Reading first.",
+            &[
+                (
+                    call(Some("a"), "get_transport", json!({"now":true})),
+                    json!(1),
+                ),
+                (
+                    call(None, "undo", json!({})),
+                    json!({"error":"Not offered"}),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(chat.steps(), 2);
+        let expected = match protocol {
+            ModelProtocol::OpenAi => json!([
+                {"role":"assistant","content":"Reading first.","tool_calls":[
+                    {"id":"a","type":"function","function":{"name":"get_transport","arguments":"{\"now\":true}"}},
+                    {"id":"call_2","type":"function","function":{"name":"undo","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"a","content":"1"},
+                {"role":"tool","tool_call_id":"call_2","content":"{\"error\":\"Not offered\"}"}
+            ]),
+            ModelProtocol::Ollama => json!([
+                {"role":"assistant","content":"Reading first.","tool_calls":[
+                    {"function":{"name":"get_transport","arguments":{"now":true}}},
+                    {"function":{"name":"undo","arguments":{}}}
+                ]},
+                {"role":"tool","tool_name":"get_transport","content":"1"},
+                {"role":"tool","tool_name":"undo","content":"{\"error\":\"Not offered\"}"}
+            ]),
+        };
+        assert_eq!(json!(chat.messages()[2..]), expected);
+    }
+}
+
+#[test]
+fn f2032_a_wide_reply_stays_whole_and_loses_its_oldest_results_first() {
+    let (_listener, model) = listen(ModelProtocol::OpenAi);
+    let mut chat = ask(&model);
+    let reads = |count: usize| {
+        (0..count)
+            .map(|_| {
+                (
+                    call(None, "get_transport", json!({})),
+                    json!("合".repeat(8000)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    chat.push_results("", &reads(2)).unwrap();
+    chat.push_results("", &reads(8)).unwrap();
+    let sent = chat.messages();
+    assert!(serde_json::to_vec(sent).unwrap().len() <= 64 * 1024);
+    // The older exchange went as a whole, and every call of the new one still has its result.
+    assert_eq!(sent.len(), 2 + 1 + 8);
+    assert_eq!(sent[2]["tool_calls"].as_array().unwrap().len(), 8);
+    for (call, result) in sent[2]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&sent[3..])
+    {
+        assert_eq!(call["id"], result["tool_call_id"]);
+    }
+    let left_out = |message: &Value| message["content"] == "(result left out to fit the context)";
+    let first_kept = sent[3..].iter().position(|m| !left_out(m)).unwrap();
+    assert!(first_kept > 0 && !sent[3 + first_kept..].iter().any(left_out));
+    // A reply with more calls than the request has left adds nothing.
+    assert!(matches!(
+        chat.push_results("", &reads(16)),
+        Err(AssistantError::Limit(_))
+    ));
+    assert_eq!(chat.steps(), 10);
+}
+
+#[test]
+fn f2032_calls_count_only_when_tools_were_offered_and_stop_one_past_the_limit() {
+    let (listener, model) = listen(ModelProtocol::OpenAi);
+    let fixture = thread::spawn(move || {
+        let calls = |count: usize| {
+            let call = json!({"function":{"name":"get_transport","arguments":"{}"}});
+            json!({"choices":[{"message":{"content":"Words","tool_calls":vec![call; count]}}]})
+        };
+        for count in [1, 40] {
+            let (mut stream, _) = accept(&listener);
+            answer(&mut stream, "200 OK", &calls(count).to_string());
+        }
+    });
+    let chat = ask(&model);
+    let send = |tools: &[ToolDescriptor]| {
+        chat.reply(tools, &Cancellation::default(), &mut |_| ())
+            .unwrap()
+    };
+    assert_eq!(send(&[]), ModelReply::Text("Words".into()));
+    let ModelReply::Tools { calls, .. } = send(&[tool()]) else {
+        panic!("expected tool calls");
+    };
+    assert_eq!(calls.len(), Conversation::MAX_STEPS + 1);
+    fixture.join().unwrap();
 }

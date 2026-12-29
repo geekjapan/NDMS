@@ -3,7 +3,8 @@
 // contributors. See AUTHORS.
 
 use super::{
-    AssistantError, Cancellation, ChatModel, ModelProtocol, ModelReply, Patience, ToolDescriptor,
+    AssistantError, Cancellation, ChatModel, ModelProtocol, ModelReply, Patience, ToolCall,
+    ToolDescriptor,
 };
 use serde_json::{Value, json};
 
@@ -110,62 +111,86 @@ impl Conversation {
         }
     }
 
-    pub fn push_result(
+    /// Add the calls of one reply with their results, and the words beside them, as one exchange.
+    pub fn push_results(
         &mut self,
-        id: Option<String>,
-        name: &str,
-        arguments: &Value,
-        result: &Value,
+        text: &str,
+        results: &[(ToolCall, Value)],
     ) -> Result<(), AssistantError> {
-        if self.steps >= Self::MAX_STEPS {
+        if self.steps + results.len() > Self::MAX_STEPS {
             return Err(AssistantError::Limit("tool calls"));
         }
-        let mut content = result.to_string();
-        if let Some((offset, _)) = content.char_indices().nth(RESULT_CHARS) {
-            content.truncate(offset);
-            content.push_str("… (cut)");
+        let mut calls = Vec::new();
+        let mut outputs = Vec::new();
+        for (index, (call, result)) in results.iter().enumerate() {
+            let name = &call.name;
+            let arguments = call.arguments.clone().unwrap_or_else(|| json!({}));
+            let mut content = result.to_string();
+            if let Some((offset, _)) = content.char_indices().nth(RESULT_CHARS) {
+                content.truncate(offset);
+                content.push_str("… (cut)");
+            }
+            let mut output = json!({"role":"tool","content":content});
+            calls.push(match self.model.server.protocol() {
+                ModelProtocol::OpenAi => {
+                    let id = match &call.id {
+                        Some(id) => id.clone(),
+                        None => format!("call_{}", self.steps + index + 1),
+                    };
+                    output["tool_call_id"] = json!(id);
+                    json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}})
+                }
+                ModelProtocol::Ollama => {
+                    output["tool_name"] = json!(name);
+                    json!({"function":{"name":name,"arguments":arguments}})
+                }
+            });
+            outputs.push(output);
         }
-        let mut output = json!({"role":"tool","content":content});
-        let call = match self.model.server.protocol() {
-            ModelProtocol::OpenAi => {
-                let id = id.unwrap_or_else(|| format!("call_{}", self.steps + 1));
-                output["tool_call_id"] = json!(id);
-                json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}})
-            }
-            ModelProtocol::Ollama => {
-                output["tool_name"] = json!(name);
-                json!({"function":{"name":name,"arguments":arguments}})
-            }
-        };
-        let proposal = json!({"role":"assistant","content":"","tool_calls":[call]});
-        let pair = [proposal, output];
-        // Charge one comma per message. Keep everything up to the request plus whole pairs.
+        let mut exchange = vec![json!({"role":"assistant","content":text,"tool_calls":calls})];
+        exchange.append(&mut outputs);
+        self.make_room(&mut exchange)?;
+        self.messages.extend(exchange);
+        self.steps += results.len();
+        Ok(())
+    }
+
+    /// Keep the request within its byte limit. The oldest exchanges go first, each as a whole,
+    /// then the text of the oldest results in the new one.
+    fn make_room(&mut self, exchange: &mut [Value]) -> Result<(), AssistantError> {
+        // Charge one comma per message.
         let bytes = |message: &Value| message.to_string().len() + 1;
         let head = self.request + 1;
-        let mut size = 1 + self.messages[..head]
-            .iter()
-            .chain(&pair)
-            .map(bytes)
-            .sum::<usize>();
+        let mut size = 1 + self.messages[..head].iter().map(bytes).sum::<usize>();
+        size += exchange.iter().map(bytes).sum::<usize>();
+        let latest = exchange.len() - 1;
+        for output in &mut exchange[1..latest.max(1)] {
+            if size <= MAX_MESSAGES_BYTES {
+                break;
+            }
+            size -= bytes(output);
+            output["content"] = json!(LEFT_OUT);
+            size += bytes(output);
+        }
         if size > MAX_MESSAGES_BYTES {
             return Err(AssistantError::Limit("conversation bytes"));
         }
-        let mut drop_count = self.messages.len() - head;
-        for older in self.messages[head..].rchunks_exact(2) {
-            size += older.iter().map(bytes).sum::<usize>();
+        let mut keep = self.messages.len();
+        for index in (head..self.messages.len()).rev() {
+            size += bytes(&self.messages[index]);
             if size > MAX_MESSAGES_BYTES {
                 break;
             }
-            drop_count -= 2;
+            if self.messages[index]["role"] == "assistant" {
+                keep = index;
+            }
         }
-        self.messages.drain(head..head + drop_count);
-        self.messages.extend(pair);
-        self.steps += 1;
+        self.messages.drain(head..keep);
         Ok(())
     }
 
     /// Send only on explicit request, and pass the reply's text on as it arrives. Run this off
-    /// the UI thread. A tool call is a proposal: this never executes it.
+    /// the UI thread. Tool calls are proposals: this never executes them.
     pub fn reply(
         &self,
         tools: &[ToolDescriptor],
@@ -187,10 +212,10 @@ impl Conversation {
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.iter().map(ToolDescriptor::function).collect());
         }
-        let tools = tools.to_vec();
+        let offered = !tools.is_empty();
         self.model
             .exchange(body, cancel, on_text, move |model, agent, body, send| {
-                model.read_stream(agent, body, &tools, send)
+                model.read_stream(agent, body, offered, send)
             })
     }
 }
