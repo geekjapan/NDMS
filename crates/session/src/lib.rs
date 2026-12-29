@@ -93,8 +93,8 @@ pub use command::SampleInstrumentKind;
 pub use command::{
     AutomationPoint, AutomationTarget, BuiltinDeviceEdit, ClipAdsr, ClipEnvelopeLane,
     ClipEnvelopePoint, ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, DeviceKind,
-    ExpressionDimension, HostedEffect, NoteLiltEdit, RecordInput, SessionNote, TrackKind,
-    TrackOutput, WarpMarker,
+    ExpressionDimension, HostedEffect, NoteLiltEdit, NoteSnapshot, RecordInput, SessionNote,
+    TrackKind, TrackOutput, WarpMarker,
 };
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroEditor,
