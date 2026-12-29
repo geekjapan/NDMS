@@ -45,6 +45,14 @@ impl TrackInstrument {
         (track_index, hosted): (usize, ndms_racks::RackHosts),
     ) -> Result<Self, RenderError> {
         let instrument = &track["instrument"];
+        if instrument["kind"].as_i64() == Some(-1)
+            && instrument["pluginId"].as_str().is_none_or(str::is_empty)
+        {
+            let fallback = serde_json::json!({
+                "instrument": {"kind": 0, "bypassed": instrument["bypassed"]}
+            });
+            return prepare_leaf(doc, &fallback, rate, location);
+        }
         if instrument["kind"].as_i64() == Some(19) {
             return Ok(Self::ExternalMidi(None));
         }

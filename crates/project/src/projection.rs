@@ -360,6 +360,10 @@ impl Report<'_> {
             let location = format_args!("{location}.instrument");
             if let Some(id) = instrument.plugin_id.filter(|id| !id.is_empty()) {
                 self.plugin(location, id);
+            } else if instrument.kind == Some(-1) {
+                self.warnings.push(format!(
+                    "{location}: missing plug-in ID. Using the default synth for playback."
+                ));
             } else if let Some(kind) = instrument.kind
                 && !(0..=20).contains(&kind)
             {
@@ -430,6 +434,10 @@ impl Report<'_> {
             let location = format_args!("{location}[{index}]");
             if let Some(id) = device.plugin_id.filter(|id| !id.is_empty()) {
                 self.plugin(location, id);
+            } else if device.builtin_kind == Some(-1) {
+                self.warnings.push(format!(
+                    "{location}: missing plug-in ID. Skipping this effect during playback."
+                ));
             } else if let Some(kind) = device.builtin_kind.or(device.kind)
                 && !(0..=max_kind).contains(&kind)
             {

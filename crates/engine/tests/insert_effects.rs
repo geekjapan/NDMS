@@ -286,6 +286,78 @@ fn insert_automation_follows_fixed_grid_and_exact_breakpoints() {
 }
 
 #[test]
+fn unidentified_plugins_leave_audio_and_later_automation_in_place() {
+    let input = [[0.25, -0.125]; 256];
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "master":{"devices":[{"builtinKind":-1,"pluginId":""}]},
+            "tracks":[{
+                "audioClips":[{"sample":"samples/dry.wav","startBeat":0}],
+                "devices":[{"builtinKind":-1},{"builtinKind":4}],
+                "automation":[{"target":2,"deviceIndex":1,"paramIndex":7,
+                    "points":[{"beat":0,"value":1}]}]
+            },{
+                "type":1,
+                "instrument":{"kind":-1,"pluginId":""}
+            }]
+        }),
+        &[("dry.wav", &input)],
+    );
+    let output = compare_paths(&doc, input.len());
+    let mut clean = doc.manifest().clone();
+    clean["master"]["devices"] = json!([]);
+    clean["tracks"][0]["devices"] = json!([{"builtinKind":4}]);
+    clean["tracks"][0]["automation"][0]["deviceIndex"] = json!(0);
+    clean["tracks"].as_array_mut().unwrap().pop();
+    let expected = compare_paths(&doc.with_manifest(clean).unwrap(), input.len());
+    assert!(expected[64][0] < 0.0);
+    assert_eq!(output, expected);
+    for location in [
+        "master.devices[0]",
+        "tracks[0].devices[0]",
+        "tracks[1].instrument",
+    ] {
+        assert!(
+            doc.warnings().iter().any(|message| {
+                message.starts_with(location) && message.contains("missing plug-in ID")
+            }),
+            "{:?}",
+            doc.warnings()
+        );
+    }
+}
+
+#[test]
+fn a_missing_plugin_id_plays_the_default_synth_without_loading_foreign_state() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{
+                "type":1,
+                "instrument":{"kind":-1, "state":"plugin-states/unidentified.bin"},
+                "midiClips":[{"startBeat":0,"lengthBeats":1,
+                    "notes":[{"pitch":60,"start":0,"length":0.125,"velocity":0.75}]}]
+            }]
+        }))
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["instrument"] = json!({"kind":0});
+    let synth = doc.with_manifest(manifest).unwrap();
+    let expected = compare_paths(&synth, 2048);
+    assert!(expected.iter().any(|frame| frame[0].abs() > 0.0001));
+    assert_eq!(compare_paths(&doc, expected.len()), expected);
+
+    let mut bypassed = doc.manifest().clone();
+    bypassed["tracks"][0]["instrument"]["bypassed"] = json!(true);
+    let muted = doc.with_manifest(bypassed).unwrap();
+    assert_eq!(compare_paths(&muted, 512), [[0.0; 2]; 512]);
+    let mut identified = doc.manifest().clone();
+    identified["tracks"][0]["instrument"]["pluginId"] = json!("synthetic.unavailable");
+    assert!(Renderer::prepare(&doc.with_manifest(identified).unwrap(), RATE).is_err());
+}
+
+#[test]
 fn prepare_rejects_missing_state_unknown_devices_and_structural_automation() {
     for (device, extra, expected) in [
         (json!({"builtinKind":99}), json!([]), "effect kind 99"),

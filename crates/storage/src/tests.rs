@@ -148,6 +148,46 @@ fn malformed_or_changed_uid_aborts_without_a_destination() {
 }
 
 #[test]
+fn saving_unidentified_plugins_preserves_slots_ids_and_opaque_state() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source.nota");
+    let path = "plugin-states/unknown.bin";
+    let state = b"unrecognized plugin state\0\xff";
+    add_asset(&source, path, state);
+    let document = project(
+        &source,
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "type":1,
+                "instrument":{"kind":-1,"pluginId":"","state":path},
+                "devices":[{"builtinKind":-1,"state":path},{"builtinKind":4}]
+            }]
+        }),
+    );
+    let saved = save_as(&document, &root.path().join("copy.nota")).unwrap();
+    let reopened = ProjectDocument::open(saved.root()).unwrap();
+    let track = &reopened.manifest()["tracks"][0];
+    assert_eq!(track["instrument"]["kind"], -1);
+    assert_eq!(track["instrument"]["pluginId"], "");
+    assert_eq!(track["devices"][0]["builtinKind"], -1);
+    assert!(track["devices"][0].get("pluginId").is_none());
+    assert_eq!(track["devices"][1]["builtinKind"], 4);
+    for device in [&track["instrument"], &track["devices"][0]] {
+        let file = reopened.root().join(device["state"].as_str().unwrap());
+        assert_eq!(fs::read(file).unwrap(), state);
+    }
+    assert_eq!(
+        reopened
+            .warnings()
+            .iter()
+            .filter(|warning| warning.contains("missing plug-in ID"))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn unavailable_plugin_state_and_opaque_bundle_files_are_preserved_verbatim() {
     let root = tempdir().unwrap();
     let source = root.path().join("source.nota");

@@ -1435,7 +1435,9 @@ fn prepare_insert(
         if let Some(hosted) = _hosted.take(id) {
             return Ok(Some(Insert::Hosted(Box::new(hosted))));
         }
-        let name = device["pluginId"].as_str().unwrap_or("unknown");
+        let Some(name) = device["pluginId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
         return Err(unsupported(location, format!("hosted effect {name}")));
     }
     let kind =
