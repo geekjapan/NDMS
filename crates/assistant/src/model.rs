@@ -11,10 +11,12 @@ use crate::{AssistantError, Cancellation, ToolDescriptor};
 
 mod address;
 mod conversation;
+mod network;
 mod server;
 mod stream;
 pub use address::ModelAddress;
 pub use conversation::{Compaction, Conversation, summary_message};
+pub use network::{Network, Proxy};
 pub use server::{ApiKey, ModelServer};
 
 const MAX_PROMPT_BYTES: usize = 4096;

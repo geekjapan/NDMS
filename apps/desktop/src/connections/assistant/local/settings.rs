@@ -179,6 +179,7 @@ impl LocalPanel {
         let Ok(server) = ModelServer::new(self.protocol, address.clone(), key, true) else {
             return;
         };
+        let server = server.with_network(self.link.network().clone());
         match step {
             Step::List => self.discover(server, false),
             Step::Details => self.discover(server, true),
@@ -290,6 +291,11 @@ impl LocalPanel {
                     "This address uses HTTP without encryption. Others on the network can read your messages and the API key.",
                 );
             }
+            if let Some(proxy) = self.link.proxy(address) {
+                ui.label(theme::secondary(format!(
+                    "Requests go through the proxy {proxy}, which this system's environment names."
+                )));
+            }
             if self.link.allowed(address) {
                 if ui
                     .add(theme::quiet_button("Stop allowing this server"))
@@ -361,7 +367,14 @@ impl LocalPanel {
     fn permission_ui(&mut self, ui: &mut Ui, address: &ModelAddress) {
         theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(theme::strong(format!("Allow {}?", address.origin()), 14.0));
+            let origin = address.origin();
+            ui.label(theme::strong(
+                match self.link.proxy(address) {
+                    Some(proxy) => format!("Allow {origin} through the proxy {proxy}?"),
+                    None => format!("Allow {origin}?"),
+                },
+                14.0,
+            ));
             ui.label(if self.link.key(address).is_some() || self.link.locked(address) {
                 "NDMS will contact this server with your API key. Requests and results go there only after you review and send them."
             } else {

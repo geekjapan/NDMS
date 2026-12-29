@@ -260,10 +260,14 @@ impl LocalPanel {
 
     /// Where a request goes, for the previews.
     pub fn destination(&self) -> String {
-        self.model
-            .as_ref()
-            .map(|model| model.server().address().to_string())
-            .unwrap_or_default()
+        let Some(model) = &self.model else {
+            return String::new();
+        };
+        let address = model.server().address();
+        match model.server().proxy() {
+            Some(proxy) => format!("{address} through the proxy {proxy}"),
+            None => address.to_string(),
+        }
     }
 
     pub fn show(
@@ -516,7 +520,7 @@ impl LocalPanel {
             Some(outgoing) => {
                 ui.label(theme::secondary(format!(
                     "Send shares this message with {}",
-                    model.server().address()
+                    self.destination()
                 )));
                 preview(ui, outgoing, offer.as_ref());
                 true

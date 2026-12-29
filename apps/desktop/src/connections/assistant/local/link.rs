@@ -16,7 +16,7 @@ use std::{
     },
 };
 
-use ndms_assistant::{ApiKey, ModelAddress, ModelInfo, ModelProtocol, ToolSupport};
+use ndms_assistant::{ApiKey, ModelAddress, ModelInfo, ModelProtocol, Network, Proxy, ToolSupport};
 use serde::{Deserialize, Serialize};
 
 use super::super::history::{checked_folders, redirected};
@@ -24,6 +24,7 @@ use crate::settings::connections::{Token, Vault, vault};
 
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 64 * 1024;
+const VIA: &str = " via ";
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +76,8 @@ struct Saved {
     ollama: Server,
     /// Reopen the connection at the next start. That alone contacts no server.
     connected: bool,
-    /// Servers on other computers that the user allowed, as `scheme://host:port`.
+    /// Servers on other computers that the user allowed, as `scheme://host:port`. One reached
+    /// through a proxy ends with ` via scheme://host:port`, so another way there needs a new yes.
     allowed: BTreeSet<String>,
     /// Servers with a key in the password store, as `host:port`.
     keys: BTreeSet<String>,
@@ -126,6 +128,7 @@ pub(super) struct Link {
     unread: HashSet<String>,
     job: Option<KeyJob>,
     vaults: Vaults,
+    network: Network,
 }
 
 impl Default for Link {
@@ -143,6 +146,12 @@ impl Default for Link {
                 }
                 vault::system(format!("assistant/{server}"), "NDMS (Assistant)")
             }),
+            // A proxy on the developer's computer must not change a test.
+            network: if cfg!(test) {
+                Network::new(|_| None)
+            } else {
+                Network::default()
+            },
         }
     }
 }
@@ -165,6 +174,27 @@ impl Link {
     #[cfg(test)]
     pub fn use_vaults(&mut self, vaults: Vaults) {
         self.vaults = vaults;
+    }
+
+    #[cfg(test)]
+    pub fn use_network(&mut self, network: Network) {
+        self.network = network;
+    }
+
+    pub fn network(&self) -> &Network {
+        &self.network
+    }
+
+    pub fn proxy(&self, address: &ModelAddress) -> Option<Proxy> {
+        self.network.proxy(address)
+    }
+
+    /// What the user allows: the server and the way there.
+    fn route(&self, address: &ModelAddress) -> String {
+        match self.proxy(address) {
+            Some(proxy) => format!("{}{VIA}{proxy}", address.origin()),
+            None => address.origin(),
+        }
     }
 
     pub fn protocol(&self) -> ModelProtocol {
@@ -218,16 +248,20 @@ impl Link {
     }
 
     pub fn allowed(&self, address: &ModelAddress) -> bool {
-        address.on_this_computer() || self.saved.allowed.contains(&address.origin())
+        address.on_this_computer() || self.saved.allowed.contains(&self.route(address))
     }
 
     pub fn allow(&mut self, address: &ModelAddress, allowed: bool) -> Option<&'static str> {
-        let origin = address.origin();
+        let (origin, route) = (address.origin(), self.route(address));
         self.change(|saved| {
             if allowed {
-                saved.allowed.insert(origin);
+                saved.allowed.insert(route);
             } else {
-                saved.allowed.remove(&origin);
+                let server = |route: &String| {
+                    let rest = route.strip_prefix(&origin);
+                    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(VIA))
+                };
+                saved.allowed.retain(|route| !server(route));
             }
         })
     }

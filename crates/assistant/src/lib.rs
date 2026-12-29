@@ -20,7 +20,7 @@ pub use manual::{
 };
 pub use model::{
     ApiKey, ChatModel, Compaction, Conversation, ModelAddress, ModelInfo, ModelProtocol,
-    ModelReply, ModelServer, Patience, ToolCall, ToolSupport, summary_message,
+    ModelReply, ModelServer, Network, Patience, Proxy, ToolCall, ToolSupport, summary_message,
 };
 pub use model_act::{act_prompt, preview_model_act};
 

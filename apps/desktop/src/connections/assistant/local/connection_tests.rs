@@ -3,6 +3,7 @@
 //! Choosing a server, keeping its key in a fake password store and chatting with loopback servers.
 
 mod long_chats;
+mod proxies;
 mod skills;
 
 use std::{
@@ -83,7 +84,10 @@ fn listen() -> TcpListener {
 }
 
 fn accept(listener: &TcpListener) -> (TcpStream, Request) {
-    let mut stream = accept_request(listener);
+    read(accept_request(listener))
+}
+
+fn read(mut stream: TcpStream) -> (TcpStream, Request) {
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
