@@ -61,6 +61,7 @@ use crate::theme;
 use audition::Audition;
 use library::{Entry, Preferences, Scan, normalize, scan, supported};
 use navigation::{Files, KeyAction, Mode, Row};
+pub(crate) use presets::PaletteDevice;
 use presets::PresetState;
 
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &["wav", "aif", "aiff", "flac", "mp3"];
@@ -513,7 +514,15 @@ impl BrowserState {
         self.preferences
             .presets
             .iter()
-            .filter_map(|preset| Some((preset.name(), preset.palette_patch()?)))
+            .filter_map(|preset| Some((preset.name(), preset.load_patch()?)))
+    }
+
+    /// Saved racks, Custom devices and plug-ins, which bring their whole device.
+    pub(crate) fn palette_devices(&self) -> impl Iterator<Item = PaletteDevice> {
+        self.preferences
+            .presets
+            .iter()
+            .filter_map(presets::Preset::palette_device)
     }
 
     pub(crate) fn mcp_user_presets(&self) -> Vec<ndms_mcp::UserPreset> {

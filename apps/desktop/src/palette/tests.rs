@@ -11,6 +11,7 @@ mod commands;
 ))]
 mod recording;
 mod replacement;
+mod saved_presets;
 mod session;
 
 #[derive(Default)]

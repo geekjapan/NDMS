@@ -835,11 +835,6 @@ impl Desktop {
         let settings_only = self.settings.is_open();
         let can_edit = !settings_only;
         let can_insert = can_edit && !self.device_window_blocked();
-        let user_presets = if can_insert {
-            devices::user_presets(&self.browser)
-        } else {
-            Vec::new()
-        };
         let tr = |label: &'static str| translation.text(label);
         let workspace = self.workspace.as_ref().expect("palette requires a project");
         let plugins: Vec<_> = if can_insert {
@@ -849,6 +844,11 @@ impl Desktop {
                 .filter(|item| self.settings.current.plugin_visibility.enabled(item.id))
                 .filter_map(devices::plugin_entry)
                 .collect()
+        } else {
+            Vec::new()
+        };
+        let user_presets = if can_insert {
+            devices::user_presets(&self.browser, &plugins)
         } else {
             Vec::new()
         };

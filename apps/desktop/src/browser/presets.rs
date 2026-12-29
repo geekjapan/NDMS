@@ -622,6 +622,25 @@ impl Preset {
         })
     }
 
+    pub(super) fn palette_device(&self) -> Option<PaletteDevice> {
+        let contents = if let Some(state) = self.plugin_state() {
+            Contents::Plugin(state.clone())
+        } else if let Some(PortableCustom(preset)) = &self.custom {
+            Contents::Custom(preset.clone())
+        } else {
+            self.rack_kind()?;
+            Contents::Rack(self.rack.as_ref()?.0.clone())
+        };
+        Some(PaletteDevice {
+            identity: self.identity.clone(),
+            name: self.name.clone(),
+            device_label: self.device_label(),
+            stage: self.family.kind(),
+            builtin: i32::try_from(self.kind).ok()?,
+            contents,
+        })
+    }
+
     pub(super) fn palette_patch(&self) -> Option<PresetPatch> {
         if self.plugin.is_some() || self.rack.is_some() || self.custom.is_some() {
             return None;
@@ -695,7 +714,7 @@ impl Preset {
         self.load_patch()
     }
 
-    fn load_patch(&self) -> Option<PresetPatch> {
+    pub(super) fn load_patch(&self) -> Option<PresetPatch> {
         let patch = self.palette_patch()?;
         match &self.aurora {
             Some(tables) => patch.with_aurora_tables(tables.0.clone()),
@@ -713,6 +732,83 @@ impl Preset {
                 value,
             })
             .collect()
+    }
+}
+
+/// A saved rack, Custom device or plug-in, as the command palette puts it on a track.
+#[derive(Clone)]
+pub(crate) struct PaletteDevice {
+    identity: Arc<()>,
+    pub(crate) name: String,
+    pub(crate) device_label: String,
+    pub(crate) stage: DeviceKind,
+    /// The built-in kind, or -1 for a plug-in.
+    pub(crate) builtin: i32,
+    contents: Contents,
+}
+
+#[derive(Clone)]
+enum Contents {
+    Rack(Arc<RackPreset>),
+    Custom(Arc<CustomPreset>),
+    Plugin(Arc<ndms_plugins::PluginState>),
+}
+
+impl PartialEq for PaletteDevice {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+impl PaletteDevice {
+    pub(crate) fn plugin(&self) -> Option<ndms_plugins::PluginId> {
+        match &self.contents {
+            Contents::Plugin(state) => Some(state.plugin_id()),
+            _ => None,
+        }
+    }
+
+    /// Load the preset into the device at `index`, which already has the preset's kind.
+    pub(crate) fn load(&self, track: TrackId, index: usize, existing: Option<DeviceId>) -> Command {
+        let target = PresetTarget::InPlace { track, index };
+        let kind = self.stage;
+        match &self.contents {
+            Contents::Rack(preset) => Command::ApplyRackPreset {
+                target,
+                kind,
+                builtin_kind: self.builtin,
+                preset: preset.clone(),
+            },
+            Contents::Custom(preset) => Command::ApplyCustomPreset {
+                target,
+                kind,
+                preset: preset.clone(),
+            },
+            Contents::Plugin(state) => Command::ApplyHostedPreset {
+                track,
+                index: (kind == DeviceKind::Audio).then_some(index),
+                existing,
+                plugin_id: state.plugin_id(),
+                plugin_name: self.device_label.clone(),
+                preset_name: self.name.clone(),
+                bytes: state.as_bytes().to_vec(),
+            },
+        }
+    }
+
+    /// Add the preset's device at `index`. A plug-in starts bypassed.
+    pub(crate) fn insert(&self, track: TrackId, index: usize) -> Vec<Command> {
+        let load = self.load(track, index, None);
+        if self.plugin().is_some() {
+            return vec![load];
+        }
+        let device = Command::InsertDevice {
+            track,
+            kind: self.stage,
+            builtin_kind: self.builtin,
+            index,
+        };
+        vec![device, load]
     }
 }
 

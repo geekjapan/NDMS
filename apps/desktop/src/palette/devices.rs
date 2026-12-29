@@ -11,7 +11,11 @@ use ndms_session::preset::{self, PresetPatch, PresetTarget};
 use ndms_session::{Command, DeviceId, DeviceKind, SessionError, Stamp, TrackId, TrackKind};
 
 use crate::devices_editor::{chain_rows, registered_slug, stage_values};
-use crate::{Action, Desktop, View, Workspace, browser::BrowserState};
+use crate::settings::plugin_visibility::plugin_stage;
+use crate::{
+    Action, Desktop, View, Workspace,
+    browser::{BrowserState, PaletteDevice},
+};
 
 use super::{UsageKey, UserPresetId, semantic};
 
@@ -23,6 +27,8 @@ enum Source {
     Plugin(Box<PluginDescriptor>, String),
     Factory(&'static str),
     User(PresetPatch),
+    /// The flag says whether the device can be made: a plug-in has to be in the approved catalog.
+    Saved(PaletteDevice, bool),
     Kit(&'static str),
 }
 
@@ -33,7 +39,17 @@ impl Source {
             Self::Plugin(plugin, _) => UsageKey::Plugin(plugin.id),
             Self::Factory(id) => UsageKey::Factory(std::borrow::Cow::Borrowed(id)),
             Self::Kit(id) => UsageKey::Kit(builtin, std::borrow::Cow::Borrowed(id)),
-            Self::User(_) => UsageKey::User(UserPresetId::new(stage, builtin, name)),
+            Self::User(_) | Self::Saved(..) => {
+                UsageKey::User(UserPresetId::new(stage, builtin, name))
+            }
+        }
+    }
+
+    fn plugin(&self) -> Option<PluginId> {
+        match self {
+            Self::Plugin(plugin, _) => Some(plugin.id),
+            Self::Saved(preset, _) => preset.plugin(),
+            _ => None,
         }
     }
 }
@@ -76,7 +92,7 @@ impl Entry {
             Source::Plugin(_, detail) => detail,
             Source::Builtin => family(self.stage),
             Source::Factory(_) => "Factory preset",
-            Source::User(_) => "User preset",
+            Source::User(_) | Source::Saved(..) => "User preset",
             Source::Kit(_) if self.builtin == 12 => "Rhythm · Drum kit",
             Source::Kit(_) => "Drum Rack · Drum kit",
         }
@@ -246,7 +262,7 @@ fn kits() -> &'static [Entry] {
     })
 }
 
-pub(super) fn user_presets(browser: &BrowserState) -> Vec<Entry> {
+pub(super) fn user_presets(browser: &BrowserState, plugins: &[Entry]) -> Vec<Entry> {
     browser
         .palette_presets()
         .map(|(name, patch)| {
@@ -265,11 +281,34 @@ pub(super) fn user_presets(browser: &BrowserState) -> Vec<Entry> {
                 descriptor,
             )
         })
+        .chain(browser.palette_devices().map(|preset| {
+            let (stage, builtin) = (preset.stage, preset.builtin);
+            let device = preset.device_label.clone();
+            let name = semantic::normalize(&preset.name);
+            let descriptor = if preset.plugin().is_some() {
+                semantic::Descriptor::plugin(&device, "", &name, stage).0
+            } else {
+                semantic::Descriptor::preset(stage, builtin, &name, "")
+            };
+            let available = preset.plugin().is_none_or(|id| {
+                plugins
+                    .iter()
+                    .any(|entry| entry.stage == stage && entry.source.plugin() == Some(id))
+            });
+            Entry::new(
+                preset.name.clone(),
+                stage,
+                builtin,
+                Source::Saved(preset, available),
+                &device,
+                descriptor,
+            )
+        }))
         .collect()
 }
 
 pub(super) fn plugin_entry(plugin: &PluginDescriptor) -> Option<Entry> {
-    use crate::settings::plugin_visibility::{Format, plugin_stage};
+    use crate::settings::plugin_visibility::Format;
     let stage = plugin_stage(plugin)?;
     let format = Format::of(plugin.id).label();
     let vendor = match plugin.id {
@@ -321,7 +360,7 @@ pub(super) struct ItemId {
 impl ItemId {
     fn patch(&self, browser: &BrowserState) -> Option<(PresetPatch, (String, String))> {
         match &self.source {
-            Source::Builtin | Source::Plugin(..) | Source::Kit(_) => None,
+            Source::Builtin | Source::Plugin(..) | Source::Saved(..) | Source::Kit(_) => None,
             Source::Factory(id) => preset::factory_catalog()
                 .iter()
                 .find(|row| {
@@ -385,6 +424,9 @@ impl Target {
         mode: Mode,
         workspace: &Workspace,
     ) -> Result<Destination, &'static str> {
+        if matches!(source, Source::Saved(_, false)) {
+            return Err("The preset's plug-in is not in the approved catalog.");
+        }
         let session = &workspace.session;
         let instrument = stage == DeviceKind::Instrument;
         let track = match self.track {
@@ -436,6 +478,15 @@ impl Target {
         if instrument {
             return match node["instrument"]["kind"].as_i64() {
                 None | Some(-2) => Ok(Destination::Insert { track, index: 0 }),
+                // Nota starts a track for a saved device on a rack and loads it into the same
+                // Custom instrument or plug-in (DeviceInsertService.cs:584-626).
+                Some(3 | 4) if matches!(source, Source::Saved(..)) => Ok(Destination::New),
+                Some(-1 | 20)
+                    if let Source::Saved(preset, _) = source
+                        && holds(preset, &node["instrument"]) =>
+                {
+                    Ok(Destination::Apply { track })
+                }
                 Some(current)
                     if matches!(source, Source::Factory(_) | Source::User(_))
                         && current == i64::from(builtin) =>
@@ -561,7 +612,7 @@ impl Destination {
                         | (DeviceKind::Midi, Some(6 | 7))
                 ) && value["pluginId"].is_null()
                     && value["state"].is_null()
-                    && !matches!(entry.source, Source::Plugin(..))
+                    && entry.source.plugin().is_none()
                 {
                     return None;
                 }
@@ -591,7 +642,7 @@ impl Destination {
                 "\nThis removes routing, automation and mappings tied to the old device.",
             );
         }
-        if matches!(entry.source, Source::Plugin(..)) {
+        if entry.source.plugin().is_some() && !matches!(self, Self::Apply { .. }) {
             question.push_str("\nThe new plug-in starts bypassed and requires approval.");
         }
         Some(question)
@@ -649,6 +700,14 @@ impl Destination {
     }
 }
 
+/// Whether `instrument` is the Custom instrument or plug-in of `preset`.
+fn holds(preset: &PaletteDevice, instrument: &serde_json::Value) -> bool {
+    match preset.plugin() {
+        Some(plugin) => instrument["pluginId"] == serde_json::json!(plugin),
+        None => instrument["kind"] == preset.builtin,
+    }
+}
+
 fn card_label(
     workspace: &Workspace,
     track: TrackId,
@@ -690,46 +749,53 @@ impl Insert {
         browser: &BrowserState,
     ) -> Result<(TrackId, usize, Vec<Command>, bool), SessionError> {
         use Destination::*;
+        const UNAVAILABLE: SessionError =
+            SessionError::InvalidEdit("the preset is no longer available");
         let session = &workspace.session;
         let item = &self.item;
         let patch = item.patch(browser);
         if matches!(item.source, Source::Factory(_) | Source::User(_)) && patch.is_none() {
-            return Err(SessionError::InvalidEdit(
-                "the preset is no longer available",
-            ));
+            return Err(UNAVAILABLE);
         }
         let destination = self
             .target
             .resolve(item.stage, item.builtin, &item.source, self.mode, workspace)
             .map_err(SessionError::InvalidEdit)?;
+        let saved = match &item.source {
+            Source::Saved(preset, _) if browser.palette_devices().all(|row| row != *preset) => {
+                return Err(UNAVAILABLE);
+            }
+            Source::Saved(preset, _) => Some(preset),
+            _ => None,
+        };
         let setup = |track, index| match &item.source {
-            Source::Plugin(plugin, _) => Command::InsertNamedHostedPlugin {
+            Source::Plugin(plugin, _) => vec![Command::InsertNamedHostedPlugin {
                 track,
                 index: (item.stage == DeviceKind::Audio).then_some(index),
                 plugin_id: plugin.id,
                 name: item.name.clone(),
-            },
-            _ => Command::InsertDevice {
+            }],
+            Source::Saved(preset, _) => preset.insert(track, index),
+            _ => vec![Command::InsertDevice {
                 track,
                 kind: item.stage,
                 builtin_kind: item.builtin,
                 index,
-            },
+            }],
         };
         let (track, index, mut commands) = match destination {
             New => {
                 let reservation = session.reserve_track();
                 let track = reservation.id();
                 let mut commands =
-                    if item.builtin == 20 || matches!(item.source, Source::Plugin(..)) {
-                        vec![
-                            Command::CreateReservedTrack {
-                                reservation,
-                                kind: TrackKind::Instrument,
-                                name: item.name.clone(),
-                            },
-                            setup(track, 0),
-                        ]
+                    if item.builtin == 20 || saved.is_some() || item.source.plugin().is_some() {
+                        let mut commands = vec![Command::CreateReservedTrack {
+                            reservation,
+                            kind: TrackKind::Instrument,
+                            name: item.name.clone(),
+                        }];
+                        commands.extend(setup(track, 0));
+                        commands
                     } else {
                         vec![
                             Command::CreateReservedInstrumentTrack {
@@ -742,32 +808,45 @@ impl Insert {
                             },
                         ]
                     };
-                commands.push(Command::CreateMidiClip {
-                    track,
-                    start_beat: 0.0,
-                    length_beats: 4.0,
-                });
+                // Nota gives a starter clip to an instrument or a kit, not to a preset
+                // (DeviceInsertService.cs:188, 613-630 and 668).
+                if patch.is_none() && saved.is_none() {
+                    commands.push(Command::CreateMidiClip {
+                        track,
+                        start_beat: 0.0,
+                        length_beats: 4.0,
+                    });
+                }
                 (track, 0, commands)
             }
-            Insert { track, index } => (track, index, vec![setup(track, index)]),
+            Insert { track, index } => (track, index, setup(track, index)),
             Replace {
                 track,
                 index,
                 device,
-            } => (
-                track,
-                index,
-                vec![Command::RemoveDevice { device }, setup(track, index)],
-            ),
-            ReplaceInstrument { track } => (
-                track,
-                0,
-                vec![Command::ReplaceBuiltinInstrument {
+            } => {
+                let mut commands = vec![Command::RemoveDevice { device }];
+                commands.extend(setup(track, index));
+                (track, index, commands)
+            }
+            ReplaceInstrument { track } => {
+                let mut commands = vec![Command::ReplaceBuiltinInstrument {
                     track,
                     kind: item.builtin as u32,
-                }],
-            ),
-            Apply { track } => (track, 0, Vec::new()),
+                }];
+                if let Some(preset) = saved {
+                    commands.push(preset.load(track, 0, None));
+                }
+                (track, 0, commands)
+            }
+            Apply { track } => {
+                let mut commands = Vec::new();
+                if let Some(preset) = saved {
+                    let device = session.device_id(track, item.stage, 0);
+                    commands.push(preset.load(track, 0, device));
+                }
+                (track, 0, commands)
+            }
             Rack { track, rack, drum } => {
                 use ndms_session::RackEdit;
                 let edit = match &item.source {
@@ -953,12 +1032,16 @@ impl Desktop {
                 Some("The project changed before the palette item could be inserted.".into());
             return;
         }
-        if let Source::Plugin(plugin, _) = &insert.item.source
-            && (!self.settings.current.plugin_visibility.enabled(plugin.id)
+        if let Some(id) = insert.item.source.plugin()
+            && (!self.settings.current.plugin_visibility.enabled(id)
                 || !self
                     .device_editor
                     .browser_plugin_catalog(insert.stamp.generation)
-                    .contains(plugin))
+                    .iter()
+                    .any(|row| match &insert.item.source {
+                        Source::Plugin(plugin, _) => row == &**plugin,
+                        _ => row.id == id && plugin_stage(row) == Some(insert.item.stage),
+                    }))
         {
             self.palette.as_mut().unwrap().device_notice =
                 Some("The plug-in is no longer available in the approved catalog.".into());
