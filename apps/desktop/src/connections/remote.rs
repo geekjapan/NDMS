@@ -10,7 +10,8 @@ use std::{
 use eframe::egui::{self, ScrollArea, Ui};
 use ndms_remote::{
     Access, ApprovedBinding, ArticulationSelection, Client, Device, HostCapabilities, LocalAddress,
-    LocalInterfaces, PrivateNetwork, RemoteEvent, RemoteHub, local_interfaces,
+    LocalAddressKind, LocalBinding, LocalInterfaces, PrivateNetwork, RemoteEvent, RemoteHub,
+    local_interfaces,
 };
 use ndms_session::{ProjectSession, TrackId};
 use ndms_transport::Transport;
@@ -79,7 +80,7 @@ struct ListenSettings {
 enum AddressChoice {
     #[default]
     Automatic,
-    Listed(Ipv4Addr),
+    Listed(LocalBinding),
     Manual,
 }
 
@@ -88,6 +89,28 @@ fn link_label(link: &LocalAddress) -> String {
 }
 
 impl ListenSettings {
+    fn saved_choice(ui: &Ui) -> AddressChoice {
+        let saved =
+            ui.data_mut(|d| d.get_persisted::<(u32, String)>(egui::Id::new("remote-interface")));
+        let Some((interface_index, label)) = saved else {
+            return AddressChoice::Automatic;
+        };
+        let Some(kind) = [
+            LocalAddressKind::Usb,
+            LocalAddressKind::Wifi,
+            LocalAddressKind::Ethernet,
+        ]
+        .into_iter()
+        .find(|k| k.label() == label) else {
+            return AddressChoice::Automatic;
+        };
+        AddressChoice::Listed(LocalBinding {
+            interface_index,
+            kind: Some(kind),
+            address: Ipv4Addr::UNSPECIFIED,
+        })
+    }
+
     fn port(&self) -> Result<u16, &'static str> {
         let input = self.port.trim();
         if input.is_empty() {
@@ -107,11 +130,8 @@ impl ListenSettings {
                 .first()
                 .map(|link| link.address)
                 .ok_or("No local address is available. Refresh or enter it manually.")?,
-            AddressChoice::Listed(address) => links
-                .iter()
-                .find(|link| link.address == address)
-                .map(|link| link.address)
-                .ok_or("That address is no longer listed. Choose another address.")?,
+            AddressChoice::Listed(chosen) => self.listed_binding(chosen)
+                .ok_or("The selected interface is not connected. Choose another interface or reconnect it.")?.address,
             AddressChoice::Manual => self
                 .private_ip
                 .trim()
@@ -138,6 +158,18 @@ impl ListenSettings {
                 binding,
             },
         ))
+    }
+
+    fn listed_binding(&self, chosen: LocalBinding) -> Option<LocalBinding> {
+        let snapshot = self.interfaces.as_ref()?.as_ref().ok()?;
+        snapshot
+            .suggestions()
+            .iter()
+            .filter_map(|link| snapshot.binding(link.address))
+            .filter(|link| {
+                link.interface_index == chosen.interface_index && link.kind == chosen.kind
+            })
+            .min_by_key(|link| link.address != chosen.address)
     }
 
     fn addresses(&self) -> &[LocalAddress] {
@@ -204,6 +236,9 @@ impl ListenSettings {
         read_interfaces: impl FnOnce() -> io::Result<LocalInterfaces>,
     ) {
         let address_label = ui.label("This computer’s private IPv4 address");
+        if self.interfaces.is_none() && self.address_choice == AddressChoice::Automatic {
+            self.address_choice = Self::saved_choice(ui);
+        }
         if ui.button("Refresh local addresses").clicked() || self.interfaces.is_none() {
             self.refresh_at = None;
             self.interfaces = Some(read_interfaces());
@@ -220,31 +255,72 @@ impl ListenSettings {
             || "Automatic · no address".into(),
             |link| format!("Automatic · {}", link_label(link)),
         );
-        let selected = match self.address_choice {
+        let mut choice = self.address_choice;
+        let mut disconnected = false;
+        let selected = match choice {
             AddressChoice::Automatic => automatic.clone(),
-            AddressChoice::Listed(address) => addresses
-                .iter()
-                .find(|link| link.address == address)
-                .map_or_else(|| address.to_string(), link_label),
+            AddressChoice::Listed(chosen) => {
+                let binding = self.listed_binding(chosen);
+                disconnected = binding.is_none();
+                let link = binding.unwrap_or(chosen);
+                choice = AddressChoice::Listed(link);
+                let name = link.kind.map_or("Interface", |kind| kind.label());
+                let state = if disconnected {
+                    " · Not connected"
+                } else {
+                    ""
+                };
+                if link.address.is_unspecified() {
+                    format!("{name} #{}{state}", link.interface_index)
+                } else {
+                    format!("{name} · {}{state}", link.address)
+                }
+            }
             AddressChoice::Manual => "Enter manually".into(),
         };
-        let mut choice = self.address_choice;
         egui::ComboBox::from_id_salt("remote-private-address")
-            .selected_text(selected)
+            .selected_text(&selected)
             .show_ui(ui, |ui| {
+                let previous = choice;
                 ui.selectable_value(&mut choice, AddressChoice::Automatic, automatic);
                 for link in addresses {
-                    ui.selectable_value(
-                        &mut choice,
-                        AddressChoice::Listed(link.address),
-                        link_label(link),
-                    );
+                    if let Some(binding) = self
+                        .interfaces
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|snapshot| snapshot.binding(link.address))
+                    {
+                        ui.selectable_value(
+                            &mut choice,
+                            AddressChoice::Listed(binding),
+                            link_label(link),
+                        );
+                    }
+                }
+                if disconnected {
+                    ui.add_enabled(false, egui::Button::selectable(true, &selected));
                 }
                 ui.selectable_value(&mut choice, AddressChoice::Manual, "Enter manually");
+                if previous != choice {
+                    ui.close();
+                }
             })
             .response
             .labelled_by(address_label.id);
         if self.address_choice != choice {
+            ui.data_mut(|d| {
+                let id = egui::Id::new("remote-interface");
+                if let AddressChoice::Listed(LocalBinding {
+                    interface_index,
+                    kind: Some(kind),
+                    ..
+                }) = choice
+                {
+                    d.insert_persisted(id, (interface_index, kind.label().to_owned()));
+                } else {
+                    d.remove::<(u32, String)>(id);
+                }
+            });
             self.address_choice = choice;
             self.address_changed = false;
             self.accepted = false;
@@ -461,7 +537,9 @@ impl RemotePanel {
     }
 
     pub(crate) fn reset(&mut self) {
+        let choice = self.listen.address_choice;
         *self = Self::default();
+        self.listen.address_choice = choice;
     }
 
     pub(crate) fn show(
@@ -544,7 +622,11 @@ impl RemotePanel {
         }
         ui.label(theme::strong("Paired clients", 14.0));
         let devices = self.hub.devices();
-        let clients = self.hub.active_clients();
+        let clients = if self.running() {
+            self.hub.active_clients()
+        } else {
+            Vec::new()
+        };
         if devices.is_empty() {
             ui.label(theme::secondary("No clients paired."));
         } else {
@@ -727,7 +809,6 @@ mod tests {
     use std::net::TcpStream;
 
     use ndms_project::ProjectDocument;
-    use ndms_remote::LocalBinding;
 
     use super::*;
 
@@ -771,7 +852,8 @@ mod tests {
                     .nodes;
                 let (target, _) = nodes
                     .iter()
-                    .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                    .filter(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                    .max_by_key(|(_, node)| node.supports_action(Action::Click))
                     .unwrap_or_else(|| panic!("missing {label}"));
                 egui::Event::AccessKitActionRequest(ActionRequest {
                     target: *target,
@@ -841,7 +923,6 @@ mod tests {
         assert!(step(Some("Refresh local addresses")).is_none());
         assert!(step(None).is_none());
         assert!(step(Some("Wi-Fi · 192.168.1.10 · Not connected")).is_none());
-        assert!(step(None).is_none());
         assert!(step(Some("Wi-Fi · 192.168.1.10")).is_none());
         assert!(step(None).is_none());
         assert!(step(start).is_none());
@@ -849,8 +930,17 @@ mod tests {
         assert!(step(Some("Refresh local addresses")).is_none());
         assert!(step(None).is_none());
         assert!(step(start).is_none());
+        let mut reopened = ListenSettings::default();
+        let next = egui::Context::default();
+        next.memory_mut(|m| m.data = ctx.memory(|m| m.data.clone()));
+        let _ = next.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                reopened.address_controls(ui, || Ok(LocalInterfaces::new(links.borrow().clone())));
+            });
+        });
+        assert!(!reopened.accepted && reopened.client_ips.is_empty());
+        assert!(reopened.address_choice == AddressChoice::Listed(links.borrow()[1]));
         assert!(step(Some("Wi-Fi · 192.168.1.12")).is_none());
-        assert!(step(None).is_none());
         assert!(step(Some("Automatic · USB · 192.168.42.1")).is_none());
         assert!(step(None).is_none());
         assert!(step(trust).is_none());
@@ -879,7 +969,11 @@ mod tests {
     fn remote_address_choice_preserves_literal_entry_and_requires_peers() {
         let address = Ipv4Addr::new(192, 168, 42, 1);
         let mut settings = ListenSettings {
-            address_choice: AddressChoice::Listed(address),
+            address_choice: AddressChoice::Listed(LocalBinding {
+                address,
+                interface_index: 4,
+                kind: None,
+            }),
             interfaces: Some(Ok(LocalInterfaces::new(vec![LocalBinding {
                 address,
                 interface_index: 4,
@@ -1023,7 +1117,7 @@ mod tests {
         deliver(&mut listen, vec![wifi, usb], false);
         assert_eq!(listen.addresses()[0].address, usb.address);
         assert!(!listen.accepted && listen.address_changed);
-        listen.address_choice = AddressChoice::Listed(wifi.address);
+        listen.address_choice = AddressChoice::Listed(wifi);
         listen.accepted = true;
         deliver(&mut listen, vec![wifi], false);
         assert!(listen.accepted);
@@ -1033,6 +1127,23 @@ mod tests {
         deliver(&mut listen, vec![usb], false);
         assert!(!listen.accepted);
         assert!(listen.private_network().is_err());
+        let changed = LocalBinding {
+            address: Ipv4Addr::new(192, 168, 1, 15),
+            ..wifi
+        };
+        deliver(&mut listen, vec![usb, changed], false);
+        assert_eq!(listen.private_network().unwrap().1.binding, changed);
+        assert!(!listen.accepted);
+        let mut panel = RemotePanel {
+            listen,
+            ..Default::default()
+        };
+        panel.listen.accepted = true;
+        let selected = panel.listen.address_choice;
+        panel.reset();
+        assert!(panel.listen.address_choice == selected);
+        assert!(panel.listen.client_ips.is_empty());
+        assert!(!panel.listen.accepted && !panel.running());
     }
 
     #[test]
