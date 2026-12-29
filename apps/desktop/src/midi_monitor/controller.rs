@@ -608,6 +608,13 @@ impl Controller {
             self.remote_pages = None;
             self.profile.surface_page = 0;
         }
+        if self.needs_device_knobs() && self.remote_pages.is_none() {
+            let last = knobs.len().div_ceil(8).saturating_sub(1);
+            if self.profile.surface_page > last {
+                self.profile.surface_page = last;
+                self.profile.reset_pickup();
+            }
+        }
         self.surface.observe_knobs(&knobs);
         self.device_knobs = knobs;
     }
@@ -2094,7 +2101,8 @@ impl Controller {
             && !minilab_display
             && !capturing_profile
             && enabled
-            && let (Some(feedback), Some(source)) = (&mut self.feedback, &self.preferences.source)
+            && (self.feedback.is_some() || self.test.is_some())
+            && let Some(source) = &self.preferences.source
         {
             let values = session.map_or_else(BTreeMap::new, |session| {
                 let mut values = self
@@ -2130,27 +2138,25 @@ impl Controller {
                 );
                 values
             });
-            feedback
-                .sent
-                .send(values, |packet| feedback.output.send(packet))
-                .err()
+            if let Some(test) = &mut self.test {
+                test.sent
+                    .send(values, |packet| {
+                        let [_, status, control, value] = packet.words()[0].to_be_bytes();
+                        append_reply(&mut test.reply, [status, control, value]);
+                        Ok(())
+                    })
+                    .err()
+            } else {
+                self.feedback.as_mut().and_then(|feedback| {
+                    feedback
+                        .sent
+                        .send(values, |packet| feedback.output.send(packet))
+                        .err()
+                })
+            }
         } else {
             None
         };
-        if idle
-            && let (Some(test), Some(source), Some(session)) =
-                (&mut self.test, &self.preferences.source, session)
-        {
-            let mut values = self
-                .preferences
-                .feedback(source, session, selected, auto_mixer, surface);
-            values.retain(|&control, _| !claims_default_feedback(session, source, control));
-            let _ = test.sent.send(values, |packet| {
-                let [_, status, control, value] = packet.words()[0].to_be_bytes();
-                append_reply(&mut test.reply, [status, control, value]);
-                Ok(())
-            });
-        }
         if drained && let Some(editor) = &mut self.profile_editor {
             editor.finish_capture();
         }

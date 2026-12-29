@@ -419,3 +419,135 @@ fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
     poll(&mut c, &project, &[]);
     assert_eq!(output(&mut c).packets, [[0xB0, 39, 64]]);
 }
+
+fn ring_profile(extra: serde_json::Value) -> Catalog {
+    use crate::midi_monitor::profiles::ProfileFiles;
+    use serde_json::json;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("ring.json");
+    let profile = json!({
+        "format":1,"id":"test.ring","name":"Test ring",
+        "match":{"portNames":["^Ring input$"]},"pickup":false,
+        "controls":[
+            {"role":"knob","index":1,"message":"cc","channel":1,"number":27,
+                "feedback":{"value":"B3 10 vv"}},
+            extra
+        ]
+    });
+    std::fs::write(&file, profile.to_string()).unwrap();
+    let mut files = ProfileFiles::default();
+    files.select(vec![file]);
+    let catalog = Catalog::load(&files);
+    assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+    catalog
+}
+
+#[test]
+fn f1055_ring_uses_the_page_and_mode_shown_by_remote_and_the_controller_list() {
+    use crate::devices_editor::DeviceEditor;
+    use crate::midi_monitor::{Monitor, surface::DeviceKnob};
+    use ndms_mcp::ControllerAction::*;
+    use ndms_remote::KnobTarget;
+    use serde_json::json;
+    let ctx = Context::default();
+    let project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[{"type":0, "devices":[{"builtinKind":4}]}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    let device = project
+        .device_id(track, ndms_session::DeviceKind::Audio, 0)
+        .unwrap();
+    let mut monitor = Monitor {
+        controller: controller("Ring input", "Output", None),
+        profiles: ring_profile(json!({"role":"mode-pan","message":"cc","channel":1,"number":40})),
+        ..Default::default()
+    };
+    let c = &mut monitor.controller;
+    c.sync_project(Some(&project));
+    c.rematch_profile(&monitor.profiles);
+    c.set_device_knobs(
+        (0..9)
+            .map(|index| DeviceKnob::Local {
+                device,
+                index,
+                name: format!("Dial {index}"),
+                value: if index == 8 { 0.75 } else { 0.25 },
+                low: 0.,
+                high: 1.,
+                levels: 0,
+            })
+            .collect(),
+    );
+    let poll = |monitor: &mut Monitor| {
+        assert!(
+            monitor
+                .poll(&ctx, Some(&project), Some(track), true, |_, _, _, _| {})
+                .is_empty()
+        );
+    };
+    poll(&mut monitor);
+    monitor.controller.step_knob_page(1);
+    poll(&mut monitor);
+    poll(&mut monitor);
+    assert_eq!(
+        std::mem::take(&mut output(&mut monitor.controller).packets),
+        [[0xB3, 16, 32], [0xB3, 16, 95]]
+    );
+    let focus = monitor
+        .remote_focus(&project, Some(track), &DeviceEditor::default())
+        .unwrap();
+    assert!(matches!(focus.target, KnobTarget::Device { page: 1, .. }));
+    assert_eq!(
+        monitor.mcp(&Controllers, &project, None).unwrap(),
+        json!([])
+    );
+    let approved = monitor.mcp_input(&project);
+    let info = monitor
+        .mcp(&Controllers, &project, approved.as_deref())
+        .unwrap();
+    assert_eq!(info[0]["portName"], "Selected MIDI controller");
+    assert_eq!(info[0]["profileName"], focus.controller);
+    assert_eq!(info[0]["knobMode"], "Device");
+    assert_eq!(info[0]["page"], 1);
+
+    let port = "Ring input".to_owned();
+    let pan = [0xb0, 40, 127];
+    monitor
+        .controller
+        .queue_timed_for_test(&project, [(midi_host_time(), pan)], true);
+    monitor
+        .mcp(
+            &Inject {
+                port: port.clone(),
+                packets: vec![pan],
+            },
+            &project,
+            None,
+        )
+        .unwrap();
+    poll(&mut monitor);
+    poll(&mut monitor);
+    let info = monitor
+        .mcp(&Controllers, &project, approved.as_deref())
+        .unwrap();
+    for index in 0..2 {
+        assert_eq!(info[index]["knobMode"], "Pan");
+        assert_eq!(info[index]["page"], 0);
+    }
+    assert_eq!(
+        monitor
+            .remote_focus(&project, Some(track), &DeviceEditor::default())
+            .unwrap()
+            .target,
+        KnobTarget::Pan { origin: 0 }
+    );
+    assert_eq!(output(&mut monitor.controller).packets, [[0xB3, 16, 64]]);
+    assert_eq!(
+        monitor.mcp(&Sent { port }, &project, None).unwrap(),
+        "B3 10 40"
+    );
+}

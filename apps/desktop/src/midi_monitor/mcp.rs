@@ -60,7 +60,8 @@ fn controller_info(
             (false, _) => "Unmatched",
         },
         "enabled": !controller.listening_paused, "pickup": runtime.pickup_enabled(),
-        "bankOrigin": runtime.bank_origin(session), "knobMode": runtime.mode_label(auto), "page": 0,
+        "bankOrigin": runtime.bank_origin(session), "knobMode": runtime.mode_label(auto),
+        "page": if controller.needs_device_knobs() { runtime.surface_page } else { 0 },
     })
 }
 
