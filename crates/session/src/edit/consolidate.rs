@@ -63,6 +63,12 @@ pub(super) fn apply(
             validate_span(clip_start, length)?;
             let clip_end = clip_start + length;
             if clip_end > start + EDGE && clip_start < end - EDGE {
+                if !clip["active"]
+                    .as_bool()
+                    .ok_or(SessionError::MalformedField("clip.active"))?
+                {
+                    continue;
+                }
                 sources.push(Source {
                     index,
                     clip,
@@ -158,18 +164,6 @@ fn merge(
             return Err(SessionError::InvalidEdit(
                 "MIDI consolidation would lose a velocity envelope without notes",
             ));
-        }
-        if clip["active"].as_bool() != Some(true) {
-            if !source_notes.is_empty()
-                || !discrete.is_empty()
-                || !rows(clip, "controllers")?.is_empty()
-                || !rows(clip, "volumeEnvelope")?.is_empty()
-            {
-                return Err(SessionError::InvalidEdit(
-                    "MIDI consolidation would lose inactive clip content",
-                ));
-            }
-            continue;
         }
         let a = source.start.max(start);
         let b = source.end.min(end);

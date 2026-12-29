@@ -21,6 +21,18 @@ fn controller_number(lane: &Value) -> Result<u64, SessionError> {
         .ok_or(SessionError::MalformedField("ctl"))
 }
 
+fn normalize(points: &mut Vec<Point<'_>>) {
+    points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    points.dedup_by(|later, earlier| {
+        if (later.beat - earlier.beat).abs() < JOIN_EPSILON {
+            *earlier = *later;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 fn slice(
     lane: &Value,
     ctl: u64,
@@ -35,7 +47,7 @@ fn slice(
         return Err(SessionError::MalformedField("controllers"));
     }
     let minimum = if ctl == 128 { -1. } else { 0. };
-    let points = beats
+    let mut points = beats
         .iter()
         .zip(values)
         .enumerate()
@@ -61,9 +73,7 @@ fn slice(
             })
         })
         .collect::<Result<Vec<_>, SessionError>>()?;
-    if points.windows(2).any(|pair| pair[0].beat >= pair[1].beat) {
-        return Err(SessionError::MalformedField("controller beats"));
-    }
+    normalize(&mut points);
     let Some(first) = points.first() else {
         return Ok(Vec::new());
     };
@@ -212,15 +222,7 @@ impl ControllerMerge {
                 if lane.points.is_empty() {
                     return None;
                 }
-                lane.points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-                lane.points.dedup_by(|later, earlier| {
-                    if (later.beat - earlier.beat).abs() < JOIN_EPSILON {
-                        *earlier = *later;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                normalize(&mut lane.points);
                 let mut row = Value::Object(lane.extra);
                 row["ctl"] = json!(ctl);
                 if let Some(channel) = lane.channel {
