@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Zone map interaction follows MosaicViews.cs and MosaicInstrumentCard.cs at ea4778c2.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
 use ndms_instruments::{
     MosaicActivity, MosaicAddress, MosaicLayout, MosaicProgress, MosaicZoneLayout,
@@ -95,7 +97,7 @@ pub(super) fn init_button(ui: &mut Ui, language: Language) -> bool {
     ui.button("Init").on_hover_text(help).clicked()
 }
 
-type ZoneCache = ((Stamp, Target), Result<MosaicLayout, String>);
+type ZoneCache = ((Stamp, Target), Result<Arc<MosaicLayout>, String>);
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -176,7 +178,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|(cached, _)| *cached == key)
         {
-            self.cached = Some((key, target.layout(session)));
+            self.cached = Some((key, target.layout(session).map(Arc::new)));
         }
         let Some((_, Ok(layout))) = &self.cached else {
             if let Some((_, Err(error))) = &self.cached {
@@ -200,7 +202,7 @@ impl Editor {
             let mut selection = ui
                 .data(|data| data.get_temp::<Selection>(id))
                 .unwrap_or_default();
-            import::show(ui, &mut self.import, key, commands);
+            import::show(ui, &mut self.import, key, layout, commands);
             if let Some((_, progress)) = self.loading.filter(|(target, _)| *target == key) {
                 show_loading(ui, progress);
             }
