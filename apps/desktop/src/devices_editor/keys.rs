@@ -319,7 +319,7 @@ fn draw_curve(
             egui::pos2(plot.left(), center.y + y_scale),
             egui::pos2(plot.right(), center.y - y_scale),
         ],
-        Stroke::new(1.0, theme::role("TextAxis").gamma_multiply(0.6)),
+        Stroke::new(1.0, theme::role("TextAxis")),
         3.0,
         3.0,
     ));
