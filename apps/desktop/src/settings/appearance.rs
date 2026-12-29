@@ -149,7 +149,11 @@ impl Editor {
                         .picker
                         .get_or_insert_with(|| AccentPicker::new(appearance));
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                        (appearance.accent, appearance.custom_accent) = picker.before;
+                        (
+                            appearance.accent,
+                            appearance.custom_accent,
+                            appearance.has_custom_accent,
+                        ) = picker.before;
                         custom.request_focus();
                         ui.close();
                     } else if picker.show(ui, appearance, draft.classic, &translation, opening) {
@@ -436,16 +440,27 @@ impl Editor {
 }
 
 struct AccentPicker {
-    before: (Accent, [u8; 3]),
+    before: (Accent, [u8; 3], bool),
+    original: egui::Color32,
     hex: String,
     error: Option<&'static str>,
 }
 
 impl AccentPicker {
     fn new(appearance: &Appearance) -> Self {
-        let [r, g, b] = appearance.custom_accent;
+        let original = theme::color(theme::AMBER);
+        let [r, g, b] = if appearance.has_custom_accent || appearance.accent == Accent::Custom {
+            appearance.custom_accent
+        } else {
+            [original.r(), original.g(), original.b()]
+        };
         Self {
-            before: (appearance.accent, appearance.custom_accent),
+            before: (
+                appearance.accent,
+                appearance.custom_accent,
+                appearance.has_custom_accent,
+            ),
+            original,
             hex: format!("#{r:02X}{g:02X}{b:02X}"),
             error: None,
         }
@@ -470,6 +485,10 @@ impl AccentPicker {
         }
         let field = ui
             .horizontal(|ui| {
+                let (chip, _) = ui.allocate_exact_size(vec2(36., 22.), egui::Sense::hover());
+                let (old, new) = chip.split_left_right_at_fraction(0.5);
+                ui.painter().rect_filled(old, 0., self.original);
+                ui.painter().rect_filled(new, 0., color);
                 let label = ui.label(translation.text("Hex colour"));
                 theme::text_edit(
                     ui,
@@ -480,6 +499,15 @@ impl AccentPicker {
             .inner;
         if opening {
             field.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(self.hex.len()),
+                    )));
+                state.store(ui.ctx(), field.id);
+            }
         }
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if field.changed() || enter {
@@ -492,12 +520,26 @@ impl AccentPicker {
         if let Some(error) = self.error {
             ui.colored_label(theme::color(theme::DANGER), translation.text(error));
         }
+        let candidate = Appearance {
+            accent: Accent::Custom,
+            custom_accent: parse_hex(&self.hex).unwrap_or(appearance.custom_accent),
+            ..*appearance
+        };
         ui.horizontal(|ui| {
             for palette in Palette::DARK.into_iter().chain(Palette::LIGHT) {
-                let sample = theme::CardPreview::new(palette.data(classic), *appearance, classic);
+                let sample = theme::CardPreview::new(palette.data(classic), candidate, classic);
                 let (rect, response) = ui.allocate_exact_size(vec2(60., 24.), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 3., sample.panel);
-                ui.painter().rect_filled(rect.shrink(5.), 2., sample.accent);
+                if self.error.is_none() {
+                    ui.painter().rect_filled(rect.shrink(5.), 2., sample.accent);
+                    if sample.accent != color {
+                        ui.painter().circle_filled(
+                            rect.right_top() + vec2(-4., 4.),
+                            2.,
+                            sample.text,
+                        );
+                    }
+                }
                 response.on_hover_text(palette.label());
             }
         });
@@ -509,6 +551,7 @@ impl AccentPicker {
         if self.error.is_none() {
             appearance.accent = Accent::Custom;
             appearance.custom_accent = color;
+            appearance.has_custom_accent = true;
         }
     }
 }

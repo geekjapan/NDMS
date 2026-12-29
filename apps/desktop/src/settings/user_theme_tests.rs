@@ -471,7 +471,7 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     let page = draw(&mut settings, vec![]);
     assert!(has_hex(&page, "#39BBAA"), "start on the current accent");
     assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
-    type_hex(&mut settings, "#a3f");
+    draw(&mut settings, vec![Event::Text("#a3f".into())]);
     assert_eq!(settings.preview().appearance.custom_accent, [170, 51, 255]);
     let live = ctx.style().visuals.selection.stroke.color;
     assert_ne!(live, saved);
@@ -517,6 +517,9 @@ fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview()
     settings.open();
     click(&mut settings, "Aqua");
     click(&mut settings, "Custom colour");
+    for _ in 0..12 {
+        draw(&mut settings, vec![]);
+    }
     let page = draw(&mut settings, vec![]);
     assert!(has_hex(&page, "#AA33FF"), "remember the accepted colour");
     let swatches = page

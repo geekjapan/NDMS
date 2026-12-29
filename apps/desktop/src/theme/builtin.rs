@@ -160,6 +160,7 @@ pub(crate) struct Appearance {
     pub(crate) light: Palette,
     pub(crate) accent: Accent,
     pub(crate) custom_accent: [u8; 3],
+    pub(crate) has_custom_accent: bool,
     pub(crate) clip_style: ClipStyle,
     pub(crate) waveform_style: WaveformStyle,
     pub(crate) scale: u16,
@@ -174,6 +175,7 @@ impl Default for Appearance {
             light: Palette::StudioLight,
             accent: Accent::Orange,
             custom_accent: [169, 141, 245],
+            has_custom_accent: false,
             clip_style: ClipStyle::FollowLook,
             waveform_style: WaveformStyle::Smooth,
             scale: 100,
@@ -189,6 +191,9 @@ impl Appearance {
         }
         if !self.light.is_light() {
             self.light = Palette::StudioLight;
+        }
+        if self.accent == Accent::Custom || self.custom_accent != Self::default().custom_accent {
+            self.has_custom_accent = true;
         }
         if !SCALES.contains(&self.scale) {
             self.scale = 100;
