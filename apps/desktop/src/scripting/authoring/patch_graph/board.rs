@@ -194,12 +194,16 @@ impl Editor {
                     reason.starts_with(&format!("script rejected: patch block {id:?}:"))
                 });
             let failed = error.is_some() || self.failed.as_deref() == Some(id);
+            let event = kind.starts_with("event.");
+            let plain = ["logic.", "value.", "list."]
+                .iter()
+                .any(|family| kind.starts_with(family));
             // PatchBox.cs:169, PatchEditor.cs:372-374, PatchMap.cs:63
             let color = if failed {
                 theme::role("Danger")
-            } else if selected || kind.starts_with("event.") {
+            } else if selected || event {
                 theme::role("Accent")
-            } else if kind.starts_with("logic.") || kind.starts_with("value.") {
+            } else if plain {
                 theme::role("TextTertiary")
             } else {
                 theme::role("Steel")
@@ -223,10 +227,13 @@ impl Editor {
                 painter.rect_filled(
                     rect.shrink(2.),
                     3.,
-                    if selected {
-                        theme::role("SurfaceHover")
-                    } else {
+                    // PatchBox.cs:66-71
+                    if event {
+                        theme::role("Accent").gamma_multiply_u8(41)
+                    } else if plain {
                         theme::role("DeviceHeader")
+                    } else {
+                        theme::role("Steel").gamma_multiply_u8(61)
                     },
                 );
                 painter.with_clip_rect(rect.shrink(2.)).text(
@@ -255,11 +262,16 @@ impl Editor {
                     }
                     let color = theme::role("TextSecondary");
                     let radius = (3.5 * zoom).max(2.);
+                    // PatchBox.cs:340-341
+                    let fill = theme::role("Panel");
+                    let outline = Stroke::new(1.2, color);
                     if wire == WireKind::Event {
-                        painter.rect_filled(
+                        painter.rect(
                             Rect::from_center_size(pos, Vec2::splat(radius * 2.)),
                             0.,
-                            color,
+                            fill,
+                            outline,
+                            StrokeKind::Inside,
                         );
                     } else {
                         painter.add(Shape::convex_polygon(
@@ -269,8 +281,8 @@ impl Editor {
                                 pos + vec2(radius, 0.),
                                 pos + vec2(0., radius),
                             ],
-                            color,
-                            Stroke::NONE,
+                            fill,
+                            outline,
                         ));
                     }
                     let (dir, align, side) = if output {

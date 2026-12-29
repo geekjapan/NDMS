@@ -490,18 +490,24 @@ impl Editor {
         });
         overview.on_hover_text("Patch overview · click or drag to pan");
         let painter = ui.painter().with_clip_rect(map);
-        painter.rect_filled(map, 4.0, ui.visuals().extreme_bg_color);
+        // PatchMap.cs:56-67
+        painter.rect_filled(map, 4.0, theme::role("Panel"));
+        let danger = theme::role("Danger");
         for (index, rect) in rects.iter().enumerate() {
+            let id = &patch.blocks[index].id;
+            let mark = self.feedback.as_ref().and_then(|f| f.stroke(id));
             painter.rect_filled(
                 Rect::from_min_max(
                     map_view.position(map, rect.min),
                     map_view.position(map, rect.max),
                 ),
                 1.0,
-                if self.selected.as_deref() == Some(&patch.blocks[index].id) {
-                    ui.visuals().selection.stroke.color
+                if mark.is_some_and(|mark| mark.color == danger) {
+                    danger
+                } else if self.selected.as_deref() == Some(id) {
+                    theme::role("Accent")
                 } else {
-                    ui.visuals().widgets.noninteractive.fg_stroke.color
+                    theme::role("KnobCap")
                 },
             );
         }
@@ -512,7 +518,7 @@ impl Editor {
         painter.rect_stroke(
             visible,
             0.0,
-            ui.visuals().selection.stroke,
+            Stroke::new(1.0, theme::role("TextTertiary")),
             StrokeKind::Inside,
         );
         if board.clicked() {
@@ -630,7 +636,7 @@ impl Editor {
                     painter.rect(
                         rect,
                         4.0 * zoom,
-                        ui.visuals().faint_bg_color,
+                        theme::role("SurfaceRaised"), // PatchBox.cs:59
                         if self.selected.as_deref() == Some(&block.id) {
                             ui.visuals().selection.stroke
                         } else {

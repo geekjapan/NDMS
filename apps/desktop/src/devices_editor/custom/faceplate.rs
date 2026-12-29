@@ -304,7 +304,7 @@ fn board<R>(ui: &mut Ui, draws: impl FnOnce(&mut Ui, Rect) -> R) -> R {
         .show(ui, |ui| {
             let (canvas, _) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), Sense::hover());
             ui.painter()
-                .rect_filled(canvas, 4.0, ui.visuals().extreme_bg_color);
+                .rect_filled(canvas, 4.0, theme::role("SurfaceCard")); // CardDesigner.cs:102
             draws(ui, canvas)
         })
         .inner
@@ -413,7 +413,7 @@ fn design(
     let controls = &snapshot.controls;
     let (change, board) = board(ui, |ui, canvas| {
         let painter = ui.painter().clone();
-        let stroke = Stroke::new(1.0, ui.visuals().faint_bg_color);
+        let stroke = Stroke::new(1.0, theme::role("GridSubBeat")); // CardDesigner.cs:508
         for x in (0..WIDTH as usize).step_by(GRID as usize) {
             painter.vline(canvas.left() + x as f32, canvas.y_range(), stroke);
         }
@@ -624,17 +624,21 @@ fn draw_control(
     }
     match control.kind {
         ControlKind::Label => {
-            child.add(egui::Label::new(control.caption()).wrap());
+            // CardControls.cs:40
+            let text = egui::RichText::new(control.caption()).color(theme::role("TextSecondary"));
+            child.add(egui::Label::new(text).wrap());
         }
         ControlKind::Section => {
+            // NotaDepth.cs:31, NotaThemeService.cs:292, CardControls.cs:74
             child.painter().rect(
                 rect,
                 3.0,
-                child.visuals().faint_bg_color,
-                child.visuals().widgets.inactive.bg_stroke,
+                theme::role("DeviceSection"),
+                Stroke::new(1.0, theme::role("DeviceSectionEdge")),
                 StrokeKind::Inside,
             );
-            child.add(egui::Label::new(control.caption()).truncate());
+            let text = egui::RichText::new(control.caption()).color(theme::role("TextTertiary"));
+            child.add(egui::Label::new(text).truncate());
         }
         ControlKind::Meter | ControlKind::Scope => tap(&mut child, rect, control, display),
         kind => {
@@ -688,8 +692,14 @@ fn tap(ui: &mut Ui, rect: Rect, control: &Control, display: Display<'_>) {
     let response = ui.interact(rect, ui.make_persistent_id("tap"), Sense::hover());
     response.on_hover_text(format!("{} · Tap {}", control.caption(), control.tap));
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
-    let color = ui.visuals().selection.stroke.color;
+    // CardControls.cs:217, 254, MeterBar.cs:86, 134
+    let (ground, ink) = if control.kind == ControlKind::Meter {
+        ("Well", "MeterSafe")
+    } else {
+        ("Groove", "VizInk")
+    };
+    painter.rect_filled(rect, 3.0, theme::role(ground));
+    let color = theme::role(ink);
     if count == 0 {
         ui.add(egui::Label::new(format!("{} · No signal", control.caption())).truncate());
     } else if control.kind == ControlKind::Meter {
