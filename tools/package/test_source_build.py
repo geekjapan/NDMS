@@ -70,10 +70,10 @@ class SourceBuildTest(unittest.TestCase):
         self.target = next(line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: "))
         self.names = ["fixture-app.exe" if os.name == "nt" else "fixture-app"]
 
-    def build(self, name):
+    def build(self, name, **options):
         work = self.root / name
         work.mkdir()
-        return compile_source(self.repo, self.target, work, self.names)
+        return compile_source(self.repo, self.target, work, self.names, **options)
 
     def verify(self, binaries, archive, record):
         return verify_build(self.repo, self.target, {**source(self.repo), "binary_build_source": record},
@@ -97,6 +97,22 @@ class SourceBuildTest(unittest.TestCase):
                     replaced.addfile(member, original.extractfile(member) if member.isfile() else None)
         with self.assertRaisesRegex(ValueError, "Archived Cargo source differs from Cargo.lock"):
             self.verify(binaries, tampered, {**record, "archive_sha256": sha256(tampered)})
+
+    def test_rebuild_uses_supplied_archive_without_cache_and_rechecks_every_crate(self):
+        _, archive, first = self.build("first")
+        self.crate.unlink()
+        binaries, copied, record = self.build("offline", source_archive=archive)
+        self.assertEqual(self.verify(binaries, copied, record)["archive_sha256"], first["archive_sha256"])
+        self.assertEqual(subprocess.check_output([binaries / self.names[0]]).strip(), b"42")
+        altered = self.root / "altered.tar.gz"
+        with tarfile.open(archive) as original, tarfile.open(altered, "w:gz") as replaced:
+            for member in original:
+                if member.name.endswith(".crate"):
+                    add_file(replaced, member.name, b"changed archive")
+                else:
+                    replaced.addfile(member, original.extractfile(member) if member.isfile() else None)
+        with self.assertRaisesRegex(ValueError, "differs from Cargo.lock"):
+            self.build("reject", source_archive=altered)
 
     def test_source_build_does_not_inherit_ancestor_cargo_overrides(self):
         config = self.root / ".cargo"

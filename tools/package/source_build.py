@@ -90,19 +90,8 @@ def cargo_args(target, *, bundled=True):
             *(("--config", CONFIG) if bundled else ())]
 
 
-def compile_source(repo, target, work, names):
-    # A target-specific AWS-LC override takes precedence over Cargo's generic setting.
-    for suffix in ("", "_" + target.replace("-", "_").lower()):
-        if (any("AWS_LC_SYS_" + name + suffix in os.environ for name in ("SYSTEM_DIR", "SYSTEM_BINDINGS"))
-                or os.environ.get("AWS_LC_SYS_USE_SYSTEM" + suffix, "0").lower() not in ("0", "false", "no")):
-            raise ValueError("Source builds require the bundled AWS-LC library")
-    checkout = source(repo)
-    if checkout["checkout_dirty"]:
-        raise ValueError("Commit local source changes before building from source")
-    commit = checkout["checkout_commit"]
-    archive = work / ARCHIVE
-    crates = dependency_archives(repo, commit)
-    git_tar = work / "source.tar"
+def create_archive(repo, commit, archive, crates):
+    git_tar = archive.with_suffix(".tmp")
     command("git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "tar.umask=0022",
             "archive", "--format=tar", "-o", git_tar, commit, cwd=repo)
     if crates:
@@ -117,8 +106,31 @@ def compile_source(repo, target, work, names):
         with gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed:
             shutil.copyfileobj(data, compressed)
     git_tar.unlink()
+
+
+def prepare_source(repo, archive, *, source_archive=None, destination=None):
+    checkout = source(repo)
+    if checkout["checkout_dirty"]:
+        raise ValueError("Commit local source changes before building from source")
+    commit = checkout["checkout_commit"]
+    crates = dependency_archives(repo, commit)
+    if source_archive is None:
+        create_archive(repo, commit, archive, crates)
+    else:
+        shutil.copyfile(source_archive, archive)
+    count = verify_archive(repo, commit, archive, destination, crates=crates)
+    return checkout, count, len(crates)
+
+
+def compile_source(repo, target, work, names, *, source_archive=None):
+    # A target-specific AWS-LC override takes precedence over Cargo's generic setting.
+    for suffix in ("", "_" + target.replace("-", "_").lower()):
+        if (any("AWS_LC_SYS_" + name + suffix in os.environ for name in ("SYSTEM_DIR", "SYSTEM_BINDINGS"))
+                or os.environ.get("AWS_LC_SYS_USE_SYSTEM" + suffix, "0").lower() not in ("0", "false", "no")):
+            raise ValueError("Source builds require the bundled AWS-LC library")
+    archive = work / ARCHIVE
     extracted = work / "source"
-    count = verify_archive(repo, commit, archive, extracted, crates=crates)
+    checkout, count, locked = prepare_source(repo, archive, source_archive=source_archive, destination=extracted)
     prepare_offline(extracted)
     # The Cargo output lock is released before we hash and copy the executables.
     target_dir = work / "target"
@@ -129,8 +141,8 @@ def compile_source(repo, target, work, names):
     rustc = os.path.abspath(rustc)
     args = cargo_args(target)
     record = {
-        "method": METHOD, "command": args, "commit": commit, "source_files": count,
-        "archive_sha256": sha256(archive), "locked_crates": len(crates),
+        "method": METHOD, "command": args, "commit": checkout["checkout_commit"], "source_files": count,
+        "archive_sha256": sha256(archive), "locked_crates": locked,
         "rustc": text(rustc, "--version", cwd=extracted).strip(),
         "cargo": text("cargo", "--version", cwd=extracted).strip(),
     }

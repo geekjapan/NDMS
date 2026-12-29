@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, is_release_version, release_version, sha256, source
 from native import command, glibc_symbols, inspect, text, version
-from source_build import ARCHIVE, compile_source, inventory_source, verify_build
+from source_build import ARCHIVE, compile_source, inventory_source, prepare_source, verify_build
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "packaging"
@@ -423,18 +423,26 @@ def container(triple, stage, artifact, runtime, document):
 
 
 def assemble(args):
-    kind, _ = TARGETS[args.target]
-    stage_name = STAGE_NAMES[kind]
     output = args.output.resolve()
     output.mkdir()
     try:
         with tempfile.TemporaryDirectory(prefix=".assembly-", dir=output) as temp:
             work = Path(temp)
+            if args.operation == "source":
+                archive = work / ARCHIVE
+                prepare_source(ROOT, archive)
+                archive.rename(output / ARCHIVE)
+                print(f"{sha256(output / ARCHIVE)}  {output / ARCHIVE}")
+                return
+            kind, _ = TARGETS[args.target]
+            stage_name = STAGE_NAMES[kind]
             payload = work / "payload"
             payload.mkdir()
             stage = payload / stage_name
             if args.from_source:
-                binaries, archive, record = compile_source(ROOT, args.target, work, file_names(kind))
+                binaries, archive, record = compile_source(
+                    ROOT, args.target, work, file_names(kind), source_archive=args.source_archive,
+                )
                 document = stage_package(args.target, binaries, stage, source_build=(archive, record))
             else:
                 document = stage_package(args.target, args.binaries.resolve(), stage)
@@ -458,6 +466,8 @@ def assemble(args):
 def main():
     parser = argparse.ArgumentParser(description="Assemble or verify local NDMS release artifacts.")
     operations = parser.add_subparsers(dest="operation", required=True)
+    archive = operations.add_parser("source", help="export a verified offline source archive from HEAD")
+    archive.add_argument("output", type=Path, help="new output directory")
     for name in ("stage", "build", "verify"):
         operation = operations.add_parser(name)
         operation.add_argument("target", choices=TARGETS)
@@ -470,14 +480,19 @@ def main():
         else:
             operation.add_argument("--from-source", action="store_true",
                                    help="build from a clean Git archive and include that archive")
+            operation.add_argument("--source-archive", type=Path,
+                                   help="with --from-source, reuse an offline archive matching HEAD and Cargo.lock")
             operation.add_argument("binaries", type=Path, nargs="?",
                                    help="directory containing all five prebuilt binaries")
             operation.add_argument("output", type=Path, help="new output directory")
         if name == "build":
             operation.add_argument("--appimage-runtime", type=Path)
     args = parser.parse_args()
-    if args.operation != "verify" and args.from_source == (args.binaries is not None):
-        parser.error("Specify either a binary directory or --from-source")
+    if args.operation in ("stage", "build"):
+        if args.from_source == (args.binaries is not None):
+            parser.error("Specify either a binary directory or --from-source")
+        if args.source_archive and not args.from_source:
+            parser.error("--source-archive requires --from-source")
     try:
         if args.operation == "verify":
             document = verify_package(args.target, args.stage, signed_artifact=args.signed_artifact)
