@@ -241,6 +241,7 @@ fn utility_accumulates_quiet_seconds_at_callback_boundaries() {
             fx.process(&mut frames, STOPPED);
         }
         assert!(fx.is_idle(), "{block}");
-        hit(&mut fx);
+        fx.process(&mut [[1., -1.]], STOPPED);
+        assert!(!fx.is_idle());
     }
 }

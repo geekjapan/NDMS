@@ -50,7 +50,7 @@ pub(crate) fn prepare(
         crossover: Crossover::default(),
         meter: Meter::new(rate),
         limiter,
-        quiet_frames: 0,
+        quiet_seconds: 0.0,
         scope: None,
     }))
 }
@@ -79,13 +79,13 @@ struct Utility {
     crossover: Crossover,
     meter: Meter,
     limiter: Option<Limiter>,
-    quiet_frames: u64,
+    quiet_seconds: f64,
     scope: Option<Box<Scope>>,
 }
 
 impl Processor for Utility {
     fn is_idle(&self) -> bool {
-        self.quiet_frames > (4.0 * self.rate) as u64
+        self.quiet_seconds > 4.0
     }
 
     fn latency_frames(&self) -> usize {
@@ -102,7 +102,7 @@ impl Processor for Utility {
         if let Some(limiter) = &mut self.limiter {
             limiter.reset();
         }
-        self.quiet_frames = 0;
+        self.quiet_seconds = 0.0;
     }
 
     fn parameter_count(&self) -> u32 {
@@ -227,7 +227,7 @@ impl Processor for Utility {
             if let Some(scope) = &self.scope {
                 scope.set_parameter(index, value);
             }
-            self.quiet_frames = 0;
+            self.quiet_seconds = 0.0;
         }
     }
 
@@ -253,7 +253,7 @@ impl Processor for Utility {
             }
             _ => return false,
         }
-        self.quiet_frames = 0;
+        self.quiet_seconds = 0.0;
         true
     }
 
@@ -355,10 +355,10 @@ impl Processor for Utility {
         if let Some(scope) = &mut self.scope {
             scope.end(frames.len(), &self.meter, &p);
         }
-        self.quiet_frames = if silent && peak <= 1.0e-5 {
-            self.quiet_frames.saturating_add(frames.len() as u64)
+        self.quiet_seconds = if silent && peak <= 1.0e-5 {
+            self.quiet_seconds + frames.len() as f64 / self.rate
         } else {
-            0
+            0.0
         };
     }
 }
