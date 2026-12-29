@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use egui::accesskit::{Action as Input, ActionRequest, TreeUpdate};
+
 use super::*;
 
 fn wait(inspector: &mut BinaryInspector, ctx: &Context, session: &ProjectSession) {
@@ -110,8 +112,6 @@ fn f2076_a_changed_failed_selection_needs_fresh_confirmation() {
     assert!(inspector.mcp_catalog(session.stamp().generation).is_empty());
 }
 
-use egui::accesskit::{Action as Input, ActionRequest, TreeUpdate};
-
 const RESCAN: &str = "Search saved folders and rescan approved plug-ins";
 const FIND: &str = "Find plug-in candidates";
 const REVIEW: &str = "Review binary · Synthetic.so";
@@ -181,6 +181,7 @@ impl Screen {
             let labels: Vec<_> = tree
                 .nodes
                 .iter()
+                .filter(|(_, node)| !node.is_disabled())
                 .filter_map(|(_, node)| node.label().or(node.value()))
                 .collect();
             if labels.contains(&label) {
@@ -293,4 +294,186 @@ fn f2076_settings_retry_first_failure_then_restore_only_history_after_restart() 
             .any(|(_, n)| n.label().is_some_and(|v| v.starts_with("NDMS Gain")))
     );
     assert!(restarted.live().is_empty());
+}
+
+#[test]
+#[ignore = "requires the self-built VST2 and a matching NDMS Gain VST3 module"]
+fn f1684_compare_prior_and_live_formats_then_reopen_a_hidden_device_with_its_state() {
+    use crate::devices_editor::tests::{find_text_position, frame, test_context, text_position};
+    use ndms_session::DeviceKind;
+
+    let root = tempfile::tempdir().unwrap();
+    synthetic(root.path());
+    let bundle = root
+        .path()
+        .join("vst3/Synthetic.vst3/Contents")
+        .join(format!("{}-linux", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
+    fs::copy(
+        std::env::var_os("NDMS_TEST_MATCHING_VST3").unwrap(),
+        bundle.join("Synthetic.so"),
+    )
+    .unwrap();
+    let project = root.path().join("saved.nota");
+    let mut screen = Screen::open(root.path());
+    screen.click(FIND);
+    screen.click(REVIEW);
+    screen.click("Approve and scan");
+    screen.wait_for("NDMS Gain · VST2 · NDMS · Effect");
+    let old = screen.live()[0].id;
+    screen.click("Apply");
+    let session = &mut screen.app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(1).unwrap();
+    let before = session.document().manifest().clone();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertNamedHostedPlugin {
+                track,
+                index: Some(0),
+                plugin_id: old,
+                name: "NDMS Gain".into(),
+            }],
+        )
+        .unwrap();
+    let after = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let bytes = b"opaque fixture state";
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetHostedPluginState {
+                device,
+                expected_state: None,
+                bytes: bytes.to_vec(),
+            }],
+        )
+        .unwrap();
+    ndms_storage::save_as(session.document(), &project).unwrap();
+    drop(screen);
+
+    let mut screen = Screen::open(root.path());
+    screen.wait_for("NDMS Gain · VST2 · NDMS · Effect · Review required");
+    screen.click("VST3");
+    screen.click(FIND);
+    screen.click("Review binary · Synthetic.vst3");
+    screen.click("Approve and scan");
+    screen.wait_for("NDMS Gain · VST3 · NDMS · Effect");
+    screen.wait_for("Approved this session 1 · Previous scans 1");
+    let preferred = screen.live()[0].id;
+    assert_ne!(old, preferred);
+    assert_eq!(screen.live().len(), 1);
+    screen.click("Review duplicates");
+    screen.wait_for("NDMS Gain · NDMS · Effect · Hide VST2 · Keep VST3");
+    screen.click("Hide reviewed duplicates");
+    assert!(screen.app.settings.current.plugin_visibility.enabled(old));
+    screen.click("Apply");
+    assert!(!screen.app.settings.current.plugin_visibility.enabled(old));
+    assert!(
+        screen
+            .app
+            .settings
+            .current
+            .plugin_visibility
+            .enabled(preferred)
+    );
+    let profile = serde_json::to_vec(&screen.app.settings.current).unwrap();
+    drop(screen);
+
+    let mut screen = Screen::open(root.path());
+    let app = &mut screen.app;
+    app.settings.current = serde_json::from_slice(&profile).unwrap();
+    app.replace(
+        ndms_project::ProjectDocument::open(&project).unwrap(),
+        &screen.ctx,
+    );
+    app.settings.open();
+    app.settings.open_plugins();
+    let saved = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    screen.wait_for("Approved this session 0 · Previous scans 2");
+    assert!(screen.live().is_empty());
+    screen.click("VST2");
+    screen.click(FIND);
+    screen.click(REVIEW);
+    screen.click("Approve and scan");
+    screen.wait_for("NDMS Gain · VST2 · NDMS · Effect");
+    screen.click("Apply");
+    let app = &mut screen.app;
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(1).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let (_, value) = session.hosted_device(track, device, old).unwrap();
+    let state = session
+        .document()
+        .resolve_bundle_file(value["state"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(fs::read(state).unwrap(), bytes);
+    assert_eq!(session.document().manifest(), &saved);
+    assert!(!session.is_dirty());
+    let editor = &mut app.device_editor;
+    let ctx = test_context();
+    let (shapes, _) = frame(&ctx, editor, session, track, None);
+    frame(
+        &ctx,
+        editor,
+        session,
+        track,
+        Some(text_position(&shapes, "Native plug-ins")),
+    );
+    let (shapes, _) = frame(&ctx, editor, session, track, None);
+    assert!(find_text_position(&shapes, "Add NDMS Gain").is_some());
+    editor.rack_plugin_visibility = app.settings.current.plugin_visibility.clone();
+    let (shapes, _) = frame(&ctx, editor, session, track, None);
+    assert!(find_text_position(&shapes, "Add NDMS Gain").is_none());
+    assert!(editor.plugins.open_inserted(session, track, device, old));
+    assert!(editor.plugins.allowed.is_empty());
+}
+
+#[test]
+#[ignore = "requires the sibling scanner and self-built VST2 fixture"]
+fn f1676_restart_skips_unchanged_failure_until_explicit_review_or_a_change() {
+    let root = tempfile::tempdir().unwrap();
+    let path = synthetic(root.path());
+    fs::write(&path, b"synthetic broken module").unwrap();
+    let mut screen = Screen::open(root.path());
+    screen.click(FIND);
+    screen.click(REVIEW);
+    screen.click("Approve and scan");
+    screen.wait_for("Previous failures skipped. Rescan to retry. 1");
+    drop(screen);
+    let mut restarted = Screen::open(root.path());
+    restarted.click(FIND);
+    restarted.wait_for("Previous failures skipped. Rescan to retry. 1");
+    restarted.click(RESCAN);
+    restarted.wait_for(REVIEW);
+    assert!(restarted.live().is_empty());
+    assert!(
+        restarted
+            .app
+            .device_editor
+            .plugins
+            .binaries
+            .inventory_jobs()
+            .is_empty()
+    );
+    assert!(restarted.app.pending_binary.is_none());
+    fs::copy(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap(), path).unwrap();
+    restarted.click(FIND);
+    restarted.click(REVIEW);
+    restarted.wait_for("Approve and scan");
+    assert!(restarted.live().is_empty());
+    restarted.click("Approve and scan");
+    restarted.wait_for("NDMS Gain · VST2 · NDMS · Effect");
+    assert_eq!(restarted.live().len(), 1);
 }

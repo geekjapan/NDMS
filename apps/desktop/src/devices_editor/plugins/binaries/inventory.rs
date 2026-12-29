@@ -473,4 +473,84 @@ mod tests {
             }
         ));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a sibling scanner and the self-built VST2 fixture"]
+    fn f1676_completed_job_is_durable_while_another_worker_is_blocked() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let scanner = root.path().join("scanner");
+        symlink(
+            worker("ndms-plugin-scan").unwrap(),
+            scanner.with_extension("real"),
+        )
+        .unwrap();
+        fs::write(
+            &scanner,
+            br#"#!/bin/sh
+if /bin/mkdir "$0.once" 2>/dev/null; then exec "$0.real" "$@"; fi
+: > "$0.blocked"
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&scanner, fs::Permissions::from_mode(0o700)).unwrap();
+        let jobs = ["one.so", "two.so"].map(|name| {
+            let path = root.path().join(name);
+            fs::copy(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap(), &path).unwrap();
+            Job {
+                approval: StagedBinary::stage(BinaryFormat::Vst2, &path)
+                    .unwrap()
+                    .approve(),
+                from_settings: false,
+                classes: Classes::Retry(None),
+            }
+        });
+        let scan = Scan::start_with(
+            jobs.into(),
+            Roots::default(),
+            None,
+            Arc::new(Store::new(Some(root.path()))),
+            move || Ok(scanner),
+        )
+        .unwrap();
+        let Event::Completed(job, Outcome::Found(plugins)) =
+            scan.events.recv_timeout(WORKER_TIMEOUT).unwrap()
+        else {
+            panic!("first scan did not return a plug-in");
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !root.path().join("scanner.blocked").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let records = || {
+            fs::read_dir(root.path().join("plugin-catalog-v1"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+        let paths = records();
+        assert_eq!(paths.len(), 1);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[0]).unwrap()).unwrap();
+        assert_eq!(
+            saved["source"],
+            job.approval.source_path().to_str().unwrap()
+        );
+        assert_eq!(saved["plugins"][0]["id"], plugins[0].id.to_string());
+        assert_eq!(saved["failed"], false);
+        assert!(scan.events.try_recv().is_err());
+        scan.cancel();
+        assert!(matches!(
+            scan.events.recv_timeout(WORKER_TIMEOUT).unwrap(),
+            Event::Finished {
+                cancelled: true,
+                ..
+            }
+        ));
+        assert_eq!(records(), paths);
+    }
 }
