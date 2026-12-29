@@ -448,3 +448,98 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &saved);
 }
+
+#[test]
+fn f0691_focusing_text_releases_keys_and_blocks_repeats_and_shortcuts_during_a_take() {
+    let (ctx, mut app, _root) = fixture(json!([{"type":1,"armed":true}]));
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    let mut repeated = key(Key::D, true);
+    let mut modified = key(Key::D, true);
+    if let Event::Key { repeat, .. } = &mut repeated {
+        *repeat = true;
+    }
+    if let Event::Key { modifiers, .. } = &mut modified {
+        *modifiers = eframe::egui::Modifiers::COMMAND;
+    }
+    frame(&mut app, &ctx, vec![key(Key::A, true), modified]);
+    frame(&mut app, &ctx, vec![repeated]);
+    assert_eq!(app.playback.keyboard_pitches(), 1 << 60);
+    std::thread::sleep(Duration::from_millis(10));
+    let mut text = String::new();
+    let _ = ctx.run(
+        RawInput {
+            events: vec![key(Key::S, true)],
+            ..Default::default()
+        },
+        |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+            });
+            assert!(crate::focused_text(ctx).is_some());
+            app.typing_input(ctx);
+        },
+    );
+    assert_eq!(app.playback.keyboard_pitches(), 0);
+    app.recording_tick(&ctx);
+    std::thread::sleep(Duration::from_millis(10));
+    let saved = finish(app, &ctx);
+    let clip = &saved["tracks"][0]["midiClips"][0];
+    let notes = clip["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pitch"], 60);
+    assert!(notes[0]["length"].as_f64().unwrap() < clip["lengthBeats"].as_f64().unwrap());
+}
+
+#[test]
+fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() {
+    for cancel in [true, false] {
+        let (ctx, mut app, _root) = fixture(json!([{"type":1,"instrument":{"kind":0}}]));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        app.playback.connect_recording_test_clock(session);
+        until_audio(&mut app, &ctx, |app| {
+            app.playback
+                .studio_ready(&app.workspace.as_ref().unwrap().session)
+        });
+        frame(&mut app, &ctx, vec![key(Key::A, true)]);
+        assert_eq!(app.playback.keyboard_pitches(), 1 << 60);
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        if cancel {
+            app.dispatch(Action::Stop, &ctx);
+            until_audio(&mut app, &ctx, |app| {
+                app.playback
+                    .studio_ready(&app.workspace.as_ref().unwrap().session)
+            });
+            assert!(!app.recording.busy());
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(
+                app.workspace
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .document()
+                    .manifest(),
+                &before
+            );
+            continue;
+        }
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.playback.keyboard_pitches(), 1 << 60);
+        until_audio(&mut app, &ctx, |app| app.recording.accepts_live_input());
+        frame(&mut app, &ctx, vec![]);
+        until_audio(&mut app, &ctx, |app| {
+            app.playback
+                .pressed_pitches(&app.workspace.as_ref().unwrap().session, track)
+                == Some(1 << 60)
+        });
+        frame(&mut app, &ctx, vec![key(Key::A, false)]);
+        let saved = finish(app, &ctx);
+        let notes = saved["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["pitch"], 60);
+        assert_eq!(notes[0]["start"], 0.);
+    }
+}

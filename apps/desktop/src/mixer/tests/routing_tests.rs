@@ -538,3 +538,60 @@ fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
     dock.app.dispatch(crate::Action::Redo, &dock.ctx);
     assert_eq!(routes(&dock), all);
 }
+
+#[test]
+fn f1741_inspector_switches_external_port_to_no_input_then_all_channel_one() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"name":"Lead","armed":true,"midiFromTracks":[1]},
+            {"type":1,"name":"Source"}
+        ]}))
+        .unwrap();
+    let mut dock = Dock::new(project, vec2(1600., 960.));
+    dock.app.browser_visible = true;
+    dock.app.show_mixer = false;
+    dock.app.show_inspector = false;
+    dock.app
+        .settings
+        .current
+        .set_performance_midi_input(42, true);
+    let inputs = &[(42, "Synthetic keys")];
+    let mut frame = dock.midi_frame(inputs, vec![]);
+    for label in ["Track inspector", "Lead"] {
+        dock.midi_frame(inputs, vec![click(&frame, label)]);
+        frame = dock.midi_frame(inputs, vec![]);
+    }
+    let before = dock.session().document().manifest().clone();
+    let uid = crate::record::midi_source_uid(42);
+    for (label, external, virtual_mask) in [
+        ("Synthetic keys · Ch 2", 2, 0),
+        ("No input", 0, 0),
+        ("All input channels · Ch 1", 1, 1),
+    ] {
+        dock.midi_frame(inputs, vec![click(&frame, "Ports and channels…")]);
+        dock.midi_frame(inputs, vec![]);
+        frame = dock.midi_frame(inputs, vec![]);
+        frame = dock.midi_frame(inputs, vec![click(&frame, label)]);
+        dock.midi_frame(inputs, vec![click(&frame, "Apply MIDI inputs")]);
+        frame = dock.midi_frame(inputs, vec![]);
+        let check = |s: &ProjectSession| {
+            let row = &s.document().manifest()["tracks"][0];
+            let input = ndms_session::MidiInputRouting::from_track(row);
+            assert_eq!(input.channels_for(Some(&uid)), external, "{label}");
+            assert_eq!(input.channels_for(None), virtual_mask, "{label}");
+            assert_eq!(row["midiFromTracks"], json!([1]));
+            assert!(row["monitor"].is_null());
+        };
+        check(dock.session());
+        check(reopen(&dock).session());
+    }
+    let saved = dock.session().document().manifest().clone();
+    for _ in 0..3 {
+        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    }
+    assert_eq!(dock.session().document().manifest(), &before);
+    for _ in 0..3 {
+        dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    }
+    assert_eq!(dock.session().document().manifest(), &saved);
+}
