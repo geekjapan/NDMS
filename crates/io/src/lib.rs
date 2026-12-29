@@ -291,6 +291,48 @@ pub struct AudioDeviceInfo {
     pub buffer_frames: Option<u32>,
 }
 
+/// An installed ASIO driver. Listing reads its registration without loading it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsioDriver {
+    /// Class ID that loads the driver.
+    pub id: String,
+    /// Registration name. It outlives an update that changes the class ID.
+    pub key: String,
+    /// Display name, unique within one listing.
+    pub name: String,
+}
+
+impl AsioDriver {
+    /// Find a saved driver by class ID, then by registration name.
+    pub fn find<'a>(installed: &'a [Self], id: &str, key: &str) -> Option<&'a Self> {
+        installed
+            .iter()
+            .find(|driver| !id.is_empty() && driver.id.eq_ignore_ascii_case(id))
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|driver| !key.is_empty() && driver.key == key)
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn f0035_saved_asio_driver_is_found_by_class_id_before_registration_name() {
+    let driver = |id: &str, key: &str| AsioDriver {
+        id: id.into(),
+        key: key.into(),
+        name: format!("{key} display"),
+    };
+    let installed = [driver("{AAAA}", "Alpha"), driver("{BBBB}", "Beta")];
+    let find = |id, key| AsioDriver::find(&installed, id, key).map(|found| found.id.as_str());
+    assert_eq!(find("{bbbb}", "Alpha"), Some("{BBBB}"));
+    assert_eq!(find("{0000}", "Alpha"), Some("{AAAA}"));
+    assert_eq!(find("{0000}", "Alpha display"), None);
+    assert_eq!(find("{0000}", ""), None);
+    assert_eq!(find("", ""), None);
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceInventory {
     pub audio: Vec<AudioDeviceInfo>,
