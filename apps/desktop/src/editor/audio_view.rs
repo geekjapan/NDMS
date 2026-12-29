@@ -339,6 +339,10 @@ impl AdsrFrame {
         [attack, decay, release]
     }
 
+    pub(super) fn over_handle(self, pos: Pos2, adsr: ClipAdsr, alt: bool) -> bool {
+        self.hit(pos, self.fit(adsr), alt, false).is_some()
+    }
+
     fn hit(self, pos: Pos2, mut a: ClipAdsr, alt: bool, double: bool) -> Option<Handle> {
         if self.length <= 0.0 || self.rect.width() < Self::MIN_WIDTH || self.rect.height() <= 0.0 {
             return None;

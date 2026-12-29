@@ -50,6 +50,7 @@ pub(super) struct AudioTools {
     pub(super) bindings: Vec<(EnvelopeCommand, egui::KeyboardShortcut)>,
     line: Line,
     held: Option<Gesture>,
+    scrub: Option<(Stamp, f64)>,
     revision: u64,
     preview: Option<((ClipId, Stamp), Command)>,
 }
@@ -86,6 +87,7 @@ enum Grab {
 
 impl AudioTools {
     pub(super) fn cancel(&mut self) {
+        self.scrub = None;
         if let Some(held) = self.held.take() {
             (self.selected, self.controls.range) = held.before;
         }
@@ -278,6 +280,97 @@ impl AudioTools {
         self.lane.is_some()
     }
 
+    pub(super) fn scrubbing(&self) -> bool {
+        self.scrub.is_some()
+    }
+
+    pub(super) fn scrub_waveform(
+        &mut self,
+        response: &Response,
+        target: SelectedClip<'_>,
+        frame: Frame<'_>,
+        position: f64,
+        over_handle: impl Fn(Pos2, bool) -> bool,
+        beat_at: impl Fn(f32, bool) -> f64,
+    ) -> Option<f64> {
+        let stamp = target.session.stamp();
+        let (cancel, pressed, down, alt) = response.ctx.input(|input| {
+            (
+                !input.focused || input.key_pressed(Key::Escape),
+                input.pointer.primary_pressed(),
+                input.pointer.primary_down(),
+                input.modifiers.alt,
+            )
+        });
+        let release = primary_release(response);
+        if cancel
+            || !response.enabled()
+            || target.session_slot.is_some()
+            || self.scrub.is_some_and(|(owner, _)| owner != stamp)
+            || !down && release.is_none()
+        {
+            self.scrub = None;
+            return None;
+        }
+        if pressed {
+            self.scrub = None;
+        }
+        let pointer = release
+            .map(|(pos, _)| pos)
+            .or_else(|| response.interact_pointer_pos())?;
+        if pressed {
+            if !(response.is_pointer_button_down_on()
+                || response.clicked_by(PointerButton::Primary))
+            {
+                return None;
+            }
+            let ruler = pointer.y < response.rect.top() + TIME_HEADER;
+            if !ruler {
+                let local = position - frame.origin;
+                if !(0.0..=frame.length).contains(&local)
+                    || (pointer.x - frame.x(local)).abs() > 4.0
+                {
+                    return None;
+                }
+                if let Some(lane) = self.lane {
+                    if self.primary == Tool::Line && frame.fade_edge(pointer.x).is_some() {
+                        return None;
+                    }
+                    let points = read_points(target.data, lane);
+                    let bounds = Bounds {
+                        lane,
+                        length: frame.length,
+                    };
+                    let (point, curve) = frame.hits(&points, bounds, pointer);
+                    if point.is_some()
+                        || curve.is_some()
+                        || self
+                            .controls
+                            .range
+                            .is_some_and(|range| range.holds(frame.raw_beat(pointer.x)))
+                        || controls::selection_frame(frame, lane, &self.items(&points, bounds))
+                            .and_then(|rect| Handle::hit(rect, pointer))
+                            .is_some()
+                    {
+                        return None;
+                    }
+                } else if over_handle(pointer, alt) {
+                    return None;
+                }
+            }
+            response.request_focus();
+        } else if self.scrub.is_none() {
+            return None;
+        }
+        response
+            .ctx
+            .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let beat = beat_at(pointer.x, release.map_or(alt, |(_, mods)| mods.alt)).max(0.0);
+        let last = self.scrub.replace((stamp, beat));
+        (last.is_none_or(|(_, previous)| previous != beat) && (beat - position).abs() > 1e-9)
+            .then_some(beat)
+    }
+
     pub(super) fn interact(
         &mut self,
         response: &Response,
@@ -343,6 +436,7 @@ impl AudioTools {
             }
             return self.paint(response, frame, lane, &authored, None);
         } else if pressed
+            && !self.scrubbing()
             && (response.is_pointer_button_down_on() || response.clicked_by(PointerButton::Primary))
             && let Some(pointer) = response
                 .interact_pointer_pos()
@@ -356,19 +450,7 @@ impl AudioTools {
                 split(target, frame.origin + at.beat, out);
             } else {
                 let before = (self.selected.clone(), self.controls.range);
-                let nearest = authored
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, point)| bounds.shows(point.beat))
-                    .map(|(i, point)| (i, frame.position(lane, *point).distance(pointer)))
-                    .filter(|(_, distance)| *distance <= GRAB)
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(i, _)| i);
-                let curve = segment(&authored, frame.raw_beat(pointer.x)).filter(|&i| {
-                    let value =
-                        segment_value(authored[i], authored[i + 1], frame.raw_beat(pointer.x));
-                    (frame.y(lane, value) - pointer.y).abs() <= GRAB
-                });
+                let (nearest, curve) = frame.hits(&authored, bounds, pointer);
                 let range = self.controls.range;
                 let handle = if range.is_none() && self.primary == Tool::Select {
                     controls::selection_frame(frame, lane, &items)
@@ -385,10 +467,8 @@ impl AudioTools {
                     Tool::Line => {
                         self.controls.range = None;
                         let mut start = at;
-                        if (pointer.x - frame.x(0.0)).abs() <= 2.0 * GRAB {
-                            start.beat = 0.0;
-                        } else if (pointer.x - frame.x(frame.length)).abs() <= 2.0 * GRAB {
-                            start.beat = frame.length;
+                        if let Some(beat) = frame.fade_edge(pointer.x) {
+                            start.beat = beat;
                         }
                         if lane == Lane::Volume && (start.beat == 0.0 || start.beat == frame.length)
                         {
@@ -1080,7 +1160,35 @@ fn paint_value(painter: &egui::Painter, frame: Frame<'_>, lane: Lane, point: Poi
 }
 
 impl Frame<'_> {
-    fn x(self, beat: f64) -> f32 {
+    fn fade_edge(self, x: f32) -> Option<f64> {
+        [0.0, self.length]
+            .into_iter()
+            .find(|&beat| (x - self.x(beat)).abs() <= 2.0 * GRAB)
+    }
+
+    fn hits(
+        self,
+        authored: &[Point],
+        bounds: Bounds,
+        pointer: Pos2,
+    ) -> (Option<usize>, Option<usize>) {
+        let lane = bounds.lane;
+        let nearest = authored
+            .iter()
+            .enumerate()
+            .filter(|(_, point)| bounds.shows(point.beat))
+            .map(|(i, point)| (i, self.position(lane, *point).distance(pointer)))
+            .filter(|(_, distance)| *distance <= GRAB)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        let curve = segment(authored, self.raw_beat(pointer.x)).filter(|&i| {
+            let value = segment_value(authored[i], authored[i + 1], self.raw_beat(pointer.x));
+            (self.y(lane, value) - pointer.y).abs() <= GRAB
+        });
+        (nearest, curve)
+    }
+
+    pub(super) fn x(self, beat: f64) -> f32 {
         let ratio = self.clock.map_or(beat / self.length, |clock| {
             let start = clock.seconds_at(self.origin);
             (clock.seconds_at(self.origin + beat) - start)

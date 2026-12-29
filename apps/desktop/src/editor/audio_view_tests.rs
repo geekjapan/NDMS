@@ -100,7 +100,7 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
                     track: track.id,
                     clip: Some(0),
                 }),
-                0.0,
+                2.5, // The stopped playhead coincides with the reversed marker.
             )
         })
     };
@@ -1363,6 +1363,78 @@ impl EnvelopeView {
         let (output, edits) = self.draw(session, clip, position, vec![]);
         commands.extend(edits);
         (output, commands)
+    }
+}
+
+fn wave_rect(output: &FullOutput) -> Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|entry| match &entry.shape {
+            Shape::Rect(shape)
+                if shape.fill == WELL
+                    && shape.rect.width() > 400.0
+                    && shape.rect.height() > 80.0 =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .expect("waveform")
+}
+
+#[test]
+fn waveform_ruler_and_playhead_seek_in_played_time_without_editing() {
+    for warped in [false, true] {
+        let mut clip =
+            json!({"sample": SAMPLE, "startBeat": 4, "lengthFrames": 96_000, "reversed":true});
+        if warped {
+            clip["warpEnabled"] = json!(1);
+            clip["warpBeats"] = json!(8);
+            clip["warpPlayStart"] = json!(1);
+            clip["warpPlayEnd"] = json!(6);
+            clip["warpMarkers"] =
+                json!([{"src":0,"beat":0},{"src":48000,"beat":4},{"src":96000,"beat":8}]);
+        }
+        let session = session(clip);
+        let mut view = EnvelopeView::new();
+        let (output, _) = view.draw(&session, 0, 4.0, vec![]);
+        let rect = wave_rect(&output);
+        let ruler = pos2(rect.center().x, rect.top() + 5.);
+        let (_, edits) = view.draw(
+            &session,
+            0,
+            4.0,
+            vec![Event::PointerMoved(ruler), button(ruler, true)],
+        );
+        assert!(edits.is_empty());
+        assert_eq!(view.editor.take_seek(), Some(6.0));
+        let end = rect.left_center().lerp(rect.right_center(), 0.75);
+        let (_, edits) = view.draw(&session, 0, 6.0, vec![Event::PointerMoved(end)]);
+        assert!(edits.is_empty());
+        let beat = if warped { 8.0 } else { 7.0 };
+        assert_eq!(view.editor.take_seek(), Some(beat));
+        assert!(
+            view.draw(&session, 0, beat, vec![button(end, false)])
+                .1
+                .is_empty()
+        );
+        assert_eq!(view.editor.take_seek(), None);
+        view.draw(
+            &session,
+            0,
+            beat,
+            vec![Event::PointerMoved(end), button(end, true)],
+        );
+        let (_, edits) = view.draw(&session, 0, beat, vec![Event::PointerMoved(rect.center())]);
+        assert!(edits.is_empty());
+        assert_eq!(view.editor.take_seek(), Some(6.0));
+        assert!(
+            view.draw(&session, 0, 6.0, vec![button(rect.center(), false)])
+                .1
+                .is_empty()
+        );
+        assert!(!session.can_undo());
     }
 }
 

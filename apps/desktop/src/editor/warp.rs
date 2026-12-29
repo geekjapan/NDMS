@@ -427,7 +427,7 @@ pub(super) fn waveform(
     target: SelectedClip<'_>,
     wave: &Waveform,
     mut timing: Timing,
-    position: f64,
+    (position, seek): (f64, &mut Option<f64>),
     settings: &mut GridSettings,
     show_time: bool,
     drag: &mut Option<MarkerDrag>,
@@ -591,7 +591,42 @@ pub(super) fn waveform(
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(index, _)| index)
     };
-    if edit.owns_pointer || canceled {
+    let origin = target.clip.start;
+    let first = origin - played_start;
+    let edit_frame = audio_tools::Frame {
+        rect: Rect::from_min_max(
+            pos2(screen_x(played_start), frame.rect.top()),
+            pos2(screen_x(played_start + length), frame.rect.bottom()),
+        ),
+        origin,
+        length,
+        grid,
+        clock: None,
+    };
+    *seek = tools.scrub_waveform(
+        &response,
+        target,
+        edit_frame,
+        position,
+        |pos, alt| {
+            if adsr_handles {
+                frame.over_handle(pos, edit.preview, alt)
+            } else {
+                editable && hit(pos.x).is_some()
+            }
+        },
+        |px, free| {
+            let beat = mirror(played_at(px).clamp(0.0, total));
+            let snapped = if free {
+                beat
+            } else {
+                grid.snap(origin + beat) - origin
+            };
+            first + mirror(snapped)
+        },
+    );
+    let position = seek.unwrap_or(position);
+    if edit.owns_pointer || canceled || tools.scrubbing() || adsr_handles {
         *drag = None;
     } else if !segment_owns_pointer
         && tool == Tool::Split
@@ -705,8 +740,6 @@ pub(super) fn waveform(
 
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 4.0, WELL);
-    let origin = target.clip.start;
-    let first = origin - played_start;
     let lines = grid.lines(origin, origin + total, PhraseBars::Off);
     for beat in lines
         .subdivisions
@@ -856,17 +889,7 @@ pub(super) fn waveform(
         }
     }
     if envelope {
-        let frame = audio_tools::Frame {
-            rect: Rect::from_min_max(
-                pos2(screen_x(played_start), frame.rect.top()),
-                pos2(screen_x(played_start + length), frame.rect.bottom()),
-            ),
-            origin,
-            length,
-            grid,
-            clock: None,
-        };
-        tools.interact(&response, target, frame, position, out);
+        tools.interact(&response, target, edit_frame, position, out);
     }
     if commit {
         out.push(Command::SetAudioClipWarp {

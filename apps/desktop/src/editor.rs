@@ -2942,7 +2942,7 @@ impl Editor {
                 target,
                 wave,
                 mapping,
-                position,
+                (position, &mut self.seek),
                 &mut self.grid_settings,
                 self.show_time,
                 &mut self.warp_drag,
@@ -3008,10 +3008,18 @@ impl Editor {
             },
             clock: Some(tempo),
         };
-        if let Some(pointer) = response
-            .interact_pointer_pos()
-            .filter(|_| response.clicked() && !edit.owns_pointer && !envelope)
-        {
+        self.seek = self.audio_tools.scrub_waveform(
+            &response,
+            target,
+            edit_frame,
+            position,
+            |pos, alt| adsr_handles && frame.over_handle(pos, edit.preview, alt),
+            |x, _| target.clip.start + edit_frame.raw_beat(x),
+        );
+        let position = self.seek.unwrap_or(position);
+        if let Some(pointer) = response.interact_pointer_pos().filter(|_| {
+            response.clicked() && !edit.owns_pointer && !envelope && !self.audio_tools.scrubbing()
+        }) {
             response.request_focus();
             if tool == tools::Tool::Split && pointer.y >= rect.top() + TIME_HEADER {
                 let beat = edit_frame.beat(pointer.x, ui.input(|input| input.modifiers.alt));
@@ -3071,7 +3079,14 @@ impl Editor {
                 rect.left() + rect.width() * ((tempo.seconds_at(beat) - begin) / duration) as f32
             },
         );
-        if (1..length).contains(&split_frame) {
+        if (0.0..=shown_length).contains(&(position - target.clip.start)) {
+            painter.vline(
+                edit_frame.x(position - target.clip.start),
+                rect.y_range(),
+                Stroke::new(1.0, SUBTLE),
+            );
+        }
+        if self.anchor > 0.0 && (1..length).contains(&split_frame) {
             let x = rect.left() + rect.width() * (split_frame as f32 / length as f32);
             painter.vline(x, rect.y_range(), Stroke::new(1.0, AMBER));
             painter.text(
