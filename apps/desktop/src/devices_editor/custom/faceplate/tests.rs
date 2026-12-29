@@ -712,3 +712,39 @@ fn f2372_knob_context_menu_reveals_its_automation_and_records_a_drag() {
         card.session.document().manifest()
     );
 }
+
+#[test]
+fn f2372_card_shows_an_approved_touch_then_returns_to_the_saved_knob() {
+    use crate::custom_devices::{Action, Notice};
+    use crate::{Desktop, Workspace};
+
+    let card = Card::new(json!([{"type":"knob","param":"mix","x":8,"y":8}]));
+    let mut app = Desktop::empty(None, vec![]);
+    let ctx = &card.ctx;
+    app.workspace = Some(Workspace::new(card.session.document().clone(), ctx, false));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let target = device(session);
+    let stamp = session.stamp();
+    let review = Review::read(session, target).unwrap();
+    let Some(Notice::Approved { telemetry, .. }) = app
+        .playback
+        .apply_custom_action(session, Action::Approve { stamp, review })
+        .unwrap()
+    else {
+        panic!("approval failed")
+    };
+    let mut editor = Editor::default();
+    telemetry.preview_parameters([(2, 0.75)].into_iter());
+    for (playing, label) in [(true, "75\u{2009}%"), (false, "25\u{2009}%")] {
+        app.playback.playing = playing;
+        let mut commands = Vec::new();
+        let output = ctx.run(Default::default(), |ctx| {
+            app.publish_graph_recording(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                editor.show(ui, session, target, Some(&telemetry), &mut commands);
+            });
+        });
+        assert!(commands.is_empty());
+        text_position(&output.shapes, label);
+    }
+}
