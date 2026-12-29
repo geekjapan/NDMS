@@ -291,10 +291,7 @@ pub(super) fn show(
             painter.add(egui::Shape::ellipse_stroke(
                 pos2(plot_x(plot, measure.balance), plot_y(plot, position.volume)),
                 vec2(width * 0.5, 11.0),
-                Stroke::new(
-                    1.0,
-                    stroke.gamma_multiply(if item.dimmed { 0.35 } else { 1.0 }),
-                ),
+                Stroke::new(1.0, stroke), // StereoMapView.cs:309
             ));
         }
     }
