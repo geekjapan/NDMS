@@ -895,6 +895,156 @@ fn sampler_opens_damaged_legacy_state_and_recovers_through_the_card() {
 }
 
 #[test]
+fn sampler_external_range_refreshes_once_and_leaves_history_and_replaced_cuts_alone() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.sliced = true;
+    program.set_cuts(vec![100, 2000]);
+    h.set_program(program);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Equal regions"));
+    h.apply(&edits);
+    let old = h.program();
+    let (_, shapes) = h.waveform();
+    assert!(h.click(card_test::text_position(&shapes, "Mod")).is_empty());
+    let device = h
+        .session
+        .device_id(h.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let start = |value| Command::SetDeviceParameter {
+        device,
+        index: 4,
+        value,
+    };
+    h.apply(&[start(0.25)]);
+    let (_, edits) = h.frame(vec![]);
+    assert!(matches!(
+        edits.as_slice(),
+        [Command::SetSamplerProgram { .. }]
+    ));
+    h.apply(&edits);
+    let grid = h.program();
+    assert_eq!(
+        grid.cuts(),
+        &[100, -1650, 2000, -2100, -2550, -3000, -3450, -3900, -4350]
+    );
+    assert!(h.frame(vec![]).1.is_empty());
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("grid.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let saved = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let (saved_grid, params) = saved
+        .sampler_editor_program(saved.track_id(0).unwrap())
+        .unwrap();
+    assert_eq!(saved_grid, grid);
+    assert_eq!(params[4], 0.25);
+    for expected in [0.25, 0.] {
+        h.session.undo(h.session.stamp()).unwrap();
+        assert!(h.frame(vec![]).1.is_empty(), "Undo must not create edits");
+        assert_eq!(h.controls()[4], expected);
+        assert_eq!(h.program(), old);
+    }
+    for expected in [&old, &grid] {
+        h.session.redo(h.session.stamp()).unwrap();
+        assert!(h.frame(vec![]).1.is_empty(), "Redo must not create edits");
+        assert_eq!(&h.program(), expected);
+    }
+    let mut replaced = grid.clone();
+    replaced.set_cuts(vec![520, -1010, 2800]);
+    h.apply(&[
+        start(0.1),
+        Command::SetSamplerProgram {
+            device,
+            program: replaced.clone(),
+        },
+    ]);
+    assert!(h.frame(vec![]).1.is_empty());
+    assert_eq!(h.program(), replaced);
+    h.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 8,
+        value: 0.4,
+    }]);
+    assert!(
+        h.frame(vec![]).1.is_empty(),
+        "loop changes must not regenerate cuts"
+    );
+}
+
+#[test]
+fn sampler_external_range_reanalyzes_transients_and_rejects_outdated_results() {
+    let mut h = Harness::with_audio(analysis_signal());
+    let mut program = h.program();
+    program.sliced = true;
+    program.set_cuts(vec![300, -12000, 28000, -36000, -60000, -84000]);
+    h.set_program(program.clone());
+    h.waveform();
+    let device = h
+        .session
+        .device_id(h.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let trim = Command::SetDeviceParameter {
+        device,
+        index: 4,
+        value: 11700. / 96000.,
+    };
+    h.apply(&[trim]);
+    let edits = wait_for_analysis(&mut h);
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    assert_eq!(h.program().cuts(), &[300, 28000, -36000, -60000, -84000]);
+    assert!(h.frame(vec![]).1.is_empty());
+    h.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 5,
+        value: 0.8,
+    }]);
+    let (shapes, edits) = h.frame(vec![]);
+    assert!(edits.is_empty());
+    card_test::text_position(&shapes, "Analyzing…");
+    program.set_cuts(vec![1111, 22222]);
+    h.set_program(program.clone());
+    assert!(wait_for_analysis(&mut h).is_empty());
+    assert_eq!(h.program(), program);
+}
+
+#[test]
+fn sampler_external_trim_while_disabled_rebuilds_the_selected_grid_on_enable() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.sliced = true;
+    h.set_program(program);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Equal regions"));
+    h.apply(&edits);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Slice"));
+    h.apply(&edits);
+    let disabled = h.program();
+    h.waveform();
+    let device = h
+        .session
+        .device_id(h.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    h.apply(&[Command::SetDeviceParameter {
+        device,
+        index: 5,
+        value: 0.5,
+    }]);
+    let (shapes, edits) = h.frame(vec![]);
+    assert!(edits.is_empty());
+    let edits = h.click(card_test::text_position(&shapes, "Slice"));
+    h.apply(&edits);
+    assert_eq!(
+        h.program().cuts(),
+        &[-300, -600, -900, -1200, -1500, -1800, -2100]
+    );
+    h.session.undo(h.session.stamp()).unwrap();
+    assert!(h.frame(vec![]).1.is_empty());
+    assert_eq!(h.program(), disabled);
+}
+
+#[test]
 fn sampler_range_drag_previews_the_new_grid_before_one_undoable_edit() {
     for (method, expected) in [
         ("Beat cuts", vec![1200, -9000, 10000, -15000, -21000]),
