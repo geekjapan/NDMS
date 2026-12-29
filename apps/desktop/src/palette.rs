@@ -543,8 +543,7 @@ impl Desktop {
     }
 
     /// Keeps the palette open and shows why a device could not be inserted.
-    fn palette_edit_waits_for_recording(&mut self) -> bool {
-        let busy = self.recording.busy();
+    fn palette_edit_waits_while(&mut self, busy: bool) -> bool {
         if busy && let Some(palette) = &mut self.palette {
             let language = self.settings.current.ui_language();
             palette.device_notice = Some(language.text(crate::FINISH_RECORDING).into());
@@ -977,8 +976,8 @@ impl Desktop {
             || !ctx.input(|input| input.focused)
             || egui::Popup::is_any_open(ctx)
             || target.track != Some(track)
-            || self.palette_edit_waits_for_recording()
-            || self.device_editing_blocked()
+            || self.palette_edit_waits_while(self.recording_locks_panels())
+            || self.panels_blocked()
         {
             return;
         }
@@ -1043,7 +1042,7 @@ impl Desktop {
         ctx: &Context,
     ) {
         if self.palette_available()
-            && !self.waits_for_recording()
+            && !self.waits_for_locked_take()
             && self
                 .envelope_context()
                 .is_some_and(|context| context.target == target && context.can(command))
@@ -1062,7 +1061,7 @@ impl Desktop {
         ctx: &Context,
     ) {
         if self.palette_available()
-            && !self.waits_for_recording()
+            && !self.waits_for_locked_take()
             && let Some(workspace) = &mut self.workspace
             && palette_target(workspace) == Some((stamp, clip))
         {
