@@ -169,7 +169,9 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     }
     let listener = matches!(request.mode, RunMode::Event { .. });
     let budget = Rc::new(ExecutionBudget {
-        started: Instant::now(),
+        clock: Instant::now,
+        running: Cell::new(None),
+        spent: Cell::new(Duration::ZERO),
         timeout: request.mode.execution_limit(),
         max_polls: if listener { 50 } else { 1000 },
         polls: Cell::new(0),
@@ -198,7 +200,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     let max_line = syntax::source_line_limit(&request.source);
     let result = context.with(|ctx| {
         let reader = syntax::error_reader(&ctx).map_err(|error| error.to_string())?;
-        execute(&ctx, request, state.clone()).map_err(|error| {
+        execute(&ctx, request, state.clone(), &budget).map_err(|error| {
             syntax::diagnostic(&ctx, &reader, error, max_line, 512, "JavaScript exception")
         })
     });
@@ -211,7 +213,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if let Some(reason) = budget.exceeded.get() {
         return Err(reason.into());
     }
-    if budget.started.elapsed() >= budget.timeout {
+    if budget.elapsed() >= budget.timeout {
         return Err("time limit reached".into());
     }
     let mut state = state.borrow_mut();
@@ -311,7 +313,10 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
 }
 
 struct ExecutionBudget {
-    started: Instant,
+    clock: fn() -> Instant,
+    /// Since when the script has been running, and its time before that.
+    running: Cell<Option<Instant>>,
+    spent: Cell<Duration>,
     timeout: Duration,
     max_polls: usize,
     polls: Cell<usize>,
@@ -320,10 +325,31 @@ struct ExecutionBudget {
 }
 
 impl ExecutionBudget {
+    fn elapsed(&self) -> Duration {
+        let running = self.running.get();
+        self.spent.get() + running.map_or(Duration::ZERO, |since| (self.clock)() - since)
+    }
+
+    /// Start to charge the script. Nota does so once its interpreter is ready, ScriptHost.cs
+    /// line 150, and again for each event, ScriptClock.cs line 26.
+    fn restart(&self) {
+        self.spent.set(Duration::ZERO);
+        self.running.set(Some((self.clock)()));
+    }
+
+    /// Charge the script only for its own work, ScriptClock.cs lines 28 to 41.
+    fn uncharged<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.spent.set(self.elapsed());
+        let running = self.running.take().is_some();
+        let result = work();
+        self.running.set(running.then(self.clock));
+        result
+    }
+
     fn charge_poll(&self) -> bool {
         let polls = self.polls.get() + 1;
         self.polls.set(polls);
-        if self.started.elapsed() >= self.timeout {
+        if self.elapsed() >= self.timeout {
             self.exceeded.set(Some("time limit reached"));
         } else if polls >= self.max_polls {
             self.exceeded.set(Some("interpreter work limit reached"));
@@ -2984,6 +3010,7 @@ fn execute<'js>(
     ctx: &Ctx<'js>,
     request: Request,
     state: Rc<RefCell<Staging>>,
+    budget: &ExecutionBudget,
 ) -> rquickjs::Result<serde_json::Value> {
     {
         let mut state = state.borrow_mut();
@@ -2995,6 +3022,7 @@ fn execute<'js>(
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
     }
     let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect), None)?;
+    budget.restart();
     let mut options = EvalOptions::default();
     options.filename = Some(syntax::SOURCE_FILE.into());
     let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
@@ -3078,6 +3106,9 @@ fn execute<'js>(
         arguments.extend(given.clone());
         serialize(&arguments)?
     };
+    if handlers.is_some() {
+        budget.restart();
+    }
     let value: Value = finish.call((ctx.json_parse(arguments)?, handlers))?;
     result_json(ctx, value)
 }
@@ -3244,4 +3275,42 @@ fn registered_argument_names_match_their_published_contracts() {
         );
     }
     assert!(blocks.is_empty(), "unregistered blocks: {blocks:?}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local!(static NOW: Cell<Option<Instant>> = const { Cell::new(None) });
+
+    fn now() -> Instant {
+        NOW.get().unwrap()
+    }
+
+    /// The worker builds an interpreter for each run, and one more for each user tool.
+    #[test]
+    fn a_script_is_charged_only_for_its_own_work() {
+        let wait = |ms| NOW.set(Some(now() + Duration::from_millis(ms)));
+        NOW.set(Some(Instant::now()));
+        let budget = ExecutionBudget {
+            clock: now,
+            running: Cell::new(None),
+            spent: Cell::new(Duration::ZERO),
+            timeout: Duration::from_millis(50),
+            max_polls: 50,
+            polls: Cell::new(0),
+            exceeded: Cell::new(None),
+            heap: LimitedHeap::new(1024),
+        };
+        wait(60);
+        assert!(!budget.charge_poll());
+        budget.restart();
+        wait(30);
+        budget.uncharged(|| budget.uncharged(|| wait(60)));
+        assert_eq!(budget.elapsed(), Duration::from_millis(30));
+        assert!(!budget.charge_poll());
+        wait(20);
+        assert!(budget.charge_poll());
+        assert_eq!(budget.exceeded.get(), Some("time limit reached"));
+    }
 }

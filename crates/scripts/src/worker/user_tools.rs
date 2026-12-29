@@ -198,10 +198,12 @@ fn run_in_realm(
     if budget.charge_poll() {
         return Err(Error::Unknown);
     }
-    let runtime = budget.runtime()?;
-    let context = Context::full(&runtime)?;
+    let (runtime, context) = budget.uncharged(|| {
+        let runtime = budget.runtime()?;
+        Context::full(&runtime).map(|context| (runtime, context))
+    })?;
     let result = context.with(|child| {
-        let finish = install_bridge(&child, state, false, Some(tool.id))?;
+        let finish = budget.uncharged(|| install_bridge(&child, state, false, Some(tool.id)))?;
         let mut options = EvalOptions::default();
         options.filename = Some("user-tool.js".into());
         let _: Value = child.eval_with_options(strip_export(&tool.source).as_ref(), options)?;
@@ -226,5 +228,6 @@ fn run_in_realm(
     if runtime.is_job_pending() {
         return Err(Error::Unknown);
     }
+    budget.uncharged(|| drop((context, runtime)));
     result
 }
