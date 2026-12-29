@@ -1284,6 +1284,8 @@ struct Held {
     velocity: f32,
     articulation: Option<u16>,
     expression: [Vec<f64>; 3],
+    /// The part before the wrap is a note of the last pass.
+    continued: bool,
 }
 
 #[derive(Default)]
@@ -1414,14 +1416,17 @@ fn fold_midi(
         match event {
             MidiEventKind::NoteOn { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
-                let note = Held { start: frame, velocity, articulation: articulation[usize::from(channel)], expression: Default::default() };
+                let note = Held { start: frame, velocity, articulation: articulation[usize::from(channel)], expression: Default::default(), continued: false };
                 if let Some(previous) = held.insert(key, note) {
                     finish(&mut placement.notes, key, previous, frame, 0);
                 }
             }
             MidiEventKind::NoteOff { note_id, pitch, velocity } => {
                 let key = (channel, pitch, note_id);
-                if let Some(note) = held.remove(&key) {
+                // A continuation that ends where it starts ended with the last pass.
+                if let Some(note) = held.remove(&key)
+                    && !(note.continued && frame == note.start)
+                {
                     // Two edges can share the capture clock's last sample.
                     let end = if frame == note.start {
                         (frame + 1).min(i128::from(take.frame_count))
@@ -1436,8 +1441,10 @@ fn fold_midi(
                     if key.0 != channel {
                         return true;
                     }
-                    let owned = Held { start: note.start, velocity: note.velocity, articulation: note.articulation, expression: std::mem::take(&mut note.expression) };
-                    finish(&mut placement.notes, key, owned, frame, 0);
+                    if !(note.continued && frame == note.start) {
+                        let owned = Held { start: note.start, velocity: note.velocity, articulation: note.articulation, expression: std::mem::take(&mut note.expression), continued: note.continued };
+                        finish(&mut placement.notes, key, owned, frame, 0);
+                    }
                     false
                 });
             }
@@ -1479,6 +1486,8 @@ fn fold_midi(
     }
     let next_pass = end == PassEnd::Wrap;
     for (key, note) in std::mem::take(held) {
+        let end = i128::from(take.frame_count);
+        let head = !next_pass || beat(end) - beat(note.start) >= crate::MIN_LOOP_HEAD_BEATS;
         if next_pass {
             let carry = Held {
                 start: 0,
@@ -1489,11 +1498,11 @@ fn fold_midi(
                         .last()
                         .map_or_else(Vec::new, |&value| vec![0.0, value])
                 }),
+                continued: head,
             };
             held.insert(key, carry);
         }
-        let end = i128::from(take.frame_count);
-        if !next_pass || beat(end) - beat(note.start) >= crate::MIN_LOOP_HEAD_BEATS {
+        if head {
             finish(&mut placement.notes, key, note, end, 0);
         }
     }
