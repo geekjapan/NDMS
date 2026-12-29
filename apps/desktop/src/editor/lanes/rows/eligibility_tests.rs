@@ -8,9 +8,9 @@ use serde_json::json;
 use super::*;
 use crate::song::{Assets, Song};
 
-const PATTERN_TARGET: Address = Address(2, 0, 16);
-const PATTERN_RETRIG: Address = Address(2, 0, 24);
-const PATTERN_OUT: Address = Address(2, 0, 27);
+const PATTERN_TARGET: LaneKey = Address(2, 0, 16);
+const PATTERN_RETRIG: LaneKey = Address(2, 0, 24);
+const PATTERN_OUT: LaneKey = Address(2, 0, 27);
 
 fn session(track: Value) -> ProjectSession {
     let doc = ProjectDocument::new();
@@ -138,7 +138,7 @@ fn shutter_saved_lane_cannot_be_edited_after_retrig_is_enabled() {
 }
 
 #[test]
-fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
+fn chord_picker_offers_strum_and_voice_lanes_with_renderable_tails() {
     let mut session = session(json!({
         "type":1, "instrument":{"kind":0}, "midiEffects":[{"kind":1}],
     }));
@@ -148,29 +148,16 @@ fn chord_picker_omits_event_tail_controls_and_keeps_playable_ones() {
     let device = session
         .device_id(track.unwrap().id, DeviceKind::Midi, 0)
         .unwrap();
-    let mut unsupported = ProjectSession::new(session.document().clone());
-    let unsupported_device = unsupported
-        .device_id(unsupported.track_id(0).unwrap(), DeviceKind::Midi, 0)
-        .unwrap();
-    add_point(
-        &mut unsupported,
-        AutomationTarget::Device {
-            device: unsupported_device,
-            param: 6,
-        },
-        0.5,
-    );
-    let error = Renderer::prepare(unsupported.document(), 48_000)
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("MIDI effect automation parameter")
-    );
-
     let controls: Vec<_> = owner.controls(DeviceKind::Midi, 0).collect();
-    assert!(!controls.iter().any(|(_, control)| control.name == "Strum"));
+    let (_, strum) = controls
+        .iter()
+        .find(|(_, control)| control.name == "Strum")
+        .unwrap();
+    assert_eq!(
+        strum.lane.target,
+        AutomationTarget::Device { device, param: 6 }
+    );
+    add_point(&mut session, strum.lane.target, 75.);
     let (_, voice) = controls
         .iter()
         .find(|(_, control)| control.name == "Voice 1")
