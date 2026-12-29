@@ -279,6 +279,14 @@ impl RecordingState {
             .map(|take| (take.plan.track, take.plan.scene, take.pending))
     }
 
+    /// Tracks that hear their live input for a slot take. RenderSessionAndMonitor.cpp:39-53
+    /// lets a recorded slot hear it whether its track is armed or not.
+    pub(crate) fn slot_tracks(&self, session: &ndms_session::ProjectSession) -> Vec<usize> {
+        self.slot_indicators()
+            .filter_map(|(track, _, _)| session.track_index(track))
+            .collect()
+    }
+
     pub(crate) fn holds_transport(&self) -> bool {
         self.capturing() || !self.slot_landings.is_empty()
     }
@@ -411,10 +419,7 @@ impl Desktop {
             return self.authorize_recording(ctx, Intent::Slot { track, scene });
         }
         if !self.recording.can_join_slot(track) {
-            return Err(
-                "Choose an empty slot on another armed track while a Session slot is recording."
-                    .into(),
-            );
+            return Err("Choose a slot on another track while a Session slot is recording.".into());
         }
         let plan = self.plan_slot_join(track, scene)?;
         let audio_already_authorized = self
@@ -2028,6 +2033,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn f2228_an_unarmed_slot_records_and_hears_the_typing_keyboard() {
+        // EngineSession.cpp:442-590 and RenderSessionAndMonitor.cpp:39-53.
+        use eframe::egui::{Event, Key, RawInput};
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        let root = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"transport":{"bpm":120},"sceneCount":1,
+                "session":{"launchQuant":0},
+                "tracks":[
+                    {"type":1,"instrument":{"kind":0}},
+                    {"type":1,"instrument":{"kind":0}}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.show_welcome = false;
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(root.path().to_owned());
+        let mut clock = SteppedClock::connect(&mut app);
+        app.playback.play_recording_test_clock();
+        clock.step(&mut app);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+        app.start_slot_recording(stamp, track, 0).unwrap();
+        assert_eq!(
+            app.recording
+                .slot_tracks(&app.workspace.as_ref().unwrap().session),
+            [0]
+        );
+        let mut key = |app: &mut Desktop, pressed| {
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.typing_input(ctx),
+            );
+            for _ in 0..4 {
+                clock.step(app);
+                app.recording_tick(&ctx);
+            }
+        };
+        key(&mut app, true);
+        assert_eq!(app.playback.test_pressed_pitches(0), 1 << 60);
+        assert_eq!(app.playback.test_pressed_pitches(1), 0);
+        key(&mut app, false);
+        assert_eq!(app.playback.test_pressed_pitches(0), 0);
+        app.stop_slot_capture(None);
+        clock.run_until(&mut app, "the unarmed take", |app| {
+            app.recording_tick(&ctx);
+            !app.recording.capturing()
+        });
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = &session.document().manifest()["tracks"];
+        assert_eq!(tracks[0]["sessionSlots"][0]["notes"][0]["pitch"], 60);
+        assert_ne!(tracks[0]["armed"], true);
+        assert!(tracks[1]["sessionSlots"].is_null());
+    }
+
     fn verify_take(revoke_midi: bool) {
         let ctx = Context::default();
         let root = tempfile::tempdir().unwrap();
@@ -2079,7 +2152,8 @@ mod tests {
         app.start_slot_plan(stamp, first, None, None, Capture::synthetic_slot)
             .unwrap();
         assert!(!app.recording.can_join_slot(tracks[0]));
-        assert!(app.plan_slot_join(tracks[3], 0).is_err());
+        // EngineSession.cpp:458-465 lets a slot of any audio track join, armed or not.
+        assert!(app.plan_slot_join(tracks[3], 0).is_ok());
 
         clock.step(&mut app);
         let second = app.plan_slot_join(tracks[1], 1).unwrap();

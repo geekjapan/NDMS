@@ -54,7 +54,10 @@ impl SessionTakePlan {
         let tracks = session.document().manifest()["tracks"].as_array()?;
         (0..tracks.len())
             .filter_map(|index| session.track_id(index))
-            .find(|track| empty_armed_slot(session, *track, scene).is_ok())
+            .find(|track| {
+                take_slot(session, *track, scene)
+                    .is_ok_and(|(index, _, held)| tracks[index]["armed"] == true && held.is_none())
+            })
     }
 
     /// A take of either kind that waits for the launch quantum, as a retake does.
@@ -113,7 +116,7 @@ impl SessionTakePlan {
         }
         let project = session.document().manifest();
         let tracks = &project["tracks"];
-        let (track_index, kind) = empty_armed_slot(session, track, scene)?;
+        let (track_index, kind) = empty_slot(session, track, scene)?;
         let tempo = session
             .playback_tempo()
             .map_err(|_| SessionError::InvalidEdit("invalid recording tempo"))?;
@@ -227,7 +230,7 @@ impl SessionTakePlan {
 }
 
 impl ProjectSession {
-    /// Lands a capture in its original empty, armed slot as one undoable edit.
+    /// Lands a capture in its original empty slot as one undoable edit.
     pub fn commit_session_take(
         &mut self,
         plan: &SessionTakePlan,
@@ -267,7 +270,7 @@ impl ProjectSession {
         if previous_landing.is_some_and(|stamp| stamp != self.stamp() || !self.can_undo()) {
             return Err(SessionError::InvalidEdit("Session take history changed"));
         }
-        let (track, kind) = empty_armed_slot(self, plan.track, plan.scene)?;
+        let (track, kind) = empty_slot(self, plan.track, plan.scene)?;
         if track != plan.track_index || kind != plan.kind || !length.is_finite() || length <= 0.0 {
             return Err(SessionError::InvalidEdit(
                 "recording target or length changed",
@@ -344,11 +347,27 @@ fn at_scene(rows: &Value, scene: usize) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
-fn empty_armed_slot(
+fn empty_slot(
     session: &ProjectSession,
     track: TrackId,
     scene: usize,
 ) -> Result<(usize, SessionTakeKind), SessionError> {
+    let (index, kind, held) = take_slot(session, track, scene)?;
+    if held.is_some() {
+        return Err(SessionError::InvalidEdit(
+            "the Session slot already holds a clip",
+        ));
+    }
+    Ok((index, kind))
+}
+
+/// The slot that a take records into and the clip that it holds. As in
+/// EngineSession.cpp:442-590, the track does not have to be armed.
+fn take_slot(
+    session: &ProjectSession,
+    track: TrackId,
+    scene: usize,
+) -> Result<(usize, SessionTakeKind, Option<&Value>), SessionError> {
     let project = session.document().manifest();
     let index = session
         .track_index(track)
@@ -363,15 +382,11 @@ fn empty_armed_slot(
             ));
         }
     };
-    if row["armed"] != true
-        || scene >= scene_count(project)
-        || !at_scene(&row["sessionSlots"], scene).is_null()
-    {
-        return Err(SessionError::InvalidEdit(
-            "choose an empty slot on an armed track",
-        ));
+    if scene >= scene_count(project) {
+        return Err(SessionError::InvalidEdit("session scene does not exist"));
     }
-    Ok((index, kind))
+    let held = at_scene(&row["sessionSlots"], scene);
+    Ok((index, kind, (!held.is_null()).then_some(held)))
 }
 
 #[cfg(test)]

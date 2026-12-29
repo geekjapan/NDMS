@@ -26,6 +26,7 @@ pub(super) struct Inputs {
     ports: BTreeMap<i32, (Subscription, Port)>,
     held: HeldTracks,
     retry_at: BTreeMap<i32, Instant>,
+    recorded: Vec<usize>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -65,7 +66,12 @@ impl Inputs {
             return None;
         };
         let mut desired = ready.map_or_else(BTreeMap::new, |session| {
-            bindings(session, settings.approved_midi_ports(), settings.midi_mpe)
+            bindings(
+                session,
+                &self.recorded,
+                settings.approved_midi_ports(),
+                settings.midi_mpe,
+            )
         });
         let mut error = None;
         let held = &mut self.held;
@@ -146,13 +152,16 @@ impl Inputs {
 
 fn bindings(
     session: &ProjectSession,
+    recorded: &[usize],
     enabled: impl Iterator<Item = i32>,
     preferences: MpeInputPreferences,
 ) -> BTreeMap<i32, Binding> {
     let tracks: Vec<_> = array(&session.document().manifest()["tracks"])
         .iter()
         .enumerate()
-        .filter(|(_, track)| track["type"] == 1 && track["armed"] == true)
+        .filter(|(index, track)| {
+            track["type"] == 1 && (track["armed"] == true || recorded.contains(index))
+        })
         .map(|(index, track)| (index, MidiInputRouting::from_track(track)))
         .collect();
     enabled
@@ -430,6 +439,8 @@ impl Desktop {
                         .as_ref()
                         .is_some_and(|output| output.is_available())
             });
+        self.playback.midi_input.recorded =
+            ready.map_or_else(Vec::new, |session| self.recording.slot_tracks(session));
         let control = self.playback.output.as_mut().map(|output| output.control());
         if let Some(error) = self
             .playback
@@ -488,12 +499,30 @@ mod tests {
     }
 
     #[test]
+    fn f2228_a_recorded_slot_binds_its_unarmed_track() {
+        // RenderSessionAndMonitor.cpp:39-53
+        let (session, _, _) = setup();
+        let bound = |recorded: &[usize]| {
+            bindings(&session, recorded, [-35].into_iter(), Default::default())
+                .remove(&-35)
+                .unwrap()
+                .tracks
+                .iter()
+                .map(|(track, _)| *track)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bound(&[]), [0, 1]);
+        assert_eq!(bound(&[2]), [0, 1, 2]);
+    }
+
+    #[test]
     fn performance_midi_at_rest_uses_selected_ports_armed_tracks_and_channel_masks() {
         let (session, mut control, mut audio) = setup();
         let graph = stamp(&session);
         let enabled = BTreeSet::from([-35, 71]);
         let mut config = bindings(
             &session,
+            &[],
             enabled.iter().copied(),
             MpeInputPreferences::default(),
         );
@@ -767,6 +796,7 @@ mod tests {
             );
             let mut config = bindings(
                 session,
+                &[],
                 settings.current.approved_midi_ports(),
                 MpeInputPreferences::default(),
             );
@@ -816,6 +846,7 @@ mod tests {
         assert!(
             bindings(
                 &session,
+                &[],
                 settings.current.approved_midi_ports(),
                 MpeInputPreferences::default()
             )
@@ -834,7 +865,12 @@ mod tests {
         for id in [-35, 71] {
             settings.set_performance_midi_input(id, true);
         }
-        let mut config = bindings(&session, settings.approved_midi_ports(), settings.midi_mpe);
+        let mut config = bindings(
+            &session,
+            &[],
+            settings.approved_midi_ports(),
+            settings.midi_mpe,
+        );
         let surface = Subscription::synthetic_for_test();
         let keyboard = Subscription::synthetic_for_test();
         let mut input = Inputs {
@@ -1093,7 +1129,7 @@ mod tests {
             let mut held = HeldTracks::default();
             let mut port = Port::new(
                 -35,
-                bindings(&session, configured.iter().copied(), preferences)
+                bindings(&session, &[], configured.iter().copied(), preferences)
                     .remove(&-35)
                     .unwrap(),
             );
@@ -1129,7 +1165,7 @@ mod tests {
             let config = MpeInputPreferences::default();
             Port::new(
                 -35,
-                bindings(session, enabled.iter().copied(), config)
+                bindings(session, &[], enabled.iter().copied(), config)
                     .remove(&-35)
                     .unwrap(),
             )
@@ -1172,8 +1208,12 @@ mod tests {
             let (session, mut control, mut audio) = setup();
             let (expected_session, mut expected_control, mut expected_audio) = setup();
             let make_port = |session: &ProjectSession| {
-                let mut config =
-                    bindings(session, [-35].into_iter(), MpeInputPreferences::default());
+                let mut config = bindings(
+                    session,
+                    &[],
+                    [-35].into_iter(),
+                    MpeInputPreferences::default(),
+                );
                 Port::new(-35, config.remove(&-35).unwrap())
             };
             let mut port = make_port(&session);

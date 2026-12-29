@@ -729,10 +729,12 @@ impl Capture {
         let mut virtual_masks = Vec::new();
         let mut armed_midi = false;
         for (index, track) in tracks.iter().enumerate() {
-            if performance
-                || track["armed"].as_bool() != Some(true)
-                || slot.is_some_and(|plan| plan.track_index != index)
-            {
+            // A slot records its own track, armed or not. EngineSession.cpp:442-590.
+            let records = match slot {
+                Some(plan) => plan.track_index == index,
+                None => track["armed"] == true,
+            };
+            if performance || !records {
                 continue;
             }
             match track["type"].as_i64().unwrap_or_default() {
@@ -794,7 +796,9 @@ impl Capture {
             && bus_tracks.is_empty()
             && midi_routes.is_empty()
         {
-            return Err(if armed_midi {
+            return Err(if armed_midi && slot.is_some() {
+                "The track's MIDI input matches no selected source and channel.".into()
+            } else if armed_midi {
                 "No armed MIDI track matches the selected MIDI source and channel.".into()
             } else if disabled_tracks != 0 {
                 "All armed audio inputs are switched off.".into()

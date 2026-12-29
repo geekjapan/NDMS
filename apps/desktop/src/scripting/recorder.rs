@@ -15,7 +15,7 @@ pub(super) fn prompt(
     match action {
         RecorderCommand::RecordSlot { track, scene } => (
             format!(
-                "Record into {} in scene {} using its armed input?",
+                "Record into {} in scene {} using its configured input?",
                 label(track),
                 scene + 1
             ),

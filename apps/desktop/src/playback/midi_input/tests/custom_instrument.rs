@@ -58,7 +58,7 @@ fn f2392_custom_instrument_plays_member_expression_and_releases_through_the_inpu
     };
     let mut port = Port::new(
         -35,
-        bindings(&session, [-35].into_iter(), settings)
+        bindings(&session, &[], [-35].into_iter(), settings)
             .remove(&-35)
             .unwrap(),
     );

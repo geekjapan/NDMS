@@ -412,3 +412,78 @@ fn manual_tempo_is_used_for_session_quantization_and_note_placement() {
         lane
     );
 }
+
+/// EngineSession.cpp:442-590 never reads whether the track is armed.
+#[test]
+fn f2228_an_unarmed_track_records_into_an_empty_slot() {
+    let base = project(1);
+    let mut manifest = base.document().manifest().clone();
+    manifest["tracks"][0]["armed"] = json!(false);
+    let mut session = ProjectSession::new(base.document().with_manifest(manifest.clone()).unwrap());
+    let original = session.document().manifest().clone();
+    // Record scene still asks for an armed track. EngineSessionScenes.cpp:330-340.
+    assert!(SessionTakePlan::first_armed_empty_track(&session, 0).is_none());
+    let (_directory, recording, plan) = record_midi(&session, |start| {
+        vec![
+            (start + 132, note(60, true)),
+            (start + 612, note(60, false)),
+        ]
+    });
+    let (stamp, follow) = recording.commit_session_slot(&mut session, &plan).unwrap();
+    assert!(follow.is_some());
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["notes"][0]["pitch"], 60);
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    assert!(!session.can_undo());
+}
+
+fn note(pitch: u8, down: bool) -> MidiEventKind {
+    let note_id = u64::from(pitch);
+    if down {
+        MidiEventKind::NoteOn {
+            note_id,
+            pitch,
+            velocity: ndms_midi::normalized_velocity(100),
+        }
+    } else {
+        MidiEventKind::NoteOff {
+            note_id,
+            pitch,
+            velocity: 0,
+        }
+    }
+}
+
+/// Record `events` at absolute frames, and stop at the plan's end or 9 beats after its start.
+fn record_midi(
+    session: &ProjectSession,
+    events: impl FnOnce(u64) -> Vec<(u64, MidiEventKind)>,
+) -> (
+    tempfile::TempDir,
+    ndms_recording::Recording,
+    SessionTakePlan,
+) {
+    let plan =
+        SessionTakePlan::new(session, session.track_id(0).unwrap(), 0, RATE, BEFORE).unwrap();
+    let mut config = configuration(&plan);
+    config.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(directory.path(), config).unwrap();
+    for (frame, kind) in events(plan.start_frame) {
+        let event = MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind,
+        };
+        assert_eq!(stream.midi.push(plan.stamp.generation, frame, &[event]), 1);
+    }
+    let stop = plan.stop_frame.unwrap_or(plan.start_frame + 9 * 24_000);
+    let recording = recorder.finish(stop).unwrap();
+    (directory, recording, plan)
+}

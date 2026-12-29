@@ -386,6 +386,13 @@ impl Playback {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_pressed_pitches(&mut self, track: usize) -> u128 {
+        let stamp = self.graph_target.expect("test graph");
+        let control = self.output.as_mut().expect("test output").control();
+        control.pressed_pitches(stamp, track)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_clock_position(&mut self) -> u64 {
         self.output.as_mut().unwrap().control().snapshot().position
     }

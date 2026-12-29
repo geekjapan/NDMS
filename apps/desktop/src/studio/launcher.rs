@@ -2180,14 +2180,14 @@ fn show_slot(
     let launch = runtime.launch.as_ref().ok();
     let another_recording = runtime.session_recording;
     let slot = track.slots.get(&scene);
-    if slot.is_none() && track.armed && track.kind.editable() {
-        let recording = launch.and_then(|launch| {
-            launch
-                .recording_slots
-                .iter()
-                .copied()
-                .find(|&(target, row, _)| target == track.id && row == scene)
-        });
+    let recording = launch.and_then(|launch| {
+        launch
+            .recording_slots
+            .iter()
+            .copied()
+            .find(|&(target, row, _)| target == track.id && row == scene)
+    });
+    if recording.is_some() || slot.is_none() && track.armed && track.kind.editable() {
         let (label, button_state) = match recording {
             Some((_, _, true)) => ("Cancel recording · Queued", LaunchState::Queued),
             Some(_) => ("Stop recording", LaunchState::Active),
@@ -2203,7 +2203,11 @@ fn show_slot(
             label.to_owned(),
             button_state,
             recording.is_some() || able,
-            "Record into this armed slot at the Session launch boundary.",
+            if track.armed {
+                "Record into this armed slot at the Session launch boundary."
+            } else {
+                "Stop recording into this Session slot."
+            },
             (
                 stamp,
                 ndms_session::LaunchTarget::Slot {
