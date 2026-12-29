@@ -7,8 +7,19 @@ use super::*;
 pub(in crate::devices_editor::plugins) struct Job {
     target: Target,
     request: HostRequest,
+    worker: Worker,
+}
+
+struct Worker {
     cancel: Arc<OpenCancellation>,
+    deadline: Instant,
     result: Receiver<Result<PreparedPluginParameters, String>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel.cancel_preparation();
+    }
 }
 
 impl crate::devices_editor::DeviceEditor {
@@ -18,23 +29,32 @@ impl crate::devices_editor::DeviceEditor {
         playback: &crate::playback::Playback,
         catalog: &mut [ApprovedPlugin],
     ) {
-        let track_approvals = playback.track_hosted_approvals(session);
-        for ((_, device, plugin), approved) in track_approvals {
+        let mut share = |device, plugin, approved: Option<&ApprovedBinary>| {
             if let Some(entry) = catalog.iter_mut().find(|entry| entry.id() == plugin)
-                && same_binary(approved.as_ref(), self.plugins.binaries.approved(plugin))
+                && same_binary(approved, self.plugins.binaries.approved(plugin))
             {
                 entry.share_parameters(device);
             }
+        };
+        for ((_, device, plugin), approved) in playback.track_hosted_approvals(session) {
+            share(device, plugin, approved.as_ref());
         }
         let rack_approvals = playback.rack_hosted_approvals(session);
-        for entry in catalog {
-            let binary = self.plugins.binaries.approved(entry.id());
-            for (&device, approved) in &rack_approvals {
-                if same_binary(approved.as_ref(), binary) {
-                    entry.share_parameters(device);
+        if !rack_approvals.is_empty() {
+            for (device, plugin) in session.activated_rack_plugins() {
+                if let Some(approved) = rack_approvals.get(&device) {
+                    share(device, plugin, approved.as_ref());
                 }
             }
         }
+    }
+
+    pub(crate) fn pending_mcp_parameters(&self) -> bool {
+        self.plugins.parameter_job.is_some()
+    }
+
+    pub(crate) fn cancel_mcp_parameters(&mut self) {
+        self.plugins.parameter_job = None;
     }
 
     pub(crate) fn start_mcp_parameters(&mut self, request: HostRequest, session: &ProjectSession) {
@@ -77,8 +97,11 @@ impl crate::devices_editor::DeviceEditor {
         self.plugins.parameter_job = Some(Job {
             target,
             request,
-            cancel,
-            result,
+            worker: Worker {
+                cancel,
+                deadline: Instant::now() + WORKER_TIMEOUT,
+                result,
+            },
         });
     }
 
@@ -92,12 +115,15 @@ impl crate::devices_editor::DeviceEditor {
             || job.request.expected_stamp() != stamp
             || !self.plugins.available_for_parameters(&job.target, session)
         {
-            job.cancel.cancel_preparation();
             job.request
                 .finish(Err(HostRequestError::Disconnected), stamp);
             return false;
         }
-        match job.result.try_recv() {
+        if Instant::now() >= job.worker.deadline {
+            job.request.finish(Err(HostRequestError::Failed), stamp);
+            return false;
+        }
+        match job.worker.result.try_recv() {
             Ok(result) => job.request.finish_plugin_parameters(session, result),
             Err(TryRecvError::Empty) => self.plugins.parameter_job = Some(job),
             Err(TryRecvError::Disconnected) => {

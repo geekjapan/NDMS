@@ -343,6 +343,7 @@ impl Desktop {
             self.mcp.scripts = Default::default();
         }
         self.device_editor.revoke_mcp_device_draft();
+        self.device_editor.cancel_mcp_parameters();
         self.revoke_mcp_recording();
         self.revoke_mcp_scene_capture();
         self.analysis.clear_mcp();
@@ -660,12 +661,24 @@ impl Desktop {
     }
 
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
-        if let Some(workspace) = self.workspace.as_ref() {
-            let busy = self.mcp.server.is_none() || self.mcp_plugin_busy(workspace.session.stamp());
+        if self.device_editor.pending_mcp_parameters()
+            && let Some(workspace) = self.workspace.as_ref()
+        {
+            // Sharing and processing consent can change in the UI after this frame's MCP tick.
+            let busy = self.mcp_plugin_busy(workspace.session.stamp());
+            if let Some(server) = &mut self.mcp.server {
+                self.mcp.host.plugins.sync(
+                    server,
+                    &self.device_editor,
+                    &workspace.session,
+                    &self.playback,
+                    &self.settings.current.plugin_visibility,
+                );
+            }
             if let Some(workspace) = &mut self.workspace
                 && self
                     .device_editor
-                    .poll_mcp_parameters(&mut workspace.session, busy)
+                    .poll_mcp_parameters(&mut workspace.session, busy || self.mcp.server.is_none())
             {
                 self.revision_changed(ctx);
             }

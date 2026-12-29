@@ -140,6 +140,23 @@ fn f2252_plugin_read_write_consent_history_and_reopen() {
     rejected(&set(&mut app, &ctx, &device, "0", 0.25));
     assert_eq!(session(&app).stamp(), before);
     app.mcp.host.plugins.permissions.edit_project = true;
+    let reply = call(
+        &mut app,
+        &ctx,
+        "set_device_params",
+        json!({"device":device,"raw":[{"index":0,"value":0.75}]}),
+        |app| {
+            if app.device_editor.pending_mcp_parameters() {
+                app.mcp.host.plugins.permissions.edit_project = false;
+            }
+            app.mcp_reviews(&ctx);
+        },
+    );
+    rejected(&reply);
+    assert!(!app.mcp.host.plugins.permissions.edit_project);
+    assert_eq!(session(&app).stamp(), before);
+    assert_eq!(value(&read(&mut app, &ctx, &device)), 0.5);
+    app.mcp.host.plugins.permissions.edit_project = true;
     assert_eq!(value(&set(&mut app, &ctx, &device, "0", 0.25)), 0.25);
     assert_eq!(value(&read(&mut app, &ctx, &device)), 0.25);
     app.dispatch(crate::Action::Undo, &ctx);
@@ -352,4 +369,35 @@ fn f2237_rack_child_state_macros_replace_and_revoke() {
         .unwrap();
     rejected(&read(&mut app, &ctx, &fx));
     assert_eq!(value(&read(&mut app, &ctx, &note)), 0.125);
+}
+
+#[test]
+#[ignore = "requires self-built Linux VST3 instrument, scanner and host"]
+fn f2252_failed_restore_preserves_the_opaque_payload_and_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&[1, 2, 3])
+        .unwrap();
+    let doc = doc
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":-1,"pluginId":NOTE,"state":reference}}]
+        }))
+        .unwrap();
+    let mut app = start(&ctx, temp.path(), "plugins", doc);
+    app.mcp.host.plugins.share_catalog = true;
+    app.mcp.host.plugins.parameters = true;
+    app.mcp.host.plugins.permissions.edit_project = true;
+    approve_note(&mut app, &ctx);
+    let device = json!({"track":session(&app).track_id(0).unwrap(),"chain":"instrument"});
+    let before = session(&app).stamp();
+    rejected(&read(&mut app, &ctx, &device));
+    rejected(&set(&mut app, &ctx, &device, "0", 0.75));
+    assert_eq!(session(&app).stamp(), before);
+    assert_eq!(
+        session(&app).document().manifest()["tracks"][0]["instrument"]["state"],
+        reference
+    );
+    assert!(!session(&app).can_undo());
 }

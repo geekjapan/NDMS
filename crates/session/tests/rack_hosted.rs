@@ -310,6 +310,10 @@ fn f2237_hosted_instrument_rack_state_is_bound_to_the_activated_child() {
         )
         .unwrap();
     let device = session.rack_hosted_id(rack, address).unwrap();
+    assert_eq!(
+        session.activated_rack_plugins().collect::<Vec<_>>(),
+        [(device, plugin)]
+    );
     let before = session.rack_state(rack).unwrap();
     let change = || {
         command(RackEdit::SetHostedEffectState {

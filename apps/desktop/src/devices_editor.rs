@@ -342,6 +342,13 @@ impl DeviceEditor {
         _catalog: &mut [ndms_mcp::ApprovedPlugin],
     ) {
     }
+
+    pub(crate) fn pending_mcp_parameters(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn cancel_mcp_parameters(&mut self) {}
+
     pub(crate) fn poll_mcp_parameters(
         &mut self,
         _session: &mut ProjectSession,
