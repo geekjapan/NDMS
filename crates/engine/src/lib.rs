@@ -298,7 +298,6 @@ pub struct Renderer {
     arrangement_running: bool,
     offline_pool: Option<Box<instrument::offline::OfflinePool>>,
     session_audio: Option<Vec<Vec<SessionClip>>>,
-    blocked_audio_session: bool,
     session_clock_conflict: bool,
     streams: Option<streaming::Streams>,
     streaming_observer: StreamingObserver,

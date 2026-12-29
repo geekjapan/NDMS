@@ -726,6 +726,65 @@ fn audio_session_repeats_local_pcm_and_stops_when_launched_from_stopped() {
 }
 
 #[test]
+fn audio_slots_keep_their_own_loop_while_the_song_loops() {
+    // RenderBlockLoop.cpp:541-553 wraps the transport only. RenderSessionAndMonitor.cpp:162-243
+    // advances every slot on its own localBeats.
+    let project = |song_loop: bool, slots: bool| {
+        variant(|manifest| {
+            manifest["transport"]["loopOn"] = json!(song_loop);
+            manifest["transport"]["loopStart"] = json!(100.0 / 24_000.0);
+            manifest["transport"]["loopEnd"] = json!(600.0 / 24_000.0);
+            manifest["session"]["launchQuant"] = json!(0);
+            let track = &mut manifest["tracks"][0];
+            let clip = track["audioClips"][0].clone();
+            if slots {
+                track["sessionSlots"] =
+                    json!([{"scene":0, "loop":true, "lengthBeats":0.03125, "audio":clip}]);
+            } else {
+                track["armed"] = json!(true);
+            }
+        })
+    };
+    let play = |song_loop, block| {
+        let mut renderer = Renderer::prepare(&project(song_loop, true), RATE).unwrap();
+        assert_eq!(renderer.queue_slot_immediate(0, 0), Ok(0));
+        let mut output = vec![[0.0; 2]; 3_000];
+        for block in output.chunks_mut(block) {
+            renderer.process(block);
+        }
+        assert_eq!(renderer.active_slot(0), Some(0));
+        (output, renderer.position())
+    };
+    let (straight, end) = play(false, 127);
+    assert_eq!(end, 3_000);
+    assert!(peaks(&straight[2_250..])[0] == 257);
+    for block in [64, 127, 1_000] {
+        let (looped, end) = play(true, block);
+        assert_eq!(end, 500, "block {block}");
+        assert_pcm(&looped, &straight);
+    }
+
+    // A rolling seek moves the song under the slot in the same way.
+    let mut renderer = Renderer::prepare(&project(false, true), RATE).unwrap();
+    assert_eq!(renderer.queue_slot_immediate(0, 0), Ok(0));
+    let mut sought = vec![[0.0; 2]; 3_000];
+    for (block, frame) in sought.chunks_mut(1_000).zip([5, 40, 9_000]) {
+        renderer.process(block);
+        renderer.seek_while_playing(frame, |_| panic!("the slot stopped on seek"));
+    }
+    assert_pcm(&sought, &straight);
+
+    // An armed input offers the same clock, so its first take starts inside a song loop too.
+    let mut armed = Renderer::prepare(&project(true, false), RATE).unwrap();
+    assert!(armed.session_available());
+    let mut arrangement = vec![[0.0; 2]; 1_100];
+    armed.process(&mut arrangement);
+    let golden = golden();
+    assert_pcm(&arrangement[..600], &golden[..600]);
+    assert_pcm(&arrangement[600..], &golden[100..600]);
+}
+
+#[test]
 fn meters_observe_post_fader_main_and_tracks_with_independent_cue() {
     use ndms_engine::NodeId;
 

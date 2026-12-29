@@ -459,7 +459,7 @@ pub(super) fn renderer(
             && track["type"].as_u64().unwrap_or(0) == 0
             && track["recordInput"].as_i64().unwrap_or(0) == 0
     });
-    let allow_audio_session = (has_audio_slots || armed_input) && loop_window.is_none();
+    let allow_audio_session = has_audio_slots || armed_input;
     let scene_tempo = !tempo.has_tempo_lane()
         && list(&manifest["session"], "scenes")?
             .iter()
@@ -704,7 +704,6 @@ pub(super) fn renderer(
         arrangement_running: true,
         offline_pool: None,
         session_audio,
-        blocked_audio_session: has_audio_slots && !allow_audio_session,
         session_clock_conflict,
         streams,
         streaming_observer,
