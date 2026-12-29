@@ -25,6 +25,7 @@ pub(crate) struct SessionLayout {
 }
 
 pub(crate) struct ModularCards<'a> {
+    pub(crate) headers: Option<crate::arrangement::ModularHeaders<'a>>,
     pub(crate) shortcuts: Option<&'a crate::settings::Preferences>,
     pub(crate) editor: &'a mut crate::devices_editor::DeviceEditor,
     pub(crate) editable: bool,

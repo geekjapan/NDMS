@@ -399,9 +399,7 @@ fn f0317_headers_follow_side_and_open_group_chain_in_docked_track_view_only() {
             .unwrap()
             .nodes
             .iter()
-            .any(|(_, n)| {
-                n.label() == Some("Target") && n.role() == egui::accesskit::Role::ListBoxOption
-            })
+            .any(|(_, n)| n.label() == Some("Target") && n.role() == egui::accesskit::Role::Button)
     };
     assert!(has_target(&ui.root));
     ui.click(ROOT, "Routing graph");
@@ -410,9 +408,66 @@ fn f0317_headers_follow_side_and_open_group_chain_in_docked_track_view_only() {
     ui.click(ROOT, "Open Modular window");
     let id = *ui.children.borrow().output.keys().next().unwrap();
     assert!(!ui.inspect(id, has_target));
-    ui.click(id, "Dock Modular");
+    ui.control(id, "Dock Modular", AccessAction::Click, None);
     ui.idle(ROOT);
     assert!(has_target(&ui.root));
+}
+
+#[test]
+fn f0317_header_mute_stays_on_the_clicked_track_across_undo_and_redo() {
+    let mut ui = track_diagram();
+    let track = ui.app.workspace.as_ref().unwrap().selected_track().unwrap();
+    ui.app.edit(&ui.ctx, |session| {
+        session.add_modulator(session.stamp(), track, 0)?;
+        Ok(session.stamp())
+    });
+    ui.idle(ROOT);
+    let row = center(&ui.root, "Target");
+    let target = ui
+        .root
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.label() == Some("M")
+                && n.bounds().is_some_and(|b| {
+                    (b.y0 - row.y as f64).abs() < 36.
+                        && b.x0 > row.x as f64
+                        && b.x0 < (row.x + 156.) as f64
+                })
+        })
+        .unwrap()
+        .0;
+    let mutes = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .song
+            .tracks
+            .iter()
+            .map(|t| t.mute)
+            .collect::<Vec<_>>()
+    };
+    ui.frame(raw(
+        ROOT,
+        true,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Click,
+            target,
+            data: None,
+        })],
+    ));
+    ui.idle(ROOT);
+    assert_eq!(mutes(&ui), [false, false, true]);
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
+    assert_eq!(mutes(&ui), [false, false, true]);
+    assert!(ui.app.workspace.as_ref().unwrap().session.can_redo());
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(mutes(&ui), [false, false, true]);
 }
 
 #[test]

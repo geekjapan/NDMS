@@ -392,6 +392,7 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
             None,
             Language::English,
             ModularCards {
+                headers: None,
                 shortcuts: None,
                 activity: None,
                 editor: &mut Default::default(),
@@ -409,6 +410,7 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
             None,
             Language::English,
             ModularCards {
+                headers: None,
                 shortcuts: None,
                 activity: None,
                 editor: &mut Default::default(),
@@ -431,6 +433,7 @@ fn cue_edit_is_a_stamped_command_and_not_repeated_on_redraw() {
             None,
             Language::English,
             ModularCards {
+                headers: None,
                 shortcuts: None,
                 activity: None,
                 editor: &mut Default::default(),
@@ -531,6 +534,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
             None,
             Language::English,
             ModularCards {
+                headers: None,
                 shortcuts: None,
                 activity: None,
                 editor: &mut Default::default(),
@@ -568,6 +572,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                     None,
                     Language::English,
                     ModularCards {
+                        headers: None,
                         shortcuts: None,
                         activity: None,
                         editor: &mut Default::default(),
@@ -590,6 +595,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                 None,
                 Language::English,
                 ModularCards {
+                    headers: None,
                     shortcuts: None,
                     activity: None,
                     editor: &mut Default::default(),
@@ -620,6 +626,7 @@ fn timing_sixty_four_tracks_eight_scenes_observes_real_changes() {
                 None,
                 Language::English,
                 ModularCards {
+                    headers: None,
                     shortcuts: None,
                     activity: None,
                     editor: &mut Default::default(),

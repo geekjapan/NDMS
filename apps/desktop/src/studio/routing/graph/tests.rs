@@ -162,6 +162,7 @@ fn frame(
                     None,
                     Language::English,
                     crate::studio::ModularCards {
+                        headers: None,
                         shortcuts: None,
                         activity: None,
                         editor: &mut Default::default(),

@@ -1048,6 +1048,9 @@ impl Desktop {
                             &mixer::CueOutput::read(&self.playback),
                         )
                     } else {
+                        workspace.arrangement.track_headers =
+                            self.settings.preview().dock_placement.track_headers;
+                        workspace.arrangement.freeze_availability = freeze_availability;
                         self.studio.show_modular(
                             ui,
                             &workspace.session,
@@ -1055,6 +1058,19 @@ impl Desktop {
                             self.playback.cue_output().as_deref(),
                             language,
                             crate::studio::ModularCards {
+                                headers: Some(crate::arrangement::ModularHeaders {
+                                    arrangement: &mut workspace.arrangement,
+                                    song: &workspace.song,
+                                    menu: track_menu,
+                                    show_cue: mixer::CueOutput::read(&self.playback)
+                                        .show_track_keys(crate::song::array(
+                                            &workspace.session.document().manifest()["tracks"],
+                                        )),
+                                    processing: self
+                                        .browser
+                                        .arrangement_audio_imports(&workspace.session)
+                                        .processing_tracks,
+                                }),
                                 shortcuts: modular_shortcuts.then_some(&self.settings.current),
                                 activity: self.playback.routing_activity(&workspace.session),
                                 editor: &mut self.device_editor,

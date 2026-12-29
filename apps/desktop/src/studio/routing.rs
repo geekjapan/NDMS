@@ -99,13 +99,20 @@ pub(super) fn show(
 
         match editor.view {
             View::Track => {
+                let header = cards
+                    .headers
+                    .as_mut()
+                    .filter(|_| !editor.detached)
+                    .and_then(|headers| {
+                        headers.show(ui, session, cards.activity.map_or(&[], |a| a.peaks), input)
+                    });
                 if let Some(strip) = selected {
                     ui.push_id(("track-diagram", strip.id), |ui| {
                         editor.show(
                             ui,
                             session,
                             &strips,
-                            (selected_track, language),
+                            (selected_track, language, header),
                             &mut cards,
                             input,
                         );
@@ -118,7 +125,7 @@ pub(super) fn show(
                 ui,
                 session,
                 &strips,
-                (selected_track, language),
+                (selected_track, language, None),
                 &mut cards,
                 input,
             ),
@@ -205,7 +212,7 @@ pub(super) fn show(
             position: editor.palette_position(None, session.stamp(), selected_track),
         });
     }
-    input.window_actions = keys.actions;
+    input.window_actions.extend(keys.actions);
     input
 }
 

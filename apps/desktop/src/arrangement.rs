@@ -39,6 +39,8 @@ use copy_drag::{ClipPress, PendingCopy, Placement};
 mod loop_brace;
 mod loop_outline;
 mod meter_track;
+mod modular;
+pub(crate) use modular::ModularHeaders;
 mod sections;
 pub(crate) use sections::ArrangementCommand;
 mod sizing;

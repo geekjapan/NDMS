@@ -177,7 +177,7 @@ impl Editor {
         ui: &mut Ui,
         session: &ProjectSession,
         strips: &[Strip<'_>],
-        (selected, language): (Option<TrackId>, Language),
+        (selected, language, header_target): (Option<TrackId>, Language, Option<(TrackId, Rect)>),
         cards: &mut crate::studio::ModularCards<'_>,
         input: &mut StudioInput,
     ) {
@@ -1016,6 +1016,26 @@ impl Editor {
                             );
                         }
                         if !cancelled
+                            && let Some((id, rect)) = header_target
+                            && let (NodeId::Modulator(Some(source), _), Jack::Cv) = from
+                            && id != source
+                            && let Some(strip) = strips.iter().find(|s| s.id == id)
+                        {
+                            let overlay =
+                                ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(rect);
+                            if let Some(start) = anchor(from, true) {
+                                cable(&overlay, start, pointer, Stroke::new(2., Jack::Cv.color()));
+                            }
+                            overlay.rect_stroke(
+                                rect,
+                                2.,
+                                Stroke::new(2., Jack::Cv.color()),
+                                egui::StrokeKind::Inside,
+                            );
+                            if released {
+                                self.cv.drop_track(graph, from, strip);
+                            }
+                        } else if !cancelled
                             && (released || cv_control.is_some())
                             && ui.clip_rect().contains(pointer)
                             && let Some(to) = nodes.iter().rev().find_map(|(node, _)| {
