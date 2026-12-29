@@ -7,6 +7,7 @@ use ndms_session::{Stamp, TrackId};
 
 use super::{BrowserTarget, results};
 use crate::palette::MODULAR_NODES;
+use crate::settings::Translation;
 use crate::theme::{secondary, strong};
 use crate::workspace_ui::project_focus;
 
@@ -57,6 +58,7 @@ impl Browser {
         type_tags: bool,
         menu: impl FnOnce(&mut Ui),
     ) {
+        let tr = &Translation::of(ui.ctx());
         let session = target.session;
         let track = target.selected_track.filter(|track| {
             !target.master_selected
@@ -66,7 +68,7 @@ impl Browser {
                 })
         });
 
-        ui.label(strong("Modular nodes", 14.0));
+        ui.label(strong(tr.text("Modular nodes"), 14.0));
         let (count, search) = results::search(
             ui,
             TextEdit::singleline(query).id_salt("node-search"),
@@ -83,22 +85,23 @@ impl Browser {
                     "Envelope Follower" => "sidechain pump volume",
                     _ => "",
                 };
+                let category = [category, tr.text(category)].join(" ");
                 let searchable = format!("{name} {category} {aliases} {extra}").to_lowercase();
                 words.iter().all(|word| searchable.contains(word))
             })
             .collect();
         results::count(ui, count, nodes.len(), "Matching nodes");
-        results::status(ui, nodes.len(), "node", "nodes", "");
+        results::status(ui, nodes.len(), ("{0} nodes", "{0} node"), None);
         if nodes.is_empty() {
             results::empty(ui, results::height(ui), results::NO_MATCHES);
             return;
         }
         if track.is_none() {
-            ui.label(secondary("Select an editable track to add nodes."));
+            ui.label(secondary(tr.text("Select an editable track to add nodes.")));
         } else {
-            ui.label(secondary(
+            ui.label(secondary(tr.text(
                 "Drag to the track diagram, double-click or press Enter to add a node.",
-            ));
+            )));
         }
         let mut list = egui::ScrollArea::vertical().id_salt("modular-nodes");
         if search.changed() {
@@ -107,8 +110,9 @@ impl Browser {
         list.show(ui, |ui| {
             for (kind, ((name, _), (category, description))) in nodes {
                 let kind = kind as u8;
+                let description = tr.text(description);
                 let caption = if type_tags {
-                    format!("{name} · {category}")
+                    format!("{name} · {}", tr.text(category))
                 } else {
                     name.to_owned()
                 };

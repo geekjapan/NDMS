@@ -15,6 +15,8 @@ mod category_tests;
 mod device_preview_tests;
 #[path = "factory_preset_tests.rs"]
 mod factory_preset_tests;
+#[path = "language_tests.rs"]
+mod language_tests;
 #[path = "row_tests.rs"]
 mod row_tests;
 #[cfg(target_os = "linux")]

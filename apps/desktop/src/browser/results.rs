@@ -6,15 +6,23 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Rect, Ui, vec2};
 
-use crate::theme;
+use crate::{settings::Translation, theme};
 
 pub(super) const NO_MATCHES: (&str, &str) =
     ("No matches", "Try a different search or clear the filters.");
 
 pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
+    let tr = Translation::of(ui.ctx());
+    let kind = tr.text(kind);
     ui.add(egui::Label::new(theme::secondary(format!("{name} · {kind}"))).truncate())
         .on_hover_text(name);
     ui.separator();
+}
+
+/// The menu entry that shows a file or folder in the file manager of this system.
+pub(super) fn show_in(tr: &Translation) -> String {
+    let manager = tr.text(crate::file_reveal::manager_name());
+    tr.format("Show in {0}", &[manager])
 }
 
 /// The type at the right edge of a row, shortened to `width`. A row's name takes its room
@@ -47,6 +55,8 @@ pub(super) fn search(
 }
 
 fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egui::Response) {
+    let tr = Translation::of(ui.ctx());
+    let hint = tr.text(hint);
     let width = ui.available_width() - MENU_WIDTH;
     let stroke = ui.visuals().widgets.inactive.bg_stroke;
     let mut field = egui::Frame::new()
@@ -81,6 +91,8 @@ fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egu
 }
 
 pub(super) fn count(ui: &mut Ui, rect: Rect, count: usize, description: &str) {
+    let tr = Translation::of(ui.ctx());
+    let description = tr.text(description);
     let response = ui
         .new_child(
             egui::UiBuilder::new()
@@ -102,9 +114,14 @@ pub(super) fn reserve_status(ui: &mut Ui) -> Ui {
     ui.new_child(egui::UiBuilder::new().max_rect(rect))
 }
 
-pub(super) fn status(ui: &mut Ui, count: usize, unit: &str, plural: &str, prefix: &str) {
-    let unit = if count == 1 { unit } else { plural };
-    ui.label(theme::secondary(format!("{prefix}{count} {unit}")));
+/// How many rows a tab lists, such as `("{0} samples", "{0} sample")`, after what it is doing.
+pub(super) fn status(ui: &mut Ui, count: usize, (many, one): (&str, &str), busy: Option<&str>) {
+    let tr = Translation::of(ui.ctx());
+    let count = tr.count(many, one, count);
+    ui.label(theme::secondary(match busy {
+        Some(busy) => format!("{}  {count}", tr.text(busy)),
+        None => count,
+    }));
 }
 
 pub(super) fn height(ui: &Ui) -> f32 {
@@ -123,6 +140,8 @@ pub(super) fn controls(ui: &mut Ui, id: &str, show: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn empty(ui: &mut Ui, height: f32, (label, hint): (&str, &str)) {
+    let tr = Translation::of(ui.ctx());
+    let (label, hint) = (tr.text(label), tr.text(hint));
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), height),
         egui::Layout::centered_and_justified(egui::Direction::TopDown).with_cross_justify(false),

@@ -565,6 +565,8 @@ fn f2138_language_page_renders_valid_patterns_after_reload_without_replacing_arg
             "preferences.language.loaded_file": "{{{2}}} ignorée · {1} pour {0} · {1}",
             "ndms.unused_entries": {"one": "Ignorée", "other": "{0} ignorées"},
             "common.file": "Fichier {{test}}",
+            "common.stop": "Arrêt",
+            "common.track": "Piste",
             "common.close": "Fermer {2}"
         }
     });

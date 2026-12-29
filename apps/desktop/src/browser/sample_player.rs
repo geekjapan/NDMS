@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::sample_index::{Signature, signature};
 use super::{audition, is_midi, kit_samples};
-use crate::{playback::Playback, theme};
+use crate::{playback::Playback, settings::Translation, theme};
 
 const PREVIEW_HEAD_FRAMES: usize = 256 * 1024;
 
@@ -87,11 +87,12 @@ impl Preferences {
         voice: Option<&SamplePreview>,
         spectrum: Option<&mut bool>,
     ) -> bool {
+        let tr = &Translation::of(ui.ctx());
         use crate::workspace_ui::project_focus;
         let mut changed = false;
         let repeat = ui
-            .selectable_label(self.repeat, "Loop")
-            .on_hover_text("Repeat preview");
+            .selectable_label(self.repeat, tr.text("Loop"))
+            .on_hover_text(tr.text("Repeat preview"));
         if project_focus(ui, repeat).clicked() {
             self.repeat = !self.repeat;
             if let Some(voice) = voice {
@@ -101,8 +102,12 @@ impl Preferences {
         }
         if let Some(spectrum) = spectrum {
             let view = ui
-                .add(theme::quiet_button(if *spectrum { "SPEC" } else { "WAVE" }))
-                .on_hover_text("Switch preview waveform and spectrum");
+                .add(theme::quiet_button(if *spectrum {
+                    tr.text("SPEC")
+                } else {
+                    tr.text("WAVE")
+                }))
+                .on_hover_text(tr.text("Switch preview waveform and spectrum"));
             if project_focus(ui, view).clicked() {
                 *spectrum = !*spectrum;
                 changed = true;
@@ -112,14 +117,15 @@ impl Preferences {
     }
 
     fn volume_slider(&mut self, ui: &mut Ui, voice: Option<&SamplePreview>, width: f32) -> bool {
+        let tr = &Translation::of(ui.ctx());
         let mut volume = self.volume();
         ui.spacing_mut().slider_width = width;
         let slider = ui.add(
             egui::Slider::new(&mut volume, 0.0..=1.0)
-                .text("Volume")
+                .text(tr.text("Volume"))
                 .show_value(false),
         );
-        let changed = slider.on_hover_text(volume_hint(volume)).changed();
+        let changed = slider.on_hover_text(volume_hint(tr, volume)).changed();
         if changed {
             self.volume = volume;
             if let Some(voice) = voice {
@@ -130,16 +136,22 @@ impl Preferences {
     }
 }
 
-fn volume_hint(volume: f32) -> String {
-    format!("Preview volume · {:.1} dB", 40. * volume.log10())
+fn volume_hint(tr: &Translation, volume: f32) -> String {
+    let decibels = format!("{:.1}", 40. * volume.log10());
+    tr.format("Preview volume · {0} dB", &[&decibels])
 }
 
 fn volume_button(ui: &mut Ui, volume: f32) -> egui::Response {
+    let tr = &Translation::of(ui.ctx());
     let button = ui
         .add_sized([24., 24.], egui::Button::new(""))
-        .on_hover_text(volume_hint(volume));
+        .on_hover_text(volume_hint(tr, volume));
     button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), "Preview volume")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            button.enabled(),
+            tr.text("Preview volume"),
+        )
     });
     let center = button.rect.center();
     let color = ui.style().interact(&button).text_color();
@@ -177,10 +189,11 @@ fn volume_button(ui: &mut Ui, volume: f32) -> egui::Response {
 }
 
 pub(super) fn auto_button(ui: &mut Ui, auto: &mut bool, hint: &str) -> bool {
+    let tr = &Translation::of(ui.ctx());
     let caption = if ui.available_size_before_wrap().x < 270. {
         "●"
     } else {
-        "Auto"
+        tr.text("Auto")
     };
     let button = ui.selectable_label(*auto, caption).on_hover_text(hint);
     button.widget_info(|| {
@@ -188,7 +201,7 @@ pub(super) fn auto_button(ui: &mut Ui, auto: &mut bool, hint: &str) -> bool {
             egui::WidgetType::SelectableLabel,
             button.enabled(),
             *auto,
-            "Auto preview",
+            tr.text("Auto preview"),
         )
     });
     if crate::workspace_ui::project_focus(ui, button).clicked() {
@@ -566,6 +579,7 @@ impl Player {
         preferences: &mut Preferences,
         spectrum: Option<&mut bool>,
     ) -> bool {
+        let tr = &Translation::of(ui.ctx());
         if let (Some(spectrum), Some(sample)) = (spectrum.as_deref(), &self.sample)
             && let Some(fraction) =
                 waveform(ui, sample, self.position(), *spectrum, self.voice.as_ref())
@@ -576,7 +590,11 @@ impl Player {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             ui.spacing_mut().button_padding.x = 4.;
-            let label = if self.playing() { "Stop" } else { "Play" };
+            let label = if self.playing() {
+                tr.text("Stop")
+            } else {
+                tr.text("Play")
+            };
             if ui.add(theme::quiet_button(label)).clicked() {
                 self.toggle();
             }
@@ -589,12 +607,16 @@ impl Player {
                         format_clock(sample.waveform.frame_count * 100 / u64::from(sample.rate))
                     ),
                     Some(_) => now,
-                    None if self.error.is_none() => "Loading…".into(),
+                    None if self.error.is_none() => tr.text("Loading…").to_owned(),
                     None => "—".into(),
                 };
                 ui.label(theme::secondary(time));
             }
-            dirty |= auto_button(ui, &mut preferences.auto, "Play when selecting a sample");
+            dirty |= auto_button(
+                ui,
+                &mut preferences.auto,
+                tr.text("Play when selecting a sample"),
+            );
             dirty |= preferences.controls(ui, self.voice.as_ref(), spectrum);
         });
         if let Some(sample) = &self.sample {
@@ -630,6 +652,7 @@ pub(super) fn waveform(
     spectrum: bool,
     voice: Option<&SamplePreview>,
 ) -> Option<f64> {
+    let tr = &Translation::of(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, theme::WELL);
@@ -721,9 +744,9 @@ pub(super) fn waveform(
             egui::WidgetType::Button,
             true,
             if spectrum {
-                "Preview spectrum"
+                tr.text("Preview spectrum")
             } else {
-                "Sample waveform"
+                tr.text("Sample waveform")
             },
         )
     });

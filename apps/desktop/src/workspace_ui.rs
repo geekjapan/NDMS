@@ -229,7 +229,9 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
         crate::settings::editor_keys::install(ctx, &self.settings.current);
-        documentation::set_language(ctx, &self.settings.preview().translation());
+        let translation = self.settings.preview().translation();
+        documentation::set_language(ctx, &translation);
+        translation.remember(ctx);
         let anchor = self.assistant.manual_anchor();
         if !self.assistant_visible()
             || anchor.is_some()

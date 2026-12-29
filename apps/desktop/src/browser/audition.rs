@@ -20,7 +20,7 @@ use ndms_session::{
 use serde_json::json;
 
 use super::sample_player::{self, Sample};
-use crate::{playback::Playback, theme, workspace_ui::project_focus};
+use crate::{playback::Playback, settings::Translation, theme, workspace_ui::project_focus};
 
 mod demo;
 mod input;
@@ -70,13 +70,14 @@ impl Plan {
     }
 
     pub(super) fn show_info(&self, ui: &mut Ui, audition: Option<&Audition>) {
+        let tr = &Translation::of(ui.ctx());
         let title = self.preview.title();
         ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
             .on_hover_text(title);
         let mut detail = match &self.preview.subject {
-            Subject::Notes(_, input, _) => input.label().to_owned(),
+            Subject::Notes(_, input, _) => tr.text(input.label()).to_owned(),
             Subject::Kit { id, .. } => {
-                let groove = Input::Groove.label();
+                let groove = tr.text(Input::Groove.label());
                 match kit_by_id(id) {
                     Some(kit) if kit.name != self.preview.name => {
                         format!("{groove} · {}", kit.name)
@@ -87,7 +88,7 @@ impl Plan {
             Subject::Effect(_) => self
                 .sample
                 .as_ref()
-                .map_or_else(|| self.demo.label().to_owned(), SampleInput::name),
+                .map_or_else(|| tr.text(self.demo.label()).to_owned(), SampleInput::name),
         };
         if let Some(State::Ready(pcm) | State::Playing(pcm, _)) = audition.map(|task| &task.state) {
             let hundredths = pcm.samples.len() as u64 * 100 / u64::from(pcm.rate);
@@ -222,15 +223,18 @@ impl DevicePreview {
     }
 
     pub(super) fn button(ui: &mut Ui, name: &str, enabled: bool) -> bool {
-        let label = format!("Preview {name}");
+        let tr = &Translation::of(ui.ctx());
+        let label = tr.format("Preview {0}", &[name]);
         let response = ui
             .add_enabled(
                 enabled,
-                egui::Button::new(theme::secondary("Play"))
+                egui::Button::new(theme::secondary(tr.text("Play")))
                     .min_size(egui::vec2(Self::BUTTON_WIDTH, 20.0)),
             )
             .on_hover_text(&label)
-            .on_disabled_hover_text("Preview is unavailable during the current operation.");
+            .on_disabled_hover_text(
+                tr.text("Preview is unavailable during the current operation."),
+            );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.as_str())
         });

@@ -27,6 +27,7 @@ use super::{
     results,
 };
 use crate::custom_devices::SOURCE_LIMIT;
+use crate::settings::Translation;
 use crate::theme;
 use crate::workspace_ui::project_focus;
 
@@ -793,6 +794,7 @@ impl PresetState {
         preview_rows: &mut super::audition::rows::Rows,
         menu: impl FnOnce(&mut Ui),
     ) {
+        let tr = &Translation::of(ui.ctx());
         let session = browser.session;
         let track = browser.selected_track;
         let (count_rect, search) = results::search(
@@ -813,12 +815,12 @@ impl PresetState {
             .find(|device| Some(device.id) == self.target);
         results::controls(ui, "preset-capture-controls", |ui| {
             if available.is_empty() {
-                ui.label(theme::secondary(
+                ui.label(theme::secondary(tr.text(
                     "Select a track with a built-in effect, instrument or rack.",
-                ));
+                )));
             } else {
                 egui::ComboBox::from_id_salt("preset-target")
-                    .selected_text(target.map_or("Select device", |device| device.name))
+                    .selected_text(target.map_or(tr.text("Select device"), |device| device.name))
                     .width((ui.available_width() - 8.0).max(0.0))
                     .show_ui(ui, |ui| {
                         for (index, device) in available.iter().enumerate() {
@@ -826,7 +828,9 @@ impl PresetState {
                                 "{}  {} · {}",
                                 index + 1,
                                 device.name,
-                                device.rack_label().unwrap_or_else(|| device.family.label())
+                                device
+                                    .rack_label()
+                                    .unwrap_or_else(|| tr.text(device.family.label()))
                             );
                             ui.selectable_value(&mut self.target, Some(device.id), label);
                         }
@@ -839,7 +843,7 @@ impl PresetState {
                 crate::theme::text_edit(
                     ui,
                     egui::TextEdit::singleline(&mut self.name)
-                        .hint_text("Preset name")
+                        .hint_text(tr.text("Preset name"))
                         .char_limit(80)
                         .desired_width(110.0),
                 );
@@ -847,7 +851,7 @@ impl PresetState {
                 if ui
                     .add_enabled(
                         target.is_some() && !name.is_empty(),
-                        theme::quiet_button("Save preset"),
+                        theme::quiet_button(tr.text("Save preset")),
                     )
                     .clicked()
                     && let (Some(track), Some(device)) = (track, target)
@@ -859,7 +863,10 @@ impl PresetState {
                         name: name.to_owned(),
                     });
                 }
-                let trash = ui.add_enabled(storage_available, theme::quiet_button("Preset Trash"));
+                let trash = ui.add_enabled(
+                    storage_available,
+                    theme::quiet_button(tr.text("Preset Trash")),
+                );
                 if project_focus(ui, trash).clicked() {
                     self.dialog = Some(PresetDialog::Trash);
                 }
@@ -875,9 +882,15 @@ impl PresetState {
             let category = preset.category();
             let device = preset.device_label();
             if query.is_empty()
-                || [category, &device, &preset.name, preset.label()]
-                    .iter()
-                    .any(|label| normalize(label).contains(query))
+                || [
+                    category,
+                    tr.text(category),
+                    &device,
+                    &preset.name,
+                    preset.label(),
+                ]
+                .iter()
+                .any(|label| normalize(label).contains(query))
             {
                 tree.entry(category)
                     .or_default()
@@ -952,7 +965,10 @@ impl PresetState {
                 let row = project_focus(ui, row);
                 row.context_menu(|ui| {
                     if ui
-                        .add_enabled(storage_available, egui::Button::new(reveal_label(false)))
+                        .add_enabled(
+                            storage_available,
+                            egui::Button::new(reveal_label(tr, false)),
+                        )
                         .clicked()
                     {
                         self.storage_action =
@@ -960,7 +976,10 @@ impl PresetState {
                         ui.close();
                     }
                     if ui
-                        .add_enabled(storage_available, egui::Button::new("Delete preset…"))
+                        .add_enabled(
+                            storage_available,
+                            egui::Button::new(tr.text("Delete preset…")),
+                        )
                         .clicked()
                     {
                         self.confirm_trash(preset);
@@ -986,22 +1005,24 @@ impl PresetState {
                         apply = ui
                             .add_enabled(
                                 source.is_some() && destination.is_some(),
-                                theme::primary_button("Apply preset"),
+                                theme::primary_button(tr.text("Apply preset")),
                             )
                             .clicked();
-                        let remove =
-                            ui.add_enabled(storage_available, theme::quiet_button("Remove preset"));
+                        let remove = ui.add_enabled(
+                            storage_available,
+                            theme::quiet_button(tr.text("Remove preset")),
+                        );
                         if project_focus(ui, remove).clicked() {
                             self.confirm_trash(preset);
                         }
                     });
                     if source.is_none() {
-                        ui.label(theme::secondary(
+                        ui.label(theme::secondary(tr.text(
                             "This preset needs a matching approved plug-in in the browser.",
-                        ));
+                        )));
                     } else if destination.is_none() && !browser.blocked {
                         ui.label(theme::secondary(
-                            "Select an unfrozen track for this effect.",
+                            tr.text("Select an unfrozen track for this effect."),
                         ));
                     }
                     preview_rows.record(
@@ -1028,8 +1049,11 @@ impl PresetState {
                 let commands = target.and_then(|device| device.commands(preset));
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(commands.is_some(), theme::primary_button("Apply preset"))
-                        .on_disabled_hover_text("Select a matching device")
+                        .add_enabled(
+                            commands.is_some(),
+                            theme::primary_button(tr.text("Apply preset")),
+                        )
+                        .on_disabled_hover_text(tr.text("Select a matching device"))
                         .clicked()
                         && let (Some(commands), Some(device)) = (commands, target)
                     {
@@ -1058,10 +1082,13 @@ impl PresetState {
                         {
                             self.dialog = Some(PresetDialog::ReplaceRack {
                                 name: preset.name.clone(),
-                                destination: format!(
-                                    "Track {} · {rack_type} at position {}",
-                                    track_index + 1,
-                                    device.index + 1,
+                                destination: tr.format(
+                                    "Track {0} · {1} at position {2}",
+                                    &[
+                                        &(track_index + 1).to_string(),
+                                        rack_type,
+                                        &(device.index + 1).to_string(),
+                                    ],
                                 ),
                                 track_name: confirmation_track_name(
                                     &session.document().manifest()["tracks"][track_index]["name"],
@@ -1079,17 +1106,20 @@ impl PresetState {
                     if preset.rack.is_some() {
                         let placement = match preset.family {
                             Family::Instrument => {
-                                Some(("Create rack track", PresetTarget::NewTrack))
+                                Some((tr.text("Create rack track"), PresetTarget::NewTrack))
                             }
-                            Family::Audio => track
-                                .map(|track| ("Add rack to track", PresetTarget::Append(track))),
+                            Family::Audio => track.map(|track| {
+                                (tr.text("Add rack to track"), PresetTarget::Append(track))
+                            }),
                             Family::Midi => track
                                 .filter(|track| {
                                     session.track_index(*track).is_some_and(|index| {
                                         session.document().manifest()["tracks"][index]["type"] == 1
                                     })
                                 })
-                                .map(|track| ("Add rack to track", PresetTarget::Append(track))),
+                                .map(|track| {
+                                    (tr.text("Add rack to track"), PresetTarget::Append(track))
+                                }),
                             Family::Sampler => None,
                         };
                         if let Some((label, placement)) = placement
@@ -1105,12 +1135,14 @@ impl PresetState {
                     }
                     if preset.audition_patch().is_some() {
                         play = ui
-                            .add(theme::quiet_button("Audition preset"))
-                            .on_hover_text("Play this preset in the browser")
+                            .add(theme::quiet_button(tr.text("Audition preset")))
+                            .on_hover_text(tr.text("Play this preset in the browser"))
                             .clicked();
                     }
-                    let remove =
-                        ui.add_enabled(storage_available, theme::quiet_button("Remove preset"));
+                    let remove = ui.add_enabled(
+                        storage_available,
+                        theme::quiet_button(tr.text("Remove preset")),
+                    );
                     if project_focus(ui, remove).clicked() {
                         self.confirm_trash(preset);
                     }
@@ -1140,7 +1172,8 @@ impl PresetState {
                 let open = devices
                     .values()
                     .any(|rows| search_or_reveal(rows).is_some());
-                let category_row = show_branch(ui, category, (category, searching), open, |ui| {
+                let title = tr.text(category);
+                let category_row = show_branch(ui, title, (category, searching), open, |ui| {
                     for (device, rows) in devices {
                         visible += 1;
                         let device_row = show_branch(
@@ -1165,7 +1198,7 @@ impl PresetState {
             }
         });
         results::count(ui, count_rect, visible, "Matching presets");
-        results::status(&mut status, visible, "preset", "presets", "");
+        results::status(&mut status, visible, ("{0} presets", "{0} preset"), None);
         self.reveal = reveal.filter(|_| !revealed);
         self.show_dialog(ui.ctx(), preset_trash, storage_available);
     }
@@ -1178,6 +1211,7 @@ impl PresetState {
     }
 
     fn show_dialog(&mut self, ctx: &egui::Context, trash: &[Preset], available: bool) {
+        let tr = &Translation::of(ctx);
         if !available && !matches!(self.dialog, Some(PresetDialog::ReplaceRack { .. })) {
             self.dialog = None;
             return;
@@ -1191,17 +1225,17 @@ impl PresetState {
             }) => {
                 let modal = egui::Modal::new("confirm-rack-preset".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Replace rack contents?");
+                    ui.heading(tr.text("Replace rack contents?"));
                     ui.label(destination);
                     if !track_name.is_empty() {
                         ui.label(track_name);
                     }
                     ui.label(name);
-                    ui.label("This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack.");
-                    ui.label("External plug-ins need approval again. Review each Custom effect and clear its bypass to enable it.");
+                    ui.label(tr.text("This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack."));
+                    ui.label(tr.text("External plug-ins need approval again. Review each Custom effect and clear its bypass to enable it."));
                     ui.horizontal_wrapped(|ui| {
-                        let cancel = ui.button("Cancel");
-                        let confirm = ui.button("Replace rack contents");
+                        let cancel = ui.button(tr.text("Cancel"));
+                        let confirm = ui.button(tr.text("Replace rack contents"));
                         (
                             project_focus(ui, cancel).clicked(),
                             project_focus(ui, confirm).clicked(),
@@ -1221,18 +1255,18 @@ impl PresetState {
             Some(PresetDialog::ConfirmTrash { identity, name }) => {
                 let modal = egui::Modal::new("confirm-saved-preset-trash".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Where should this preset go?");
+                    ui.heading(tr.text("Where should this preset go?"));
                     ui.label(name);
-                    ui.label("You can restore this preset from Preset Trash.");
+                    ui.label(tr.text("You can restore this preset from Preset Trash."));
                     let system = super::system_trash::SUPPORTED && {
-                        ui.label("System Trash moves the preset file to your computer’s trash. NDMS keeps a recovery entry in Preset Trash.");
-                        let button = ui.button("Move to System Trash");
+                        ui.label(tr.text("System Trash moves the preset file to your computer’s trash. NDMS keeps a recovery entry in Preset Trash."));
+                        let button = ui.button(tr.text("Move to System Trash"));
                         project_focus(ui, button).clicked()
                     };
                     let buttons = ui
                         .horizontal_wrapped(|ui| {
-                            let cancel = ui.button("Cancel");
-                            let confirm = ui.button("Move to Preset Trash");
+                            let cancel = ui.button(tr.text("Cancel"));
+                            let confirm = ui.button(tr.text("Move to Preset Trash"));
                             (
                                 project_focus(ui, cancel).clicked(),
                                 project_focus(ui, confirm).clicked(),
@@ -1254,16 +1288,16 @@ impl PresetState {
             Some(PresetDialog::Trash) => {
                 let modal = egui::Modal::new("saved-preset-trash".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
-                    ui.heading("Preset Trash");
+                    ui.heading(tr.text("Preset Trash"));
                     if trash.is_empty() {
-                        ui.label("Preset Trash is empty.");
+                        ui.label(tr.text("Preset Trash is empty."));
                     }
                     let restore = egui::ScrollArea::vertical()
                         .max_height(240.0)
                         .show(ui, |ui| {
                             let mut restore = None;
                             for preset in trash {
-                                let label = format!("Restore {}", preset.name);
+                                let label = tr.format("Restore {0}", &[&preset.name]);
                                 let button = ui
                                     .push_id(Arc::as_ptr(&preset.identity), |ui| ui.button(label))
                                     .inner;
@@ -1274,7 +1308,7 @@ impl PresetState {
                             restore
                         })
                         .inner;
-                    let close = ui.button("Close");
+                    let close = ui.button(tr.text("Close"));
                     (project_focus(ui, close).clicked(), restore)
                 });
                 if modal.inner.0 || modal.should_close() || modal.inner.1.is_some() {
@@ -1505,26 +1539,27 @@ fn find_preset(presets: &[Preset], identity: &Arc<()>) -> Result<usize, String> 
         .ok_or_else(|| "The saved preset changed. Select it again.".to_owned())
 }
 
-fn reveal_label(folder: bool) -> String {
-    let manager = crate::file_reveal::manager_name();
-    let verb = if cfg!(target_os = "macos") {
-        "Reveal"
+fn reveal_label(tr: &Translation, folder: bool) -> String {
+    let manager = tr.text(crate::file_reveal::manager_name());
+    let pattern = if cfg!(target_os = "macos") {
+        "Reveal {0} in {1}"
     } else {
-        "Show"
+        "Show {0} in {1}"
     };
     let target = if folder {
         "presets folder"
     } else {
         "preset file"
     };
-    format!("{verb} {target} in {manager}")
+    tr.format(pattern, &[tr.text(target), manager])
 }
 
 fn folder_menu(row: &egui::Response, available: bool) -> bool {
     let mut show_folder = false;
     row.context_menu(|ui| {
+        let tr = &Translation::of(ui.ctx());
         if ui
-            .add_enabled(available, egui::Button::new(reveal_label(true)))
+            .add_enabled(available, egui::Button::new(reveal_label(tr, true)))
             .clicked()
         {
             show_folder = true;

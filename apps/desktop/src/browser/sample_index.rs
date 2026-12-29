@@ -16,7 +16,7 @@ use ndms_import::{SampleFacts, SampleKey, SampleKeyMode, SampleKind, SampleSumma
 use ndms_project::ProjectKey;
 use serde::{Deserialize, Serialize};
 
-use super::{Entry, theme};
+use super::{Entry, Translation, theme};
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 pub(super) struct Signature {
@@ -408,36 +408,38 @@ impl Index {
     }
 
     pub(super) fn status(&self, ui: &mut Ui) {
+        let tr = &Translation::of(ui.ctx());
         if let Some(error) = self.error {
-            ui.label(theme::secondary(error).color(theme::WARNING));
+            ui.label(theme::secondary(tr.text(error)).color(theme::WARNING));
         }
         if let Some(pending) = &self.ranking {
-            ui.label(theme::secondary(format!(
-                "Finding sounds similar to {}…",
-                super::navigation::name(&pending.path)
+            ui.label(theme::secondary(tr.format(
+                "Finding sounds similar to {0}…",
+                &[super::navigation::name(&pending.path)],
             )));
         } else if let Some((path, rows)) = &self.similar
             && rows.is_empty()
         {
             if self.analysing() {
-                ui.label(theme::secondary(format!(
-                    "Finding sounds similar to {}…",
-                    super::navigation::name(path)
+                ui.label(theme::secondary(tr.format(
+                    "Finding sounds similar to {0}…",
+                    &[super::navigation::name(path)],
                 )));
             } else {
-                ui.label(theme::secondary("No similar sounds found."));
+                ui.label(theme::secondary(tr.text("No similar sounds found.")));
             }
         }
         if self.worker.is_some() {
-            ui.label(theme::secondary(format!(
-                "Analysing samples… {}/{}",
-                self.entries.len() + self.skipped.len(),
-                self.total
+            let done = self.entries.len() + self.skipped.len();
+            ui.label(theme::secondary(tr.format(
+                "Analysing samples… {0}/{1}",
+                &[&done.to_string(), &self.total.to_string()],
             )));
         } else if !self.skipped.is_empty() {
-            ui.label(theme::secondary(format!(
-                "{} samples could not be analysed",
-                self.skipped.len()
+            ui.label(theme::secondary(tr.count(
+                "{0} samples could not be analysed",
+                "{0} sample could not be analysed",
+                self.skipped.len(),
             )));
         }
     }
@@ -529,9 +531,13 @@ impl Index {
     }
 
     pub(super) fn similar_control(&mut self, ui: &mut Ui) -> bool {
+        let tr = &Translation::of(ui.ctx());
         if let Some(path) = self.similar_anchor()
             && ui
-                .small_button(format!("Similar to {}  ×", super::navigation::name(path)))
+                .small_button(format!(
+                    "{}  ×",
+                    tr.format("Similar to {0}", &[super::navigation::name(path)])
+                ))
                 .clicked()
         {
             self.ranking = None;
@@ -547,6 +553,7 @@ impl Index {
         document: &ndms_project::ProjectDocument,
         beat: f64,
     ) -> bool {
+        let tr = &Translation::of(ui.ctx());
         let before = self.filter;
         let filter = &mut self.filter;
         ui.horizontal_wrapped(|ui| {
@@ -557,14 +564,14 @@ impl Index {
                 (SampleKind::OneShot, "One-shots"),
             ] {
                 let on = filter.kind == Some(kind);
-                if ui.selectable_label(on, label).clicked() {
+                if ui.selectable_label(on, tr.text(label)).clicked() {
                     filter.kind = (!on).then_some(kind);
                 }
             }
             ui.menu_button(filter.caption(), |ui| {
                 for (label, bound) in [("Min BPM", &mut filter.min), ("Max BPM", &mut filter.max)] {
                     ui.horizontal(|ui| {
-                        ui.label(label);
+                        ui.label(tr.text(label));
                         ui.add(
                             egui::DragValue::new(bound)
                                 .range(0.0..=999.0)
@@ -574,14 +581,14 @@ impl Index {
                     });
                 }
                 if let Ok(tempo) = ndms_transport::TempoMap::from_manifest(document.manifest())
-                    && ui.button("Project tempo ±5%").clicked()
+                    && ui.button(tr.text("Project tempo ±5%")).clicked()
                 {
                     let bpm = tempo.bpm_at(beat.max(0.));
                     filter.min = (bpm * 0.95).floor();
                     filter.max = (bpm * 1.05).ceil();
                     ui.close();
                 }
-                if ui.button("Any tempo").clicked() {
+                if ui.button(tr.text("Any tempo")).clicked() {
                     filter.min = 0.;
                     filter.max = 0.;
                     ui.close();
@@ -590,17 +597,17 @@ impl Index {
             ui.menu_button(
                 filter
                     .key
-                    .map_or_else(|| "Key".to_string(), |k| k.to_string()),
+                    .map_or_else(|| tr.text("Key").to_owned(), |k| k.to_string()),
                 |ui| {
                     if let Some(key) = document.project_key()
                         && ui
-                            .button(format!("Project key · {}", key.short()))
+                            .button(tr.format("Project key · {0}", &[key.short()]))
                             .clicked()
                     {
                         filter.key = Some(project_key(key));
                         ui.close();
                     }
-                    if ui.button("Any key").clicked() {
+                    if ui.button(tr.text("Any key")).clicked() {
                         filter.key = None;
                         ui.close();
                     }

@@ -56,6 +56,7 @@ use ndms_session::{
 
 use crate::midi_drop::{BrowserMidi, is_midi};
 use crate::playback::{GraphReadiness, Playback};
+use crate::settings::Translation;
 use crate::theme;
 use audition::Audition;
 use library::{Entry, Preferences, Scan, normalize, scan, supported};
@@ -928,17 +929,18 @@ impl BrowserState {
         if let Some(import) = self.committed_audio_imports.last() {
             let name = &import.name;
             let readiness = playback.graph_readiness(session);
+            let tr = &Translation::of(ctx);
             let message = match readiness {
                 GraphReadiness::Preparing => {
                     ctx.request_repaint_after(Duration::from_millis(25));
                     return;
                 }
-                GraphReadiness::Ready => Ok(format!("Added {name}")),
+                GraphReadiness::Ready => Ok(tr.format("Added {0}", &[name])),
                 GraphReadiness::Disconnected => {
-                    Ok(format!("Placed {name}. Playback output is disconnected."))
+                    Ok(tr.format("Placed {0}. Playback output is disconnected.", &[name]))
                 }
                 GraphReadiness::Failed => {
-                    Err(format!("Placed {name}. Playback graph preparation failed."))
+                    Err(tr.format("Placed {0}. Playback graph preparation failed.", &[name]))
                 }
             };
             self.import_graph_notice = Some(ImportGraphNotice {
@@ -1198,6 +1200,7 @@ impl BrowserState {
             } else {
                 egui::Layout::left_to_right(egui::Align::Min)
             };
+            let tr = &Translation::of(ui.ctx());
             ui.allocate_ui_with_layout(ui.available_size_before_wrap(), layout, |ui| {
                 self.show_rail(ui, right);
                 ui.vertical(|ui| {
@@ -1236,8 +1239,12 @@ impl BrowserState {
                         )
                     {
                         match notice {
-                            Ok(status) => ui.label(theme::secondary(status).color(theme::MUTED)),
-                            Err(error) => ui.label(theme::secondary(error).color(theme::DANGER)),
+                            Ok(status) => {
+                                ui.label(theme::secondary(tr.text(status)).color(theme::MUTED))
+                            }
+                            Err(error) => {
+                                ui.label(theme::secondary(tr.text(error)).color(theme::DANGER))
+                            }
                         };
                     }
                     if let Some(pending) = self
@@ -1250,10 +1257,10 @@ impl BrowserState {
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy();
-                        ui.label(theme::secondary(format!("Preparing {name}…")));
+                        ui.label(theme::secondary(tr.format("Preparing {0}…", &[&name])));
                     }
                     if let Some(name) = self.processing_audio_import(session) {
-                        ui.label(theme::secondary(format!("Processing… {name}")));
+                        ui.label(theme::secondary(tr.format("Processing… {0}", &[name])));
                     }
                     let show_tab = |ui: &mut Ui| match self.tab {
                         Tab::Files => {
@@ -1409,6 +1416,7 @@ impl BrowserState {
             vec2(40.0, ui.available_height()),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
+                let tr = Translation::of(ui.ctx());
                 ui.spacing_mut().button_padding.x = 2.0;
                 ui.spacing_mut().item_spacing.y = 3.0;
                 egui::ScrollArea::vertical()
@@ -1443,6 +1451,7 @@ impl BrowserState {
                                     )
                                 })
                                 .inner;
+                            let name = tr.text(name);
                             let response = crate::workspace_ui::project_focus(ui, response);
                             if response.has_focus() {
                                 egui::Tooltip::for_widget(&response).show(|ui| ui.label(name));
@@ -1504,6 +1513,7 @@ impl BrowserState {
         selected_track: Option<TrackId>,
         start_beat: f64,
     ) {
+        let tr = &Translation::of(ui.ctx());
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("sample-browser-query"),
@@ -1533,13 +1543,13 @@ impl BrowserState {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().button_padding.x = 3.0;
-            ui.selectable_value(&mut mode, Mode::Tree, "Tree");
-            ui.selectable_value(&mut mode, Mode::Browse, "Browse");
+            ui.selectable_value(&mut mode, Mode::Tree, tr.text("Tree"));
+            ui.selectable_value(&mut mode, Mode::Browse, tr.text("Browse"));
             if mode == Mode::Tree
                 && ui
                     .checkbox(
                         &mut self.preferences.favorites_only,
-                        egui::RichText::new("Favorites only").size(12.0),
+                        egui::RichText::new(tr.text("Favorites only")).size(12.0),
                     )
                     .changed()
             {
@@ -1563,27 +1573,30 @@ impl BrowserState {
         results::controls(ui, "sample-browser-controls", |ui| {
             self.show_file_navigation(ui);
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Import audio…").clicked() {
+                if ui.small_button(tr.text("Import audio…")).clicked() {
                     self.requests.push(Request::ChooseFile { new_track: false });
                 }
-                if mode == Mode::Tree && ui.small_button("Add folder…").clicked() {
+                if mode == Mode::Tree && ui.small_button(tr.text("Add folder…")).clicked() {
                     self.requests.push(Request::ChooseFolder);
                 }
                 if mode == Mode::Browse
                     && let Some(folder) = &self.files.location
                     && self.files.listed_folder(folder)
                     && !self.in_approved_folder(folder)
-                    && ui.small_button("Add this folder").clicked()
+                    && ui.small_button(tr.text("Add this folder")).clicked()
                 {
                     self.requests
                         .push(Request::Folder(folders::Action::Add(vec![folder.clone()])));
                 }
                 if !session.document().warnings().is_empty()
                     && ui
-                        .add_enabled(self.relink.is_none(), theme::quiet_button("Relink WAV…"))
-                        .on_hover_text(
-                            "Restore missing samples matching the audio content of a selected WAV.",
+                        .add_enabled(
+                            self.relink.is_none(),
+                            theme::quiet_button(tr.text("Relink WAV…")),
                         )
+                        .on_hover_text(tr.text(
+                            "Restore missing samples matching the audio content of a selected WAV.",
+                        ))
                         .clicked()
                 {
                     self.requests.push(Request::Relink);
@@ -1657,18 +1670,14 @@ impl BrowserState {
         }
         results::count(ui, count_rect, entries.len(), "Matching files and folders");
         let files = entries.iter().filter(|row| row.file.is_some()).count();
-        let prefix = if self.scans.is_empty() {
-            ""
-        } else {
-            "Scanning folders…  "
-        };
+        let scanning = (!self.scans.is_empty()).then_some("Scanning folders…");
         // StatusFor (BrowserView.cs:660-687) counts the folders of an unfiltered tree as well.
         let samples = if mode == Mode::Tree && !self.index.filtered() {
             entries.len()
         } else {
             files
         };
-        results::status(ui, samples, "sample", "samples", prefix);
+        results::status(ui, samples, ("{0} samples", "{0} sample"), scanning);
         if mode == Mode::Tree
             && files == 0
             && !entries.is_empty()
@@ -1902,9 +1911,9 @@ impl BrowserState {
                                         ),
                                     )
                                     .on_hover_text(if expanded {
-                                        "Collapse folder"
+                                        tr.text("Collapse folder")
                                     } else {
-                                        "Expand folder"
+                                        tr.text("Expand folder")
                                     })
                                     .clicked()
                                 {
@@ -2025,9 +2034,14 @@ impl BrowserState {
                                     .trim();
                                 let description = match (source, details.is_empty()) {
                                     (true, false) => {
-                                        format!("Source of the selected audio clip, {details}")
+                                        format!(
+                                            "{}, {details}",
+                                            tr.text("Source of the selected audio clip")
+                                        )
                                     }
-                                    (true, true) => "Source of the selected audio clip".to_owned(),
+                                    (true, true) => {
+                                        tr.text("Source of the selected audio clip").to_owned()
+                                    }
                                     (false, _) => details.to_owned(),
                                 };
                                 node.set_label(title);
@@ -2057,7 +2071,7 @@ impl BrowserState {
                             results::menu_header(ui, title, kind);
                             if row.file.is_none()
                                 && self.files.mode == Mode::Browse
-                                && ui.button("Open").clicked()
+                                && ui.button(tr.text("Open")).clicked()
                             {
                                 open = Some(row.path.to_owned());
                                 focus_list = true;
@@ -2067,7 +2081,7 @@ impl BrowserState {
                                 && mode == Mode::Browse
                                 && self.files.listed_folder(row.path)
                                 && !self.in_approved_folder(row.path)
-                                && ui.button("Add to sample folders").clicked()
+                                && ui.button(tr.text("Add to sample folders")).clicked()
                             {
                                 folder_action =
                                     Some(folders::Action::Add(vec![row.path.to_owned()]));
@@ -2083,12 +2097,7 @@ impl BrowserState {
                             if row.file.is_none()
                                 && !kit_folder
                                 && !self.preferences.roots.iter().any(|root| root == row.path)
-                                && ui
-                                    .button(format!(
-                                        "Show in {}",
-                                        crate::file_reveal::manager_name()
-                                    ))
-                                    .clicked()
+                                && ui.button(results::show_in(tr)).clicked()
                             {
                                 folder_action = Some(folders::Action::Reveal(row.path.to_owned()));
                                 ui.close();
@@ -2097,7 +2106,7 @@ impl BrowserState {
                                 && supported(row.path)
                                 && self.in_approved_folder(row.path)
                                 && row.path.to_str().is_some()
-                                && ui.button("Show similar sounds").clicked()
+                                && ui.button(tr.text("Show similar sounds")).clicked()
                             {
                                 similar = Some(row.path.to_owned());
                                 ui.close();
@@ -2319,6 +2328,7 @@ impl BrowserState {
     }
 
     fn show_file_navigation(&mut self, ui: &mut Ui) {
+        let tr = &Translation::of(ui.ctx());
         if self.files.mode != Mode::Browse {
             return;
         }
@@ -2332,14 +2342,24 @@ impl BrowserState {
         let mut jump = None;
         ui.horizontal_wrapped(|ui| {
             for (enabled, label, tooltip, key) in [
-                (!self.files.back.is_empty(), "←", "Back", KeyAction::Back),
+                (
+                    !self.files.back.is_empty(),
+                    "←",
+                    tr.text("Back"),
+                    KeyAction::Back,
+                ),
                 (
                     !self.files.forward.is_empty(),
                     "→",
-                    "Forward",
+                    tr.text("Forward"),
                     KeyAction::Forward,
                 ),
-                (self.files.location.is_some(), "↑", "Up", KeyAction::Up),
+                (
+                    self.files.location.is_some(),
+                    "↑",
+                    tr.text("Up"),
+                    KeyAction::Up,
+                ),
             ] {
                 if ui
                     .add_enabled(enabled, egui::Button::new(label).small())
@@ -2352,18 +2372,18 @@ impl BrowserState {
             if ui
                 .add_enabled(
                     default.is_some() && self.files.location != default,
-                    egui::Button::new("Home").small(),
+                    egui::Button::new(tr.text("Home")).small(),
                 )
                 .clicked()
             {
                 jump = Some(default);
             }
-            let menu = ui.menu_button("Volumes", |ui| {
+            let menu = ui.menu_button(tr.text("Volumes"), |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(280.)
                     .show(ui, |ui| {
                         if !self.files.roots.is_empty() {
-                            ui.label(theme::secondary("Approved folders"));
+                            ui.label(theme::secondary(tr.text("Approved folders")));
                             for path in &self.files.roots {
                                 if ui
                                     .button(folders::label(&self.preferences, path))
@@ -2378,7 +2398,7 @@ impl BrowserState {
                             }
                             ui.separator();
                         }
-                        ui.label(theme::secondary("Browse without indexing"));
+                        ui.label(theme::secondary(tr.text("Browse without indexing")));
                         for path in self
                             .files
                             .volumes
@@ -2403,8 +2423,8 @@ impl BrowserState {
                 self.files.volumes = None;
             }
             if ui
-                .small_button("Path…")
-                .on_hover_text("Edit path")
+                .small_button(tr.text("Path…"))
+                .on_hover_text(tr.text("Edit path"))
                 .clicked()
             {
                 action = Some(KeyAction::EditPath);
@@ -2412,7 +2432,10 @@ impl BrowserState {
             if let Some(path) = &self.files.location
                 && path.is_absolute()
                 && let Some(path) = path.to_str()
-                && ui.small_button("Copy").on_hover_text("Copy path").clicked()
+                && ui
+                    .small_button(tr.text("Copy"))
+                    .on_hover_text(tr.text("Copy path"))
+                    .clicked()
             {
                 ui.ctx().copy_text(path.to_owned());
                 self.files.focus_list = true;
@@ -2442,7 +2465,7 @@ impl BrowserState {
             let response = theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(text)
-                    .hint_text("Folder or file path")
+                    .hint_text(tr.text("Folder or file path"))
                     .desired_width(f32::INFINITY)
                     .id_salt("browser-path"),
             );
@@ -2493,7 +2516,7 @@ impl BrowserState {
                 .id_salt("browser-breadcrumbs")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.link("Computer").clicked() {
+                        if ui.link(tr.text("Computer")).clicked() {
                             jump = Some(None);
                         }
                         for path in self.files.breadcrumbs() {
@@ -2593,6 +2616,7 @@ impl BrowserState {
         start_beat: f64,
         path: PathBuf,
     ) {
+        let tr = &Translation::of(ui.ctx());
         let display_path = kit_samples::Sound::find(&path)
             .and_then(kit_samples::Sound::path)
             .unwrap_or(&path);
@@ -2615,18 +2639,24 @@ impl BrowserState {
         );
         ui.horizontal_wrapped(|ui| {
             if mosaic::supported(&path) {
-                if ui.add(theme::primary_button("Open in Mosaic…")).clicked() {
+                if ui
+                    .add(theme::primary_button(tr.text("Open in Mosaic…")))
+                    .clicked()
+                {
                     mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
                 }
             } else if is_midi(&path) {
-                if ui.add(theme::primary_button("Add MIDI track")).clicked() {
+                if ui
+                    .add(theme::primary_button(tr.text("Add MIDI track")))
+                    .clicked()
+                {
                     self.midi_open = Some(path.clone());
                 }
             } else {
                 let destination = Self::destination(session, selected_track, start_beat);
                 let label = match destination.target {
-                    AudioImportTarget::NewArrangementTrack { .. } => "Add audio track",
-                    _ => "Add to track",
+                    AudioImportTarget::NewArrangementTrack { .. } => tr.text("Add audio track"),
+                    _ => tr.text("Add to track"),
                 };
                 if ui.add(theme::primary_button(label)).clicked() {
                     self.insert_sample(ui.ctx(), path.clone(), destination);
@@ -2641,9 +2671,9 @@ impl BrowserState {
                 .add_enabled(
                     path.to_str().is_some(),
                     theme::quiet_button(if position.is_some() {
-                        "Unfavorite"
+                        tr.text("Unfavorite")
                     } else {
-                        "Favorite"
+                        tr.text("Favorite")
                     }),
                 )
                 .clicked()
@@ -2662,7 +2692,7 @@ impl BrowserState {
                     tags.retain(|tag| {
                         let remove = ui
                             .small_button(format!("{tag} ×"))
-                            .on_hover_text("Remove tag")
+                            .on_hover_text(tr.text("Remove tag"))
                             .clicked();
                         self.dirty |= remove;
                         !remove
@@ -2674,13 +2704,13 @@ impl BrowserState {
                 let response = crate::theme::text_edit(
                     ui,
                     egui::TextEdit::singleline(&mut self.tag_input)
-                        .hint_text("Tag")
+                        .hint_text(tr.text("Tag"))
                         .desired_width(70.0)
                         .char_limit(48),
                 );
                 let enter =
                     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if ui.small_button("Add tag").clicked() || enter {
+                if ui.small_button(tr.text("Add tag")).clicked() || enter {
                     let tag = self.tag_input.trim();
                     if !tag.is_empty() {
                         let tags = self.preferences.tags.entry(path.clone()).or_default();
@@ -2695,7 +2725,7 @@ impl BrowserState {
             });
         }
         if let Some(facts) = self.index.facts(&path) {
-            let facts = sample_label(facts);
+            let facts = sample_label(facts, tr);
             if !facts.is_empty() {
                 ui.label(theme::secondary(facts.trim_start_matches(" · ")));
             }
@@ -2703,11 +2733,12 @@ impl BrowserState {
     }
 
     fn show_settings(&mut self, ui: &mut Ui) {
+        let tr = &Translation::of(ui.ctx());
         self.show_folder_settings(ui);
         ui.separator();
         let mut waveform = self.preferences.show_waveform != Some(false);
         if ui
-            .checkbox(&mut waveform, "Show waveform previews")
+            .checkbox(&mut waveform, tr.text("Show waveform previews"))
             .changed()
         {
             self.preferences.show_waveform = Some(waveform);
@@ -2718,10 +2749,10 @@ impl BrowserState {
             &mut self.preferences.warp_loops,
             &mut self.preferences.match_key,
         );
-        ui.label(theme::secondary("Formats  WAV, AIFF, FLAC, MP3"));
+        ui.label(theme::secondary(tr.text("Formats  WAV, AIFF, FLAC, MP3")));
         if !self.preferences.recent.is_empty() {
             ui.separator();
-            ui.label(theme::strong("Recent imports", 15.0));
+            ui.label(theme::strong(tr.text("Recent imports"), 15.0));
             egui::ScrollArea::vertical()
                 .id_salt("browser-recent-imports")
                 .show(ui, |ui| {
@@ -2775,6 +2806,7 @@ impl BrowserState {
     }
 
     fn show_preset_preview(&mut self, ui: &mut Ui, generation: u64, blocked: bool) -> (bool, bool) {
+        let tr = &Translation::of(ui.ctx());
         let space = self.preview_row_focused(ui.ctx())
             && !blocked
             && ui.input_mut(audition::rows::take_space);
@@ -2803,18 +2835,21 @@ impl BrowserState {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             ui.spacing_mut().button_padding.x = 4.;
-            let action = if playing { "Stop" } else { "Play" };
-            let label = format!("{action} preview");
+            let (action, label) = if playing {
+                (tr.text("Stop"), tr.text("Stop preview"))
+            } else {
+                (tr.text("Play"), tr.text("Play preview"))
+            };
             let button = ui.add_enabled(
                 !blocked && (playing || current.is_some()),
                 theme::quiet_button(if ui.available_width() < 180. {
                     action
                 } else {
-                    &label
+                    label
                 }),
             );
             button.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), &label)
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
             });
             if crate::workspace_ui::project_focus(ui, button).clicked() || space {
                 if playing {
@@ -2827,7 +2862,7 @@ impl BrowserState {
             self.dirty |= sample_player::auto_button(
                 ui,
                 &mut preferences.auto,
-                "Play when selecting a preset",
+                tr.text("Play when selecting a preset"),
             );
             self.dirty |= self.preferences.sample_player.controls(
                 ui,
@@ -2841,14 +2876,17 @@ impl BrowserState {
                     .filter(|choice| *choice != audition::Demo::Sample || sample_name.is_some())
                     .collect::<Vec<_>>();
                 let menu = egui::ComboBox::from_id_salt("preset-preview-demo")
-                    .selected_text(format!("Demo input · {}", plan.demo.label()))
+                    .selected_text(tr.format("Demo input · {0}", &[tr.text(plan.demo.label())]))
                     .width(120.0)
                     .show_ui(ui, |ui| {
                         for choice in &choices {
                             let name = if *choice == audition::Demo::Sample {
-                                format!("Files sample · {}", sample_name.as_deref().unwrap_or(""))
+                                tr.format(
+                                    "Files sample · {0}",
+                                    &[sample_name.as_deref().unwrap_or("")],
+                                )
                             } else {
-                                choice.label().to_owned()
+                                tr.text(choice.label()).to_owned()
                             };
                             ui.selectable_value(&mut preferences.demo, *choice, name);
                         }
@@ -2869,7 +2907,7 @@ impl BrowserState {
             }
         });
         if let Some(Err(reason)) = &self.preset_preview.current {
-            ui.label(theme::secondary(*reason));
+            ui.label(theme::secondary(tr.text(reason)));
         }
         if let Some(plan) = current
             && let Some(audition) = displayed
@@ -3120,6 +3158,7 @@ impl BrowserState {
         }
         let import_was_pending = self.pending.is_some();
         for request in std::mem::take(&mut self.requests) {
+            let tr = &Translation::of(ctx);
             let result = match request {
                 Request::ChooseFile { new_track } => {
                     let destination = if new_track {
@@ -3128,8 +3167,8 @@ impl BrowserState {
                         Self::destination(session, selected_track, start_beat)
                     };
                     let mut dialog = crate::chooser::FileDialog::new()
-                        .set_title("Import audio")
-                        .add_filter("WAV, AIFF, FLAC and MP3", AUDIO_EXTENSIONS);
+                        .set_title(tr.text("Import audio"))
+                        .add_filter(tr.text("WAV, AIFF, FLAC and MP3"), AUDIO_EXTENSIONS);
                     if let Some(folder) = self.audio_import_directory() {
                         dialog = dialog.set_directory(folder);
                     }
@@ -3140,14 +3179,14 @@ impl BrowserState {
                 }
                 Request::Relink => {
                     let picked = crate::chooser::FileDialog::new()
-                        .set_title("Relink missing sample")
+                        .set_title(tr.text("Relink missing sample"))
                         .add_filter("WAV", &["wav"])
                         .pick_file();
                     picked.map_or(Ok(()), |path| self.start_relink(session, path))
                 }
                 Request::ChooseFolder => {
                     let mut dialog = crate::chooser::FileDialog::new()
-                        .set_title("Choose a sample folder to add and index");
+                        .set_title(tr.text("Choose a sample folder to add and index"));
                     if let Some(folder) = self.sample_picker_directory() {
                         dialog = dialog.set_directory(folder);
                     }
@@ -3156,8 +3195,8 @@ impl BrowserState {
                         .map_or(Ok(()), |folder| self.open_picked_folder(ctx, &folder))
                 }
                 Request::ChooseProjectsFolder => {
-                    let mut dialog =
-                        crate::chooser::FileDialog::new().set_title("Choose a projects folder");
+                    let mut dialog = crate::chooser::FileDialog::new()
+                        .set_title(tr.text("Choose a projects folder"));
                     if let Some(folder) = self.project_picker_directory() {
                         dialog = dialog.set_directory(folder);
                     }
@@ -3193,7 +3232,7 @@ impl BrowserState {
                 Request::DeviceAudition(requested, plan, fraction) if requested == generation => {
                     self.stop_sample_player();
                     self.audition = None;
-                    let message = format!("Previewing {}", plan.preview.title());
+                    let message = tr.format("Previewing {0}", &[&plan.preview.title()]);
                     self.preset_preview
                         .play(ctx, plan, generation)
                         .map(|mut audition| {
@@ -3206,8 +3245,8 @@ impl BrowserState {
                 Request::SavedDevice(action) => {
                     let message = match action {
                         devices::SavedAction::Import => crate::chooser::FileDialog::new()
-                            .set_title("Import custom device")
-                            .add_filter("Custom device", &["notadevice"])
+                            .set_title(tr.text("Import custom device"))
+                            .add_filter(tr.text("Custom device"), &["notadevice"])
                             .pick_file()
                             .map(|path| {
                                 self.saved_devices
@@ -3829,17 +3868,20 @@ fn paint_rail_icon(ui: &Ui, response: &egui::Response, tab: Tab, active: bool) {
 }
 
 fn sample_drop_options(ui: &mut Ui, warp_loops: &mut Option<bool>, match_key: &mut bool) -> bool {
+    let tr = &Translation::of(ui.ctx());
     let mut warp = *warp_loops != Some(false);
     let warp_changed = ui
-        .checkbox(&mut warp, "Warp loops to project tempo")
+        .checkbox(&mut warp, tr.text("Warp loops to project tempo"))
         .changed();
     if warp_changed {
         *warp_loops = Some(warp);
     }
-    warp_changed | ui.checkbox(match_key, "Transpose to project key").changed()
+    warp_changed
+        | ui.checkbox(match_key, tr.text("Transpose to project key"))
+            .changed()
 }
 
-/// The type of a listed file. The name keeps the row, so the tag shows only beside all of it.
+/// The type of a listed file.
 fn file_extension(path: &Path) -> Option<String> {
     Some(path.extension()?.to_str()?.to_lowercase())
 }
@@ -3870,19 +3912,16 @@ fn browser_file_path(path: &Path, kit: Option<kit_samples::Sound>) -> Option<&Pa
 }
 
 fn file_location_menu(ui: &mut Ui, path: &Path, reveal: bool, requested: &mut Option<PathBuf>) {
+    let tr = &Translation::of(ui.ctx());
     let Some(display_path) = browser_file_path(path, kit_samples::Sound::find(path)) else {
         return;
     };
-    if reveal
-        && ui
-            .button(format!("Show in {}", crate::file_reveal::manager_name()))
-            .clicked()
-    {
+    if reveal && ui.button(results::show_in(tr)).clicked() {
         *requested = Some(path.to_owned());
         ui.close();
     }
     if let Some(path) = display_path.to_str()
-        && ui.button("Copy path").clicked()
+        && ui.button(tr.text("Copy path")).clicked()
     {
         ui.ctx().copy_text(path.to_owned());
         ui.close();
@@ -3959,14 +3998,14 @@ fn audio_track(session: &ProjectSession, track: TrackId) -> bool {
     })
 }
 
-fn sample_label(facts: ndms_import::SampleFacts) -> String {
+fn sample_label(facts: ndms_import::SampleFacts, tr: &Translation) -> String {
     use ndms_import::SampleKind;
     use std::fmt::Write;
-    let mut text = String::from(match facts.kind {
-        SampleKind::Unknown => "",
-        SampleKind::OneShot => " · One-shot",
-        SampleKind::Loop => " · Loop",
-    });
+    let mut text = match facts.kind {
+        SampleKind::Unknown => String::new(),
+        SampleKind::OneShot => format!(" · {}", tr.text("One-shot")),
+        SampleKind::Loop => format!(" · {}", tr.text("Loop")),
+    };
     if facts.bpm > 0.0 {
         let _ = write!(text, " · {} BPM", facts.bpm);
     }

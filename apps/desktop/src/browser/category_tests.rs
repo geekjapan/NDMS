@@ -8,15 +8,15 @@ const FIRST_EFFECT: &str = "Auto Filter";
 
 /// The browser fed with made-up scan results. No plug-in binary is involved.
 pub(super) struct Rail {
-    context: Context,
+    pub(super) context: Context,
     pub(super) browser: BrowserState,
-    session: ProjectSession,
+    pub(super) session: ProjectSession,
     plugins: Vec<PluginDescriptor>,
     visibility: Visibility,
-    track: Option<TrackId>,
+    pub(super) track: Option<TrackId>,
     blocked: bool,
     pub(super) width: f32,
-    height: f32,
+    pub(super) height: f32,
 }
 
 impl Rail {
@@ -37,7 +37,7 @@ impl Rail {
         }
     }
 
-    fn track(&mut self, kind: TrackKind) {
+    pub(super) fn track(&mut self, kind: TrackKind) {
         let create = Command::CreateTrack {
             kind,
             name: "Fixture".into(),
@@ -82,7 +82,7 @@ impl Rail {
         text_position(&output, label).is_some()
     }
 
-    fn position(&mut self, label: &str) -> Pos2 {
+    pub(super) fn position(&mut self, label: &str) -> Pos2 {
         let output = self.frame(Vec::new());
         text_position(&output, label).unwrap_or_else(|| panic!("missing {label}"))
     }

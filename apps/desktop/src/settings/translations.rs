@@ -132,6 +132,17 @@ pub(crate) struct Translation {
 }
 
 impl Translation {
+    /// Makes this the language of everything drawn in `ctx`, for views without the settings.
+    pub(crate) fn remember(self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, self));
+    }
+
+    /// The language of what `ctx` draws: English until one is remembered.
+    pub(crate) fn of(ctx: &egui::Context) -> Self {
+        ctx.data(|data| data.get_temp(egui::Id::NULL))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn text<'a>(&'a self, label: &'a str) -> &'a str {
         match &self.pack {
             Some(pack) => pack

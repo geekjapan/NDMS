@@ -17,7 +17,10 @@ use super::{
     },
     library::normalize,
 };
-use crate::{devices_editor::factory_kits::BrowserKit, theme, workspace_ui::project_focus};
+use crate::{
+    devices_editor::factory_kits::BrowserKit, settings::Translation, theme,
+    workspace_ui::project_focus,
+};
 
 #[derive(Default)]
 pub(super) struct DevicePresets {
@@ -98,11 +101,16 @@ impl DevicePresets {
     ) -> bool {
         let id = ui.make_persistent_id("factory presets expanded");
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let tr = &Translation::of(ui.ctx());
         ui.horizontal(|ui| {
             let open = searching || state.is_open();
             let label = if open { "▾" } else { "▸" };
-            let action = if open { "Collapse" } else { "Expand" };
-            let description = format!("{action} {name} presets");
+            let action = if open {
+                "Collapse {0} presets"
+            } else {
+                "Expand {0} presets"
+            };
+            let description = tr.format(action, &[name]);
             let response = ui
                 .add_enabled(!searching, egui::Button::new(label))
                 .on_hover_text(&description);
@@ -184,6 +192,7 @@ impl DevicePresets {
         target: &super::BrowserTarget<'_>,
         preview_rows: &mut Rows,
     ) -> usize {
+        let tr = &Translation::of(ui.ctx());
         let stamp = (!target.blocked).then_some(target.session.stamp());
         let mut show_leaf = |ui: &mut Ui, preset: &'static FactoryPreset| {
             ui.horizontal(|ui| {
@@ -206,9 +215,9 @@ impl DevicePresets {
                     })
                     .inner
                     .on_hover_text(if destination.is_some() {
-                        "Double-click to apply or drag to a track or device chain."
+                        tr.text("Double-click to apply or drag to a track or device chain.")
                     } else {
-                        "Drag to a compatible track or device chain."
+                        tr.text("Drag to a compatible track or device chain.")
                     });
                 if let Some(stamp) = stamp
                     && response.drag_started_by(egui::PointerButton::Primary)

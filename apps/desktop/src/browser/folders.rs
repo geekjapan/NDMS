@@ -8,7 +8,7 @@ use std::process::Command;
 
 use eframe::egui::{self, Context, Ui};
 
-use super::{BrowserState, Preferences, Request, Tab, navigation, normalize, theme};
+use super::{BrowserState, Preferences, Request, Tab, Translation, navigation, normalize, theme};
 
 #[cfg(test)]
 mod tests;
@@ -250,22 +250,32 @@ impl BrowserState {
     }
 
     pub(super) fn show_folder_settings(&mut self, ui: &mut Ui) {
-        ui.label(theme::strong("Sample folders", 15.0));
+        let tr = &Translation::of(ui.ctx());
+        ui.label(theme::strong(tr.text("Sample folders"), 15.0));
         ui.horizontal_wrapped(|ui| {
-            if ui.add(theme::quiet_button("Add folder…")).clicked() {
+            if ui
+                .add(theme::quiet_button(tr.text("Add folder…")))
+                .clicked()
+            {
                 self.requests.push(Request::ChooseFolder);
             }
             if self.preferences.roots.is_empty()
                 && let Some(path) = self.samples_location()
                 && ui
-                    .add(theme::quiet_button("Use default folder"))
-                    .on_hover_text(format!("Add {} and create it if needed.", path.display()))
+                    .add(theme::quiet_button(tr.text("Use default folder")))
+                    .on_hover_text(tr.format(
+                        "Add {0} and create it if needed.",
+                        &[&path.display().to_string()],
+                    ))
                     .clicked()
             {
                 self.requests.push(Request::UseDefaultSamplesFolder);
             }
             if ui
-                .add_enabled(self.roots().next().is_some(), theme::quiet_button("Rescan"))
+                .add_enabled(
+                    self.roots().next().is_some(),
+                    theme::quiet_button(tr.text("Rescan")),
+                )
                 .clicked()
             {
                 self.requests.push(Request::Refresh);
@@ -274,19 +284,19 @@ impl BrowserState {
         if self.preferences.roots.is_empty()
             && let Some(path) = self.samples_location()
         {
-            let text = format!("Default · {}", path.display());
+            let text = tr.format("Default · {0}", &[&path.display().to_string()]);
             ui.add(egui::Label::new(theme::secondary(&text)).truncate())
                 .on_hover_text(text);
         }
         if self.folders.legacy_overlap {
-            ui.label(theme::secondary("Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk."));
+            ui.label(theme::secondary(tr.text("Existing sample folders overlap. To resolve the overlap, remove a redundant registration. Files stay on disk.")));
         }
         if let Some(mut rename) = self.folders.rename.take() {
-            let title = ui.label("Folder display name");
+            let title = ui.label(tr.text("Folder display name"));
             let edit = theme::text_edit(
                 ui,
                 egui::TextEdit::singleline(&mut rename.draft)
-                    .hint_text("Use the folder name")
+                    .hint_text(tr.text("Use the folder name"))
                     .id_salt("sample-folder-label"),
             )
             .labelled_by(title.id);
@@ -306,8 +316,8 @@ impl BrowserState {
             let mut save =
                 edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
-                save |= ui.small_button("Save name").clicked();
-                cancel = ui.small_button("Cancel").clicked();
+                save |= ui.small_button(tr.text("Save name")).clicked();
+                cancel = ui.small_button(tr.text("Cancel")).clicked();
             });
             if save {
                 if self.preferences.roots.contains(&rename.root) {
@@ -335,13 +345,15 @@ impl BrowserState {
                         let caption = label(&self.preferences, root);
                         let mut title = egui::RichText::new(caption);
                         if self.folders.unavailable.contains(root) {
-                            title = theme::secondary(format!("{caption} (Unavailable)"));
+                            title = theme::secondary(tr.format("{0} (Unavailable)", &[caption]));
                         }
                         ui.horizontal_wrapped(|ui| {
                             ui.add(egui::Label::new(title).truncate())
                                 .on_hover_text(root.display().to_string());
                             if default {
-                                ui.label(theme::secondary("Default · New packs in Downloaded"));
+                                ui.label(theme::secondary(
+                                    tr.text("Default · New packs in Downloaded"),
+                                ));
                             }
                         });
                         self.folder_buttons(ui, root)
@@ -351,36 +363,39 @@ impl BrowserState {
                     }
                 }
                 for root in &self.pack_roots {
-                    ui.label(theme::secondary(format!(
-                        "Installed pack · {}",
-                        root.file_name().unwrap_or_default().to_string_lossy()
-                    )));
+                    let name = root.file_name().unwrap_or_default().to_string_lossy();
+                    ui.label(theme::secondary(
+                        tr.format("Installed pack · {0}", &[&name]),
+                    ));
                 }
             });
     }
 
     pub(super) fn folder_buttons(&self, ui: &mut Ui, root: &Path) -> Option<Action> {
+        let tr = &Translation::of(ui.ctx());
         let available = !self.folders.unavailable.contains(root);
         let can_set = available && self.sample_pack_folder().map(PathBuf::as_path) != Some(root);
         ui.horizontal_wrapped(|ui| {
-            let rename = ui.small_button("Rename").clicked();
+            let rename = ui.small_button(tr.text("Rename")).clicked();
             let make_default = ui
-                .add_enabled(can_set, egui::Button::new("Set as default").small())
-                .on_hover_text("Use for Home and save new packs in Downloaded.")
+                .add_enabled(
+                    can_set,
+                    egui::Button::new(tr.text("Set as default")).small(),
+                )
+                .on_hover_text(tr.text("Use for Home and save new packs in Downloaded."))
                 .clicked();
             let reveal = ui
                 .add_enabled(
                     available,
-                    egui::Button::new(format!("Show in {}", crate::file_reveal::manager_name()))
-                        .small(),
+                    egui::Button::new(super::results::show_in(tr)).small(),
                 )
                 .clicked();
             let remove = ui
                 .add_enabled(
                     self.preferences.roots.len() > 1 || self.tab == Tab::Settings,
-                    egui::Button::new("Remove from browser").small(),
+                    egui::Button::new(tr.text("Remove from browser")).small(),
                 )
-                .on_hover_text("Files stay on disk.")
+                .on_hover_text(tr.text("Files stay on disk."))
                 .clicked();
             if rename {
                 Some(Action::Rename(root.to_owned()))

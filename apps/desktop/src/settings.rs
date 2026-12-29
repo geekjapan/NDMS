@@ -9,6 +9,7 @@ use std::{
 };
 
 mod appearance;
+mod browser_text;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 mod connections;
@@ -2083,7 +2084,7 @@ impl Language {
             "Save project as" => "プロジェクトを別名で保存",
             "Export mix" => "ミックスを書き出す",
             "Choose a parent folder for the stems" => "ステムの保存先フォルダーを選択",
-            _ => english,
+            _ => browser_text::japanese(english).unwrap_or(english),
         }
     }
 }

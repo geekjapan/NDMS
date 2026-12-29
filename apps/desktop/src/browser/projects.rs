@@ -21,7 +21,7 @@ use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 
 use super::{BrowserState, Request, library::normalize, results};
-use crate::{files, theme, workspace_ui::time_ruler::time_text};
+use crate::{files, settings::Translation, theme, workspace_ui::time_ruler::time_text};
 
 mod actions;
 mod trash;
@@ -171,6 +171,7 @@ impl BrowserState {
     }
 
     pub(super) fn show_projects(&mut self, ui: &mut Ui, current: &Path) {
+        let tr = &Translation::of(ui.ctx());
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.projects.query).id_salt("project-search"),
@@ -188,23 +189,23 @@ impl BrowserState {
         results::controls(ui, "project-browser-controls", |ui| {
             ui.add_enabled_ui(self.projects.interactive, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Projects folder…").clicked() {
+                    if ui.small_button(tr.text("Projects folder…")).clicked() {
                         self.requests.push(Request::ChooseProjectsFolder);
                     }
                     if self.preferences.projects_folder.is_none()
                         && let Some(path) = self.projects_location()
                         && ui
-                            .small_button("Use default folder")
-                            .on_hover_text(format!(
-                                "Use {} and create it if needed.",
-                                path.display()
+                            .small_button(tr.text("Use default folder"))
+                            .on_hover_text(tr.format(
+                                "Use {0} and create it if needed.",
+                                &[&path.display().to_string()],
                             ))
                             .clicked()
                     {
                         self.requests.push(Request::UseDefaultProjectsFolder);
                     }
                     if self.preferences.projects_folder.is_some()
-                        && ui.small_button("Clear").clicked()
+                        && ui.small_button(tr.text("Clear")).clicked()
                     {
                         self.preferences.projects_folder = None;
                         self.dirty = true;
@@ -215,16 +216,27 @@ impl BrowserState {
                 let text = if self.preferences.projects_folder.is_some() {
                     path.display().to_string()
                 } else {
-                    format!("Default · {}", path.display())
+                    tr.format("Default · {0}", &[&path.display().to_string()])
                 };
                 ui.add(egui::Label::new(theme::secondary(&text)).truncate())
                     .on_hover_text(text);
             }
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Date, "Date");
-                ui.selectable_value(&mut self.preferences.projects_sort, SortOrder::Name, "Name");
+                ui.selectable_value(
+                    &mut self.preferences.projects_sort,
+                    SortOrder::Date,
+                    tr.text("Date"),
+                );
+                ui.selectable_value(
+                    &mut self.preferences.projects_sort,
+                    SortOrder::Name,
+                    tr.text("Name"),
+                );
                 let show = self.projects.show_trash;
-                if ui.selectable_label(show, "Project Trash").clicked() {
+                if ui
+                    .selectable_label(show, tr.text("Project Trash"))
+                    .clicked()
+                {
                     self.projects.show_trash = !show;
                 }
             });
@@ -258,7 +270,7 @@ impl BrowserState {
             .filter_map(|(path, entry)| {
                 let title = files::title(path);
                 let name = normalize(&title);
-                let detail = entry.detail();
+                let detail = entry.detail(tr);
                 if !query.is_empty() {
                     let metadata = normalize(&detail);
                     if !query
@@ -283,8 +295,8 @@ impl BrowserState {
 
         results::count(ui, count_rect, rows.len(), "Matching projects");
         let reading = state.worker.is_some();
-        let prefix = if reading { "Reading projects…  " } else { "" };
-        results::status(ui, rows.len(), "project", "projects", prefix);
+        let busy = reading.then_some("Reading projects…");
+        results::status(ui, rows.len(), ("{0} projects", "{0} project"), busy);
         let mut list = egui::ScrollArea::vertical()
             .id_salt("browser-projects")
             .min_scrolled_height(0.0)
@@ -323,7 +335,7 @@ impl BrowserState {
                             ui.horizontal(|ui| {
                                 if is_open {
                                     ui.label(theme::secondary("●").color(theme::AMBER))
-                                        .on_hover_text("Current project");
+                                        .on_hover_text(tr.text("Current project"));
                                 }
                                 ui.add(egui::Button::new(&title).frame(false).truncate())
                                     .on_hover_text(path.to_string_lossy())
@@ -335,7 +347,7 @@ impl BrowserState {
                     .inner;
                 ui.ctx().accesskit_node_builder(response.id, |node| {
                     node.set_description(if is_open {
-                        format!("Current project · {detail}")
+                        tr.format("Current project · {0}", &[&detail])
                     } else {
                         detail.clone()
                     });
@@ -347,7 +359,8 @@ impl BrowserState {
                             .sense(egui::Sense::click()),
                     )
                     .on_hover_text(detail);
-                if entry.recovery_issue && ui.small_button("Copy recovery path").clicked() {
+                if entry.recovery_issue && ui.small_button(tr.text("Copy recovery path")).clicked()
+                {
                     ui.ctx().copy_text(path.display().to_string());
                 }
                 if state.interactive
@@ -362,22 +375,22 @@ impl BrowserState {
                         };
                         if !restorable
                             && ui
-                                .add_enabled(!is_open, egui::Button::new("Open"))
+                                .add_enabled(!is_open, egui::Button::new(tr.text("Open")))
                                 .clicked()
                         {
                             state.action = Some(ProjectAction::Open(target()));
                             ui.close();
                         }
-                        let reveal = format!("Show in {}", crate::file_reveal::manager_name());
+                        let reveal = results::show_in(tr);
                         if ui.button(reveal).clicked() {
                             state.action = Some(ProjectAction::Reveal(target()));
                             ui.close();
                         }
                         ui.separator();
                         let label = if restorable {
-                            "Restore to original location"
+                            tr.text("Restore to original location")
                         } else {
-                            "Move to Project Trash…"
+                            tr.text("Move to Project Trash…")
                         };
                         if ui
                             .add_enabled(
@@ -407,7 +420,7 @@ impl BrowserState {
                                         && revision.owned()
                                         && !entry.recovery_issue
                                         && !self.system_trash.busy(),
-                                    egui::Button::new("Move to System Trash…"),
+                                    egui::Button::new(tr.text("Move to System Trash…")),
                                 )
                                 .clicked()
                         {
@@ -425,7 +438,7 @@ impl BrowserState {
                             egui::WidgetInfo::labeled(
                                 egui::WidgetType::Button,
                                 true,
-                                "Project actions",
+                                tr.text("Project actions"),
                             )
                         });
                         menu_area.union(details)
@@ -460,11 +473,11 @@ impl BrowserState {
         {
             let dialog = egui::Modal::new("project-system-trash".into()).show(ui.ctx(), |ui| {
                 ui.set_max_width(420.0);
-                ui.heading("Move project to System Trash?");
+                ui.heading(tr.text("Move project to System Trash?"));
                 ui.label(target.path.display().to_string());
-                ui.label("Restore from System Trash first, then from Project Trash. Emptying System Trash can permanently delete this project.");
+                ui.label(tr.text("Restore from System Trash first, then from Project Trash. Emptying System Trash can permanently delete this project."));
                 ui.horizontal(|ui| {
-                    (ui.button("Cancel").clicked(), ui.button("Move to System Trash").clicked())
+                    (ui.button(tr.text("Cancel")).clicked(), ui.button(tr.text("Move to System Trash")).clicked())
                 }).inner
             });
             if dialog.inner.1 {
@@ -605,9 +618,11 @@ struct Entry {
 }
 
 impl Entry {
-    fn detail(&self) -> String {
+    fn detail(&self, tr: &Translation) -> String {
         if self.recovery_issue {
-            return "Working copy needs review. Recover the bundle manually.".into();
+            return tr
+                .text("Working copy needs review. Recover the bundle manually.")
+                .to_owned();
         }
         let mut parts = Vec::new();
         if let Some(date) = ndms_history::format_project_modified_date(self.stamp.modified) {
@@ -621,13 +636,9 @@ impl Entry {
                 parts.push(key.short().into());
             }
             parts.push(time_text(summary.seconds, 0));
-            parts.push(if summary.tracks == 1 {
-                "1 track".into()
-            } else {
-                format!("{} tracks", summary.tracks)
-            });
+            parts.push(tr.count("{0} tracks", "{0} track", summary.tracks));
         } else {
-            parts.push("Project metadata unavailable".into());
+            parts.push(tr.text("Project metadata unavailable").into());
         }
         parts.join(" · ")
     }

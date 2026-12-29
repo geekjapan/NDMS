@@ -1057,3 +1057,22 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
         assert_eq!(fs::read(other).unwrap(), saved_bytes);
     }
 }
+
+#[test]
+fn the_browser_follows_the_language_of_the_settings() {
+    let mut ui = DesktopBrowser::new(ProjectDocument::new());
+    ui.tab("Instruments");
+    ui.app.settings.current.language = crate::settings::Language::Japanese;
+    ui.frame(vec![]);
+    let output = ui.frame(vec![]);
+    for text in ["楽器", "シンセ", "機器を検索"] {
+        assert!(visible_text(&output, text).is_some(), "{text}");
+    }
+
+    ui.app.settings.current.language = crate::settings::Language::English;
+    ui.frame(vec![]);
+    let output = ui.frame(vec![]);
+    for text in ["Instruments", "Synths", "Search devices"] {
+        assert!(visible_text(&output, text).is_some(), "{text}");
+    }
+}
