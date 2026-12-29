@@ -10,6 +10,8 @@ use crate::device;
 use crate::edit::{Candidate, list, object};
 use crate::{DeviceId, DeviceKind, HostedEffect, SessionError, TrackId, identity::Identities};
 
+mod vst3_recovery;
+
 pub(crate) fn id(node: &Value) -> Result<Option<PluginId>, SessionError> {
     match node.get("pluginId").filter(|value| !value.is_null()) {
         None => Ok(None),

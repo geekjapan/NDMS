@@ -55,7 +55,7 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
     }
     // Two slots can become identical when one capture reuses the other's JPEG.
     if let Shape::Array(record @ ("TrackDto" | "DeviceDto")) = shape
-        && same_rows_after_preview_edits(before, after, record)
+        && same_rows_after_hosted_edits(before, after, record)
     {
         return Ok(());
     }
@@ -155,7 +155,7 @@ impl<'a> Pairing<'a> {
         if record == "DeviceDto"
             && let Some(updated) = self.new.get(old_index)
             && !self.new_matched[old_index]
-            && same_hosted_device_after_preview_edit(original, updated, "builtinKind")
+            && same_hosted_device_after_edit(original, updated, "builtinKind")
         {
             self.new_matched[old_index] = true;
             return Some(old_index);
@@ -237,7 +237,7 @@ impl<'a> Pairing<'a> {
     }
 }
 
-fn same_rows_after_preview_edits(before: &Value, after: &Value, record: &str) -> bool {
+fn same_rows_after_hosted_edits(before: &Value, after: &Value, record: &str) -> bool {
     let (Some(before), Some(after)) = (before.as_array(), after.as_array()) else {
         return false;
     };
@@ -245,14 +245,14 @@ fn same_rows_after_preview_edits(before: &Value, after: &Value, record: &str) ->
         && before.iter().zip(after).all(|(old, new)| {
             old == new
                 || match record {
-                    "TrackDto" => same_track_after_preview_edits(old, new),
-                    "DeviceDto" => same_hosted_device_after_preview_edit(old, new, "builtinKind"),
+                    "TrackDto" => same_track_after_hosted_edits(old, new),
+                    "DeviceDto" => same_hosted_device_after_edit(old, new, "builtinKind"),
                     _ => false,
                 }
         })
 }
 
-fn same_track_after_preview_edits(before: &Value, after: &Value) -> bool {
+fn same_track_after_hosted_edits(before: &Value, after: &Value) -> bool {
     let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
         return false;
     };
@@ -263,18 +263,24 @@ fn same_track_after_preview_edits(before: &Value, after: &Value) -> bool {
             || instrument
                 .0
                 .zip(instrument.1)
-                .is_some_and(|(old, new)| same_hosted_device_after_preview_edit(old, new, "kind")))
+                .is_some_and(|(old, new)| same_hosted_device_after_edit(old, new, "kind")))
         && (devices.0 == devices.1
             || devices
                 .0
                 .zip(devices.1)
-                .is_some_and(|(old, new)| same_rows_after_preview_edits(old, new, "DeviceDto")))
+                .is_some_and(|(old, new)| same_rows_after_hosted_edits(old, new, "DeviceDto")))
 }
 
-fn same_hosted_device_after_preview_edit(before: &Value, after: &Value, kind: &str) -> bool {
+fn same_hosted_device_after_edit(before: &Value, after: &Value, kind: &str) -> bool {
     let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
         return false;
     };
+    if before.get(kind).and_then(Value::as_i64) != Some(-1) {
+        return false;
+    }
+    if same_vst3_after_relink(before, after) || same_vst3_after_relink(after, before) {
+        return true;
+    }
     let old_preview = before.get("preview");
     let new_preview = after.get("preview");
     let references = [
@@ -283,11 +289,10 @@ fn same_hosted_device_after_preview_edit(before: &Value, after: &Value, kind: &s
         before.get("state"),
         after.get("state"),
     ];
-    before.get(kind).and_then(Value::as_i64) == Some(-1)
-        && before
-            .get("pluginId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty())
+    before
+        .get("pluginId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
         && old_preview != new_preview
         && [old_preview, new_preview]
             .into_iter()
@@ -301,6 +306,24 @@ fn same_hosted_device_after_preview_edit(before: &Value, after: &Value, kind: &s
             .iter()
             .all(|value| matches!(value, None | Some(Value::Null | Value::String(_))))
         && same_fields_except(before, after, &["preview", "state"])
+}
+
+fn same_vst3_after_relink(legacy: &Map<String, Value>, linked: &Map<String, Value>) -> bool {
+    let Some(saved) = legacy
+        .get("pluginId")
+        .and_then(Value::as_str)
+        .and_then(ndms_project::vst3_identity::LegacyVst3::parse)
+    else {
+        return false;
+    };
+    let Some(current) = linked.get("pluginId").and_then(Value::as_str) else {
+        return false;
+    };
+    saved.matches_id(current)
+        && (legacy.get("pluginName") == linked.get("pluginName")
+            || (legacy.get("pluginName").is_none_or(Value::is_null)
+                && linked.get("pluginName").and_then(Value::as_str) == Some(saved.name)))
+        && same_fields_except(legacy, linked, &["pluginId", "pluginName"])
 }
 
 fn same_fields_except(

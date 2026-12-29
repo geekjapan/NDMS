@@ -29,6 +29,7 @@ pub use staged_state::MAX_STATE_BYTES;
 
 pub use note_starts::{NoteStartValue, NoteStarts};
 mod tempo;
+pub mod vst3_identity;
 #[cfg(windows)]
 pub mod windows_files;
 
