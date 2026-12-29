@@ -40,6 +40,7 @@ mod platform;
 mod storage;
 
 const ROOT: ViewportId = ViewportId::ROOT;
+const TEXTURE_SIDE: usize = 8192;
 
 pub(crate) trait WindowApp: eframe::App {
     fn update_window(
@@ -86,7 +87,7 @@ impl View {
             &window,
             Some(window.scale_factor() as f32),
             window.theme(),
-            Some(8192),
+            Some(TEXTURE_SIDE),
         );
         state.init_accesskit(events, &window, proxy.clone());
         let mut info = ViewportInfo::default();
@@ -180,6 +181,84 @@ fn f2119_x11_ime_shutdown_keeps_the_next_shortcut_and_respects_real_composition(
 struct Children {
     inputs: BTreeMap<ViewportId, RawInput>,
     frames: Vec<(ViewportId, FullOutput)>,
+}
+
+/// Immediate windows borrow the desktop. Collect their frames synchronously,
+/// then create or update native windows with the active event loop.
+fn collect_children(children: &Rc<RefCell<Children>>) {
+    let weak = Rc::downgrade(children);
+    Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let children = weak.upgrade().expect("running desktop");
+        let id = viewport.ids.this;
+        let mut input = children
+            .borrow_mut()
+            .inputs
+            .remove(&id)
+            .unwrap_or_else(|| RawInput {
+                viewport_id: id,
+                screen_rect: viewport
+                    .builder
+                    .inner_size
+                    .map(|size| egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                focused: false,
+                // egui rebuilds the shared font atlas when this changes, which would
+                // garble the text the parent has already laid out in this frame.
+                max_texture_side: Some(ctx.input(|input| input.max_texture_side)),
+                ..Default::default()
+            });
+        input.viewports.entry(id).or_default().parent = Some(viewport.ids.parent);
+        let frame = ctx.run(input, viewport.viewport_ui_cb);
+        children.borrow_mut().frames.push((id, frame));
+    });
+}
+
+#[test]
+fn opening_a_child_window_keeps_the_text_of_its_parent() {
+    let children = Rc::new(RefCell::new(Children::default()));
+    collect_children(&children);
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    let size = [320, 80];
+    let mut canvas = Canvas::new([0, 0], egui::Color32::BLACK);
+    let mut draw = |open: bool| {
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size[0] as f32, size[1] as f32),
+            )),
+            max_texture_side: Some(TEXTURE_SIDE),
+            ..Default::default()
+        };
+        let label = |ctx: &Context, text: &str| {
+            egui::CentralPanel::default().show(ctx, |ui| ui.label(text));
+        };
+        let root = ctx.run(input, |ctx| {
+            label(ctx, "120.0 BPM · 4/4 · Bar 1");
+            if open {
+                ctx.show_viewport_immediate(
+                    ViewportId::from_hash_of("child"),
+                    ViewportBuilder::default().with_inner_size([300., 60.]),
+                    |ctx, _| label(ctx, "Zyxwv 9876"),
+                );
+            }
+        });
+        let mut frames = std::mem::take(&mut children.borrow_mut().frames);
+        assert_eq!(frames.len(), usize::from(open));
+        frames.push((ROOT, root));
+        let mut shown = Vec::new();
+        for (_, frame) in frames {
+            let meshes = ctx.tessellate(frame.shapes, 1.);
+            shown = canvas
+                .desktop_frame(size, 1., meshes, frame.textures_delta)
+                .unwrap()
+                .to_vec();
+        }
+        shown
+    };
+    let alone = draw(false);
+    assert!(alone.iter().any(|&value| value != alone[0]));
+    assert!(draw(true) == alone, "the parent's text changed");
+    assert!(draw(true) == alone);
 }
 
 pub(crate) enum Method {
@@ -375,29 +454,7 @@ pub(crate) fn run<A: WindowApp>(
     });
     ctx.set_embed_viewports(false);
     let children = Rc::new(RefCell::new(Children::default()));
-    let weak = Rc::downgrade(&children);
-    // Immediate windows borrow the desktop. Collect their frames synchronously,
-    // then create or update native windows with the active event loop.
-    Context::set_immediate_viewport_renderer(move |ctx, viewport| {
-        let children = weak.upgrade().expect("running desktop");
-        let id = viewport.ids.this;
-        let mut input = children
-            .borrow_mut()
-            .inputs
-            .remove(&id)
-            .unwrap_or_else(|| RawInput {
-                viewport_id: id,
-                screen_rect: viewport
-                    .builder
-                    .inner_size
-                    .map(|size| egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                focused: false,
-                ..Default::default()
-            });
-        input.viewports.entry(id).or_default().parent = Some(viewport.ids.parent);
-        let frame = ctx.run(input, viewport.viewport_ui_cb);
-        children.borrow_mut().frames.push((id, frame));
-    });
+    collect_children(&children);
     let mut runner = Runner {
         ctx,
         proxy: events.create_proxy(),
