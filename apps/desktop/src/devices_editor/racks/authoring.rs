@@ -84,6 +84,7 @@ pub(super) struct RackEditor<'a> {
     session: &'a ProjectSession,
     host: i32,
     outer_chain: Option<usize>,
+    pub(super) mapping: Option<usize>,
     drum_audition: bool,
     meters: Option<&'a crate::playback::DeviceMeters>,
     #[cfg(any(
@@ -200,6 +201,7 @@ impl<'a> RackEditor<'a> {
                 DeviceKind::Midi => -1000 - card.slot as i32,
             },
             outer_chain: None,
+            mapping: None,
             drum_audition: surface.drum_audition,
             meters: surface.meters,
             #[cfg(any(
@@ -225,6 +227,7 @@ impl<'a> RackEditor<'a> {
             session: self.session,
             host: ndms_racks::grouping::DRUM_BASE - outer_chain as i32,
             outer_chain: Some(outer_chain),
+            mapping: None,
             drum_audition: false,
             meters: self.meters,
             #[cfg(any(
@@ -399,6 +402,10 @@ impl RackControls {
     }
 
     pub(super) fn show(&self, ui: &mut Ui, chains: &[ChainDetails], edit: &mut RackEditor<'_>) {
+        if let Some(index) = edit.mapping {
+            self.macros.map_mode(ui, index, self.selector, edit);
+            return;
+        }
         let key = ui.make_persistent_id(("rack-zones", edit.rack));
         let mut zones_open = ui.data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
         let add = ui

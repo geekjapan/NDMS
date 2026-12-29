@@ -4,11 +4,11 @@
 
 use eframe::egui::{self, Stroke, Ui};
 use ndms_racks::{MacroMapping, RackKind, RackState};
-use ndms_session::{RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
+use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
-use super::super::collapse_title;
+use super::super::{ChildAddress, ChildDetails, collapse_title, parameter_groups};
 use super::zones::{Bar, bar};
-use super::{RackEditor, edit_name, scalar};
+use super::{ChainControls, RackControls, RackEditor, edit_name, scalar};
 use crate::{mixer, theme};
 
 const MAPPING_LIMIT: usize = 8192;
@@ -28,7 +28,98 @@ struct Target {
     max: f32,
 }
 
+impl RackControls {
+    pub(in super::super) fn map_mix(
+        &self,
+        ui: &mut Ui,
+        chain: usize,
+        controls: &ChainControls,
+        edit: &mut RackEditor<'_>,
+    ) {
+        for (name, parameter, current) in [
+            ("Chain gain", RackMixParameter::Gain, controls.gain),
+            ("Chain pan", RackMixParameter::Pan, controls.pan),
+        ] {
+            self.macros.pick_scalar(
+                ui,
+                edit,
+                RackMappingTarget::ChainMix { chain, parameter },
+                name,
+                current,
+            );
+        }
+    }
+
+    pub(in super::super) fn map_child(
+        &self,
+        ui: &mut Ui,
+        chain: usize,
+        address: ChildAddress,
+        child: &ChildDetails,
+        edit: &mut RackEditor<'_>,
+    ) {
+        if let Some(nested) = &child.rack {
+            let macros = &nested.controls.macros;
+            for (parameter, &value) in macros.values.iter().enumerate() {
+                self.macros.pick_scalar(
+                    ui,
+                    edit,
+                    RackMappingTarget::Instrument { chain, parameter },
+                    &macros.title(parameter),
+                    value,
+                );
+            }
+            return;
+        }
+        let Ok(params) = &child.parameters else {
+            ui.label(theme::secondary("No available controls."));
+            return;
+        };
+        let slot = address.slot;
+        let mut available = false;
+        for param in params {
+            let parameter = param.index;
+            let destination = match address.kind {
+                DeviceKind::Instrument => RackMappingTarget::Instrument { chain, parameter },
+                DeviceKind::Audio => RackMappingTarget::Audio {
+                    chain,
+                    slot,
+                    parameter,
+                },
+                DeviceKind::Midi => RackMappingTarget::Midi {
+                    chain,
+                    slot,
+                    parameter,
+                },
+            };
+            if let Some(target) = self
+                .macros
+                .targets
+                .iter()
+                .find(|target| target.edit == destination)
+            {
+                available = true;
+                self.macros
+                    .pick_control(ui, edit, target, param.value() as f32, |ui| {
+                        parameter_groups(ui, std::slice::from_ref(param), None, |_, _| {});
+                    });
+            }
+        }
+        if !available {
+            ui.label(theme::secondary("No available controls."));
+        }
+    }
+}
+
 impl Macros {
+    fn title(&self, index: usize) -> String {
+        if self.names[index].is_empty() {
+            format!("Macro {}", index + 1)
+        } else {
+            self.names[index].clone()
+        }
+    }
+
     pub(super) fn from_state(rack: &RackState) -> Self {
         let mut targets = Vec::new();
         if matches!(rack.kind, RackKind::Audio | RackKind::Midi) {
@@ -204,11 +295,7 @@ impl Macros {
 
     pub(super) fn show_slots(&self, ui: &mut Ui, edit: &mut RackEditor<'_>, graphs: bool) {
         for (index, name) in self.names.iter().enumerate() {
-            let title = if name.is_empty() {
-                format!("Macro {}", index + 1)
-            } else {
-                name.clone()
-            };
+            let title = self.title(index);
             egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
@@ -249,7 +336,17 @@ impl Macros {
                             name: None,
                         });
                     });
-                    self.add_mapping(ui, index, edit);
+                    ui.horizontal_wrapped(|ui| {
+                        if graphs
+                            && ui
+                                .button("Map")
+                                .on_hover_text("Pick controls on the rack's devices")
+                                .clicked()
+                        {
+                            edit.mapping = Some(index);
+                        }
+                        self.add_mapping(ui, index, edit);
+                    });
                     for (id, mapping) in self
                         .mappings
                         .iter()
@@ -305,13 +402,173 @@ impl Macros {
             return;
         };
         ui.label("Map selector to macro");
-        for (index, name) in self.names.iter().enumerate() {
-            let title = if name.is_empty() {
-                format!("Macro {}", index + 1)
-            } else {
-                name.clone()
-            };
+        for index in 0..self.names.len() {
+            let title = self.title(index);
             self.map_target(ui, index, target, &title, edit);
+        }
+    }
+
+    fn mapped(&self, target: &Target) -> Option<usize> {
+        self.mappings
+            .iter()
+            .position(|entry| (entry.chain, entry.device, entry.parameter) == target.address)
+    }
+
+    fn assign(&self, index: usize, target: &Target, min: f32, max: f32, edit: &mut RackEditor<'_>) {
+        let request = RackEdit::AddMapping {
+            macro_index: index,
+            target: target.edit,
+            min: f64::from(min),
+            max: f64::from(max),
+        };
+        if self.mapped(target).is_some() {
+            edit.confirm("Reassign", target.label.clone(), request);
+        } else {
+            edit.apply(request);
+            if let Some(common) = self.common_curve(index)
+                && common.curve > 0
+                && let Some(&(curve, _)) = CURVES
+                    .iter()
+                    .find(|(curve, _)| *curve as i32 == common.curve)
+            {
+                edit.apply(RackEdit::SetMapping {
+                    index: self.mappings.len(),
+                    min: None,
+                    max: None,
+                    curve: Some(curve),
+                });
+            }
+        }
+    }
+
+    fn pick_scalar(
+        &self,
+        ui: &mut Ui,
+        edit: &mut RackEditor<'_>,
+        destination: RackMappingTarget,
+        label: &str,
+        current: f32,
+    ) {
+        if let Some(target) = self
+            .targets
+            .iter()
+            .find(|target| target.edit == destination)
+        {
+            self.pick_control(ui, edit, target, current, |ui| {
+                scalar(
+                    ui,
+                    label,
+                    current,
+                    f64::from(target.min)..=f64::from(target.max),
+                    |_| {},
+                );
+            });
+        }
+    }
+
+    pub(super) fn map_mode(
+        &self,
+        ui: &mut Ui,
+        index: usize,
+        selector: f32,
+        edit: &mut RackEditor<'_>,
+    ) {
+        let mut done = false;
+        ui.horizontal_wrapped(|ui| {
+            done = ui.button("Done").clicked();
+            ui.colored_label(
+                theme::color(theme::SOLO),
+                format!("Mapping Macro {}", index + 1),
+            );
+            if !self.names[index].is_empty() {
+                ui.add(egui::Label::new(&self.names[index]).truncate());
+            }
+        });
+        ui.label(theme::secondary(
+            "Click a control to map or unmap it. Esc finishes mapping.",
+        ));
+        if done || (edit.confirmation.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            edit.mapping = None;
+        } else {
+            self.pick_scalar(
+                ui,
+                edit,
+                RackMappingTarget::Selector,
+                "Rack selector",
+                selector,
+            );
+        }
+    }
+
+    fn pick_control(
+        &self,
+        ui: &mut Ui,
+        edit: &mut RackEditor<'_>,
+        target: &Target,
+        current: f32,
+        draw: impl FnOnce(&mut Ui),
+    ) {
+        let Some(index) = edit.mapping else { return };
+        let existing = self.mapped(target);
+        let on_this = existing.filter(|&i| self.mappings[i].macro_index == index as i32);
+        let enabled = existing.is_some() || self.mappings.len() < MAPPING_LIMIT;
+        let row = ui
+            .scope(|ui| {
+                let opacity = ui.opacity();
+                ui.disable();
+                if enabled {
+                    ui.set_opacity(opacity);
+                }
+                draw(ui);
+            })
+            .response;
+        if !enabled {
+            return;
+        }
+        let id = ui.make_persistent_id((edit.rack, edit.stamp.revision, index, target.address));
+        let response = ui.interact(row.rect, id, egui::Sense::click());
+        let color = if on_this.is_some() {
+            theme::AMBER
+        } else {
+            theme::SOLO
+        };
+        let width = if response.hovered() || response.has_focus() {
+            2.0
+        } else {
+            1.0
+        };
+        ui.painter().rect_stroke(
+            row.rect.expand(1.0),
+            3,
+            Stroke::new(width, theme::color(color)),
+            egui::StrokeKind::Inside,
+        );
+        let action = if on_this.is_some() {
+            "Unmap"
+        } else if existing.is_some() {
+            "Reassign"
+        } else {
+            "Map"
+        };
+        let title = format!("{action} {}", target.label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &title));
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(title)
+            .clicked()
+        {
+            if let Some(index) = on_this {
+                edit.remove(target.label.clone(), RackEdit::RemoveMapping { index });
+            } else {
+                let radius = 0.3 * (target.max - target.min);
+                self.assign(
+                    index,
+                    target,
+                    (current - radius).max(target.min),
+                    (current + radius).min(target.max),
+                    edit,
+                );
+            }
         }
     }
 
@@ -323,40 +580,14 @@ impl Macros {
         title: &str,
         edit: &mut RackEditor<'_>,
     ) {
-        let existing = self
-            .mappings
-            .iter()
-            .find(|entry| (entry.chain, entry.device, entry.parameter) == target.address);
-        let same_macro = existing.is_some_and(|map| map.macro_index == index as i32);
+        let existing = self.mapped(target);
+        let same_macro = existing.is_some_and(|i| self.mappings[i].macro_index == index as i32);
         let enabled = !same_macro && (existing.is_some() || self.mappings.len() < MAPPING_LIMIT);
         if ui
             .add_enabled(enabled, egui::Button::new(title).truncate())
             .clicked()
         {
-            let request = RackEdit::AddMapping {
-                macro_index: index,
-                target: target.edit,
-                min: f64::from(target.min),
-                max: f64::from(target.max),
-            };
-            if existing.is_some() {
-                edit.confirm("Reassign", target.label.clone(), request);
-            } else {
-                edit.apply(request);
-                if let Some(common) = self.common_curve(index)
-                    && common.curve > 0
-                    && let Some(&(curve, _)) = CURVES
-                        .iter()
-                        .find(|(curve, _)| *curve as i32 == common.curve)
-                {
-                    edit.apply(RackEdit::SetMapping {
-                        index: self.mappings.len(),
-                        min: None,
-                        max: None,
-                        curve: Some(curve),
-                    });
-                }
-            }
+            self.assign(index, target, target.min, target.max, edit);
             ui.close();
         }
     }

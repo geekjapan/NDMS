@@ -30,6 +30,7 @@ pub(super) struct RackInspector {
     loaded: Option<(CacheKey, LoadResult)>,
     pending_focus: Option<(CacheKey, DockControls)>,
     confirmation: Option<ConfirmRackEdit>,
+    mapping: Option<(DeviceId, usize)>,
 }
 
 pub(super) struct RackSurface<'a> {
@@ -68,6 +69,9 @@ impl RackInspector {
     }
 
     pub(super) fn refresh(&mut self, doc: &ProjectDocument, stamp: Stamp, card: Option<Card<'_>>) {
+        self.mapping = self
+            .mapping
+            .filter(|(rack, _)| card.is_some_and(|card| card.id == *rack));
         self.pending_focus = self.pending_focus.filter(|(key, _)| {
             key.stamp == stamp && card.is_some_and(|selected| selected.id == key.device)
         });
@@ -170,7 +174,12 @@ impl RackInspector {
                 let dock = surface
                     .dock
                     .or_else(|| Some(DockControls::window(chain.language)));
+                edit.mapping = self
+                    .mapping
+                    .filter(|(rack, _)| *rack == card.id)
+                    .map(|(_, index)| index);
                 details.show(ui, &mut edit, None, dock, &mut open);
+                self.mapping = edit.mapping.map(|index| (card.id, index));
             }
             Some((_, Err(error))) => {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
@@ -413,14 +422,18 @@ impl RackDetails {
             let header = egui::CollapsingHeader::new(collapse_title(ui, chain.title()))
                 .id_salt(index)
                 .show(ui, |ui| {
-                    chain.controls.show(
-                        ui,
-                        self.controls.kind,
-                        &chain.name,
-                        index,
-                        &self.chains,
-                        edit,
-                    );
+                    if edit.mapping.is_some() {
+                        self.controls.map_mix(ui, index, &chain.controls, edit);
+                    } else {
+                        chain.controls.show(
+                            ui,
+                            self.controls.kind,
+                            &chain.name,
+                            index,
+                            &self.chains,
+                            edit,
+                        );
+                    }
                     self.show_children(ui, index, edit, outer_chain, dock, open);
                 });
             child_interaction::chain_row(
@@ -466,6 +479,10 @@ impl RackDetails {
                     return;
                 };
                 let mut body = |ui: &mut Ui, edit: &mut RackEditor<'_>| {
+                    if edit.mapping.is_some() {
+                        self.controls.map_child(ui, index, address, child, edit);
+                        return;
+                    }
                     if address.kind != DeviceKind::Instrument {
                         child_actions(ui, index, address, child, edit);
                     }
@@ -521,6 +538,9 @@ impl RackDetails {
                         edit,
                         body,
                     );
+                }
+                if edit.mapping.is_some() {
+                    return;
                 }
                 let location = WindowChild::Rack {
                     outer_chain,

@@ -132,3 +132,201 @@ fn macro_preview_and_inverted_range_show_the_shaped_position() {
         );
     }
 }
+
+#[test]
+fn picking_child_controls_maps_only_the_selected_instance_through_reorder_and_history() {
+    use crate::devices_editor::tests::frame_with_events;
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = edit(RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 4,
+    });
+    apply(
+        &mut session,
+        &[
+            add.clone(),
+            add,
+            Command::SetRackDeviceParameter {
+                rack,
+                chain: 0,
+                kind: DeviceKind::Audio,
+                slot: 1,
+                index: 0,
+                value: 12.0,
+            },
+        ],
+    );
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    let press = |editor: &mut DeviceEditor, session: &ProjectSession, text| {
+        click(&ctx, editor, session, track, text)
+    };
+    for label in ["Macros", "Macro 1", "Map", "Chain 1"] {
+        assert!(press(&mut editor, &session, label).is_empty());
+    }
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let second = shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Utility" => {
+                Some(t.pos + 0.5 * t.galley.size())
+            }
+            _ => None,
+        })
+        .nth(1)
+        .expect("second Utility");
+    assert!(
+        frame(&ctx, &mut editor, &session, track, Some(second))
+            .1
+            .is_empty()
+    );
+    let before = session.rack_state(rack).unwrap();
+    let pick = press(&mut editor, &session, "12.000");
+    apply(&mut session, &pick);
+    let mapped = session.rack_state(rack).unwrap();
+    assert_eq!(mapped.mappings.len(), 1);
+    let first = mapped.mappings[0];
+    assert_eq!(
+        (
+            first.macro_index,
+            first.chain,
+            first.device,
+            first.parameter
+        ),
+        (0, 0, 1, 0)
+    );
+    assert!((first.min + 2.4).abs() < 0.0001);
+    assert_eq!(first.max, 24.0);
+    assert_eq!(mapped.chains[0].effects[0], before.chains[0].effects[0]);
+    assert_eq!(mapped.chains[0].effects[1].params[0], first.min);
+    load(&mut editor, &session, track);
+    let second_pick = press(&mut editor, &session, "Balance");
+    apply(&mut session, &second_pick);
+    let both = session.rack_state(rack).unwrap();
+    assert_eq!(both.mappings.len(), 2);
+    let second = both.mappings[1];
+    assert_eq!((second.device, second.parameter), (1, 1));
+    load(&mut editor, &session, track);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let gain = text_position(&shapes, "Gain · dB");
+    let (_, edits) = frame_with_events(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![egui::Event::PointerMoved(gain), pointer_button(gain, true)],
+    );
+    assert!(edits.is_empty());
+    apply(
+        &mut session,
+        &[Command::MoveRackChild {
+            rack,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 1,
+            index: 0,
+        }],
+    );
+    load(&mut editor, &session, track);
+    let (_, edits) = frame_with_events(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![pointer_button(gain, false)],
+    );
+    assert!(edits.is_empty());
+    assert!(!editor.racks.has_confirmation());
+    let moved = session.rack_state(rack).unwrap();
+    assert!(moved.mappings.iter().all(|m| m.device == 0));
+    assert_eq!(moved.chains[0].effects[1], before.chains[0].effects[0]);
+    assert_eq!(moved.chains[0].effects[0], both.chains[0].effects[1]);
+    assert_saved_rack(&session, track, DeviceKind::Audio, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), both);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), mapped);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    for expected in [mapped, both, moved] {
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), expected);
+    }
+}
+
+#[test]
+fn direct_mapping_cancel_and_confirm_keep_the_original_curve_and_range() {
+    use crate::devices_editor::tests::frame_with_events;
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::AddMapping {
+                macro_index: 1,
+                target: RackMappingTarget::Selector,
+                min: 0.9,
+                max: 0.1,
+            }),
+            edit(RackEdit::SetMacroCurve {
+                index: 1,
+                curve: RackMappingCurve::Smooth,
+            }),
+        ],
+    );
+    let before = session.rack_state(rack).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in [
+        "Macros",
+        "Macro 1",
+        "Map",
+        "Rack selector",
+        "Cancel",
+        "Rack selector",
+    ] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    let confirm = click(&ctx, &mut editor, &session, track, "Confirm reassign");
+    apply(&mut session, &confirm);
+    let after = session.rack_state(rack).unwrap();
+    let mut expected = before.clone();
+    expected.mappings[0].macro_index = 0;
+    assert_eq!(after, expected);
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "Rack selector").is_empty());
+    let remove = click(&ctx, &mut editor, &session, track, "Confirm remove");
+    apply(&mut session, &remove);
+    assert!(session.rack_state(rack).unwrap().mappings.is_empty());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    load(&mut editor, &session, track);
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (_, commands) = frame_with_events(&ctx, &mut editor, &session, track, vec![escape]);
+    assert!(commands.is_empty());
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    text_position(&shapes, "Map");
+    assert!(find_text_position(&shapes, "Done").is_none());
+    assert!(click(&ctx, &mut editor, &session, track, "Map").is_empty());
+    assert!(click(&ctx, &mut editor, &session, track, "Done").is_empty());
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
