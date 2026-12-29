@@ -805,3 +805,61 @@ fn f1121_live_cards_follow_rendered_notes_then_stop_and_reopen_idle() {
         }
     }
 }
+
+#[test]
+fn f1121_selectors_follow_the_requested_scope_and_edit_its_release_diamond() {
+    use crate::devices_editor::tests::{test_context, text_position};
+    for (kind, initial, selected, position, id) in [
+        (9, "Operator A", "Operator B", 34, "brcurve"),
+        (9, "Operator A", "Operator C", 36, "crcurve"),
+        (9, "Operator A", "Operator D", 38, "drcurve"),
+        (18, "Lower A", "Lower B", 26, "lo.b.fenvrcurve"),
+        (18, "Lower A", "Upper A", 32, "up.a.fenvrcurve"),
+        (18, "Lower A", "Upper B", 32, "up.b.fenvrcurve"),
+    ] {
+        let song = session(kind as u32);
+        let ctx = test_context();
+        let mut scope = [4.; 40];
+        scope[position..position + 2].copy_from_slice(&[3., 0.5]);
+        let draw = |events| frame(&ctx, &song, events, &scope);
+        let click = |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                primary(pos, true),
+                primary(pos, false),
+            ]
+        };
+        let (out, _) = draw(vec![]);
+        let combo = text_position(&out.shapes, initial);
+        draw(click(combo));
+        let option = text_position(&draw(vec![]).0.shapes, selected);
+        draw(click(option));
+        let (out, _) = draw(vec![]);
+        text_position(&out.shapes, selected);
+        let dots = circles(&out, 3.2);
+        assert_eq!(dots.len(), 1, "{selected}");
+        let release = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(path) if path.closed && path.points.len() == 4 => {
+                    Some(path.points[0] + egui::vec2(0., 3.5))
+                }
+                _ => None,
+            })
+            .nth(1)
+            .unwrap();
+        assert!(
+            release.distance(dots[0]) < 0.01,
+            "{selected} {release:?} {dots:?}"
+        );
+        let to = release - egui::vec2(0., 18.);
+        draw(vec![Event::PointerMoved(release), primary(release, true)]);
+        draw(vec![Event::PointerMoved(to)]);
+        let commands = draw(vec![primary(to, false)]).1;
+        assert!(
+            matches!(commands.as_slice(),[Command::SetDeviceParameter{index,..}] if *index==parameter_index(kind,id)),
+            "{selected} {commands:?}"
+        );
+    }
+}
