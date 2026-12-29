@@ -592,6 +592,21 @@ fn f2154_focused_track_headers_take_rebound_edit_keys() {
         .collect();
     ui.app.settings.current = serde_json::from_value(json!({"shortcuts":shortcuts})).unwrap();
     let output = ui.frame(vec![]);
+    // The menu shows the keys as they are bound (MenuKit.cs 42-65).
+    let menu = right_click(&mut ui, title(row(&output, "Lead")));
+    let nodes = menu.platform_output.accesskit_update.unwrap().nodes;
+    for (label, key) in [
+        ("Copy tracks", "F5"),
+        ("Cut tracks", "F6"),
+        ("Paste tracks", "F7"),
+        ("Duplicate tracks", "F8"),
+        // The second key, Delete, is the one shown and stays as it was.
+        ("Delete tracks", "Delete"),
+    ] {
+        let item = nodes.iter().find(|(_, node)| node.label() == Some(label));
+        assert_eq!(item.unwrap().1.keyboard_shortcut(), Some(key), "{label}");
+    }
+    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
     click(&mut ui, title(row(&output, "Lead")), Modifiers::NONE);
 
     for (default, modifiers) in [

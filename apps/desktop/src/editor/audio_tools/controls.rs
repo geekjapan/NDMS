@@ -6,8 +6,7 @@ use super::edits::{
     self, Bounds, CleanOptions, CopiedEnvelope, Item, Shape, ShapeOptions, TimeRange, Transform,
 };
 use super::{
-    ClipId, Frame, Key, Lane, Modifiers, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum,
-    pos2, side_panel,
+    ClipId, Frame, Lane, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum, pos2, side_panel,
 };
 use crate::settings::loc;
 
@@ -717,14 +716,6 @@ impl Controls {
         use crate::settings::Shortcut::{
             EditCopy, EditCut, EditDelete, EditDuplicate, EditPaste, EditSelectAll,
         };
-        let between = response.ctx.input_mut(|input| {
-            let pressed = input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
-            if pressed {
-                let paste = |event: &egui::Event| matches!(event, egui::Event::Paste(_));
-                input.events.retain(|event| !paste(event));
-            }
-            pressed
-        });
         let keys = [
             EditSelectAll,
             EditDuplicate,
@@ -733,18 +724,17 @@ impl Controls {
             EditCut,
             EditPaste,
         ];
-        let shortcut = if between {
-            Some(Action::Paste { between, at: None })
-        } else {
-            crate::settings::pressed(&response.ctx, &keys).map(|key| match key {
-                EditSelectAll => Action::All,
-                EditDuplicate => Action::Duplicate,
-                EditDelete => Action::Delete,
-                EditCopy => Action::Copy,
-                EditCut => Action::Cut,
-                _ => Action::Paste { between, at: None },
-            })
-        };
+        let shortcut = crate::settings::pressed(&response.ctx, &keys).map(|key| match key {
+            EditSelectAll => Action::All,
+            EditDuplicate => Action::Duplicate,
+            EditDelete => Action::Delete,
+            EditCopy => Action::Copy,
+            EditCut => Action::Cut,
+            _ => Action::Paste {
+                between: false,
+                at: None,
+            },
+        });
         if self.pending.is_none() {
             self.pending = shortcut;
         }
