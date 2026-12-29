@@ -10,6 +10,7 @@ pub(crate) struct ModularHeaders<'a> {
     pub(crate) menu: TrackMenu<'a>,
     pub(crate) show_cue: bool,
     pub(crate) processing: Vec<TrackId>,
+    pub(crate) beat: f64,
 }
 
 impl ModularHeaders<'_> {
@@ -38,6 +39,7 @@ impl ModularHeaders<'_> {
                 arrangement.sync_selection(session, song);
                 let outline = Outline::new(session, song);
                 let links = GroupLinks::read(session);
+                let header_mix = crate::mixer::HeaderMix::new(ui, session, self.beat);
                 let rows = Rows::new(&arrangement.sizing, &outline, song, |_| 0.);
                 ui.spacing_mut().item_spacing.y = 0.;
                 let scroll = rows.show(
@@ -62,6 +64,7 @@ impl ModularHeaders<'_> {
                                 song,
                                 &outline,
                                 &links,
+                                &header_mix,
                                 self.menu,
                                 self.show_cue,
                                 self.processing.contains(&track.id),

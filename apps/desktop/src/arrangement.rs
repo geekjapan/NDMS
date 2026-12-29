@@ -1178,6 +1178,7 @@ impl Arrangement {
             processing_tracks,
         } = pending_audio_track.unwrap_or_default();
         let links = GroupLinks::read(session);
+        let header_mix = crate::mixer::HeaderMix::new(ui, session, position);
         let show_cue = cue_output
             .show_track_keys(crate::song::array(&session.document().manifest()["tracks"]));
         let mut result = ArrangementInput::default();
@@ -1594,6 +1595,7 @@ impl Arrangement {
                         song,
                         &outline,
                         &links,
+                        &header_mix,
                         track_menu,
                         show_cue,
                         processing_tracks.contains(&track.id),
@@ -2359,6 +2361,7 @@ impl Arrangement {
         song: &Song,
         outline: &Outline,
         links: &GroupLinks,
+        header_mix: &crate::mixer::HeaderMix,
         track_menu: TrackMenu<'_>,
         show_cue: bool,
         processing_audio: bool,
@@ -2629,7 +2632,7 @@ impl Arrangement {
             || crate::song::array(&route["automation"])
                 .iter()
                 .any(|lane| !crate::song::array(&lane["points"]).is_empty());
-        let picker = Rect::from_min_max(
+        let mut picker = Rect::from_min_max(
             rect.min
                 + if compact {
                     vec2(6., 24.)
@@ -2661,11 +2664,31 @@ impl Arrangement {
             && picker.width() >= 44.
             && picker.height() >= 20.
             && self.automation.shows(self.automation_mode, key);
+        // Volume and pan sit under the title, and under an open lane picker where both fit.
+        // A row below 50 points has the title alone (ArrangementView.Sizing.cs:76).
+        let (mix_left, mix_top) = match (compact, show_picker) {
+            (true, _) => (6., 25.),
+            (false, true) => (6., 61.),
+            (false, false) => (if show_key { 34. } else { 6. }, 35.),
+        };
+        let mix_area = Rect::from_min_max(
+            rect.min + vec2(mix_left, mix_top),
+            pos2(
+                target.right() - 3.,
+                rect.top() + mix_top + crate::mixer::HEADER_MIX_HEIGHT,
+            ),
+        );
+        let show_mix = rect.height() >= 50.
+            && mix_area.bottom() <= content_bottom
+            && !(compact && show_picker);
+        if show_mix && show_picker {
+            picker.max.y = mix_area.top() - 3.;
+        }
         let title_y = if !compact {
             23.
         } else if frozen {
             6.
-        } else if show_picker {
+        } else if show_picker || show_mix {
             title_center
         } else {
             (content_bottom - rect.top()) / 2.
@@ -2808,10 +2831,10 @@ impl Arrangement {
                 picker.width(),
                 crate::editor::LaneKind::Parameter,
             );
-        } else if !compact {
+        } else if !compact && !frozen && live_status.is_none() {
             title(
                 painter.with_clip_rect(target),
-                rect.left_top() + vec2(title_x, 43.0),
+                rect.left_top() + vec2(title_x, 59.0),
                 &track_kind,
                 target.width() - title_x - 1.0,
                 11.0,
@@ -2821,7 +2844,7 @@ impl Arrangement {
         if let Some(status) = live_status.filter(|_| !compact && !show_picker) {
             title(
                 painter.with_clip_rect(target),
-                rect.left_top() + vec2(title_x, 58.0),
+                rect.left_top() + vec2(title_x, 59.0),
                 status,
                 target.width() - title_x - 5.0,
                 11.0,
@@ -2832,7 +2855,7 @@ impl Arrangement {
             let (x, y, height, size) = if compact {
                 (title_x, 12.0, 12.0, 10.0)
             } else {
-                (title_x, 50.0, 16.0, 11.0)
+                (title_x, 52.0, 14.0, 11.0)
             };
             let label = Rect::from_min_size(
                 rect.left_top() + vec2(x, y),
@@ -2890,6 +2913,18 @@ impl Arrangement {
                 pos2(target.right(), (target.top() + 32.0).min(content_bottom)),
             );
             self.start_header_drag(&response, ui, title, link_rect, track.id, stamp);
+        }
+        if show_mix {
+            header_mix.show(ui, mix_area, track, session, commands);
+            // Assistive pointers aim at the middle of a node. Keep them on the title.
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_bounds(egui::accesskit::Rect {
+                    x0: target.left().into(),
+                    y0: target.top().into(),
+                    x1: target.right().into(),
+                    y1: mix_area.top().into(),
+                });
+            });
         }
         let mute = Rect::from_min_size(
             pos2(

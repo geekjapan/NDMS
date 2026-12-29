@@ -8,16 +8,23 @@ use super::*;
 pub(super) enum Scale {
     Gain,
     Pan,
+    /// The pan of a track header, which Nota writes from 50L to 50R (PanBar.cs).
+    HeaderPan,
     Send,
 }
 
 impl Scale {
-    fn format(self, value: f64) -> String {
+    pub(super) fn format(self, value: f64) -> String {
         match self {
             Self::Gain if value <= 0.001 => "−∞ dB".into(),
             Self::Gain => format!("{:+.1} dB", 20.0 * value.log10()).replace('-', "−"),
-            Self::Pan => {
-                let amount = (100.0 * value.abs()).round();
+            Self::Pan | Self::HeaderPan => {
+                let full = if matches!(self, Self::Pan) {
+                    100.0
+                } else {
+                    50.0
+                };
+                let amount = (full * value.abs()).round();
                 if amount == 0.0 {
                     "C".into()
                 } else {
@@ -32,6 +39,8 @@ impl Scale {
         match self {
             Self::Gain => parse_gain(text, max, -60.0),
             Self::Pan => parse_pan(text, 100.0),
+            Self::HeaderPan if text.trim_end().ends_with('%') => parse_pan(text, 100.0),
+            Self::HeaderPan => Some((parse_pan(text, 100.0)? * 2.0).clamp(-1.0, 1.0)),
             Self::Send => {
                 let text = clean(text);
                 let text = text.strip_prefix("send ").unwrap_or(&text).trim();
@@ -235,6 +244,38 @@ pub(super) fn field(
     name: &str,
     stamp: Stamp,
 ) -> egui::Response {
+    let response = entry(ui, value, range, scale, name, stamp);
+    if ui.is_rect_visible(response.rect) {
+        ui.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<(Id, egui::LayerId)>>(Id::new(FIELDS))
+                .push((response.id, ui.layer_id()));
+        });
+    }
+    if response.has_focus() {
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    response
+}
+
+/// A typed value outside the mixer's own Tab order.
+pub(super) fn entry(
+    ui: &mut Ui,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    scale: Scale,
+    name: &str,
+    stamp: Stamp,
+) -> egui::Response {
     let id = ui.next_auto_id();
     let owner = id.with("mixer-edit-stamp");
     let previous = ui.data(|data| data.get_temp::<(Stamp, String)>(owner));
@@ -266,7 +307,6 @@ pub(super) fn field(
     );
     debug_assert_eq!(id, response.id);
     let focused = response.has_focus();
-    let visible = ui.is_rect_visible(response.rect);
     if focused && (starting || response.double_clicked()) {
         select_all(ui, id, &start);
     }
@@ -276,24 +316,7 @@ pub(super) fn field(
         } else {
             data.remove::<(Stamp, String)>(owner);
         }
-        if visible {
-            data.get_temp_mut_or_default::<Vec<(Id, egui::LayerId)>>(Id::new(FIELDS))
-                .push((id, ui.layer_id()));
-        }
     });
-    if focused {
-        ui.memory_mut(|memory| {
-            memory.set_focus_lock_filter(
-                id,
-                egui::EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    ..Default::default()
-                },
-            );
-        });
-    }
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::drag_value(true, *value);
         info.label = Some(name.into());
