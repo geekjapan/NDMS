@@ -184,6 +184,33 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
 }
 
 #[test]
+fn starting_exactly_on_a_control_point_dispatches_both_chase_and_recorded_values() {
+    let midi = loop_with_controllers(2, true);
+    let mut player = midi.new_player();
+    for frame in [21000, 21001, 20999, 21000] {
+        player.seek(frame);
+        let mut controls = Vec::new();
+        player
+            .process(&midi, 23, |event| {
+                if let Some(value) = control_value(event.kind) {
+                    controls.push((event.frame_offset, value));
+                }
+            })
+            .unwrap();
+        let pedal = (64, 127);
+        let wheel = (128, 12288);
+        let mut expected = vec![(0, (64, 0))];
+        if frame == 21000 {
+            expected.extend([(0, pedal), (0, pedal), (0, wheel), (0, wheel)]);
+        } else {
+            let at = u32::from(frame < 21000);
+            expected.extend([(at, pedal), (at, wheel)]);
+        }
+        assert_eq!(controls, expected, "start {frame}");
+    }
+}
+
+#[test]
 fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
     let midi = timeline(
         json!([{"type":1,"midiClips":[{
