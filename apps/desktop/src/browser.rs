@@ -639,7 +639,7 @@ impl BrowserState {
     }
 
     fn rebuild_files(&mut self) {
-        self.index.reset();
+        self.index.reset(self.roots().cloned().collect());
         self.rebuild_navigation();
     }
 
@@ -3291,11 +3291,20 @@ impl BrowserState {
         let progress = Arc::new(Mutex::new(ImportPreview::default()));
         let worker_progress = Arc::downgrade(&progress);
         let worker_source = original_source.clone();
+        let library_root = self
+            .roots()
+            .find(|root| canonical.starts_with(root))
+            .cloned();
         let job = std::thread::Builder::new()
             .name("ndms-audio-import".into())
             .spawn(move || {
-                let staged = import_progress::stage(&canonical, &root, worker_progress)
-                    .map_err(|error| format!("Audio import failed: {error}"))?;
+                let staged = import_progress::stage(
+                    &canonical,
+                    &root,
+                    library_root.as_deref(),
+                    worker_progress,
+                )
+                .map_err(|error| format!("Audio import failed: {error}"))?;
                 let (tempo, transpose) = staged.facts.adjustments(warp_loops, project_key);
                 snapshot
                     .preview_local_audio(

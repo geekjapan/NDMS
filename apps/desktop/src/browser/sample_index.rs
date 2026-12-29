@@ -67,7 +67,7 @@ impl Record {
         })
     }
 
-    fn indexed(&self, path: &Path) -> Option<Indexed> {
+    fn indexed(&self, path: &Path, root: Option<&Path>) -> Option<Indexed> {
         let stats = SampleSummary {
             duration: self.duration,
             bpm: self.bpm,
@@ -75,7 +75,7 @@ impl Record {
             tail_ratio: self.tail_ratio,
         };
         Some(Indexed {
-            facts: stats.classify(path),
+            facts: SampleFacts::classify_in(path, root, stats),
             timbre: Timbre::from_values(self.timbre).ok()?,
         })
     }
@@ -110,6 +110,7 @@ enum Update {
 
 fn index(
     paths: Vec<PathBuf>,
+    roots: &[PathBuf],
     cache: Option<&Path>,
     cancel: &Cancellation,
     send: mpsc::SyncSender<Update>,
@@ -135,7 +136,8 @@ fn index(
                     changed = true;
                     Record::read(&path, current, cancel)
                 })?;
-            let result = record.indexed(&path)?;
+            let root = roots.iter().find(|root| path.starts_with(root));
+            let result = record.indexed(&path, root.map(PathBuf::as_path))?;
             if path.to_str().is_some() {
                 records.insert(path.clone(), record);
             }
@@ -165,7 +167,7 @@ impl Drop for Worker {
 pub(super) struct Index {
     entries: BTreeMap<PathBuf, Indexed>,
     worker: Option<Worker>,
-    refresh: bool,
+    refresh: Option<Vec<PathBuf>>,
     priority: Vec<PathBuf>,
     skipped: usize,
     total: usize,
@@ -190,9 +192,9 @@ impl Index {
         self.priority = added;
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, roots: Vec<PathBuf>) {
         self.worker = None;
-        self.refresh = true;
+        self.refresh = Some(roots);
         self.entries.clear();
         self.similar = None;
         self.error = None;
@@ -200,7 +202,7 @@ impl Index {
     }
 
     pub(super) fn pump(&mut self, ctx: &Context, library: &[Entry], state: Option<&Path>) {
-        if std::mem::take(&mut self.refresh) {
+        if let Some(roots) = self.refresh.take() {
             let mut paths: Vec<_> = library
                 .iter()
                 .filter(|e| super::supported(&e.path))
@@ -217,7 +219,7 @@ impl Index {
             let token = cancel.clone();
             match std::thread::Builder::new()
                 .name("sample-index".into())
-                .spawn(move || index(paths, cache.as_deref(), &token, send))
+                .spawn(move || index(paths, &roots, cache.as_deref(), &token, send))
             {
                 Ok(_) => self.worker = Some(Worker { cancel, receive }),
                 Err(_) => self.error = Some("Could not start sample analysis."),
@@ -538,7 +540,9 @@ mod tests {
         let limit = Instant::now() + Duration::from_secs(15);
         loop {
             assert!(!browser.pump(ctx, &mut session, None, 0.).unwrap());
-            if browser.scans.is_empty() && !browser.index.refresh && browser.index.worker.is_none()
+            if browser.scans.is_empty()
+                && browser.index.refresh.is_none()
+                && browser.index.worker.is_none()
             {
                 break;
             }
@@ -865,9 +869,9 @@ mod tests {
         };
         let mut idx = Index::default();
         let ctx = Context::default();
-        idx.reset();
+        idx.reset(vec![root.clone()]);
         idx.pump(&ctx, &entries, Some(&root));
-        idx.reset();
+        idx.reset(vec![root.clone()]);
         idx.pump(&ctx, &entries, Some(&root));
         let limit = Instant::now() + Duration::from_secs(5);
         while idx.worker.is_some() {
@@ -878,7 +882,7 @@ mod tests {
         assert_eq!(idx.skipped, entries.len() - 1);
         assert_eq!(idx.entries.keys().collect::<Vec<_>>(), vec![&file]);
         assert_eq!(load(&cache).unwrap().len(), 1);
-        idx.reset();
+        idx.reset(vec![root.clone()]);
         assert!(idx.facts(&file).is_none());
     }
 
