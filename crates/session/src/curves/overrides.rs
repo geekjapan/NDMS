@@ -561,6 +561,11 @@ impl ProjectSession {
         }
     }
 
+    /// The tempo that plays with the playhead at this beat.
+    pub fn playing_bpm(&self, beat: f64) -> Result<f64, TimeError> {
+        Ok(self.playback_tempo()?.clock_bpm(beat))
+    }
+
     pub fn playback_document(&self) -> Result<Cow<'_, ProjectDocument>, SessionError> {
         let document = self.document();
         if self.manual_automation.is_empty() {

@@ -95,7 +95,7 @@ impl Translation {
         Self::render(english, self.text(english), Arguments::Text(args))
     }
 
-    pub(super) fn count(&self, english: &str, one: &str, n: usize) -> String {
+    pub(crate) fn count(&self, english: &str, one: &str, n: usize) -> String {
         let fallback = if n == 1 { one } else { english };
         let translated = match &self.pack {
             Some(pack) if pack.0.labels.contains_key(english) => {

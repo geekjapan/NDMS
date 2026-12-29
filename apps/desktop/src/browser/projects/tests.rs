@@ -271,12 +271,15 @@ fn summaries_survive_restart_and_invalidate_on_changed_or_invalid_manifests() {
         ..Default::default()
     };
     let first = read_projects(&sources, &Cache::new(), &AtomicBool::default());
-    let detail = first[&path].detail();
+    let detail = first[&path].detail(&Translation::default());
     assert!(detail.contains("/2001"));
     assert!(detail.ends_with("120 BPM · Am · 0:16 · 1 track"));
     let cache = root.join("cache.json");
     save_cache(&cache, &first).unwrap();
-    assert_eq!(load_cache(&cache).unwrap()[&path].detail(), detail);
+    assert_eq!(
+        load_cache(&cache).unwrap()[&path].detail(&Translation::default()),
+        detail
+    );
 
     let edited = fs::read_to_string(&manifest).unwrap().replace("120", "160");
     fs::write(&manifest, edited).unwrap();
@@ -287,7 +290,7 @@ fn summaries_survive_restart_and_invalidate_on_changed_or_invalid_manifests() {
     );
     assert!(
         changed[&path]
-            .detail()
+            .detail(&Translation::default())
             .ends_with("160 BPM · Am · 0:12 · 1 track")
     );
 
@@ -295,7 +298,7 @@ fn summaries_survive_restart_and_invalidate_on_changed_or_invalid_manifests() {
     let invalid = read_projects(&sources, &changed, &AtomicBool::default());
     assert!(
         invalid[&path]
-            .detail()
+            .detail(&Translation::default())
             .ends_with("Project metadata unavailable")
     );
     assert!(invalid[&path].summary.is_none());
@@ -348,7 +351,7 @@ fn f1788_lengths_use_the_project_tempo_and_empty_projects_show_none() {
     };
     let projects = read_projects(&sources, &Cache::new(), &AtomicBool::default());
     let shown = |path: &Path| {
-        let detail = projects[path].detail();
+        let detail = projects[path].detail(&Translation::default());
         detail.split_once("120 BPM").unwrap().1.to_owned()
     };
     assert_eq!(shown(&varied), " · 0:16 · 1 track");
@@ -369,7 +372,11 @@ fn f1788_lengths_use_the_project_tempo_and_empty_projects_show_none() {
         &load_cache(&cache).unwrap_or_default(),
         &AtomicBool::default(),
     );
-    assert!(reread[&varied].detail().ends_with(" · 0:16 · 1 track"));
+    assert!(
+        reread[&varied]
+            .detail(&Translation::default())
+            .ends_with(" · 0:16 · 1 track")
+    );
 }
 
 #[cfg(unix)]
@@ -444,12 +451,20 @@ fn audio_length_reloads_when_bundle_wav_changes_and_ignores_external_samples() {
     };
     let cancel = AtomicBool::default();
     let first = read_projects(&sources, &Cache::new(), &cancel);
-    assert!(first[&path].detail().ends_with("0:02 · 1 track"));
+    assert!(
+        first[&path]
+            .detail(&Translation::default())
+            .ends_with("0:02 · 1 track")
+    );
     let replacement = path.join("samples/replacement.wav");
     waveform(&replacement, 3);
     fs::rename(replacement, sample).unwrap();
     let edited = read_projects(&sources, &first, &cancel);
-    assert!(edited[&path].detail().ends_with("0:03 · 1 track"));
+    assert!(
+        edited[&path]
+            .detail(&Translation::default())
+            .ends_with("0:03 · 1 track")
+    );
 }
 
 fn right_click(app: &mut Desktop, ctx: &Context, pos: Pos2) -> FullOutput {
@@ -987,7 +1002,7 @@ fn f1839_project_trash_survives_parent_rename_and_manifest_replacement() {
     assert!(rows[&stored].trashed && rows[&stored].recovery_issue);
     assert!(
         rows[&stored]
-            .detail()
+            .detail(&Translation::default())
             .contains("Recover the bundle manually")
     );
 
