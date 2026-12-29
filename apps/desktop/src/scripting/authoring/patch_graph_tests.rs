@@ -294,7 +294,7 @@ fn callable_run_parameter_is_separate_from_its_event_input() {
 }
 
 #[test]
-fn selected_patch_proposal_shows_diff_and_preserves_manual_editor() {
+fn f2331_selecting_a_proposed_patch_opens_an_inert_editable_diff() {
     let mut app = Headless::new();
     let id = app
         .panel
@@ -319,8 +319,76 @@ fn selected_patch_proposal_shows_diff_and_preserves_manual_editor() {
     assert!(context.contains("pending proposal"));
     assert!(!context.contains("AI proposal"));
 
+    app.click("Show mine");
+    assert!(app.sees("Original"));
+    assert!(!app.sees("AI proposal"));
+    assert!(
+        app.panel
+            .author(Intent::SaveDraft, &mut app.session)
+            .is_err()
+    );
+    app.click("Show draft");
+    app.click("number\nvalue.number");
+    app.click("Remove block");
+    app.click("Undo patch edit");
+    assert!(app.sees("number\nvalue.number"));
+    app.click("Redo patch edit");
+    assert!(!app.sees("number\nvalue.number"));
+    assert_eq!(app.session.stamp(), before);
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        PATCH
+    );
+    assert!(app.panel.mcp_publications().next().is_none());
+    app.click("Save to project");
+    let saved = review_session_script(&app.session, 0).unwrap();
+    let data: Value = serde_json::from_str(saved.source()).unwrap();
+    assert_eq!(data["blocks"].as_array().unwrap().len(), 2);
+    assert_eq!(data["meta"]["name"], "AI proposal");
+    assert_eq!(data["futureData"]["preserve"], true);
+    assert!(!app.panel.has_mcp_draft(&id));
+    app.session.undo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        PATCH
+    );
+    app.session.redo(app.session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        saved.source()
+    );
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Draft.nota");
+    ndms_storage::save_as(app.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        review_session_script(&reopened, 0).unwrap().source(),
+        saved.source()
+    );
+}
+
+#[test]
+fn f2331_incoming_patch_leaves_unsaved_source_and_metadata_alone() {
+    let mut app = Headless::new();
+    let id = app
+        .panel
+        .stage_mcp_patch(&app.session, None, PATCH, "")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("Save to project");
+    let before = app.session.stamp();
+    let replacement = PATCH.replace("Original", "AI proposal");
+    app.click("Review Original");
     app.click("Edit");
     let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+    asset.name = "Manual title".into();
+    app.panel
+        .stage_mcp_patch(&app.session, Some(&id), &replacement, "")
+        .unwrap();
+    assert!(app.control("Review tool patch").1.is_disabled());
+    assert_eq!(app.panel.draft.as_ref().unwrap().asset.name, "Manual title");
+    let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+    asset.name = "Original".into();
     asset.source = PATCH.replace("Original", "Manual work");
     assert!(app.sees("AI proposal"));
     assert!(app.control("Review tool patch").1.is_disabled());
@@ -335,6 +403,48 @@ fn selected_patch_proposal_shows_diff_and_preserves_manual_editor() {
         review_session_script(&app.session, 0).unwrap().source(),
         PATCH
     );
+}
+
+#[test]
+fn f2331_new_proposal_follows_a_clean_editor_and_withdrawal_preserves_user_edits() {
+    for edited in [false, true] {
+        let mut app = Headless::new();
+        let id = app
+            .panel
+            .stage_mcp_patch(&app.session, None, PATCH, "")
+            .unwrap();
+        app.click("Review tool patch");
+        app.click("Save to project");
+        app.click("Review Original");
+        app.click("Edit");
+        let before = app.session.stamp();
+        let replacement = PATCH.replace("Original", "Incoming");
+        app.panel
+            .stage_mcp_patch(&app.session, Some(&id), &replacement, "Review this")
+            .unwrap();
+        assert!(app.sees("Show mine"));
+        assert_eq!(app.panel.draft.as_ref().unwrap().asset.source, replacement);
+        if edited {
+            app.click("number\nvalue.number");
+            app.click("Remove block");
+        }
+        let work = app.panel.draft.as_ref().unwrap().asset.clone();
+        app.panel.revoke_mcp_draft();
+        assert!(!app.panel.has_mcp_draft(&id));
+        if edited {
+            assert_eq!(app.panel.draft.as_ref().unwrap().asset, work);
+            assert!(
+                app.panel
+                    .author(Intent::SaveDraft, &mut app.session)
+                    .is_err()
+            );
+        }
+        assert_eq!(app.session.stamp(), before);
+        assert_eq!(
+            review_session_script(&app.session, 0).unwrap().source(),
+            PATCH
+        );
+    }
 }
 
 #[test]

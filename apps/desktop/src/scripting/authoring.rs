@@ -45,6 +45,31 @@ struct McpReview {
     origin: DraftOrigin,
     stamp: Stamp,
     request: String,
+    show_original: bool,
+    state: ReviewState,
+}
+
+enum ReviewState {
+    Explicit,
+    Preview(Box<ScriptAsset>),
+    Withdrawn,
+}
+
+impl McpDraft {
+    fn into_editor(mut self, automatic: bool) -> Draft {
+        self.draft.mcp_review = Some(McpReview {
+            origin: self.origin,
+            stamp: self.stamp,
+            request: self.request,
+            show_original: false,
+            state: if automatic {
+                ReviewState::Preview(Box::new(self.draft.asset.clone()))
+            } else {
+                ReviewState::Explicit
+            },
+        });
+        self.draft
+    }
 }
 
 pub(super) struct Draft {
@@ -200,15 +225,42 @@ impl Draft {
     ) -> Option<Intent> {
         let mut intent = None;
         let is_existing = self.original.is_some();
-        let mcp_review = self.mcp_review.as_ref();
-        if let Some(review) = mcp_review {
+        if let Some(review) = &mut self.mcp_review {
             ui.label(format!(
                 "{} draft · {}",
                 review.origin.label(),
                 super::display_source(&review.request)
             ));
-            ui.label("Review the source before saving. Running requires separate approval.");
+            if let Some(original) = &self.original {
+                let label = if review.show_original {
+                    "Show draft"
+                } else {
+                    "Show mine"
+                };
+                if ui.add(theme::quiet_button(label)).clicked() {
+                    review.show_original = !review.show_original;
+                }
+                if review.show_original {
+                    ui.label("Saved source");
+                    ScrollArea::vertical()
+                        .id_salt("saved-script-source")
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            ui.monospace(super::display_source(original.source()));
+                        });
+                    return None;
+                }
+            }
+            if matches!(review.state, ReviewState::Withdrawn) {
+                ui.colored_label(
+                    theme::DANGER,
+                    "Proposal withdrawn. Copy your edits before closing.",
+                );
+            } else {
+                ui.label("Review the source before saving. Running requires separate approval.");
+            }
         }
+        let mcp_review = self.mcp_review.as_ref();
         let asset = &mut self.asset;
         ui.horizontal_wrapped(|ui| {
             ui.label("Name");
@@ -266,7 +318,7 @@ impl Draft {
         if asset.kind != ScriptAssetKind::ToolPatch || self.patch_graph.raw {
             ui.label(hint);
             ScrollArea::vertical()
-                .id_salt(&asset.id)
+                .id_salt((&asset.id, mcp_review.is_some()))
                 .max_height(300.0)
                 .show(ui, |ui| {
                     let editor =
@@ -280,7 +332,10 @@ impl Draft {
         }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add(theme::primary_button("Save to project"))
+                .add_enabled(
+                    mcp_review.is_none_or(|review| !matches!(review.state, ReviewState::Withdrawn)),
+                    theme::primary_button("Save to project"),
+                )
                 .on_hover_text("Ctrl+S or ⌘+S in the source")
                 .clicked()
             {
@@ -421,6 +476,9 @@ impl Draft {
             if remove {
                 return Err("A proposed draft cannot remove a script.".into());
             }
+            if review.show_original || matches!(review.state, ReviewState::Withdrawn) {
+                return Err("Open a current proposal before saving it.".into());
+            }
             if review.stamp != session.stamp() {
                 return Err("The project changed since this draft was opened.".into());
             }
@@ -546,6 +604,7 @@ impl ScriptPanel {
         if let Some(draft) = &mut self.draft
             && draft.asset.kind == ScriptAssetKind::ToolPatch
             && !draft.patch_graph.raw
+            && !draft.mcp_review.as_ref().is_some_and(|r| r.show_original)
         {
             draft
                 .patch_graph
@@ -675,25 +734,65 @@ impl ScriptPanel {
 
     pub(crate) fn clear_stale_draft(&mut self, stamp: Stamp) {
         self.mcp_draft.take_if(|draft| draft.stamp != stamp);
+        self.withdraw_preview(|review| review.stamp != stamp);
     }
 
     pub(crate) fn revoke_mcp_draft(&mut self) {
         self.mcp_draft
             .take_if(|draft| draft.origin == DraftOrigin::Mcp);
+        self.withdraw_preview(|review| review.origin == DraftOrigin::Mcp);
+    }
+
+    fn withdraw_preview(&mut self, expired: impl FnOnce(&McpReview) -> bool) {
+        if let Some(draft) = &mut self.draft
+            && let Some(review) = &mut draft.mcp_review
+            && let ReviewState::Preview(incoming) = &review.state
+            && expired(review)
+        {
+            if draft.asset == **incoming {
+                self.draft = None;
+            } else {
+                review.state = ReviewState::Withdrawn;
+            }
+        }
     }
 
     pub(crate) fn has_mcp_draft(&self, id: &str) -> bool {
         self.mcp_draft
             .as_ref()
             .is_some_and(|draft| draft.draft.asset.id == id)
-            || self
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.asset.id == id && draft.mcp_review.is_some())
+            || self.draft.as_ref().is_some_and(|draft| {
+                draft.asset.id == id
+                    && draft
+                        .mcp_review
+                        .as_ref()
+                        .is_some_and(|review| !matches!(review.state, ReviewState::Withdrawn))
+            })
+    }
+
+    fn can_preview(&self, session: &ProjectSession, incoming: &Draft) -> bool {
+        let Some(original) = &incoming.original else {
+            return false;
+        };
+        if self.open_project_script() != Some(original) || self.busy() {
+            return false;
+        }
+        let Some(editor) = &self.draft else {
+            return original.verify_session(session).is_ok();
+        };
+        !editor.confirming_removal
+            && !editor.updating_project_from_library
+            && editor.asset.source == original.source()
+            && original
+                .project_index()
+                .and_then(|index| Draft::open(session, index).ok())
+                .is_some_and(|saved| {
+                    saved.original == editor.original && saved.asset == editor.asset
+                })
     }
 
     pub(super) fn show_mcp_draft(
-        &self,
+        &mut self,
         ui: &mut Ui,
         session: &ProjectSession,
         intent: &mut Option<Intent>,
@@ -703,6 +802,11 @@ impl ScriptPanel {
             .as_ref()
             .filter(|d| d.stamp == session.stamp())
         {
+            if self.can_preview(session, &draft.draft) {
+                let incoming = self.mcp_draft.take().expect("current proposal");
+                self.open_draft(incoming.into_editor(true));
+                return;
+            }
             let label = if draft.draft.asset.kind == ScriptAssetKind::ToolPatch {
                 "Review tool patch"
             } else {
@@ -916,18 +1020,8 @@ impl ScriptPanel {
                     return Err("Close the active editor before opening a draft.".into());
                 }
                 self.clear_stale_draft(session.stamp());
-                let McpDraft {
-                    origin,
-                    stamp,
-                    mut draft,
-                    request,
-                } = self.mcp_draft.take().ok_or("No current draft.")?;
-                draft.mcp_review = Some(McpReview {
-                    origin,
-                    stamp,
-                    request,
-                });
-                self.open_draft(draft);
+                let incoming = self.mcp_draft.take().ok_or("No current draft.")?;
+                self.open_draft(incoming.into_editor(false));
             }
             Intent::DiscardMcpDraft => self.mcp_draft = None,
             Intent::DiscardDraft => self.draft = None,
@@ -1730,5 +1824,5 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod javascript_tests;
