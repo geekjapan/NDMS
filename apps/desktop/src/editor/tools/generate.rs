@@ -951,6 +951,9 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 
 fn bend(t: f64, tension: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
+    if tension.abs() < 1e-6 {
+        return t;
+    }
     let power = 1.0 + tension.abs() * 3.0;
     if tension >= 0.0 {
         t.powf(power)
@@ -1052,5 +1055,13 @@ impl Editor {
         self.note = self.note.filter(|note| self.selected_notes.contains(note));
         self.update_note_index(target);
         started
+    }
+}
+
+#[test]
+fn near_zero_tension_keeps_strum_and_warp_linear() {
+    for sign in [-1., 1.] {
+        assert_eq!(bend(0.5, sign * 5e-7), 0.5);
+        assert_ne!(bend(0.5, sign * 1e-6), 0.5);
     }
 }
