@@ -5,15 +5,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    AssistantError, Cancellation, LocalModel, LocalModelInfo, LocalModelProtocol, ModelReply,
-    act_prompt,
+    AssistantError, Cancellation, LocalConversation, LocalModel, LocalModelInfo,
+    LocalModelProtocol, ModelReply, act_prompt,
 };
 use ndms_session::{ProjectSession, Stamp, TrackId};
 
 use super::{
     Mode,
     history::Turn,
-    tools::{Call, Offer},
+    tools::{Call, Offer, Published, Run, Sharing},
 };
 use crate::theme;
 
@@ -32,6 +32,7 @@ pub(super) struct Context<'a> {
 pub(super) struct Access<'a> {
     pub session: Option<&'a ProjectSession>,
     pub scripts: Option<&'a crate::scripting::ScriptPanel>,
+    pub device: Option<super::device::Device>,
     pub script_context: Option<&'a str>,
     pub previous: Option<&'a str>,
     pub chat_full: bool,
@@ -47,16 +48,18 @@ pub(super) struct LocalPanel {
     question: String,
     enabled: bool,
     offer_tools: bool,
+    sharing: Sharing,
     pub(super) pinned: Vec<String>,
     model: Option<LocalModel>,
     pending: Option<Pending>,
+    pub(super) continuation: Option<Run>,
     answer: Option<String>,
     status: Option<&'static str>,
     manual_query: Option<String>,
 }
 
 pub(super) enum Reply {
-    Ask(Turn),
+    Message(Turn),
     Act(Target, String),
     Tool(Box<Call>),
 }
@@ -82,7 +85,7 @@ struct Pending {
     target: Option<Target>,
     ask: Option<String>,
     cancellation: Cancellation,
-    offer: Option<Offer>,
+    run: Option<Run>,
     response: Receiver<Result<ModelReply, AssistantError>>,
 }
 
@@ -96,6 +99,7 @@ impl LocalPanel {
     pub fn cancel(&mut self) {
         self.pinned.clear();
         self.offer_tools = false;
+        self.sharing = Sharing::default();
         self.cancel_request();
         self.cancel_discovery();
         self.answer = None;
@@ -104,7 +108,9 @@ impl LocalPanel {
     }
 
     pub fn cancel_request(&mut self) {
-        if self.pending.take().is_some() {
+        let pending = self.pending.take();
+        let continuation = self.continuation.take();
+        if pending.is_some() || continuation.is_some() {
             self.status = Some("Request cancelled.");
         }
     }
@@ -159,6 +165,25 @@ impl LocalPanel {
         {
             self.cancel();
             self.status = Some("The edit context changed. Send a fresh request.");
+        }
+        let active = self
+            .pending
+            .as_ref()
+            .and_then(|p| p.run.as_ref())
+            .or(self.continuation.as_ref());
+        if active.is_some_and(|run| run.offer.script_context.as_deref() != access.script_context) {
+            self.cancel();
+            self.status = Some("The focused script changed. Send a fresh request.");
+        } else if let Some(run) = active
+            && let Err(reason) = run.offer.current(
+                access.session,
+                target.map(|t| t.track),
+                access.device,
+                access.scripts,
+            )
+        {
+            self.cancel();
+            self.status = Some(reason);
         }
         egui::CollapsingHeader::new("Local model")
             .default_open(false)
@@ -443,7 +468,10 @@ impl LocalPanel {
         context: Option<Context<'_>>,
         access: Access<'_>,
     ) {
-        if self.pending.is_some() {
+        if let Some(pending) = &self.pending {
+            if let Some(run) = &pending.run {
+                run.progress(ui);
+            }
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Waiting for the local model");
@@ -456,9 +484,40 @@ impl LocalPanel {
                 .request_repaint_after(std::time::Duration::from_millis(50));
             return;
         }
-        if mode == Mode::Ask && access.chat_full {
+        if let Some(run) = &self.continuation {
+            run.progress(ui);
+            ui.label("Review the result before sending it to this local model.");
+            egui::ScrollArea::vertical()
+                .id_salt(("continue-preview", run.chat.steps()))
+                .max_height(160.)
+                .show(ui, |ui| {
+                    let messages = run.chat.messages();
+                    if let Some(result) = messages.last().and_then(|m| m["content"].as_str()) {
+                        ui.monospace(result);
+                    }
+                    ui.collapsing("All messages and tools to send", |ui| {
+                        for message in messages {
+                            ui.monospace(serde_json::to_string_pretty(message).unwrap());
+                        }
+                        run.offer.definitions(ui);
+                    });
+                });
+            if ui
+                .add(theme::primary_button("Continue with result"))
+                .clicked()
+            {
+                let run = self.continuation.take().unwrap();
+                self.send(context.map(|c| c.target), None, run.chat, Some(run.offer));
+                ui.ctx().request_repaint();
+            } else if ui.add(theme::quiet_button("Stop here")).clicked() {
+                self.continuation = None;
+                self.status = Some("Stopped. The result stays in this chat.");
+            }
+            return;
+        }
+        if access.chat_full && (mode == Mode::Ask || self.offer_tools) {
             ui.label(theme::secondary(
-                "Start a new chat to send another Ask request.",
+                "Start a new chat to send another request.",
             ));
             return;
         }
@@ -474,27 +533,49 @@ impl LocalPanel {
         let can_offer = !access.chat_full && (mode == Mode::Ask || target.is_some());
         let offer = access.session.filter(|_| can_offer).and_then(|session| {
             ui.checkbox(&mut self.offer_tools, "Offer tools")
-                .on_hover_text("Include matching built-in tools and enabled tools you published. Review each call before it runs.");
-            (self.offer_tools && !request.is_empty()).then(|| {
-                Offer::new(
+                .on_hover_text("Show built-in tools and choose which published tools to include. Review each call before it runs.");
+            if !self.offer_tools {
+                self.sharing = Sharing::default();
+                return None;
+            }
+            let published = Published::collect(access.scripts, session);
+            published.choose(ui,mode,&mut self.sharing);
+            (!request.is_empty()).then(|| {
+                let mut offer = Offer::new(
                     session,
-                    access.scripts,
+                    published.shared(&self.sharing),
                     target.map(|t| t.track),
+                    access.device,
                     request,
                     access.previous,
                     &self.pinned,
-                )
+                );
+                offer.script_context = access.script_context.map(str::to_owned);
+                offer
             })
         });
         let submission = match (mode, context) {
             (Mode::Ask, _) => Some((None, ask_prompt(request, access.script_context))),
-            (Mode::Act, Some(context)) if offer.is_some() => Some((
-                Some(context.target),
-                format!(
-                    "Propose one tool call. Use trackId {} for the selected track. Request: {request}",
-                    serde_json::json!(context.target.track)
-                ),
-            )),
+            (Mode::Act, Some(context)) if offer.is_some() => {
+                let track = context.target.track;
+                let device = access
+                    .device
+                    .map(|device| {
+                        format!(
+                            " Use device {} for the selected device.",
+                            device.address(track)
+                        )
+                    })
+                    .unwrap_or_default();
+                let prompt = format!(
+                    "Propose one tool call at a time. Use apply_edits for related mix changes. Answer in text when done. Use trackId {} for the selected track.{device} Request: {request}",
+                    serde_json::json!(track)
+                );
+                Some((
+                    Some(context.target),
+                    ask_prompt(&prompt, access.script_context),
+                ))
+            }
             (Mode::Act, Some(context)) => {
                 act_prompt(request, context.session, context.target.track)
                     .map(|prompt| (Some(context.target), prompt))
@@ -512,10 +593,7 @@ impl LocalPanel {
                     .show(ui, |ui| {
                         ui.monospace(prompt);
                         if let Some(offer) = &offer {
-                            ui.label("Tool definitions shared with this request");
-                            for tool in &offer.tools {
-                                ui.monospace(tool.function().to_string());
-                            }
+                            offer.definitions(ui);
                         }
                     });
                 if LocalModel::validate_prompt(prompt).is_err() {
@@ -545,9 +623,11 @@ impl LocalPanel {
             .add_enabled(!busy && ready, theme::primary_button("Send to local model"))
             .clicked()
             && let Some((target, prompt)) = submission
+            && let Some(model) = &self.model
+            && let Ok(chat) = model.conversation(&prompt)
         {
             let ask = target.is_none().then(|| request.to_owned());
-            self.send(target, prompt, ask, offer);
+            self.send(target, ask, chat, offer);
             ui.ctx().request_repaint();
         }
     }
@@ -555,13 +635,10 @@ impl LocalPanel {
     fn send(
         &mut self,
         target: Option<Target>,
-        prompt: String,
         ask: Option<String>,
+        chat: LocalConversation,
         offer: Option<Offer>,
     ) {
-        let Some(model) = self.model.clone() else {
-            return;
-        };
         let (send, response) = mpsc::channel();
         let cancellation = Cancellation::default();
         let request = cancellation.clone();
@@ -569,16 +646,20 @@ impl LocalPanel {
         self.status = None;
         let tools = offer.as_ref().map(|o| o.tools.clone()).unwrap_or_default();
         self.pinned.clear();
+        let run = offer.map(|offer| Run {
+            offer,
+            chat: chat.clone(),
+        });
         if std::thread::Builder::new()
             .name("ndms-assistant-request".into())
             .spawn(move || {
-                let _ = send.send(model.reply_with_tools(&prompt, &tools, &request));
+                let _ = send.send(chat.reply(&tools, &request));
             })
             .is_ok()
         {
             self.pending = Some(Pending {
                 target,
-                offer,
+                run,
                 ask,
                 response,
                 cancellation,
@@ -600,7 +681,7 @@ impl LocalPanel {
         let cancellation = Cancellation::default();
         self.pending = Some(Pending {
             target,
-            offer: None,
+            run: None,
             ask: question.map(str::to_owned),
             cancellation: cancellation.clone(),
             response,
@@ -617,19 +698,22 @@ impl LocalPanel {
         };
         let target = pending.target;
         let ask = pending.ask.take();
-        let offer = pending.offer.take();
+        let run = pending.run.take();
         self.pending = None;
         match result {
-            Ok(ModelReply::ToolCall { name, arguments }) => offer?
-                .proposal(&name, arguments)
+            Ok(ModelReply::ToolCall {
+                id,
+                name,
+                arguments,
+            }) => run?
+                .proposal(id, &name, arguments)
                 .map(|call| Reply::Tool(Box::new(call))),
-            Ok(ModelReply::Text(_)) if offer.is_some() && target.is_some() => {
-                self.status = Some("No tool was proposed. Try a more specific request.");
-                None
+            Ok(ModelReply::Text(answer)) if run.is_some() => {
+                Some(Reply::Message(Turn::message(run?.offer.question, answer)))
             }
             Ok(ModelReply::Text(answer)) => match target {
                 Some(target) => Some(Reply::Act(target, answer)),
-                None => ask.map(|question| Reply::Ask(Turn::message(question, answer))),
+                None => ask.map(|question| Reply::Message(Turn::message(question, answer))),
             },
             Err(AssistantError::Cancelled) => None,
             Err(_) => {

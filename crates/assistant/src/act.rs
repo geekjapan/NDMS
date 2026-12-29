@@ -82,6 +82,7 @@ pub fn propose_act(
             }
             Command::SetVolume { .. }
             | Command::SetPan { .. }
+            | Command::SetSend { .. }
             | Command::SetMute { .. }
             | Command::SetSolo { .. }
             | Command::SetTempo { .. }

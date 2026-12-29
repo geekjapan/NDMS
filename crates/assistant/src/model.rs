@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 
 use crate::{AssistantError, Cancellation, ToolDescriptor};
 
+mod conversation;
+pub use conversation::LocalConversation;
+
 const MAX_PROMPT_BYTES: usize = 4096;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -20,7 +23,11 @@ const MAX_QUANTIZATION_BYTES: usize = 32;
 /// Explicit opt-in to an already running model service on numeric loopback.
 pub enum ModelReply {
     Text(String),
-    ToolCall { name: String, arguments: Value },
+    ToolCall {
+        id: Option<String>,
+        name: String,
+        arguments: Value,
+    },
 }
 
 impl ToolDescriptor {
@@ -244,14 +251,23 @@ impl LocalModel {
         cancel: &Cancellation,
     ) -> Result<ModelReply, AssistantError> {
         cancel.check()?;
-        Self::validate_prompt(prompt)?;
+        self.conversation(prompt)?.reply(tools, cancel)
+    }
+
+    fn reply_to(
+        &self,
+        messages: &[Value],
+        tools: &[ToolDescriptor],
+        cancel: &Cancellation,
+    ) -> Result<ModelReply, AssistantError> {
+        cancel.check()?;
         let tools = tools.to_vec();
         if self.active.swap(true, Ordering::AcqRel) {
             return Err(AssistantError::ModelUnavailable);
         }
         let ticket = ActiveCall(self.active.clone());
         let model = self.clone();
-        let prompt = prompt.to_owned();
+        let messages = messages.to_vec();
         let cancelled = cancel.clone();
         let (send, receive) = mpsc::channel();
         std::thread::Builder::new()
@@ -259,7 +275,7 @@ impl LocalModel {
             .spawn(move || {
                 let result = cancelled
                     .check()
-                    .and_then(|()| model.request(&prompt, &tools));
+                    .and_then(|()| model.request(&messages, &tools));
                 drop(ticket);
                 let _ = send.send(result);
             })
@@ -281,12 +297,12 @@ impl LocalModel {
 
     fn request(
         &self,
-        prompt: &str,
+        messages: &[Value],
         tools: &[ToolDescriptor],
     ) -> Result<ModelReply, AssistantError> {
         let mut request = json!({
             "model": self.name,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "stream": false,
         });
         if !tools.is_empty() {
@@ -359,7 +375,17 @@ fn parse_call(call: &Value, tools: &[ToolDescriptor]) -> Result<ModelReply, Assi
     if !arguments.is_object() || arguments.to_string().len() > MAX_REPLY_BYTES {
         return Err(AssistantError::InvalidModelResponse);
     }
+    let id = match &call["id"] {
+        Value::Null => None,
+        Value::String(id)
+            if !id.trim().is_empty() && id.len() <= 128 && !id.chars().any(char::is_control) =>
+        {
+            Some(id.clone())
+        }
+        _ => return Err(AssistantError::InvalidModelResponse),
+    };
     Ok(ModelReply::ToolCall {
+        id,
         name: name.to_owned(),
         arguments,
     })

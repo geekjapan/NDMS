@@ -586,7 +586,7 @@ fn nodes(frame: &egui::FullOutput) -> &[(NodeId, Node)] {
         .nodes
 }
 
-fn control<'a>(frame: &'a egui::FullOutput, text: &str) -> Option<&'a (NodeId, Node)> {
+pub(super) fn control<'a>(frame: &'a egui::FullOutput, text: &str) -> Option<&'a (NodeId, Node)> {
     nodes(frame).iter().find(|(_, node)| {
         node.placeholder() == Some(text) || node.label().or(node.value()) == Some(text)
     })
@@ -617,7 +617,7 @@ fn wait_for(
     }
 }
 
-fn assert_no_request(listener: &TcpListener) {
+pub(super) fn assert_no_request(listener: &TcpListener) {
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
@@ -656,7 +656,7 @@ fn accept_request(listener: &TcpListener) -> TcpStream {
     stream
 }
 
-fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
+pub(super) fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
     let mut stream = accept_request(listener);
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();

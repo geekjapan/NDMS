@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::{scripting::ScriptPanel, theme};
 
+mod device;
 mod history;
 mod local;
 pub(crate) mod manual;
@@ -53,6 +54,7 @@ struct Proposal {
 struct Draft {
     tempo: Option<f64>,
     track: Option<TrackId>,
+    device: Option<device::Device>,
     volume: Option<f64>,
     name: Option<String>,
 }
@@ -73,6 +75,7 @@ impl AssistantPanel {
     pub(crate) fn project_opened(&mut self, document: &ndms_project::ProjectDocument) {
         self.mode = Mode::Ask;
         self.tool = None;
+        self.local.clear_question();
         self.history.open_project(document);
         self.end_manual_walk();
     }
@@ -82,6 +85,10 @@ impl AssistantPanel {
         before: &ndms_project::ProjectDocument,
         after: &ndms_project::ProjectDocument,
     ) {
+        if !before.root().as_os_str().is_empty() && before.root() != after.root() {
+            self.cancel_turn();
+            self.local.clear_question();
+        }
         self.history.project_saved(before, after);
     }
 
@@ -110,7 +117,7 @@ impl AssistantPanel {
 
     pub(crate) fn cancel_turn(&mut self) {
         self.local.cancel_request();
-        self.tool = None;
+        self.stop_tool("Stopped");
         self.proposal = None;
     }
 
@@ -118,7 +125,7 @@ impl AssistantPanel {
         self.end_manual_walk();
         self.semantic = None;
         self.local.cancel();
-        self.tool = None;
+        self.stop_tool("Stopped");
         if self
             .proposal
             .as_ref()
@@ -147,10 +154,7 @@ impl AssistantPanel {
             });
         }
 
-        if self
-            .history
-            .show(ui, mode == Mode::Ask || self.history.last_is_tool())
-        {
+        if self.history.show(ui) {
             self.mode = Mode::Ask;
             mode = Mode::Ask;
             self.proposal = None;
@@ -161,9 +165,7 @@ impl AssistantPanel {
             self.status = None;
         }
         let running = self.tool.as_ref().and_then(|call| call.running());
-        if mode == Mode::Ask || running.is_some() || self.history.last_is_tool() {
-            self.history.show_transcript(ui, running);
-        }
+        self.history.show_transcript(ui, running);
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut mode, Mode::Ask, "Ask");
@@ -176,15 +178,30 @@ impl AssistantPanel {
             ));
         } else if self.mode != mode {
             self.mode = mode;
+            self.history.enter_mode(mode);
             self.end_manual_walk();
             self.proposal = None;
             self.local.cancel();
-            self.tool = None;
+            self.stop_tool("Stopped");
             self.status = None;
         }
         ui.separator();
+        let script_context = if !recording && self.local.enabled() {
+            scripts
+                .filter(|(_, visible)| *visible)
+                .map(|(panel, _)| panel)
+                .zip(session)
+                .and_then(|(scripts, session)| scripts.assistant_script_context(session))
+        } else {
+            None
+        };
         if self.tool.is_some() {
-            return self.show_tool(ui, session);
+            return self.show_tool(
+                ui,
+                session,
+                scripts.map(|(panel, _)| panel),
+                script_context.as_deref(),
+            );
         }
         if !recording && mode == Mode::Ask {
             self.manual_model_controls(ui);
@@ -211,15 +228,6 @@ impl AssistantPanel {
         } else {
             None
         };
-        let script_context = if !recording && mode == Mode::Ask && self.local.enabled() {
-            scripts
-                .filter(|(_, visible)| *visible)
-                .map(|(panel, _)| panel)
-                .zip(session)
-                .and_then(|(scripts, session)| scripts.assistant_script_context(session))
-        } else {
-            None
-        };
         if let Some(reply) = self.local.show(
             ui,
             mode,
@@ -227,6 +235,7 @@ impl AssistantPanel {
             recording,
             local::Access {
                 session,
+                device: self.draft.device.filter(|_| mode == Mode::Act),
                 scripts: scripts.map(|(panel, _)| panel),
                 previous: self.history.previous_question(),
                 chat_full: self.history.full(),
@@ -243,7 +252,7 @@ impl AssistantPanel {
                         self.receive_model_proposal(session, target, &reply);
                     }
                 }
-                local::Reply::Ask(turn) => {
+                local::Reply::Message(turn) => {
                     if let Err(answer) = self.history.record(turn) {
                         self.local.show_unsaved_answer(answer);
                     }
@@ -524,8 +533,10 @@ impl Draft {
         if self.track != previous {
             self.volume = None;
             self.name = None;
+            self.device = None;
         }
-        if let Some((_, track)) = self.selected(session) {
+        if let Some((id, track)) = self.selected(session) {
+            device::choose(ui, session, id, track, &mut self.device);
             ui.horizontal(|ui| {
                 let volume = track["volume"].as_f64().unwrap_or(1.0);
                 if toggle(ui, &mut self.volume, "Volume", volume)
@@ -613,6 +624,13 @@ fn model_summary(before: &Value, after: &Value, track: Option<usize>) -> Vec<Str
             summary.push(format!("{track} {key} · {old} → {new}"));
         }
     }
+    for bus in 0..4 {
+        let old = before["sends"][bus].as_f64().unwrap_or_default();
+        let new = after["sends"][bus].as_f64().unwrap_or_default();
+        if old != new {
+            summary.push(format!("{track} send {} · {old} → {new}", bus + 1));
+        }
+    }
     for key in ["mute", "solo"] {
         let old = before[key].as_bool().unwrap_or(false);
         let new = after[key].as_bool().unwrap_or(false);
@@ -687,7 +705,7 @@ mod tests {
                 tempo: Some(148.0),
                 track: session.track_id(0),
                 volume: Some(0.35),
-                name: None,
+                ..Default::default()
             },
             ..Default::default()
         };

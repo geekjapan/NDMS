@@ -139,6 +139,7 @@ pub(super) struct History {
     saved: Saved,
     current: Option<usize>,
     draft: Chat,
+    first_visible: usize,
     confirm_remove: bool,
     confirm_switch: Option<Destination>,
     rename: Option<String>,
@@ -227,15 +228,15 @@ impl History {
         }
     }
 
-    pub(super) fn previous_question(&self) -> Option<&str> {
-        self.draft.turns.last().map(|turn| turn.question.as_str())
+    pub(super) fn enter_mode(&mut self, mode: super::Mode) {
+        self.first_visible = match mode {
+            super::Mode::Ask => 0,
+            super::Mode::Act => self.draft.turns.len(),
+        };
     }
 
-    pub(super) fn last_is_tool(&self) -> bool {
-        self.draft
-            .turns
-            .last()
-            .is_some_and(|turn| turn.step.is_some())
+    pub(super) fn previous_question(&self) -> Option<&str> {
+        self.draft.turns.last().map(|turn| turn.question.as_str())
     }
 
     pub(super) fn full(&self) -> bool {
@@ -379,7 +380,7 @@ impl History {
         self.rename = Some(name);
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, ask: bool) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui) -> bool {
         let mut requested = None;
         let mut select = None;
         let mut remove = false;
@@ -415,9 +416,9 @@ impl History {
             let changed = self.pending_first_write || self.pending_migration.is_some()
                 || self.has_unsaved_turns();
             if ui.add_enabled(
-                ask && self.root.is_some() && !self.unavailable && !self.draft.turns.is_empty() && changed,
+                self.root.is_some() && !self.unavailable && !self.draft.turns.is_empty() && changed,
                 theme::quiet_button("Save chat"),
-            ).on_hover_text("Keep messages, tool arguments and results on this device. Review them for private text before saving.").clicked() {
+            ).on_hover_text("Keep the entire Ask and Act chat, including tool arguments and results, on this device. Review them for private text before saving.").clicked() {
                 self.save_chat();
             }
             if ui.add_enabled(self.current.is_some(), theme::quiet_button("Rename chat")).clicked() {
@@ -432,7 +433,7 @@ impl History {
                 self.rename = None;
             }
         });
-        if ask && self.root.is_some() && !self.draft.turns.is_empty() && self.current.is_none() {
+        if self.root.is_some() && !self.draft.turns.is_empty() && self.current.is_none() {
             ui.label(theme::secondary(
                 "Save chat keeps these messages and tool results on this device.",
             ));
@@ -482,6 +483,7 @@ impl History {
             }
         }
         if let Some(index) = select {
+            self.first_visible = 0;
             self.select(index);
         }
         if let Some(status) = self.status {
@@ -491,7 +493,7 @@ impl History {
     }
 
     pub(super) fn show_transcript(&self, ui: &mut Ui, running: Option<&Turn>) {
-        if self.draft.turns.is_empty() && running.is_none() {
+        if self.draft.turns.len() <= self.first_visible && running.is_none() {
             return;
         }
         egui::ScrollArea::vertical()
@@ -499,7 +501,14 @@ impl History {
             .max_height(170.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for (index, turn) in self.draft.turns.iter().chain(running).enumerate() {
+                for (index, turn) in self
+                    .draft
+                    .turns
+                    .iter()
+                    .chain(running)
+                    .enumerate()
+                    .skip(self.first_visible)
+                {
                     ui.push_id((index, &turn.question), |ui| {
                         ui.label(theme::secondary("You"));
                         ui.label(&turn.question);

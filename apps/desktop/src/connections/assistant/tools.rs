@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    ActProposal, Cancellation, Decision, Mode, ToolDescriptor, ToolSelector, propose_act,
+    ActProposal, Cancellation, Decision, LocalConversation, Mode, ToolDescriptor, ToolSelector,
+    propose_act,
 };
 use ndms_mcp::{Toolsets, TransportView, UserTool};
 use ndms_scripts::{ApprovalLease, ScriptTransport, StagedRun};
@@ -14,7 +15,9 @@ use ndms_session::{ProjectSession, Stamp, TrackId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AssistantAction, AssistantPanel, Status, history::Turn, model_summary};
+use super::{
+    AssistantAction, AssistantPanel, Status, device::Device, history::Turn, model_summary,
+};
 use crate::{
     mcp_scripts::public_script_error,
     scripting::{ScriptPanel, ScriptPublication},
@@ -24,12 +27,26 @@ use crate::{
 static SELECTOR: LazyLock<ToolSelector> =
     LazyLock::new(|| ToolSelector::new(Toolsets::default().assistant_tools()));
 
+fn in_scope(tool: &ToolDescriptor, track: Option<TrackId>, device: Option<Device>) -> bool {
+    if tool.group == "User" {
+        return true;
+    }
+    let fields = &tool.schema["properties"];
+    (track.is_some() || fields.get("trackId").is_none())
+        && (device.is_some() || fields.get("device").is_none())
+}
+
+#[derive(Clone)]
 struct Grant {
     publication: Weak<ScriptPublication>,
     lease: ApprovalLease,
 }
 
 impl Grant {
+    fn matches(&self, live: &Self) -> bool {
+        self.lease.is_current() && self.publication.ptr_eq(&live.publication)
+    }
+
     fn current(
         &self,
         scripts: &ScriptPanel,
@@ -52,13 +69,18 @@ impl Grant {
 }
 
 #[derive(Default)]
-struct Published {
+pub(super) struct Sharing {
+    selected: HashMap<String, Grant>,
+}
+
+#[derive(Default)]
+pub(super) struct Published {
     tools: Vec<ToolDescriptor>,
     grants: HashMap<String, Grant>,
 }
 
 impl Published {
-    fn collect(scripts: Option<&ScriptPanel>, session: &ProjectSession) -> Self {
+    pub fn collect(scripts: Option<&ScriptPanel>, session: &ProjectSession) -> Self {
         let mut published = Self::default();
         let Some(scripts) = scripts else {
             return published;
@@ -96,6 +118,54 @@ impl Published {
         }
         published
     }
+
+    pub fn choose(&self, ui: &mut Ui, mode: Mode, sharing: &mut Sharing) {
+        sharing.selected.retain(|name, grant| {
+            self.grants
+                .get(name)
+                .is_some_and(|live| grant.matches(live))
+        });
+        let mut shown = false;
+        for tool in self.tools.iter().filter(|tool| tool.allowed(mode)) {
+            if !shown {
+                ui.label(theme::secondary(
+                    "Choose published tools to share in this chat. Each call needs your approval.",
+                ));
+                shown = true;
+            }
+            let mut selected = sharing.selected.contains_key(&tool.name);
+            let access = if tool.read_only {
+                "Read only"
+            } else {
+                "Can change the project"
+            };
+            if ui
+                .checkbox(&mut selected, format!("Offer {}", tool.name))
+                .on_hover_text(format!("{access} · {}", tool.description))
+                .changed()
+            {
+                if selected {
+                    sharing
+                        .selected
+                        .insert(tool.name.clone(), self.grants[&tool.name].clone());
+                } else {
+                    sharing.selected.remove(&tool.name);
+                }
+            }
+        }
+    }
+
+    pub fn shared(mut self, sharing: &Sharing) -> Self {
+        self.grants.retain(|name, live| {
+            sharing
+                .selected
+                .get(name)
+                .is_some_and(|grant| grant.matches(live))
+        });
+        self.tools
+            .retain(|tool| self.grants.contains_key(&tool.name));
+        self
+    }
 }
 
 pub(super) struct Offer {
@@ -103,28 +173,51 @@ pub(super) struct Offer {
     grants: HashMap<String, Grant>,
     stamp: Stamp,
     track: Option<TrackId>,
-    question: String,
+    device: Option<Device>,
+    pub question: String,
+    pub script_context: Option<String>,
+    pub expires: Instant,
+    failures: u8,
+}
+
+pub(super) struct Run {
+    pub offer: Offer,
+    pub chat: LocalConversation,
 }
 
 impl Offer {
     pub fn new(
         session: &ProjectSession,
-        scripts: Option<&ScriptPanel>,
+        mut published: Published,
         track: Option<TrackId>,
+        device: Option<Device>,
         question: &str,
         previous: Option<&str>,
         pinned: &[String],
     ) -> Self {
-        let mut published = Published::collect(scripts, session);
         let mode = if track.is_some() {
             Mode::Act
         } else {
             Mode::Ask
         };
-        let pinned = pinned.iter().map(String::as_str).collect::<Vec<_>>();
+        let pinned = pinned
+            .iter()
+            .map(String::as_str)
+            .chain(published.tools.iter().map(|tool| tool.name.as_str()))
+            .chain([
+                "get_transport",
+                "apply_edits",
+                "list_devices",
+                "list_midi_fx",
+                "describe_device",
+                "get_device_state",
+                "set_device_params",
+            ])
+            .collect::<Vec<_>>();
         let mut tools = SELECTOR
             .pick(question, previous, mode, &pinned, &published.tools)
             .into_iter()
+            .filter(|tool| in_scope(tool, track, device))
             .cloned()
             .collect::<Vec<_>>();
         tools.push(ToolDescriptor {
@@ -150,28 +243,86 @@ impl Offer {
             grants: published.grants,
             stamp: session.stamp(),
             track,
+            device,
             question: question.into(),
+            script_context: None,
+            expires: Instant::now() + Duration::from_secs(300),
+            failures: 0,
         }
     }
 
-    pub fn proposal(mut self, name: &str, arguments: Value) -> Option<Call> {
-        let tool = self.tools.into_iter().find(|tool| tool.name == name)?;
-        let grant = self.grants.remove(name);
-        if !arguments.is_object() || (tool.group == "User" && grant.is_none()) {
+    pub fn current(
+        &self,
+        session: Option<&ProjectSession>,
+        track: Option<TrackId>,
+        device: Option<Device>,
+        scripts: Option<&ScriptPanel>,
+    ) -> Result<(), &'static str> {
+        if Instant::now() >= self.expires {
+            return Err("Tool request expired. Send a fresh request.");
+        }
+        let session = session
+            .filter(|session| {
+                session.stamp() == self.stamp && track == self.track && device == self.device
+            })
+            .ok_or("The project or target changed. Send a fresh request.")?;
+        if self
+            .grants
+            .values()
+            .any(|grant| scripts.is_none_or(|scripts| grant.current(scripts, session).is_err()))
+        {
+            return Err("Tool approval or publication ended.");
+        }
+        Ok(())
+    }
+
+    pub fn definitions(&self, ui: &mut Ui) {
+        ui.label("Tool definitions shared with this request");
+        for tool in &self.tools {
+            ui.monospace(tool.function().to_string());
+        }
+    }
+}
+
+impl Run {
+    pub fn progress(&self, ui: &mut Ui) {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let left = self
+            .offer
+            .expires
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        ui.label(theme::secondary(format!(
+            "{} of {} steps complete · expires in {}:{:02}",
+            self.chat.steps(),
+            LocalConversation::MAX_STEPS,
+            left / 60,
+            left % 60,
+        )));
+    }
+
+    pub fn proposal(self, id: Option<String>, name: &str, arguments: Value) -> Option<Call> {
+        let tool = self
+            .offer
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)?
+            .clone();
+        if !arguments.is_object() || (tool.group == "User" && !self.offer.grants.contains_key(name))
+        {
             return None;
         }
         Some(Call {
             turn: Turn::tool(
-                self.question,
+                self.offer.question.clone(),
                 tool.name.clone(),
                 arguments.clone(),
                 tool.read_only,
             ),
-            stamp: self.stamp,
-            track: self.track,
+            run: self,
+            id,
             tool,
             arguments,
-            grant,
             phase: Phase::Review,
         })
     }
@@ -188,26 +339,30 @@ impl Drop for Worker {
     }
 }
 
+enum Edit {
+    Mix(ActProposal),
+    Device(ndms_mcp::DeviceParameterEdit, Value),
+}
+
 enum Phase {
     Review,
     Running {
         started: Instant,
         worker: Option<Worker>,
-        approved: Option<ActProposal>,
+        approved: Option<Edit>,
     },
     Preview {
-        edit: ActProposal,
+        edit: Edit,
         summary: Vec<String>,
     },
 }
 
 pub(super) struct Call {
     turn: Turn,
-    stamp: Stamp,
-    track: Option<TrackId>,
+    run: Run,
+    id: Option<String>,
     tool: ToolDescriptor,
     arguments: Value,
-    grant: Option<Grant>,
     phase: Phase,
 }
 
@@ -224,7 +379,7 @@ impl Call {
     }
 
     fn mode(&self) -> Mode {
-        if self.track.is_some() {
+        if self.run.offer.track.is_some() {
             Mode::Act
         } else {
             Mode::Ask
@@ -238,7 +393,7 @@ impl Call {
         transport: ScriptTransport,
         pinned: &mut Vec<String>,
     ) -> Result<Option<Value>, String> {
-        if session.stamp() != self.stamp || !self.tool.allowed(self.mode()) {
+        if !self.tool.allowed(self.mode()) {
             return Err("The project changed. Send a fresh request.".into());
         }
         let Phase::Running {
@@ -248,14 +403,21 @@ impl Call {
             return Err("Review the tool call first.".into());
         };
         if let Some(edit) = approved.take() {
-            if edit.stamp() != self.stamp {
-                return Err("The preview expired.".into());
-            }
-            edit.resolve(session, Decision::Confirm, &Cancellation::default())
-                .map_err(|e| e.to_string())?;
-            return Ok(Some(json!({"changed":session.stamp()!=self.stamp})));
+            return match edit {
+                Edit::Mix(edit) => {
+                    edit.resolve(session, Decision::Confirm, &Cancellation::default())
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(
+                        json!({"changed":session.stamp()!=self.run.offer.stamp}),
+                    ))
+                }
+                Edit::Device(edit, state) => {
+                    edit.commit(session, None, |_| false)?;
+                    Ok(Some(state))
+                }
+            };
         }
-        if let Some(grant) = &self.grant {
+        if let Some(grant) = self.run.offer.grants.get(&self.tool.name) {
             let p = grant.current(scripts, session)?;
             if let Some(worker) = worker {
                 return match worker.result.try_recv() {
@@ -295,14 +457,43 @@ impl Call {
         let tools = Toolsets::default();
         let args = self.arguments.clone();
         let name = self.tool.name.as_str();
+        let view = TransportView {
+            playing: transport.playing,
+            position_beats: transport.position_beats,
+        };
+        let selection = self
+            .run
+            .offer
+            .track
+            .map(|track| (track, self.run.offer.device.map(|d| d.id)));
+        if name == "set_device_params" {
+            let Some((track, Some(device))) = selection else {
+                return Err("Choose a device first.".into());
+            };
+            let (edit, state) =
+                tools.assistant_device_preview(args, session, view, track, device)?;
+            let before = tools.assistant_read(
+                "get_device_state",
+                json!({"device":self.arguments["device"],"raw":state["parameters"].is_array()}),
+                session,
+                view,
+                transport.loop_record_replace,
+                selection,
+            )?;
+            self.phase = Phase::Preview {
+                summary: super::device::summary(&before, &state),
+                edit: Edit::Device(edit, state),
+            };
+            return Ok(None);
+        }
         if !self.tool.read_only {
-            let track = self.track.ok_or("Select a track first.")?;
-            let command = tools.assistant_control(name, args, track)?;
+            let track = self.run.offer.track.ok_or("Select a track first.")?;
+            let commands = tools.assistant_edits(name, args, track)?;
             let edit = propose_act(
                 Mode::Act,
                 session,
-                self.stamp,
-                &[command],
+                self.run.offer.stamp,
+                &commands,
                 &Cancellation::default(),
             )
             .map_err(|e| e.to_string())?;
@@ -311,18 +502,13 @@ impl Call {
                 edit.preview_manifest(),
                 session.track_index(track),
             );
-            self.phase = Phase::Preview { edit, summary };
+            self.phase = Phase::Preview {
+                edit: Edit::Mix(edit),
+                summary,
+            };
             return Ok(None);
         }
         let value = match name {
-            "get_overview" => tools.assistant_overview(
-                args,
-                session,
-                TransportView {
-                    playing: transport.playing,
-                    position_beats: transport.position_beats,
-                },
-            )?,
             "find_tools" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -339,16 +525,43 @@ impl Call {
                 {
                     return Err("Enter keywords and a limit from 1 to 10.".into());
                 }
-                let published = Published::collect(Some(scripts), session);
-                let hits = SELECTOR.rank(&find.query, self.mode(), limit, &published.tools);
+                let shared = self
+                    .run
+                    .offer
+                    .tools
+                    .iter()
+                    .filter(|t| t.group == "User")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut hits = SELECTOR.rank(&find.query, self.mode(), limit, &shared);
+                hits.retain(|tool| in_scope(tool, self.run.offer.track, self.run.offer.device));
                 *pinned = hits.iter().map(|tool| tool.name.clone()).collect();
+                for hit in &hits {
+                    if hit.group != "User"
+                        && !self
+                            .run
+                            .offer
+                            .tools
+                            .iter()
+                            .any(|tool| tool.name == hit.name)
+                    {
+                        self.run.offer.tools.push((*hit).clone());
+                    }
+                }
                 Value::Array(
                     hits.into_iter()
                         .map(|t| json!({"name":t.name,"description":t.description}))
                         .collect(),
                 )
             }
-            _ => tools.bundled_reference(name, args)?,
+            _ => tools.assistant_read(
+                name,
+                args,
+                session,
+                view,
+                transport.loop_record_replace,
+                selection,
+            )?,
         };
         Ok(Some(value))
     }
@@ -359,16 +572,29 @@ impl AssistantPanel {
         &mut self,
         ui: &mut Ui,
         session: Option<&ProjectSession>,
+        scripts: Option<&ScriptPanel>,
+        script_context: Option<&str>,
     ) -> Option<AssistantAction> {
         let call = self.tool.as_mut()?;
-        if session.is_none_or(|s| s.stamp() != call.stamp) || call.mode() != self.mode {
-            self.finish_tool(Err("The project changed. Send a fresh request.".into()));
+        if call.run.offer.script_context.as_deref() != script_context {
+            self.stop_tool("The focused script changed. Send a fresh request.");
             return None;
         }
+        let track = self.draft.track.filter(|_| self.mode == Mode::Act);
+        if let Err(reason) = call.run.offer.current(
+            session,
+            track,
+            self.draft.device.filter(|_| track.is_some()),
+            scripts,
+        ) {
+            self.stop_tool(reason);
+            return None;
+        }
+        call.run.progress(ui);
         if call.running().is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
             if ui.add(theme::quiet_button("Stop tool")).clicked() {
-                self.finish_tool(Err("Stopped".into()));
+                self.stop_tool("Stopped");
                 return None;
             }
             return Some(AssistantAction::PollTool);
@@ -390,13 +616,18 @@ impl AssistantPanel {
             });
         let label = match &call.phase {
             Phase::Preview { summary, .. } => {
-                for change in summary {
-                    ui.label(change);
-                }
+                egui::ScrollArea::vertical()
+                    .max_height(150.)
+                    .id_salt("edit-preview")
+                    .show(ui, |ui| {
+                        for change in summary {
+                            ui.label(change);
+                        }
+                    });
                 "Apply as one edit"
             }
             _ if call.tool.read_only => "Run tool",
-            _ if call.grant.is_some() => "Run and apply approved tool",
+            _ if call.tool.group == "User" => "Run and apply approved tool",
             _ => "Preview tool edit",
         };
         if ui.add(theme::primary_button(label)).clicked() {
@@ -411,22 +642,75 @@ impl AssistantPanel {
             };
             ui.ctx().request_repaint();
         } else if ui.add(theme::quiet_button("Decline tool")).clicked() {
-            self.finish_tool(Err("Declined".into()));
+            self.stop_tool("Declined");
         }
         None
     }
 
-    fn finish_tool(&mut self, result: Result<Value, String>) {
-        let Some(mut call) = self.tool.take() else {
-            return;
-        };
+    pub(super) fn stop_tool(&mut self, reason: &str) {
+        if self.tool.is_some() {
+            self.record_step(Err(reason.into()));
+        }
+    }
+
+    fn record_step(&mut self, result: Result<Value, String>) -> Option<Run> {
+        let mut call = self.tool.take()?;
         call.turn.finish_tool(result, call.elapsed());
         if self.history.record(call.turn).is_err() {
             self.status = Some(Status {
                 text: "The tool step could not be added to this chat.".into(),
                 error: true,
             });
+            return None;
         }
+        Some(call.run)
+    }
+
+    fn finish_tool(&mut self, result: Result<Value, String>) {
+        let Some(call) = self.tool.as_mut() else {
+            return;
+        };
+        let rejected;
+        let value = match &result {
+            Ok(value) => {
+                call.run.offer.failures = 0;
+                value
+            }
+            Err(reason) if call.tool.group == "User" => {
+                self.stop_tool(reason);
+                return;
+            }
+            Err(_) => {
+                call.run.offer.failures += 1;
+                // Keep local diagnostics out of the model request.
+                rejected =
+                    json!({"error":"Tool call failed. Check the arguments and selected target."});
+                &rejected
+            }
+        };
+        let resume =
+            call.run
+                .chat
+                .push_result(call.id.take(), &call.tool.name, &call.arguments, value);
+        let Some(run) = self.record_step(result) else {
+            return;
+        };
+        let reason = if run.offer.failures >= 3 {
+            "Stopped after three consecutive tool errors."
+        } else if resume.is_err() {
+            "Result too large to send. Start a new request."
+        } else if self.history.full() {
+            "Chat full. Start a new chat to continue."
+        } else if run.chat.steps() >= LocalConversation::MAX_STEPS {
+            "Tool step limit reached. Start a new request."
+        } else {
+            self.local.continuation = Some(run);
+            return;
+        };
+        self.status = Some(Status {
+            text: reason.into(),
+            error: run.offer.failures > 0 || resume.is_err(),
+        });
     }
 
     pub(crate) fn poll_tool(
@@ -440,7 +724,17 @@ impl AssistantPanel {
             return false;
         };
         if recording || call.mode() != self.mode || !self.local.enabled() {
-            self.finish_tool(Err("Stopped".into()));
+            self.stop_tool("Stopped");
+            return false;
+        }
+        let track = self.draft.track.filter(|_| self.mode == Mode::Act);
+        if let Err(reason) = call.run.offer.current(
+            Some(session),
+            track,
+            self.draft.device.filter(|_| track.is_some()),
+            Some(scripts),
+        ) {
+            self.stop_tool(reason);
             return false;
         }
         if call.running().is_none() {
@@ -449,7 +743,10 @@ impl AssistantPanel {
         let stamp = session.stamp();
         match call.execute(session, scripts, transport, &mut self.local.pinned) {
             Ok(None) => return false,
-            Ok(Some(result)) => self.finish_tool(Ok(result)),
+            Ok(Some(result)) => {
+                call.run.offer.stamp = session.stamp();
+                self.finish_tool(Ok(result));
+            }
             Err(error) => self.finish_tool(Err(error)),
         }
         session.stamp() != stamp

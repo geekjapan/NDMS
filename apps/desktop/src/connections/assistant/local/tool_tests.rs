@@ -13,6 +13,7 @@ struct Fixture {
     panel: AssistantPanel,
     session: ProjectSession,
     scripts: ScriptPanel,
+    scripts_visible: bool,
     ctx: egui::Context,
 }
 
@@ -34,6 +35,7 @@ impl Fixture {
             panel,
             session,
             scripts: Default::default(),
+            scripts_visible: false,
         }
     }
 
@@ -41,8 +43,10 @@ impl Fixture {
         let track = (self.panel.mode == Mode::Act).then_some(self.panel.draft.track.unwrap());
         Offer::new(
             &self.session,
-            Some(&self.scripts),
+            Published::collect(Some(&self.scripts), &self.session)
+                .shared(&self.panel.local.sharing),
             track,
+            self.panel.draft.device,
             query,
             None,
             &self.panel.local.pinned,
@@ -50,9 +54,15 @@ impl Fixture {
     }
 
     fn propose(&mut self, query: &str, name: &str, arguments: Value) {
-        self.panel.tool = Some(Box::new(
-            self.offer(query).proposal(name, arguments).unwrap(),
-        ));
+        self.panel.local.continuation = None;
+        let run = Run {
+            offer: self.offer(query),
+            chat: LocalModel::openai_compatible("127.0.0.1:1".parse().unwrap(), "fixture")
+                .unwrap()
+                .conversation(query)
+                .unwrap(),
+        };
+        self.panel.tool = Some(Box::new(run.proposal(None, name, arguments).unwrap()));
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -67,7 +77,7 @@ impl Fixture {
                         ui,
                         Some(&self.session),
                         false,
-                        Some((&self.scripts, false)),
+                        Some((&self.scripts, self.scripts_visible)),
                     ) {
                         assert!(matches!(action, AssistantAction::PollTool));
                         self.panel.poll_tool(
@@ -230,6 +240,42 @@ fn assistant_uses_only_enabled_current_publications_and_rechecks_running_tools()
     assert!(user_names(&fixture).is_empty());
     publish(&mut fixture.scripts, &mut fixture.session, 0, true);
     publish(&mut fixture.scripts, &mut fixture.session, 1, false);
+    assert!(
+        user_names(&fixture).is_empty(),
+        "MCP publication alone does not opt in to model access"
+    );
+    fixture.scripts_visible = true;
+    let (listener, stream, first) = fixture.start("Check tempo");
+    let prompt = first["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("00000000-0000-4000-8000-000000000001"));
+    assert!(!first.to_string().contains("nota.set_tempo"));
+    assert!(!first["tools"].to_string().contains("user_check_tempo"));
+    suggest(stream, "search", "find_tools", json!({"query":"tempo"}));
+    fixture.wait_for("Run tool");
+    fixture.click("Run tool");
+    fixture.settle();
+    fixture.click("Continue with result");
+    let (stream, search) = read_model_request(&listener);
+    assert!(!search.to_string().contains("user_check_tempo"));
+    reply(stream, json!({"content":"Ready to check"}));
+    fixture.wait_for("Ready to check");
+    fixture.click("Offer user_check_tempo");
+    assert_eq!(user_names(&fixture), ["user_check_tempo"]);
+    fixture.click("Send to local model");
+    let (stream, shared) = read_model_request(&listener);
+    assert!(shared["tools"].to_string().contains("user_check_tempo"));
+    assert!(!shared.to_string().contains("user_adjust_tempo"));
+    suggest(stream, "check", "user_check_tempo", json!({}));
+    fixture.wait_for("Run tool");
+    fixture.click("Run tool");
+    fixture.settle();
+    fixture.wait_for("Continue with result");
+    fixture.scripts_visible = false;
+    assert!(control(&fixture.frame(vec![]), "Continue with result").is_none());
+    assert_no_request(&listener);
+    fixture.click("Offer tools");
+    fixture.click("Offer user_check_tempo");
+    fixture.click("Offer user_adjust_tempo");
     assert_eq!(
         user_names(&fixture),
         ["user_check_tempo", "user_adjust_tempo"]
@@ -307,4 +353,381 @@ fn assistant_uses_only_enabled_current_publications_and_rechecks_running_tools()
         fixture.session.document().manifest()["transport"]["bpm"],
         131.
     );
+}
+
+use super::retry_tests::{assert_no_request, control, read_model_request};
+use std::{
+    io::Write,
+    net::{TcpListener, TcpStream},
+};
+
+fn reply(mut stream: TcpStream, message: Value) {
+    let body = json!({"choices":[{"message":message}]}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+}
+
+fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
+    reply(
+        stream,
+        json!({"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+    );
+}
+
+impl Fixture {
+    fn start(&mut self, question: &str) -> (TcpListener, TcpStream, Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        self.panel.local.address = listener.local_addr().unwrap().to_string();
+        self.panel.local.name = "fixture".into();
+        self.panel.local.enable();
+        self.panel.local.question = question.into();
+        self.click("Local model");
+        self.click("Offer tools");
+        self.click("Send to local model");
+        let (stream, request) = read_model_request(&listener);
+        (listener, stream, request)
+    }
+
+    fn wait_for(&mut self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while control(&self.frame(vec![]), name).is_none() {
+            assert!(Instant::now() < deadline, "Missing {name}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
+#[test]
+fn reviewed_act_steps_continue_only_on_click_and_reopen_in_one_inert_chat() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("Synthetic.nota");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("project.json"),
+        json!({
+            "formatVersion":39, "transport":{"bpm":120}, "tracks":[{"type":0,"name":"Target"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let doc = ProjectDocument::open(&dir).unwrap();
+    let mut f = Fixture::new(doc.clone());
+    f.panel.history = super::super::history::History::new(Some(root.path()));
+    f.panel.history.open_project(&doc);
+    let (listener, stream, first) = f.start("Check overview and set tempo");
+    suggest(stream, "first", "get_overview", json!({}));
+    f.wait_for("Run tool");
+    assert_no_request(&listener);
+    f.click("Run tool");
+    f.settle();
+    f.wait_for("Continue with result");
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, next) = read_model_request(&listener);
+    assert_eq!(next["messages"][0], first["messages"][0]);
+    assert_eq!(next["messages"][2]["tool_call_id"], "first");
+    assert!(
+        next["messages"][2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Target")
+    );
+    suggest(stream, "second", "set_tempo", json!({"bpm":142}));
+    f.wait_for("Preview tool edit");
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    assert!(!f.session.can_undo());
+    assert_no_request(&listener);
+    f.click("Apply as one edit");
+    f.settle();
+    assert_eq!(f.session.document().manifest()["transport"]["bpm"], 142.);
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, last) = read_model_request(&listener);
+    assert_eq!(last["messages"][4]["tool_call_id"], "second");
+    assert_eq!(last["messages"].as_array().unwrap().len(), 5);
+    reply(stream, json!({"content":"Tempo confirmed"}));
+    f.wait_for("Tempo confirmed");
+    assert!(control(&f.frame(vec![]), "Continue with result").is_none());
+    f.click("Save chat");
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest()["transport"]["bpm"], 120);
+    f.session.redo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest()["transport"]["bpm"], 142.);
+    let mut reopened = Fixture::new(doc.clone());
+    reopened.panel = AssistantPanel::new(Some(root.path()));
+    reopened.panel.project_opened(&doc);
+    let view = reopened.frame(vec![]);
+    for text in ["Get overview", "Set tempo", "Tempo confirmed"] {
+        assert!(control(&view, text).is_some(), "Missing {text}");
+    }
+    assert!(control(&view, "Continue with result").is_none());
+    assert_no_request(&listener);
+    assert!(!reopened.session.can_undo());
+}
+
+fn start_overview() -> (Fixture, TcpListener) {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120}, "tracks":[{"type":0},{"type":0}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let (listener, stream, _) = f.start("Check overview and set tempo");
+    suggest(stream, "overview", "get_overview", json!({}));
+    f.wait_for("Run tool");
+    f.click("Run tool");
+    f.settle();
+    f.wait_for("Continue with result");
+    (f, listener)
+}
+
+#[test]
+fn stop_expiry_recording_and_target_changes_retire_the_result_without_sending() {
+    for event in ["stop", "expiry", "recording", "switch", "disconnect"] {
+        let (mut f, listener) = start_overview();
+        match event {
+            "stop" => {
+                f.click("Stop here");
+            }
+            "expiry" => f.panel.local.continuation.as_mut().unwrap().offer.expires = Instant::now(),
+            "recording" => f.panel.sync_manual_search(true),
+            "switch" => f.panel.draft.track = f.session.track_id(1),
+            "disconnect" => {
+                f.click("Disconnect");
+            }
+            _ => unreachable!(),
+        }
+        let view = f.frame(vec![]);
+        assert!(control(&view, "Continue with result").is_none(), "{event}");
+        assert!(control(&view, "Get overview").is_some());
+        assert!(!f.session.can_undo());
+        assert_no_request(&listener);
+    }
+}
+
+#[test]
+fn delayed_tool_reply_cannot_cross_cancel_edit_or_expiry() {
+    for event in ["cancel", "edit", "expiry"] {
+        let (mut f, listener) = start_overview();
+        f.click("Continue with result");
+        let (stream, _) = read_model_request(&listener);
+        match event {
+            "cancel" => {
+                f.click("Cancel request");
+            }
+            "edit" => {
+                f.session
+                    .apply(
+                        f.session.stamp(),
+                        &[ndms_session::Command::SetTempo { bpm: 130. }],
+                    )
+                    .unwrap();
+            }
+            "expiry" => {
+                f.panel
+                    .local
+                    .pending
+                    .as_mut()
+                    .unwrap()
+                    .run
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .expires = Instant::now()
+            }
+            _ => unreachable!(),
+        }
+        let stamp = f.session.stamp();
+        suggest(stream, "late", "set_tempo", json!({"bpm":175}));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while f.panel.local.model.as_ref().unwrap().is_busy() || f.panel.local.pending.is_some() {
+            f.frame(vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let view = f.frame(vec![]);
+        assert!(control(&view, "Preview tool edit").is_none(), "{event}");
+        assert!(control(&view, "Continue with result").is_none());
+        assert_eq!(stamp, f.session.stamp());
+        assert_no_request(&listener);
+    }
+}
+
+#[test]
+fn mixed_batch_and_send_use_the_track_preview_and_separate_undo_steps() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"name":"Input"},{"type":2,"returnIndex":0,"name":"Return"}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let track = f.session.track_id(0).unwrap();
+    let original = f.session.document().manifest().clone();
+    f.propose(
+        "set tempo and volume",
+        "apply_edits",
+        json!({"edits":[
+            {"name":"set_tempo","arguments":{"bpm":141}},
+            {"name":"set_track_volume","arguments":{"trackId":track,"volume":0.75}}
+        ]}),
+    );
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    assert!(!f.session.can_undo());
+    f.click("Apply as one edit");
+    f.settle();
+    let mixed = f.session.document().manifest().clone();
+    assert_eq!(mixed["transport"]["bpm"], 141.);
+    assert_eq!(mixed["tracks"][0]["volume"], 0.75);
+    f.propose(
+        "send level",
+        "set_send",
+        json!({"trackId":track,"returnBus":0,"level":0.4}),
+    );
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    assert_eq!(f.session.document().manifest(), &mixed);
+    f.click("Apply as one edit");
+    f.settle();
+    assert_eq!(
+        f.session.document().manifest()["tracks"][0]["sends"][0],
+        0.4
+    );
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &mixed);
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &original);
+    f.session.redo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &mixed);
+}
+
+#[test]
+fn chosen_insert_is_previewed_and_read_back_after_approval_without_changing_its_neighbor() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":0,"devices":[
+                {"builtinKind":4,"params":[-6.]},{"builtinKind":4,"params":[-2.]}
+            ]}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let track = f.session.track_id(0).unwrap();
+    let original = f.session.document().manifest().clone();
+    assert!(
+        !f.offer("set device params")
+            .tools
+            .iter()
+            .any(|t| t.name == "set_device_params")
+    );
+    f.click("Target device");
+    f.click("Audio 1 · Utility");
+    let (listener, stream, request) = f.start("Read device and set gain");
+    let device = json!({"track":track,"chain":"audio","index":0});
+    let prompt = request["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains(&device.to_string()));
+    for name in ["get_device_state", "describe_device", "set_device_params"] {
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == name)
+        );
+    }
+    suggest(
+        stream,
+        "read",
+        "get_device_state",
+        json!({"device":device,"raw":true}),
+    );
+    f.wait_for("Run tool");
+    f.click("Run tool");
+    f.settle();
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, next) = read_model_request(&listener);
+    let before: Value =
+        serde_json::from_str(next["messages"][2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(before["parameters"][0]["value"], -6.);
+    suggest(
+        stream,
+        "edit",
+        "set_device_params",
+        json!({"device":device,"raw":[{"index":0,"value":3}]}),
+    );
+    f.wait_for("Preview tool edit");
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    let preview = f.frame(vec![]);
+    assert!(preview.shapes.iter().any(
+        |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("-6.0 → 3.0"))
+    ));
+    assert_eq!(f.session.document().manifest(), &original);
+    assert_no_request(&listener);
+    f.click("Apply as one edit");
+    f.settle();
+    let changed = f.session.document().manifest().clone();
+    assert_eq!(changed["tracks"][0]["devices"][0]["params"][0], 3.);
+    assert_eq!(
+        changed["tracks"][0]["devices"][1],
+        original["tracks"][0]["devices"][1]
+    );
+    f.click("Continue with result");
+    let (stream, last) = read_model_request(&listener);
+    let after: Value =
+        serde_json::from_str(last["messages"][4]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(after["parameters"][0]["value"], 3.);
+    reply(stream, json!({"content":"Updated the first insert"}));
+    f.wait_for("Updated the first insert");
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &original);
+    f.session.redo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &changed);
+}
+
+#[test]
+fn rejected_arguments_can_be_reviewed_but_three_failures_stop_the_request() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":0}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let (listener, stream, _) = f.start("Set tempo");
+    let mut pending = Some(stream);
+    for step in 1..=3 {
+        let id = format!("call_{step}");
+        suggest(
+            pending.take().unwrap(),
+            &id,
+            "set_tempo",
+            json!({"bpm":"invalid"}),
+        );
+        f.wait_for("Preview tool edit");
+        f.click("Preview tool edit");
+        f.settle();
+        assert!(!f.session.can_undo());
+        assert_no_request(&listener);
+        if step < 3 {
+            f.click("Continue with result");
+            let (stream, request) = read_model_request(&listener);
+            let output = request["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(output["tool_call_id"], id);
+            let error: Value = serde_json::from_str(output["content"].as_str().unwrap()).unwrap();
+            assert!(error["error"].is_string());
+            pending = Some(stream);
+        }
+    }
+    let view = f.frame(vec![]);
+    assert!(control(&view, "Continue with result").is_none());
+    assert!(control(&view, "Stopped after three consecutive tool errors.").is_some());
+    assert_no_request(&listener);
 }
