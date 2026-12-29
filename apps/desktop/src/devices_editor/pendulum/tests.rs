@@ -355,3 +355,107 @@ fn pendulum_button_touches_follow_their_named_automation_targets() {
         );
     }
 }
+
+// The strip shows the bar as the synth counts it, like Nota's card (`PendulumViews.cs:154-220`,
+// `PendulumModel.cs:117-131`): from its own running beat and with the metre it plays in.
+#[test]
+fn pendulum_strip_draws_the_bar_the_synth_reports() {
+    let mut steps = [None; 32];
+    steps[0] = Some((57, true));
+    steps[1] = Some((64, true));
+    steps[3] = Some((71, false));
+    let bar = PendulumBar {
+        position: 0.3,
+        playing: false,
+        voices: 2,
+        last_pitch: Some(64),
+        steps,
+        step_count: 6,
+    };
+    let ctx = editor::test_context();
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 100.0))),
+        ..Default::default()
+    };
+    let output = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| note_strip(ui, &bar, "1/16", true));
+    });
+    editor::text_position(
+        &output.shapes,
+        "Generated notes · bar · quantize 1/16 · down · 3 notes",
+    );
+    let rects: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) => Some((rect.rect, rect.fill)),
+            _ => None,
+        })
+        .collect();
+    let well = rects
+        .iter()
+        .find(|(_, fill)| *fill == theme::WELL)
+        .unwrap()
+        .0;
+    let cells: Vec<_> = rects
+        .iter()
+        .filter(|(rect, fill)| *fill != theme::WELL && well.contains_rect(*rect))
+        .map(|(rect, fill)| {
+            let height = rect.height() / (well.height() - 2.0);
+            ((height * 100.0).round() as i32, *fill)
+        })
+        .collect();
+    assert_eq!(
+        cells,
+        [
+            (50, theme::TRACKS[0]),
+            (75, theme::AMBER),
+            (18, theme::LINE),
+            (100, theme::MUTED),
+            (18, theme::LINE),
+            (18, theme::LINE),
+        ]
+    );
+    let playhead = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::LineSegment { points, .. } => Some(points[0].x),
+        _ => None,
+    });
+    let place = (playhead.unwrap() - well.left()) / well.width();
+    assert!((place - 0.3).abs() < 0.01, "{place}");
+}
+
+#[test]
+fn pendulum_balls_name_their_swing_and_light_the_note_just_played() {
+    let mut values = [0.0; ndms_instruments::PENDULUM_SCOPE_VALUES];
+    // Two balls over two held notes.
+    values[2] = 2.0;
+    values[3] = 2.0;
+    let mut live = PendulumSnapshot::read(&values).unwrap();
+    live.balls[0].pitch = Some(57);
+    live.balls[1].pitch = Some(64);
+    live.since_note[..2].copy_from_slice(&[0.5, 0.1]);
+    let ctx = editor::test_context();
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| lanes(ui, &live, "1/8"));
+    });
+    let lit: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(&text.galley.job),
+            _ => None,
+        })
+        .map(|job| {
+            job.sections
+                .iter()
+                .filter(|part| part.format.color == theme::AMBER)
+                .map(|part| job.text[part.byte_range.clone()].to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(lit, [vec![], vec!["Ball 2".to_owned(), "E4".to_owned()]]);
+    editor::text_position(
+        &output.shapes,
+        "Ball 1 · 1/8 · A3 · +0% rate · 0% phase · Stationary",
+    );
+}
