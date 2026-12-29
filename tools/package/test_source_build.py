@@ -35,6 +35,7 @@ class SourceBuildTest(unittest.TestCase):
             add_file(archive, "fixture-dep-1.0.0/Cargo.toml", manifest)
             add_file(archive, "fixture-dep-1.0.0/src/lib.rs", b"pub fn value() -> u8 { 42 }")
         (self.repo / "Cargo.toml").write_text(
+            '[workspace]\n'
             '[package]\nname = "fixture-app"\nversion = "1.0.0"\nedition = "2024"\n'
             '[dependencies]\nfixture-dep = "=1.0.0"\n', encoding="utf-8"
         )
