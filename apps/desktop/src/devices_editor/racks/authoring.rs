@@ -365,7 +365,7 @@ impl<'a> RackEditor<'a> {
                 )
             ))]
             hosted: self.hosted.as_deref_mut(),
-            plugins: &[],
+            plugins: self.plugins,
             plugin_visibility: self.plugin_visibility,
             stamp: self.stamp,
             track: self.track,
@@ -840,17 +840,10 @@ impl ChainControls {
                 );
             }
             if kind == RackKind::Midi || (kind == RackKind::Instrument && chain < 16) {
-                add_effect(ui, edit, chain, DeviceKind::Midi, self.midi_count, false);
+                add_effect(ui, edit, kind, chain, DeviceKind::Midi, self.midi_count);
             }
             if kind != RackKind::Midi {
-                add_effect(
-                    ui,
-                    edit,
-                    chain,
-                    DeviceKind::Audio,
-                    self.audio_count,
-                    kind == RackKind::Audio,
-                );
+                add_effect(ui, edit, kind, chain, DeviceKind::Audio, self.audio_count);
             }
         });
     }
@@ -1069,10 +1062,10 @@ struct Mix {
 fn add_effect(
     ui: &mut Ui,
     edit: &mut RackEditor<'_>,
+    rack: RackKind,
     chain: usize,
     kind: DeviceKind,
     count: usize,
-    show_plugins: bool,
 ) {
     let label = if kind == DeviceKind::Midi {
         "Add chain MIDI effect"
@@ -1090,8 +1083,8 @@ fn add_effect(
             DeviceKind::Instrument => false,
         },
         |ui| {
-            if show_plugins {
-                rack_plugin_menu(ui, edit, chain);
+            if kind == DeviceKind::Audio {
+                rack_plugin_menu(ui, edit, rack, chain);
             }
         },
     ) {
@@ -1103,7 +1096,7 @@ fn add_effect(
     }
 }
 
-fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, chain: usize) {
+fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, kind: RackKind, chain: usize) {
     ui.separator();
     ui.menu_button("Plug-ins", |ui| {
         let mut plugins: Vec<_> = edit
@@ -1135,8 +1128,8 @@ fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, chain: usize) {
                                 track: edit.track,
                                 rack: RackTarget {
                                     device: edit.rack,
-                                    outer_chain: None,
-                                    kind: RackKind::Audio,
+                                    outer_chain: edit.outer_chain,
+                                    kind,
                                     placement: RackPlacement::Chain(chain),
                                 },
                             },

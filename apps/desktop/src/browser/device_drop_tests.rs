@@ -1934,3 +1934,186 @@ fn f1659_master_rack_chains_accept_effect_drops_and_keep_master_selected() {
     app.dispatch(Action::Redo, &ctx);
     assert_eq!(session(&app).rack_state(rack).unwrap(), after);
 }
+
+/// Nota inserts a plug-in effect on a chain of any rack; only a Rhythm voice and a MIDI rack
+/// refuse it (RackCardView.cs:806-816, IRackAccess.cs:76, 329, 388).
+#[test]
+fn f1613_a_plugin_effect_lands_bypassed_on_instrument_drum_and_nested_chains() {
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_racks::RackKind;
+    use ndms_session::{RackEdit, RackHostedAddress};
+    let plugin = PluginId::Vst3([77; 16]);
+    for (code, outer_chain, placement) in [
+        (3, None, RackPlacement::Chain(0)),
+        (3, None, RackPlacement::NewChain { pad: None }),
+        (4, None, RackPlacement::Chain(0)),
+        (3, Some(1), RackPlacement::Chain(0)),
+    ] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"name":"Rack","instrument":{"kind":code}}]}),
+            Tab::AudioEffects,
+        );
+        app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+            id: plugin,
+            name: "Fixture FX".into(),
+            instrument: false,
+            sidechain: None,
+            vendor: None,
+            category: None,
+            version: 1,
+        }];
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut setup = vec![RackEdit::AddChain {
+            instrument_kind: Some(6),
+        }];
+        if code == 4 {
+            setup.push(RackEdit::SetChainTrigger { chain: 0, note: 36 });
+        }
+        if outer_chain.is_some() {
+            setup.push(RackEdit::AddChain {
+                instrument_kind: Some(4),
+            });
+        }
+        let mut setup: Vec<_> = setup
+            .into_iter()
+            .map(|edit| Command::EditRack { rack, edit })
+            .collect();
+        if let Some(outer_chain) = outer_chain {
+            setup.push(Command::EditNestedDrumRack {
+                rack,
+                outer_chain,
+                edit: RackEdit::AddChain {
+                    instrument_kind: Some(1),
+                },
+            });
+        }
+        app.dispatch(Action::Commands(setup), &ctx);
+        let before = session(&app).rack_state(rack).unwrap();
+        let kind = if code == 4 || outer_chain.is_some() {
+            RackKind::Drum
+        } else {
+            RackKind::Instrument
+        };
+        Source::Plugin(DeviceKind::Audio, plugin, "Fixture FX".into()).queue(
+            &ctx,
+            session(&app).stamp(),
+            Target::Rack {
+                track,
+                rack: RackTarget {
+                    device: rack,
+                    outer_chain,
+                    kind,
+                    placement,
+                },
+            },
+        );
+        app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
+
+        let after = session(&app).rack_state(rack).unwrap();
+        let chain = match placement {
+            RackPlacement::Chain(chain) => chain,
+            RackPlacement::NewChain { .. } => before.chains.len(),
+        };
+        let address = RackHostedAddress {
+            drum: outer_chain,
+            chain,
+            slot: Some(0),
+        };
+        let child = address
+            .child(&after)
+            .unwrap_or_else(|| panic!("no effect on {kind:?} {outer_chain:?} chain {chain}"));
+        assert_eq!(child.plugin_id, plugin.to_string());
+        assert!(child.bypassed, "a new plug-in waits for its approval");
+        assert!(session(&app).rack_hosted_id(rack, address).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rack.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        let loaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let id = loaded
+            .device_id(loaded.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(loaded.rack_state(id).unwrap(), after);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+    }
+}
+
+/// The add menu of a chain lists the installed effect plug-ins in every rack that hosts them
+/// (RackCardView.cs:209-223).
+#[test]
+fn f1613_the_add_menu_of_an_instrument_rack_chain_lists_effect_plugins() {
+    use device_drop::Request;
+    use ndms_session::RackEdit;
+    let plugin = PluginId::Vst3([77; 16]);
+    for kind in [3, 4] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"name":"Rack","instrument":{"kind":kind}}]}),
+            Tab::AudioEffects,
+        );
+        app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+            id: plugin,
+            name: "Fixture FX".into(),
+            instrument: false,
+            sidechain: None,
+            vendor: None,
+            category: None,
+            version: 1,
+        }];
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut setup = vec![
+            RackEdit::AddChain {
+                instrument_kind: Some(6),
+            },
+            RackEdit::SetChainName {
+                chain: 0,
+                name: "First row".into(),
+            },
+        ];
+        if kind == 4 {
+            setup.push(RackEdit::SetChainTrigger { chain: 0, note: 36 });
+        }
+        let setup = setup
+            .into_iter()
+            .map(|edit| Command::EditRack { rack, edit });
+        app.dispatch(Action::Commands(setup.collect()), &ctx);
+        app.dispatch(Action::SelectTrack(track), &ctx);
+        app.settings.current.dock_placement.detail =
+            crate::workspace_ui::dock::DetailPlacement::Center;
+        app.show_devices_detail();
+        let stamp = session(&app).stamp();
+        app.device_editor.select_palette_device(stamp, track, rack);
+        let mut output = desktop_draw(&ctx, &mut app, Vec::new());
+        let press = |at| [pointer(at, PRIMARY, true), pointer(at, PRIMARY, false)].concat();
+        let row = rack_drop_target(&ctx, &mut app, &mut output, "First row");
+        desktop_draw(&ctx, &mut app, press(row));
+        if kind == 4 {
+            let view = rack_drop_target(&ctx, &mut app, &mut output, "Chain");
+            desktop_draw(&ctx, &mut app, press(view));
+        }
+        let add = rack_drop_target(&ctx, &mut app, &mut output, "Add chain audio effect");
+        desktop_draw(&ctx, &mut app, press(add));
+        let output = desktop_draw(&ctx, &mut app, Vec::new());
+        let menu = text_position(&output, "Plug-ins").expect("a plug-in submenu");
+        desktop_draw(&ctx, &mut app, press(menu));
+        let output = desktop_draw(&ctx, &mut app, Vec::new());
+        let entry = text_position(&output, "Fixture FX (VST3)").expect("the installed effect");
+        desktop_draw(&ctx, &mut app, press(entry));
+        assert!(Request::take(&ctx).is_none(), "the request was carried out");
+        let after = session(&app).rack_state(rack).unwrap();
+        assert_eq!(after.chains[0].effects[0].plugin_id, plugin.to_string());
+        assert!(after.chains[0].effects[0].bypassed);
+    }
+}

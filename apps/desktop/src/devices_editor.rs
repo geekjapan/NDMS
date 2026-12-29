@@ -1853,9 +1853,7 @@ impl DeviceEditor {
             return;
         }
         if let Some(rack_kind) = rack_kind(card) {
-            let plugins = if rack_kind == ndms_racks::RackKind::Audio {
-                self.browser_plugin_catalog(chain.session.stamp().generation)
-            } else {
+            let plugins = if rack_kind == ndms_racks::RackKind::Midi {
                 Vec::new()
             };
             if let Some(open) = self.racks.show(
@@ -1866,6 +1864,8 @@ impl DeviceEditor {
                 racks::RackSurface {
                     dock,
                     meters: self.device_meters.as_ref(),
+            } else {
+                self.browser_plugin_catalog(chain.session.stamp().generation)
                     drum_audition: !in_window,
                     plugins: &plugins,
                     plugin_visibility: &self.rack_plugin_visibility,

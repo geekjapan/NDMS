@@ -898,9 +898,13 @@ impl RackTarget {
                 Source::Plugin(DeviceKind::Instrument, ..) => {
                     matches!(self.kind, RackKind::Instrument | RackKind::Drum)
                 }
-                Source::Plugin(DeviceKind::Audio, ..) => {
-                    self.kind == RackKind::Audio && self.outer_chain.is_none()
-                }
+                // Only a MIDI rack hosts no plug-in effect (IRackAccess.cs:76, 388). Pads
+                // hold instruments, so a new pad needs one.
+                Source::Plugin(DeviceKind::Audio, ..) => match self.kind {
+                    RackKind::Audio | RackKind::Instrument => true,
+                    RackKind::Drum => matches!(self.placement, RackPlacement::Chain(_)),
+                    RackKind::Midi => false,
+                },
                 _ => false,
             };
         };
