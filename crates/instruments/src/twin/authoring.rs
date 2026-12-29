@@ -709,17 +709,21 @@ impl TwinProgram {
         let pattern = self.pattern(index)?;
         let (values, patterns) = read_state(Some(&self.bytes))?;
         let value = |param: Global| values[param as usize];
-        let can_use_notes = clip_pitch_range(&values).is_some_and(|range| {
-            pattern
-                .steps
-                .iter()
-                .flat_map(|step| &step.notes)
-                .all(|pitch| range.contains(pitch))
-        });
-        if !can_use_notes {
-            return Err(InstrumentError::Invalid(
-                "Twin clip would play different parts from the sequencer",
-            ));
+        // Why a clip would not sound as the sequencer does: TwinPatterns.cs:235-276 at ea4778c2.
+        let mut notes = pattern.steps.iter().flat_map(|step| &step.notes);
+        let blocked = match clip_pitch_range(&values) {
+            Some(range) => notes
+                .any(|pitch| !range.contains(pitch))
+                .then_some("a clip would play different parts: a step is across the split key"),
+            None if steps(value(Global::GMode), 2.0) == 1 => Some(
+                "a clip would play different parts: both in Layer, where the sequencer plays one",
+            ),
+            None => Some(
+                "a clip would play different parts: one per key in Split, not both as the sequencer",
+            ),
+        };
+        if let Some(reason) = blocked {
+            return Err(InstrumentError::Invalid(reason));
         }
         let beat =
             [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125][steps(value(Global::GSeqRate), 5.0)];

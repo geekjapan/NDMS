@@ -66,6 +66,7 @@ pub(super) fn show(
             params,
             commands,
         };
+        ui.weak(controls.summary(tab));
         if let Some(live) = &live {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
             let mut chord: Vec<_> = live.held[..live.held_count]
@@ -105,6 +106,11 @@ pub(super) fn show(
                         format!("{:.1} s", FREE_SECONDS.display(controls.value(4)))
                     };
                     lanes(ui, live, &cycle);
+                    ui.weak(match live.held_count {
+                        0 => "low to high is pitch · hold a chord".to_owned(),
+                        1 => "low to high is pitch · 1 note held".to_owned(),
+                        held => format!("low to high is pitch · {held} notes held"),
+                    });
                     if let Some(bar) = &live.bar {
                         let descending = controls.value(7) >= 0.5;
                         let quantize =
@@ -230,6 +236,34 @@ struct Controls<'a, 'b> {
 impl Controls<'_, '_> {
     fn value(&self, index: usize) -> f64 {
         self.params[index].value().clamp(0.0, 1.0)
+    }
+
+    /// The patch in a line, as the tab strip has it (PendulumInstrumentCard.cs:538-545).
+    fn summary(&self, tab: Tab) -> String {
+        let text = |index: usize| self.params[index].text(self.value(index));
+        match tab {
+            Tab::Balls => {
+                let cycle = if self.value(2) >= 0.5 {
+                    format!("sync {}", text(3))
+                } else {
+                    format!("free {}", text(4))
+                };
+                format!(
+                    "{} balls · {cycle} · {} · {}",
+                    ball_count(self.value(0) as f32),
+                    text(5).to_lowercase(),
+                    text(1)
+                )
+            }
+            Tab::Voice => {
+                let tone = match self.value(10) {
+                    tone if tone < 0.34 => "dark",
+                    tone if tone < 0.67 => "warm",
+                    _ => "bright",
+                };
+                format!("{} · {tone} · {}", text(15).to_lowercase(), text(11))
+            }
+        }
     }
 
     fn set(&mut self, index: usize, value: f64) {

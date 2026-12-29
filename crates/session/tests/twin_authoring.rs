@@ -277,6 +277,48 @@ fn bake_ties_swing_and_tail_and_restore_sequencer_with_the_clip() {
     assert!(!session.twin_pattern(track, 0).unwrap().sequencer_on);
 }
 
+/// TwinPatterns.cs:235-276 at ea4778c2 names each case, and the card shows it.
+#[test]
+fn a_pattern_a_clip_cannot_repeat_says_which_part_it_would_play() {
+    // Mode is Single, Layer or Split and the target Lower, Upper or both, in halves.
+    for (mode, target, split, reason) in [
+        (0.0, 1.0, 0.0, None),
+        (0.5, 1.0, 0.0, None),
+        (0.5, 0.0, 0.0, Some("both in Layer")),
+        (1.0, 1.0, 0.0, Some("one per key in Split")),
+        (1.0, 0.5, 60.0, None),
+        (1.0, 0.0, 65.0, None),
+        (1.0, 0.0, 64.0, Some("across the split key")),
+        (1.0, 0.5, 61.0, Some("across the split key")),
+    ] {
+        let mut source = FACTORY.to_vec();
+        set_raw(&mut source, "mode", mode);
+        set_raw(&mut source, "seq.target", target);
+        set_raw(&mut source, "splitkey", split / 127.0);
+        let (mut session, track) = new(&source);
+        apply(
+            &mut session,
+            track,
+            TwinEdit::ReplacePattern {
+                pattern: 0,
+                play: true,
+                steps: vec![note(&[60, 64], 91, 50)],
+            },
+        );
+        let edit = TwinEdit::PatternToClip {
+            pattern: 0,
+            start_beat: 0.0,
+        };
+        let result = session.apply(session.stamp(), &[Command::EditTwin { track, edit }]);
+        let error = result.err().map(|error| error.to_string());
+        match (reason, &error) {
+            (None, None) => {}
+            (Some(reason), Some(error)) if error.contains(reason) => {}
+            _ => panic!("{mode} {target} {split}: {error:?}"),
+        }
+    }
+}
+
 #[test]
 fn invalid_batch_mutates_neither_the_manifest_nor_native_state() {
     let (mut session, track) = new(FACTORY);

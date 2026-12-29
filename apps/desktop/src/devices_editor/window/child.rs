@@ -478,7 +478,15 @@ impl Page {
                         };
                         bass::show(ui, card, chain, params, &mut edits, live);
                     }
-                    8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
+                    pendulum::KIND => pendulum::show(
+                        ui,
+                        card,
+                        chain,
+                        params,
+                        &mut edits,
+                        ndms_instruments::PendulumSnapshot::read(scope),
+                        rack.and_then(|(rack, i)| rack.instrument_actions(i)),
+                    ),
                     operator::KIND => {
                         let wheel = rack
                             .and_then(|(rack, i)| rack.pitch_wheel(i))

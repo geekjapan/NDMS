@@ -459,3 +459,147 @@ fn pendulum_balls_name_their_swing_and_light_the_note_just_played() {
         "Ball 1 · 1/8 · A3 · +0% rate · 0% phase · Stationary",
     );
 }
+
+// PendulumInstrumentCard.cs:538-545 and PendulumModel.cs:71.
+#[test]
+fn pendulum_sums_up_the_open_tab() {
+    let mut ui = Harness::new();
+    ui.press("Pendulum");
+    let device = ui
+        .session
+        .device_id(ui.track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let mut set = |ui: &mut Harness, values: &[(usize, f64)]| {
+        let edits: Vec<_> = values
+            .iter()
+            .map(|&(index, value)| Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            })
+            .collect();
+        ui.session.apply(ui.session.stamp(), &edits).unwrap();
+        ui.frame(vec![]).0
+    };
+    let shapes = set(
+        &mut ui,
+        &[(0, 0.75), (2, 1.0), (3, 0.25), (5, 1.0), (1, 0.75)],
+    );
+    editor::text_position(&shapes, "5 balls · sync 1/2 · bounce · +50%");
+    let shapes = set(&mut ui, &[(2, 0.0), (4, 0.0), (1, 0.2)]);
+    editor::text_position(&shapes, "5 balls · free 100 ms · bounce · −60%");
+    ui.press("Voice");
+    let shapes = set(&mut ui, &[(15, 0.25), (10, 0.5), (11, 0.0)]);
+    editor::text_position(&shapes, "glass · warm · 1 ms");
+}
+
+/// A chain of a rack shows the same swing, bar and voices as a track, and takes the reset.
+#[test]
+fn pendulum_in_a_rack_chain_shows_its_swing_and_restarts() {
+    use crate::devices_editor::window::{ChildAddress, ChildOpen, PageMode};
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Instrument);
+    rack.chains.push(ndms_racks::Chain {
+        instrument: ndms_racks::Child {
+            kind: KIND,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let manifest = json!({
+        "formatVersion": 39,
+        "tracks": [{"type": 1, "instrument": {"kind": 3, "state": state},
+            "midiClips": [{"startBeat": 0, "lengthBeats": 64, "active": true, "notes": [
+                {"pitch": 57, "start": 0, "length": 64, "velocity": 0.8},
+                {"pitch": 64, "start": 0, "length": 64, "velocity": 0.8}]}]}]
+    });
+    let session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let tracks = crate::devices_editor::array(&session.document().manifest()["tracks"]);
+    let parent = crate::devices_editor::find_card(&session, track, &tracks[0], device).unwrap();
+    let ctx = editor::test_context();
+    ctx.set_embed_viewports(true);
+    let stamp = session.stamp();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let mut devices = DeviceEditor {
+        device_meters: crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap(),
+        ..Default::default()
+    };
+    let chain = Chain {
+        session: &session,
+        track,
+        tracks,
+        node: &tracks[0],
+        len: 1,
+        language: Default::default(),
+    };
+    let open = ChildOpen {
+        address: ChildAddress::Rack {
+            outer_chain: None,
+            chain: 0,
+            stage: DeviceKind::Instrument,
+            slot: 0,
+        },
+        mode: PageMode::Gui,
+    };
+    devices.open_child(&ctx, parent, chain, open);
+    let mut frame = |events: Vec<Event>, seconds: f64| {
+        for _ in 0..(seconds * 100.0) as usize {
+            renderer.process(&mut [[0.0; 2]; 480]);
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 920.0))),
+            events,
+            ..Default::default()
+        };
+        let mut edits = vec![];
+        let language = crate::settings::Language::English;
+        let output = ctx.run(input, |ctx| {
+            edits.clear();
+            devices.show_window(ctx, &session, language, false, &mut edits, |_, _| {});
+        });
+        assert!(edits.is_empty(), "{edits:?}");
+        output.shapes
+    };
+    // The first ball's place in its swing, in percent.
+    let phase = |shapes: &[ClippedShape]| {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("Ball 1 · ") => {
+                let part = text
+                    .galley
+                    .text()
+                    .split(" · ")
+                    .find(|part| part.ends_with("phase"))?;
+                part.trim_end_matches("% phase").parse::<f64>().ok()
+            }
+            _ => None,
+        })
+    };
+    for _ in 0..3 {
+        frame(vec![], 0.0);
+    }
+    let shapes = frame(vec![], 0.32);
+    editor::text_position(&shapes, "low to high is pitch · 2 notes held");
+    let before = phase(&shapes).expect("the balls of the chain");
+    assert!(before > 3.0, "{before}");
+    let at = editor::text_position(&shapes, "Reset phase");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        vec![Event::PointerMoved(at), button(true), button(false)],
+        0.0,
+    );
+    let after = phase(&frame(vec![], 0.01)).unwrap();
+    assert!(after < 2.0, "{before} {after}");
+}
