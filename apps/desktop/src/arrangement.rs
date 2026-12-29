@@ -28,6 +28,8 @@ use crate::workspace_ui::dock::TrackHeadersSide;
 use serde_json::Value;
 
 pub(crate) mod add_track;
+mod audio_waveform;
+use audio_waveform::AudioWaveform;
 mod automation;
 pub(crate) use automation::automation_notice;
 mod clip_fades;
@@ -1960,24 +1962,7 @@ impl Arrangement {
                 }
                 if area.is_positive() {
                     painter.rect_filled(area, 0.0, mix(themed(CANVAS), border, 0.22));
-                    audio_view::waveform(
-                        &painter,
-                        area,
-                        audio.wave,
-                        waveform_style(),
-                        border,
-                        |x| {
-                            let elapsed = song.tempo.seconds_at(scale.beat(x)) - audio.begin;
-                            let fraction = (elapsed / audio.duration).clamp(0.0, 1.0);
-                            let played = if audio.reverse {
-                                1.0 - fraction
-                            } else {
-                                fraction
-                            };
-                            audio.offset + played * audio.length
-                        },
-                        |_| audio.gain,
-                    );
+                    audio.paint(&painter, area, border, scale, &song.tempo);
                 }
             }
             painter.rect_stroke(
@@ -2920,14 +2905,20 @@ impl Arrangement {
                     }),
             );
         }
-        let audio_trim =
-            matches!(clip.content, ClipContent::Audio { .. }) && audio_trim_supported(authored);
+        let audio_trim = matches!(clip.content, ClipContent::Audio { .. })
+            && arrangement_trim_supported(authored);
         let midi = matches!(clip.content, ClipContent::Midi(_));
-        let left_trim = audio_trim || midi;
-        let edge_at = |x| {
-            if left_trim && x <= (rect.left() + 8.0).min(rect.center().x) {
+        let edge_at = |point: Pos2| {
+            // Keep the existing warp and loop title grip for moves and sampler drops.
+            if audio_trim
+                && !audio_trim_supported(authored)
+                && point.y < (rect.top() + 17.).min(rect.center().y)
+            {
+                return None;
+            }
+            if (audio_trim || midi) && point.x <= (rect.left() + 8.0).min(rect.center().x) {
                 Some(TrimEdge::Start)
-            } else if (audio_trim || midi) && x >= (rect.right() - 8.0).max(rect.center().x) {
+            } else if (audio_trim || midi) && point.x >= (rect.right() - 8.0).max(rect.center().x) {
                 Some(TrimEdge::End)
             } else {
                 None
@@ -2935,7 +2926,7 @@ impl Arrangement {
         };
         let response = if let Some(cursor) = adsr_edit.as_ref().and_then(|edit| edit.cursor()) {
             response.on_hover_cursor(cursor)
-        } else if response.hover_pos().is_some_and(|p| edge_at(p.x).is_some()) {
+        } else if response.hover_pos().is_some_and(|p| edge_at(p).is_some()) {
             response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         } else if shaping || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             response
@@ -3157,11 +3148,11 @@ impl Arrangement {
         if !shaping
             && start_drag
             && let Some(cursor) = ui.input(|input| input.pointer.press_origin())
-            && (!copying || edge_at(cursor.x).is_none())
+            && (!copying || edge_at(cursor).is_none())
         {
             self.collect_drag_edges(session, song);
             let stamp = session.stamp();
-            let edge = edge_at(cursor.x);
+            let edge = edge_at(cursor);
             self.drag = Some(ClipDrag {
                 id,
                 stamp,
@@ -3214,22 +3205,13 @@ impl Arrangement {
                     };
                     let snapped = (member_beat + target - original_beat).max(0.0);
                     if matches!(item.clip.content, ClipContent::Audio { .. })
-                        && !audio_trim_supported(authored)
+                        && !arrangement_trim_supported(authored)
                     {
                         edits.clear();
                         previews.clear();
                         break;
                     }
-                    let Some(trim) = trim_clip(
-                        item.id,
-                        item.track.id,
-                        item.clip,
-                        snapped,
-                        edge,
-                        song,
-                        assets,
-                        authored,
-                    ) else {
+                    let Some(trim) = trim_clip(*item, snapped, edge, song, assets, authored) else {
                         edits.clear();
                         previews.clear();
                         break;
@@ -3481,9 +3463,9 @@ impl Arrangement {
             }
             ClipContent::Audio {
                 reference,
-                source_start,
                 gain,
                 reverse,
+                source_start,
             } => {
                 let Some(waveform) = assets.waveforms.get(reference) else {
                     if length <= 0. {
@@ -3510,26 +3492,15 @@ impl Arrangement {
                 if length <= 0. {
                     return;
                 }
-                let begin = song.tempo.seconds_at(start_beat);
-                let duration = song.tempo.seconds_at(start_beat + length) - begin;
-                let frames_per_second = f64::from(waveform.sample_rate)
-                    * (authored["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
-                let offset = authored["sourceOffsetFrames"]
-                    .as_f64()
-                    .unwrap_or(*source_start as f64);
-                let length = authored["lengthFrames"]
-                    .as_u64()
-                    .filter(|&n| n > 0)
-                    .map_or(duration * frames_per_second, |n| n as f64);
-                let source_end = (offset + length).min(waveform.frames as f64).max(offset);
-                let warp = (authored["warpEnabled"].as_i64().unwrap_or(0) != 0)
-                    .then(|| {
-                        warp::read_mapping(authored, offset..source_end, adsr_frame.length, true)
-                    })
-                    .flatten();
-                let trim = warp
-                    .as_ref()
-                    .map(|mapping| warp::play_window(authored, mapping.beats));
+                let mut audio = AudioWaveform::read(
+                    waveform,
+                    authored,
+                    start_beat,
+                    length,
+                    *gain,
+                    *reverse,
+                    *source_start,
+                );
                 let mut edit = adsr_edit.unwrap_or_else(|| {
                     audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored))
                 });
@@ -3539,41 +3510,13 @@ impl Arrangement {
                 {
                     edit.preview = preview;
                 }
-                let volume =
-                    audio_tools::read_points(authored, ndms_session::ClipEnvelopeLane::Volume);
-                audio_view::waveform_with_envelope(
+                audio.adsr = edit.preview;
+                audio.paint(
                     &painter.with_clip_rect(inner),
                     waveform_area,
-                    waveform,
-                    (waveform_style(), detail),
-                    edit.preview != ndms_session::ClipAdsr::default() || !volume.is_empty(),
-                    |x| {
-                        let beat = scale.beat(x);
-                        if let (Some(mapping), Some([low, high])) = (&warp, trim) {
-                            let elapsed = (beat - start_beat).clamp(0.0, high - low);
-                            let content = if *reverse {
-                                high - elapsed
-                            } else {
-                                low + elapsed
-                            };
-                            warp::source_at(&mapping.markers, content)
-                        } else {
-                            let seconds =
-                                (song.tempo.seconds_at(beat) - begin).clamp(0.0, duration);
-                            let frames = seconds * frames_per_second;
-                            if *reverse {
-                                (source_end - frames).max(offset)
-                            } else {
-                                (offset + frames).min(source_end)
-                            }
-                        }
-                    },
-                    |x| {
-                        let beat = scale.beat(x) - start_beat;
-                        *gain as f32
-                            * audio_view::gain_at(edit.preview, beat, adsr_frame.length)
-                            * audio_tools::volume_at(&volume, beat)
-                    },
+                    detail,
+                    scale,
+                    &song.tempo,
                 );
                 adsr_frame.paint(
                     &painter,
@@ -3626,17 +3569,7 @@ fn clip_sample_target(session: &ProjectSession, track: TrackId) -> Option<Prepar
 
 struct DragPreview<'a> {
     rect: Rect,
-    audio: Option<(Rect, TrimWaveform<'a>)>,
-}
-
-struct TrimWaveform<'a> {
-    wave: &'a crate::song::Waveform,
-    begin: f64,
-    duration: f64,
-    offset: f64,
-    length: f64,
-    gain: f32,
-    reverse: bool,
+    audio: Option<(Rect, AudioWaveform<'a>)>,
 }
 
 fn clip_tracks(tracks: &[&Track]) -> Vec<TrackId> {
@@ -3913,7 +3846,8 @@ fn paint_pending_audio_clip(
     pending: &PendingAudioTrack<'_>,
     color: usize,
 ) {
-    let end = pending
+    let preview = &pending.preview;
+    let end = preview
         .duration_seconds
         .map_or(pending.beat + 4.0, |seconds| {
             clock.beat_at_seconds(clock.seconds_at(pending.beat) + seconds)
@@ -3931,12 +3865,34 @@ fn paint_pending_audio_clip(
     let painter = ui.painter().with_clip_rect(visible);
     let tone = track_color(color);
     painter.rect_filled(clip, 4.0, tone.gamma_multiply(0.22));
-    if let Some(fraction) = pending.progress {
+    if let Some(fraction) = preview.fraction {
         let fill = Rect::from_min_max(
             clip.min,
             pos2(egui::lerp(clip.x_range(), fraction), clip.bottom()),
         );
         painter.rect_filled(fill, 4.0, tone.gamma_multiply(0.30));
+    }
+    let area = waveform_rect(clip);
+    if area.is_positive() && !preview.peaks.is_empty() {
+        let mut ready = area;
+        ready.max.x = egui::lerp(area.x_range(), preview.fraction.unwrap_or(1.0));
+        let bucket = |x: f32| f64::from((x - area.left()) / area.width()) * preview.peak_count;
+        audio_view::waveform_columns(
+            &painter.with_clip_rect(ready),
+            area,
+            waveform_style(),
+            themed(INK),
+            |a, b| {
+                let first = bucket(a).floor() as usize;
+                let last = (bucket(b).ceil() as usize).min(preview.peaks.len());
+                let mut levels = [0.0f32; 3];
+                for &[lo, hi] in &preview.peaks[first.min(last)..last] {
+                    levels[0] = levels[0].min(lo);
+                    levels[1] = levels[1].max(hi);
+                }
+                levels
+            },
+        );
     }
     painter.text(
         pos2(visible.left() + 6.0, visible.top() + 5.0),
@@ -4028,45 +3984,43 @@ pub(crate) fn clip_document<'a>(
     })
 }
 
+fn arrangement_trim_supported(clip: &Value) -> bool {
+    if !clip["retainedTiming"].is_null() || !clip["takeId"].is_null() {
+        return false;
+    }
+    if !clip["loop"].is_null() {
+        return midi_loop(clip).is_some_and(|region| region.duration.is_some_and(|d| d > 0.));
+    }
+    clip["loopTiming"].is_null()
+        && (clip["warpSourceWindow"].is_null() || clip["warpEnabled"].as_i64().unwrap_or(0) != 0)
+}
+
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
-    clip["adsr"].is_null() && audio_split_supported(clip)
+    ndms_session::audio_warp_editable(clip) && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
 }
 
 pub(crate) fn audio_split_supported(clip: &Value) -> bool {
-    [
-        "loop",
-        "loopTiming",
-        "retainedTiming",
-        "takeId",
-        "volumeEnvelope",
-        "panEnvelope",
-    ]
-    .iter()
-    .all(|field| clip[*field].is_null())
-        && clip["warpEnabled"].as_i64().unwrap_or(0) == 0
+    audio_trim_supported(clip) && clip["volumeEnvelope"].is_null() && clip["panEnvelope"].is_null()
 }
 
 struct TrimEdit<'a> {
     start: f64,
     end: f64,
     commands: Vec<Command>,
-    audio: Option<TrimWaveform<'a>>,
+    audio: Option<AudioWaveform<'a>>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "An audio trim needs the session target, clip data, and decoded source bounds"
-)]
 fn trim_clip<'a>(
-    id: ClipId,
-    track: TrackId,
-    clip: &Clip,
+    item: ClipTarget<'_>,
     target: f64,
     edge: TrimEdge,
     song: &Song,
     assets: &'a Assets,
     authored: &Value,
 ) -> Option<TrimEdit<'a>> {
+    let ClipTarget {
+        id, clip, track, ..
+    } = item;
     let beat = if edge == TrimEdge::End {
         clip.end
     } else {
@@ -4112,9 +4066,21 @@ fn trim_clip<'a>(
             reference,
             reverse,
             gain,
-            ..
+            source_start,
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
+            if !audio_trim_supported(authored) {
+                let audio = AudioWaveform::read(
+                    wave,
+                    authored,
+                    clip.start,
+                    clip.end - clip.start,
+                    *gain,
+                    *reverse,
+                    *source_start,
+                );
+                return audio.trim_playback(item, edge, target, authored);
+            }
             let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
             let available = (wave.frames as f64 - offset).floor();
             if available < 1.0 {
@@ -4167,26 +4133,28 @@ fn trim_clip<'a>(
                 end = song.tempo.beat_at_seconds(old_end);
                 commands.push(Command::MoveClip {
                     clip: id,
-                    track,
+                    track: track.id,
                     start_beat: start,
                 });
             } else {
                 start = clip.start;
                 end = song.tempo.beat_at_seconds(anchor + length / rate);
             }
+            let mut audio = AudioWaveform::read(
+                wave,
+                authored,
+                start,
+                end - start,
+                *gain,
+                *reverse,
+                *source_start,
+            );
+            audio.set_linear(new_offset, length, rate);
             Some(TrimEdit {
                 start,
                 end,
                 commands,
-                audio: Some(TrimWaveform {
-                    wave,
-                    begin: seconds(start),
-                    duration: length / rate,
-                    offset: new_offset,
-                    length,
-                    gain: *gain as f32,
-                    reverse: *reverse,
-                }),
+                audio: Some(audio),
             })
         }
     }
@@ -4428,9 +4396,13 @@ mod tests {
         let clip = &track.clips[0];
         let id = clip_id(&session, track, 0).unwrap();
         let trim = trim_clip(
-            id,
-            track.id,
-            clip,
+            ClipTarget {
+                id,
+                index: 0,
+                track,
+                clip,
+                partner: false,
+            },
             0.0,
             TrimEdge::Start,
             &song,

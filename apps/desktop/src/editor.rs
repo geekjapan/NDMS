@@ -3271,12 +3271,10 @@ fn audio_trim(
     length: u64,
     out: &mut Vec<Command>,
 ) {
-    if !audio_split_supported(target.data) {
+    if !audio_trim_supported(target.data) {
         ui.label(secondary(
             "Source trim and split require a plain, unwarped clip.",
         ));
-    } else if !audio_trim_supported(target.data) {
-        ui.label(secondary("Source trim requires a clip without ADSR."));
     } else {
         ui.horizontal_wrapped(|ui| {
             let frames = wave.frames as f64;

@@ -71,10 +71,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
             let clip = edit.clip_mut(pos)?;
-            ensure_source_geometry_editable(clip, false)?;
-            check_region(*source_offset_frames, *length_frames, geometry.frames)?;
-            set_number(clip, "sourceOffsetFrames", *source_offset_frames, 0.)?;
-            set_length(clip, *length_frames)?;
+            ensure_simple(clip, WARP_TIMING_FIELDS)?;
+            if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+                return Err(SessionError::InvalidEdit("warped clips use a play window"));
+            }
+            set_source_region(clip, *source_offset_frames, *length_frames, geometry.frames)?;
         }
         SplitAudioClip { clip, split_frame } => split(edit, *clip, *split_frame, None)?,
         SplitAudioClipInEditor {
@@ -335,16 +336,7 @@ fn trim_audio(
         }
         set_number(&mut clip["loop"], "duration", length, 0.)?;
     } else {
-        ensure_simple(
-            clip,
-            &[
-                "loopTiming",
-                "volumeEnvelope",
-                "panEnvelope",
-                "adsr",
-                "warpSourceWindow",
-            ],
-        )?;
+        ensure_simple(clip, &["loopTiming"])?;
         let geometry = audio_geometry(&edit.document, clip)?;
         let (offset, frames) = source_region(clip, geometry.frames)?;
         let reversed = match &clip["reversed"] {
@@ -367,16 +359,37 @@ fn trim_audio(
                 let begin = begin + delta;
                 (begin, begin + length)
             };
-            validate_span(begin, end - begin)?;
-            if end > total || end - begin < total.min(1e-4) {
+            let retained = &clip["warpSourceWindow"];
+            let (first, last) = if retained.is_null() {
+                (0., total)
+            } else {
+                let first = beat(retained, "playStart", -1.)?;
+                let last = beat(retained, "playEnd", -1.)?;
+                validate_span(first, last - first)?;
+                if last > total || beat(retained, "startBeat", -1.)? < 0. {
+                    return Err(SessionError::MalformedField("warpSourceWindow"));
+                }
+                (first, last)
+            };
+            let minimum = total.min(1e-4);
+            let rounding = 8. * f64::EPSILON * previous_start.max(start).max(total).max(1.);
+            if begin < first - rounding
+                || end > last + rounding
+                || end - begin < minimum - rounding
+                || last - first < minimum
+            {
                 return Err(SessionError::InvalidEdit(
                     "trim must stay within the warp span",
                 ));
             }
+            let begin = begin.clamp(first, (last - minimum).max(first));
+            let end = end.clamp((begin + minimum).min(last), last);
+            validate_span(begin, end - begin)?;
             let clip = edit.clip_mut(pos)?;
             set_number(clip, "warpPlayStart", begin, 0.)?;
             set_number(clip, "warpPlayEnd", end, 0.)?;
         } else {
+            ensure_simple(clip, &["warpSourceWindow"])?;
             let tempo = TempoMap::from_manifest(&edit.manifest)?;
             let rate =
                 f64::from(geometry.sample_rate) * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2();
@@ -394,10 +407,7 @@ fn trim_audio(
             } else {
                 offset + change
             };
-            check_region(offset, wanted as u64, geometry.frames)?;
-            let clip = edit.clip_mut(pos)?;
-            set_number(clip, "sourceOffsetFrames", offset, 0.)?;
-            set_length(clip, wanted as u64)?;
+            set_source_region(edit.clip_mut(pos)?, offset, wanted as u64, geometry.frames)?;
         }
     }
     set_number(edit.clip_mut(pos)?, "startBeat", start, 0.)
@@ -565,9 +575,34 @@ pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(
     Ok(())
 }
 
-fn set_length(clip: &mut Value, length: u64) -> Result<(), SessionError> {
+fn set_source_region(
+    clip: &mut Value,
+    offset: f64,
+    length: u64,
+    available: u64,
+) -> Result<(), SessionError> {
+    check_region(offset, length, available)?;
+    let effective = if length == 0 {
+        available - offset as u64
+    } else {
+        length
+    };
+    if source_region(clip, available)? == (offset, effective) {
+        return Ok(());
+    }
+    clear_bypassed_warp(clip)?;
+    set_number(clip, "sourceOffsetFrames", offset, 0.)?;
     if clip["lengthFrames"].as_u64().unwrap_or(0) != length {
         object(clip, "audio clip")?.insert("lengthFrames".into(), json!(length));
+    }
+    Ok(())
+}
+
+fn clear_bypassed_warp(clip: &mut Value) -> Result<(), SessionError> {
+    ensure_known_markers(clip)?;
+    let fields = object(clip, "audio clip")?;
+    for key in ["warpMarkers", "warpBeats", "warpPlayStart", "warpPlayEnd"] {
+        fields.remove(key);
     }
     Ok(())
 }
@@ -634,6 +669,8 @@ fn split(
     left["lengthFrames"] = json!(split_frame);
     left["joinedEdges"] = json!(2 | (edges & 1));
     object(left, "audio clip")?.remove("clipSourceId");
+    clear_bypassed_warp(left)?;
+    clear_bypassed_warp(&mut right)?;
     if let Some((fade, end)) = split_adsr {
         set_cut_adsr(left, fade, beat - start, false)?;
         set_cut_adsr(&mut right, fade, end - beat, true)?;
@@ -679,6 +716,10 @@ fn split_at_beat(
     }
     let (mut left, _) = media.arrangement_slice(original, &span, span.start, beat, true)?;
     let (mut right, _) = media.arrangement_slice(original, &span, beat, span.end, true)?;
+    if original["warpEnabled"].as_i64().unwrap_or(0) == 0 && original["loop"].is_null() {
+        clear_bypassed_warp(&mut left)?;
+        clear_bypassed_warp(&mut right)?;
+    }
     set_cut_adsr(&mut left, fade, beat - span.start, false)?;
     set_cut_adsr(&mut right, fade, span.end - beat, true)?;
     *edit.clip_mut(pos)? = left;
@@ -818,6 +859,26 @@ impl ClipWarpMode {
     }
 }
 
+fn ensure_known_markers(clip: &Value) -> Result<(), SessionError> {
+    let old_markers = match &clip["warpMarkers"] {
+        Value::Null => return Ok(()),
+        Value::Array(markers) => markers,
+        _ => return Err(SessionError::MalformedField("warpMarkers")),
+    };
+    if old_markers.iter().any(|marker| {
+        marker.as_object().is_none_or(|marker| {
+            marker
+                .keys()
+                .any(|key| !matches!(key.as_str(), "beat" | "src"))
+        })
+    }) {
+        return Err(SessionError::InvalidEdit(
+            "cannot replace warp markers with unknown settings",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn set_warp(
     clip: &mut Value,
     warp: Option<&ClipWarp>,
@@ -860,23 +921,34 @@ pub(super) fn set_warp(
             "warp markers must strictly increase within the clip and sample",
         ));
     }
-    let old_markers = items(&clip["warpMarkers"]);
-    if old_markers.iter().any(|marker| {
-        marker.as_object().is_none_or(|marker| {
-            marker
-                .keys()
-                .any(|key| !matches!(key.as_str(), "beat" | "src"))
-        })
-    }) {
+    let same_markers = !warp.markers.is_empty()
+        && clip["warpMarkers"].as_array().is_some_and(|previous| {
+            previous.len() == warp.markers.len()
+                && previous.iter().zip(&warp.markers).all(|(old, mark)| {
+                    old["src"].as_f64() == Some(mark.source_frame)
+                        && old["beat"].as_f64() == Some(mark.beat)
+                })
+        });
+    if clip
+        .get("warpPlayEnd")
+        .and_then(Value::as_f64)
+        .is_some_and(|end| end > warp.beats)
+    {
         return Err(SessionError::InvalidEdit(
-            "cannot replace warp markers with unknown settings",
+            "warp length would invalidate its retained trim",
         ));
+    }
+    if enabled && same_markers {
+        return Ok(());
+    }
+    if !same_markers {
+        ensure_known_markers(clip)?;
     }
     let data = object(clip, "audio clip")?;
     data.insert("warpEnabled".into(), json!(1));
     data.insert("warpMode".into(), json!(mode));
     data.insert("warpBeats".into(), json!(warp.beats));
-    if !warp.markers.is_empty() || data.contains_key("warpMarkers") {
+    if !same_markers && (!warp.markers.is_empty() || data.contains_key("warpMarkers")) {
         data.insert(
             "warpMarkers".into(),
             Value::Array(
@@ -886,15 +958,6 @@ pub(super) fn set_warp(
                     .collect(),
             ),
         );
-    }
-    if data
-        .get("warpPlayEnd")
-        .and_then(Value::as_f64)
-        .is_some_and(|end| end > warp.beats)
-    {
-        return Err(SessionError::InvalidEdit(
-            "warp length would invalidate its retained trim",
-        ));
     }
     Ok(())
 }

@@ -1394,10 +1394,21 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
     }
     .write_wav(&bundle.join(SAMPLE))
     .unwrap();
-    for warped in [false, true] {
+    for (warped, shaped) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut manifest = ProjectDocument::new().manifest().clone();
         let mut clip =
             json!({"sample": SAMPLE, "startBeat":4, "reversed":true, "extra":{"keep":true}});
+        if shaped {
+            clip["adsr"] = json!({"attack":0.05,"sustain":0.75,"release":0.1,"extra":42});
+            clip["volumeEnvelope"] = json!([{"beat":0.0,"value":0.7},{"beat":2.0,"value":0.5}]);
+            clip["panEnvelope"] = json!([{"beat":0.0,"value":-0.2},{"beat":1.0,"value":0.3}]);
+            clip["warpMode"] = json!(5);
+            clip["warpEnabled"] = json!(0);
+            clip["warpBeats"] = json!(4);
+            clip["warpPlayStart"] = json!(1.0);
+            clip["warpPlayEnd"] = json!(3.0);
+            clip["warpMarkers"] = json!([{"src":24000.5,"beat":0.0},{"src":32000.5,"beat":3.0},{"src":72000.5,"beat":4.0}]);
+        }
         if warped {
             clip["lengthFrames"] = json!(96_000);
             clip["warpEnabled"] = json!(1);
@@ -1440,6 +1451,7 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
                         .is_empty()
                 );
                 assert!(draw(vec![button(end, false)]).1.is_empty());
+                assert_eq!(session.document().manifest(), &before);
                 assert!(!session.can_undo());
                 continue;
             }
@@ -1448,7 +1460,14 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             session.apply(session.stamp(), &edits).unwrap();
             let after = session.document().manifest().clone();
             let clip = &after["tracks"][0]["audioClips"][0];
-            assert_eq!(clip["extra"]["keep"], true);
+            assert_eq!(
+                ndms_session::ClipWarpMode::from_clip(clip).unwrap(),
+                ndms_session::ClipWarpMode::from_clip(&before["tracks"][0]["audioClips"][0])
+                    .unwrap()
+            );
+            for field in ["extra", "adsr", "volumeEnvelope", "panEnvelope"] {
+                assert_eq!(clip[field], before["tracks"][0]["audioClips"][0][field]);
+            }
             if warped {
                 assert_eq!(clip["warpPlayStart"], 1.0);
                 assert_eq!(clip["warpPlayEnd"], 2.0);
@@ -1459,12 +1478,13 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             } else {
                 assert_eq!(clip["sourceOffsetFrames"], 24000.5);
                 assert_eq!(clip["lengthFrames"], 24000);
+                assert!(clip.get("warpMarkers").is_none());
             }
             session.undo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &before);
             session.redo(session.stamp()).unwrap();
             assert_eq!(session.document().manifest(), &after);
-            let saved = temp.path().join(format!("trim-{warped}.nota"));
+            let saved = temp.path().join(format!("trim-{warped}-{shaped}.nota"));
             ndms_storage::save_as(session.document(), &saved).unwrap();
             let reopened = ProjectDocument::open(&saved).unwrap();
             let actual = &reopened.manifest()["tracks"][0]["audioClips"][0];
@@ -1475,8 +1495,25 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
                 "sourceOffsetFrames",
                 "lengthFrames",
                 "extra",
+                "adsr",
+                "volumeEnvelope",
+                "panEnvelope",
             ] {
                 assert_eq!(actual[key], clip[key]);
+            }
+            if shaped && !warped {
+                view.editor.clip_panel.audio.shown = false;
+                let (output, _) = view.draw(&session, 0, 4.0, vec![]);
+                let (_, edits) = view.click(&session, 0, 4.0, &output, "Warp");
+                assert_eq!(edits.len(), 1);
+                session.apply(session.stamp(), &edits).unwrap();
+                let current = &session.document().manifest()["tracks"][0]["audioClips"][0];
+                let markers = current["warpMarkers"].as_array().unwrap();
+                assert_eq!(markers.len(), 2);
+                assert_eq!(markers[0]["src"], 24000.5);
+                assert_eq!(markers[1]["src"], 48000.5);
+                session.undo(session.stamp()).unwrap();
+                assert_eq!(session.document().manifest(), &after);
             }
         }
     }

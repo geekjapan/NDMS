@@ -844,17 +844,21 @@ fn editor_split_fades_fit_short_pieces_and_their_existing_stages() {
         ),
         Err(SessionError::InvalidEdit(_))
     ));
-    assert!(matches!(
-        session.apply(
+    let adsr = session.document().manifest()["tracks"][0]["audioClips"][1]["adsr"].clone();
+    session
+        .apply(
             before,
             &[Command::SetAudioClipTrim {
                 clip: right,
-                source_offset_frames: 120.0,
+                source_offset_frames: 120.,
                 length_frames: 100,
-            }]
-        ),
-        Err(SessionError::InvalidEdit(_))
-    ));
+            }],
+        )
+        .unwrap();
+    let trimmed = &session.document().manifest()["tracks"][0]["audioClips"][1];
+    assert_eq!(trimmed["adsr"], adsr);
+    assert_eq!(trimmed["lengthFrames"], 100);
+    let before = session.undo(session.stamp()).unwrap();
     session
         .apply(
             before,

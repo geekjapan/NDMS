@@ -417,3 +417,105 @@ fn f0945_import_rejects_deleted_or_replaced_wav_after_worker_finishes() {
         assert!(app.browser.notice.as_ref().unwrap().is_err());
     }
 }
+
+#[test]
+fn f0945_long_import_draws_decoded_audio_only_and_drops_cancelled_or_stale_peaks() {
+    use std::io::Write;
+
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("Transient.wav");
+    let mut head = Vec::new();
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.9; 2], [-0.9; 2]],
+    }
+    .write_wav_to(&mut head, 2)
+    .unwrap();
+    let bytes = 600u32 * 48_000 * 8;
+    head[4..8].copy_from_slice(&(bytes + 36).to_le_bytes());
+    head[40..44].copy_from_slice(&bytes.to_le_bytes());
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(&head).unwrap();
+    file.set_len(44 + u64::from(bytes)).unwrap();
+    drop(file);
+
+    let session = &app.workspace.as_ref().unwrap().session;
+    let initial = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let existing = session.track_id(1).unwrap();
+    let _ = timeline_frame(&ctx, &mut app, Default::default());
+    for track in [None, Some(existing)] {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let destination = BrowserState::destination(session, track, 1.0);
+        app.browser
+            .prepare(session, path.clone(), false, Intent::Insert(destination))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.browser.audio_import_progress().unwrap_or_default() == 0. {
+            assert!(Instant::now() < deadline, "waiting for decoded frames");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let frame = timeline_frame(&ctx, &mut app, Default::default());
+        assert!(app.browser.audio_import_progress().unwrap() < 1.);
+        assert_eq!(painted(&frame, "Processing…"), track.is_none());
+        let label = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Transient.wav" => Some(text.pos),
+                _ => None,
+            })
+            .unwrap();
+        let wave = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh)
+                    if (shape.clip_rect.left() - (label.x - 4.)).abs() < 1.
+                        && shape.clip_rect.top() > label.y
+                        && shape.clip_rect.intersect(mesh.calc_bounds()).height() > 3. =>
+                {
+                    Some(shape.clip_rect)
+                }
+                _ => None,
+            })
+            .expect("the first transient must be visible before the import finishes");
+        assert!(
+            wave.width() > 0. && wave.right() < 930.,
+            "undecoded tail {wave:?}"
+        );
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &initial);
+        if track.is_none() {
+            app.browser.cancel_audio_import();
+        } else {
+            session
+                .apply(stamp, &[Command::SetTempo { bpm: 100. }])
+                .unwrap();
+            assert!(
+                app.browser
+                    .arrangement_audio_imports(session)
+                    .placeholder
+                    .is_none()
+            );
+        }
+        app.poll_panels(&ctx);
+        assert!(!app.browser.importing_audio());
+        let after = timeline_frame(&ctx, &mut app, Default::default());
+        assert!(!painted(&after, "Transient.wav"));
+        assert!(
+            !after
+                .shapes
+                .iter()
+                .any(|s| s.clip_rect == wave && matches!(s.shape, egui::Shape::Mesh(_)))
+        );
+        assert!(app.browser.preferences.recent.is_empty());
+    }
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &initial);
+    assert_eq!(fs::metadata(path).unwrap().len(), 44 + u64::from(bytes));
+}
