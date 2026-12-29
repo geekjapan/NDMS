@@ -36,7 +36,7 @@ pub(crate) struct RecoveryPage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Entry {
-    file: String,
+    pub(crate) file: String,
     directory: LibraryDirectoryIdentity,
     file_identity: LibraryFileIdentity,
     digest: ProgramDigest,
@@ -59,9 +59,19 @@ pub(crate) enum Card {
 pub(crate) struct CardLibrary {
     pub(crate) name: String,
     pub(crate) available: bool,
-    pub(crate) matching: Option<Arc<Entry>>,
+    pub(crate) copies: Vec<SavedCopy>,
+    pub(crate) selected: Option<usize>,
+}
+
+pub(crate) struct SavedCopy {
+    pub(crate) entry: Arc<Entry>,
     pub(crate) differs: bool,
-    pub(crate) can_save: bool,
+}
+
+impl CardLibrary {
+    pub(crate) fn matching(&self) -> Option<&SavedCopy> {
+        self.copies.get(self.selected?)
+    }
 }
 
 #[derive(Clone)]
@@ -207,18 +217,18 @@ impl Library {
             return Ok(CardLibrary::default());
         };
         let name = package::name(&review.source)?;
-        let found = named(&self.entries, description.kind, &name);
-        let can_save = found.is_ok();
-        let matching = found.unwrap_or(None).cloned().map(Arc::new);
-        let differs = matching
-            .as_ref()
-            .is_some_and(|entry| differs(entry, review));
+        let source = ProgramDigest::of(review.source.as_bytes());
+        let copies: Vec<_> = named(&self.entries, description.kind, &name)
+            .map(|entry| SavedCopy {
+                entry: Arc::new(entry.clone()),
+                differs: differs(entry, review, source),
+            })
+            .collect();
         Ok(CardLibrary {
             name,
             available: self.available(),
-            matching,
-            differs,
-            can_save,
+            selected: (copies.len() == 1).then_some(0),
+            copies,
         })
     }
 
@@ -236,7 +246,7 @@ impl Library {
         }
         if matches!(intent, Card::UseSaved) {
             let entry = expected
-                .filter(|entry| differs(entry, review))
+                .filter(|entry| differs(entry, review, ProgramDigest::of(review.source.as_bytes())))
                 .ok_or("There is no different saved copy to use.")?;
             let draft = self.draft(entry)?;
             let commands = super::source_edit(
@@ -276,11 +286,12 @@ impl Library {
         };
         let mut package = package::from_project(session.document(), review, &source)?;
         let replacing = if matches!(intent, Card::Save) {
-            let found = named(&current.entries, kind, &package.name)?;
-            if found != expected {
-                return Err(changed());
+            let mut copies = named(&current.entries, kind, &package.name);
+            match expected {
+                Some(selected) => Some(copies.find(|copy| *copy == selected).ok_or_else(changed)?),
+                None if copies.next().is_some() => return Err(changed()),
+                None => None,
             }
-            found
         } else {
             None
         };
@@ -353,7 +364,9 @@ impl Library {
         let mut package = package::from_project(session.document(), &review, &review.source)?;
         // Only a unique saved copy with identical source can supply attribution.
         // Samples always come from the project, even if its slots have changed.
-        if let Ok(Some(entry)) = named(&self.entries, package.kind()?, &package.name)
+        let mut copies = named(&self.entries, package.kind()?, &package.name);
+        if let Some(entry) = copies.next()
+            && copies.next().is_none()
             && entry.source == ProgramDigest::of(package.source.as_bytes())
         {
             let directory = self.directory(false)?.ok_or_else(changed)?;
@@ -638,19 +651,15 @@ fn id_from_filename(file: &str) -> Option<&str> {
     (ext.eq_ignore_ascii_case("notadevice") && package::valid_id(id)).then_some(id)
 }
 
-fn named<'a>(entries: &'a [Entry], kind: Kind, name: &str) -> Result<Option<&'a Entry>, String> {
+fn named<'a>(
+    entries: &'a [Entry],
+    kind: Kind,
+    name: &str,
+) -> impl Iterator<Item = &'a Entry> + use<'a> {
     let name = name.to_lowercase();
-    let mut matches = entries
+    entries
         .iter()
-        .filter(|entry| entry.kind == kind && entry.name.to_lowercase() == name);
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(
-            "More than one saved device has this name. Use Save as to choose a distinct name."
-                .into(),
-        );
-    }
-    Ok(first)
+        .filter(move |entry| entry.kind == kind && entry.name.to_lowercase() == name)
 }
 
 fn free_name(entries: &[Entry], kind: Kind, requested: &str) -> Result<String, String> {
@@ -658,7 +667,7 @@ fn free_name(entries: &[Entry], kind: Kind, requested: &str) -> Result<String, S
     if requested.is_empty() {
         return Err("Enter a device name.".into());
     }
-    if matches!(named(entries, kind, &requested), Ok(None)) {
+    if named(entries, kind, &requested).next().is_none() {
         return Ok(requested);
     }
     for n in 2..=entries.len() + 2 {
@@ -675,15 +684,15 @@ fn free_name(entries: &[Entry], kind: Kind, requested: &str) -> Result<String, S
             })
             .collect();
         let name = format!("{}{suffix}", prefix.trim_end());
-        if matches!(named(entries, kind, &name), Ok(None)) {
+        if named(entries, kind, &name).next().is_none() {
             return Ok(name);
         }
     }
     Err("Could not find an unused device name.".into())
 }
 
-fn differs(entry: &Entry, review: &Review) -> bool {
-    entry.source != ProgramDigest::of(review.source.as_bytes())
+fn differs(entry: &Entry, review: &Review, source: ProgramDigest) -> bool {
+    entry.source != source
         || review.samples.iter().enumerate().any(|(slot, digest)| {
             let saved = entry.samples.get(slot).map_or("", String::as_str);
             if *digest == [0; 32] {

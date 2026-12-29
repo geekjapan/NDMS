@@ -481,14 +481,40 @@ impl Inspector {
             && selection.library.available
             && let Some(review) = &selection.review
         {
-            ui.label(theme::strong(&selection.library.name, 13.0));
+            let library = &mut selection.library;
+            ui.label(theme::strong(&library.name, 13.0));
+            if library.copies.len() > 1 {
+                ui.menu_button("Choose saved copy…", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for (index, copy) in library.copies.iter().enumerate() {
+                                let entry = &copy.entry;
+                                if ui
+                                    .selectable_label(library.selected == Some(index), &entry.file)
+                                    .on_hover_text(&entry.description)
+                                    .clicked()
+                                {
+                                    library.selected = Some(index);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+                if let Some(copy) = library.matching() {
+                    ui.label(theme::secondary(&copy.entry.file));
+                }
+            }
             let mut intent = None;
             let mut focus_name = false;
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(selection.library.can_save, egui::Button::new("Save"))
+                    .add_enabled(
+                        library.copies.is_empty() || library.matching().is_some(),
+                        egui::Button::new("Save"),
+                    )
                     .on_hover_text("Save this project version in the device library.")
-                    .on_disabled_hover_text("Several saved copies share this name. Use Save as.")
+                    .on_disabled_hover_text("Choose which saved copy to replace, or use Save as.")
                     .clicked()
                 {
                     intent = Some(Card::Save);
@@ -497,7 +523,9 @@ impl Inspector {
                     selection.save_name = Some(String::new());
                     focus_name = true;
                 }
-                if selection.library.differs && ui.button("Use the saved version").clicked() {
+                if library.matching().is_some_and(|copy| copy.differs)
+                    && ui.button("Use the saved version").clicked()
+                {
                     intent = Some(Card::UseSaved);
                 }
             });
@@ -534,7 +562,7 @@ impl Inspector {
                     stamp,
                     device,
                     review: Arc::clone(review),
-                    expected: selection.library.matching.clone(),
+                    expected: library.matching().map(|copy| copy.entry.clone()),
                     intent,
                 });
             }

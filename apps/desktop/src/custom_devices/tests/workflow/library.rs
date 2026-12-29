@@ -1084,3 +1084,57 @@ fn f2402_matching_names_and_ids_never_grant_changed_imported_code() {
     assert!(!reopened.approved(DeviceKind::Audio, 1));
     assert!(!reopened.app.playback.save_custom_approvals(&mut store));
 }
+
+#[test]
+fn f2402_same_name_saves_only_the_selected_copy_and_rejects_external_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Duplicates.nota");
+    super::super::project_with_effect(&path, SECOND);
+    let mut editor = Editor::open(&path);
+    let library = &mut editor.app.browser.saved_devices;
+    library.configure(Some(&root)).unwrap();
+    let mut files = Vec::new();
+    let input = root.join("Input.notadevice");
+    for index in [1, 2] {
+        let id = format!("00000000-0000-4000-8000-{index:012}");
+        let item = serde_json::json!({
+            "format":"nota.device", "formatVersion":1, "id":id, "kind":"audioEffect",
+            "name":"Fixture", "source":FIRST, "author":format!("Author {index}"),
+            "description":format!("Version {index}")
+        });
+        fs::write(&input, item.to_string()).unwrap();
+        library.import(&input).unwrap();
+        files.push(library.path().unwrap().join(format!("{id}.notadevice")));
+    }
+    let first = fs::read(&files[0]).unwrap();
+    let second = fs::read(&files[1]).unwrap();
+    let before = editor.session().stamp();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Save");
+    editor.frame(vec![]);
+    assert_eq!(fs::read(&files[0]).unwrap(), first);
+    assert_eq!(fs::read(&files[1]).unwrap(), second);
+    let choose = |editor: &mut Editor, i: usize| {
+        editor.click("Choose saved copy…");
+        editor.click(files[i].file_name().unwrap().to_str().unwrap());
+    };
+    choose(&mut editor, 1);
+    editor.click("Save");
+    editor.frame(vec![]);
+    let updated: serde_json::Value = serde_json::from_slice(&fs::read(&files[1]).unwrap()).unwrap();
+    assert_eq!(updated["source"], SECOND);
+    assert_eq!(updated["author"], "Author 2");
+    assert_eq!(
+        updated["id"],
+        files[1].file_stem().unwrap().to_str().unwrap()
+    );
+    assert_eq!(fs::read(&files[0]).unwrap(), first);
+    choose(&mut editor, 0);
+    fs::write(&files[0], b"edited elsewhere").unwrap();
+    editor.click("Save");
+    editor.frame(vec![]);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"edited elsewhere");
+    assert_eq!(editor.session().stamp(), before);
+}
