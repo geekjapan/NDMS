@@ -1496,6 +1496,8 @@ impl Arrangement {
         }
         ui.painter().rect_filled(body, 0.0, themed(CANVAS));
         let (body_header, body_canvas) = columns.split(body);
+        let stripes = ui.painter().with_clip_rect(body_canvas).add(Shape::Noop);
+        let mut striped = Vec::new();
         grid.lines(
             &ui.painter().with_clip_rect(body_canvas),
             body_canvas,
@@ -1619,11 +1621,12 @@ impl Arrangement {
                         Stroke::new(1.0, themed(LINE)),
                     );
                     if index % 2 == 1 {
-                        painter.rect_filled(
-                            lane.shrink2(vec2(0.0, 1.0)),
+                        // ArrangementView.LaneControl.cs:1477 fills the row under the grid.
+                        striped.push(Shape::rect_filled(
+                            lane.shrink2(vec2(0.0, 1.0)).intersect(body_canvas),
                             0.0,
-                            Color32::from_white_alpha(3),
-                        );
+                            role("LaneB"),
+                        ));
                     }
                     if self.automation.shows(self.automation_mode, Some(track.id)) {
                         self.show_automation_track(
@@ -1653,13 +1656,14 @@ impl Arrangement {
                             manifest_row,
                         )
                     }) {
+                        // RubberBand.cs:17.
                         painter.rect_filled(
                             Rect::from_min_max(
                                 pos2(scale.x(range.beats[0]), lane.top()),
                                 pos2(scale.x(range.beats[1]), lane.bottom()),
                             ),
                             0.0,
-                            themed(SOLO).linear_multiply(0.22),
+                            role("Marker").gamma_multiply_u8(0x28),
                         );
                     }
                     empty.widget_info(|| {
@@ -2027,6 +2031,7 @@ impl Arrangement {
         }
         let clip = body_canvas.intersect(scroll.inner_rect);
         let painter = ui.painter().with_clip_rect(clip);
+        painter.set(stripes, Shape::Vec(striped));
         loop_region.paint_lanes(&painter, clip, scale);
         self.update_selection(
             ui,
@@ -2322,11 +2327,12 @@ impl Arrangement {
             pos2(x_at(self.first_beat), rect.top()),
             pos2(x_at(right), rect.bottom()),
         );
-        painter.rect_filled(view, 3.0, Color32::from_white_alpha(13));
+        // ArrangementView.Overview.cs:129-130
+        painter.rect_filled(view, 3.0, role("TextPrimary").gamma_multiply_u8(0x0D));
         painter.rect_stroke(
             view,
             3.0,
-            Stroke::new(1.0, themed(SUBTLE)),
+            Stroke::new(1.0, themed(MUTED)),
             StrokeKind::Inside,
         );
         painter.vline(
@@ -2605,11 +2611,11 @@ impl Arrangement {
         });
         let commands = &mut result.commands;
         let fill = if selected {
-            role_color("TrackHeaderSelected", themed(SELECTED))
+            role("SelHeaderBg") // ArrangementView.cs:2786
         } else if response.hovered() {
             themed(SELECTED)
-        } else if live_freeze.is_some() {
-            mix(themed(PANEL), themed(SOLO), 0.13)
+        } else if frozen || live_freeze.is_some() {
+            role("FrozenHeaderBg")
         } else {
             themed(PANEL)
         };
@@ -2736,7 +2742,7 @@ impl Arrangement {
         {
             title_right -= takes::DISCLOSURE_WIDTH;
         }
-        let ice = themed(SOLO);
+        let ice = role("Frozen"); // ArrangementView.cs:2432
         let mut name_x = rect.left() + title_x;
         if let Some(link) = live_freeze.filter(|_| !short_title || title_right - name_x >= 15.0) {
             let source = link.source == track.id;
@@ -2846,7 +2852,7 @@ impl Arrangement {
                 egui::Label::new(
                     egui::RichText::new(track_menu.language.text("Frozen"))
                         .size(size)
-                        .color(themed(SOLO)),
+                        .color(ice),
                 )
                 .truncate()
                 .sense(Sense::hover()),
@@ -3688,7 +3694,9 @@ impl Arrangement {
         };
         let solid = solid_clips();
         let (body, title_fill, detail) = if solid {
-            (tone, mix(tone, Color32::BLACK, 0.32), contrast_ink(tone))
+            // ArrangementView.cs:3807-3812
+            let shade = role("ShadeDown");
+            (tone, mix(tone, shade, 0.30), mix(tone, shade, 0.58))
         } else {
             (
                 mix(
@@ -3744,7 +3752,7 @@ impl Arrangement {
                 &clip.title,
                 band.width() - 10.0,
                 10.0,
-                contrast_ink(title_fill),
+                ink_on(title_fill),
             );
         }
         let waveform_area = if compact_loop {

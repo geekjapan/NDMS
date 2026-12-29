@@ -583,8 +583,12 @@ impl Arrangement {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             let y = (first_row_top + rows.top(gap))
                 .clamp(header_rows.top() + 1.0, header_rows.bottom() - 1.0);
-            ui.painter()
-                .hline(header_rows.x_range(), y, Stroke::new(2.0, AMBER));
+            // ArrangementView.cs:209
+            ui.painter().hline(
+                header_rows.x_range(),
+                y,
+                Stroke::new(2.0, role("AccentBright")),
+            );
         }
     }
 

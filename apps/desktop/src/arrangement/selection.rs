@@ -112,8 +112,11 @@ impl Arrangement {
         match drag.mode {
             Mode::Marquee => {
                 let painter = ui.painter().with_clip_rect(canvas);
-                painter.rect_filled(area, 0., themed(SOLO).linear_multiply(0.15));
-                painter.rect_stroke(area, 0., Stroke::new(1., themed(SOLO)), StrokeKind::Inside);
+                // RubberBand.cs:17-18.
+                let marker = role("Marker");
+                painter.rect_filled(area, 0., marker.gamma_multiply_u8(0x28));
+                let edge = Stroke::new(1., marker.gamma_multiply_u8(0xC0));
+                painter.rect_stroke(area, 0., edge, StrokeKind::Inside);
                 if released {
                     self.select(song.tracks[outline.rows[row(drag.origin.y)]].id);
                     if area.top() < top + rows.bottom() {

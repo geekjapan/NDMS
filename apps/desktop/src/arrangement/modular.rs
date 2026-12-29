@@ -82,9 +82,12 @@ impl ModularHeaders<'_> {
                                             .clamp(0., 1.);
                                     let start =
                                         rect.left_bottom() + vec2(4., -5. + 2. * channel as f32);
+                                    // MeterBar.cs:103
+                                    let tone =
+                                        role(if peak > 1. { "MeterOver" } else { "MeterSafe" });
                                     ui.painter().line_segment(
                                         [start, start + vec2(width, 0.)],
-                                        Stroke::new(1.5, if peak > 1. { DANGER } else { GREEN }),
+                                        Stroke::new(1.5, tone),
                                     );
                                 }
                             }
