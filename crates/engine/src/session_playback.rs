@@ -321,9 +321,6 @@ impl Renderer {
         if self.faulted {
             return Err(SceneError::Unavailable);
         }
-        if self.session_clock_conflict {
-            return Err(SceneError::IncompatibleClock);
-        }
         self.midi
             .as_ref()
             .map(|_| ())

@@ -483,8 +483,7 @@ impl Snapshot {
             | (u64::from(self.hosted_callback_exceeds_pipeline) << 7)
             | (u64::from(self.session_available) << 8)
             | (u64::from(self.scene_readiness.is_ok()) << 9)
-            | (u64::from(self.scene_readiness == Err(SceneError::IncompatibleClock)) << 10)
-            | (u64::from(self.session_slots_active) << 11)
+            | (u64::from(self.session_slots_active) << 10)
             | packed_meter;
         [
             self.stamp.generation,
@@ -553,11 +552,9 @@ impl Snapshot {
         self.session_audio_available = flags & 64 != 0;
         self.hosted_callback_exceeds_pipeline = flags & 128 != 0;
         self.session_available = flags & 256 != 0;
-        self.session_slots_active = flags & 2048 != 0;
+        self.session_slots_active = flags & 1024 != 0;
         self.scene_readiness = if flags & 512 != 0 {
             Ok(())
-        } else if flags & 1024 != 0 {
-            Err(SceneError::IncompatibleClock)
         } else {
             Err(SceneError::Unavailable)
         };

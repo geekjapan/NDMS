@@ -85,21 +85,37 @@ struct Launch {
     beat: f64,
 }
 
+/// The next row, in song beats that a loop, a seek and a new tempo leave alone.
+#[derive(Clone, Copy)]
+struct SceneFollow {
+    scene: usize,
+    /// Where the playing row's time runs out.
+    due: f64,
+    /// The next row is queued one launch quantum before that (EngineSessionScenes.cpp 421-427).
+    queue: f64,
+}
+
 impl Launch {
-    fn follow(self, timeline: &MidiTimeline, now: f64) -> Option<Self> {
+    /// `self.beat` is the position that this row's time counts from.
+    fn follow(self, timeline: &MidiTimeline) -> Option<SceneFollow> {
         let interval = timeline.scenes[self.scene]
             .follow
             .filter(|_| timeline.follow)?;
-        Some(Self {
+        let due = self.beat + interval;
+        Some(SceneFollow {
             scene: (self.scene + 1) % timeline.scenes.len(),
-            beat: quantize(self.beat + interval, timeline.quant).max(now),
+            due,
+            queue: due - timeline.quant.clamp(0.0, interval),
         })
     }
 }
 
 #[derive(Clone, Copy)]
 struct SceneBoundary {
+    /// Where the row's tempo and signature apply.
     launch: Launch,
+    /// Where the row's follow time counts from.
+    follow_from: f64,
     quantum: f64,
     apply_clock: bool,
 }
@@ -248,7 +264,7 @@ pub struct MidiPlayer {
     pending_scene_clock: Option<SceneBoundary>,
     scene_clock_change: Option<SceneClockChange>,
     active_scene: Option<Launch>,
-    scene_follow: Option<Launch>,
+    scene_follow: Option<SceneFollow>,
     reset: Option<Reset>,
     rng: u32,
 }
@@ -579,11 +595,11 @@ impl MidiPlayer {
                 }
             }
         }
-        for launch in [&mut self.pending_scene, &mut self.scene_follow]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(launch) = &mut self.pending_scene {
             launch.scene = scene_after(launch.scene);
+        }
+        if let Some(follow) = &mut self.scene_follow {
+            follow.scene = scene_after(follow.scene);
         }
         if let Some(boundary) = &mut self.pending_scene_clock {
             boundary.launch.scene = scene_after(boundary.launch.scene);
@@ -598,7 +614,7 @@ impl MidiPlayer {
                 || old.quant != next.quant
                 || previous != next.scenes[active.scene].follow
             {
-                self.scene_follow = active.follow(next, beat);
+                self.scene_follow = active.follow(next);
             }
         }
         self.scene_count = next.scenes.len();
@@ -1103,13 +1119,9 @@ impl MidiPlayer {
     ) -> Result<u64, MidiError> {
         self.ensure_timeline(timeline)?;
         let beat = self.beat();
-        self.schedule_scene(
-            timeline,
-            scene,
-            beat,
-            self.launch_beat(beat, self.quant),
-            None,
-        )?;
+        self.schedule_scene(timeline, scene, None, |player, quant| {
+            player.launch_beat(beat, quant)
+        })?;
         if !running {
             self.apply_scene_clock(timeline, scene);
             if let Some(boundary) = &mut self.pending_scene_clock {
@@ -1127,22 +1139,24 @@ impl MidiPlayer {
     ) -> Result<u64, MidiError> {
         self.ensure_timeline(timeline)?;
         let beat = self.beat();
-        let boundary = self.launch_beat(beat, quantum.unwrap_or(self.quant));
-        self.schedule_scene(timeline, scene, beat, boundary, quantum)
+        self.schedule_scene(timeline, scene, quantum, |player, quant| {
+            player.launch_beat(beat, quant)
+        })
     }
 
     fn schedule_scene(
         &mut self,
         timeline: &MidiTimeline,
         scene: usize,
-        beat: f64,
-        scene_beat: f64,
         force_global: Option<f64>,
+        boundary: impl Fn(&Self, f64) -> f64,
     ) -> Result<u64, MidiError> {
         let row = timeline.scenes.get(scene).ok_or(MidiError::Scene(scene))?;
         if row.has_audio && !self.audio_enabled {
             return Err(MidiError::SessionAudio(scene));
         }
+        let quantum = force_global.unwrap_or(self.quant);
+        let scene_beat = boundary(self, quantum);
         self.launch_revision = self.launch_revision.wrapping_add(1);
         for launch in &mut self.launches {
             if launch.is_some_and(|launch| launch.origin == LaunchOrigin::Scene) {
@@ -1168,7 +1182,7 @@ impl MidiPlayer {
             self.launches[index] = Some(TrackLaunch {
                 timing: Launch {
                     scene,
-                    beat: self.launch_beat(beat, quant),
+                    beat: boundary(self, quant),
                 },
                 quantum: quant,
                 origin: LaunchOrigin::Scene,
@@ -1184,7 +1198,8 @@ impl MidiPlayer {
                 scene,
                 beat: scene_beat,
             },
-            quantum: force_global.unwrap_or(self.quant),
+            follow_from: scene_beat,
+            quantum,
             apply_clock: true,
         });
         Ok(self.clock().frame(first, 0.0).max(self.position))
@@ -1313,6 +1328,7 @@ impl MidiPlayer {
                 .any(|source| matches!(source, Source::Slot { .. }))
             || self.launches.iter().any(Option::is_some)
             || self.pending_scene.is_some()
+            || self.pending_scene_clock.is_some()
             || self.scene_follow.is_some()
     }
 
@@ -1321,6 +1337,8 @@ impl MidiPlayer {
     }
 
     /// Wrap the Arrangement clock without resetting clip-local phase or held Session voices.
+    /// Waiting clips start here. Their scene keeps its tempo and follow position in the song,
+    /// which a loop that ends before it never reaches (EngineSession.cpp 266-284).
     pub fn wrap_session(&mut self, landing: u64) {
         self.wrap_session_with_phase(landing, 0.0);
     }
@@ -1332,9 +1350,6 @@ impl MidiPlayer {
         }
         if let Some(request) = &mut self.pending_scene {
             request.beat = beat;
-        }
-        if let Some(boundary) = &mut self.pending_scene_clock {
-            boundary.launch.beat = beat;
         }
     }
 
@@ -1371,9 +1386,6 @@ impl MidiPlayer {
                 ..request
             });
         }
-        if let Some(boundary) = &mut self.pending_scene_clock {
-            boundary.launch.beat = quantize(beat, boundary.quantum);
-        }
     }
 
     fn move_session_clock(
@@ -1392,21 +1404,11 @@ impl MidiPlayer {
             self.anchor_beat = beat;
         }
         let delta = beat - before;
-        self.shift_session_clock(delta);
+        self.shift_slots(delta);
         (beat, delta)
     }
 
-    /// Move everything that already plays along with the playhead's beat.
-    fn shift_session_clock(&mut self, delta: f64) {
-        self.shift_slots(delta);
-        if let Some(active) = &mut self.active_scene {
-            active.beat += delta;
-        }
-        if let Some(follow) = &mut self.scene_follow {
-            follow.beat += delta;
-        }
-    }
-
+    /// Move the slots that already play along with the playhead's beat.
     fn shift_slots(&mut self, delta: f64) {
         for source in &mut self.sources {
             if let Source::Slot {
@@ -1669,27 +1671,33 @@ impl MidiPlayer {
             }
 
             if self.pending_scene.is_none()
-                && self
-                    .scene_follow
-                    .is_some_and(|follow| self.is_due(follow.beat - self.quant))
+                && let Some(follow) = self.scene_follow.filter(|follow| self.is_due(follow.queue))
             {
-                let follow = self.scene_follow.take().unwrap();
-                // A faster tempo can carry the playhead past the follow. The row waits for a boundary.
-                let (from, boundary) = if self.clock().frame(follow.beat, 0.0) < self.position {
-                    (beat, self.launch_beat(beat, self.quant))
+                self.scene_follow = None;
+                // The outgoing row can start or the playhead can land after that position.
+                let from = if self.clock().frame(follow.queue, 0.0) < self.position {
+                    beat
                 } else {
-                    (follow.beat, follow.beat)
+                    follow.queue
                 };
-                self.schedule_scene(timeline, follow.scene, from, boundary, None)?;
+                self.schedule_scene(timeline, follow.scene, None, |player, quant| {
+                    player.next_launch_beat(from, quant)
+                })?;
+                if let Some(boundary) = &mut self.pending_scene_clock {
+                    boundary.follow_from = follow.due;
+                }
             }
             if let Some(launch) = self.pending_scene.filter(|launch| self.is_due(launch.beat)) {
                 self.launch_revision = self.launch_revision.wrapping_add(1);
                 self.pending_scene = None;
-                let origin = self
-                    .pending_scene_clock
-                    .map_or(launch, |clock| clock.launch);
-                self.active_scene = Some(origin);
-                self.scene_follow = origin.follow(timeline, launch.beat);
+                let active = Launch {
+                    beat: self
+                        .pending_scene_clock
+                        .map_or(launch.beat, |boundary| boundary.follow_from),
+                    ..launch
+                };
+                self.active_scene = Some(active);
+                self.scene_follow = active.follow(timeline);
             }
 
             let mut started = None;
@@ -1840,8 +1848,8 @@ impl MidiPlayer {
                     self.scene_follow
                         .filter(|_| self.pending_scene.is_none())
                         .map(|follow| Launch {
-                            beat: follow.beat - self.quant,
-                            ..follow
+                            scene: follow.scene,
+                            beat: follow.queue,
                         }),
                 )
             {
@@ -2007,7 +2015,7 @@ impl MidiPlayer {
         }
         let Some(bpm) = scene
             .bpm
-            .filter(|&bpm| !timeline.tempo_lane && self.scene_bpm != Some(bpm))
+            .filter(|&bpm| !timeline.fixed_tempo && self.scene_bpm != Some(bpm))
         else {
             return false;
         };
@@ -2074,6 +2082,16 @@ impl MidiPlayer {
             }
         }
         quantize(beat, quantum)
+    }
+
+    /// The first boundary after `beat`. One that lies on it has already passed.
+    fn next_launch_beat(&self, beat: f64, quantum: f64) -> f64 {
+        let boundary = self.launch_beat(beat, quantum);
+        if self.clock().frame(boundary, 0.0) <= self.position {
+            boundary + quantum
+        } else {
+            boundary
+        }
     }
 
     fn is_due(&self, beat: f64) -> bool {

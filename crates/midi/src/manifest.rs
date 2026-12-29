@@ -209,7 +209,8 @@ pub(crate) fn parse(
             controllers,
         });
     }
-    let tempo_lane = tempo.has_tempo_lane();
+    // The Tempo lane leads over a scene's tempo.
+    let fixed_tempo = tempo.has_tempo_lane();
     let seed = integer(value, "midiSeed", 0x9e3779b9, u64::MAX)?;
     Ok(MidiTimeline {
         identity: NEXT_TIMELINE.fetch_add(1, Ordering::Relaxed),
@@ -228,7 +229,7 @@ pub(crate) fn parse(
         quant,
         follow,
         seed,
-        tempo_lane,
+        fixed_tempo,
     })
 }
 

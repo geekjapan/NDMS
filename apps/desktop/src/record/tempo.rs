@@ -439,20 +439,7 @@ impl Desktop {
         {
             Ok(after) => {
                 if after != stamp {
-                    let mut change = GraphChange::ListenerTempo;
-                    if follows && let Ok(before) = before {
-                        let loss = self.playback.recording_session_loss();
-                        if self.recording.slot_take_in_progress() {
-                            (self.recording).slots_follow_tempo(&workspace.session, &before, loss);
-                            change = GraphChange::TakeTempo;
-                        } else if let super::Phase::Capturing(capture) = &mut self.recording.phase {
-                            capture.follow_tempo(&workspace.session, before, loss);
-                            if capture.follows_graph() {
-                                change = GraphChange::TakeTempo;
-                            }
-                        }
-                    }
-                    self.revision_changed_for_graph(ctx, change);
+                    self.tempo_changed(before.ok().filter(|_| follows), ctx);
                 }
                 true
             }
@@ -461,6 +448,24 @@ impl Desktop {
                 false
             }
         }
+    }
+
+    /// Install the project's new tempo. `followed` is the tempo that a take continues from.
+    pub(crate) fn tempo_changed(&mut self, followed: Option<TempoMap>, ctx: &Context) {
+        let mut change = GraphChange::ListenerTempo;
+        if let (Some(before), Some(workspace)) = (followed, &self.workspace) {
+            let loss = self.playback.recording_session_loss();
+            if self.recording.slot_take_in_progress() {
+                (self.recording).slots_follow_tempo(&workspace.session, &before, loss);
+                change = GraphChange::TakeTempo;
+            } else if let super::Phase::Capturing(capture) = &mut self.recording.phase {
+                capture.follow_tempo(&workspace.session, before, loss);
+                if capture.follows_graph() {
+                    change = GraphChange::TakeTempo;
+                }
+            }
+        }
+        self.revision_changed_for_graph(ctx, change);
     }
 
     pub(crate) fn tempo_gesture(

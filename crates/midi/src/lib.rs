@@ -470,10 +470,16 @@ pub struct MidiTimeline {
     quant: f64,
     follow: bool,
     seed: u64,
-    tempo_lane: bool,
+    /// A scene's tempo is reported and does not change this timeline's.
+    fixed_tempo: bool,
 }
 
 impl MidiTimeline {
+    /// Leave a scene's tempo to the project, because other sources count by this timeline's.
+    pub fn fix_tempo(&mut self) {
+        self.fixed_tempo = true;
+    }
+
     /// Empty audio tracks have no Session renderer and cannot have a clip to stop.
     pub fn group_slot_target(&self, track: usize) -> bool {
         self.tracks.get(track).is_some_and(|track| {

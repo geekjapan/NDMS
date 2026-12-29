@@ -529,7 +529,6 @@ mod tests {
         let doc=ProjectDocument::new().with_manifest(serde_json::json!({
             "formatVersion":39,"sceneCount":1,
             "transport":{"bpm":120,"loopOn":true,"loopStart":1,"loopEnd":2},
-            // Only a scene that sets a tempo is refused while the song loops.
             "session":{"scenes":[{"index":0,"tempo":90}]},
             "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[]}]}]
         })).unwrap();
@@ -541,17 +540,13 @@ mod tests {
         );
         audio.process(&mut []);
         let current = control.snapshot();
-        assert!(
-            enqueue_current(
-                &mut control,
-                &session,
-                SessionAction::LaunchScene { scene: 0 },
-                current,
-                true,
-                None
-            )
-            .is_err()
+        // EngineSession.cpp 238-298: a scene that sets a tempo starts inside the loop as well.
+        let (mut other, _audio) = ndms_realtime::connect(
+            Renderer::prepare(session.document(), 48000).unwrap(),
+            stamp(&session),
         );
+        let scene = SessionAction::LaunchScene { scene: 0 };
+        assert!(enqueue_current(&mut other, &session, scene, current, true, None).is_ok());
         let mut requests = std::collections::HashMap::new();
         let mut replies = Vec::new();
         for scene in [0, 99] {

@@ -491,7 +491,10 @@ pub(super) fn renderer(
         scene["sigNum"].as_i64().is_some_and(|value| value > 0)
             && scene["sigDen"].as_i64().is_some_and(|value| value > 0)
     });
-    let session_clock_conflict = scene_tempo
+    // These count by the tempo that they were prepared at. Like Nota, whose UI thread sets the
+    // tempo once the row has started (EngineSessionScenes.cpp 372-387), the project then takes the
+    // scene's tempo and installs a graph for it.
+    let fixed_tempo = scene_tempo
         && (audio_clock
             || mix_clock
             || has_midi_effects
@@ -504,7 +507,10 @@ pub(super) fn renderer(
     let tempo = crate::instrument_automation::prepare_tempo(tempo, &prepared);
     let mut session_audio = None;
     let midi = if has_instruments || allow_audio_session || scene_meter {
-        let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
+        let mut timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
+        if fixed_tempo {
+            timeline.fix_tempo();
+        }
         if allow_audio_session {
             let clock = ClipTempo::prepare(&tempo).map_err(|error| clip_error("Session", error))?;
             let mut by_track: Vec<Vec<SessionClip>> =
@@ -699,7 +705,6 @@ pub(super) fn renderer(
         arrangement_running: true,
         offline_pool: None,
         session_audio,
-        session_clock_conflict,
         streams,
         streaming_observer,
         stereo: None,

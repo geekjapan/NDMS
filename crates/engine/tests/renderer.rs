@@ -600,10 +600,11 @@ fn rolling_seek_keeps_session_launches_and_playing_slot_phase() {
 
 #[test]
 fn arrangement_loop_restarts_crossing_notes_without_partition_drift() {
-    use ndms_engine::SceneError;
     let doc = midi_session_project(true);
+    // A scene that sets a tempo starts inside the loop as well (EngineSession.cpp 238-298).
+    let mut launched = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(launched.queue_scene(0), Ok(0));
     let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
-    assert_eq!(renderer.queue_scene(0), Err(SceneError::IncompatibleClock));
     let mut joined = [[0.0; 2]; 600];
     renderer.process(&mut joined);
     assert_eq!(renderer.position(), 120);
@@ -1032,10 +1033,8 @@ fn session_readiness_matches_the_prepared_clock_and_sources() {
     assert_eq!(arrangement_loop.queue_slot_immediate(0, 0), Ok(0));
     arrangement_loop.process(&mut [[0.0; 2]; 600]);
     assert_eq!(arrangement_loop.active_slot(0), Some(0));
-    assert_eq!(
-        arrangement_loop.scene_readiness(),
-        Err(SceneError::IncompatibleClock)
-    );
+    // EngineSession.cpp 238-298 launches a scene with a tempo whatever the song holds.
+    assert_eq!(arrangement_loop.scene_readiness(), Ok(()));
 }
 
 #[test]

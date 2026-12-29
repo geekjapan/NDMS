@@ -2084,6 +2084,105 @@ fn live_follow_bypass_skips_elapsed_cycles_even_while_queued_and_globally_disabl
     assert_eq!(player.active_slot(&enabled, 0), Some((1, 8.)));
 }
 
+/// EngineSessionScenes.cpp 421-427: a row queues the next one a launch quantum before its own time
+/// runs out, and SessionPlayer.cpp 41-53 starts that one at the first boundary after it.
+#[test]
+fn a_scene_follow_is_queued_one_quantum_early_and_counts_from_the_time_it_was_given() {
+    let run = |quant: f64, beats: [f64; 2], slot_quant: f64, moves: &[(f64, f64)]| {
+        let midi = timeline(
+            json!([{"type":1,"sessionSlots":[
+                {"scene":0,"lengthBeats":1},
+                {"scene":1,"lengthBeats":1,"quant":slot_quant},
+                {"scene":2,"lengthBeats":1}
+            ]}]),
+            json!({"launchQuant":quant,"scenes":[
+                {"index":0,"follow":true,"followBeats":beats[0]},
+                {"index":1,"follow":true,"followBeats":beats[1]}, {"index":2}
+            ]}),
+        );
+        let mut player = midi.new_player();
+        player.queue_scene(&midi, 0).unwrap();
+        let mut started = Vec::new();
+        let mut run = |player: &mut MidiPlayer, frames: u64| {
+            let from = player.position();
+            player
+                .process_with_changes(
+                    &midi,
+                    frames as u32,
+                    |_| {},
+                    |change| {
+                        if change.started {
+                            let frame = from + u64::from(change.frame_offset);
+                            started.push((change.scene, frame as f64 / 500.0));
+                        }
+                    },
+                )
+                .unwrap();
+        };
+        let frame = |beat: f64| (beat * 500.0) as u64;
+        for &(at, landing) in moves {
+            let frames = frame(at) - player.position();
+            run(&mut player, frames);
+            if landing == 0.0 {
+                player.wrap_session(0);
+            } else {
+                player.seek_session(frame(landing));
+            }
+        }
+        run(&mut player, 10_000);
+        started
+    };
+    // A row's time that ends between two boundaries hands over at the earlier one, and the
+    // following row's time still counts from where the first one ran out.
+    assert_eq!(run(4., [6., 4.], -1., &[]), [(0, 0.), (1, 4.), (2, 8.)]);
+    assert_eq!(run(4., [8., 6.], -1., &[]), [(0, 0.), (1, 8.), (2, 12.)]);
+    assert_eq!(run(1., [2.5, 2.], -1., &[]), [(0, 0.), (1, 2.), (2, 4.)]);
+    // A row shorter than the quantum plays until the next boundary.
+    assert_eq!(run(4., [2., 2.], -1., &[]), [(0, 0.), (1, 4.), (2, 8.)]);
+    assert_eq!(run(0., [2.5, 2.], -1., &[]), [(0, 0.), (1, 2.5), (2, 4.5)]);
+    // A slot with its own quantum takes its own first boundary after the row was queued.
+    assert_eq!(run(4., [8., 8.], 1., &[]), [(0, 0.), (1, 5.), (2, 16.)]);
+
+    // The time is a position in the song: a loop that ends before it never gets there.
+    let loops = [(3., 0.); 4];
+    assert_eq!(run(4., [8., 8.], -1., &loops), [(0, 0.), (1, 8.), (2, 16.)]);
+    // A row that was queued before the loop's end starts where the loop lands.
+    assert_eq!(
+        run(4., [8., 8.], -1., &[(6., 0.)]),
+        [(0, 0.), (1, 0.), (2, 16.)]
+    );
+    // A seek past the time lets the next boundary start the row.
+    assert_eq!(
+        run(4., [8., 4.], -1., &[(1., 9.)]),
+        [(0, 0.), (1, 12.), (2, 16.)]
+    );
+}
+
+/// EngineSession.cpp 269-284 and EngineSessionScenes.cpp 387: the tempo and signature wait for
+/// their own position in the song, after the row has started.
+#[test]
+fn a_scene_clock_waits_for_its_position_in_the_song() {
+    let midi = timeline(
+        json!([{"type":1,"sessionSlots":[{"scene":0,"lengthBeats":1}]}]),
+        json!({"launchQuant":4,"scenes":[{"index":0,"tempo":60,"sigNum":3,"sigDen":4}]}),
+    );
+    let mut player = midi.new_player();
+    player.process(&midi, 2_500, |_| {}).unwrap();
+    player.queue_scene(&midi, 0).unwrap();
+    player.process(&midi, 500, |_| {}).unwrap();
+    // The loop ends on beat 6, before the boundary on beat 8.
+    player.wrap_session(1_000);
+    player.process(&midi, 2_000, |_| {}).unwrap();
+    assert_eq!(player.active_scene(), Some(0));
+    assert_eq!((player.bpm(), player.scene_meter()), (120.0, None));
+    player.wrap_session(1_000);
+    player.process(&midi, 2_999, |_| {}).unwrap();
+    assert_eq!((player.bpm(), player.scene_meter()), (120.0, None));
+    player.process(&midi, 2, |_| {}).unwrap();
+    assert_eq!(player.bpm(), 60.0);
+    assert!(player.scene_meter().is_some());
+}
+
 #[test]
 fn live_follow_scene_uses_current_global_switch_and_scene_interval() {
     let prepare = |enabled, beats| {

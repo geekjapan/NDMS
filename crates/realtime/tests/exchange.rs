@@ -2237,7 +2237,7 @@ fn session_readiness_survives_snapshot_publication_and_closing() {
             "tracks":[{"type":1, "instrument":{"kind":0}, "sessionSlots":[
                 {"scene":0,"lengthBeats":1,"notes":[{"pitch":60,"length":0.5}]}
             ]}],
-            // Only a scene that sets a tempo is refused while the song loops.
+            // A scene that sets a tempo starts inside the loop (EngineSession.cpp 238-298).
             "session":{"scenes":[{"index":0,"tempo":90}]},
             "transport":{"loopOn":true,"loopStart":0,"loopEnd":1}
         }))
@@ -2249,7 +2249,7 @@ fn session_readiness_survives_snapshot_publication_and_closing() {
     audio.process(&mut [[0.0; 2]; 1]);
     let current = control.snapshot_for(revision(1)).unwrap();
     assert!(current.session_available);
-    assert_eq!(current.scene_readiness, Err(SceneError::IncompatibleClock));
+    assert_eq!(current.scene_readiness, Ok(()));
     control.play();
     let launch = control.queue_slot(revision(1), 0, 0).unwrap();
     let mut block = [[0.; 2]; 256];

@@ -331,12 +331,12 @@ fn rejected_reviewed_scene_does_not_start_looped_arrangement() {
     let doc = document(json!({"type":2,"returnIndex":0}));
     let mut manifest = doc.manifest().clone();
     manifest["transport"] = json!({"bpm":120,"loopOn":true,"loopStart":1,"loopEnd":2});
-    // Only a scene that sets a tempo is refused while the song loops.
     manifest["session"]["scenes"] = json!([{"index":1,"tempo":90}]);
     let doc = doc.with_manifest(manifest).unwrap();
     let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    // EngineSession.cpp 238-298 only refuses a scene that the song does not have.
     control
-        .request_session_playback(FIRST, Live::QueueScene(1), Some(0))
+        .request_session_playback(FIRST, Live::QueueScene(99), Some(0))
         .unwrap();
     audio.process(&mut []);
     assert!(matches!(
@@ -359,6 +359,17 @@ fn rejected_reviewed_scene_does_not_start_looped_arrangement() {
     assert!(matches!(
         control.poll_session_receipt().unwrap().outcome,
         SessionOutcome::SlotQueued { .. }
+    ));
+    assert!(control.play_after_group_launch(FIRST));
+
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    control
+        .request_session_playback(FIRST, Live::QueueScene(1), Some(0))
+        .unwrap();
+    audio.process(&mut []);
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::Queued { scene: 1, .. }
     ));
     assert!(control.play_after_group_launch(FIRST));
 }
