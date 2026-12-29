@@ -118,7 +118,6 @@ pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
         12 => rhythm::supports_live_parameter(index),
-        14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
         _ => named_automation_parameter(kind, index).is_some(),
     }
@@ -133,15 +132,10 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .get(index)?
         .id;
     match (kind, id) {
-        (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
-        (1 | 2, _) => Some(id),
-        (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
+        (0, _) if id != "view" => Some(id),
+        (1 | 2 | 8 | 9 | 11 | 13 | 14 | 15, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (8 | 15, _) => Some(id),
-        (9, _) if operator::automatable(index) => Some(id),
-        (13, _) if monolith::automatable(index) => Some(id),
-        (14, _) if pentad::automatable(index) => Some(id),
         (
             5,
             "gain" | "outpan" | "bend" | "cutoff" | "resonance" | "fil1env" | "fil1lfo" | "fil1key"
@@ -173,8 +167,8 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
         }
         (5, Some("release")) => (0.002, 4.),
         // Flux's single envelope control shortens the release as its value rises.
-        // Listen and Space can open the three-second reverb even on a dry preset.
-        (11, Some("env" | "listen" | "space")) => {
+        // Routing React to Space can open the reverb even on a dry preset.
+        (11, Some("env" | "listen" | "space" | "target")) => {
             return dsp::release_frames((1. / (1.2 * sample_rate)) as f32)
                 .saturating_add((3. * sample_rate).ceil() as u64);
         }
@@ -191,7 +185,15 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
                 dsp::rate(release, 0.02, 3., sample_rate),
             ));
         }
+        // Decay can enable a long release from a saved patch without an adecay lane.
+        (13, Some("decayon")) if peak > 0.5 => {
+            return dsp::release_frames(dsp::rate(1., 0.004, 20., sample_rate));
+        }
         (13, Some("adecay")) => (0.004, 20.),
+        // These lanes can restore a patch's longer RC release without an arelease lane.
+        (14, Some("releaseon" | "adcurve" | "arcurve" | "aenvexp")) if peak >= 0.5 => {
+            return pentad::automation_release(1., sample_rate);
+        }
         (14, Some("arelease")) => {
             return pentad::automation_release(peak.clamp(0., 1.), sample_rate);
         }

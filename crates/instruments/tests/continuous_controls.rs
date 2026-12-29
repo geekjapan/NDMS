@@ -22,9 +22,9 @@ fn prepared(kind: i32, values: &[f32]) -> Instrument {
 }
 
 #[test]
-fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
+fn automated_controls_match_a_saved_patch_and_unsupported_choices_stay_excluded() {
     for (kind, control, configuration) in [
-        (0, "cutoff", "wave"),
+        (0, "cutoff", "view"),
         (6, "fil2freq", "view"),
         (7, "filfreq", ""),
         (9, "drel", "algo"),
@@ -41,7 +41,8 @@ fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
         let init: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
         let index = |id| row.parameters.iter().position(|p| p.id == id).unwrap();
         if !configuration.is_empty() {
-            let expected = matches!(kind, 2 | 8 | 15 | 16).then_some(configuration);
+            let expected =
+                matches!(kind, 2 | 8 | 9 | 11 | 13 | 14 | 15 | 16).then_some(configuration);
             assert_eq!(
                 named_automation_parameter(kind, index(configuration)),
                 expected

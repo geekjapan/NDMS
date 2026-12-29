@@ -216,7 +216,12 @@ impl Envelope {
                     } else {
                         self.progress.powf(exponent)
                     };
-                    self.level = self.from + (target - self.from) * progress;
+                    self.level = if self.stage == Stage::Release {
+                        // Match EnvShape.h's rounding before the signal modulates other operators.
+                        self.from * (1.0 - progress)
+                    } else {
+                        self.from + (target - self.from) * progress
+                    };
                     return;
                 }
             }
@@ -510,7 +515,7 @@ pub fn exp2_fast(value: f32) -> f32 {
 pub fn sin_phase_fast(value: f32) -> f32 {
     let phase = value - value.floor() - 0.5;
     let squared = phase * phase;
-    -phase * (6.279744 + squared * (-41.136_84 + squared * (78.333_17 - 57.133_48 * squared)))
+    -phase * (6.279744 + squared * (-41.136_84 + squared * (78.333_176 - 57.133_476 * squared)))
 }
 
 pub fn tanh_precise(value: f32) -> f32 {
@@ -555,4 +560,13 @@ pub fn xorshift32(state: &mut u32) -> f32 {
 
 pub fn note_frequency(pitch: u8) -> f64 {
     440.0 * pitch_ratio(f64::from(pitch) - 69.0)
+}
+
+#[test]
+fn fast_sine_matches_nota_across_phase_wrap() {
+    // FastMath.h at ea4778c2. Flux samples this approximation for drift and Motion.
+    assert_eq!(
+        [0.99, 0.0, 0.01].map(sin_phase_fast),
+        [-0.06259209, -0.0006766319, 0.06259209]
+    );
 }

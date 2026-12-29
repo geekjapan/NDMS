@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, Key, Stage, Sustain, exp_map, expression_coeff, note_frequency,
-    phase_wrap, pitch_ratio, rate, steps, velocity, wheel,
+    phase_wrap, rate, steps, velocity, wheel,
 };
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
@@ -114,13 +114,10 @@ const RATIOS: [f64; 16] = [
     0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0,
 ];
 
-pub(super) fn automatable(index: usize) -> bool {
-    match index {
-        1 | 35..=41 | 43 | 45..=47 => true,
-        2..=33 => matches!((index - 2) % 8, 1 | 2 | 4..=7),
-        48..=59 => (index - 48) % 3 < 2,
-        _ => false,
-    }
+fn algorithm(value: f32) -> ([usize; 4], f64) {
+    let route = ALGORITHMS[steps(value, 10.)];
+    let carriers = route.into_iter().filter(|&target| target == 4).count();
+    (route, (carriers as f64).sqrt().recip())
 }
 
 fn glide(value: f32, sample_rate: f64) -> f64 {
@@ -131,17 +128,26 @@ fn glide(value: f32, sample_rate: f64) -> f64 {
     }
 }
 
-fn fine(value: f32) -> f64 {
+fn semi_ratio(value: f32) -> f64 {
+    let semitones = ((f64::from(value) - 0.5) * 24.0).round();
+    (semitones / 12.0).exp2()
+}
+
+fn fine_ratio(value: f32) -> f64 {
     ((f64::from(value) - 0.5) * 0.08).exp2()
 }
 
-fn curve(value: f32, exp: f32) -> f32 {
-    ((value - 0.5) * 2.0 + exp).clamp(-1.0, 1.0)
+fn bends([decay, release, exp]: [f32; 3]) -> [f32; 3] {
+    let exp = if exp >= 0.5 { 0.6 } else { 0.0 };
+    let curve = |value: f32| ((value - 0.5) * 2.0 + exp).clamp(-1.0, 1.0);
+    [exp, curve(decay), curve(release)]
 }
 
 struct Oscillator {
-    base_ratio: f64,
-    ratio: f64,
+    coarse: f64,
+    semi: f64,
+    fine: f64,
+    shape: [f32; 3],
     level: f64,
     wave: usize,
     env: Adsr,
@@ -176,7 +182,7 @@ pub(crate) struct Operator {
     velocity_fm: f64,
     key_level: f64,
     mono: bool,
-    manual_bend: f64,
+    manual_bend: f32,
     bend_range: f32,
     mod_wheel: f32,
     initial_mod_wheel: f32,
@@ -205,13 +211,12 @@ impl Operator {
         }
         let operators = array::from_fn(|op| {
             let base = 2 + op * 8;
-            let shape = 48 + op * 3;
-            let exp = if p[shape + 2] >= 0.5 { 0.6 } else { 0.0 };
-            let semitones = ((f64::from(p[60 + op]) - 0.5) * 24.0).round();
-            let base_ratio = RATIOS[steps(p[base], 15.0)] * pitch_ratio(semitones);
+            let shape = array::from_fn(|i| p[48 + op * 3 + i]);
             Oscillator {
-                base_ratio,
-                ratio: base_ratio * fine(p[base + 1]),
+                coarse: RATIOS[steps(p[base], 15.)],
+                semi: semi_ratio(p[60 + op]),
+                fine: fine_ratio(p[base + 1]),
+                shape,
                 level: p[base + 2].into(),
                 wave: steps(p[base + 3], 3.0),
                 env: Adsr {
@@ -219,29 +224,25 @@ impl Operator {
                     decay: rate(p[base + 5], 0.002, 6.0, sample_rate),
                     sustain: p[base + 6],
                     release: rate(p[base + 7], 0.002, 8.0, sample_rate),
-                    bends: [exp, curve(p[shape], exp), curve(p[shape + 1], exp)],
+                    bends: bends(shape),
                 },
             }
         });
-        let route = ALGORITHMS[steps(p[0], 10.0)];
-        let carriers = route
-            .into_iter()
-            .filter(|&destination| destination == 4)
-            .count();
+        let (route, carrier_gain) = algorithm(p[0]);
         let bend_range = (1.0 + f64::from(p[44]) * 11.0).round() as f32;
         Ok(Self {
             voices: [Voice::default(); 12],
             pedal: Sustain::default(),
             operators,
             route,
-            carrier_gain: (carriers as f64).sqrt().recip(),
+            carrier_gain,
             feedback: f64::from(p[1]) * 0.9,
             fm_depth: f64::from(p[38]) * 2.0,
             glide: glide(p[39], sample_rate),
             velocity_fm: p[40].into(),
             key_level: p[41].into(),
             mono: p[42] >= 0.5,
-            manual_bend: pitch_ratio((f64::from(p[43]) - 0.5) * 2.0 * f64::from(bend_range)),
+            manual_bend: p[43],
             bend_range,
             mod_wheel: p[45],
             initial_mod_wheel: p[45],
@@ -256,6 +257,11 @@ impl Operator {
             global: [0.0; 3],
             last_frequency: 0.0,
         })
+    }
+
+    fn expression_offsets(&self) -> [f32; 3] {
+        let [wheel, pressure, slide] = self.global;
+        [wheel * self.bend_range, pressure, slide]
     }
 
     fn note_on(&mut self, key: Key, velocity: f32) {
@@ -275,6 +281,7 @@ impl Operator {
                         .0
                 })
         };
+        let offsets = self.expression_offsets();
         let voice = &mut self.voices[index];
         let legato =
             self.mono && self.glide < 1.0 && voice.active && voice.env[0].stage != Stage::Off;
@@ -298,7 +305,7 @@ impl Operator {
         voice.key = key;
         voice.velocity = velocity.into();
         voice.target = target;
-        voice.expression = Expression::new(self.global);
+        voice.expression = Expression::new(offsets);
         voice.bend = 0.0;
         voice.bend_multiplier = 1.0;
     }
@@ -321,9 +328,10 @@ impl Operator {
     }
 
     fn expression(&mut self, pitch: u8, dimension: ExpressionDimension, value: f32) {
+        let offsets = self.expression_offsets();
         for voice in &mut self.voices {
             if voice.active && voice.key.pitch == pitch && voice.env[0].playing() {
-                voice.expression.set(dimension, value, self.global);
+                voice.expression.set(dimension, value, offsets);
             }
         }
     }
@@ -333,12 +341,15 @@ impl VoiceEngine for Operator {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let v = f64::from(value);
         match index {
+            0 => (self.route, self.carrier_gain) = algorithm(value),
             1 => self.feedback = v * 0.9,
             2..=33 => {
                 let op = &mut self.operators[(index - 2) / 8];
                 match (index - 2) % 8 {
-                    1 => op.ratio = op.base_ratio * fine(value),
+                    0 => op.coarse = RATIOS[steps(value, 15.)],
+                    1 => op.fine = fine_ratio(value),
                     2 => op.level = v,
+                    3 => op.wave = steps(value, 3.),
                     4 => op.env.attack = rate(value, 0.001, 4.0, self.sample_rate),
                     5 => op.env.decay = rate(value, 0.002, 6.0, self.sample_rate),
                     6 => op.env.sustain = value,
@@ -346,6 +357,7 @@ impl VoiceEngine for Operator {
                     _ => {}
                 }
             }
+            34 => self.filter_mode = steps(value, 2.),
             35 => self.cutoff = exp_map(value, 60.0, 18_000.0),
             36 => self.filter_k = 2.0 - 1.9 * v,
             37 => self.volume = value,
@@ -353,17 +365,21 @@ impl VoiceEngine for Operator {
             39 => self.glide = glide(value, self.sample_rate),
             40 => self.velocity_fm = v,
             41 => self.key_level = v,
-            43 => self.manual_bend = pitch_ratio((v - 0.5) * 2.0 * f64::from(self.bend_range)),
+            42 => self.mono = value >= 0.5,
+            43 => self.manual_bend = value,
+            44 => self.bend_range = (1. + v * 11.).round() as f32,
             45 => {
                 self.mod_wheel = value;
                 self.initial_mod_wheel = value;
             }
             46 => self.filter_key_track = v,
             47 => self.velocity_level = v,
-            48..=59 if (index - 48) % 3 < 2 => {
-                let env = &mut self.operators[(index - 48) / 3].env;
-                env.bends[1 + (index - 48) % 3] = curve(value, env.bends[0]);
+            48..=59 => {
+                let op = &mut self.operators[(index - 48) / 3];
+                op.shape[(index - 48) % 3] = value;
+                op.env.bends = bends(op.shape);
             }
+            60..=63 => self.operators[index - 60].semi = semi_ratio(value),
             _ => {}
         }
     }
@@ -418,7 +434,7 @@ impl VoiceEngine for Operator {
                 self.global = [0.0; 3];
                 self.pedal = Sustain::default();
             }
-            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value) * self.bend_range,
+            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value),
             MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
             MidiEventKind::PolyPressure { pitch, value } => {
                 self.expression(pitch, ExpressionDimension::Pressure, velocity(value));
@@ -434,11 +450,14 @@ impl VoiceEngine for Operator {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        let offsets = self.expression_offsets();
+        let semitones = (f64::from(self.manual_bend) - 0.5) * 2. * f64::from(self.bend_range);
+        let manual_bend = (semitones / 12.0).exp2();
         let inv_rate = self.sample_rate.recip();
         let smoothing = 1.0 - (-1.0 / (0.005 * self.sample_rate)).exp();
         let filter_goals = self.voices.each_ref().map(|voice| {
             let offset = f64::from(voice.key.pitch) - 60.0;
-            let hz = self.cutoff * pitch_ratio(self.filter_key_track * offset);
+            let hz = self.cutoff * (self.filter_key_track * offset / 12.0).exp2();
             (PI * hz
                 .min(self.sample_rate * 0.49)
                 .max(20.0_f64.min(self.sample_rate * 0.49))
@@ -470,13 +489,13 @@ impl VoiceEngine for Operator {
                 *g += (goal - *g) * smoothing;
                 *k += (self.filter_k - *k) * smoothing;
                 voice.frequency += (voice.target - voice.frequency) * self.glide;
-                voice.expression.tick(self.global, self.expression_coeff);
+                voice.expression.tick(offsets, self.expression_coeff);
                 let bend = voice.expression.bend();
                 if bend != voice.bend {
                     voice.bend = bend;
-                    voice.bend_multiplier = pitch_ratio(bend);
+                    voice.bend_multiplier = (bend / 12.0).exp2();
                 }
-                let hz = voice.frequency * self.manual_bend * voice.bend_multiplier;
+                let hz = voice.frequency * manual_bend * voice.bend_multiplier;
                 let pressure = f64::from(voice.expression.pressure());
                 let fm = fm_controls[index]
                     * (f64::from(voice.expression.slide()).exp2() * (1.0 + pressure));
@@ -487,8 +506,10 @@ impl VoiceEngine for Operator {
                     let sample = waveform(oscillator.wave, voice.phase[op] + phase_mod[op])
                         * oscillator.level
                         * f64::from(voice.env[op].level);
-                    voice.phase[op] =
-                        phase_wrap(voice.phase[op] + hz * oscillator.ratio * inv_rate);
+                    // Feedback amplifies even one bit of phase error from regrouping the ratios.
+                    let step =
+                        hz * oscillator.coarse * oscillator.semi * oscillator.fine * inv_rate;
+                    voice.phase[op] = phase_wrap(voice.phase[op] + step);
                     if op == 0 {
                         voice.previous_a = sample;
                     }
