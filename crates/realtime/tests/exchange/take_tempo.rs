@@ -33,7 +33,7 @@ fn beats(frames: usize, bpm: u32) -> f64 {
 }
 
 #[test]
-fn a_tempo_change_inside_a_take_keeps_every_recorded_frame_and_the_beat() {
+fn a_tempo_change_inside_a_take_keeps_every_recorded_frame_and_the_sample() {
     for (from, to) in [(120, 150), (150, 60), (90, 91)] {
         let (mut control, mut audio) = connect(tone(from), FIRST);
         let mut block = [[0.; 2]; BLOCK];
@@ -72,7 +72,9 @@ fn a_tempo_change_inside_a_take_keeps_every_recorded_frame_and_the_beat() {
         let after = control.snapshot();
         assert_eq!(after.stamp, revision(1));
         assert_eq!(after.session_bpm, f64::from(to));
-        let expected = before.session_beat + beats(7 * BLOCK, to);
+        // The playhead keeps its sample, so its beat moves: reference Transport.h 47-59.
+        let landed = beats(before.position as usize, to);
+        let expected = landed + beats(7 * BLOCK, to);
         eprintln!(
             "{from}->{to}: beat {} expected {expected}, position {} -> {}, bus {} of {}",
             after.session_beat,
@@ -82,6 +84,7 @@ fn a_tempo_change_inside_a_take_keeps_every_recorded_frame_and_the_beat() {
             12 * BLOCK
         );
         assert!((after.session_beat - expected).abs() < 1e-9);
+        assert_eq!(after.position, before.position + 7 * BLOCK as u64);
         // The take clock counts rendered frames whatever tempo they were played at.
         assert_eq!(
             after.session_recording_position,
@@ -98,8 +101,8 @@ fn a_tempo_change_inside_a_take_keeps_every_recorded_frame_and_the_beat() {
         };
         assert_eq!((next, frame), (revision(1), before.position));
         assert_eq!(clock.bpm(), f64::from(to));
-        assert!((clock.beat() - before.session_beat).abs() < 1e-9);
-        assert_eq!(clock.frame + 7 * BLOCK as u64, after.position);
+        assert!((clock.beat() - landed).abs() < 1e-9);
+        assert_eq!(clock.frame, before.position);
 
         assert_eq!(bus.fault(), None);
         let mut recorded = vec![[0.; 2]; 13 * BLOCK];

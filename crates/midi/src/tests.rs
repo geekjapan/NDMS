@@ -7,8 +7,8 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::{
-    ExpressionDimension, MidiError, MidiEvent, MidiEventKind, MidiTimeline, SessionMeter,
-    SlotChange,
+    ExpressionDimension, MidiError, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline,
+    SessionMeter, SlotChange,
 };
 
 fn timeline(tracks: Value, session: Value) -> MidiTimeline {
@@ -1225,6 +1225,67 @@ fn audio_session_spans_split_at_rounded_seams_and_one_shot_end() {
             ..
         })
     ));
+}
+
+#[test]
+fn an_audio_slot_keeps_its_beats_when_a_slower_tempo_puts_its_start_before_frame_zero() {
+    use crate::SessionAudioSource;
+    // The reference reads a slot from its own beat counter: RenderSessionAndMonitor.cpp 222-247.
+    let at = |bpm| {
+        let empty = ProjectDocument::new();
+        let mut manifest = empty.manifest().clone();
+        manifest["session"] = json!({"launchQuant": 0});
+        manifest["tracks"] = json!([
+            {"type":0,"sessionSlots":[{"scene":0,"lengthBeats":4,"loop":true,"audio":{}}]},
+            {"type":0,"sessionSlots":[{"scene":0,"lengthBeats":8,"loop":false,"audio":{}}]}
+        ]);
+        let document = empty.with_manifest(manifest).unwrap();
+        MidiTimeline::prepare(&document, &TempoMap::constant(bpm).unwrap(), 1_000).unwrap()
+    };
+    let old = at(120.0);
+    let mut player = old.new_player_with_audio();
+    player.sync_arrangement(0);
+    for track in [0, 1] {
+        player.queue_slot(&old, track, 0).unwrap();
+    }
+    let render = |player: &mut MidiPlayer, midi: &MidiTimeline, frames| {
+        let mut slots = Vec::new();
+        player
+            .process_with_audio_segments(
+                midi,
+                frames,
+                |_| {},
+                |_| {},
+                |_, _, _| {},
+                |segment| {
+                    let SessionAudioSource::Slot {
+                        local_frame,
+                        local_beat,
+                        ..
+                    } = segment.source
+                    else {
+                        panic!("{segment:?}");
+                    };
+                    slots.push((segment.track, local_frame, local_beat));
+                },
+            )
+            .unwrap();
+        slots
+    };
+    render(&mut player, &old, 500);
+    assert_eq!(player.beat(), 1.0);
+    // Beat 1 of the slot is source frame 1,000 at 60 BPM, although the playhead is at frame 500.
+    let slow = at(60.0);
+    let mut next = slow.new_player_with_audio();
+    let page =
+        [0, 1].map(|track| player.active_audio_slot_at_tempo(&old, &next, (500, 0.0), track));
+    assert_eq!(page, [Some((0, 1_000)); 2]);
+    assert!(player.rebind_session_tempo(&old, &slow, &mut next, (500, 0.0)));
+    assert_eq!(player.beat(), 0.5);
+    let page = [0, 1].map(|track| player.active_audio_slot_frame(&slow, track));
+    assert_eq!(page, [Some((0, 1_000)); 2]);
+    let slots = render(&mut player, &slow, 100);
+    assert_eq!(slots, [(0, 1_000, 1.0), (1, 1_000, 1.0)]);
 }
 
 #[test]

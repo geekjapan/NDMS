@@ -339,7 +339,9 @@ impl MidiPlayer {
         self.rebind(old, next, replacement, inserted_row, None)
     }
 
-    /// Rebind a tempo-only graph at the same beat, leaving slot and launch coordinates intact.
+    /// Rebind a tempo-only graph at the given playhead. A slot plays on its own beat counter, so it
+    /// keeps its phase when the playhead lands on another beat, and a waiting launch takes the next
+    /// boundary from there. A new project tempo replaces the one a scene set.
     pub fn rebind_session_tempo(
         &mut self,
         old: &MidiTimeline,
@@ -347,18 +349,25 @@ impl MidiPlayer {
         replacement: &mut Self,
         (frame, phase): (u64, f64),
     ) -> bool {
-        let beat = self.beat();
+        let before = self.beat();
         if !self.rebind_session(old, next, replacement) {
             return false;
         }
         std::mem::swap(&mut self.tempo, &mut replacement.tempo);
         self.position = frame;
         self.sample_phase = phase;
-        if self.scene_bpm.is_some() {
-            self.anchor_beat = beat;
+        if self.scene_bpm.is_some() && self.tempo == replacement.tempo {
+            self.anchor_beat = before;
             self.anchor_sample = frame as f64 + phase;
+        } else {
+            self.set_arrangement_position(frame, phase);
         }
         self.indexed_seam = None;
+        let beat = self.beat();
+        if (beat - before).abs() > SAME_BEAT {
+            self.shift_session_clock(beat - before);
+            self.requantize_launches(beat, beat - before);
+        }
         true
     }
 
@@ -378,10 +387,12 @@ impl MidiPlayer {
         track: usize,
     ) -> Option<(usize, u64)> {
         self.active_slot(timeline, track)?;
-        let (anchor_sample, anchor_beat) = if self.scene_bpm.is_some() {
-            (position as f64 + phase, self.beat())
+        let before = self.beat();
+        let scene_bpm = self.scene_bpm.filter(|_| self.tempo == replacement.tempo);
+        let (anchor_sample, anchor_beat) = if scene_bpm.is_some() {
+            (position as f64 + phase, before)
         } else {
-            (self.anchor_sample, self.anchor_beat)
+            (0.0, 0.0)
         };
         let clock = Clock::anchored(
             &replacement.tempo,
@@ -389,9 +400,10 @@ impl MidiPlayer {
             anchor_sample,
             phase,
             anchor_beat,
-            self.scene_bpm,
+            scene_bpm,
         );
-        self.active_audio_slot_on_clock(timeline, &clock, position, track)
+        let shift = clock.beat(position as f64) - before;
+        self.active_audio_slot_on_clock(timeline, &clock, position, shift, track)
     }
 
     pub fn active_audio_slot_frame(
@@ -399,7 +411,7 @@ impl MidiPlayer {
         timeline: &MidiTimeline,
         track: usize,
     ) -> Option<(usize, u64)> {
-        self.active_audio_slot_on_clock(timeline, &self.clock(), self.position, track)
+        self.active_audio_slot_on_clock(timeline, &self.clock(), self.position, 0.0, track)
     }
 
     fn active_audio_slot_on_clock(
@@ -407,12 +419,14 @@ impl MidiPlayer {
         timeline: &MidiTimeline,
         clock: &Clock<'_>,
         position: u64,
+        shift: f64,
         track: usize,
     ) -> Option<(usize, u64)> {
         self.ensure_timeline(timeline).ok()?;
         let Source::Slot { index, start, .. } = *self.sources.get(track)? else {
             return None;
         };
+        let start = start + shift;
         let slot = &timeline.tracks[track].slots[index];
         let cycle = if slot.looped() {
             Self::audio_cycle(clock, position, start, slot.length())
@@ -421,7 +435,7 @@ impl MidiPlayer {
         } else {
             start
         };
-        Some((slot.scene, position.saturating_sub(clock.frame(cycle, 0.0))))
+        Some((slot.scene, clock.frames_since(cycle, position)))
     }
 
     /// Exchange just the edited notes. The same operation rolls back the preview.
@@ -1468,6 +1482,11 @@ impl MidiPlayer {
 
     pub fn seek_session_with_phase(&mut self, frame: u64, phase: f64) {
         let (beat, delta) = self.move_session_clock(frame, phase, true);
+        self.requantize_launches(beat, delta);
+    }
+
+    /// Give waiting launches the next boundary after the playhead moved to `beat`.
+    fn requantize_launches(&mut self, beat: f64, delta: f64) {
         for (launch, repeat) in self.launches.iter_mut().zip(&mut self.repeats) {
             if let Some(launch) = launch {
                 let boundary = quantize(beat, launch.quantum);
@@ -1510,6 +1529,12 @@ impl MidiPlayer {
             self.anchor_beat = beat;
         }
         let delta = beat - before;
+        self.shift_session_clock(delta);
+        (beat, delta)
+    }
+
+    /// Move everything that already plays along with the playhead's beat.
+    fn shift_session_clock(&mut self, delta: f64) {
         for source in &mut self.sources {
             if let Source::Slot {
                 start,
@@ -1533,7 +1558,6 @@ impl MidiPlayer {
             follow.beat += delta;
         }
         self.arrangement_seam = true;
-        (beat, delta)
     }
 
     pub fn has_articulation_holds(&self) -> bool {
@@ -2244,7 +2268,7 @@ impl MidiPlayer {
                     (
                         SessionAudioSource::Slot {
                             scene: slot.scene,
-                            local_frame: self.position.saturating_sub(clock.frame(from, 0.0)),
+                            local_frame: clock.frames_since(from, self.position),
                             local_beat: (beat - from).max(0.0),
                         },
                         gain,
@@ -2332,6 +2356,9 @@ fn follow_target(
         _ => Some(slot),
     }
 }
+
+/// Rounding left by converting a kept beat to samples and back.
+const SAME_BEAT: f64 = 1e-9;
 
 fn quantize(beat: f64, quantum: f64) -> f64 {
     if quantum <= 0.0 || beat <= 1e-9 {

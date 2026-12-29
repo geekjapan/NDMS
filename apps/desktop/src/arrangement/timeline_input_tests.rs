@@ -212,7 +212,7 @@ fn paints_text(output: &FullOutput, value: &str, area: Rect) -> bool {
 }
 
 #[test]
-fn stopped_tempo_edit_preserves_playhead_beat_and_ruler_position() {
+fn stopped_tempo_edit_keeps_the_playhead_time_and_moves_it_on_the_ruler() {
     let mut ui = Harness::new(48.);
     let initial = ui.frame(vec![]);
     ui.frame(vec![set_number(&initial, "Playhead beat", 8.25)]);
@@ -225,15 +225,16 @@ fn stopped_tempo_edit_preserves_playhead_beat_and_ruler_position() {
         ui.workspace().session.document().manifest()["transport"]["bpm"],
         150.
     );
-    assert!((ui.workspace().song.tempo.seconds_at(7.25) - 2.9).abs() < 1e-12);
+    // The playhead keeps its 3.625 seconds: reference Transport.h 47-59.
+    assert!((ui.workspace().song.tempo.seconds_at(9.0625) - 3.625).abs() < 1e-12);
     assert!(!ui.app.playback.playing);
-    assert_eq!(ui.app.playback.beat, 7.25);
-    for output in [&before, &after] {
+    assert_eq!(ui.app.playback.beat, 9.0625);
+    for (output, beat, text) in [(&before, 7.25, "8.25"), (&after, 9.0625, "10.06")] {
         let (_, field) = control(output, "Playhead beat");
-        assert_eq!(field.numeric_value(), Some(8.25));
-        assert!(paints_text(output, "8.25", bounds(field)));
+        assert_eq!(field.numeric_value(), Some(beat + 1.));
+        assert!(paints_text(output, text, bounds(field)));
         let ruler = bounds(control(output, "Seek using time ruler").1);
-        let x = ruler.left() + 7.25 * 48.;
+        let x = ruler.left() + beat as f32 * 48.;
         assert!(paints(output, |shape, clip| {
             matches!(shape, Shape::LineSegment {points: [start, end], stroke}
                 if stroke.color == themed(AMBER) && (start.x - x).abs() < 0.05

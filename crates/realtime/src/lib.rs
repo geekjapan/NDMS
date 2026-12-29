@@ -284,6 +284,7 @@ enum GraphPosition {
     Sample,
     Edit,
     Beat,
+    Tempo,
     ListenerTempo,
     TakeTempo,
     StrataTempo {
@@ -1024,6 +1025,16 @@ impl Control {
         renderer: Renderer,
     ) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::Beat)
+    }
+
+    /// Install a tempo edit at the next block. The playhead keeps its sample, or its beat while a
+    /// manual tempo leads over the Tempo lane before or after the edit.
+    pub fn publish_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::Tempo)
     }
 
     /// Replace a listener's temporary mix or transport on the current revision.
@@ -2585,10 +2596,7 @@ impl AudioEndpoint {
                     _ => false,
                 };
             let position = if same_generation {
-                if matches!(
-                    graph.position,
-                    GraphPosition::Beat | GraphPosition::StrataTempo { .. }
-                ) {
+                if matches!(graph.position, GraphPosition::Beat) {
                     graph
                         .renderer
                         .arrangement_frame_at(current.renderer.session_beat())
@@ -2642,13 +2650,22 @@ impl AudioEndpoint {
                             }
                         }),
                     )),
-                    GraphPosition::ListenerTempo | GraphPosition::TakeTempo => Some(
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            graph
-                                .renderer
-                                .continue_session_tempo_from(&mut current.renderer);
-                        })),
-                    ),
+                    GraphPosition::Tempo
+                    | GraphPosition::ListenerTempo
+                    | GraphPosition::TakeTempo => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            if matches!(graph.position, GraphPosition::Tempo) {
+                                graph.renderer.seek_for_tempo_install(&current.renderer);
+                            } else {
+                                graph
+                                    .renderer
+                                    .continue_session_tempo_from(&mut current.renderer);
+                            }
+                            if self.playing {
+                                graph.renderer.wrap_passed_loop(&current.renderer);
+                            }
+                        }),
+                    )),
                     GraphPosition::StrataTempo {
                         source_renderer,
                         effect,
@@ -2659,7 +2676,10 @@ impl AudioEndpoint {
                                     .renderer
                                     .continue_strata_tempo_from(&mut current.renderer, effect)
                             {
-                                graph.renderer.seek_for_graph_install(position);
+                                graph.renderer.seek_for_tempo_install(&current.renderer);
+                            }
+                            if self.playing {
+                                graph.renderer.wrap_passed_loop(&current.renderer);
                             }
                         },
                     ))),

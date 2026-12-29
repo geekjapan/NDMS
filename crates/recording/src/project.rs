@@ -3,6 +3,7 @@
 // Take and MIDI pass semantics follow Nota ea4778c2.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,6 +20,9 @@ use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
 use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap};
+
+/// The length of a note that ends before the beat it started on, as Nota's foldMidiLane gives it.
+pub const RETURNED_NOTE_BEATS: f64 = 0.1;
 
 /// The editable clip under the punch cursor, shared by the live roll and final placement.
 pub fn midi_recording_target(clips: &[Value], cue: f64) -> Option<usize> {
@@ -534,6 +538,14 @@ impl Recording {
             }
         }
 
+        let end = (takes.iter())
+            .map(|take| take.start_frame + take.frame_count)
+            .max()
+            .unwrap_or(0);
+        let returns = (timeline.returns(0..=end))
+            .map(|(frame, ..)| frame)
+            .collect::<Vec<_>>();
+        let turned = !returns.is_empty();
         let mut written = BTreeSet::new();
         for (controller, sweep) in sweeps {
             let mut samples: Vec<AutomationBreakpoint> = Vec::new();
@@ -563,7 +575,20 @@ impl Recording {
                 samples.clear();
                 Ok(())
             };
-            for (frame, value) in sweep.moves {
+            // A slower tempo takes the playhead back, so the value it holds starts another range.
+            let mut steps = (returns.iter().map(|&frame| (frame, None)))
+                .chain((sweep.moves.into_iter()).map(|(frame, value)| (frame, Some(value))))
+                .collect::<Vec<_>>();
+            steps.sort_by_key(|&(frame, moved)| (frame, moved.is_some()));
+            for (frame, moved) in steps {
+                let Some(value) = moved else {
+                    if let Some((_, value)) = previous.filter(|&(last, _)| last < frame) {
+                        finish(&mut samples, frame - 1, value)?;
+                        push(&mut samples, frame, value);
+                        previous = Some((frame, value));
+                    }
+                    continue;
+                };
                 let Some(value) = value else {
                     if let Some((_, value)) = previous.take() {
                         finish(&mut samples, frame - 1, value)?;
@@ -583,7 +608,9 @@ impl Recording {
                 previous = Some((frame, value));
             }
             if let Some((_, value)) = previous {
-                finish(&mut samples, u64::MAX, value)?;
+                // The last value holds from here on, except over what was played before a return.
+                let end = if turned { end } else { u64::MAX };
+                finish(&mut samples, end, value)?;
             }
             written.insert(controller);
         }
@@ -756,17 +783,16 @@ impl Recording {
                 }
             };
             let linear_span = wraps.is_empty().then(|| {
-                (
-                    SessionSpan {
-                        start_beat: placed_beat(start),
-                        end_beat: placed_beat(stop),
-                        phase: capture.map_or(0.0, |capture| capture.phase())
-                            + timeline.beat(start)
-                            - timeline.beat(launch),
-                        gain: capture.map_or(1.0, |capture| capture.gain()),
-                    },
+                let clock = (&timeline.anchors[..], timeline.rate, &timeline.map);
+                let span = SessionSpan::played(
+                    launch,
                     start..stop,
-                )
+                    capture,
+                    placed_beat(start),
+                    placed_beat(stop),
+                    clock,
+                );
+                (span, start..stop)
             });
             let wrap_spans =
                 SessionWrap::captured_spans(&wraps, launch..stop, start..stop, capture, |frame| {
@@ -876,6 +902,59 @@ impl SessionTempoAnchor {
     fn beat_at(self, frame: u64, rate: u32) -> f64 {
         self.beat + (frame - self.frame) as f64 * (self.bpm / (60.0 * f64::from(rate)))
     }
+
+    /// Whether `next` keeps the time that this clock has reached there.
+    fn keeps_time(self, next: Self, rate: u32) -> bool {
+        let seconds = |anchor: Self| anchor.beat_at(next.frame, rate) * 60.0 / anchor.bpm;
+        (seconds(self) - seconds(next)).abs() <= 1.0 / f64::from(rate) + 1e-9
+    }
+
+    /// The beats that a Session slot plays in `frames`. Its own counter runs on where a tempo
+    /// edit moves the playhead to another beat.
+    pub fn played_beats(
+        anchors: &[Self],
+        frames: std::ops::Range<u64>,
+        rate: u32,
+        fallback: &TempoMap,
+    ) -> f64 {
+        let mut played = 0.0;
+        let mut start = frames.start;
+        let mut next = anchors.partition_point(|anchor| anchor.frame <= start);
+        while start < frames.end {
+            let end = (anchors.get(next)).map_or(frames.end, |anchor| anchor.frame.min(frames.end));
+            let (left, right) = match next.checked_sub(1) {
+                Some(index) => (
+                    anchors[index].beat_at(start, rate),
+                    anchors[index].beat_at(end, rate),
+                ),
+                None => (
+                    fallback.frame_to_beat(start, rate),
+                    fallback.frame_to_beat(end, rate),
+                ),
+            };
+            played += right - left;
+            start = end;
+            next += 1;
+        }
+        played
+    }
+
+    /// The frames in `frames` where a slower tempo takes the playhead back, with the beat it
+    /// leaves and the one it lands on.
+    pub fn returns(
+        anchors: &[Self],
+        frames: std::ops::RangeInclusive<u64>,
+        rate: u32,
+    ) -> impl Iterator<Item = (u64, f64, f64)> + '_ {
+        anchors.windows(2).filter_map(move |pair| {
+            let left = pair[0].beat_at(pair[1].frame, rate);
+            (frames.contains(&pair[1].frame) && pair[1].beat < left - 1e-9).then_some((
+                pair[1].frame,
+                left,
+                pair[1].beat,
+            ))
+        })
+    }
 }
 
 /// A project tempo edit that a take continued through.
@@ -926,6 +1005,27 @@ impl Timeline {
 
     fn beat(&self, frame: u64) -> f64 {
         SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map)
+    }
+
+    fn returns(&self, frames: RangeInclusive<u64>) -> impl Iterator<Item = (u64, f64, f64)> + '_ {
+        SessionTempoAnchor::returns(&self.anchors, frames, self.rate)
+    }
+
+    /// The last beat that `frames` reach, before or after a slower tempo.
+    fn last_beat(&self, frames: Range<u64>) -> f64 {
+        self.returns(frames.start..=frames.end)
+            .map(|(_, left, _)| left)
+            .fold(self.beat(frames.end), f64::max)
+    }
+
+    /// A note's length. The playhead can land before the note's start while it is held.
+    fn note_length(start: f64, end: f64) -> f64 {
+        let length = end - start;
+        if length > 0.0 {
+            length
+        } else {
+            RETURNED_NOTE_BEATS
+        }
     }
 
     /// Audio keeps the time it was played at, so its start moves with an edited project tempo.
@@ -986,16 +1086,20 @@ impl Timeline {
                 last_edit = Some(change);
                 if let Some(bpm) = change.previous.filter(|_| self.anchors.is_empty()) {
                     // No callback reported the clock of the opening frame.
-                    let played = frame.saturating_sub(start) as f64;
+                    let frame = start.min(frame);
                     self.anchors.push(SessionTempoAnchor {
-                        frame: start.min(frame),
-                        beat: beat - played * bpm / (60.0 * f64::from(self.rate)),
+                        frame,
+                        beat: frame as f64 * bpm / (60.0 * f64::from(self.rate)),
                         bpm,
                     });
                 }
             }
             let anchor = SessionTempoAnchor { frame, beat, bpm };
+            let moved = edit.is_some_and(|edit| !edit.held)
+                && (self.anchors.last())
+                    .is_some_and(|last| frame > last.frame && last.keeps_time(anchor, self.rate));
             let inconsistency = match self.anchors.last() {
+                Some(_) if moved => None,
                 Some(_) if initial => Some("unexpected Session clock snapshot"),
                 Some(previous)
                     if (frame, beat) != (previous.frame, previous.beat)
@@ -1318,7 +1422,7 @@ impl MidiLane<'_> {
             .max(0.0);
         let song_end = takes[first..]
             .iter()
-            .map(|take| timeline.beat(take.start_frame + take.frame_count))
+            .map(|take| timeline.last_beat(take.start_frame..take.start_frame + take.frame_count))
             .fold(song_start, f64::max);
         let clips = array(&mut track["midiClips"])?;
         let existing = midi_recording_target(clips, cue);
@@ -1359,21 +1463,35 @@ impl MidiPlacement {
         self.notes.is_empty() && self.controllers.is_empty() && self.events.is_empty()
     }
 
+    /// Where a slower tempo takes the playhead back during this take, from the take's start.
+    fn returns(&self, timeline: &Timeline) -> impl Iterator<Item = (i128, f64, f64)> + '_ {
+        let start = self.start_frame;
+        let returns = timeline
+            .returns(start..=start + self.frame_count)
+            .collect::<Vec<_>>();
+        (returns.into_iter())
+            .map(move |(frame, left, landed)| (i128::from(frame - start), left, landed))
+    }
+
     fn first_offset(&self, timeline: &Timeline) -> f64 {
         let first_note = self.notes.first().and_then(|note| note["start"].as_f64());
-        let first_event = self.events.first().and_then(|event| event["beat"].as_f64());
-        let first_controller = self
-            .controllers
-            .values()
-            .filter_map(|points| points.keys().next())
-            .min()
-            .map(|&frame| {
-                timeline.midi_beat(self.start_frame, frame) - timeline.beat(self.start_frame)
-            });
-        first_note
-            .into_iter()
-            .chain(first_event)
-            .chain(first_controller)
+        let events = self
+            .events
+            .iter()
+            .filter_map(|event| event["beat"].as_f64());
+        let controllers = self.controllers.values().flat_map(|points| {
+            let returns = self.returns(timeline).map(|(frame, ..)| frame);
+            // A slower tempo can take later moves back before the first one.
+            points.keys().next().copied().into_iter().chain(
+                returns.filter(|frame| points.keys().next_back().is_some_and(|last| last >= frame)),
+            )
+        });
+        let controllers = controllers.map(|frame| {
+            timeline.midi_beat(self.start_frame, frame) - timeline.beat(self.start_frame)
+        });
+        (first_note.into_iter())
+            .chain(events)
+            .chain(controllers)
             .fold(0.0, f64::min)
     }
 
@@ -1405,33 +1523,48 @@ impl MidiPlacement {
         for (&(channel, ctl), points) in &self.controllers {
             let start = timeline.beat(self.start_frame);
             let to_beat = |frame| offset + (timeline.midi_beat(self.start_frame, frame) - start);
-            let mut moved = points
-                .iter()
-                .filter_map(|(&frame, &value)| {
-                    let local = to_beat(frame);
-                    inside(local).then_some((local.max(0.), value))
+            let end = i128::from(self.frame_count) + 1;
+            let mut from = i128::MIN;
+            let mut held = None;
+            // A slower tempo takes the playhead back, so the moves after it start another range.
+            for (until, stop) in (self.returns(timeline))
+                .map(|(frame, left, _)| {
+                    let stop = offset + left - start;
+                    (frame, played_length.map_or(stop, |length| length.min(stop)))
                 })
-                .peekable();
-            if moved.peek().is_none() {
-                continue;
+                .chain([(end, played_length.unwrap_or_else(|| to_beat(end - 1)))])
+            {
+                let mut moved = (held.map(|value| (from, value)).into_iter())
+                    .chain(
+                        points
+                            .range(from..until)
+                            .map(|(&frame, &value)| (frame, value)),
+                    )
+                    .inspect(|&(_, value)| held = Some(value))
+                    .filter_map(|(frame, value)| {
+                        let local = to_beat(frame);
+                        inside(local).then_some((local.max(0.), value))
+                    })
+                    .peekable();
+                from = until;
+                if moved.peek().is_none() {
+                    continue;
+                }
+                let runs = array(&mut clip["controllers"])?;
+                let index = runs.iter().position(|entry| {
+                    entry["ctl"].as_u64() == Some(u64::from(ctl))
+                        && entry["channel"].as_u64().unwrap_or(1).max(1) == u64::from(channel) + 1
+                });
+                let run = if let Some(index) = index {
+                    &mut runs[index]
+                } else {
+                    runs.push(
+                        json!({"channel": channel + 1, "ctl": ctl, "beats": [], "values": []}),
+                    );
+                    runs.last_mut().expect("controller just inserted")
+                };
+                crate::controllers::replace_controller(run, ctl, moved, stop)?;
             }
-            let runs = array(&mut clip["controllers"])?;
-            let index = runs.iter().position(|entry| {
-                entry["ctl"].as_u64() == Some(u64::from(ctl))
-                    && entry["channel"].as_u64().unwrap_or(1).max(1) == u64::from(channel) + 1
-            });
-            let run = if let Some(index) = index {
-                &mut runs[index]
-            } else {
-                runs.push(json!({"channel": channel + 1, "ctl": ctl, "beats": [], "values": []}));
-                runs.last_mut().expect("controller just inserted")
-            };
-            crate::controllers::replace_controller(
-                run,
-                ctl,
-                moved,
-                played_length.unwrap_or_else(|| to_beat(i128::from(self.frame_count))),
-            )?;
         }
         for event in &self.events {
             let local = offset + event["beat"].as_f64().expect("recorded event beat");
@@ -1541,7 +1674,8 @@ fn fold_midi(
             }
             let note_start = beat(note.start);
             let mut value = json!({
-                "start": note_start - start_beat, "length": beat(end) - note_start, "pitch": pitch,
+                "start": note_start - start_beat, "pitch": pitch,
+                "length": Timeline::note_length(note_start, beat(end)),
                 "channel": channel + 1, "velocity": saved_velocity(note.velocity),
                 "releaseVelocity": f64::from(release) / 127.0
             });
@@ -1614,8 +1748,9 @@ fn fold_midi(
                         ExpressionDimension::Pressure => 1,
                         ExpressionDimension::Timbre => 2,
                     };
-                    let local = beat(frame) - beat(note.start);
                     let points = &mut note.expression[index];
+                    let last = points.iter().rev().nth(1).copied().unwrap_or(0.0);
+                    let local = (beat(frame) - beat(note.start)).max(last);
                     if points.len() >= 2 && points[points.len() - 2] == local {
                         *points.last_mut().expect("existing point") = f64::from(value);
                     } else {

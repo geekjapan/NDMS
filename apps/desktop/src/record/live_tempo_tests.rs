@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Nota ea4778c2 applies setBpm while a take runs. The transport keeps its beat, audio keeps the
+// Nota ea4778c2 applies setBpm while a take runs. The transport keeps its sample, audio keeps the
 // time it was recorded at (keepAudioTakeStart), and MIDI and Session clips keep their beats.
 
 use super::tapped_tempo_tests::{CENTRE, RATE, bpm, manifest, open, session, synthetic_midi};
@@ -61,6 +61,13 @@ fn play_to(app: &mut Desktop, ctx: &Context, beat: f64) -> f64 {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Play the current revision for half a beat from where its tempo put the playhead.
+fn play_on(app: &mut Desktop, ctx: &Context) -> f64 {
+    play_to(app, ctx, 0.0);
+    let landed = app.playback.recording_test_snapshot().session_beat;
+    play_to(app, ctx, landed + 0.5)
 }
 
 /// Tick until the recorder has seen the take start.
@@ -173,20 +180,31 @@ fn assert_lands(
     let edits = journal(&directory);
     assert_eq!(edits.iter().map(|edit| edit.2).collect::<Vec<_>>(), tempos);
     let start = take.start_frame;
-    close(edits[0].1, edits[0].0 as f64 / 12_000.0);
-    for pair in edits.windows(2) {
-        let (from, to) = (pair[0], pair[1]);
-        close(
-            to.1 - from.1,
-            (to.0 - from.0) as f64 * from.2 / 60.0 / f64::from(RATE),
-        );
+    let beats = |frame: u64, bpm: f64| frame as f64 * bpm / 60.0 / f64::from(RATE);
+    // The transport keeps its sample, so the source plays on. Under a held tempo it keeps its
+    // beat, so each edit moves the position heard: reference Transport.h 47-59. A clip with Warp
+    // off keeps its time too, except under a held tempo: reference EngineTempoPlacement.cpp 48-81.
+    let origin = original["tracks"][0]["audioClips"][0]["startBeat"]
+        .as_f64()
+        .unwrap();
+    if held {
+        close(edits[0].1, beats(edits[0].0, 240.0));
+        for pair in edits.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            close(to.1 - from.1, beats(to.0 - from.0, from.2));
+        }
+    } else {
+        for edit in &edits {
+            close(edit.1, beats(edit.0, edit.2));
+        }
     }
-    // The transport keeps its beat, so each edit moves the position heard in the source.
     for (index, frame) in recorded.iter().enumerate() {
         let at = start + index as u64;
-        let heard = match edits.iter().rfind(|edit| edit.0 <= at) {
-            Some(&(from, beat, bpm)) => beat * 60.0 * f64::from(RATE) / bpm + (at - from) as f64,
-            None => at as f64,
+        let heard = match edits.iter().rfind(|edit| held && edit.0 <= at) {
+            Some(&(from, beat, bpm)) => {
+                (beat - origin) * 60.0 * f64::from(RATE) / bpm + (at - from) as f64
+            }
+            None => at as f64 - origin * 12_000.0,
         };
         // The kept beat can fall between two source frames.
         let (left, part) = ((heard + 1e-6).floor() as usize, heard.fract() as f32);
@@ -205,6 +223,12 @@ fn assert_lands(
     close(
         clip["startBeat"].as_f64().unwrap(),
         start as f64 / 12_000.0 * scale,
+    );
+    close(
+        landed["tracks"][0]["audioClips"][0]["startBeat"]
+            .as_f64()
+            .unwrap(),
+        origin * scale,
     );
     assert_eq!(
         landed["master"]["automation"],
@@ -238,18 +262,25 @@ fn assert_lands(
 #[test]
 fn f0140_a_tap_during_an_audio_take_changes_the_tempo_at_once_without_losing_a_frame() {
     let lane = json!([{"target":6,"points":[{"beat":0,"value":240,"curve":0}]}]);
-    for (automation, held) in [(json!([]), false), (lane, true)] {
+    for (automation, held, origin) in [
+        (json!([]), false, 0.0),
+        (json!([]), false, 2.5),
+        (lane.clone(), true, 0.0),
+        (lane, true, 2.5),
+    ] {
         let ctx = Context::default();
         let tmp = tempfile::tempdir().unwrap();
         let source = noise(tmp.path());
         let document = bus_project(tmp.path(), source.len(), 240.0, automation);
+        let mut project = document.manifest().clone();
+        project["tracks"][0]["audioClips"][0]["startBeat"] = json!(origin);
+        let document = document.with_manifest(project).unwrap();
         let mut app = open(document, &ctx, tmp.path());
         let original = manifest(&app).clone();
         start_rolling(&mut app, &ctx, 4.0);
 
-        let mut beat = 6.0;
+        play_to(&mut app, &ctx, 6.0);
         for tempo in [150.0, 200.0] {
-            play_to(&mut app, &ctx, beat);
             tap(&mut app, &ctx, tempo);
             assert_eq!(bpm(&app), tempo, "the tap waited for the take to end");
             assert_eq!(session(&app).tempo_overridden(), held);
@@ -257,8 +288,7 @@ fn f0140_a_tap_during_an_audio_take_changes_the_tempo_at_once_without_losing_a_f
                 app.notice.as_ref().unwrap().message,
                 format!("Tap tempo · {tempo:.0} BPM")
             );
-            beat += 1.0;
-            assert_eq!(play_to(&mut app, &ctx, beat), tempo);
+            assert_eq!(play_on(&mut app, &ctx), tempo);
             assert!(!capture(&app).stopping());
         }
         assert_lands(
@@ -296,7 +326,7 @@ fn f0140_stopping_before_the_new_tempo_plays_still_keeps_the_take_at_its_time() 
         play_to(&mut app, &ctx, 5.0);
         if played {
             tap(&mut app, &ctx, 200.0);
-            play_to(&mut app, &ctx, 6.0);
+            play_on(&mut app, &ctx);
         }
         tap(&mut app, &ctx, 150.0);
         assert_eq!(bpm(&app), 150.0);
@@ -364,7 +394,7 @@ fn f0140_notes_keep_the_beats_they_are_played_at_when_a_take_changes_tempo() {
     assert_eq!(input.push(generation, 6_000, &[event(0, false)]), 1);
     take.preview_test_clock(12_000);
     app.recording.phase = Phase::Capturing(Box::new(take));
-    // Half a beat at 120 BPM, then 60 BPM. No output is connected.
+    // A quarter of a second at 120 BPM, then 60 BPM. No output is connected.
     tap(&mut app, &ctx, 60.0);
     assert_eq!(bpm(&app), 60.0);
     assert_eq!(input.push(generation, 36_000, &[event(0, true)]), 1);
@@ -391,16 +421,17 @@ fn f0140_notes_keep_the_beats_they_are_played_at_when_a_take_changes_tempo() {
         std::thread::sleep(Duration::from_millis(1));
     };
     close(preview.0, 0.25);
-    close(preview.1, 1.0);
+    // Released at 0.75 seconds: reference RenderLiveMidi.cpp 765-771 takes the beat it sees then.
+    close(preview.1, 0.75);
     let at = capture(&app).parameter_position().unwrap();
-    close(at.beat, 1.5);
+    close(at.beat, 1.25);
     assert_eq!(at.stamp, session(&app).stamp());
 
     stop_take(&mut app, &ctx);
     let clip = manifest(&app)["tracks"][0]["midiClips"][0].clone();
     assert_eq!(clip["startBeat"], 0.0);
     close(clip["notes"][0]["start"].as_f64().unwrap(), 0.25);
-    close(clip["notes"][0]["length"].as_f64().unwrap(), 0.75);
+    close(clip["notes"][0]["length"].as_f64().unwrap(), 0.5);
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(bpm(&app), 60.0);
     app.dispatch(Action::Undo, &ctx);
@@ -451,7 +482,7 @@ fn f0140_a_tempo_tapped_during_the_count_in_applies_once_the_take_runs() {
             tick(&mut app, &ctx);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(play_to(&mut app, &ctx, 7.0), 150.0);
+        assert_eq!(play_on(&mut app, &ctx), 150.0);
         assert_eq!(session(&app).tempo_overridden(), held);
         let start = assert_lands(&mut app, &ctx, tmp.path(), &source, &original, &[150.0]);
         assert_eq!(start, u64::from(RATE));
@@ -459,7 +490,7 @@ fn f0140_a_tempo_tapped_during_the_count_in_applies_once_the_take_runs() {
 }
 
 #[test]
-fn f0140_a_retry_right_after_a_tap_restarts_on_its_beat_at_the_new_tempo() {
+fn f0140_a_retry_right_after_a_tap_restarts_where_play_was_pressed_at_the_new_tempo() {
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
     let source = noise(tmp.path());
@@ -491,14 +522,16 @@ fn f0140_a_retry_right_after_a_tap_restarts_on_its_beat_at_the_new_tempo() {
     assert!(journal(&second).is_empty());
     let take = &review(&app).recording.takes()[0];
     let recorded = Audio::read(&take.audio[0].path).unwrap().frames;
-    assert_eq!(take.start_frame, 4 * 19_200);
+    // Beat 4 at 240 BPM is one second, or beat 2.5 at 150 BPM. A take that joined running playback
+    // restarts on the transport's anchor: reference EngineTakeRetry.cpp 336-339, Transport.h 47-59.
+    assert_eq!(take.start_frame, u64::from(RATE));
     for (index, frame) in recorded.iter().enumerate() {
         let expected = source[take.start_frame as usize + index][0] * CENTRE;
         assert!((frame[0] - expected).abs() < 1e-4, "frame {index}");
     }
     assert_eq!(
         manifest(&app)["tracks"][1]["audioClips"][0]["startBeat"],
-        4.0
+        2.5
     );
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(bpm(&app), 150.0);
@@ -543,8 +576,7 @@ fn f0140_a_performance_take_keeps_its_playing_slot_through_a_tap() {
             tick(&mut app, &ctx);
             assert!(capture(&app).session_request().is_some());
         }
-        let beat = app.playback.recording_test_snapshot().session_beat;
-        assert_eq!(play_to(&mut app, &ctx, beat + 1.0), 180.0);
+        assert_eq!(play_on(&mut app, &ctx), 180.0);
         assert!(app.playback.recording_test_snapshot().session_slots_active);
 
         let preview = app.recording.session_clips(session(&app));
@@ -562,14 +594,15 @@ fn f0140_a_performance_take_keeps_its_playing_slot_through_a_tap() {
             panic!("{:?}", journal(&directory));
         };
         assert_eq!(tempo, 180.0);
-        close(beat, frame as f64 / 24_000.0);
+        close(beat, frame as f64 / 16_000.0);
         let clips = manifest(&app)["tracks"][0]["midiClips"].as_array().unwrap();
         assert_eq!(clips.len(), 1, "{clips:?}");
         close(
             clips[0]["startBeat"].as_f64().unwrap(),
             start as f64 / 24_000.0,
         );
-        let length = beat - start as f64 / 24_000.0 + (end - frame) as f64 / 16_000.0;
+        // The span runs to the beat that Stop sees: reference EngineSessionPass.cpp 139-145.
+        let length = end as f64 / 16_000.0 - start as f64 / 24_000.0;
         close(clips[0]["lengthBeats"].as_f64().unwrap(), length);
         assert_eq!(manifest(&app)["master"], original["master"]);
         app.dispatch(Action::Undo, &ctx);

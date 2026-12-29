@@ -28,7 +28,6 @@ pub(crate) struct ArrangementCountIn {
 #[derive(Clone)]
 pub(crate) struct ArrangementRolling {
     pub(crate) rate: u32,
-    pub(crate) retry_beat: f64,
     retake_frame: Option<u64>,
     pub(crate) clock: ndms_io::RecordingClock,
     stamp: ndms_realtime::GraphStamp,
@@ -255,7 +254,6 @@ impl Playback {
         Ok(ArrangementRolling {
             rate,
             stamp,
-            retry_beat: self.arrangement_play_anchor,
             retake_frame,
             clock: ndms_io::RecordingClock::default(),
         })

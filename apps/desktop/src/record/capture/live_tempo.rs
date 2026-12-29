@@ -111,9 +111,13 @@ impl Capture {
                 session.initial_loss = loss;
             }
         } else {
-            // No output renders this take. Its input clock changes tempo now.
+            // No output renders this take. Its input clock changes tempo now, at the sample that
+            // it has reached. A tempo held over the lane keeps the beat instead.
             let frame = self.current_frame();
-            let beat = self.beat_at(frame);
+            let mut beat = self.beat_at(frame);
+            if !project.tempo_overridden() {
+                beat *= bpm / self.bpm_at(frame);
+            }
             self.reach_tempo(stamp, frame, beat, bpm);
         }
     }
@@ -162,6 +166,27 @@ impl Capture {
             }
             _ => tempo.beat_at_sample(sample as f64, self.rate),
         }
+    }
+
+    fn bpm_at(&self, frame: u64) -> f64 {
+        let opening = self.tempo.opening.as_ref().expect("an edited take tempo");
+        let (tempo, anchors) = self.clock(opening);
+        let index = anchors.partition_point(|anchor| anchor.frame <= frame);
+        match index.checked_sub(1) {
+            Some(index) => anchors[index].bpm,
+            None => tempo.bpm_at(self.beat_at(frame)),
+        }
+    }
+
+    /// The beats that the playhead left and landed on where a slower tempo took it back.
+    pub(in crate::record) fn returns(&self, after: u64, until: u64) -> Vec<(f64, f64)> {
+        let anchors = match &self.session {
+            Some(session) if self.tempo.played.is_some() => &session.clock[..],
+            _ => &[],
+        };
+        SessionTempoAnchor::returns(anchors, after.saturating_add(1)..=until, self.rate)
+            .map(|(_, left, landed)| (left, landed))
+            .collect()
     }
 
     fn beat_at(&self, frame: u64) -> f64 {

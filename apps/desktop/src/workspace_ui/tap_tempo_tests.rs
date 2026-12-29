@@ -103,7 +103,7 @@ fn lit_dots(output: &FullOutput, tap: Rect) -> usize {
 }
 
 #[test]
-fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_and_undo_history() {
+fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_time_and_undo_history() {
     let mut ui = TransportUi::new(ProjectDocument::new());
     ui.app.dispatch(Action::Seek(7.25), &ui.ctx);
     ui.app.playback.playing = true;
@@ -133,9 +133,11 @@ fn f0140_tap_tempo_uses_press_time_and_keeps_the_playhead_and_undo_history() {
         assert_eq!(ui.bpm(), 100.0);
     }
     assert!(ui.app.playback.playing);
-    assert_eq!(ui.app.playback.beat, 7.25);
+    // The playhead keeps its time, and Undo brings its beat back: reference Transport.h 47-59.
+    assert!((ui.app.playback.beat - 7.25 * 100.0 / 120.0).abs() < 1e-9);
 
     ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!((ui.app.playback.beat - 7.25).abs() < 1e-9);
     assert_eq!(ui.bpm(), 120.0);
     assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
     ui.app.dispatch(Action::Redo, &ui.ctx);

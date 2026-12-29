@@ -2236,6 +2236,8 @@ impl Desktop {
             |id| self.device_editor.approved_instrument_name(generation, id),
         );
         workspace.assets.refresh(workspace.session.document(), ctx);
+        self.playback
+            .follow_tempo(&workspace.session, &workspace.song.tempo);
         workspace.refresh();
         self.device_editor.prune_compare(&workspace.session);
         if self
@@ -2576,6 +2578,10 @@ impl Desktop {
                             );
                         }
                     };
+                    let edited = (session.stamp() != before)
+                        .then(|| playback.follow_unrefreshed_tempo(session, tempo))
+                        .flatten();
+                    let tempo = edited.as_ref().unwrap_or(tempo);
                     match command {
                         TransportCommand::Play => {
                             playback.request_play(ctx, session, tempo, end_beat, can_play)?
@@ -2583,6 +2589,9 @@ impl Desktop {
                         TransportCommand::Stop | TransportCommand::Seek { .. } => {
                             let tempo =
                                 tempo_recording.finish_transport_drag(session, playback.beat);
+                            if matches!(tempo, Ok(true)) {
+                                playback.release_recorded_tempo();
+                            }
                             match parameter_recording.finish(session, playback.beat) {
                                 Ok((_, reduced)) => reduced_automation |= reduced,
                                 Err(error) if matches!(command, TransportCommand::Stop) => {

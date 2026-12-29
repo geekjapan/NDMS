@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Placement follows Nota ea4778c2 (EngineTransport::setBpm, keepAudioTakeStart). Audio keeps the
-// time it was played at. MIDI keeps the beats it was played on.
+// Placement follows Nota ea4778c2 (Transport::setBpm, EngineTransport::setBpm, keepAudioTakeStart
+// and foldMidiLane). The playhead keeps its sample through a tempo edit, so its beat moves. Audio
+// keeps the time it was played at. MIDI keeps the beats it was played on.
 
 #[path = "support/journal.rs"]
 mod journal;
 
-use ndms_midi::{MidiEvent, MidiEventKind};
+use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_recording::{
     AudioRoute, MidiMode, MidiRoute, ProjectTempo, Recording, RecordingConfig, Source,
@@ -151,14 +152,24 @@ fn audio_keeps_its_time_and_midi_its_beats_when_the_project_tempo_changes_inside
         previous: Some(previous),
         held: false,
     };
-    for (changes, bpm, length) in [
-        (vec![change(START + 48_000, 6., 150., 120.)], 150., 4.),
+    // Second 3 is beat 6 at 120 BPM and beat 7.5 at 150 BPM. The take ends on second 3.8.
+    // At 60 BPM the playhead lands before the note and before the take, on beat 3.4.
+    for (changes, bpm, clip_length, note_length, played) in [
+        (
+            vec![change(START + 48_000, 7.5, 150., 120.)],
+            150.,
+            5.5,
+            3.5,
+            5.5,
+        ),
         (
             vec![
-                change(START + 48_000, 6., 150., 120.),
-                change(START + 48_000 + 19_200, 7., 60., 150.),
+                change(START + 48_000, 7.5, 150., 120.),
+                change(START + 48_000 + 19_200, 3.4, 60., 150.),
             ],
             60.,
+            4.5,
+            0.1,
             3.4,
         ),
     ] {
@@ -191,16 +202,15 @@ fn audio_keeps_its_time_and_midi_its_beats_when_the_project_tempo_changes_inside
             let clip = &manifest["tracks"][1]["midiClips"][0];
             assert_close(number(&clip["startBeat"]), 4.);
             assert_close(number(&clip["notes"][0]["start"]), 1.);
-            let release = length - 19_200. * bpm / (60. * f64::from(RATE)) - 1.;
-            assert_close(number(&clip["notes"][0]["length"]), release);
+            assert_close(number(&clip["notes"][0]["length"]), note_length);
             let slot = &manifest["tracks"][2]["midiClips"][0];
             assert_close(number(&slot["startBeat"]), 4.);
             if !recording.interrupted() {
-                assert_close(number(&clip["lengthBeats"]), length);
-                assert_close(number(&slot["lengthBeats"]), length);
+                assert_close(number(&clip["lengthBeats"]), clip_length);
+                assert_close(number(&slot["lengthBeats"]), played);
                 assert_eq!(
                     slot["notes"].as_array().unwrap().len(),
-                    length.ceil() as usize
+                    played.ceil() as usize
                 );
             }
         }
@@ -212,7 +222,7 @@ fn a_crash_before_the_tempo_was_saved_places_the_take_in_the_old_project() {
     let root = tempfile::tempdir().unwrap();
     let change = ProjectTempo {
         frame: START + 48_000,
-        beat: 6.,
+        beat: 7.5,
         bpm: 150.,
         previous: Some(120.),
         held: false,
@@ -303,14 +313,14 @@ fn a_scene_tempo_after_the_edit_still_writes_its_step_from_the_new_project_tempo
         GENERATION,
         ProjectTempo {
             frame: START + 48_000,
-            beat: 6.,
+            beat: 7.5,
             bpm: 150.,
             previous: Some(120.),
             held: false,
         }
     ));
     let scene = START + 48_000 + 38_400;
-    assert!(stream.session.tempo(GENERATION, scene, 8., 90., false));
+    assert!(stream.session.tempo(GENERATION, scene, 9.5, 90., false));
     let finished = recorder.finish(scene + 32_000).unwrap();
     for take in [&finished, &recover(finished.directory()).unwrap()] {
         let mut session = project(json!([]));
@@ -324,10 +334,186 @@ fn a_scene_tempo_after_the_edit_still_writes_its_step_from_the_new_project_tempo
             .iter()
             .map(|point| (number(&point["beat"]), number(&point["value"])))
             .collect::<Vec<_>>();
-        assert_eq!(points, [(0., 150.), (8., 150.), (8., 90.)]);
+        assert_eq!(points, [(0., 150.), (9.5, 150.), (9.5, 90.)]);
         let slot = &manifest["tracks"][2]["midiClips"][0];
         assert_close(number(&slot["startBeat"]), 4.);
-        assert_close(number(&slot["lengthBeats"]), 5.);
+        assert_close(number(&slot["lengthBeats"]), 6.5);
+    }
+}
+
+/// A key pressure of `value` on the note that `note` presses.
+fn bend(value: f32) -> MidiEvent {
+    MidiEvent {
+        kind: MidiEventKind::Expression {
+            note_id: 1,
+            pitch: 60,
+            dimension: ExpressionDimension::Pressure,
+            value,
+        },
+        ..note(true)
+    }
+}
+
+fn controller(controller: u8, value: u8) -> MidiEvent {
+    MidiEvent {
+        kind: MidiEventKind::ControlChange { controller, value },
+        ..note(true)
+    }
+}
+
+#[test]
+fn moves_after_a_slower_tempo_start_a_second_range_where_the_playhead_lands() {
+    let root = tempfile::tempdir().unwrap();
+    // Beats 4 to 8 at 120 BPM, then 60 BPM from beat 4 to 6. The wheel has an automation lane.
+    let lanes = json!([{"target": 7, "deviceIndex": -1, "paramIndex": 1, "points": [
+        {"beat": 0, "value": 0.25, "curve": 0}, {"beat": 32, "value": 0.25, "curve": 0}
+    ]}]);
+    let turn = START + 96_000;
+    let end = turn + 96_000;
+    let config = RecordingConfig {
+        generation: GENERATION,
+        sample_rate: RATE,
+        start_frame: START,
+        punch_in: None,
+        punch_out: None,
+        loop_frames: None,
+        project_loop: None,
+        audio: Vec::new(),
+        midi: vec![MidiRoute {
+            track: 1,
+            mode: MidiMode::Overdub,
+        }],
+        session_slots: true,
+        audio_queue_frames: 0,
+        event_queue_capacity: 64,
+    };
+    let (mut stream, recorder) = open_with_manual_tempo(root.path(), config, None).unwrap();
+    for (frame, event) in [
+        (START + 24_000, note(true)),
+        (START + 36_000, bend(0.5)),
+        (START + 72_000, controller(1, 127)),
+        (START + 72_000, controller(11, 127)),
+        (START + 84_000, controller(1, 64)),
+        (START + 84_000, controller(11, 64)),
+    ] {
+        assert_eq!(stream.midi.push(GENERATION, frame, &[event]), 1);
+    }
+    assert!(stream.session.project_tempo(
+        GENERATION,
+        ProjectTempo {
+            frame: turn,
+            beat: 4.,
+            bpm: 60.,
+            previous: Some(120.),
+            held: false,
+        }
+    ));
+    for (frame, event) in [
+        (turn + 24_000, bend(0.25)),
+        (turn + 24_000, controller(1, 0)),
+        (turn + 24_000, controller(11, 0)),
+        (turn + 48_000, note(false)),
+    ] {
+        assert_eq!(stream.midi.push(GENERATION, frame, &[event]), 1);
+    }
+    let finished = recorder.finish(end).unwrap();
+    for take in [&finished, &recover(finished.directory()).unwrap()] {
+        let mut session = project(json!([]));
+        let mut manifest = session.document().manifest().clone();
+        manifest["tracks"][1]["automation"] = lanes.clone();
+        session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+        retempo(&mut session, 60.);
+        let document = placed(take, &session);
+        let track = &document.manifest()["tracks"][1];
+        let clip = &track["midiClips"][0];
+        assert_close(number(&clip["startBeat"]), 4.);
+        assert_close(number(&clip["lengthBeats"]), 4.);
+        // The note starts on beat 5 and is released on beat 5 again.
+        assert_close(number(&clip["notes"][0]["start"]), 1.);
+        assert_close(number(&clip["notes"][0]["length"]), 0.1);
+        let pressure = clip["notes"][0]["mpe"]["pressure"].as_array().unwrap();
+        let beats = pressure.iter().step_by(2).map(number).collect::<Vec<_>>();
+        assert!(beats.is_sorted(), "{beats:?}");
+
+        // Expression keeps 127 and 64 at beats 7 and 7.5, and gains 64 and 0 at beats 4 and 4.5.
+        let run = &clip["controllers"][0];
+        assert_eq!(run["ctl"], 11);
+        let beats = run["beats"].as_array().unwrap().iter().map(number);
+        let values = run["values"].as_array().unwrap().iter().map(number);
+        let points = beats.zip(values).collect::<Vec<_>>();
+        assert!(points.is_sorted_by(|a, b| a.0 < b.0), "{points:?}");
+        for (beat, value) in [(0., 64. / 127.), (0.5, 0.), (3., 1.), (3.5, 64. / 127.)] {
+            assert!(
+                points
+                    .iter()
+                    .any(|point| (point.0 - beat).abs() < 1e-9 && (point.1 - value).abs() < 1e-6),
+                "no {value} at {beat} in {points:?}"
+            );
+        }
+
+        let lane = track["automation"][0]["points"].as_array().unwrap();
+        let points = (lane.iter())
+            .map(|point| (number(&point["beat"]), number(&point["value"])))
+            .collect::<Vec<_>>();
+        assert!(points.is_sorted_by(|a, b| a.0 <= b.0), "{points:?}");
+        for (beat, value) in [(4., 64. / 127.), (4.5, 0.), (7., 1.), (7.5, 64. / 127.)] {
+            assert!(
+                points
+                    .iter()
+                    .any(|point| (point.0 - beat).abs() < 1e-9 && (point.1 - value).abs() < 1e-6),
+                "no {value} at {beat} in {points:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_slot_that_was_launched_before_the_take_keeps_its_own_beats_through_a_tempo_edit() {
+    // The slot is one beat long. Launched on beat 4.5, it plays 0.5 beats, takes the new tempo
+    // for 1.25 more, and the take opens a quarter of the way through its second repeat.
+    let root = tempfile::tempdir().unwrap();
+    let launch = START + 12_000;
+    let edit = launch + 12_000;
+    let start = edit + 24_000;
+    let config = RecordingConfig {
+        generation: GENERATION,
+        sample_rate: RATE,
+        start_frame: START,
+        punch_in: Some(start),
+        punch_out: None,
+        loop_frames: None,
+        project_loop: None,
+        audio: Vec::new(),
+        midi: Vec::new(),
+        session_slots: true,
+        audio_queue_frames: 0,
+        event_queue_capacity: 64,
+    };
+    let (mut stream, recorder) = open_with_manual_tempo(root.path(), config, None).unwrap();
+    assert!(stream.session.tempo(GENERATION, START, 4., 120., true));
+    assert!(stream.session.change(GENERATION, launch, 2, Some(0)));
+    assert!(stream.session.project_tempo(
+        GENERATION,
+        ProjectTempo {
+            frame: edit,
+            beat: 6.25,
+            bpm: 150.,
+            previous: Some(120.),
+            held: false,
+        }
+    ));
+    let finished = recorder.finish(start + 19_200).unwrap();
+    for take in [&finished, &recover(finished.directory()).unwrap()] {
+        let mut session = project(json!([]));
+        retempo(&mut session, 150.);
+        let document = placed(take, &session);
+        let slot = &document.manifest()["tracks"][2]["midiClips"][0];
+        assert_close(number(&slot["startBeat"]), 7.5);
+        assert_close(number(&slot["lengthBeats"]), 1.);
+        // The repeat starts 0.25 beats into the clip.
+        let notes = slot["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_close(number(&notes[0]["start"]), 0.25);
     }
 }
 

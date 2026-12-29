@@ -63,6 +63,15 @@ impl<'a> Clock<'a> {
             .round() as u64
     }
 
+    /// Frames from `beat` to `position`. After a slower tempo a playing slot can have started
+    /// before frame zero.
+    pub fn frames_since(&self, beat: f64, position: u64) -> u64 {
+        let start = self.anchor_sample + self.time_at(beat) * self.rate - self.sample_phase;
+        (position as i64)
+            .saturating_sub(start.round() as i64)
+            .max(0) as u64
+    }
+
     fn sample(&self, beat: f64, offset_ms: f64) -> f64 {
         snap_sample(
             self.anchor_sample + self.time_at(beat) * self.rate + self.sample_offset(offset_ms)

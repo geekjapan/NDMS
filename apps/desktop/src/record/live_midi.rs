@@ -263,7 +263,11 @@ impl MidiTake {
                 let until = stop.min(boundary);
                 let shift = i128::from(part.frame) - i128::from(frame);
                 let left = beat(sample + shift);
-                let right = beat(until + shift);
+                let mut right = beat(until + shift);
+                if right <= left && until > sample {
+                    // A slower tempo took the playhead back past the start of the note.
+                    right = left + ndms_recording::RETURNED_NOTE_BEATS;
+                }
                 if until == boundary
                     && release != Some(until)
                     && right - left < ndms_recording::MIN_LOOP_HEAD_BEATS
