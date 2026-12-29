@@ -107,11 +107,9 @@ pub(super) fn apply(
             let child = children(rack, chain, kind)?
                 .get_mut(slot)
                 .ok_or_else(unknown)?;
-            if !bypassed
-                && (!child.plugin_id.is_empty() || kind == DeviceKind::Audio && child.kind == 28)
-            {
+            if !bypassed && !child.plugin_id.is_empty() {
                 return Err(SessionError::InvalidEdit(
-                    "hosted and Custom rack effects cannot be enabled by a rack edit",
+                    "hosted rack effects cannot be enabled by a rack edit",
                 ));
             }
             Ok(set(&mut child.bypassed, bypassed))

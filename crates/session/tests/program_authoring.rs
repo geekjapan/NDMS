@@ -849,3 +849,107 @@ fn f2372_master_edits_preserve_rack_lane_ids_and_external_state_on_disk() {
         blob
     );
 }
+
+fn rack_project() -> (ProjectSession, DeviceId) {
+    let mut session = new_session();
+    let rack = insert(&mut session, DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = edit(ndms_session::RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 28,
+    });
+    apply(
+        &mut session,
+        &[
+            edit(ndms_session::RackEdit::AddChain {
+                instrument_kind: None,
+            }),
+            add.clone(),
+            add,
+        ],
+    );
+    (session, rack)
+}
+
+fn rack_state(session: &ProjectSession, rack: DeviceId, slot: usize) -> SavedState {
+    let root = session.rack_state(rack).unwrap();
+    SavedState::from_bytes(root.chains[0].effects[slot].payload.bytes().unwrap()).unwrap()
+}
+
+#[test]
+fn f2356_rack_source_keeps_sibling_state_and_rejects_stale_or_conflicting_edits() {
+    use ndms_session::RackEdit;
+    let (mut session, rack) = rack_project();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let original = rack_state(&session, rack, 1);
+    let replace = |source: &str| {
+        edit(RackEdit::SetCustomSource {
+            chain: 0,
+            slot: 1,
+            expected: Some(*original.source_fingerprint()),
+            source: source.into(),
+        })
+    };
+    apply(
+        &mut session,
+        &[edit(RackEdit::SetCustomParameter {
+            chain: 0,
+            slot: 1,
+            parameter: 0,
+            normalized: 0.375,
+        })],
+    );
+    assert_eq!(rack_state(&session, rack, 1).values()[0].1, 0.375);
+    let before = session.rack_state(rack).unwrap();
+    assert!(session.apply(session.stamp(), &[replace(MIDI)]).is_err());
+    apply(&mut session, &[replace(NEW_AUDIO)]);
+    let changed = rack_state(&session, rack, 1);
+    assert_ne!(changed.source_fingerprint(), original.source_fingerprint());
+    assert!(changed.values().contains(&(original.values()[0].0, 0.375)));
+    assert_eq!(rack_state(&session, rack, 0), original);
+    assert!(session.apply(session.stamp(), &[replace(AUDIO)]).is_err());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(rack_state(&session, rack, 1), changed);
+    let bytes = compiler::compile_with_slots(AUDIO, &[original.values()[0].0]).unwrap();
+    let fingerprint =
+        ProgramDigest::from_bytes(inspect_bytes(&bytes).unwrap().source_fingerprint).to_string();
+    session.undo(session.stamp()).unwrap();
+    let doc = session
+        .document()
+        .with_custom_source(&fingerprint, "preserve this source")
+        .unwrap();
+    let mut conflict = ProjectSession::new(doc);
+    let rack = conflict
+        .device_id(conflict.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let stamp = conflict.stamp();
+    assert!(
+        conflict
+            .apply(
+                stamp,
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetCustomSource {
+                        chain: 0,
+                        slot: 1,
+                        expected: Some(*original.source_fingerprint()),
+                        source: AUDIO.into()
+                    }
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(conflict.stamp(), stamp);
+    assert_eq!(
+        conflict
+            .document()
+            .read_custom_source(&fingerprint)
+            .unwrap()
+            .as_deref(),
+        Some("preserve this source")
+    );
+    assert_eq!(conflict.rack_state(rack).unwrap(), before);
+}
