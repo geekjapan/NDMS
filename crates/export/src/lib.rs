@@ -27,7 +27,8 @@ use peak::TruePeak;
 pub use renderer::ExportRenderer;
 pub use streaming::StreamingEncoder;
 pub use track::{
-    FreezeRenderer, FrozenTrack, bounce_range, freeze_track, freeze_track_with_progress,
+    FreezeRenderer, FrozenTrack, bounce_range, bounce_range_with_progress, freeze_track,
+    freeze_track_with_progress,
 };
 
 type Frame = [f32; 2];
