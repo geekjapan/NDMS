@@ -176,6 +176,8 @@ pub struct HostCapabilities {
     pub notes: bool,
     pub expression: bool,
     pub cc: bool,
+    /// The record button is on, whether or not the song plays.
+    pub record_on: bool,
     /// Phones with Control may start a take. They may always end one.
     pub recording: bool,
     /// Keep the take's project revision fixed while accepting live performance.

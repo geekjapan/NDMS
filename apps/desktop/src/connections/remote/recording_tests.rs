@@ -194,3 +194,23 @@ fn f0772_a_phone_starts_a_take_only_after_the_user_allows_it_here() {
         assert_eq!(app.settings.current.remote_listener.phones_record, !allowed);
     }
 }
+
+#[test]
+fn f0772_phones_show_and_turn_off_a_record_button_lit_before_playback() {
+    let fixture = Fixture::new();
+    let (mut app, mut phone, id) = studio(&fixture, None);
+    app.remote
+        .handle(Intent::Access(id, Access::Control))
+        .unwrap();
+    app.tempo_recording.transport_armed = true;
+    for lit in [true, false] {
+        let shown = (0..200).any(|_| {
+            fixture.frame(&mut app, None);
+            let packet = phone.receive();
+            packet["t"] == "tp" && packet["rec"] == lit
+        });
+        assert!(shown && !app.playback.playing, "rec {lit}");
+        phone.send(json!({"t":"rec","on":false}));
+        fixture.until(&mut app, "the button", |app| !app.record_button_active());
+    }
+}

@@ -1817,6 +1817,7 @@ fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees(
     let mut capabilities = HostCapabilities {
         notes: true,
         performance_only: true,
+        record_on: true,
         recording: true,
         ..Default::default()
     };
@@ -1835,6 +1836,8 @@ fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees(
     }
     controller.received();
     assert!(heard(&mut hub, &mut session).is_empty());
+    // MainWindow.Remote.cs 242 reports the button, also while the song stands still.
+    controller.until(|p| p["t"] == "tp" && p["rec"] == true && p["play"] == false);
     for (end, action) in [
         (json!({"t":"stop"}), "stop"),
         (json!({"t":"rec","on":false}), "end"),
@@ -1850,12 +1853,13 @@ fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees(
     // Outside a take. The phone also learns whether to count in.
     for allowed in [false, true] {
         capabilities.performance_only = false;
+        capabilities.record_on = false;
         capabilities.recording = allowed;
         hub.set_host_capabilities(capabilities);
         controller.send(json!({"t":"rec","on":true}));
         controller.received();
         let actions = heard(&mut hub, &mut session);
-        controller.until(|p| p["t"] == "tp" && p["arm"] == allowed);
+        controller.until(|p| p["t"] == "tp" && p["arm"] == allowed && p["rec"] == false);
         if allowed {
             assert_eq!(actions, ["record"]);
         } else {

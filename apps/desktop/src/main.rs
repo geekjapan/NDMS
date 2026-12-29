@@ -4962,7 +4962,7 @@ impl Desktop {
         ctx.request_repaint_after(Duration::from_millis(33));
         self.remote.save_devices();
         let recording = self.recording.capturing();
-        let record_lit = recording || self.record_button_active();
+        let record_on = recording || self.record_button_active();
         let live_take = self.recording.arrangement_captures_parameters()
             || self.recording.slot_indicator().is_some();
         if !draining
@@ -4995,6 +4995,7 @@ impl Desktop {
             capabilities.expression = live_take;
             capabilities.cc = live_take;
         }
+        capabilities.record_on = record_on;
         capabilities.recording = self.settings.current.remote_listener.phones_record;
         self.remote.set_host_capabilities(capabilities);
         let before = workspace.session.stamp();
@@ -5020,7 +5021,7 @@ impl Desktop {
             return;
         };
         if self.playback.playing {
-            clock.play(record_lit);
+            clock.play(recording);
         } else {
             clock.stop();
         }
