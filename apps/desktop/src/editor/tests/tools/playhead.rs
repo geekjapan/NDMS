@@ -411,6 +411,87 @@ fn f0495_i_splits_on_the_playhead_and_n_joins_only_compatible_notes() {
     }
 }
 
+/// Nota gives a slot no meter grid (MainWindow.axaml.cs 451), so its roll counts bars by the project
+/// numerator (PianoRollView.cs 748-752, 2079-2093) and draws no accents.
+#[test]
+fn f0061_f0073_a_session_slot_ignores_the_meter_markers_of_the_song() {
+    let draw = |markers: Value| {
+        let mut roll = Roll::new();
+        let mut manifest = roll.session.document().manifest().clone();
+        let notes = manifest["tracks"][0]["midiClips"][0]["notes"].clone();
+        manifest["sceneCount"] = json!(1);
+        manifest["tracks"][0]["sessionSlots"] = json!([
+            {"scene": 0, "name": "Loop", "lengthBeats": 8, "loop": true, "notes": notes}
+        ]);
+        manifest["transport"]["timeSigNumerator"] = json!(4);
+        manifest["transport"]["timeSigDenominator"] = json!(4);
+        manifest["transport"]["meterMarkers"] = markers;
+        roll.session =
+            ProjectSession::new(roll.session.document().with_manifest(manifest).unwrap());
+        roll.editor = Editor::default();
+        let track = roll.session.track_id(0).unwrap();
+        let row = &roll.session.document().manifest()["tracks"][0]["sessionSlots"][0];
+        let clip = Clip::session_slot(row);
+        let song = Song::read(&roll.session, &roll.assets);
+        let mut shapes = Vec::new();
+        for tick in 0..3 {
+            let output = roll.ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                    time: Some(f64::from(tick) / 60.),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        roll.editor.show_session_slot(
+                            ui,
+                            &roll.session,
+                            &song,
+                            &roll.assets,
+                            (track, 0, &clip, row),
+                            None,
+                        );
+                    });
+                },
+            );
+            shapes = output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    Shape::LineSegment { points, stroke } if points[0].x == points[1].x => {
+                        Some(format!("{points:?} {stroke:?}"))
+                    }
+                    Shape::Text(text) => Some(format!("{:?} {}", text.pos, text.galley.text())),
+                    _ => None,
+                })
+                .collect();
+        }
+        let target = SelectedClip {
+            session_slot: Some(0),
+            id: roll.session.session_clip_id(track, 0).unwrap(),
+            clip: &clip,
+            track: song.track(track).unwrap(),
+            track_data: &roll.session.document().manifest()["tracks"][0],
+            data: row,
+            song: &song,
+            session: &roll.session,
+        };
+        // Auto picks one bar at 6 px a beat.
+        roll.editor.zoom = 6.;
+        let bars = [1.7, 2.9, 5.7, 6.4].map(|beat| roll.editor.snap(target, beat));
+        (shapes, bars)
+    };
+    let plain = draw(json!([]));
+    assert!(plain.0.len() > 40, "{}", plain.0.len());
+    assert_eq!(plain.1, [0., 4., 4., 8.]);
+    let marked = draw(json!([
+        {"bar": 0, "numerator": 3, "denominator": 4, "gridCount": 3, "gridAccents": 5},
+        {"bar": 1, "numerator": 5, "denominator": 8}
+    ]));
+    assert_eq!(marked.1, plain.1);
+    assert_eq!(marked.0, plain.0);
+}
+
 #[test]
 fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
     let mut roll = Roll::new();

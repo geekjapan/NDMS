@@ -1371,9 +1371,7 @@ impl Frame<'_> {
 // Nota's grid starts at the first warp or envelope beat, regardless of
 // where the clip was placed. Ruler text still uses the song position.
 pub(super) fn local_meter(target: SelectedClip<'_>) -> ndms_transport::MeterMap {
-    let beats = project_bar(target.session);
-    ndms_transport::MeterMap::new(&[ndms_transport::MeterMarker::new(0, beats, 4)])
-        .expect("project numerator is in 1..=32")
+    crate::edit_grid::project_bars(target.session).clone()
 }
 
 pub(super) fn split(target: SelectedClip<'_>, beat: f64, out: &mut Vec<Command>) {

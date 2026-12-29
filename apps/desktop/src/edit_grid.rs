@@ -11,6 +11,7 @@ use crate::settings::{
 use eframe::egui::{self, Ui};
 use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 use crate::{Action, theme::MUTED};
 
@@ -443,6 +444,18 @@ pub(crate) fn project_bar(session: &ndms_session::ProjectSession) -> u32 {
     MeterMarker::base(session.document().manifest())
         .numerator
         .clamp(1, 32)
+}
+
+/// Bars of the project numerator from beat zero, with no markers and no accents. A Session slot has
+/// these, since Nota gives it no meter track (MainWindow.axaml.cs 451), and so has an audio clip.
+pub(crate) fn project_bars(session: &ndms_session::ProjectSession) -> &'static MeterMap {
+    static BARS: LazyLock<Vec<MeterMap>> = LazyLock::new(|| {
+        (1..=32)
+            .map(|numerator| MeterMap::new(&[MeterMarker::new(0, numerator, 4)]))
+            .collect::<Result<_, _>>()
+            .expect("project numerator is in 1..=32")
+    });
+    &BARS[project_bar(session) as usize - 1]
 }
 
 struct GridSpan {

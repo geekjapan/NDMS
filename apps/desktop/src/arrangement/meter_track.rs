@@ -241,6 +241,10 @@ impl MeterTrack {
             self.gesture = Some((stamp, Gesture::Edit(Draft::at(meter, stored, bar, pointer))));
         }
 
+        let dragged = match self.gesture {
+            Some((_, Gesture::Drag { marker, target, .. })) => Some((marker.bar, target)),
+            _ => None,
+        };
         {
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -250,7 +254,10 @@ impl MeterTrack {
             ui.set_clip_rect(ui.clip_rect().intersect(lane));
             for region in stored {
                 let marker = region.marker;
-                let x = scale.x(region.start_beat);
+                let x = scale.x(match dragged {
+                    Some((bar, target)) if bar == marker.bar => meter.beat_at_bar(target),
+                    _ => region.start_beat,
+                });
                 let rect = Rect::from_min_size(pos2(x, row.top() + 3.0), vec2(48.0, HEIGHT - 6.0));
                 if !rect.intersects(lane) {
                     continue;
@@ -319,13 +326,16 @@ impl MeterTrack {
                 let marker = *marker;
                 if let Some(at) = pointer {
                     let bar = nearest_bar(meter, scale.beat(at.x - *offset));
-                    if bar == marker.bar || meter.at_bar(bar).marker.bar != bar {
+                    if *target != bar && (bar == marker.bar || meter.at_bar(bar).marker.bar != bar)
+                    {
                         *target = bar;
+                        ui.ctx().request_repaint();
                     }
                 }
                 let bar = Some(*target).filter(|&bar| bar != marker.bar);
                 if canceled || released || !down {
                     self.gesture = None;
+                    ui.ctx().request_repaint();
                     return bar.filter(|_| released && !canceled).map(|bar| {
                         Command::SetMeterMarker {
                             from_bar: Some(marker.bar),
@@ -334,13 +344,6 @@ impl MeterTrack {
                             denominator: marker.denominator,
                         }
                     });
-                }
-                if let Some(bar) = bar {
-                    painter.vline(
-                        scale.x(meter.beat_at_bar(bar)),
-                        lane.y_range(),
-                        egui::Stroke::new(2.0, color(AMBER)),
-                    );
                 }
                 None
             }

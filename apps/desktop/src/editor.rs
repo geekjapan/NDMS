@@ -51,9 +51,12 @@ use serde_json::Value;
 use crate::arrangement::{
     Arrangement, Selection, audio_split_supported, clip_document, clip_id, midi_loop,
 };
-use crate::edit_grid::{EditGrid, GridScale, GridSettings, GridTarget, PhraseBars, project_bar};
+use crate::edit_grid::{
+    EditGrid, GridScale, GridSettings, GridTarget, PhraseBars, project_bar, project_bars,
+};
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::{color as themed, *};
+use ndms_transport::MeterMap;
 
 const MIN_ZOOM: f64 = 6.0;
 const MAX_ZOOM: f64 = 524_288.0;
@@ -2780,7 +2783,7 @@ impl Editor {
 
     fn edit_grid<'a>(&self, target: SelectedClip<'a>) -> EditGrid<'a> {
         EditGrid {
-            meter: &target.song.bars,
+            meter: roll_bars(target),
             settings: self.grid_settings,
             zoom: self.zoom.max(MIN_ZOOM),
             bar: f64::from(project_bar(target.session)),
@@ -4219,6 +4222,13 @@ fn roll_scrollbar(
     manual
 }
 
+fn roll_bars(target: SelectedClip<'_>) -> &MeterMap {
+    match target.session_slot {
+        Some(_) => project_bars(target.session),
+        None => &target.song.bars,
+    }
+}
+
 fn draw_time_grid(
     ui: &Ui,
     area: Rect,
@@ -4235,7 +4245,7 @@ fn draw_time_grid(
     let target = clips.active.target;
     let origin = clips.origin;
     let lines = EditGrid {
-        meter: &target.song.bars,
+        meter: roll_bars(target),
         settings,
         zoom: grid.zoom,
         bar: clips.bar_beats,
