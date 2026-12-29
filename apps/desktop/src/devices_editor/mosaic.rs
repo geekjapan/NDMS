@@ -135,7 +135,7 @@ impl super::DeviceEditor {
         session: &ProjectSession,
         update: Option<(MosaicAddress, MosaicProgress)>,
     ) {
-        self.mosaic.loading = update.and_then(|(address, progress)| {
+        let loading = update.and_then(|(address, progress)| {
             let index = match address {
                 MosaicAddress::Track(track) | MosaicAddress::Rack { track, .. } => track,
             };
@@ -153,6 +153,10 @@ impl super::DeviceEditor {
             };
             Some(((session.stamp(), target), progress))
         });
+        for surface in self.windows.surfaces() {
+            surface.mosaic.loading = loading;
+        }
+        self.mosaic.loading = loading;
     }
 }
 

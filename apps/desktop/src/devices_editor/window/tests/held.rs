@@ -198,8 +198,15 @@ fn open(place: Place, path: &[&str]) -> DesktopTest {
         let workspace = test.app.workspace.as_mut().unwrap();
         workspace.arrangement.master_selected = true;
     }
+    let mut docked = true;
     for label in path {
         test.open_control(label);
+        if docked && test.app.device_editor.detached_target().is_some() {
+            // The rack stays in the dock below its windows. Leave only the window on screen.
+            docked = false;
+            test.until_visible("Dock device editor");
+            test.dispatch(vec![Action::SelectTrack(test.other_track)]);
+        }
     }
     test
 }
@@ -683,7 +690,8 @@ struct Panel {
     ctx: egui::Context,
     session: ProjectSession,
     address: ChildAddress,
-    own: crate::devices_editor::window::child::OwnEditors,
+    aurora: crate::devices_editor::aurora::Editor,
+    grain: crate::devices_editor::grain::Editor,
     sampler: crate::devices_editor::sampler::Editor,
     mosaic: crate::devices_editor::mosaic::Editor,
 }
@@ -706,7 +714,8 @@ impl Panel {
                 stage,
                 slot: 0,
             },
-            own: Default::default(),
+            aurora: Default::default(),
+            grain: Default::default(),
             sampler: Default::default(),
             mosaic: Default::default(),
         }
@@ -760,7 +769,8 @@ impl Panel {
                         },
                         &mut commands,
                         Editors {
-                            own: &mut self.own,
+                            aurora: &mut self.aurora,
+                            grain: &mut self.grain,
                             sampler: &mut self.sampler,
                             mosaic: &mut self.mosaic,
                         },

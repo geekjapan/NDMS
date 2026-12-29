@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Downloads, Error, Kind, Outcome, Source, Store, View, load_public};
+use super::{Downloads, Error, Kind, Outcome, Source, Store, View};
 use crate::{Desktop, devices_editor::DeviceEditor};
 use eframe::egui::{self, Context, Ui};
 use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId, StagedBinary};
@@ -76,7 +76,7 @@ impl Desktop {
             && self.downloads_visible
             && let Err(message) = self.finish_plugin_review(ctx, ready)
         {
-            self.downloads.notice = Some(Err(message.into()));
+            self.downloads.notice = Some(Err(Error::Invalid(message)));
         }
         models
     }
@@ -287,9 +287,7 @@ impl Downloads {
                     .on_hover_text(source.description())
                     .clicked()
                 {
-                    self.start(ctx, move |cancel, _| {
-                        load_public(&store, Kind::Plugin, false, cancel)
-                    });
+                    self.load_public(ctx, store.clone(), Kind::Plugin, false);
                     return;
                 }
                 let Some(catalog) = &self.catalog else { return };

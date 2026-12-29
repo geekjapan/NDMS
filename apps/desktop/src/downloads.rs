@@ -5,7 +5,6 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
 };
 
 use eframe::egui::{self, Color32, Context, Id, Ui};
@@ -128,7 +127,7 @@ pub(crate) struct Downloads {
     confirmation: Option<Plan>,
     typed: String,
     active: Option<Worker>,
-    notice: Option<Result<String, String>>,
+    notice: Option<Result<String, Error>>,
     preview: Option<Preview>,
     mcp: mcp::Sharing,
 }
@@ -161,20 +160,10 @@ enum Outcome {
 }
 
 fn load_catalog(source: Source, cancel: &Cancellation) -> Result<Outcome, Error> {
-    reviewed(Catalog::load(source, cancel)?, cancel)
+    check_catalog(Catalog::load(source, cancel)?, cancel)
 }
 
-/// Nota's registry: a copy of today, or the network after this click.
-fn load_public(
-    store: &Store,
-    kind: Kind,
-    refresh: bool,
-    cancel: &Cancellation,
-) -> Result<Outcome, Error> {
-    reviewed(store.public_index(kind, refresh, cancel)?, cancel)
-}
-
-fn reviewed(catalog: Catalog, cancel: &Cancellation) -> Result<Outcome, Error> {
+fn check_catalog(catalog: Catalog, cancel: &Cancellation) -> Result<Outcome, Error> {
     let mut incompatible = BTreeSet::new();
     if catalog.source().registry_kind() == Some(Kind::Theme) {
         for package in catalog.packages() {
@@ -185,6 +174,17 @@ fn reviewed(catalog: Catalog, cancel: &Cancellation) -> Result<Outcome, Error> {
         }
     }
     Ok(Outcome::Catalog(catalog, incompatible))
+}
+
+fn saved_note(saved: ndms_catalog::Saved, language: Language) -> String {
+    let time = chrono::DateTime::<chrono::Local>::from(saved.fetched);
+    language
+        .text(if saved.offline {
+            "Could not reach the registry. This list was saved on {time}."
+        } else {
+            "This list was saved on {time}."
+        })
+        .replace("{time}", &time.format("%Y-%m-%d %H:%M").to_string())
 }
 
 fn appearance_compatible(package: &Package) -> bool {
@@ -264,9 +264,9 @@ impl Downloads {
         if self.confirmation.as_ref().is_some_and(includes_sample_pack) {
             self.confirmation = None;
             self.typed.clear();
-            self.notice = Some(Err(
-                "Samples location changed. Review the selection again.".into()
-            ));
+            self.notice = Some(Err(Error::Invalid(
+                "Samples location changed. Review the selection again.",
+            )));
         }
     }
 
@@ -310,7 +310,7 @@ impl Downloads {
         {
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                let saved = store.saved_index(Kind::Plugin, cancel);
+                let saved = store.saved_catalog(Kind::Plugin, cancel);
                 store.installed().map(|items| Outcome::Opened(items, saved))
             });
         }
@@ -331,8 +331,8 @@ impl Downloads {
                         Ok(text) => {
                             ui.label(text);
                         }
-                        Err(text) => {
-                            ui.colored_label(crate::theme::DANGER, text);
+                        Err(error) => {
+                            ui.colored_label(crate::theme::DANGER, explain(error, language));
                         }
                     }
                 }
@@ -386,7 +386,7 @@ impl Downloads {
                                 .catalog
                                 .as_ref()
                                 .and_then(|catalog| catalog.source().registry_kind());
-                            self.show_catalog(ui, ctx, store, public_kind);
+                            self.show_catalog(ui, ctx, store, public_kind, language);
                         } else {
                             self.show_installed(ui, ctx, store, language);
                         }
@@ -406,6 +406,7 @@ impl Downloads {
         ctx: &Context,
         store: Store,
         public_kind: Option<Kind>,
+        language: Language,
     ) {
         ui.horizontal(|ui| {
             if ui.button("Open local index…").clicked()
@@ -447,32 +448,27 @@ impl Downloads {
                     .on_hover_text(source.description())
                     .clicked()
                 {
-                    let store = store.clone();
-                    self.start(ctx, move |cancel, _| {
-                        load_public(&store, kind, false, cancel)
-                    });
+                    self.load_public(ctx, store.clone(), kind, false);
                 }
             }
-            if let Some(kind) = public_kind
-                && ui
-                    .button("Refresh")
-                    .on_hover_text("Reload the registry")
-                    .clicked()
-            {
-                let store = store.clone();
-                self.start(ctx, move |cancel, _| {
-                    load_public(&store, kind, true, cancel)
-                });
-            }
         });
+        if let Some(kind) = public_kind {
+            let saved = self.catalog.as_ref().and_then(Catalog::saved);
+            let refresh = ui.horizontal_wrapped(|ui| {
+                if let Some(saved) = saved {
+                    ui.weak(saved_note(saved, language));
+                }
+                ui.button(language.text("Refresh list")).clicked()
+            });
+            if refresh.inner {
+                self.load_public(ctx, store.clone(), kind, true);
+            }
+        }
         let Some(catalog) = &self.catalog else {
             ui.label("Choose a local or public catalog, or a loopback test server.");
             return;
         };
         ui.label(catalog.source().description());
-        if let Some(saved) = catalog.saved_at() {
-            ui.weak(saved_label(saved.elapsed().unwrap_or_default()));
-        }
         if catalog.skipped() > 0 {
             ui.label(format!(
                 "Skipped {} invalid or duplicate entries.",
@@ -624,7 +620,7 @@ impl Downloads {
                     }
                     Err(error) => {
                         self.preview = None;
-                        self.notice = Some(Err(error.to_string()));
+                        self.notice = Some(Err(error));
                     }
                 }
             }
@@ -997,6 +993,13 @@ impl Downloads {
         }
     }
 
+    /// Only a press of the user calls this. A list from the last day needs no network.
+    fn load_public(&mut self, ctx: &Context, store: Store, kind: Kind, refresh: bool) {
+        self.start(ctx, move |cancel, _| {
+            check_catalog(store.public_catalog(kind, refresh, cancel)?, cancel)
+        });
+    }
+
     fn start(
         &mut self,
         ctx: &Context,
@@ -1046,7 +1049,7 @@ impl Downloads {
                     progress,
                 })
             }
-            Err(error) => self.notice = Some(Err(error.to_string())),
+            Err(error) => self.notice = Some(Err(error.into())),
         }
     }
 
@@ -1116,12 +1119,12 @@ impl Downloads {
     fn poll(&mut self) {
         let Some(worker) = &self.active else { return };
         let result = match worker.result.try_recv() {
-            Ok(Ok(Outcome::Review(_))) if worker.cancel.check().is_err() => {
-                Err(Error::Cancelled.to_string())
-            }
-            Ok(result) => result.map_err(|error| error.to_string()),
+            Ok(Ok(Outcome::Review(_))) if worker.cancel.check().is_err() => Err(Error::Cancelled),
+            Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("Downloads worker stopped.".into()),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(Error::Invalid("Downloads worker stopped."))
+            }
         };
         self.active = None;
         match result {
@@ -1169,6 +1172,17 @@ impl Downloads {
             Err(error) => self.notice = Some(Err(error)),
         }
     }
+}
+
+fn explain(error: &Error, language: Language) -> String {
+    let Error::Space { name, needed, free } = error else {
+        return language.text(&error.to_string()).to_owned();
+    };
+    language
+        .text("{name} needs {needed} of free space in your Samples folder, which has {free}.")
+        .replace("{needed}", &ndms_catalog::readable_size(*needed))
+        .replace("{free}", &ndms_catalog::readable_size(*free))
+        .replace("{name}", name)
 }
 
 impl Drop for Downloads {
@@ -1388,15 +1402,6 @@ fn show_reviewed_package(ui: &mut Ui, package: &Package, language: Language) {
     }
 }
 
-fn saved_label(age: Duration) -> String {
-    let hours = age.as_secs() / 3600;
-    match hours {
-        0 => "Saved list, less than an hour old.".into(),
-        1..48 => format!("Saved list, {hours} h old."),
-        _ => format!("Saved list, {} days old.", hours / 24),
-    }
-}
-
 fn byte_label(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -1493,6 +1498,29 @@ mod tests {
         }
         frame(vec![]);
         frame(vec![])
+    }
+
+    #[test]
+    fn f2080_a_full_disk_is_explained_in_the_chosen_language() {
+        let error = Error::Space {
+            name: "Kit".into(),
+            needed: 1536 << 20,
+            free: 700 << 20,
+        };
+        assert_eq!(explain(&error, Language::English), error.to_string());
+        assert_eq!(
+            explain(&error, Language::Japanese),
+            "「Kit」にはサンプルのフォルダーに 1.5 GB の空き容量が必要です。空きは 700 MB です。"
+        );
+        for error in [
+            Error::Cancelled,
+            Error::Busy,
+            Error::Changed,
+            Error::Unavailable,
+        ] {
+            assert_eq!(explain(&error, Language::English), error.to_string());
+            assert_ne!(explain(&error, Language::Japanese), error.to_string());
+        }
     }
 
     #[test]
@@ -1783,7 +1811,7 @@ mod tests {
             let output = click_labels(&[label], |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_max_width(405.0);
-                    downloads.show_catalog(ui, ctx, store.clone(), Some(kind));
+                    downloads.show_catalog(ui, ctx, store.clone(), Some(kind), Language::English);
                 });
             });
             let rows: BTreeSet<_> = output
@@ -1884,45 +1912,69 @@ mod tests {
         Catalog::load(Source::file(path).unwrap(), &Cancellation::default()).unwrap()
     }
 
-    /// The registry list of the last visit shows before any request (PreferencesWindow.Store.cs
-    /// 137-160, RegistryClient.cs 76-107).
+    /// Nota reads the list of the last visit when the window opens (PreferencesWindow.cs 207,
+    /// PreferencesWindow.Store.cs 140-145, RegistryClient.cs 105-116). NDMS never asks the
+    /// registry without a press, so it shows a list of any age.
     #[test]
-    fn f1687_the_last_plugin_list_shows_without_a_request() {
+    fn f1687_opening_shows_the_last_plugin_list_of_any_age_without_a_request() {
+        use std::time::{Duration, Instant, SystemTime};
+        let ctx = Context::default();
+        let open = |root: &Path| {
+            let mut downloads = Downloads::new(Some(root));
+            let limit = Instant::now() + Duration::from_secs(20);
+            while downloads.initializing || downloads.active.is_some() {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    downloads.show(ctx, &mut false, Language::English, None);
+                });
+                assert!(Instant::now() < limit);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            downloads
+        };
         let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join("catalog");
-        fs::create_dir(&folder).unwrap();
+        let downloads = open(root.path());
+        // A request without a network would leave an error here.
+        assert!(downloads.catalog.is_none() && downloads.notice.is_none());
+
         let url = "https://github.com/example/fixture/releases/download/v1/a.zip";
         let mut entry = plugin_entry("a", this_platform(), url);
         entry["repo"] = "https://github.com/example/fixture".into();
         entry["description"] = "A synthetic delay for tests".into();
         let index = serde_json::json!({"schema": 1, "plugins": [entry]});
-        fs::write(folder.join("index-plugin.json"), index.to_string()).unwrap();
-
-        let ctx = Context::default();
-        let mut downloads = Downloads::new(Some(root.path()));
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while downloads.installable_plugins() != Some(1) {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                downloads.show(ctx, &mut false, Language::English, None);
+        let address = Source::nota(Kind::Plugin).description();
+        let name = &ndms_catalog::sha256(address.as_bytes())[..16];
+        let folder = root.path().join("catalog");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("registry-index-{name}.json"));
+        fs::write(&file, index.to_string()).unwrap();
+        for days in [0, 40] {
+            let fetched = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60 + 60);
+            let list = fs::File::options().write(true).open(&file).unwrap();
+            list.set_modified(fetched).unwrap();
+            let fetched = list.metadata().unwrap().modified().unwrap();
+            let mut downloads = open(root.path());
+            assert_eq!(downloads.installable_plugins(), Some(1));
+            // A new list has no date, and a failed request marks the saved one as offline.
+            let saved = downloads.catalog.as_ref().unwrap().saved();
+            let offline = false;
+            assert_eq!(saved, Some(ndms_catalog::Saved { fetched, offline }));
+            let output = click_labels(&[], |ctx| {
+                downloads.show(ctx, &mut true, Language::English, None);
             });
-            assert!(std::time::Instant::now() < limit);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let output = click_labels(&[], |ctx| {
-            downloads.show(ctx, &mut true, Language::English, None);
-        });
-        let shown = |text: &str| {
-            output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
-            })
-        };
-        for text in [
-            "Fixture a",
-            "A synthetic delay for tests",
-            "Saved list, less than an hour old.",
-            "Refresh",
-        ] {
-            assert!(shown(text), "missing {text}");
+            let shown = |text: &str| {
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
+                })
+            };
+            let note = saved_note(saved.unwrap(), Language::English);
+            for text in [
+                "Fixture a",
+                "A synthetic delay for tests",
+                &note,
+                "Refresh list",
+            ] {
+                assert!(shown(text), "missing {text}");
+            }
         }
     }
 
@@ -2079,7 +2131,13 @@ mod tests {
             downloads.query = query.into();
             click_labels(&[], |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    downloads.show_catalog(ui, ctx, store.clone(), Some(Kind::Plugin));
+                    downloads.show_catalog(
+                        ui,
+                        ctx,
+                        store.clone(),
+                        Some(Kind::Plugin),
+                        Language::English,
+                    );
                 });
             })
             .shapes
@@ -2155,6 +2213,57 @@ mod tests {
             Some(Preview::Theme { draft: Some(_), .. })
         ));
         assert!(downloads.installed.is_empty() && downloads.confirmation.is_none());
+    }
+
+    /// `RegistryClient.CacheFreshFor` in Nota. Nothing is sent here.
+    #[test]
+    fn f2080_a_list_from_the_last_day_is_shown_with_its_date_and_a_refresh_button() {
+        let root = tempfile::tempdir().unwrap();
+        let mut downloads = Downloads::new(Some(root.path()));
+        downloads.initializing = false;
+        let address = Source::nota(Kind::SamplePack).description();
+        let name = &ndms_catalog::sha256(address.as_bytes())[..16];
+        let folder = root.path().join("catalog");
+        fs::create_dir(&folder).unwrap();
+        let pack = serde_json::json!({
+            "id": "kit", "name": "Saved kit", "author": "Test", "license": "CC0-1.0",
+            "source": "https://github.com/example/audio", "kind": "one-shots",
+            "versions": [{"version": "1.0", "asset": {
+                "url": "https://github.com/example/audio/archive/1.tar.gz",
+                "sha256": "11".repeat(32), "size": 9, "files": 1, "unpackedSize": 64
+            }}]
+        });
+        fs::write(
+            folder.join(format!("registry-index-{name}.json")),
+            serde_json::json!({"schema": 1, "packs": [pack]}).to_string(),
+        )
+        .unwrap();
+        click_catalog(&mut downloads, &["Sample packs"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        while downloads.active.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            downloads.poll();
+        }
+        let catalog = downloads.catalog.as_ref().expect("the saved list");
+        let saved = catalog.saved().expect("a saved copy");
+        assert_eq!(catalog.packages()[0].name, "Saved kit");
+        let note = saved_note(saved, Language::English);
+        assert!(note.starts_with("This list was saved on 20"), "{note}");
+        let offline = ndms_catalog::Saved {
+            offline: true,
+            ..saved
+        };
+        let japanese = saved_note(offline, Language::Japanese);
+        assert!(japanese.starts_with("配布元に接続できません。"));
+
+        let output = click_catalog(&mut downloads, &[]);
+        let shown = |text: &str| {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
+            })
+        };
+        assert!(shown(&note) && shown("Refresh list"));
     }
 
     #[test]

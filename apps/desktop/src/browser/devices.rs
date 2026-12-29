@@ -1434,7 +1434,33 @@ fn device_row(
     } else {
         detail
     };
-    let width = width.max(0.0);
+    let size = egui::vec2(width.max(0.0), 20.0);
+    if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+        // Like the virtual list of Nota, a row outside the view costs no text layout. It still
+        // takes the focus, so that the keys and a screen reader reach every row. It is placed as
+        // the button below is, so its id, and with it the focus, stays when it comes into view.
+        let sense = egui::Sense::click_and_drag();
+        let response = ui.add_sized(size, |ui: &mut Ui| ui.allocate_response(size, sense));
+        response.widget_info(|| {
+            // The words that the row shows in the view.
+            let label = match stage {
+                DeviceKind::Audio | DeviceKind::Midi if options.type_tags => {
+                    format!(
+                        "{name} {}",
+                        if row.unreviewed {
+                            review
+                        } else {
+                            detail.as_str()
+                        }
+                    )
+                }
+                _ => name.clone(),
+            };
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+        });
+        return project_focus(ui, response);
+    }
+    let width = size.x;
     let mut title = RichText::new(&name).size(13.0);
     if row.unreviewed {
         title = title.color(theme::MUTED);
@@ -1477,7 +1503,7 @@ fn device_row(
     } else {
         ("Double-click to add", "Drag to a track or device chain")
     };
-    let response = ui.add_sized([width, 20.0], button).on_hover_text(format!(
+    let response = ui.add_sized(size, button).on_hover_text(format!(
         "{} {} · {detail}\n{}",
         tr.text(action),
         row.name,

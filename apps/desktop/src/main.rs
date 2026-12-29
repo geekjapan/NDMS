@@ -4681,7 +4681,6 @@ impl Desktop {
                         })
                         && let Some(workspace) = &mut self.workspace
                     {
-                        self.device_editor.close_window();
                         if *track == TrackId::MASTER {
                             workspace.arrangement.select_master();
                             self.show_devices_detail();

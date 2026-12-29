@@ -9,19 +9,37 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 const RELEASE: &str = "https://github.com/example/fixture/releases/download/v2.0/plugin.zip";
 const REDIRECT: &str = "https://release-assets.githubusercontent.com/fixture?temporary=1";
 type Response = ureq::http::Response<ureq::Body>;
+/// An address and its response. Without a response, there is no connection.
+type Answer = (&'static str, Option<Response>);
 
 thread_local! {
-    pub(super) static RESPONSES: RefCell<Option<VecDeque<(&'static str, Response)>>> = const { RefCell::new(None) };
+    pub(super) static RESPONSES: RefCell<Option<VecDeque<Answer>>> = const { RefCell::new(None) };
+}
+
+/// Prepares the next answer: a status and a body, or no connection.
+pub(crate) fn answer(url: &'static str, answer: Result<(u16, Vec<u8>), ()>) {
+    let response = answer.ok().map(|(status, bytes)| {
+        let mut response = data(bytes);
+        *response.status_mut() = status.try_into().unwrap();
+        response
+    });
+    RESPONSES.with_borrow_mut(|q| q.get_or_insert_default().push_back((url, response)));
+}
+
+pub(crate) fn answers_left() -> usize {
+    RESPONSES.with_borrow(|q| q.as_ref().map_or(0, VecDeque::len))
 }
 
 pub(super) fn respond(address: &str) -> Result<Response, Error> {
     let (url, response) = RESPONSES.with_borrow_mut(|q| q.as_mut().unwrap().pop_front().unwrap());
     assert_eq!(address, url);
-    Ok(response)
+    response.ok_or(Error::Invalid(
+        "Could not reach the public catalog or archive",
+    ))
 }
 
 fn serve(url: &'static str, response: Response) {
-    RESPONSES.with_borrow_mut(|q| q.get_or_insert_default().push_back((url, response)));
+    RESPONSES.with_borrow_mut(|q| q.get_or_insert_default().push_back((url, Some(response))));
 }
 
 fn data(bytes: Vec<u8>) -> Response {
@@ -57,68 +75,79 @@ fn load(index: Value) -> Catalog {
     Catalog::load(Source::nota(Kind::Plugin), &Cancellation::default()).unwrap()
 }
 
-/// RegistryClient.cs 20 and 47-92 at ea4778c2.
+/// `RegistryClient.DownloadAsync` in Nota checks what arrives, wherever the list came from.
 #[test]
-fn f1687_a_public_index_is_kept_for_a_day_and_answers_without_the_network() {
+fn f1687_a_saved_list_installs_only_the_file_it_names() {
+    let Some(module) = crate::payload::plugin_module("Synth.vst3") else {
+        return;
+    };
+    let archive = |text: &[u8]| {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let file = Path::new("Synth.vst3").join(&module);
+        zip.start_file_from_path(file, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text).unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let bytes = archive(b"synthetic module");
+    let other = archive(b"Synthetic module");
+    assert_eq!(bytes.len(), other.len());
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("catalog"));
     let cancel = Cancellation::default();
-    let list = |version| serde_json::to_vec(&index(version, b"synthetic", RELEASE)).unwrap();
-    let failure = || {
-        ureq::http::Response::builder()
-            .status(503)
-            .body(ureq::Body::builder().data(Vec::new()))
-            .unwrap()
+    let list = index("2.0", &bytes, RELEASE);
+    serve(
+        index_url(Kind::Plugin),
+        data(serde_json::to_vec(&list).unwrap()),
+    );
+    store.public_catalog(Kind::Plugin, false, &cancel).unwrap();
+    let file = std::fs::read_dir(root.path().join("catalog"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .unwrap();
+    let saved = || {
+        let catalog = store.saved_catalog(Kind::Plugin, &cancel).unwrap();
+        assert!(catalog.saved().is_some());
+        let key = catalog.packages()[0].key.clone();
+        (catalog, [key])
     };
-    let url = index_url(Kind::Plugin);
-    let version = |catalog: &Catalog| catalog.packages()[0].version.clone();
-    assert!(store.saved_index(Kind::Plugin, &cancel).is_none());
-    serve(url, failure());
-    assert!(store.public_index(Kind::Plugin, false, &cancel).is_err());
 
-    serve(url, data(list("v1.0")));
-    let first = store.public_index(Kind::Plugin, false, &cancel).unwrap();
-    assert_eq!(version(&first), "v1.0");
-    assert!(first.saved_at().is_none());
+    // The saved list was rewritten. Its entry then names another file, or a foreign address.
+    let mut changed = list.clone();
+    let hash = &mut changed["plugins"][0]["versions"][0]["assets"];
+    let hash = hash.as_object_mut().unwrap().values_mut().next().unwrap();
+    hash["sha256"] = sha256(&other).into();
+    std::fs::write(&file, changed.to_string()).unwrap();
+    let (catalog, key) = saved();
+    let plan = store.plan_desktop_install(&catalog, &key).unwrap();
+    serve(RELEASE, data(bytes.clone()));
+    assert!(store.apply(plan, "INSTALL", &cancel, |_| {}).is_err());
+    let foreign = "https://github.com/other/fixture/releases/download/v2.0/plugin.zip";
+    std::fs::write(&file, index("2.0", &bytes, foreign).to_string()).unwrap();
+    let (catalog, key) = saved();
+    assert!(store.plan_desktop_install(&catalog, &key).is_err());
 
-    // A copy of today answers without a request, and each registry has its own copy.
-    let copy = store.public_index(Kind::Plugin, false, &cancel).unwrap();
-    assert_eq!(version(&copy), "v1.0");
-    assert!(copy.saved_at().is_some());
-    assert_eq!(copy.source(), &Source::nota(Kind::Plugin));
-    assert!(store.saved_index(Kind::Skill, &cancel).is_none());
+    // The release was replaced after the list was saved.
+    std::fs::write(&file, list.to_string()).unwrap();
+    let (catalog, key) = saved();
+    let plan = || store.plan_desktop_install(&catalog, &key).unwrap();
+    serve(RELEASE, data(other));
+    assert!(store.apply(plan(), "INSTALL", &cancel, |_| {}).is_err());
+    assert!(store.installed().unwrap().is_empty());
 
-    serve(url, data(list("v2.0")));
-    let fresh = store.public_index(Kind::Plugin, true, &cancel).unwrap();
-    assert_eq!(version(&fresh), "v2.0");
-
-    // A damaged list never replaces the copy, and an unreachable registry falls back to it.
-    for response in [data(b"{".to_vec()), failure()] {
-        serve(url, response);
-        let copy = store.public_index(Kind::Plugin, true, &cancel).unwrap();
-        assert_eq!(version(&copy), "v2.0");
-        assert!(copy.saved_at().is_some());
-    }
-
-    // After a day the registry is asked again.
-    let file = std::fs::read_dir(root.path().join("catalog")).unwrap();
-    let file = file.flatten().find(|file| file.path().is_file()).unwrap();
-    let old = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
-    let copy = File::options().write(true).open(file.path()).unwrap();
-    copy.set_modified(old).unwrap();
-    let kept = store.saved_index(Kind::Plugin, &cancel).unwrap();
-    assert_eq!(kept.saved_at(), Some(old));
-    serve(url, data(list("v3.0")));
-    let renewed = store.public_index(Kind::Plugin, false, &cancel).unwrap();
-    assert_eq!(version(&renewed), "v3.0");
-
-    std::fs::write(file.path(), b"damaged").unwrap();
-    assert!(store.saved_index(Kind::Plugin, &cancel).is_none());
-    cancel.cancel();
-    assert!(matches!(
-        store.public_index(Kind::Plugin, true, &cancel),
-        Err(Error::Cancelled)
-    ));
+    // Installing still needs the typed approval, and nothing is asked for without it. A change of
+    // the file after the review does not reach the approved plan.
+    let refused = store.apply(plan(), "", &cancel, |_| {});
+    assert!(matches!(refused, Err(Error::Confirmation("INSTALL"))));
+    let approved = plan();
+    std::fs::write(&file, changed.to_string()).unwrap();
+    serve(RELEASE, data(bytes));
+    let receipt = store.apply(approved, "INSTALL", &cancel, |_| {}).unwrap();
+    assert_eq!(receipt[0].catalog_source, index_url(Kind::Plugin));
+    let path = store.installed_plugin_path(&key[0]).unwrap().unwrap();
+    assert_eq!(fs::read(path.join(module)).unwrap(), b"synthetic module");
+    RESPONSES.with_borrow_mut(|q| assert!(q.take().unwrap().is_empty()));
 }
 
 #[test]

@@ -144,7 +144,7 @@ impl Package {
             }
             Kind::Skill if asset.size <= MAX_SKILL_ZIP_BYTES => None,
             Kind::Theme if asset.size <= MAX_THEME_BYTES => None,
-            Kind::SamplePack if asset.archive != "zip" => {
+            Kind::SamplePack if !crate::payload::plugin::opens_pack(asset) => {
                 Some("This sample archive type is listed for reference")
             }
             Kind::SamplePack
@@ -200,15 +200,14 @@ pub(crate) struct Asset {
 pub struct Catalog {
     pub(crate) source: Source,
     pub(crate) sha256: String,
-    pub(crate) saved: Option<std::time::SystemTime>,
     packages: Vec<Package>,
     skipped: usize,
+    pub(crate) saved: Option<crate::Saved>,
 }
 
 impl Catalog {
     pub fn load(source: Source, cancel: &Cancellation) -> Result<Self, Error> {
-        cancel.check()?;
-        let bytes = source::read(&mut *source.reader(cancel)?, cancel)?;
+        let bytes = source.index(cancel)?;
         Self::from_bytes(source, &bytes, cancel)
     }
 
@@ -261,9 +260,9 @@ impl Catalog {
         Ok(Self {
             source,
             sha256: source::sha256(bytes),
-            saved: None,
             packages: found,
             skipped,
+            saved: None,
         })
     }
 
@@ -308,6 +307,11 @@ impl Catalog {
 
     pub fn source(&self) -> &Source {
         &self.source
+    }
+
+    /// Set if this is a saved copy of a public index, not a new download.
+    pub fn saved(&self) -> Option<crate::Saved> {
+        self.saved
     }
 
     pub fn packages(&self) -> &[Package] {

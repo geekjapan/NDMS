@@ -99,7 +99,7 @@ impl Panel {
                             scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
                             actions: None,
                         },
-                        None,
+                        super::Host::Track(None),
                     );
                     assert!(
                         ui.min_rect().right() <= right + 1.0,

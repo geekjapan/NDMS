@@ -23,6 +23,8 @@ pub(super) enum Placement {
     Inline,
     Panel,
     Placeholder(Rect),
+    /// The editor is in a window of its own.
+    Window,
 }
 
 pub(super) fn view(card: Card<'_>) -> Option<(usize, Size)> {
