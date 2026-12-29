@@ -51,6 +51,8 @@ use crate::edit_grid::{EditGrid, GridScale, GridSettings, GridTarget, PhraseBars
 use crate::song::{Assets, Clip, ClipContent, Note, Song, Track, array};
 use crate::theme::{color as themed, *};
 
+const MIN_ZOOM: f64 = 6.0;
+const MAX_ZOOM: f64 = 524_288.0;
 const PIANO_GUTTER: f32 = 44.0;
 const PITCH_ROW: f32 = 13.0;
 const MIN_PITCH_ROW: f32 = 6.0;
@@ -1583,11 +1585,11 @@ impl Editor {
             pos2(canvas.left(), canvas.bottom()),
         );
         let visible_width = f64::from(canvas.width());
-        let fit = (visible_width / (view.end - view.start)).clamp(4.0, 524_288.0);
+        let fit = (visible_width / (view.end - view.start)).clamp(MIN_ZOOM, MAX_ZOOM);
         self.zoom = if self.zoom <= 0.0 {
             fit
         } else {
-            self.zoom.clamp(4.0, 524_288.0)
+            self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
         };
         let mut grid = RollGeometry {
             canvas,
@@ -1766,7 +1768,7 @@ impl Editor {
             if (over_header || canvas.contains(pointer)) && (zoom - 1.0).abs() > f32::EPSILON {
                 let x = f64::from(pointer.x - canvas.left());
                 let beat = self.first + x / self.zoom;
-                self.zoom = (self.zoom * f64::from(zoom)).clamp(4.0, 524_288.0);
+                self.zoom = (self.zoom * f64::from(zoom)).clamp(MIN_ZOOM, MAX_ZOOM);
                 self.first = beat - x / self.zoom;
                 zoomed = true;
             } else if !(zoom_rows
@@ -2692,7 +2694,7 @@ impl Editor {
         EditGrid {
             meter: &target.song.meter,
             settings: self.grid_settings,
-            zoom: self.zoom.max(4.0),
+            zoom: self.zoom.max(MIN_ZOOM),
             bar: f64::from(project_bar(target.session)),
         }
     }

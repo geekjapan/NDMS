@@ -504,8 +504,8 @@ impl EditGrid<'_> {
         let mut interval = step.beats(width, self.settings.feel);
         let local = (beat - start_beat).max(0.0);
         let (start, end, last_index) = if interval >= width - BAR_EPSILON {
-            // Keep the clamped Auto ladder readable when even four bars are narrower than one point.
-            if (draw || self.settings.auto) && interval * self.zoom < 1.0 {
+            // Lines stay at least one point apart. Snapping keeps the step Nota resolves.
+            if draw && interval * self.zoom < 1.0 {
                 interval *= (1.0 / (interval * self.zoom)).ceil();
             }
             (start_beat, f64::INFINITY, f64::INFINITY)
@@ -765,6 +765,26 @@ mod tests {
             grid.lines(0., 5., PhraseBars::Off).bars,
             [(1, 0.), (3, 2.), (5, 4.), (6, 5.)]
         );
+    }
+
+    #[test]
+    fn f0268_auto_snap_stops_at_four_bars_however_far_the_view_zooms_out() {
+        let meter = MeterMap::default();
+        // An hour-long audio clip reaches these scales. 0.05 px per beat puts four bars under 1 px.
+        for zoom in [0.5, 0.05, 0.001] {
+            let grid = EditGrid {
+                meter: &meter,
+                settings: GridSettings::default(),
+                zoom,
+                bar: 4.,
+            };
+            assert_eq!(grid.step(), 16.);
+            assert_eq!(
+                [9., 39., 41.].map(|beat| grid.snap(beat)),
+                [16., 32., 48.],
+                "{zoom}"
+            );
+        }
     }
 
     #[test]

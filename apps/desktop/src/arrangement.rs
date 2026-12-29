@@ -66,7 +66,7 @@ const HEADER: f32 = 204.0;
 const OVERVIEW: f32 = 31.0;
 const RULER: f32 = 28.0;
 const ROW: f32 = 72.0;
-const MIN_ZOOM: f64 = 6.0;
+const MIN_ZOOM: f64 = 4.0;
 const MAX_ZOOM: f64 = 524_288.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5293,6 +5293,15 @@ mod tests {
                     || drawn.subdivisions.contains(&actual)
             );
         }
+    }
+
+    #[test]
+    fn f0268_the_arrangement_zooms_out_to_four_pixels_a_beat() {
+        let mut arrangement = Arrangement::default();
+        arrangement.zoom_at(1e-6, 0.0);
+        assert_eq!(arrangement.pixels_per_beat, 4.0);
+        arrangement.fit(100_000.0, 800.0);
+        assert_eq!(arrangement.pixels_per_beat, 4.0);
     }
 
     #[test]
