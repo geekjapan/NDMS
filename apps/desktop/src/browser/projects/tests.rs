@@ -458,7 +458,7 @@ fn f1839_project_menu_routes_open_reveal_and_confirmed_recoverable_trash() {
     let modal = wait(&mut app, &ctx, "Move project to Trash?");
     let trashed = trash::stored_path(&target).unwrap();
     click(&mut app, &ctx, &modal, "Move to Trash");
-    assert!(!app.recent.iter().any(|entry| entry.path == target));
+    assert!(!app.recent.contains(&target));
     let after = frame(&mut app, &ctx, None);
     assert!(node(&after, &title).is_none());
     assert!(current.exists() && open.exists() && !target.exists());

@@ -791,9 +791,7 @@ fn f1788_search_known_projects_by_name_and_tempo_without_scanning_siblings() {
         )
         .unwrap();
         if known {
-            ui.app
-                .recent
-                .push(crate::workspace_ui::RecentProject::new(path));
+            ui.app.recent.record(path);
         }
     }
     ui.tab("Projects");
@@ -808,7 +806,7 @@ fn f1788_search_known_projects_by_name_and_tempo_without_scanning_siblings() {
     );
     assert!(visible_text(&output, "Test Two").is_some());
     assert!(visible_text(&output, "Test Three").is_none());
-    ui.app.recent.clear();
+    ui.app.recent = Default::default();
     let output = ui.frame(vec![]);
     assert!(visible_text(&output, "Test Two").is_none());
     assert!(ui.app.browser.preferences.projects_folder.is_none());
