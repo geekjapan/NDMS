@@ -271,25 +271,33 @@ impl Devices {
             live,
         );
         let before = OutputPairs::from(draft);
+        let editable = !playback.preparing && !capture_active && channels > 0;
         if page != Some(ConnectionPage::Audio) {
-            ui.add_enabled_ui(
-                !playback.preparing && !capture_active && channels > 0,
-                |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        output_routing::pair_picker(
-                            ui,
-                            "Main",
-                            &mut draft.pair,
-                            draft.cue_pair,
-                            channels,
-                            &self.output_names,
-                        );
-                        channel(ui, "Left", &mut draft.pair.left, channels);
-                        channel(ui, "Right", &mut draft.pair.right, channels);
+            ui.add_enabled_ui(editable, |ui| {
+                output_routing::pair_picker(
+                    ui,
+                    "Main",
+                    &mut draft.pair,
+                    draft.cue_pair,
+                    channels,
+                    &self.output_names,
+                );
+                cue_channels(ui, draft, channels, &self.output_names);
+                if channels > 1 {
+                    ui.collapsing("Individual channels", |ui| {
+                        ui.horizontal(|ui| {
+                            channel(ui, "Left", &mut draft.pair.left, channels);
+                            channel(ui, "Right", &mut draft.pair.right, channels);
+                        });
+                        if let Some(cue) = &mut draft.cue_pair {
+                            ui.horizontal(|ui| {
+                                channel(ui, "Cue left", &mut cue.left, channels);
+                                channel(ui, "Cue right", &mut cue.right, channels);
+                            });
+                        }
                     });
-                    cue_channels(ui, draft, channels, &self.output_names);
-                },
-            );
+                }
+            });
         }
         let after = OutputPairs::from(draft);
         let edited = after != before
@@ -304,12 +312,9 @@ impl Devices {
         {
             let saved = playback.output_click.get(&id).copied().unwrap_or_default();
             let mut click = saved;
-            ui.add_enabled_ui(
-                !playback.preparing && !capture_active && channels > 0,
-                |ui| {
-                    click.picker(ui, draft.cue_pair.is_some());
-                },
-            );
+            ui.add_enabled_ui(editable, |ui| {
+                click.picker(ui, draft.cue_pair.is_some());
+            });
             if edited {
                 action = Some(crate::Action::SetOutputPairs(id, after));
             } else if click != saved {

@@ -6,15 +6,11 @@ use ndms_instruments::keys_authoring::{
     CABINETS, DIVISIONS, MODELS, POSITIONS, Pickup, VOICE_COUNTS,
 };
 
-use super::{DeviceKind, Resolved, Value, json, raw};
-
-pub(super) const SLUG: &str = "nota-keys";
-
-pub(super) fn supports(target: &Resolved<'_>) -> bool {
-    target.address.rack.is_none()
-        && target.address.chain == DeviceKind::Instrument
-        && target.kind == 16
-}
+use super::{
+    Value,
+    instrument::{Profile, index, value},
+    json, raw,
+};
 
 const READ_GUIDE: &str = concat!(
     "Read a Nota Keys track (built-in instrument kind 16 — a modelled electric piano: Tine, Suitcase, Reed or Clav; a hammer ",
@@ -115,7 +111,7 @@ pub(super) fn profile() -> Value {
         };
         json!({"name":name,"type":kind,"description":null,"required":false})
     });
-    let readouts = [
+    let readouts = &[
         ("summary", "string"),
         ("guide", "string"),
         ("model", "string"),
@@ -128,17 +124,14 @@ pub(super) fn profile() -> Value {
         ("outputPeakDb", "number"),
         ("barkDb", "number"),
         ("harmonicsDb", "number[]"),
-    ]
-    .map(|(name, kind)| json!({"name":name,"type":kind}));
-    json!({"slug":SLUG,"version":1,"guide":READ_GUIDE,"setGuide":SET_GUIDE,
-        "values":values,"parts":[],"readouts":readouts,"readOptions":[],"actions":[]})
-}
-
-fn index(parameters: &[Value], id: &str) -> usize {
-    parameters
-        .iter()
-        .position(|p| p["id"] == id)
-        .expect("Keys profile control is registered")
+    ];
+    Profile::Keys.info(
+        READ_GUIDE,
+        Some(SET_GUIDE),
+        json!(values),
+        readouts,
+        json!([]),
+    )
 }
 
 fn choice(input: &str, names: &[&str]) -> Option<usize> {
@@ -341,11 +334,7 @@ fn summary(get: impl Fn(&str) -> f64, model: usize, voices: usize) -> String {
 }
 
 pub(super) fn readouts(parameters: &[Value], scope: Option<&[f32; 9]>) -> Value {
-    let get = |id: &str| {
-        parameters[index(parameters, id)]["value"]
-            .as_f64()
-            .unwrap_or_default()
-    };
+    let get = |id: &str| value(parameters, id);
     let model = selection(get("model"), MODELS.len());
     let voices = VOICE_COUNTS[selection(get("voices"), VOICE_COUNTS.len())];
     let mags = Pickup::new(model, [get("sym"), get("dist")]).harmonics();

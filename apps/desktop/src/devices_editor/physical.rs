@@ -4,6 +4,10 @@
 
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use ndms_instruments::physical_partials;
+use ndms_instruments::units::{
+    physical::{BANK_TYPES, DECAY, NOISE_HZ, Partials, TUNE_SEMITONES, scope_bank},
+    selection,
+};
 use ndms_session::{Command, Stamp};
 
 use crate::theme;
@@ -20,16 +24,12 @@ mod tests;
 pub(super) const KIND: i32 = 2;
 
 const OUTPUT: f32 = 170.0;
-const BANK_TYPES: [&str; 6] = ["Beam", "Marimba", "String", "Membrane", "Plate", "Pipe"];
 const BANK_FIELDS: [&str; 8] = [
     "type", "decay", "material", "bright", "inharm", "ratio", "hit", "tune",
 ];
 const RATIO: usize = 5;
 const BRIGHT: usize = 3;
-const MODES: usize = 16;
 const HEIGHT: f32 = 100.0;
-
-type Partials = [[f32; 3]; MODES];
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -124,7 +124,7 @@ fn exciter(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
     row(ui, |ui| {
         fields.number(ui, "noisevol", "Volume", PERCENT);
         fields.number(ui, "noiseenv", "Env", BIPOLAR);
-        fields.number(ui, "noisefreq", "Freq", Unit::Hertz(60.0, 12_000.0));
+        fields.number(ui, "noisefreq", "Freq", Unit::Hertz(NOISE_HZ.0, NOISE_HZ.1));
         fields.number(ui, "noisereso", "Reso", PERCENT);
     });
 }
@@ -178,13 +178,16 @@ fn resonator(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32], rate: f64) {
         row(ui, |ui| {
             dimmed(ui, bank == 1 && !second_on, |ui| {
                 for (caption, (slot, unit)) in [
-                    ("Decay", (1, Unit::Seconds(0.04, 18.0))),
+                    ("Decay", (1, Unit::Seconds(DECAY.0, DECAY.1))),
                     ("Material", percent(2)),
                     ("Bright", percent(BRIGHT)),
                     ("Inharm", percent(4)),
                     ("Ratio", (RATIO, Unit::Range(0.5, 1.5, "", 2))),
                     ("Hit", percent(6)),
-                    ("Tune", (7, Unit::Range(-24.0, 24.0, "st", 1))),
+                    (
+                        "Tune",
+                        (7, Unit::Range(-TUNE_SEMITONES, TUNE_SEMITONES, "st", 1)),
+                    ),
                 ] {
                     fields.number_showing(ui, &own[slot], caption, unit, shown(slot));
                 }
@@ -214,7 +217,7 @@ fn partials(
     };
     let values = |ids: &[String; 8]| std::array::from_fn(|i| fields.value(&ids[i]) as f32);
     let mut preview: [f32; 8] = values(own);
-    let kind = (preview[0] * 5.0).round() as usize;
+    let kind = selection(preview[0], BANK_TYPES.len());
     let title = format!("Partials · {}", BANK_TYPES[kind].to_lowercase());
     ui.label(&title);
     let (rect, response) = ui.allocate_exact_size(
@@ -321,10 +324,7 @@ fn partials(
 }
 
 fn read_partials(scope: &[f32], bank: usize) -> Option<Partials> {
-    const HEAD: usize = 4;
-    let start = HEAD + bank * 3 * MODES;
-    let rows = scope.get(start..start + 3 * MODES)?;
-    let partials = std::array::from_fn(|i| [rows[i], rows[MODES + i], rows[2 * MODES + i]]);
+    let partials = scope_bank(scope, bank)?;
     partials
         .iter()
         .all(|&[ratio, amplitude, ring]| {

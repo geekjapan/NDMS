@@ -636,6 +636,68 @@ fn envelope_shortcuts_are_assignable_persistent_and_reserve_the_palette_chord() 
 }
 
 #[test]
+fn f0268_grid_shortcuts_can_be_reassigned_and_reloaded_by_command_id() {
+    let mut store = super::super::tests::Store::default();
+    for (name, key, id) in [
+        ("Narrow grid", Key::Num1, "grid.narrower"),
+        ("Widen grid", Key::Num2, "grid.wider"),
+        ("Triplets", Key::Num3, "grid.triplets"),
+        ("Snap to grid", Key::Num4, "grid.snap"),
+        ("Adaptive grid", Key::Num5, "grid.adaptive"),
+    ] {
+        let mut pane = SettingsPane::new();
+        pane.ctx
+            .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+        pane.frame(vec![Event::Text(name.to_lowercase())]);
+        let default = pane.ctx.format_shortcut(&command(key));
+        pane.click(&format!("{name} · Primary shortcut · {default}"));
+        pane.press(Key::F6, Modifiers::NONE);
+        pane.click("Confirm");
+        pane.click(&format!("{name} · Alternative shortcut · —"));
+        pane.press(Key::F7, Modifiers::NONE);
+        pane.click("Confirm");
+        pane.click("Apply");
+        eframe::set_value(&mut store, "preferences", &pane.settings.current);
+        let loaded = Preferences::load(Some(&store));
+        let shortcut: Shortcut = serde_json::from_value(serde_json::json!(id)).unwrap();
+        assert!(!loaded.consume(&mut input(command(key)), shortcut));
+        for binding in [Key::F6, Key::F7] {
+            assert!(loaded.consume(
+                &mut input(KeyboardShortcut::new(Modifiers::NONE, binding)),
+                shortcut
+            ));
+        }
+        assert!(!valid_capture(
+            shortcut,
+            Slot::Alternative,
+            KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
+        ));
+    }
+}
+
+#[test]
+fn f0268_older_profiles_keep_primary_and_alternative_bindings_on_grid_keys() {
+    let mut store = super::super::tests::Store::default();
+    let mut prefs = Preferences::default();
+    prefs.set_slot(Export, Slot::Primary, Some(command(Key::Num1)));
+    prefs.set_slot(
+        EnvelopeReverseTime,
+        Slot::Alternative,
+        Some(command(Key::Num4)),
+    );
+    eframe::set_value(&mut store, "preferences", &prefs);
+    let loaded = Preferences::load(Some(&store));
+    for (existing, grid, key) in [
+        (Export, GridNarrower, Key::Num1),
+        (EnvelopeReverseTime, GridSnap, Key::Num4),
+    ] {
+        assert!(loaded.consume(&mut input(command(key)), existing));
+        assert!(!loaded.consume(&mut input(command(key)), grid));
+    }
+    assert!(loaded.consume(&mut input(command(Key::Num3)), GridTriplets));
+}
+
+#[test]
 fn session_step_shortcuts_start_unbound_and_survive_capture_apply_and_reload() {
     let mut pane = SettingsPane::new();
     let mut store = super::super::tests::Store::default();

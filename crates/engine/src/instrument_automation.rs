@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::{RenderError, TrackSource, rack::TrackInstrument};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Address {
+pub(crate) enum Address {
     Instrument(usize),
     Macro(usize),
     ChainInstrument(usize, usize),
@@ -64,6 +64,19 @@ pub(crate) fn prepare_tempo(mut tempo: TempoMap, tracks: &[TrackSource]) -> Temp
 }
 
 impl InstrumentAutomation {
+    pub(crate) fn swap_curve(&mut self, address: Address, curve: &mut Automation) -> bool {
+        let Some(lane) = self
+            .lanes
+            .iter_mut()
+            .chain(&mut self.aurora_bends)
+            .find(|lane| lane.address == address)
+        else {
+            return false;
+        };
+        std::mem::swap(&mut lane.curve, curve);
+        true
+    }
+
     pub(crate) fn prepare(
         document: &ProjectDocument,
         track: &Value,
@@ -839,7 +852,7 @@ fn map_macro<'a>(
     }
 }
 
-fn parameter_index(kind: i64, id: &str) -> Option<usize> {
+pub(crate) fn parameter_index(kind: i64, id: &str) -> Option<usize> {
     match (kind, id) {
         (3 | 4, _) => id
             .strip_prefix("macro")?
@@ -873,7 +886,7 @@ fn instrument_lane(lane: &Value) -> bool {
         }
 }
 
-fn instrument_effect(lane: &Value) -> Option<ndms_racks::HostedEffectAddress> {
+pub(crate) fn instrument_effect(lane: &Value) -> Option<ndms_racks::HostedEffectAddress> {
     if lane["target"] != 2 {
         return None;
     }

@@ -205,7 +205,7 @@ impl Device {
         let supports = |config: &SupportedStreamConfig| {
             allows_pcm(config.channels(), config.sample_format())
                 && config.sample_rate() == sample_rate
-                && settings.validate_channels(config.channels()).is_ok()
+                && settings.stream_pairs(config.channels()).is_ok()
                 && settings
                     .buffer_frames
                     .is_none_or(|requested| match config.buffer_size() {
@@ -231,7 +231,6 @@ impl Device {
             )
             .max()
             .ok_or(IoError::UnsupportedOutputConfig)?;
-        settings.validate_channels(channels)?;
         let compatible = formats
             .iter()
             .copied()
@@ -244,10 +243,11 @@ impl Device {
                 config.sample_format() != SampleFormat::F32,
             )
         });
-        let widest = layouts
-            .first()
-            .copied()
-            .ok_or(IoError::UnsupportedOutputConfig)?;
+        let Some(widest) = layouts.first().copied() else {
+            settings.stream_pairs(channels)?;
+            return Err(IoError::UnsupportedOutputConfig);
+        };
+        let (pair, cue_pair) = settings.stream_pairs(widest.channels())?;
         Ok((
             Self { native, layouts },
             OutputConfig {
@@ -255,8 +255,8 @@ impl Device {
                 device_name,
                 sample_rate,
                 channels: widest.channels(),
-                pair: settings.pair,
-                cue_pair: settings.cue_pair,
+                pair,
+                cue_pair,
                 buffer_frames: settings.buffer_frames,
                 latency_frames: None,
                 sample_format: widest.sample_format().to_string(),
@@ -292,6 +292,8 @@ impl Device {
     ) -> Result<(Stream, OutputConfig), IoError> {
         let mut config = config.clone();
         config.channels = format.channels();
+        config.pair = config.pair.at_width(config.channels);
+        config.cue_pair = config.cue_pair.map(|pair| pair.at_width(config.channels));
         config.sample_format = format.sample_format().to_string();
         let mut stream_config = format.config();
         let requested = config.buffer_frames;

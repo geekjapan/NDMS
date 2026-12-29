@@ -562,7 +562,7 @@ impl<'a> Instrument<'a> {
     }
 }
 
-fn note_name(note: i16) -> String {
+pub(crate) fn note_name(note: i16) -> String {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
