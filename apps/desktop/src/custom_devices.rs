@@ -5,7 +5,7 @@ mod controller;
 pub(crate) use controller::{RACK_TARGET, rack_key, rack_lane};
 mod diagnostics;
 pub(crate) mod export;
-pub(crate) use bundle::SOURCE_LIMIT;
+pub(crate) use bundle::{MISSING_SOURCE, SOURCE_LIMIT};
 pub(crate) use diagnostics::fault_status;
 pub(crate) mod import;
 pub(crate) mod library;
