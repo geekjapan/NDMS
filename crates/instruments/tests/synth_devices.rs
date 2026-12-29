@@ -330,3 +330,46 @@ fn synth_devices_timing() {
         );
     }
 }
+
+#[test]
+fn consort_scope_tracks_slots_and_recent_poly_voices_without_allocating() {
+    for (mode, poly, unison, notes, active) in [
+        (0.0, false, false, [66.0; 4], 1),
+        (0.5, false, false, [60.0, 60.0, 66.0, 66.0], 2),
+        (1.0, false, false, [60.0, 66.0, -1.0, -1.0], 2),
+        (1.0, false, true, [60.0, 66.0, 66.0, 60.0], 2),
+        (1.0, true, false, [66.0, 60.0, -1.0, -1.0], 2),
+    ] {
+        let mut values = ndms_instruments::parameter_values(15, None).unwrap();
+        values[7] = mode;
+        values[8] = f32::from(poly);
+        values[10] = f32::from(unison);
+        let state: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        let mut synth = prepare(15, &state, 39, RATE);
+        let scope = synth.observe_synth_scope().unwrap();
+        let mut readout = [0.0; 20];
+        assert_eq!(scope.read(&mut readout), 20);
+        assert_eq!(readout[7], -1.0);
+        assert_eq!(readout[12..16], [-1.0; 4]);
+        let mut output = [[0.0; 2]; 1024];
+        RT_OPS.with(|count| count.set(Some(0)));
+        synth.process(&mut output, &[on(0, 60), on(10, 66)]);
+        assert_eq!(RT_OPS.with(|count| count.replace(None)), Some(0));
+        scope.read(&mut readout);
+        assert_eq!(readout[1], active as f32);
+        assert_eq!(readout[12..16], notes);
+        for (level, note) in readout[16..].iter().zip(notes) {
+            assert_eq!(*level > 0.01, note >= 0.0);
+        }
+        if poly {
+            synth.process(&mut output, &[on(0, 40), on(1, 90), on(2, 41)]);
+            scope.read(&mut readout);
+            assert_eq!(readout[12..16], [41.0, 90.0, 40.0, 66.0]);
+        }
+        synth.reset();
+        scope.read(&mut readout);
+        assert_eq!(readout[1], 0.0);
+        assert_eq!(readout[12..16], [-1.0; 4]);
+        assert_eq!(readout[16..], [0.0; 4]);
+    }
+}

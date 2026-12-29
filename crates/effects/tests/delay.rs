@@ -469,3 +469,38 @@ fn compares_to_pinned_native_device() {
         );
     }
 }
+
+#[test]
+fn chamber_ducking_uses_the_detector_at_the_end_of_each_native_chunk() {
+    // Chamber.cpp at ea4778c2, scopeRead(S_DuckDb), 48 kHz. The burst arrives
+    // late in each block, distinguishing a chunk-level target from sample-by-sample detection.
+    for (amount, expected) in [
+        (0.0004, [0.0; 3]),
+        (0.5, [0.4837095, 0.75303936, 1.5268327]),
+        (1.0, [0.6662171, 1.0185096, 2.0412347]),
+    ] {
+        let mut chamber = effect(20, 48_000, &[(37, amount)]);
+        let observer = chamber.enable_observation().unwrap();
+        let mut start = 0;
+        for (n, reference) in [64, 32, 93].into_iter().zip(expected) {
+            let mut block = [[0.0; 2]; 128];
+            for frame in &mut block[n - 16..n] {
+                frame[0] = 0.95;
+            }
+            ALLOCATION_EVENTS.with(|events| events.set(Some(0)));
+            chamber.process(&mut block[..n], context(start, 120.0));
+            assert_eq!(
+                ALLOCATION_EVENTS.with(|events| events.replace(None)),
+                Some(0)
+            );
+            let mut scope = [0.0; 22];
+            assert_eq!(observer.read_scope(&mut scope), scope.len());
+            assert!(
+                (scope[4] - reference).abs() < 0.0001,
+                "amount {amount}, {n} frames, expected {reference} dB, got {} dB",
+                scope[4]
+            );
+            start += n;
+        }
+    }
+}

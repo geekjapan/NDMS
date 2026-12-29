@@ -54,6 +54,7 @@ pub(super) enum Scale {
     Native,
     Linear(f64, f64),
     Log(f64, f64),
+    ChamberDry,
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -62,6 +63,7 @@ impl Scale {
     fn display(self, raw: f64) -> f64 {
         match self {
             Self::Native => raw,
+            Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
             Self::Linear(factor, offset) => raw * factor + offset,
             Self::Log(min, max) => min * (max / min).powf(raw),
         }
@@ -70,6 +72,8 @@ impl Scale {
     fn raw(self, value: f64) -> f64 {
         match self {
             Self::Native => value,
+            Self::ChamberDry if value <= -100.0 => 0.0,
+            Self::ChamberDry => (0.5 * 10_f64.powf(value / 20.0)).sqrt(),
             Self::Linear(factor, offset) => (value - offset) / factor,
             Self::Log(min, max) => (value / min).ln() / (max / min).ln(),
         }
@@ -140,6 +144,15 @@ impl Controls {
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
         cell(ui, |ui| {
             ui.push_id((index, panel.stamp.revision), |ui| {
+                if matches!(scale, Scale::ChamberDry) {
+                    ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
+                        if db <= -99.0 {
+                            "−∞".into()
+                        } else {
+                            format!("{db:.1}")
+                        }
+                    });
+                }
                 let (commit, response, touch) = mixer::number_response_with_unit(
                     ui,
                     original,

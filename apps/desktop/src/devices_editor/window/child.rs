@@ -214,7 +214,7 @@ pub(super) struct Context<'a> {
     pub(super) address: ChildAddress,
     pub(super) chain: Chain<'a>,
     pub(super) parent: Card<'a>,
-    pub(super) sampler_position: Option<f32>,
+    pub(super) rack: Option<(&'a ndms_racks::RackReadback, usize)>,
 }
 
 pub(super) struct Page {
@@ -296,7 +296,7 @@ impl Page {
             address,
             chain,
             parent,
-            sampler_position,
+            rack,
         }: Context<'_>,
         params: &[Parameter],
         commands: &mut Vec<Command>,
@@ -351,7 +351,8 @@ impl Page {
                             &mut edits,
                             sampler::Target::Rack {
                                 sample,
-                                position: sampler_position,
+                                position: rack
+                                    .and_then(|(rack, chain)| rack.sampler_position(chain)),
                                 destination: &destination,
                             },
                         );
@@ -370,10 +371,22 @@ impl Page {
                         );
                     }
                 }
-                6 => volt::show(ui, card, chain, params, &mut edits, None, self.view),
+                volt::KIND => {
+                    let mut scope = [0.0; 4];
+                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
+                    let live = volt::Live {
+                        scope: &scope[..n],
+                        spectrum: None,
+                    };
+                    volt::show(ui, card, chain, params, &mut edits, live, self.view);
+                }
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
                 9 => operator::show(ui, card, chain, params, &mut edits, None),
-                15 => consort::show(ui, card, chain, params, &mut edits, None),
+                consort::KIND => {
+                    let mut scope = [0.0; 20];
+                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
+                    consort::show(ui, card, chain, params, &mut edits, &scope[..n]);
+                }
                 16 => keys::show(ui, card, chain, params, &mut edits, None),
                 _ => {}
             },
@@ -739,31 +752,7 @@ impl ChildAddress {
         }
     }
 
-    pub(super) fn sampler_position(
-        self,
-        context: Chain<'_>,
-        meters: &crate::playback::DeviceMeters,
-    ) -> Option<f32> {
-        let Self::Rack {
-            outer_chain, chain, ..
-        } = self
-        else {
-            return None;
-        };
-        let address = outer_chain.map_or(
-            ndms_engine::RackAddress::Instrument,
-            ndms_engine::RackAddress::Drum,
-        );
-        meters
-            .rack(context.session, context.track, address)?
-            .sampler_position(chain)
-    }
-
-    pub(super) fn voice_count(
-        self,
-        context: Chain<'_>,
-        meters: &crate::playback::DeviceMeters,
-    ) -> Option<u32> {
+    fn rack_instrument(self) -> Option<(ndms_engine::RackAddress, usize)> {
         let Self::Rack {
             outer_chain,
             chain,
@@ -777,6 +766,24 @@ impl ChildAddress {
             ndms_engine::RackAddress::Instrument,
             ndms_engine::RackAddress::Drum,
         );
+        Some((address, chain))
+    }
+
+    pub(super) fn instrument_readback<'a>(
+        self,
+        context: Chain<'_>,
+        meters: &'a crate::playback::DeviceMeters,
+    ) -> Option<(&'a ndms_racks::RackReadback, usize)> {
+        let (address, chain) = self.rack_instrument()?;
+        Some((meters.rack(context.session, context.track, address)?, chain))
+    }
+
+    pub(super) fn voice_count(
+        self,
+        context: Chain<'_>,
+        meters: &crate::playback::DeviceMeters,
+    ) -> Option<u32> {
+        let (address, chain) = self.rack_instrument()?;
         meters.rack_voices(context.session, context.track, address, chain)
     }
 }

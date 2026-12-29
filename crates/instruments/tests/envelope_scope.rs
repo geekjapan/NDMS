@@ -58,31 +58,51 @@ fn note(id: u64, pitch: u8, on: bool) -> MidiEvent {
 
 #[test]
 fn bass_tracks_the_last_trigger_and_does_not_jump_to_an_older_voice() {
-    let mut bass = instrument(7, &[("mono", 0.0)]);
-    let scope = bass.observe_synth_scope().unwrap();
-    let mut values = [f32::NAN; 5];
+    check_last_trigger(instrument(7, &[("mono", 0.0)]));
+}
+
+#[test]
+fn volt_tracks_the_last_trigger_and_does_not_jump_to_an_older_voice() {
+    check_last_trigger(instrument(
+        6,
+        &[
+            ("mono", 0.0),
+            ("attack", 0.0),
+            ("fattack", 0.0),
+            ("decay", 0.0),
+            ("fdecay", 0.0),
+            ("sustain", 0.75),
+            ("fsustain", 0.5),
+            ("release", 0.25),
+            ("frelease", 0.25),
+        ],
+    ));
+}
+
+fn check_last_trigger(mut synth: Instrument) {
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut values = [f32::NAN; 4];
     assert_eq!(scope.read(&mut values), 4);
     assert_eq!(values[..4], IDLE);
-    assert!(values[4].is_nan());
     let mut audio = [[0.0; 2]; 4096];
-    allocation::assert_no_heap(|| bass.process(&mut audio, &[note(1, 45, true)]));
+    allocation::assert_no_heap(|| synth.process(&mut audio, &[note(1, 45, true)]));
     scope.read(&mut values);
     assert_eq!(values[..4], HELD);
 
-    allocation::assert_no_heap(|| bass.process(&mut audio[..12], &[note(2, 57, true)]));
+    allocation::assert_no_heap(|| synth.process(&mut audio[..12], &[note(2, 57, true)]));
     scope.read(&mut values);
     assert_eq!(values[..4], [0.0, 0.0, 0.0, 0.0]);
-    allocation::assert_no_heap(|| bass.process(&mut audio[..12], &[]));
+    allocation::assert_no_heap(|| synth.process(&mut audio[..12], &[]));
     scope.read(&mut values);
     assert_eq!([values[0], values[2]], [0.0, 0.0]);
     for progress in [values[1], values[3]] {
         assert!((progress - 1.0 / 3.0).abs() < 1e-5);
     }
-    allocation::assert_no_heap(|| bass.process(&mut audio, &[]));
-    allocation::assert_no_heap(|| bass.process(&mut audio[..24], &[note(2, 57, false)]));
+    allocation::assert_no_heap(|| synth.process(&mut audio, &[]));
+    allocation::assert_no_heap(|| synth.process(&mut audio[..24], &[note(2, 57, false)]));
     scope.read(&mut values);
     assert_eq!(values[..4], [3.0, 0.0, 3.0, 0.0]);
-    allocation::assert_no_heap(|| bass.process(&mut audio, &[]));
+    allocation::assert_no_heap(|| synth.process(&mut audio, &[]));
     scope.read(&mut values);
     assert_eq!(values[..4], IDLE);
     assert!(
@@ -139,4 +159,52 @@ fn legato_keeps_the_envelope_and_monolith_release_follows_its_decay_switch() {
         assert_eq!([values[0], values[1]], [4.0, 0.0]);
         assert_eq!(values[2], if decayon > 0.5 { 3.0 } else { 4.0 });
     }
+}
+
+#[test]
+fn bass_wheels_match_authored_audio_and_report_live_positions() {
+    let mut live = instrument(7, &[("bendrange", 1.0)]);
+    let scope = live.observe_synth_scope().unwrap();
+    let mut readout = [f32::NAN; 7];
+    assert_eq!(scope.read(&mut readout), 6);
+    assert_eq!(readout[4..6], [0.5, 0.0]);
+    assert!(readout[6].is_nan());
+    let key = note(1, 53, true);
+    let bend = |value| MidiEvent {
+        kind: MidiEventKind::PitchBend { value },
+        ..key
+    };
+    let cc = MidiEvent {
+        kind: MidiEventKind::ControlChange {
+            controller: 1,
+            value: 101,
+        },
+        ..key
+    };
+    let mut audio = [[0.0; 2]; 1024];
+    let mut expected = [[0.0; 2]; 1024];
+    for (raw, position) in [(0, 0.0), (12288, 0.75), (16383, 16383.0 / 16384.0)] {
+        live.reset();
+        allocation::assert_no_heap(|| live.process(&mut audio, &[bend(raw), cc, key]));
+        scope.read(&mut readout);
+        assert_eq!(readout[4..6], [position, 101.0 / 127.0]);
+        instrument(
+            7,
+            &[
+                ("bend", position),
+                ("bendrange", 1.0),
+                ("modwheel", 101.0 / 127.0),
+            ],
+        )
+        .process(&mut expected, &[key]);
+        assert_eq!(audio, expected);
+        instrument(7, &[("modwheel", 101.0 / 127.0)]).process(&mut expected, &[key]);
+        assert_ne!(audio, expected);
+        live.process(&mut audio, &[bend(8192)]);
+        scope.read(&mut readout);
+        assert_eq!(readout[4], 0.5);
+    }
+    live.reset();
+    scope.read(&mut readout);
+    assert_eq!(readout[4..6], [0.5, 0.0]);
 }

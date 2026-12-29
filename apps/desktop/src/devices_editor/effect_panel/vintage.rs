@@ -181,7 +181,7 @@ impl WearView {
     }
 }
 
-fn selected_wear(ui: &mut Ui) -> WearView {
+fn selected_wear(ui: &mut Ui, panel: &mut Panel<'_>) -> WearView {
     let id = ui.id().with("wear-source");
     let mut selected = ui
         .data(|data| data.get_temp::<WearView>(id))
@@ -194,13 +194,22 @@ fn selected_wear(ui: &mut Ui) -> WearView {
         ] {
             ui.selectable_value(&mut selected, view, label);
         }
+        if panel.observer.is_some()
+            && panel.card.value["bypassed"] != true
+            && ui
+                .button("Reset wear")
+                .on_hover_text("Restart wow, flutter and crackle")
+                .clicked()
+        {
+            panel.device_action(0, 0, 0.0);
+        }
     });
     ui.data_mut(|data| data.insert_temp(id, selected));
     selected
 }
 
 fn wear(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let view = selected_wear(ui);
+    let view = selected_wear(ui, panel);
     let (depth, rate, name) = view.parameters();
     let graph_label = match view {
         WearView::Wow => "Drag ↔ wow rate · ↕ wow depth · double-click to reset",
@@ -327,6 +336,45 @@ fn wear_rate(scope: &[f32], sync: bool, view: WearView, normalized: f64, preview
     }
 }
 
+fn harmonic_balance(scope: &[f32]) -> Option<(&'static str, &'static str)> {
+    // H2 through H7 are in dB relative to H1. Compare their summed powers.
+    let levels = scope.get(14..20)?;
+    let mut power = [0.0; 2];
+    let mut strongest = 0;
+    for (i, &db) in levels.iter().enumerate() {
+        if !db.is_finite() {
+            return None;
+        }
+        power[i % 2] += 10.0_f64.powf(f64::from(db) / 10.0);
+        if db > levels[strongest] {
+            strongest = i;
+        }
+    }
+    let [even, odd] = power;
+    let balance = if even + odd < 1e-9 {
+        "clean"
+    } else if even > odd * 1.5 {
+        "even dominant"
+    } else if odd > even * 1.5 {
+        "odd dominant"
+    } else {
+        "even + odd"
+    };
+    let loudest = if levels[strongest] > -100.0 {
+        [
+            "2nd harmonic",
+            "3rd harmonic",
+            "4th harmonic",
+            "5th harmonic",
+            "6th harmonic",
+            "7th harmonic",
+        ][strongest]
+    } else {
+        "No harmonics"
+    };
+    Some((balance, loudest))
+}
+
 fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(
         ui,
@@ -354,7 +402,13 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>) {
         hiss.map(|(_, relative)| relative),
     );
     if let Some((&thd, _, &level)) = telemetry {
-        ui.label(format!("THD {:.1}%", thd * 100.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("THD {:.1}%", thd * 100.0));
+            if let Some((balance, strongest)) = harmonic_balance(scope) {
+                ui.label(balance);
+                ui.label(strongest);
+            }
+        });
         if let Some((db, relative)) = hiss {
             ui.label(format!("Hiss floor {db:.0} dBFS · {relative:.0} dBc"));
         }

@@ -992,20 +992,64 @@ fn start_poly(
 
 impl VoiceEngine for Consort {
     fn synth_scope(&self) -> Option<crate::SynthScope> {
-        let mode = if self.params.truepoly > 0.5 {
-            3
+        // Native Consort.h scope through ScOscLvl. ScopeTiming supplies peaks and CPU.
+        let rate = self.circuit.sample_rate;
+        let mut values = [0.0; 20];
+        values[5] = self.circuit.os as f32;
+        values[6] = rate as f32;
+        values[7] = self.sequence.play_step().map_or(-1.0, |step| step as f32);
+        values[8] = (60.0 * rate / self.samples_per_beat) as f32;
+        values[9] = self.lfo.last;
+        let focus = &self.voices[self.focus];
+        if focus.active {
+            values[10] = focus.envelopes[0].level;
+            values[11] = focus.envelopes[1].level;
+        }
+        values[12..16].fill(-1.0);
+        if self.params.truepoly > 0.5 {
+            values[0] = 3.0;
+            let mut recent: [Option<&Voice>; OSCILLATORS] = [None; OSCILLATORS];
+            for voice in self.voices.iter().filter(|voice| voice.active) {
+                if let Some(index) = recent
+                    .iter()
+                    .position(|v| v.is_none_or(|v| v.order < voice.order))
+                {
+                    recent[index..].rotate_right(1);
+                    recent[index] = Some(voice);
+                }
+            }
+            for (i, voice) in recent.into_iter().flatten().enumerate() {
+                values[12 + i] = f32::from(voice.note);
+                values[16 + i] = voice.poly_level();
+            }
         } else {
-            self.slot_count.trailing_zeros()
-        };
-        Some(crate::SynthScope::Consort {
-            mode,
-            oversampling: self.circuit.os,
-            rate: self.circuit.sample_rate,
-        })
+            values[0] = self.slot_count.trailing_zeros() as f32;
+            let voice = &self.voices[0];
+            for (i, target) in voice.targets.iter().enumerate() {
+                if voice.active
+                    && target.target_gain > 0.0
+                    && let Some(note) = self.slots[i * self.slot_count / OSCILLATORS].pitch
+                {
+                    values[12 + i] = f32::from(note);
+                    values[16 + i] = voice.envelopes[1].level * target.gain;
+                }
+            }
+        }
+        Some(crate::SynthScope::Consort { values, rate })
     }
 
     fn active_voices(&self) -> Option<usize> {
-        Some(self.voices.iter().filter(|voice| voice.active).count())
+        Some(if self.params.truepoly > 0.5 {
+            self.voices.iter().filter(|voice| voice.active).count()
+        } else if self.voices[0].active {
+            self.slots[..self.slot_count]
+                .iter()
+                .filter(|slot| slot.pitch.is_some() && !slot.doubled)
+                .count()
+                .max(1)
+        } else {
+            0
+        })
     }
 
     fn held_notes(&self, output: &mut [u8]) -> usize {

@@ -106,12 +106,17 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         (DeviceKind::Instrument, 2) => Some(("Decay (s)", "r1decay", 0.04, 18.0)),
         (DeviceKind::Instrument, 5) => Some(("Sub level · %", "sublevel", 0.0, 100.0)),
         (DeviceKind::Instrument, 6) => Some(("Mod wheel", "modwheel", 0.0, 1.0)),
+        (DeviceKind::Instrument, 7) => Some(("Bend range", "bendrange", 1.0, 12.0)),
         (DeviceKind::Instrument, 8) => Some(("Rate (%)", "rate", -100.0, 100.0)),
         (DeviceKind::Instrument, 10) => Some(("Size", "grainsize", 4.0, 400.0)),
         (DeviceKind::Instrument, 11) => Some(("Vector X", "vecx", 0.0, 1.0)),
         _ => None,
     };
-    let shutter = (stage, kind) == (DeviceKind::Audio, 19);
+    let audio_scaled = match (stage, kind) {
+        (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0)),
+        (DeviceKind::Audio, 20) => Some(("Output dB", 39, -24.0, 12.0)),
+        _ => None,
+    };
     let midi_scaled = match (stage, kind) {
         (DeviceKind::Midi, 0) => Some(("Gate", 3, 0.0, 200.0, 100.0)),
         (DeviceKind::Midi, 3) => Some(("Gate", 1, 0.0, 200.0, 100.0)),
@@ -123,7 +128,7 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         .nodes
         .iter()
         .find_map(|(id, node)| {
-            if (shutter && node.label() != Some("Floor dB"))
+            if audio_scaled.is_some_and(|(label, ..)| node.label() != Some(label))
                 || scaled.is_some_and(|(label, ..)| node.label() != Some(label))
                 || midi_scaled.is_some_and(|(label, ..)| node.label() != Some(label))
             {
@@ -172,11 +177,11 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
             "{title}: {edits:?}"
         );
         f64::from(wanted as f32 / factor)
-    } else if shutter {
-        assert_eq!((min, max), (-120.0, 0.0), "{title}");
+    } else if let Some((_, index, low, high)) = audio_scaled {
+        assert_eq!((min, max), (low, high), "{title}");
         assert!(matches!(
             &edits[..],
-            [Command::SetDeviceParameter { index: 5, .. }]
+            [Command::SetDeviceParameter { index: edited, .. }] if *edited == index
         ));
         if wanted == max { 1.0 } else { 0.0 }
     } else {
@@ -195,7 +200,7 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         // Revision-bound controls get a fresh ID to discard gestures from the prior edit.
         if let Some(label) = scaled
             .map(|(label, ..)| label)
-            .or(shutter.then_some("Floor dB"))
+            .or(audio_scaled.map(|(label, ..)| label))
         {
             let mut numeric = tree
                 .nodes

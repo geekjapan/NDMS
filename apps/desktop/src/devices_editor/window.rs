@@ -655,13 +655,9 @@ impl DeviceEditor {
                                         address,
                                         chain,
                                         parent: card,
-                                        sampler_position: self
-                                            .device_meters
-                                            .as_ref()
-                                            .filter(|_| page.builtin == super::sampler::KIND)
-                                            .and_then(|meters| {
-                                                address.sampler_position(chain, meters)
-                                            }),
+                                        rack: self.device_meters.as_ref().and_then(|meters| {
+                                            address.instrument_readback(chain, meters)
+                                        }),
                                     },
                                     edits,
                                     aurora,

@@ -409,7 +409,7 @@ pub(super) fn show(
     else {
         return;
     };
-    if matches!(kind, 7 | 13) && scope.len() >= 4 {
+    if matches!(kind, 6 | 7 | 13) && scope.len() >= 4 {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(32));
     }

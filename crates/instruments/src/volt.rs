@@ -16,7 +16,8 @@ use crate::dsp::{
     poly_blep, rate, sin_phase_fast, steps, subtractive_env, velocity, voice_slot, wheel,
     xorshift32,
 };
-use crate::{InstrumentError, Registration, VoiceEngine, decode_params};
+use crate::scope::IDLE_ENVELOPE_PAIR;
+use crate::{InstrumentError, Registration, SynthScope, VoiceEngine, decode_params};
 
 use params::{P, PARAMETERS};
 
@@ -326,6 +327,8 @@ pub(crate) struct Volt {
     level_mod: bool,
     pan_mod: bool,
     voices: [Voice; VOICES],
+    last_voice: Option<usize>,
+    envelope_trace: [f32; 4],
     held: Held,
     sustain: Sustain,
     beat: f64,
@@ -561,6 +564,8 @@ impl Volt {
             pan_mod: is_active(5),
             modulation,
             voices: [Voice::default(); VOICES],
+            last_voice: None,
+            envelope_trace: IDLE_ENVELOPE_PAIR,
             held: Held::default(),
             sustain: crate::dsp::Sustain::default(),
             beat: 0.0,
@@ -614,6 +619,7 @@ impl Volt {
                     phases[0] = oscillator.start;
                 }
             }
+            self.last_voice = Some(index);
             voice.amp.start();
             voice.filter.start();
         } else if self.glide == 1.0 {
@@ -652,6 +658,8 @@ impl Volt {
 
     fn clear_notes(&mut self) {
         self.voices.fill(Voice::default());
+        self.last_voice = None;
+        self.envelope_trace = IDLE_ENVELOPE_PAIR;
         self.held = Held::default();
         self.sustain = Sustain::default();
         self.global = [0.0; 3];
@@ -665,6 +673,10 @@ impl Volt {
 }
 
 impl VoiceEngine for Volt {
+    fn synth_scope(&self) -> Option<SynthScope> {
+        Some(SynthScope::EnvelopePair(self.envelope_trace))
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if index == P::Fil1Freq as usize {
             self.filters[0].cutoff = 20.0 * 900.0_f64.powf(f64::from(value));
@@ -826,6 +838,7 @@ impl VoiceEngine for Volt {
             .iter()
             .rposition(|voice| voice.amp.stage != Stage::Off);
         let Some(last_active) = last_active else {
+            self.envelope_trace = IDLE_ENVELOPE_PAIR;
             // Routing, vibrato depth and noise level change only when a new Volt is prepared.
             if self.lfo_routed {
                 for _ in 0..output.len() {
@@ -879,11 +892,11 @@ impl VoiceEngine for Volt {
                 if voice.amp.stage == Stage::Off {
                     continue;
                 }
-                voice.amp.tick(&self.amp);
+                voice.amp.tick_tracked(&self.amp);
                 if voice.amp.stage == Stage::Off {
                     continue;
                 }
-                voice.filter.tick(&self.filter_envelope);
+                voice.filter.tick_tracked(&self.filter_envelope);
                 for (fade, lfo) in voice.fade.iter_mut().zip(&self.lfos) {
                     *fade = (*fade + lfo.fade).min(1.0);
                 }
@@ -1039,5 +1052,15 @@ impl VoiceEngine for Volt {
                 *output += (sample * self.volume * 0.5) * self.out_pan[channel] * SQRT_2;
             }
         }
+        self.envelope_trace = self
+            .last_voice
+            .map(|index| &mut self.voices[index])
+            .filter(|voice| voice.amp.stage != Stage::Off)
+            .map_or(IDLE_ENVELOPE_PAIR, |voice| {
+                let [amp_stage, amp_progress] = voice.amp.trace(self.amp.sustain);
+                let [filter_stage, filter_progress] =
+                    voice.filter.trace(self.filter_envelope.sustain);
+                [amp_stage, amp_progress, filter_stage, filter_progress]
+            });
     }
 }

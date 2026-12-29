@@ -199,6 +199,7 @@ pub(super) struct Vintage {
     position: usize,
     phase: [f64; 2],
     clock: SongClock,
+    reset_wear: bool,
     wander: f32,
     wander_target: f32,
     seeds: [u32; 3],
@@ -230,6 +231,7 @@ impl Vintage {
             position: 0,
             phase: [0.0; 2],
             clock: Default::default(),
+            reset_wear: false,
             wander: 0.0,
             wander_target: 0.0,
             seeds: SEEDS,
@@ -394,6 +396,16 @@ impl Processor for Vintage {
         parameter_index(&NAMES, key)
     }
 
+    fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
+        if (id, index, value) != (0, 0, 0.0) {
+            return false;
+        }
+        self.reset_wear = true;
+        self.quiet_frames = 0;
+        self.feed_peak = 0.0;
+        true
+    }
+
     fn set_parameter(&mut self, index: u32, value: f32) {
         self.params[index as usize] = value.clamp(0.0, 1.0);
         if let Some(meter) = &self.meter {
@@ -474,7 +486,13 @@ impl Processor for Vintage {
             exp_map(wow_rate, 0.1, 4.0) / rate
         };
         let flutter_inc = exp_map(flutter_rate, 2.0, 20.0) / rate;
-        if let Some(sample) = jump {
+        // An explicit restart overrides a simultaneous seek, preserving the delay and noise streams.
+        if std::mem::take(&mut self.reset_wear) {
+            self.phase = [0.0; 2];
+            self.wander = 0.0;
+            self.wander_target = 0.0;
+            self.click = [0.0; 2];
+        } else if let Some(sample) = jump {
             if !sync {
                 self.phase[0] = (sample * wow_inc).rem_euclid(1.0);
             }

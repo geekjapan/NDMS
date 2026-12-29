@@ -195,6 +195,10 @@ impl Sequence {
         self.arp_counter = 0;
     }
 
+    pub(super) fn play_step(&self) -> Option<usize> {
+        self.current.map(|n| self.step_index(n))
+    }
+
     fn step_index(&self, n: i64) -> usize {
         let index = n.rem_euclid(self.length as i64) as usize;
         if self.mode == 2 || self.order == 0 {

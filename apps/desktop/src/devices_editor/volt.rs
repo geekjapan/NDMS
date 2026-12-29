@@ -108,13 +108,18 @@ enum Tab {
     Macro,
 }
 
+pub(super) struct Live<'a> {
+    pub scope: &'a [f32],
+    pub spectrum: Option<(f64, &'a [f32])>,
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    live: Option<(&[f32], f64, &[f32])>,
+    live: Live<'_>,
     view: Option<(usize, bool)>,
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
@@ -131,7 +136,6 @@ pub(super) fn show(
         definitions: registration.parameters,
         commands,
     };
-    let spectrum = live.map(|(_, rate, audio)| (rate, audio));
     ui.scope(|ui| {
         let width = ui.available_width().min(if small { 260.0 } else { 700.0 });
         ui.set_width(width);
@@ -145,7 +149,7 @@ pub(super) fn show(
                 chain,
                 params,
                 controls.commands,
-                spectrum,
+                live.spectrum,
                 (0, 164.0),
             );
             controls.row(
@@ -364,7 +368,7 @@ impl Controls<'_> {
         }
     }
 
-    fn tabs(&mut self, ui: &mut Ui, live: Option<(&[f32], f64, &[f32])>) {
+    fn tabs(&mut self, ui: &mut Ui, live: Live<'_>) {
         let key = ui.id().with("volt-tab");
         let mut tab = ui
             .data(|data| data.get_temp::<Tab>(key))
@@ -385,8 +389,8 @@ impl Controls<'_> {
         ui.separator();
         match tab {
             Tab::Osc => self.oscillators(ui),
-            Tab::Filter => self.filters(ui, live.map(|(_, rate, audio)| (rate, audio))),
-            Tab::Env => self.envelopes(ui, live.map_or(&[][..], |(scope, _, _)| scope)),
+            Tab::Filter => self.filters(ui, live.spectrum),
+            Tab::Env => self.envelopes(ui, live.scope),
             Tab::Lfo => self.lfos(ui),
             Tab::Mod => self.matrix(ui),
             Tab::Macro => self.macros(ui),
@@ -654,7 +658,7 @@ impl Controls<'_> {
                     self.chain.track,
                     self.card.id,
                     range,
-                    inline,
+                    wheel::Pitch::Volt { inline },
                 );
             });
             self.field(ui, "modwheel", "Mod wheel", "Mod wheel", PERCENT);

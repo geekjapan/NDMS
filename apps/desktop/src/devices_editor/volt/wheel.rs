@@ -37,20 +37,30 @@ struct Request {
     value: u16,
 }
 
-pub(super) fn show(
+#[derive(Clone, Copy)]
+pub(in crate::devices_editor) enum Pitch {
+    Volt { inline: bool },
+    Bass(f64),
+}
+
+pub(in crate::devices_editor) fn show(
     ui: &mut Ui,
     session: &ProjectSession,
     track: TrackId,
     device: DeviceId,
     range: f64,
-    inline: bool,
+    pitch: Pitch,
 ) -> egui::Response {
+    let (inline, resting) = match pitch {
+        Pitch::Volt { inline } => (inline, CENTER),
+        Pitch::Bass(bend) => (true, (bend * 16_384.0).round().clamp(0.0, 16_383.0) as u16),
+    };
     let key = ui.id().with("volt-pitch-wheel");
     let stamp = session.stamp();
     let active = ui
         .data(|data| data.get_temp::<(Stamp, u16)>(key))
         .filter(|(started, _)| *started == stamp);
-    let mut value = active.map_or(CENTER, |(_, value)| value);
+    let mut value = active.map_or(resting, |(_, value)| value);
     ui.spacing_mut().slider_width = if inline { 54.0 } else { 98.0 };
     let response = ui
         .add(
@@ -102,12 +112,14 @@ pub(super) fn show(
         });
     } else {
         ui.data_mut(|data| data.remove::<(Stamp, u16)>(key));
-        value = CENTER;
+        value = resting;
     }
-    let readout = format!(
-        "{:+.1} st",
-        (f64::from(value) / f64::from(CENTER) - 1.0) * range
-    );
+    let semitones = (f64::from(value) / f64::from(CENTER) - 1.0) * range;
+    let readout = if matches!(pitch, Pitch::Bass(_)) && semitones.abs() < 0.05 {
+        format!("±{range:.0} st")
+    } else {
+        format!("{semitones:+.1} st")
+    };
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::slider(true, f64::from(value), "Pitch bend");
         info.current_text_value = Some(readout.clone());
@@ -239,7 +251,15 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        bounds = show(ui, &session, track, device, 2.0, false).rect;
+                        bounds = show(
+                            ui,
+                            &session,
+                            track,
+                            device,
+                            2.0,
+                            Pitch::Volt { inline: false },
+                        )
+                        .rect;
                     });
                     preview.update(ctx, Some(&mut control), Some(&session), true);
                 },

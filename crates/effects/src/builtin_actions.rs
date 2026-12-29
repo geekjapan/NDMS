@@ -37,6 +37,7 @@ pub fn accepts_builtin_action(kind: u32, action: DeviceAction) -> bool {
 /// Tool exposure stays restricted to the command list above.
 pub fn accepts_live_action(kind: u32, action: DeviceAction) -> bool {
     match kind {
+        8 => action.id == 0 && action.index == 0 && action.value == 0.0,
         15 => match action.id {
             0..=5 => action.index == 0 && action.value == 0.0,
             6 => (0..8).contains(&action.index) && matches!(action.value, 0.0 | 1.0),

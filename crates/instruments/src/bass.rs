@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::dsp::{
     Adsr, Envelope, FilterCoefficients, FilterState, Held, Key, Stage, Sustain, VOICES, exp_map,
     exp2_fast, glide, note_frequency, phase_wrap, pitch_ratio, poly_blep, sin_phase_fast, steps,
-    subtractive_env, tanh_precise, velocity, voice_slot, xorshift32,
+    subtractive_env, tanh_precise, velocity, voice_slot, wheel, xorshift32,
 };
 use crate::scope::IDLE_ENVELOPE_PAIR;
 use crate::{InstrumentError, Parameter, Registration, SynthScope, VoiceEngine, decode_params};
@@ -113,6 +113,7 @@ pub(crate) struct Bass {
     envelope_trace: [f32; 4],
     held: Held<32>,
     sustain: Sustain,
+    bend: f32,
     mod_wheel: f32,
     lfo_phase: f64,
     lfo_hold: f32,
@@ -147,6 +148,7 @@ impl Bass {
                 ],
                 sample_rate,
             ),
+            bend: get(Bend),
             mod_wheel: get(ModWheel),
             sample_rate,
             parameters,
@@ -238,7 +240,15 @@ impl Bass {
 
 impl VoiceEngine for Bass {
     fn synth_scope(&self) -> Option<SynthScope> {
-        Some(SynthScope::EnvelopePair(self.envelope_trace))
+        let [amp, amp_progress, filter, filter_progress] = self.envelope_trace;
+        Some(SynthScope::Bass([
+            amp,
+            amp_progress,
+            filter,
+            filter_progress,
+            self.bend,
+            self.mod_wheel,
+        ]))
     }
 
     fn event(&mut self, event: &MidiEvent) {
@@ -271,6 +281,13 @@ impl VoiceEngine for Bass {
                 pitch,
                 velocity: vel,
             } => self.note_on(key(note_id, pitch), vel),
+            MidiEventKind::PitchBend { value } => {
+                self.bend = if value == 8192 {
+                    self.parameters[Param::Bend as usize]
+                } else {
+                    0.5 + wheel(value) * 0.5
+                };
+            }
             MidiEventKind::ControlChange {
                 controller: 1,
                 value,
@@ -304,6 +321,7 @@ impl VoiceEngine for Bass {
     fn reset(&mut self) {
         self.release_for_playback_seek();
         self.last_pitch = 0.0;
+        self.bend = self.parameters[Param::Bend as usize];
         self.mod_wheel = self.parameters[Param::ModWheel as usize];
         self.lfo_phase = 0.0;
         self.lfo_hold = 0.0;
@@ -346,7 +364,7 @@ impl VoiceEngine for Bass {
         let velocity_amp = get(Velocity);
         let velocity_filter = get(VelocityFilter);
         let bend = pitch_ratio(
-            (f64::from(get(Bend)) - 0.5) * 2.0 * (1.0 + f64::from(get(BendRange)) * 11.0).round(),
+            (f64::from(self.bend) - 0.5) * 2.0 * (1.0 + f64::from(get(BendRange)) * 11.0).round(),
         );
         let pan = (get(Pan) - 0.5) * 2.0;
         let pan = [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)];
