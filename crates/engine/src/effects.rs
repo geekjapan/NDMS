@@ -1235,19 +1235,19 @@ impl Effects {
                     _ => {}
                 }
             }
+            if self.offline {
+                match effect {
+                    Insert::Leaf(leaf) => leaf.prepare_offline_span(&mut span),
+                    Insert::Rack(rack) => rack.prepare_offline_span(&mut span),
+                    _ => {}
+                }
+            }
             let end = offset + span;
             let key = effect_sidechain(tracks, key, offset, end);
             let context = self
                 .clock
                 .context(frame, beat, (span, !preview), meter, key);
             let block = &mut frames[offset..end];
-            if self.offline {
-                match effect {
-                    Insert::Leaf(leaf) => leaf.prepare_offline_span(),
-                    Insert::Rack(rack) => rack.prepare_offline_span(),
-                    _ => {}
-                }
-            }
             match effect {
                 Insert::Rack(rack) => rack.process_with_sidechains(block, context, |path| {
                     let &[child] = path else { return None };

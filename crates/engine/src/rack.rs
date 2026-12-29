@@ -453,9 +453,6 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
-                if keys.offline {
-                    rack.prepare_offline_inserts();
-                }
                 rack.process_routed_offline(
                     frames,
                     events,

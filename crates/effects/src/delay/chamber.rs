@@ -627,8 +627,8 @@ fn channel_envelope(channels: &[&[f32]]) -> [f32; 512] {
 }
 
 impl Processor for Chamber {
-    fn prepare_offline_span(&mut self) {
-        self.convolution.prepare_offline_span(self.rate);
+    fn prepare_offline_span(&mut self, span: &mut usize) {
+        self.convolution.prepare_offline_span(self.rate, span);
     }
 
     fn parameter_count(&self) -> u32 {

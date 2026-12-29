@@ -243,8 +243,13 @@ impl Convolution {
         key != self.current.key && key != self.shared.failed.load(Acquire)
     }
 
-    pub fn prepare_offline_span(&mut self, rate: f64) {
-        if self.morph.is_none() && self.pending() {
+    pub fn prepare_offline_span(&mut self, rate: f64, span: &mut usize) {
+        if !self.pending() {
+            return;
+        }
+        if self.morph.is_some() {
+            *span = (*span).min((CROSSFADE as isize - self.morph_pos) as usize);
+        } else {
             self.shared.drain_retired();
             self.shared
                 .rebuild(rate, self.current.waves.user_ir.clone(), true);
@@ -381,7 +386,9 @@ mod tests {
                 new.tick(frame);
             }
             live.request(&params);
-            live.prepare_offline_span(rate);
+            let mut span = 6144;
+            live.prepare_offline_span(rate, &mut span);
+            assert_eq!(span, 6144);
             assert!(live.install(true));
             for i in 0..6144_usize {
                 let frame = input();

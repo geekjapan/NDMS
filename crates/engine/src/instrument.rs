@@ -247,6 +247,11 @@ impl PlayedInstrument {
         }
     }
 
+    fn needs_render_spans(&self, keys: InstrumentKeys<'_>) -> bool {
+        self.automation.active()
+            || (keys.offline && matches!(self.instrument, TrackInstrument::Rack(..)))
+    }
+
     fn render_automated(
         &mut self,
         clock: AutomationClock<'_>,
@@ -266,6 +271,11 @@ impl PlayedInstrument {
             };
             self.automation
                 .apply(&mut self.instrument, clock, frame, beat, &mut span);
+            if keys.offline
+                && let TrackInstrument::Rack(rack, _) = &mut self.instrument
+            {
+                rack.prepare_offline_inserts(&mut span);
+            }
             let end = offset + span;
             let count = events.partition_point(|event| (event.frame_offset as usize) < end);
             let (current, remaining) = events.split_at_mut(count);
@@ -296,7 +306,7 @@ impl PlayedInstrument {
         (frames, keys): (&mut [Frame], InstrumentKeys<'_>),
         events: &mut [MidiEvent],
     ) {
-        if self.automation.active() {
+        if self.needs_render_spans(keys) {
             self.render_automated(
                 AutomationClock::Song { tempo, rate },
                 rate,
@@ -1597,7 +1607,7 @@ fn render_session(
         }
         let origin = start.saturating_add(clock.offset as u64);
         let range = (&mut frames[clock.offset..end], keys.span(clock.offset, end));
-        if instrument.automation.active() {
+        if instrument.needs_render_spans(keys) {
             let clock = AutomationClock::Session {
                 start: origin,
                 beat: clock.beat,

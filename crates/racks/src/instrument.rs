@@ -349,16 +349,15 @@ impl InstrumentRack {
     }
 
     /// Resolve pending insert changes before dispatching offline branch rendering.
-    pub fn prepare_offline_inserts(&mut self) {
+    pub fn prepare_offline_inserts(&mut self, span: &mut usize) {
         for branch in &mut self.branches {
             if let Some(Source::Drum(nested)) = &mut branch.source {
-                nested.prepare_offline_inserts();
+                nested.prepare_offline_inserts(span);
             }
             if branch.processes_inserts() {
-                branch
-                    .effects
-                    .iter_mut()
-                    .for_each(AudioChild::prepare_offline_span);
+                for effect in &mut branch.effects {
+                    effect.prepare_offline_span(span);
+                }
             }
         }
     }

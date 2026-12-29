@@ -564,9 +564,9 @@ impl PreparedChain {
 }
 
 impl AudioChild {
-    pub(crate) fn prepare_offline_span(&mut self) {
+    pub(crate) fn prepare_offline_span(&mut self, span: &mut usize) {
         if let Self::Effect(effect) = self {
-            effect.prepare_offline_span();
+            effect.prepare_offline_span(span);
         }
     }
 
@@ -764,12 +764,11 @@ impl Processor for AudioRack {
         })
     }
 
-    fn prepare_offline_span(&mut self) {
+    fn prepare_offline_span(&mut self, span: &mut usize) {
         for chain in self.chains.iter_mut().filter(|chain| chain.active) {
-            chain
-                .devices
-                .iter_mut()
-                .for_each(AudioChild::prepare_offline_span);
+            for child in &mut chain.devices {
+                child.prepare_offline_span(span);
+            }
         }
     }
 
