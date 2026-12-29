@@ -40,6 +40,46 @@ fn stopped_click_loops_at_project_tempo_mutes_the_second_step_and_never_moves_pl
 }
 
 #[test]
+fn f0068_an_edited_preview_keeps_its_place_in_the_bar() {
+    let start = || {
+        let (mut control, mut callback) = connect(silent(), FIRST);
+        assert!(control.preview_click(FIRST.generation, Some(pattern())));
+        callback.process(&mut [[0.0; 2]; 1_000]);
+        (control, callback)
+    };
+    let (_control, mut callback) = start();
+    let mut plain = [[0.0; 2]; 440];
+    callback.process(&mut plain);
+    assert!(plain.iter().any(|&frame| frame != [0.0; 2]));
+
+    // A sixth of the bar has passed. At half the tempo the second click is 4,000 frames away.
+    let (mut control, mut callback) = start();
+    let edited = ClickPreview {
+        accents: Some(6),
+        bpm: 120.0,
+        ..pattern()
+    };
+    assert!(control.preview_click(FIRST.generation, Some(edited)));
+    let mut frames = [[0.0; 2]; 440];
+    callback.process(&mut frames);
+    assert_eq!(frames, plain);
+    let mut rest = [[0.0; 2]; 3_560];
+    callback.process(&mut rest);
+    assert_eq!(rest, [[0.0; 2]; 3_560]);
+    assert_eq!(control.click_preview_step(), Some(0));
+    callback.process(&mut frames);
+    assert!(frames.iter().any(|&frame| frame != [0.0; 2]));
+    assert_eq!(control.click_preview_step(), Some(1));
+
+    // Stopping it starts the next one at the first click.
+    assert!(control.preview_click(FIRST.generation, None));
+    callback.process(&mut frames);
+    assert!(control.preview_click(FIRST.generation, Some(edited)));
+    callback.process(&mut frames);
+    assert_eq!(control.click_preview_step(), Some(0));
+}
+
+#[test]
 fn f2062_stopped_click_uses_live_output_with_metronome_off() {
     let (mut control, mut callback) = connect(silent(), FIRST);
     control.set_click_output(ClickDestination::Cue, 0.5);

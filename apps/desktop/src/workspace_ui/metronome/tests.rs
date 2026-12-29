@@ -229,11 +229,55 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
     transport_frame(&ctx, &mut app, vec![pointer(false)]);
     let named = transport_frame(&ctx, &mut app, vec![Event::Text("My region".into())]);
     let saved = transport_frame(&ctx, &mut app, vec![activate(&named, "Save preset")]);
+    // Enter in the name field saves too (ClickPatternEditor.cs 160).
+    transport_frame(
+        &ctx,
+        &mut app,
+        vec![Event::PointerMoved(name), pointer(true)],
+    );
+    transport_frame(&ctx, &mut app, vec![pointer(false)]);
+    transport_frame(&ctx, &mut app, vec![Event::Text(" alpha ".into())]);
+    transport_frame(
+        &ctx,
+        &mut app,
+        vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        app.settings
+            .current
+            .metronome_patterns
+            .keys()
+            .collect::<Vec<_>>(),
+        ["My region", "alpha"]
+    );
+    let shown = |output: &FullOutput| {
+        let (id, _) = button(output, "Pattern presets");
+        let nodes = &output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let (_, header) = nodes.iter().find(|(node, _)| *node == id).unwrap();
+        header.value().map(str::to_owned)
+    };
+    let headed = transport_frame(&ctx, &mut app, vec![]);
+    assert_eq!(shown(&headed).as_deref(), Some("alpha"));
     transport_frame(&ctx, &mut app, vec![activate(&saved, "Pattern presets")]);
     let expanded = transport_frame(&ctx, &mut app, vec![]);
+    // Capitals do not decide the order (ClickPatternEditor.cs 246).
+    let row = |label| button(&expanded, label).1.y;
+    assert!(row("alpha") < row("My region"));
     transport_frame(&ctx, &mut app, vec![activate(&expanded, "5/4 · 3+2")]);
     let grouped = transport_frame(&ctx, &mut app, vec![]);
     button(&grouped, "Click 4: Strong");
+    assert_eq!(shown(&grouped).as_deref(), Some("5/4 · 3+2"));
     let marker = app.workspace.as_ref().unwrap().song.meter.at_bar(2).marker;
     assert_eq!(
         (marker.numerator, marker.denominator, marker.click_count),
@@ -243,6 +287,7 @@ fn f0068_right_click_opens_meter_pattern_and_the_pads_edit_the_project() {
     transport_frame(&ctx, &mut app, vec![activate(&grouped, "My region")]);
     let custom = transport_frame(&ctx, &mut app, vec![]);
     button(&custom, "Click 7: Normal");
+    assert_eq!(shown(&custom).as_deref(), Some("My region"));
     assert_eq!(
         app.workspace
             .as_ref()
