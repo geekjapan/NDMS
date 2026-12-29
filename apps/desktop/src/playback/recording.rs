@@ -76,6 +76,10 @@ impl SlotCountIn {
 }
 
 impl Playback {
+    pub(crate) fn recording_preview_control(&mut self) -> Option<&mut ndms_realtime::Control> {
+        Some(self.output.as_mut()?.control())
+    }
+
     pub(crate) fn live_recording_document(
         session: &ndms_session::ProjectSession,
     ) -> Result<Cow<'_, ProjectDocument>, String> {

@@ -1510,8 +1510,14 @@ mod tests {
             assert!((points[1]["beat"].as_f64().unwrap() - end + 1. / 24000.).abs() < 1e-12);
             assert_eq!(points[2]["beat"], end);
             assert_eq!(points[2]["value"], 0.);
+            assert_eq!(
+                session(&app).document().manifest()["tracks"][0]["automation"][0],
+                *lane
+            );
         }
-        assert_eq!(session(&app).stamp(), stamp);
+        app.dispatch(Action::Undo, &ctx);
+        assert!(!session(&app).can_undo());
+        assert!(session(&app).document().manifest()["tracks"][0]["automation"].is_null());
     }
 
     #[test]

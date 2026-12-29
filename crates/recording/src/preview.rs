@@ -6,11 +6,14 @@ use crate::spool::{AudioFrame, Event};
 
 const PEAKS: usize = 48;
 const NOTES: usize = 128;
+// Loop playback needs the preceding passes, including notes outside the current viewport.
+const LOOP_NOTES: usize = 4096;
 
 #[derive(Clone)]
 pub struct PreviewNote {
     id: u64,
-    channel: u8,
+    pub channel: u8,
+    pub velocity: f32,
     pub pitch: u8,
     pub start: u64,
     pub end: Option<u64>,
@@ -35,6 +38,7 @@ pub struct TakePreview {
     start: u64,
     end: u64,
     content: Content,
+    note_limit: usize,
 }
 
 #[derive(Clone)]
@@ -53,6 +57,7 @@ impl TakePreview {
             track,
             start,
             end: start,
+            note_limit: NOTES,
             content: if let Some(channels) = channels {
                 Content::Audio {
                     peaks: [0.0; PEAKS],
@@ -62,6 +67,13 @@ impl TakePreview {
             } else {
                 Content::Midi(Vec::new())
             },
+        }
+    }
+
+    pub(crate) fn loop_midi(track: usize, start: u64) -> Self {
+        Self {
+            note_limit: LOOP_NOTES,
+            ..Self::new(track, start, None)
         }
     }
 
@@ -159,9 +171,13 @@ impl TakePreview {
                 velocity: 0.0,
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => finish(Some((pitch, note_id))),
-            MidiEventKind::NoteOn { note_id, pitch, .. } => {
+            MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            } => {
                 let ended = finish(Some((pitch, note_id)));
-                if notes.len() >= NOTES {
+                if notes.len() >= self.note_limit {
                     let Some(oldest) = notes.iter().position(|note| note.end.is_some()) else {
                         return ended;
                     };
@@ -170,6 +186,7 @@ impl TakePreview {
                 notes.push(PreviewNote {
                     id: note_id,
                     channel,
+                    velocity,
                     pitch,
                     start: frame,
                     end: None,

@@ -1754,7 +1754,7 @@ impl Arrangement {
                         let left = scale.x(take.start);
                         let rect = clip_rect(
                             left,
-                            scale.x(take.now).max(left + 2.0),
+                            scale.x(take.end).max(left + 2.0),
                             lane.top(),
                             lane.height(),
                         );

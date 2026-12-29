@@ -19,12 +19,15 @@ pub use controllers::{controller_value_at, replace_controller, slice_controller}
 pub use passes::{ProjectLoop, TakeFrame};
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, unroll_midi};
 pub use preview::{PreviewNote, TakePreview};
-pub use project::{SessionTempoAnchor, select_saved_audio_take};
+pub use project::{SessionTempoAnchor, midi_recording_target, select_saved_audio_take};
 pub use spool::{AudioTake, Recording, Take, recover};
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+/// Shorter held-note heads are carried over the loop seam without a separate attack.
+pub const MIN_LOOP_HEAD_BEATS: f64 = 1.0 / 64.0;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Source {

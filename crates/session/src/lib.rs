@@ -960,43 +960,14 @@ impl ProjectSession {
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
         let revision = self.next_revision()?;
-        let mut before = self.current.clone();
-        let mut parameter_base = pass
-            .parameters
-            .as_ref()
-            .map(|parameters| parameters.project(expected).map(std::borrow::Cow::Borrowed))
-            .transpose()?;
-        if let Some(bpm) = pass.opening_bpm {
-            let manifest = before.document.manifest();
-            let map = ndms_transport::TempoMap::from_manifest(manifest)
-                .map_err(|_| SessionError::SavedDocumentMismatch)?;
-            if map.has_tempo_lane() || !(1.0..=999.0).contains(&bpm) {
-                return Err(SessionError::SavedDocumentMismatch);
-            }
-            if map.bpm_at(0.0) != bpm {
-                if !manifest["transport"].is_null() && !manifest["transport"].is_object() {
-                    return Err(SessionError::SavedDocumentMismatch);
-                }
-                let apply_opening = |document: &ProjectDocument| {
-                    let mut manifest = document.manifest().clone();
-                    manifest["transport"]["bpm"] = serde_json::json!(bpm);
-                    document.with_manifest(manifest)
-                };
-                before.document = Arc::new(apply_opening(&before.document)?);
-                if let Some(document) = &mut parameter_base {
-                    *document = std::borrow::Cow::Owned(apply_opening(document)?);
-                }
-            }
-        }
-        let mut ids = (*before.ids).clone();
-        let parameter_base = parameter_base.as_deref().unwrap_or(&before.document);
-        let projection = pass.project(parameter_base, &document, &mut ids)?;
-        let (baseline, ids) = recording::inspect(
-            &projection,
-            &document,
+        let recording::Projection {
+            before,
+            projection,
+            baseline,
             ids,
-            projection.manifest() != before.document.manifest(),
-        )?;
+        } = self
+            .current
+            .inspect_recording(expected, &document, pass, recording::Assets::Bundle)?;
         let rebase = assets::Rebase::from_baseline(&projection, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::snapshot(Snapshot {

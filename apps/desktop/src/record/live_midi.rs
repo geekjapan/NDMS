@@ -20,6 +20,7 @@ pub(crate) struct MidiTake {
     pub(crate) now: f64,
     pub(crate) end: f64,
     notes: Vec<LiveNote>,
+    target_clip: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -28,6 +29,170 @@ struct LiveNote {
     start: f64,
     end: f64,
     colour_progress: f32,
+    replay: Option<ReplayNote>,
+}
+
+fn colour_progress(age: i128, rate: u32) -> f32 {
+    let progress = (age as f64 / (0.15 * f64::from(rate))).clamp(0.0, 1.0);
+    (1.0 - (1.0 - progress).powi(2)) as f32
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ReplayNote {
+    track: usize,
+    pitch: u8,
+    channel: u8,
+    velocity: f32,
+    start: f64,
+    end: f64,
+}
+
+#[derive(Default)]
+pub(super) struct LoopPreview {
+    notes: Vec<ReplayNote>,
+    pending: Option<std::sync::mpsc::Receiver<Result<ndms_engine::MidiPreview, String>>>,
+}
+
+impl crate::Desktop {
+    pub(super) fn update_loop_preview(&mut self, ctx: &egui::Context) {
+        let active = self.workspace.as_ref().filter(|workspace| {
+            matches!(&self.recording.phase, Phase::Capturing(capture)
+                if self.recording.active_slot.is_none()
+                    && capture.loop_preview_active(workspace.session.stamp()))
+        });
+        if active.is_none() && self.recording.loop_preview.notes.is_empty() {
+            return;
+        }
+        let Some(control) = self.playback.recording_preview_control() else {
+            self.recording.loop_preview = LoopPreview::default();
+            return;
+        };
+        let Some(workspace) = active.filter(|workspace| {
+            let stamp = workspace.session.stamp();
+            let graph = control.snapshot().stamp;
+            graph.generation == stamp.generation && graph.revision == stamp.revision
+        }) else {
+            if !self.recording.loop_preview.notes.is_empty() {
+                control.cancel_midi_preview();
+                self.recording.loop_preview = LoopPreview::default();
+            }
+            return;
+        };
+        let session = &workspace.session;
+        let takes = self.recording.midi_takes(session);
+        if takes.is_empty() {
+            return;
+        }
+        let notes = takes
+            .iter()
+            .flat_map(|take| take.notes.iter().filter_map(|note| note.replay))
+            .collect();
+        if let Err(error) = self
+            .recording
+            .loop_preview
+            .update(ctx, control, session, notes)
+        {
+            self.recording.message = Some(format!("Could not preview recorded MIDI. {error}"));
+        }
+    }
+}
+
+impl LoopPreview {
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        control: &mut ndms_realtime::Control,
+        session: &ProjectSession,
+        notes: Vec<ReplayNote>,
+    ) -> Result<(), String> {
+        let snapshot = control.snapshot();
+        if notes.is_empty() && !self.notes.is_empty() {
+            // A new Replace pass can silence the preceding pass before the first key-up.
+            control.cancel_midi_preview();
+            *self = Self::default();
+            return Ok(());
+        }
+        if let Some(pending) = &self.pending {
+            let result = match pending.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("Preview worker stopped.".into())
+                }
+            };
+            self.pending = None;
+            if notes.starts_with(&self.notes) {
+                match control.preview_midi(snapshot.stamp, result?) {
+                    Ok(()) => {}
+                    Err(ndms_realtime::PublishError::Full) => {
+                        control.cancel_midi_preview();
+                        self.notes.clear();
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        }
+        if !self.notes.is_empty() && control.midi_preview_rejected() {
+            control.cancel_midi_preview();
+            return Err("The current playback graph cannot preview this take.".into());
+        }
+        if self.notes == notes {
+            return Ok(());
+        }
+        self.notes = notes;
+        let document = session.document().clone();
+        let tempo = session.playback_tempo().map_err(|e| e.to_string())?;
+        let notes = self.notes.clone();
+        let rate = snapshot.sample_rate;
+        let (send, receive) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("recording-preview".into())
+            .spawn(move || {
+                let result = Self::prepare(&document, &notes, rate, &tempo);
+                if send.send(result).is_ok() {
+                    ctx.request_repaint();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.pending = Some(receive);
+        Ok(())
+    }
+
+    // The temporary clips are used only to build the playback schedule. They never
+    // enter edit history, the MIDI input queue or the recovery journal.
+    fn prepare(
+        document: &ndms_project::ProjectDocument,
+        notes: &[ReplayNote],
+        rate: f64,
+        tempo: &TempoMap,
+    ) -> Result<ndms_engine::MidiPreview, String> {
+        use serde_json::json;
+        let mut manifest = document.manifest().clone();
+        for lane in notes.chunk_by(|a, b| a.track == b.track) {
+            let clips = &mut manifest["tracks"][lane[0].track]["midiClips"];
+            if clips.is_null() {
+                *clips = json!([]);
+            }
+            let clips = clips.as_array_mut().ok_or("Missing MIDI clip list.")?;
+            let end = lane.iter().map(|n| n.end).fold(0.0, f64::max);
+            let notes: Vec<_> = lane
+                .iter()
+                .map(|note| {
+                    json!({
+                        "pitch": note.pitch, "start": note.start, "length": note.end - note.start,
+                        "velocity": note.velocity, "channel": note.channel + 1,
+                    })
+                })
+                .collect();
+            clips.push(json!({"startBeat":0, "lengthBeats":end, "active":true, "notes":notes}));
+        }
+        let candidate = document
+            .with_session_manifest(manifest)
+            .map_err(|e| e.to_string())?;
+        ndms_engine::MidiPreview::prepare_at_tempo(&candidate, rate, tempo)
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl RecordingState {
@@ -59,7 +224,7 @@ impl RecordingState {
                         .max(i128::from(plan.start_frame));
                     (tempo.beat_at_sample(frame as f64, plan.rate) - plan.start_beat).max(0.0)
                 };
-                let notes = MidiTake::notes(&preview, now.into(), plan.rate, relative, None);
+                let notes = MidiTake::notes(&preview, now.into(), plan.rate, relative);
                 let position = relative(now.into());
                 let length = plan
                     .clip_length(&tempo, elapsed)
@@ -72,6 +237,7 @@ impl RecordingState {
                     now: position,
                     end: length,
                     notes,
+                    target_clip: None,
                 })
             })
             .collect()
@@ -85,49 +251,95 @@ impl MidiTake {
     }
 
     pub(super) fn arrangement(
-        track: TrackId,
+        session: &ProjectSession,
         preview: &TakePreview,
         span: RecordingSpan,
         now: i128,
         rate: u32,
         tempo: &TempoMap,
-    ) -> Self {
+        replace: Option<u64>,
+    ) -> Option<Self> {
+        let track = session.track_id(preview.track())?;
         let begin = span.punch_in.unwrap_or(span.start);
-        let (pass, origin) = span.loop_frames.map_or((begin, begin), |step| {
-            let first = span
-                .project_loop
-                .map_or(step, |region| region.start_frame + step - begin);
-            let first_end = i128::from(begin) + i128::from(first);
-            if now < first_end {
-                (begin, begin)
-            } else {
-                let pass = now - (now - first_end) % i128::from(step);
-                (
-                    pass as u64,
-                    span.project_loop.map_or(begin, |region| region.start_frame),
-                )
+        let beat = |frame: i128| tempo.beat_at_sample(frame as f64, rate);
+        let row = &session.document().manifest()["tracks"][preview.track()];
+        let target_clip = ndms_recording::midi_recording_target(
+            crate::song::array(&row["midiClips"]),
+            beat(begin.into()),
+        )
+        .map(|i| i + crate::song::array(&row["audioClips"]).len());
+        let position = span.take_frame(now.max(0) as u64, false);
+        let cursor = position
+            .as_ref()
+            .map_or_else(|| beat(now), |p| beat(p.frame.into()));
+        let mut start = beat(position.as_ref().map_or(begin, |p| p.start).into());
+        let mut end = cursor;
+        let mut notes = Vec::new();
+        for note in preview.notes() {
+            let head = note.start_sample();
+            // The journal gives a same-sample tap one frame of audible duration.
+            let release = note.end_sample().map(|end| end.max(head + 1));
+            let stop = release.unwrap_or(now).min(now);
+            let mut sample = replace.map_or(head, |cut| head.max(cut.into()));
+            if sample > stop || sample > head && sample == stop {
+                continue;
             }
-        });
-        let beat = |sample: i128| {
-            tempo.beat_at_sample(
-                (sample - i128::from(pass) + i128::from(origin)) as f64,
-                rate,
-            )
-        };
-        let notes = Self::notes(preview, now, rate, beat, (pass != begin).then_some(pass));
-        let start = notes
-            .iter()
-            .map(|note| note.start)
-            .fold(beat(pass.into()), f64::min);
-        let now = beat(now);
-        Self {
+            // A held key closes at the loop end and continues at the next loop start.
+            loop {
+                let frame = sample.max(begin.into()) as u64;
+                let Some(part) = span.take_frame(frame, false) else {
+                    break;
+                };
+                let boundary = i128::from(frame) + i128::from(part.remaining);
+                let until = stop.min(boundary);
+                let shift = i128::from(part.frame) - i128::from(frame);
+                let left = beat(sample + shift);
+                let right = beat(until + shift);
+                if until == boundary
+                    && release != Some(until)
+                    && right - left < ndms_recording::MIN_LOOP_HEAD_BEATS
+                {
+                    if until == stop {
+                        break;
+                    }
+                    sample = until;
+                    continue;
+                }
+                start = start.min(left);
+                end = end.max(right);
+                let complete = until == boundary || release == Some(until);
+                let replay = (span.loop_frames.is_some() && complete && right > left).then_some(
+                    ReplayNote {
+                        track: preview.track(),
+                        pitch: note.pitch,
+                        channel: note.channel,
+                        velocity: f32::from(ndms_midi::velocity_byte(note.velocity).max(1)) / 127.,
+                        start: left,
+                        end: right,
+                    },
+                );
+                notes.push(LiveNote {
+                    pitch: note.pitch,
+                    start: left,
+                    end: right,
+                    colour_progress: colour_progress(now - head, rate),
+                    replay,
+                });
+                if until == stop {
+                    break;
+                }
+                sample = until;
+            }
+        }
+        Some(Self {
             track,
             scene: None,
             start,
-            now,
-            end: now,
+            now: cursor,
+            end,
             notes,
-        }
+            target_clip,
+        })
     }
 
     fn notes(
@@ -135,7 +347,6 @@ impl MidiTake {
         now: i128,
         rate: u32,
         beat: impl Fn(i128) -> f64,
-        pass: Option<u64>,
     ) -> Vec<LiveNote> {
         preview
             .notes()
@@ -146,16 +357,12 @@ impl MidiTake {
                     return None;
                 }
                 let end = note.end_sample().unwrap_or(now).min(now);
-                let visible_start = pass.map_or(start, |pass| start.max(pass.into()));
-                if end < visible_start || visible_start > start && end == visible_start {
-                    return None;
-                }
-                let progress = ((now - start) as f64 / (0.15 * f64::from(rate))).clamp(0.0, 1.0);
                 Some(LiveNote {
                     pitch: note.pitch,
-                    start: beat(visible_start),
+                    start: beat(start),
                     end: beat(end),
-                    colour_progress: (1.0 - (1.0 - progress).powi(2)) as f32,
+                    colour_progress: colour_progress(now - start, rate),
+                    replay: None,
                 })
             })
             .collect()
@@ -170,7 +377,9 @@ impl MidiTake {
             (Some(SessionSelection::Slot { track, scene }), Some(target)) => {
                 track == take.track && scene == target
             }
-            (None, None) => arrangement.is_some_and(|s| s.track == take.track && s.clip.is_none()),
+            (None, None) => arrangement.is_some_and(|s| {
+                s.track == take.track && (s.clip.is_none() || s.clip == take.target_clip)
+            }),
             _ => false,
         })
     }
@@ -269,6 +478,20 @@ impl MidiTake {
                 area.y_range(),
                 Stroke::new(1.0, theme::color(SUBTLE)),
             );
+        }
+        if let Some(clip) = self.target_clip.and_then(|i| track.clips.get(i))
+            && let crate::song::ClipContent::Midi(notes) = &clip.content
+        {
+            for note in notes {
+                grid.rect_filled(
+                    Rect::from_min_max(
+                        pos2(x(clip.start + note.start), y(note.pitch as u8)),
+                        pos2(x(clip.start + note.end), y(note.pitch as u8) + row - 2.0),
+                    ),
+                    1.0,
+                    theme::color(theme::MUTED),
+                );
+            }
         }
         self.paint_notes(&grid, theme::track_color(track.color), x, y, row - 2.0);
         grid.vline(
@@ -386,6 +609,191 @@ pub(super) mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn f0700_taps_and_short_loop_heads_have_the_same_duration_live_and_after_stop() {
+        use crate::record::{Capture, arrangement_tests::stop_take};
+        let ctx = egui::Context::default();
+        let mut app = setup(&ctx);
+        let tmp = tempfile::tempdir().unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let generation = session.stamp().generation;
+        let (mut capture, mut input) = Capture::synthetic_midi_preview(
+            tmp.path(),
+            session,
+            RecordingSpan {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: Some(24_000),
+                project_loop: Some(ndms_recording::ProjectLoop {
+                    start_frame: 0,
+                    audio_first_frame: 0,
+                }),
+            },
+            &[0],
+            true,
+        );
+        for (frame, released) in [
+            (6_000, false),
+            (6_000, true),
+            (23_900, false),
+            (30_000, true),
+        ] {
+            assert_eq!(input.push(generation, frame, &[event(0, released)]), 1);
+        }
+        capture.preview_test_clock(42_000);
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+        let takes = await_take(&app, |takes| {
+            takes
+                .first()
+                .and_then(|t| t.notes.last())
+                .is_some_and(|n| n.start == 0. && n.end == 0.25)
+        });
+        let replay: Vec<_> = takes[0]
+            .notes
+            .iter()
+            .filter_map(|n| n.replay)
+            .map(|n| (n.start, n.end))
+            .collect();
+        stop_take(&mut app, &ctx);
+        let doc = app.workspace.as_ref().unwrap().session.document();
+        let notes = doc.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(takes[0].notes.len(), notes.len());
+        let saved: Vec<_> = notes
+            .iter()
+            .map(|n| {
+                let start = n["start"].as_f64().unwrap();
+                (start, start + n["length"].as_f64().unwrap())
+            })
+            .collect();
+        assert_eq!(replay, saved);
+    }
+
+    #[test]
+    fn f0700_replace_waits_for_a_fresh_key_and_the_roll_matches_the_landed_take() {
+        use crate::Action;
+        use crate::record::{Capture, RecordingAction, arrangement_tests::stop_take};
+        let ctx = egui::Context::default();
+        theme::install_offscreen(&ctx, false);
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":1},
+                "tracks":[{"type":1,"armed":true,"midiClips":[
+                    {"startBeat":0,"lengthBeats":1,"active":true,
+                     "notes":[{"pitch":60,"start":0.5,"length":0.25,"velocity":0.5}]},
+                    {"startBeat":2,"lengthBeats":1,"active":true,"notes":[]}
+                ]}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        let (mut capture, mut input) = Capture::synthetic_midi_preview(
+            tmp.path(),
+            session,
+            RecordingSpan {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: Some(24_000),
+                project_loop: Some(ndms_recording::ProjectLoop {
+                    start_frame: 0,
+                    audio_first_frame: 0,
+                }),
+            },
+            &[0],
+            true,
+        );
+        assert_eq!(input.push(stamp.generation, 18_000, &[event(0, false)]), 1);
+        capture.preview_test_clock(21_000);
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+        app.dispatch(
+            Action::Recording(RecordingAction::SetLoopMode { replace: true }),
+            &ctx,
+        );
+        assert_eq!(input.push(stamp.generation, 30_000, &[event(0, true)]), 1);
+        let Phase::Capturing(capture) = &mut app.recording.phase else {
+            panic!()
+        };
+        capture.preview_test_clock(42_000);
+        let takes = await_take(&app, |takes| {
+            takes
+                .first()
+                .is_some_and(|t| t.notes.len() == 2 && t.notes[1].end == 0.25)
+        });
+        let selected = |clip| {
+            Some(Selection {
+                track,
+                clip: Some(clip),
+            })
+        };
+        let take = MidiTake::editor_target(&takes, None, selected(0)).unwrap();
+        assert!(MidiTake::editor_target(&takes, None, selected(1)).is_none());
+        assert_eq!((take.start, take.now, take.end), (0., 0.75, 1.));
+        assert_eq!((take.notes[0].start, take.notes[0].end), (0.75, 1.));
+        assert_eq!(take.notes[1].start, 0.);
+        let workspace = app.workspace.as_ref().unwrap();
+        let row = workspace.song.track(track).unwrap();
+        let paint = |color| frame(&ctx, color, |ui| take.piano_roll(ui, row));
+        assert_eq!(paint(theme::track_color(row.color)).len(), 2);
+        assert_eq!(paint(theme::color(theme::MUTED)).len(), 1);
+        assert_eq!(workspace.session.stamp(), stamp);
+        assert_eq!(input.push(stamp.generation, 54_000, &[event(0, false)]), 1);
+        assert_eq!(input.push(stamp.generation, 60_000, &[event(0, true)]), 1);
+        let Phase::Capturing(capture) = &mut app.recording.phase else {
+            panic!()
+        };
+        capture.preview_test_clock(66_000);
+        let takes = await_take(&app, |takes| {
+            takes
+                .first()
+                .is_some_and(|t| t.notes.len() == 1 && t.notes[0].end == 0.5)
+        });
+        assert_eq!(takes[0].notes[0].start, 0.25);
+        stop_take(&mut app, &ctx);
+        let after = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone();
+        let notes = &after["tracks"][0]["midiClips"][0]["notes"];
+        assert_eq!(notes.as_array().unwrap().len(), 2);
+        assert_eq!(notes[0], before["tracks"][0]["midiClips"][0]["notes"][0]);
+        assert_eq!(notes[1]["pitch"], 61);
+        assert_eq!(notes[1]["start"], 0.25);
+        assert_eq!(notes[1]["length"], 0.25);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &after
+        );
     }
 
     #[test]

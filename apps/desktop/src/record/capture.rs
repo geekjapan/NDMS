@@ -399,6 +399,29 @@ pub(super) struct CaptureReport {
     pub(super) rolling_cancelled: bool,
 }
 
+impl CaptureReport {
+    // Incomplete takes are still available to review and save separately. In particular,
+    // silence inserted for lost frames must never punch out existing audio automatically.
+    fn can_apply(&self, take: &ndms_recording::Recording) -> bool {
+        let stats = take.stats();
+        self.problem.is_none()
+            && !self.count_in_cancelled
+            && !self.rolling_cancelled
+            && self.bus_dropped == 0
+            && self.device_lost == 0
+            && stats.dropped_audio_frames == 0
+            && stats.dropped_session_events == 0
+            && self.parameter_recovery_note.is_none()
+            && take.parameter_recovery_issue().is_none()
+            && !take.takes().is_empty()
+            && take
+                .takes()
+                .iter()
+                .flat_map(|pass| &pass.audio)
+                .all(|audio| audio.missing_frames == 0)
+    }
+}
+
 pub(super) struct Capture {
     origin: Origin,
     recorder: Recorder,
@@ -1641,6 +1664,14 @@ impl Capture {
         Some((self.recorder.take_preview()?, self.now))
     }
 
+    pub(super) fn loop_preview_active(&self, stamp: Stamp) -> bool {
+        self.origin.stamp == stamp
+            && self.span.loop_frames.is_some()
+            && !self.stopping()
+            && !self.count_in_waiting
+            && self.arrangement_beat().is_some()
+    }
+
     pub(super) fn arrangement_midi_previews(
         &self,
         session: &ProjectSession,
@@ -1670,13 +1701,11 @@ impl Capture {
         if self.awaiting_punch() {
             return Vec::new();
         }
+        let replace = self.recorder.preview_replace_start(&previews, self.now);
         previews
             .into_iter()
             .filter_map(|preview| {
-                let track = session.track_id(preview.track())?;
-                Some(MidiTake::arrangement(
-                    track, &preview, self.span, now, self.rate, tempo,
-                ))
+                MidiTake::arrangement(session, &preview, self.span, now, self.rate, tempo, replace)
             })
             .collect()
     }
@@ -2199,6 +2228,7 @@ impl Capture {
             session.sink.invalidate();
         }
         Finalize {
+            arrangement: self.arrangement_beat.is_some() || self.session.is_some(),
             origin: self.origin,
             recorder: self.recorder,
             end,
@@ -2208,6 +2238,7 @@ impl Capture {
 }
 
 pub(super) struct Finalize {
+    arrangement: bool,
     origin: Origin,
     recorder: Recorder,
     end: u64,
@@ -2229,9 +2260,16 @@ impl Finalize {
                 ));
             }
         }
+        let recording = self.recorder.finish(self.end);
+        let prepared = recording
+            .as_ref()
+            .ok()
+            .filter(|take| self.arrangement && self.report.can_apply(take))
+            .map(|take| self.origin.prepare_edit(take));
         Finished {
+            prepared,
             origin: self.origin,
-            recording: self.recorder.finish(self.end),
+            recording,
             report: self.report,
         }
     }
@@ -2520,6 +2558,7 @@ mod tests {
             app.finish_take_parameters(&mut capture, &ctx);
             let finished = capture.stop_streams().finish();
             let review = Box::new(Review {
+                applied: None,
                 origin: finished.origin,
                 recording: finished.recording.unwrap(),
                 report: finished.report,
@@ -2886,7 +2925,15 @@ mod tests {
         app.recording_action(RecordingAction::SelectTake(1), &ctx);
         app.recording_action(RecordingAction::DiscardLatest, &ctx);
         assert_eq!(saved_points(&app, "after-discard.nota"), earlier);
-        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"][0]["points"],
+            earlier
+        );
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(session.document().manifest()["tracks"][0]["automation"].is_null());
+        assert!(!session.can_undo());
     }
 
     #[test]
@@ -3001,13 +3048,38 @@ mod tests {
         assert_eq!(take.audio[0].missing_frames, 0);
         let audio = Audio::read(&take.audio[0].path).unwrap();
         let mut expected = vec![[0.0; 2]; audio.frames.len()];
-        let document = app.workspace.as_ref().unwrap().session.document();
-        let mut renderer = ndms_engine::Renderer::prepare(document, 48_000).unwrap();
+        let landed = &app.workspace.as_ref().unwrap().session;
+        assert!(landed.is_dirty());
+        assert_eq!(
+            landed.document().manifest()["tracks"][1]["audioClips"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut renderer = ndms_engine::Renderer::prepare(&review.origin.document, 48_000).unwrap();
         renderer.seek(start);
         renderer.process(&mut expected);
         assert!(expected.iter().any(|frame| *frame != [0.0; 2]));
         assert_eq!(audio.frames, expected);
-        let (_, after) = app.playback.input_clock().unwrap();
+        // Wait for the output to acknowledge the newly recorded revision.
+        let after = loop {
+            let workspace = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                &ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                16.,
+                Default::default(),
+                |_| {},
+            );
+            if let Some((_, frame)) = app.playback.input_clock() {
+                break frame;
+            }
+            assert!(Instant::now() < until, "{:?}", app.playback.error);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(app.playback.playing);
         assert!(after >= take.start_frame + take.frame_count);
         let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
             unreachable!();
@@ -3466,6 +3538,10 @@ mod tests {
         let finished = capture.stop_streams().finish();
         assert!(finished.report.problem.is_none());
         assert_eq!(finished.report.bus_dropped, 128);
+        assert!(
+            finished.prepared.is_none(),
+            "a dropout must be reviewed before replacing audio"
+        );
         let recording = finished.recording.unwrap();
         let [take] = recording.takes() else {
             panic!("expected one take");
@@ -3673,6 +3749,17 @@ mod tests {
             panic!("expected mixed take: {:?}", app.recording.message);
         };
         assert_eq!(review.report.problem.is_some(), lose_output);
+        let landed = &app.workspace.as_ref().unwrap().session;
+        if lose_output {
+            assert_eq!(
+                landed.document().manifest(),
+                review.origin.document.manifest()
+            );
+            assert_eq!(landed.stamp(), review.origin.stamp);
+        } else {
+            assert!(landed.is_dirty());
+            assert!(landed.document().manifest()["tracks"][1]["audioClips"].is_array());
+        }
         let [take] = review.recording.takes() else {
             panic!("expected one mixed take");
         };
@@ -4750,10 +4837,20 @@ mod tests {
             );
             let mut recovered = ndms_recording::recover(review.recording.directory()).unwrap();
             assert_eq!(recovered.takes().len(), if wrap { 2 } else { 1 });
-            let session = &app.workspace.as_ref().unwrap().session;
+            let session = ProjectSession::new(review.origin.document.clone());
+            let landed = &app.workspace.as_ref().unwrap().session;
+            assert!(landed.is_dirty(), "{:?}", app.recording.message);
+            assert_eq!(
+                landed.document().manifest(),
+                recovered
+                    .prepare_for_adoption(&session, session.stamp())
+                    .unwrap()
+                    .0
+                    .manifest()
+            );
             let check_clip = |recording: &Recording, pitch, earlier_start: Option<f64>| {
                 let (placed, _) = recording
-                    .prepare_for_adoption(session, session.stamp())
+                    .prepare_for_adoption(&session, session.stamp())
                     .unwrap();
                 let clips = crate::song::array(&placed.manifest()["tracks"][0]["midiClips"]);
                 let latest = usize::from(earlier_start.is_some_and(|start| start < 1.0 - 1e-6));
@@ -5018,10 +5115,13 @@ mod tests {
                 review.report.problem
             );
             let recovered = ndms_recording::recover(review.recording.directory()).unwrap();
-            let session = &app.workspace.as_ref().unwrap().session;
+            let session = ProjectSession::new(review.origin.document.clone());
             let (project, _) = recovered
-                .prepare_for_adoption(session, session.stamp())
+                .prepare_for_adoption(&session, session.stamp())
                 .unwrap();
+            let landed = &app.workspace.as_ref().unwrap().session;
+            assert!(landed.is_dirty(), "{:?}", app.recording.message);
+            assert_eq!(landed.document().manifest(), project.manifest());
             let tracks = &project.manifest()["tracks"];
             assert_eq!(tracks[0]["audioClips"].as_array().unwrap().len(), 1);
             let has_note = |pitch| {

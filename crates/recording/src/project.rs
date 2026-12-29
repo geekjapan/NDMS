@@ -18,6 +18,18 @@ use serde_json::{Value, json};
 use crate::spool::{Event, Recording, Take};
 use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap};
 
+/// The editable clip under the punch cursor, shared by the live roll and final placement.
+pub fn midi_recording_target(clips: &[Value], cue: f64) -> Option<usize> {
+    clips.iter().position(|clip| {
+        let start = clip["startBeat"].as_f64().unwrap_or(0.0);
+        let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
+        (start..end).contains(&cue)
+            && clip["active"].as_bool().unwrap_or(true)
+            && clip["loop"].is_null()
+            && clip["clipSourceId"].is_null()
+    })
+}
+
 impl Recording {
     fn take_tempo(&self, document: &ProjectDocument) -> Result<TempoMap, RecordingError> {
         Ok(match self.manual_bpm {
@@ -242,10 +254,31 @@ impl Recording {
             &timeline,
             &mut pass,
         )?;
-        if self.config.session_slots {
+        if self.config.session_slots || !self.config.audio.is_empty() {
             // Retained audio follows the final render clock. Only Undo uses the opening clock.
             let base = document.with_session_manifest(manifest.clone())?;
-            self.place_session(&mut pass, selected, &timeline, &base, &input)?;
+            let mut media =
+                ndms_session::SessionMedia::new(&base, TempoMap::from_manifest(base.manifest())?);
+            if self.manual_bpm.is_some() {
+                media.set_playback_clock(timeline.session_tempo.as_ref().unwrap_or(&timeline.map));
+            }
+            if self.config.session_slots {
+                self.place_session(&mut pass, selected, &timeline, &base, &input, &mut media)?;
+            }
+            if !self.config.audio.is_empty() {
+                let (start, frames) = match (self.config.project_loop, self.config.loop_frames) {
+                    (Some(region), Some(length))
+                        if self.takes.len() > 1 && self.explicit_take.is_none() =>
+                    {
+                        (region.start_frame, length)
+                    }
+                    _ => (selected.start_frame, selected.frame_count),
+                };
+                let span = timeline.beat(start)..timeline.beat(start + frames);
+                for route in &self.config.audio {
+                    pass.punch_audio(&mut media, route.track, span.clone())?;
+                }
+            }
         }
         pass.apply_to(&mut manifest)?;
         self.place_audio(array(&mut manifest["tracks"])?, selected, &timeline)?;
@@ -609,14 +642,7 @@ impl Recording {
                 .map(|take| timeline.beat(take.start_frame + take.frame_count))
                 .fold(song_start, f64::max);
             let clips = array(&mut track["midiClips"])?;
-            let existing = clips.iter().position(|clip| {
-                let start = clip["startBeat"].as_f64().unwrap_or(0.0);
-                let end = start + clip["lengthBeats"].as_f64().unwrap_or(0.0);
-                (start..end).contains(&cue)
-                    && clip["active"].as_bool().unwrap_or(true)
-                    && clip["loop"].is_null()
-                    && clip["clipSourceId"].is_null()
-            });
+            let existing = midi_recording_target(clips, cue);
             let clip = if let Some(index) = existing {
                 &mut clips[index]
             } else {
@@ -654,6 +680,7 @@ impl Recording {
         timeline: &Timeline,
         document: &ProjectDocument,
         input: &BTreeMap<usize, Vec<MidiPlacement>>,
+        media: &mut ndms_session::SessionMedia<'_>,
     ) -> Result<(), RecordingError> {
         let end = take.capture_start + take.frame_count;
         let mut active = BTreeMap::new();
@@ -695,13 +722,6 @@ impl Recording {
         } else {
             take.capture_start
         };
-        let mut media = ndms_session::SessionMedia::new(
-            document,
-            TempoMap::from_manifest(document.manifest())?,
-        );
-        if self.manual_bpm.is_some() {
-            media.set_playback_clock(timeline.session_tempo.as_ref().unwrap_or(&timeline.map));
-        }
         for (track_index, scene, launch, stop, capture) in intervals {
             let start = launch.max(capture_start);
             if start >= stop {
@@ -801,7 +821,7 @@ impl Recording {
                     media.slice_session_audio(&clip, placements)?
                 };
                 pass.overwrite(
-                    &mut media,
+                    media,
                     track_index,
                     scene,
                     span.start_beat..span.end_beat,
@@ -1298,7 +1318,7 @@ fn fold_midi(
             held.insert(key, carry);
         }
         let end = i128::from(take.frame_count);
-        if !next_pass || beat(end) - beat(note.start) >= 1.0 / 64.0 {
+        if !next_pass || beat(end) - beat(note.start) >= crate::MIN_LOOP_HEAD_BEATS {
             finish(&mut placement.notes, key, note, end, 0);
         }
     }
