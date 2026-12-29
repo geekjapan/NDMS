@@ -134,3 +134,136 @@ fn sequencer_controls_affect_armed_steps_and_glue_bypass_clears_reduction() {
         assert_eq!(render::<128>(&mut hot, None), render::<128>(&mut dry, None));
     });
 }
+
+fn mapped_kit(maps: &[[u32; 7]]) -> Vec<u8> {
+    let mut state = STATE[..STATE.windows(4).position(|t| t == b"RFX1").unwrap()].to_vec();
+    state.extend(b"RFX1");
+    state.push(2);
+    // An unknown bypassed device retains slot zero. Utility is in slot one.
+    state.extend(u32::MAX.to_le_bytes());
+    state.extend([1, 0, 0, 0, 0]);
+    state.extend(4_u32.to_le_bytes());
+    state.extend([0, 1, 0, 0, 0]);
+    state.extend(0_f32.to_le_bytes());
+    state.extend([0; 7 + 4]);
+    state.extend(b"RMC1");
+    state.extend((maps.len() as u32).to_le_bytes());
+    state.extend(maps.iter().flatten().flat_map(|x| x.to_le_bytes()));
+    state.extend([0; 32]);
+    state
+}
+
+#[test]
+fn every_macro_applies_all_four_curves_and_reasserts_its_targets() {
+    let maps = std::array::from_fn::<_, 8, _>(|i| {
+        [
+            i as u32,
+            i as u32,
+            u32::MAX,
+            (i * 7 + 5) as u32,
+            1_f32.to_bits(),
+            0,
+            (i % 4) as u32,
+        ]
+    });
+    let kit = mapped_kit(&maps);
+    for (i, pitch) in PADS.into_iter().enumerate() {
+        let mut active = new(Some(&kit), Value::Null, 48000).unwrap();
+        let mut direct = new(Some(&kit), Value::Null, 48000).unwrap();
+        let mut dry = new(Some(&kit), Value::Null, 48000).unwrap();
+        let level = 1. - [0.25, 0.0625, 0.5, 0.15625][i % 4];
+        assert_no_heap(|| {
+            for device in [&mut active, &mut direct, &mut dry] {
+                render::<73>(device, Some(pitch));
+            }
+            active.set_automated_parameter(85 + i, 0.25);
+            direct.set_automated_parameter(i * 7 + 5, level);
+            let pcm = render::<256>(&mut active, None);
+            assert_ne!(pcm, render::<256>(&mut dry, None));
+            assert_eq!(pcm, render::<256>(&mut direct, None));
+            active.set_automated_parameter(i * 7 + 5, 0.);
+            active.set_automated_parameter(85 + i, 0.25);
+            assert_eq!(
+                render::<128>(&mut active, None),
+                render::<128>(&mut direct, None)
+            );
+        });
+        assert_eq!(
+            named_automation_parameter(12, 85 + i).unwrap(),
+            format!("macro{}", i + 1)
+        );
+        let saved = with_parameter_value(12, Some(&kit), 85 + i, 0.25).unwrap();
+        assert_eq!(
+            ndms_instruments::parameter_values(12, Some(&saved)).unwrap()[i * 7 + 5],
+            level
+        );
+    }
+}
+
+#[test]
+fn macro_effects_use_native_units_and_preserve_positions_and_unknown_state() {
+    let mut kit = mapped_kit(&[
+        [0, 0, 1, 0, 0, 12_f32.to_bits(), 0],
+        [0, 0, 1, 0, 0, (-12_f32).to_bits(), 0],
+        [0, 0, 1, 15, 0, 1_f32.to_bits(), 0], // Utility latency configuration
+        [0, 0, u32::MAX, 93, 0, 1_f32.to_bits(), 0], // cannot target a bank
+        [0, 0, u32::MAX, 85, 0, 1_f32.to_bits(), 0],
+        [0, 0, u32::MAX, 5, 0, f32::INFINITY.to_bits(), 0],
+        [0, 0, 99, 0, 0, 1_f32.to_bits(), 0],
+    ]);
+    kit.extend(b"RDS1\x03\0\0\0abc\0\0\0\0");
+    let mut active = new(Some(&kit), Value::Null, 48000).unwrap();
+    let mut dry = new(Some(&kit), Value::Null, 48000).unwrap();
+    let mut a = [[0.; 2]; 1024];
+    let mut b = a;
+    assert_no_heap(|| {
+        for drum in [&mut active, &mut dry] {
+            render::<128>(drum, Some(36));
+        }
+        active.set_automated_parameter(85, 0.5);
+        a = render(&mut active, None);
+        b = render(&mut dry, None);
+    });
+    assert!(b.iter().flatten().any(|v| v.abs() > 0.01));
+    // Utility smooths gain changes with a 5 ms time constant.
+    let target = 10_f32.powf(-6. / 20.);
+    for (frame, (wet, dry)) in a.iter().zip(b).enumerate() {
+        let gain = target + (1. - target) * (-((frame + 1) as f32) / 240.).exp();
+        for channel in 0..2 {
+            assert!((wet[channel] - dry[channel] * gain).abs() < 1e-5, "{frame}");
+        }
+    }
+    let saved = with_parameter_value(12, Some(&kit), 85, 0.5).unwrap();
+    let offset = kit.windows(4).position(|w| w == b"RFX1").unwrap() + 5 + 9 + 9;
+    kit[offset..offset + 4].copy_from_slice(&(-6_f32).to_le_bytes());
+    kit[344..348].copy_from_slice(&0.5_f32.to_le_bytes());
+    assert_eq!(saved, kit);
+    let mut restored = new(Some(&saved), Value::Null, 48000).unwrap();
+    active.reset();
+    assert_eq!(
+        render::<512>(&mut active, Some(36)),
+        render::<512>(&mut restored, Some(36))
+    );
+}
+
+#[test]
+fn macro_write_extends_short_native_records_without_dropping_trailing_state() {
+    let mut kit = mapped_kit(&[
+        [7, 0, 1, 1, 0, 1_f32.to_bits(), 0],
+        [7, 0, u32::MAX, 5, 0, 1_f32.to_bits(), 0],
+    ]);
+    kit[3] = b'2';
+    kit.drain(4 + 85 * 4..4 + 95 * 4);
+    let tag = kit.windows(4).position(|t| t == b"RMC1").unwrap();
+    let updated = with_parameter_value(12, Some(&kit), 92, 0.75).unwrap();
+    assert!(updated.ends_with(&kit[tag..]));
+    let params = ndms_instruments::parameter_values(12, Some(&updated)).unwrap();
+    assert_eq!((params[5], params[92]), (0.75, 0.75));
+    let at = updated.windows(4).position(|w| w == b"RFX1").unwrap() + 5 + 9 + 5;
+    assert_eq!(&updated[at..at + 4], &2_u32.to_le_bytes());
+    assert_eq!(&updated[at + 8..at + 12], &0.75_f32.to_le_bytes());
+    assert_eq!(
+        with_parameter_value(12, Some(&updated), 92, 0.75).unwrap(),
+        updated
+    );
+}

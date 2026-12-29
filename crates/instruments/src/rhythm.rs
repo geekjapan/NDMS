@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, RhythmMachine and RhythmVoiceDsp.
 
+mod macros;
+
 use std::f64::consts::TAU;
+
+use macros::{Macros, Target};
 
 use ndms_effects::{Effect, EffectObserver, Frame, ProcessContext};
 use ndms_media::Audio;
@@ -31,10 +35,6 @@ const BANK: usize = MACRO + 8;
 const BANK_SWITCH: usize = BANK + 1;
 const COUNT: usize = BANK_SWITCH + 1;
 const STATE_CHECK_RATE: f64 = 48_000.0;
-
-pub(crate) fn supports_live_parameter(index: usize) -> bool {
-    index < MACRO || matches!(index, BANK | BANK_SWITCH)
-}
 
 const fn param(id: &'static str, default: f32, units: &'static str) -> Parameter {
     Parameter { id, default, units }
@@ -108,6 +108,7 @@ pub(crate) fn with_parameter_value(
     }
     let state = State::read(data, STATE_CHECK_RATE)?;
     let mut output = data.map_or_else(|| state.initial_bytes(), <[u8]>::to_vec);
+    let old_len = output.len();
     if index >= state.stored_parameters {
         let end = 4 + state.stored_parameters * 4;
         output[..4].copy_from_slice(b"RTH4");
@@ -120,7 +121,10 @@ pub(crate) fn with_parameter_value(
     }
     let offset = 4 + index * 4;
     output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    if index == BANK {
+    if (MACRO..BANK).contains(&index) {
+        let growth = output.len() - old_len;
+        state.write_macro(&mut output, index - MACRO, value, growth)?;
+    } else if index == BANK {
         output[4 + COUNT * 4] = (value * 3.0).round() as u8;
     }
     Ok(output)
@@ -141,6 +145,7 @@ struct State {
     pattern: Pattern,
     samples: [bool; PADS],
     effects: [Vec<VoiceInsert>; PADS],
+    macros: Macros,
 }
 
 impl State {
@@ -151,6 +156,7 @@ impl State {
             pattern: [[[Step::default(); STEPS]; PADS]; BANKS],
             samples: [false; PADS],
             effects: std::array::from_fn(|_| Vec::new()),
+            macros: Macros::default(),
         };
         let Some(data) = data else {
             for step in (0..16).step_by(4) {
@@ -222,8 +228,10 @@ impl State {
                     let kind = word(&mut bytes)?;
                     let bypassed = take::<1>(&mut bytes)?[0] != 0;
                     let count = word(&mut bytes)? as usize;
+                    let offset = data.len() - bytes.len();
                     let values = span(&mut bytes, count.saturating_mul(4))?;
                     chain.push(PadEffect {
+                        offset,
                         kind,
                         bypassed,
                         values,
@@ -233,15 +241,14 @@ impl State {
             }
             skip_text(&mut bytes, 64)?;
         }
+        let mut mappings = &[][..];
         if bytes.starts_with(b"RMC1") {
             word(&mut bytes)?;
             let count = word(&mut bytes)? as usize;
             if count > 4096 {
                 return Err(InstrumentError::Invalid("Rhythm macro map count"));
             }
-            bytes = bytes
-                .get(count * 28..)
-                .ok_or(InstrumentError::Invalid("Rhythm macro map state"))?;
+            mappings = span(&mut bytes, count * 28)?;
             for _ in 0..8 {
                 skip_text(&mut bytes, 32)?;
             }
@@ -264,8 +271,14 @@ impl State {
         for (chain, effects) in state.effects.iter_mut().zip(pad_effects) {
             for (slot, effect) in effects.into_iter().enumerate() {
                 let bypassed = effect.bypassed;
+                let kind = effect.kind;
+                let offset = effect.offset;
+                let opaque = !effect.state.is_empty();
                 match effect.prepare(sample_rate) {
                     Ok(effect) => chain.push(VoiceInsert {
+                        kind,
+                        offset,
+                        opaque,
                         slot,
                         bypassed,
                         effect,
@@ -275,6 +288,7 @@ impl State {
                 }
             }
         }
+        state.macros = macros::decode(mappings, &state.effects)?;
         Ok(state)
     }
 
@@ -291,6 +305,7 @@ impl State {
 }
 
 struct PadEffect<'a> {
+    offset: usize,
     kind: u32,
     bypassed: bool,
     values: &'a [u8],
@@ -298,6 +313,9 @@ struct PadEffect<'a> {
 }
 
 struct VoiceInsert {
+    kind: u32,
+    offset: usize,
+    opaque: bool,
     slot: usize,
     bypassed: bool,
     effect: Effect,
@@ -668,6 +686,7 @@ pub(crate) struct Rhythm {
     pads: [Pad; PADS],
     audition_quiet: Option<usize>,
     effects: [Vec<VoiceInsert>; PADS],
+    macros: Macros,
     effect_pads: [bool; PADS],
     part_buffers: [Option<[Vec<Frame>; 2]>; PADS],
     part_at: usize,
@@ -740,6 +759,7 @@ impl Rhythm {
             values,
             pattern,
             effects,
+            macros,
             ..
         } = State::read(state, sample_rate)?;
         let mut sources: [Option<Audio>; PADS] = std::array::from_fn(|_| None);
@@ -782,6 +802,7 @@ impl Rhythm {
                 .each_ref()
                 .map(|chain| chain.iter().any(|insert| !insert.bypassed)),
             effects,
+            macros,
             part_buffers: Default::default(),
             part_at: 0,
             frame: 0,
@@ -819,6 +840,17 @@ impl Rhythm {
         self.pads[index].trigger(velocity, &self.values[REGION + index * 3..]);
         if index == 4 {
             self.pads[5].voice.active = false;
+        }
+    }
+
+    fn set_control(&mut self, index: usize, value: f32) {
+        if index >= COUNT || self.values[index] == value {
+            return;
+        }
+        self.values[index] = value;
+        if index < SWING {
+            let pad = index / 7;
+            self.pads[pad].configure(pad, &self.values, self.rate);
         }
     }
 
@@ -952,13 +984,28 @@ impl VoiceEngine for Rhythm {
     }
 
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        if index >= COUNT || self.values[index] == value {
-            return;
-        }
-        self.values[index] = value;
-        if index < SWING {
-            let pad = index / 7;
-            self.pads[pad].configure(pad, &self.values, self.rate);
+        if (MACRO..BANK).contains(&index) {
+            // A direct lane may have overwritten a target since the last piece.
+            self.values[index] = value;
+            let slot = index - MACRO;
+            for i in 0..self.macros[slot].len() {
+                let mapping = self.macros[slot][i];
+                let value = mapping.value(value);
+                match mapping.target {
+                    Target::Parameter(index) => self.set_control(index, value),
+                    Target::Effect {
+                        pad,
+                        insert,
+                        parameter,
+                    } => {
+                        self.effects[pad][insert]
+                            .effect
+                            .set_parameter(parameter, value);
+                    }
+                }
+            }
+        } else {
+            self.set_control(index, value);
         }
     }
 

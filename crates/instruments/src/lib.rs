@@ -117,7 +117,6 @@ impl Default for LfoPlayback {
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
-        12 => rhythm::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
         _ => named_automation_parameter(kind, index).is_some(),
     }
@@ -133,10 +132,9 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0 | 16 | 17, _) if id != "view" => Some(id),
-        (1 | 2 | 5 | 8 | 9 | 11 | 13 | 14 | 15, _) => Some(id),
+        (1 | 2 | 5 | 8 | 9 | 11 | 12 | 13 | 14 | 15, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (12, _) if rhythm::supports_live_parameter(index) => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
