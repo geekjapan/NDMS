@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota Lens. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use rustfft::{FftPlanner, num_complex::Complex32};
+use num_complex::Complex32;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
 use std::time::Instant;
 
-use super::parameter_index;
+use super::{fft::RealFft, parameter_index};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 use crate::{dynamics::WindowLoudness, observation::WaveWriter};
 
@@ -168,7 +168,8 @@ struct Trace {
 }
 
 struct Spectrum {
-    planner: FftPlanner<f32>,
+    window: Option<Window>,
+    time: Vec<f32>,
     fft: Vec<Complex32>,
     average: Vec<f32>,
     power: Vec<f32>,
@@ -182,10 +183,49 @@ struct Spectrum {
     metrics: [f32; 4],
 }
 
+struct Window {
+    kind: usize,
+    fft: RealFft,
+    gains: Vec<f32>,
+    sum: f64,
+}
+
+impl Window {
+    fn new(kind: usize, size: usize) -> Self {
+        let mut sum = 0.0;
+        let gains = (0..size)
+            .map(|index| {
+                let phase = std::f64::consts::TAU * index as f64 / (size - 1) as f64;
+                let weight = match kind {
+                    1 => {
+                        0.35875 - 0.48829 * phase.cos() + 0.14128 * (2.0 * phase).cos()
+                            - 0.01168 * (3.0 * phase).cos()
+                    }
+                    2 => {
+                        0.21557895 - 0.41663158 * phase.cos() + 0.277263158 * (2.0 * phase).cos()
+                            - 0.083578947 * (3.0 * phase).cos()
+                            + 0.006947368 * (4.0 * phase).cos()
+                    }
+                    _ => 0.5 - 0.5 * phase.cos(),
+                };
+                sum += weight;
+                weight as f32
+            })
+            .collect();
+        Self {
+            kind,
+            fft: RealFft::new(size),
+            gains,
+            sum,
+        }
+    }
+}
+
 impl Default for Spectrum {
     fn default() -> Self {
         Self {
-            planner: FftPlanner::new(),
+            window: None,
+            time: Vec::new(),
             fft: Vec::new(),
             average: Vec::new(),
             power: Vec::new(),
@@ -228,8 +268,9 @@ impl Spectrum {
         self.last = Some((now, head));
         let size = [512, 2048, 4096, 16384][(parameter(4) * 3.0).round() as usize];
         let bins = size / 2;
-        if self.fft.len() != size {
-            self.fft.resize(size, Complex32::default());
+        if self.fft.len() != bins {
+            self.fft.resize(bins, Complex32::default());
+            self.time.resize(size, 0.0);
             self.average.clear();
             self.average.resize(bins, -200.0);
             self.power.resize(bins, 0.0);
@@ -238,35 +279,25 @@ impl Spectrum {
         let kind = (parameter(5) * 2.0).round() as usize;
         let mode = (parameter(2) * 2.0).round() as usize;
         let mid_side = parameter(3) >= 0.5;
-        let mut sum = 0.0;
+        if !matches!(&self.window, Some(window) if window.kind == kind && window.gains.len() == size)
+        {
+            self.window = Some(Window::new(kind, size));
+        }
+        let window = self.window.as_mut().unwrap();
         let mut energy = 0.0_f64;
         let mut crest = 0.0_f32;
-        for (index, output) in self.fft.iter_mut().enumerate() {
-            let phase = std::f64::consts::TAU * index as f64 / (size - 1) as f64;
-            let weight = match kind {
-                1 => {
-                    0.35875 - 0.48829 * phase.cos() + 0.14128 * (2.0 * phase).cos()
-                        - 0.01168 * (3.0 * phase).cos()
-                }
-                2 => {
-                    0.21557895 - 0.41663158 * phase.cos() + 0.277263158 * (2.0 * phase).cos()
-                        - 0.083578947 * (3.0 * phase).cos()
-                        + 0.006947368 * (4.0 * phase).cos()
-                }
-                _ => 0.5 - 0.5 * phase.cos(),
-            };
-            sum += weight;
+        for (index, (output, gain)) in self.time.iter_mut().zip(&window.gains).enumerate() {
             let at = RING - size + index;
             let value = select(source, 0, at, mid_side, mode);
             energy += f64::from(value).powi(2);
             crest = crest.max(value.abs());
-            *output = Complex32::new(value * weight as f32, 0.0);
+            *output = value * gain;
         }
         self.metrics[2] = lens_db((energy / size as f64).sqrt());
         self.metrics[3] = lens_db(f64::from(crest));
         let mut loudest = (-400.0_f64, 0.0_f64);
-        self.planner.plan_fft_forward(size).process(&mut self.fft);
-        let reference = (0.5 * sum).max(1e-12);
+        window.fft.forward(&self.time, &mut self.fft);
+        let reference = (0.5 * window.sum).max(1e-12);
         let alpha = 1.0 / (1.0 + f64::from(parameter(6)) * 15.0).round();
         for index in 1..bins {
             let db = (20.0
@@ -573,7 +604,7 @@ impl Readback {
         let fft = trace
             .spectrum
             .last
-            .map_or(0.0, |_| trace.spectrum.fft.len() as f64);
+            .map_or(0.0, |_| trace.spectrum.time.len() as f64);
         let window = (0.00016 * 1000.0_f64.powf(f64::from(parameter(15))) * self.rate)
             .round()
             .clamp(16.0, 16384.0);
