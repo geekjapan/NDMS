@@ -165,11 +165,11 @@ fn finite(sample: f32) -> f32 {
     }
 }
 
-// Preserve the reference detector's contracted operations before the FFT so
+// Keep the portable detector's intermediate rounding before the FFT so
 // an almost antipodal bin does not enter the other phase branch.
 fn envelope(value: f32, old: f32, attack: f32, release: f32) -> f32 {
     let pole = if value > old { attack } else { release };
-    pole.mul_add(old - value, value)
+    value + pole * (old - value)
 }
 
 #[derive(Default)]
@@ -184,9 +184,9 @@ impl Filter {
         let frequency = frequency.clamp(1.0, (rate * 0.5 * 0.999) as f32);
         let x = (PI * frequency / rate as f32).clamp(0.0, 1.45);
         let x2 = x * x;
-        let g = f64::from(x * (15.0 - x2) / (-6.0_f32).mul_add(x2, 15.0));
+        let g = f64::from(x * (15.0 - x2) / (15.0 - 6.0 * x2));
         self.damping = f64::from(q).recip();
-        let a1 = g.mul_add(g + self.damping, 1.0).recip();
+        let a1 = (1.0 + g * (g + self.damping)).recip();
         let a2 = g * a1;
         self.c = [a1, a2, g * a2];
     }
@@ -195,13 +195,13 @@ impl Filter {
         let [a1, a2, a3] = self.c;
         let [s1, s2] = self.ic;
         let v3 = f64::from(input) - s2;
-        let band = a1.mul_add(s1, a2 * v3);
-        let low = a3.mul_add(v3, a2.mul_add(s1, s2));
-        self.ic = [2.0_f64.mul_add(band, -s1), 2.0_f64.mul_add(low, -s2)];
+        let band = a1 * s1 + a2 * v3;
+        let low = s2 + a2 * s1 + a3 * v3;
+        self.ic = [2.0 * band - s1, 2.0 * low - s2];
         [
             low as f32,
             band as f32,
-            ((-self.damping).mul_add(band, f64::from(input)) - low) as f32,
+            (f64::from(input) - self.damping * band - low) as f32,
         ]
     }
 }
@@ -228,15 +228,15 @@ impl Onset {
     fn gain(&mut self, input: Frame, transient: &Transient) -> f32 {
         let mono = 0.5 * (input[0] + input[1]);
         let high = self.filter.run(mono)[2];
-        let side = 0.22_f32.mul_add((mono - high).abs(), high.abs());
+        let side = high.abs() + 0.22 * (mono - high).abs();
         self.fast = envelope(
             side,
             self.fast,
             transient.fast_attack,
             transient.fast_release,
         );
-        self.slow = transient.slow.mul_add(self.slow - side, side);
-        let diff = (-self.slow).mul_add(transient.threshold, self.fast);
+        self.slow = side + transient.slow * (self.slow - side);
+        let diff = self.fast - self.slow * transient.threshold;
         let target = if diff > 1e-5 {
             (diff / self.fast.max(1e-4) * transient.response).clamp(0.0, 1.0)
         } else {
@@ -271,7 +271,7 @@ impl Transient {
             fast_attack: pole(if fine { 0.00025 } else { 0.0005 }, rate),
             fast_release: pole(if fine { 0.0035 } else { 0.009 }, rate),
             slow: pole(if fine { 0.009 } else { 0.028 }, rate),
-            threshold: 1.4_f32.mul_add(1.0 - p[15], if fine { 1.12 } else { 1.35 }),
+            threshold: (if fine { 1.12 } else { 1.35 }) + 1.4 * (1.0 - p[15]),
             response: if fine { 2.8 } else { 2.2 },
             gate_attack: pole(0.0003, rate),
             gate_release: pole(
@@ -605,7 +605,7 @@ impl Processor for Fusion {
             }
 
             for (value, target) in values.iter_mut().zip(target) {
-                *value = param_pole.mul_add(*value - target, target);
+                *value = target + param_pole * (*value - target);
             }
             let [m, direction, gain_a, gain_b, out_gain, dry_wet] = values;
             let a = raw.map(|s| s * gain_a);

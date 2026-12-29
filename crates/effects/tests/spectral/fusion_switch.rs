@@ -204,3 +204,24 @@ fn compare_pinned_fusion_switches() {
     assert!(expected.next().is_none());
     assert!(ok, "native switch comparison failed");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+#[ignore = "compile fusion_switch.cpp against the pinned sources and set NDMS_FUSION_SWITCH_PCM"]
+fn portable_switch_pcm_matches_native_sample_for_sample() {
+    let bytes = std::fs::read(std::env::var_os("NDMS_FUSION_SWITCH_PCM").unwrap()).unwrap();
+    let mut expected = bytes.chunks_exact(4);
+    for (aux, asymmetric) in [(false, true), (true, true), (false, false), (true, false)] {
+        let rendered = switches(aux, 64, asymmetric);
+        for (i, &sample) in rendered.as_flattened().iter().enumerate() {
+            let native = f32::from_le_bytes(expected.next().unwrap().try_into().unwrap());
+            assert_eq!(
+                sample,
+                native,
+                "frame {} aux={aux} asymmetric={asymmetric}",
+                i / 2
+            );
+        }
+    }
+    assert!(expected.next().is_none());
+}

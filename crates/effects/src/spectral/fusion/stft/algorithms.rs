@@ -431,7 +431,7 @@ impl Path {
             let magnitude = geometric_mag * (target_env / direct_env).clamp(0.15, 6.0);
 
             let inst_freq = blend(guide.inst_freq[k], carrier.inst_freq[k], phase_carrier);
-            let phase = f64::from(FRAC_PI_2.mul_add(inst_freq, *phase_accumulator));
+            let phase = f64::from(*phase_accumulator + FRAC_PI_2 * inst_freq);
             *phase_accumulator = (phase - (phase / period).round_ties_even() * period) as f32;
             let unit = Complex::from_polar(1.0, *phase_accumulator);
 
