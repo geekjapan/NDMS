@@ -293,19 +293,18 @@ fn f2195_every_stop_surface_lands_the_same_take_and_keeps_earlier_history() {
 }
 
 #[test]
-fn f2195_recording_blocks_every_other_transport_change_until_the_take_ends() {
+fn f2195_a_take_follows_a_tempo_edit_and_blocks_every_other_transport_change() {
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = start(&ctx, tmp.path(), hardware_project());
     app.mcp.host.allow_recorder = true;
     let mut input = app.recording.use_synthetic_audio("test", 2);
     result(&call(&mut app, &ctx, "seek", json!({"beat":1.5}), |_| {}));
-    let stamp = app.workspace.as_ref().unwrap().session.stamp();
     let blocked = |app: &mut Desktop| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
         for (tool, args) in [
             ("play", json!({})),
             ("seek", json!({"beat":6})),
-            ("set_tempo", json!({"bpm":90})),
             ("set_metronome", json!({"enabled":true})),
             (
                 "set_loop",
@@ -317,22 +316,43 @@ fn f2195_recording_blocks_every_other_transport_change_until_the_take_ends() {
             ),
         ] {
             let reply = call(app, &ctx, tool, args, |app| assert!(!under_review(app)));
-            assert_eq!(text(&reply), BLOCKED, "{tool}: {reply}");
+            let reason = match tool {
+                "play" | "seek" => crate::FINISH_RECORDING,
+                _ => BLOCKED,
+            };
+            assert_eq!(text(&reply), reason, "{tool}: {reply}");
         }
         let state = result(&call(app, &ctx, "get_transport", json!({}), |_| {}));
         assert_eq!(state["playing"], false);
-        assert_eq!(state["positionBeats"], 1.5);
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     };
     app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
     assert!(app.recording.capturing() && journal(&app).is_none());
     blocked(&mut app);
+    let early = call(&mut app, &ctx, "set_tempo", json!({"bpm":90}), |_| {});
+    assert_eq!(text(&early), BLOCKED, "{early}");
+    assert_eq!(app.playback.beat, 1.5);
     app.recording_tick(&ctx);
     let take = journal(&app).unwrap().to_owned();
     push(&mut app, &ctx, &mut input, 0, [0.5, 0.25]);
     blocked(&mut app);
+    // The screen changes the tempo under this take, and so does a client. The clip keeps the
+    // second that it starts at: Nota EngineTransport.cpp, setBpm.
+    result(&call(
+        &mut app,
+        &ctx,
+        "set_tempo",
+        json!({"bpm":90}),
+        |app| assert!(!under_review(app)),
+    ));
+    assert_eq!(manifest(&app)["transport"]["bpm"], 90.0);
+    push(&mut app, &ctx, &mut input, 1024, [0.25, 0.5]);
+    blocked(&mut app);
     assert_eq!(journal(&app), Some(take.as_path()));
     result(&reviewed(&mut app, &ctx, "stop", "Approve stop"));
+    let clip = &manifest(&app)["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["startBeat"], 1.5 * 90.0 / 120.0);
+    assert_eq!(clip["lengthFrames"], 2048);
     let landed = app.workspace.as_ref().unwrap().session.stamp();
     result(&call(&mut app, &ctx, "seek", json!({"beat":6}), |_| {}));
     assert_eq!(app.playback.beat, 6.0);

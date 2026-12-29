@@ -2,8 +2,8 @@
 
 use super::*;
 use ndms_mcp::{
-    HostAction, HostOutcome, HostRequest, HostRequestError, RecorderAction, TakeRetryResult,
-    TransportCommand,
+    HostAction, HostOutcome, HostRequest, HostRequestError, ProjectOwnerCommand, RecorderAction,
+    TakeRetryResult, TransportCommand,
 };
 
 #[test]
@@ -64,9 +64,9 @@ fn take_controls_are_core_owner_requests_and_keep_the_project_stamp() {
         });
         let deadline = Instant::now() + TIMEOUT;
         while !calls.is_finished() && Instant::now() < deadline {
-            server.poll_during_session_recording(
+            poll_take(
+                &mut server,
                 &mut session,
-                TransportView::default(),
                 |session, request| match request.action() {
                     HostAction::Recorder(RecorderAction::SetLoopRecordMode { replace: value }) => {
                         assert!(*value);
@@ -91,6 +91,21 @@ fn take_controls_are_core_owner_requests_and_keep_the_project_stamp() {
     assert_eq!(session.stamp(), before);
 }
 
+/// Poll as an owner whose take follows no edit and leaves the playhead where it is.
+pub(super) fn poll_take(
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    host: impl FnMut(&mut ProjectSession, HostRequest),
+) {
+    server.poll_during_session_recording(
+        session,
+        TransportView::default(),
+        |_, _| false,
+        |_, _, _| Err("The take keeps the transport".into()),
+        host,
+    );
+}
+
 fn recording(
     server: &mut McpServer,
     session: &mut ProjectSession,
@@ -99,9 +114,7 @@ fn recording(
 ) -> Value {
     recorder::wait_for_call(server, session, call, |server, session| {
         let mut requests = Vec::new();
-        server.poll_during_session_recording(session, TransportView::default(), |_, request| {
-            requests.push(request)
-        });
+        poll_take(server, session, |_, request| requests.push(request));
         for request in requests {
             review(server, session, request);
         }
@@ -244,6 +257,114 @@ fn f2195_stop_during_a_take_needs_both_grants_and_returns_the_landed_revision() 
     assert_eq!(stops, 1);
 }
 
+/// Nota changes the clock under a take (TransportTools.cs 27-67). The owner decides which of these
+/// its take can follow.
+#[test]
+fn f2195_a_take_accepts_the_clock_edits_that_its_owner_follows() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120,"timeSigNumerator":4,"timeSigDenominator":4}
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let mut server = take_server(&mut session);
+    let edits = [
+        ("set_tempo", json!({"bpm":90}), "/bpm", json!(90.0)),
+        (
+            "set_time_signature",
+            json!({"numerator":3,"denominator":8}),
+            "/timeSigNumerator",
+            json!(3),
+        ),
+        (
+            "set_metronome",
+            json!({"enabled":true}),
+            "/metronomeOn",
+            json!(true),
+        ),
+        (
+            "set_loop",
+            json!({"enabled":true,"startBeat":0,"endBeat":4}),
+            "/loopOn",
+            json!(true),
+        ),
+    ];
+    // Ask for every edit while the take follows only the one named here, then only that one.
+    for (followed, _, field, expected) in &edits {
+        let mut asked = Vec::new();
+        for (tool, args, _, _) in &edits {
+            let before = session.stamp();
+            let reply = recorder::wait_for_call(
+                &mut server,
+                &mut session,
+                |client| client.tool(tool, args.clone(), None),
+                |server, session| {
+                    let asked = std::cell::RefCell::new(&mut asked);
+                    server.poll_during_session_recording(
+                        session,
+                        TransportView::default(),
+                        |_, edit| {
+                            asked.borrow_mut().push(edit.clone());
+                            tool == followed
+                        },
+                        |_, _, _| panic!("{tool} reached the transport"),
+                        |_, request| panic!("reached the owner: {:?}", request.action()),
+                    );
+                },
+            );
+            assert_eq!(
+                reply["result"]["isError"],
+                tool != followed,
+                "{tool}: {reply}"
+            );
+            assert_eq!(session.stamp() != before, tool == followed, "{tool}");
+        }
+        assert_eq!(asked.len(), edits.len(), "{asked:?}");
+        let transport = &session.document().manifest()["transport"];
+        assert_eq!(transport.pointer(field), Some(expected), "{followed}");
+    }
+}
+
+#[test]
+fn f2195_the_owner_answers_play_and_seek_during_a_take_only_with_the_transport_grant() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = take_server(&mut session);
+    for granted in [false, true] {
+        server.enable_transport_commands(granted);
+        for (tool, args, accepted) in [
+            ("play", json!({}), true),
+            ("seek", json!({"beat":8}), false),
+        ] {
+            let mut reached = Vec::new();
+            let reply = recorder::wait_for_call(
+                &mut server,
+                &mut session,
+                |client| client.tool(tool, args, None),
+                |server, session| {
+                    server.poll_during_session_recording(
+                        session,
+                        TransportView::default(),
+                        |_, edit| panic!("asked about {edit:?}"),
+                        |_, _, command| {
+                            reached.push(command);
+                            match reached.last() {
+                                Some(ProjectOwnerCommand::Transport(TransportCommand::Play)) => {
+                                    Ok(())
+                                }
+                                _ => Err("The take keeps the transport".into()),
+                            }
+                        },
+                        |_, request| panic!("reached the owner: {:?}", request.action()),
+                    );
+                },
+            );
+            assert_eq!(reached.len(), usize::from(granted), "{tool}");
+            let ok = reply["result"]["isError"] == false;
+            assert_eq!(ok, granted && accepted, "{tool}: {reply}");
+        }
+    }
+}
+
 #[test]
 fn f2195_a_reviewed_stop_outlasts_the_dispatch_deadline_and_ends_with_either_grant() {
     // Each withdrawal waits past the dispatch deadline, so run them side by side.
@@ -260,11 +381,7 @@ fn f2195_a_reviewed_stop_outlasts_the_dispatch_deadline_and_ends_with_either_gra
                     &mut session,
                     |client| client.tool("stop", json!({}), None),
                     |server, session| {
-                        server.poll_during_session_recording(
-                            session,
-                            TransportView::default(),
-                            |_, request| held = Some(request),
-                        );
+                        poll_take(server, session, |_, request| held = Some(request));
                         if withdrawn.is_none() && started.elapsed() > Duration::from_millis(3300) {
                             assert!(!held.as_ref().unwrap().is_cancelled());
                             if transport {
@@ -304,14 +421,10 @@ fn f2195_a_landing_stop_outlasts_its_own_revisions_but_not_the_project() {
                     &mut session,
                     |client| client.tool("stop", json!({}), None),
                     |server, session| {
-                        server.poll_during_session_recording(
-                            session,
-                            TransportView::default(),
-                            |_, request| {
-                                request.begin_landing();
-                                held = Some(request);
-                            },
-                        );
+                        poll_take(server, session, |_, request| {
+                            request.begin_landing();
+                            held = Some(request);
+                        });
                         let step = Duration::from_millis(3300 + 300 * landed);
                         if landed > 2 || started.elapsed() < step {
                             return;

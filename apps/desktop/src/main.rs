@@ -2584,6 +2584,7 @@ impl Desktop {
             self.revision_changed(ctx);
         }
         let can_play = self.play_ready();
+        let follows_tempo = self.take_follows_tempo();
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &mut self.workspace) else {
             return;
         };
@@ -2751,14 +2752,28 @@ impl Desktop {
         {
             self.mcp.scripts.cancel_run();
             let mut host_requests = Vec::new();
+            let playing = self.playback.playing;
+            let before = workspace.session.stamp();
+            let tempo = workspace.session.playback_tempo().ok();
             server.poll_during_session_recording(
                 &mut workspace.session,
                 TransportView {
-                    playing: self.playback.playing,
+                    playing,
                     position_beats: self.playback.beat,
+                },
+                |_, edit| follows_tempo && matches!(edit, Command::SetTempo { .. }),
+                |_, _, command| match command {
+                    // The take already plays on from here.
+                    ndms_mcp::ProjectOwnerCommand::Transport(TransportCommand::Play) if playing => {
+                        Ok(())
+                    }
+                    _ => Err(FINISH_RECORDING.into()),
                 },
                 |_, request| host_requests.push(request),
             );
+            if workspace.session.stamp() != before {
+                self.tempo_changed(tempo, ctx);
+            }
             for request in host_requests {
                 self.route_mcp_request(ctx, request);
             }

@@ -17,19 +17,14 @@ struct WireSection {
     automatic: bool,
 }
 
-pub(super) fn edit(
-    name: &str,
-    args: &Value,
-    session: &mut ProjectSession,
-    stamp: Stamp,
-) -> Result<Value, String> {
+pub(super) fn command(name: &str, args: &Value) -> Result<Command, String> {
     let meter = |key: &str| {
         args[key]
             .as_i64()
             .and_then(|value| u8::try_from(value.clamp(1, 32)).ok())
             .ok_or_else(|| format!("Invalid {key}"))
     };
-    let command = match name {
+    Ok(match name {
         "move_section" => Command::MoveSectionWithContent {
             index: index(args, "index")?,
             to_boundary: index(args, "toBoundary")?,
@@ -99,8 +94,18 @@ pub(super) fn edit(
             on: args["on"] == true,
         },
         _ => return Err("Unsupported project setting".into()),
-    };
-    session.apply(stamp, &[command]).map_err(session_error)?;
+    })
+}
+
+pub(super) fn edit(
+    name: &str,
+    args: &Value,
+    session: &mut ProjectSession,
+    stamp: Stamp,
+) -> Result<Value, String> {
+    session
+        .apply(stamp, &[command(name, args)?])
+        .map_err(session_error)?;
     match name {
         "set_sections"
         | "move_section"

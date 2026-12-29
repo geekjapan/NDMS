@@ -1526,6 +1526,17 @@ pub(crate) fn edit(
     }
 }
 
+/// The edit of the project's clock or click that a tool makes, if it makes one from `args`.
+pub(crate) fn clock_command(name: &str, args: &Value) -> Option<Command> {
+    match name {
+        "set_tempo" => project_command(name, args).ok(),
+        "set_time_signature" | "set_loop" | "set_metronome" => {
+            project_settings::command(name, args).ok()
+        }
+        _ => None,
+    }
+}
+
 fn project_command(name: &str, args: &Value) -> Result<Command, String> {
     if name == "set_tempo" {
         return Ok(Command::SetTempo {
