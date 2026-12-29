@@ -171,7 +171,7 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             color_mode: ColorMode::Dark,
-            dark: None,
+            dark: Some(Palette::StudioDark),
             light: Palette::StudioLight,
             accent: Accent::Orange,
             custom_accent: [169, 141, 245],
@@ -185,8 +185,8 @@ impl Default for Appearance {
 
 impl Appearance {
     pub(crate) fn normalize(&mut self) {
-        if self.dark.is_some_and(Palette::is_light) {
-            self.dark = None;
+        if self.dark.is_none_or(Palette::is_light) {
+            self.dark = Some(Palette::StudioDark);
         }
         if !self.light.is_light() {
             self.light = Palette::StudioLight;

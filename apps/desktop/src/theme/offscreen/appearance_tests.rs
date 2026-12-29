@@ -118,11 +118,21 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
     let expect_viewports = |root: &FullOutput, classic, settings_open| {
         let children = children.borrow();
         assert_eq!(children.len(), 3);
-        let backdrop = theme::surface(theme::BASE, classic);
-        let ink = theme::surface(theme::INK, classic);
+        let backdrop = Color32::from_rgb(0x1E, 0x1F, 0x22);
+        let ink = Color32::from_rgb(0xE8, 0xE9, 0xEB);
+        let panel = if classic {
+            Color32::from_rgb(0x2B, 0x2D, 0x31)
+        } else {
+            Color32::from_rgb(0x26, 0x28, 0x2C)
+        };
+        assert_eq!(ctx.style().visuals.window_fill, panel);
         for (title, label, text_color) in [
             ("NDMS Clip Editor", "Dock clip editor", ink),
-            ("Mixer · NDMS", "Dock mixer", theme::MUTED),
+            (
+                "Mixer · NDMS",
+                "Dock mixer",
+                Color32::from_rgb(0xA4, 0xA9, 0xB0),
+            ),
             (
                 "Synth · Keys",
                 if settings_open {
@@ -183,8 +193,8 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
             .focus,
         current_id,
     );
-    let accent = theme::surface(theme::AMBER, true);
-    let selection = theme::surface(theme::AMBER_WELL, true);
+    let accent = Color32::from_rgb(0xFF, 0x9F, 0x1C);
+    let selection = Color32::from_rgb(0x4D, 0x3F, 0x2E);
     let control_paint = |label, fill: Color32, stroke: Color32| {
         let (_, node) = node(&focused, label);
         let bounds = node.bounds().unwrap();
@@ -199,7 +209,7 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
         );
     };
     control_paint("Current", selection, accent);
-    control_paint("Classic", selection, theme::surface(theme::LINE, true));
+    control_paint("Classic", selection, Color32::from_rgb(0x45, 0x48, 0x4E));
 
     frame(&mut app, vec![widget(&focused, "Current", Action::Click)]);
     let current = frame(&mut app, vec![]);
@@ -211,7 +221,10 @@ fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels()
     let restored = frame(&mut app, vec![]);
     assert!(!app.settings.is_open());
     assert!(!app.settings.preview().classic);
-    assert_eq!(ctx.style().visuals.panel_fill, theme::BASE);
+    assert_eq!(
+        ctx.style().visuals.panel_fill,
+        Color32::from_rgb(0x1E, 0x1F, 0x22)
+    );
     expect_viewports(&restored, false, false);
 }
 
@@ -287,7 +300,7 @@ fn built_in_appearance_paints_arrangement_and_cancels_or_reloads_preferences() {
     assert_eq!(ctx.theme(), Theme::Dark);
     assert_eq!(ctx.zoom_factor(), 1.0);
     assert_eq!(ctx.style().text_styles[&TextStyle::Body].size, 13.0);
-    assert_eq!(ctx.style().visuals.window_fill, theme::PANEL);
+    assert_eq!(ctx.style().visuals.window_fill, color(0x26, 0x28, 0x2C));
     assert!(!contains_fill(&page, ember_track));
 
     app.settings.open();
@@ -396,9 +409,10 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let stock_field = if classic { 3 } else { 4 };
         let stock = frame(&mut app, Arrangement);
         let stock_clip = clip(&stock, stock_field).expect("selected Arrangement clip");
-        let stock_subbeats = lines(&stock, Color32::from_rgb(35, 38, 41), 1.0);
-        let stock_beats = lines(&stock, Color32::from_rgb(40, 43, 47), 1.0);
-        let stock_accents = lines(&stock, theme::GRID, 2.0);
+        let grid = Color32::from_rgb(0x2A, 0x2C, 0x30);
+        let stock_subbeats = lines(&stock, Color32::from_rgb(36, 38, 41), 1.0);
+        let stock_beats = lines(&stock, Color32::from_rgb(39, 41, 45), 1.0);
+        let stock_accents = lines(&stock, grid, 2.0);
         assert!(!stock_beats.is_empty());
         assert!(!stock_subbeats.is_empty());
         assert!(!stock_accents.is_empty());
@@ -421,7 +435,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert!(app.settings.try_mcp_theme(&ctx, &default));
         let default_frame = frame(&mut app, Arrangement);
         assert_eq!(clip(&default_frame, stock_field), Some(stock_clip));
-        assert_eq!(lines(&default_frame, theme::GRID, 2.0), stock_accents);
+        assert_eq!(lines(&default_frame, grid, 2.0), stock_accents);
         assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
 
         let bar = Color32::from_rgb(0xff, 0x33, 0x99);
@@ -436,7 +450,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(lines(&amended, bar, 2.0), stock_accents);
         assert!(!lines(&amended, bar, 1.0).is_empty());
         assert_eq!(
-            lines(&amended, Color32::from_rgb(35, 38, 41), 1.0),
+            lines(&amended, Color32::from_rgb(36, 38, 41), 1.0),
             stock_subbeats
         );
         assert_eq!(clip(&amended, stock_field), Some(stock_clip));
@@ -494,9 +508,14 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         assert_eq!(beats, stock_beats);
         assert!(beats.iter().all(|points| !stock_subbeats.contains(points)));
         assert!(lines(&arrangement, beat, 2.0).is_empty());
+        let control = if classic {
+            Color32::from_rgb(0x34, 0x36, 0x3B)
+        } else {
+            Color32::from_rgb(0x30, 0x32, 0x37)
+        };
         assert!(painted(&arrangement, |shape| {
             matches!(shape, Shape::Rect(r)
-                if r.corner_radius.nw == 12 && r.fill == theme::CONTROL && r.stroke.width == 1.)
+                if r.corner_radius.nw == 12 && r.fill == control && r.stroke.width == 1.)
         }));
         assert!(panel(
             &frame(&mut app, TopBar),
@@ -532,7 +551,7 @@ fn f1916_mcp_try_on_repaints_workspaces_and_restores_their_geometry() {
         let restored = frame(&mut app, Arrangement);
         assert_eq!(clip(&restored, stock_field), Some(stock_clip));
         assert_eq!(clip(&restored, 12), None);
-        assert_eq!(lines(&restored, theme::GRID, 2.0), stock_accents);
+        assert_eq!(lines(&restored, grid, 2.0), stock_accents);
         assert!(!panel(&restored, Color32::from_rgb(0x3c, 0x4f, 0x66), 6));
         assert!(panel(&frame(&mut app, Mixer), theme::WELL, 2));
         assert!(panel(&frame(&mut app, TopBar), theme::WELL, 5));
