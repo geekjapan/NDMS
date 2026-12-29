@@ -11,7 +11,7 @@ use eframe::egui::{
     Shape, pos2, vec2,
 };
 use ndms_engine::{ExternalMidiOutput, Renderer};
-use ndms_midi::{MidiEvent, MidiEventKind, MidiTimeline};
+use ndms_midi::{LaneOutput, MidiEvent, MidiEventKind, MidiTimeline};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{AudioEndpoint, Control, GraphStamp, connect};
 use ndms_session::{Command, ProjectSession};
@@ -203,6 +203,24 @@ impl PreviewPlayer {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// The first track's controller lanes on the wire, for calls of `call` frames at 32,768 Hz.
+fn lane_events(timeline: &MidiTimeline, frames: u32, call: usize) -> Vec<(u32, MidiEventKind)> {
+    let mut lanes = LaneOutput::new(1);
+    let mut events = Vec::with_capacity(16);
+    let mut wire = Vec::new();
+    for start in (0..frames).step_by(call) {
+        events.clear();
+        // 120 BPM puts a beat on every 16,384th frame.
+        let beat = f64::from(start) / 16_384.0;
+        assert!(lanes.send(timeline, 0, (0, beat), &mut events));
+        for event in &events {
+            assert_eq!((event.track, event.channel), (0, 0));
+            wire.push((start, event.kind.with_wire_controller()));
+        }
+    }
+    wire
 }
 
 fn plot(output: &FullOutput) -> Rect {
@@ -401,7 +419,9 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
     assert!(!harness.session.can_undo());
     harness.escape();
     player.block(&harness);
-    assert_eq!(last_pedal.load(Ordering::Relaxed), 32);
+    // Beat 2 is halfway from 0.25 to 0.75. Nota interpolates a pedal lane too
+    // (AutomationTypes.cpp:11-26).
+    assert_eq!(last_pedal.load(Ordering::Relaxed), 64);
     assert!(harness.pointer(high, false, Modifiers::NONE).1.is_empty());
 
     assert!(harness.pointer(press, true, Modifiers::NONE).1.is_empty());
@@ -414,28 +434,23 @@ fn selected_sustain_moves_a_whole_level_and_schedules_exact_switch_events() {
         32_768,
     )
     .unwrap();
-    let mut events = Vec::new();
-    running.arrangement_events(0, 65_537, |event| {
-        if let MidiEventKind::ControlChange {
-            controller: 64,
-            value,
-        } = event.kind.with_wire_controller()
-        {
-            assert_eq!((event.track, event.channel), (0, 0));
-            events.push((event.frame_offset, value));
-        }
-    });
+    let events = lane_events(&running, 65_537, 16);
+    let pedal = |value| MidiEventKind::ControlChange {
+        controller: 64,
+        value,
+    };
+    // Nota reads the lane where a call begins and sends only what changed
+    // (RenderMidiAndSynth.cpp:714-727). It interpolates a pedal like any other lane
+    // (AutomationTypes.cpp:11-26), so the last level climbs to 0.75.
     assert_eq!(
-        events,
-        [
-            (0, 32),
-            (16_368, 32),
-            (16_384, 127),
-            (49_152, 127),
-            (49_168, 32),
-            (65_536, 95),
-        ]
+        events[..3],
+        [(0, pedal(32)), (16_384, pedal(127)), (49_168, pedal(32))]
     );
+    assert_eq!(events.last(), Some(&(65_536, pedal(95))));
+    assert!(events[3..].windows(2).all(|pair| {
+        let level = |kind| (0..=127).find(|&value| pedal(value) == kind).unwrap();
+        pair[0].0 > 49_168 && level(pair[0].1) <= level(pair[1].1)
+    }));
     harness.session.undo(harness.stamp()).unwrap();
     assert_eq!(harness.lane(0), &before);
     assert!(!harness.session.can_undo());

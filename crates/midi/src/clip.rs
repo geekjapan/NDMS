@@ -813,7 +813,16 @@ impl<'a> ControllerClock<'a> {
             if (entry && frame == start) || beat < points[0].beat || !moved {
                 continue;
             }
-            sink.put(frame, event(value_at(points, beat, false)))?;
+            let value = value_at(points, beat, false);
+            // A point on the grid has already sent its value there.
+            let sent = points.partition_point(|point| self.point(point.beat) < (frame + 1) as f64);
+            let sent = sent.checked_sub(1).map(|index| &points[index]);
+            if sent
+                .is_some_and(|point| point.value == value && self.point(point.beat) >= frame as f64)
+            {
+                continue;
+            }
+            sink.put(frame, event(value))?;
         }
         Ok(())
     }

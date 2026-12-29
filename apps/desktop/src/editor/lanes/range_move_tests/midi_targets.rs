@@ -42,15 +42,17 @@ fn editing_an_unnamed_cc_preserves_the_other_lanes_on_save_and_undo() {
         32_768,
     )
     .unwrap();
-    let mut cc = Vec::new();
-    timeline.arrangement_events(0, 65_537, |event| {
-        if let MidiEventKind::ControlChange { controller, value } =
-            event.kind.with_wire_controller()
-        {
-            assert_eq!(controller, 3);
-            cc.push((event.frame_offset, value));
-        }
-    });
+    // Nota reads a lane where a call begins (RenderMidiAndSynth.cpp:714-727).
+    let cc: Vec<_> = lane_events(&timeline, 65_537, 64)
+        .into_iter()
+        .map(|(frame, kind)| match kind {
+            MidiEventKind::ControlChange {
+                controller: 3,
+                value,
+            } => (frame, value),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
     assert_eq!(cc.first(), Some(&(0, 0)));
     assert!(cc.contains(&(32_768, 95)));
     assert_eq!(cc.last(), Some(&(65_536, 127)));
@@ -78,13 +80,11 @@ fn channel_pressure_creates_a_track_lane_and_schedules_pressure() {
         32_768,
     )
     .unwrap();
-    let mut pressure = Vec::new();
-    timeline.arrangement_events(0, 32_769, |event| {
-        if let MidiEventKind::ChannelPressure { value } = event.kind.with_wire_controller() {
-            pressure.push((event.frame_offset, value));
-        }
-    });
-    assert_eq!(pressure, [(0, 32), (32_768, 32)]);
+    // The level holds, so Nota sends it once (RenderMidiAndSynth.cpp:714-727).
+    assert_eq!(
+        lane_events(&timeline, 32_769, 64),
+        [(0, MidiEventKind::ChannelPressure { value: 32 })]
+    );
 }
 
 #[test]
