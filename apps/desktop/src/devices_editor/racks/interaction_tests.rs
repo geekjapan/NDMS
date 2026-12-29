@@ -958,6 +958,46 @@ fn drum_banks_mixer_chain_and_macro_preserve_pad_samples_and_undo() {
 }
 
 #[test]
+fn f1933_a_pads_menu_opens_with_its_name_and_ends_with_the_red_remove() {
+    let (session, track, rack) = drum_project();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    let ctx = test_context();
+    load(&mut editor, &session, track);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let pad = text_position(&shapes, "Low pad");
+    let mut events = vec![egui::Event::PointerMoved(pad)];
+    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos: pad,
+        pressed,
+        button: egui::PointerButton::Secondary,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    crate::devices_editor::tests::frame_with_events(&ctx, &mut editor, &session, track, events);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let rows = [
+        "Pad",
+        "Rename pad",
+        "Choke group",
+        "Open chain",
+        "Remove pad",
+    ];
+    for pair in rows.windows(2) {
+        let [above, below] = [pair[0], pair[1]].map(|row| text_position(&shapes, row).y);
+        assert!(above < below, "{pair:?}");
+    }
+    let ink = shapes.iter().rev().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Remove pad" => {
+            Some(text.galley.job.sections[0].format.color)
+        }
+        _ => None,
+    });
+    assert_eq!(ink, Some(crate::theme::color(crate::theme::DANGER)));
+}
+
+#[test]
 fn drum_pointer_audition_releases_when_hidden_or_focus_is_lost() {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 

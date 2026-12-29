@@ -9,6 +9,7 @@ use ndms_session::{
 };
 
 use super::{Card, Chain, parameters::Parameter};
+use crate::theme::menu::{self, Glyph};
 use crate::{mixer, theme};
 
 mod motion;
@@ -812,13 +813,10 @@ fn route_cell(
     let menu_gesture = Gesture::<()>::take(ui, menu_id.with("owner"), stamp);
     if let Some(route) = route.filter(|_| response.secondary_clicked() || menu_gesture.is_some()) {
         let choice = popup.show(|ui| {
-            ui.label(&title);
-            ui.separator();
-            if ui.button("Type value…").clicked() {
-                ui.close();
+            menu::header(ui, &title, None, "Parameter");
+            if menu::item(ui, Glyph::Edit, "Type value…", true, "") {
                 Some(CellEdit::TypeValue)
-            } else if ui.button("Clear").clicked() {
-                ui.close();
+            } else if menu::danger(ui, "Clear", true) {
                 Some(CellEdit::Remove(route.slot))
             } else {
                 None

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{Card, Chain, focus};
+use crate::theme::menu::{self, Glyph};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui};
 use ndms_session::{DeviceId, Stamp};
 
@@ -110,15 +111,15 @@ pub(in crate::devices_editor) fn show_with_menu(
         };
         if let Some(draw) = &mut actions {
             draw(ui, handle);
+            ui.label(field.label);
+        } else {
+            menu::header(ui, field.label, None, "Parameter");
         }
-        ui.label(field.label);
-        if ui.button("Type value…").clicked() {
+        if menu::item(ui, Glyph::Edit, "Type value…", true, "") {
             open = Some(handle);
-            ui.close();
         }
-        if ui.button("Reset to default").clicked() {
+        if menu::item(ui, Glyph::Cycle, "Reset to default", true, "") {
             apply(handle, Edit::Reset);
-            ui.close();
         }
     };
     match automation {
