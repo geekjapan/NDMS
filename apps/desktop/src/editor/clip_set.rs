@@ -882,9 +882,24 @@ impl Editor {
     }
 
     pub(super) fn clip_picker(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
-        ui.menu_button("Open clips", |ui| {
-            self.reference_menu(ui, clips, clips.strip_tracks());
-            ui.separator();
+        let target = clips.active.target;
+        let title = format!("{} / {}", target.track.title, target.clip.title);
+        let swatch = egui::Atom::custom(ui.id().with("clip-color"), [4., 18.]);
+        let picker = egui::Button::new((swatch, secondary(&title), "▾"))
+            .frame(false)
+            .truncate()
+            .atom_ui(ui);
+        if let Some((_, rect)) = picker.custom_rects().next() {
+            ui.painter()
+                .rect_filled(rect, 1., track_color(target.track.color));
+        }
+        let button = picker.response.on_hover_text(&title);
+        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Open clips"));
+        egui::Popup::menu(&button).show(|ui| {
+            if clips.strip_height() > 0.0 {
+                self.reference_menu(ui, clips, clips.strip_tracks());
+                ui.separator();
+            }
             self.open_clip_menu(ui, clips);
         });
     }

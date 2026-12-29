@@ -1422,3 +1422,37 @@ fn both_note_edges_resize_across_clips_and_the_first_clip_start_limits_the_selec
         assert_eq!(roll.session.document().manifest(), &result);
     }
 }
+
+#[test]
+fn midi_header_swatch_and_picker_follow_the_active_clip() {
+    let mut roll = selected_roll(false, false);
+    let song = Song::read(&roll.session, &roll.assets);
+    for (track, title) in [(0, "First / Opening"), (1, "Other track / Second")] {
+        if track == 1 {
+            assert!(roll.control("Open clips").1.is_empty());
+            assert!(roll.control("Other track / Second · bar 3").1.is_empty());
+        }
+        let frame = roll.frame(vec![]).0;
+        let label = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == title => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("active clip title");
+        assert!(
+            frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Rect(swatch) if swatch.fill == track_color(song.tracks[track].color)
+                    && swatch.rect.size() == vec2(4., 18.)
+                    && swatch.rect.right() < label.left()
+                    && label.left() - swatch.rect.right() < 15.
+                    && swatch.rect.y_range().contains(label.center().y)
+            )),
+            "missing track colour beside {title}"
+        );
+    }
+    assert!(!roll.session.can_undo());
+}

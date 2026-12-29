@@ -832,7 +832,13 @@ impl Editor {
             let mut page = self.page;
             let compact_header = ui.available_width() < 700.0;
             ui.horizontal_wrapped(|ui| {
-                ui.label(secondary(format!("{} / {}", track.title, clip.title)));
+                if let Some(clips) = &clips
+                    && !session_slot
+                {
+                    self.clip_picker(ui, clips);
+                } else {
+                    ui.label(secondary(format!("{} / {}", track.title, clip.title)));
+                }
                 ui.separator();
                 if midi && page == Page::Clip && !session_slot {
                     for (on, text, name) in
@@ -1214,9 +1220,6 @@ impl Editor {
                 )
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
-            if clips.strip_height() > 0.0 {
-                editor.clip_picker(ui, clips);
-            }
             if !editor.clip_panel.midi.shown {
                 if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                     ui.menu_button("Display", |ui| {
