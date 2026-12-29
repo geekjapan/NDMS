@@ -877,6 +877,9 @@ impl RemotePanel {
                 }
             }
         });
+        if let Some(error) = &self.error {
+            ui.colored_label(theme::color(theme::DANGER), error);
+        }
         if self.running() && !self.capabilities.notes {
             ui.label(theme::secondary(
                 "Connect audio and select an instrument track to play notes.",
@@ -932,9 +935,6 @@ impl RemotePanel {
             .changed()
         {
             action = Some(Intent::PhonesRecord(phones_record));
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(theme::color(theme::DANGER), error);
         }
         action.map(|intent| RemoteAction {
             generation: session.map(|session| session.stamp().generation),

@@ -583,6 +583,22 @@ fn f2135_a_running_listener_moves_to_another_port_without_a_stop() {
             "{page}: {text}"
         );
     }
+    // The reason stands with the port, above a client list that may need scrolling.
+    app.settings.open();
+    fixture.press(&mut app, REMOTE);
+    let nodes = fixture.nodes(&mut app);
+    let top = |text: &str| {
+        let (_, node) = nodes
+            .iter()
+            .find(|(_, node)| {
+                let label = node.label().or(node.value());
+                label.is_some_and(|label| label.starts_with(text))
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        node.bounds().unwrap().y0
+    };
+    assert!(top(&format!("Port {busy}")) < top("Paired clients"));
+    fixture.press(&mut app, "Cancel");
     assert_eq!(mcp_address(&app), Some(mcp));
     assert_eq!(app.remote.hub.address(), Some(remote));
     assert!(app.mcp.allow_transport);
