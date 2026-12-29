@@ -419,17 +419,13 @@ impl<'a> Owner<'a> {
                 (RackOwner::Master(slot), id)
             }
         };
-        for effect in custom_devices::rack_targets(self.session, owner, node) {
+        for (effect, controls) in custom_devices::rack_controls(self.session, owner, node, slot) {
             let Target::Rack {
                 outer_chain,
                 chain,
                 slot,
                 ..
             } = effect.location
-            else {
-                continue;
-            };
-            let Some(controls) = Review::controller_parameters(self.session, effect.location)
             else {
                 continue;
             };

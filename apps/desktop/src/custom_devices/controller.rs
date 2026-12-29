@@ -133,7 +133,10 @@ impl Review {
             if let Some((_, controls)) = picker.rows.iter().find(|(target, _)| *target == device) {
                 return controls.clone();
             }
-            let controls = Self::controls(session, device).map(Rc::new);
+            let controls = Self::read(session, device)
+                .ok()
+                .and_then(|review| review.controls())
+                .map(Rc::new);
             if picker.rows.len() == 32 {
                 picker.rows.pop_front();
             }
@@ -142,14 +145,13 @@ impl Review {
         })
     }
 
-    fn controls(session: &ProjectSession, device: Target) -> Option<Controls> {
-        let review = Self::read(session, device).ok()?;
-        let program = review.validation.as_ref().ok()?;
-        if program.source_fingerprint != review.identity.program {
+    pub(super) fn controls(&self) -> Option<Controls> {
+        let program = self.validation.as_ref().ok()?;
+        if program.source_fingerprint != self.identity.program {
             return None;
         }
         Some(Controls {
-            binding: review.key().ok()?.binding,
+            binding: self.key().ok()?.binding,
             parameters: program
                 .parameters
                 .iter()
@@ -157,7 +159,7 @@ impl Review {
                     id: p.id,
                     slot: p.slot,
                     name: p.name.clone(),
-                    current: review.normalized(p),
+                    current: self.normalized(p),
                     levels: match p.curve {
                         ndms_custom::Curve::Toggle => 2,
                         ndms_custom::Curve::Stepped => (p.maximum - p.minimum + 1.) as u16,

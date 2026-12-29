@@ -15,7 +15,7 @@ mod review_targets;
 mod source_share;
 pub(crate) use replacement::{ApprovedReplacement, ReplacementReview, source_edit};
 pub(crate) use review_targets::{
-    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget, rack_targets,
+    RackOwner, ReviewLocation, ReviewLocation as Target, ReviewTarget, rack_controls,
 };
 pub(crate) use source_share::ReviewedAudioSource;
 
@@ -374,7 +374,7 @@ impl Approvals {
                         {
                             let device = Device { track, id, stage };
                             let review = Review::from_bundle(
-                                session.stamp().generation,
+                                session,
                                 session.document(),
                                 device.into(),
                                 row,
@@ -885,20 +885,18 @@ impl Review {
             Target::Track(device) => kind(device.stage, row).expect("resolved custom kind"),
             Target::Master(_) | Target::Rack { .. } => Kind::Audio,
         };
-        let mut review = Self::from_bundle(
-            session.stamp().generation,
+        Ok(Self::from_bundle(
+            session,
             session.document(),
             target,
             row,
             stored,
             expected,
-        );
-        Arc::get_mut(&mut review).unwrap().rack_layout = target.layout(session);
-        Ok(review)
+        ))
     }
 
     fn from_bundle(
-        generation: u64,
+        session: &ProjectSession,
         document: &ProjectDocument,
         target: Target,
         row: &Value,
@@ -964,8 +962,8 @@ impl Review {
             source,
             validation,
             samples,
-            generation,
-            rack_layout: 0,
+            generation: session.stamp().generation,
+            rack_layout: target.layout(session),
             master_chain: matches!(
                 target,
                 Target::Master(_)

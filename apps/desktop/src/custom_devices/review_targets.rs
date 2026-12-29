@@ -154,13 +154,13 @@ pub(super) fn collect(session: &ProjectSession) -> Vec<ReviewTarget> {
                         RackKind::Drum => format!("{track_name} · Drum Rack"),
                         _ => format!("{track_name} · Instrument Rack"),
                     };
-                    collect_rack(
+                    visit_rack(
                         document,
                         RackOwner::Track(device),
                         &rack,
                         None,
                         &prefix,
-                        &mut targets,
+                        &mut |target, _, _| targets.push(target),
                     );
                 }
             }
@@ -181,13 +181,13 @@ pub(super) fn collect(session: &ProjectSession) -> Vec<ReviewTarget> {
         if let Some((rack_kind, state)) = rack_input(DeviceKind::Audio, row)
             && let Ok(rack) = rack_budget.read(document, rack_kind, Some(state))
         {
-            collect_rack(
+            visit_rack(
                 document,
                 RackOwner::Master(slot),
                 &rack,
                 None,
                 &format!("Master · Audio Effect Rack {}", slot + 1),
-                &mut targets,
+                &mut |target, _, _| targets.push(target),
             );
         }
     }
@@ -205,13 +205,13 @@ fn custom_name(stage: DeviceKind, row: &Value, slot: usize) -> Option<String> {
     })
 }
 
-fn collect_rack(
+fn visit_rack(
     document: &ndms_project::ProjectDocument,
     owner: RackOwner,
     rack: &RackState,
     outer_chain: Option<usize>,
     prefix: &str,
-    targets: &mut Vec<ReviewTarget>,
+    visit: &mut impl FnMut(ReviewTarget, &Child, bundle::Stored),
 ) {
     for (chain, contents) in rack.chains.iter().enumerate() {
         let label = if contents.name.trim().is_empty() {
@@ -220,63 +220,81 @@ fn collect_rack(
             format!("{prefix} · Chain {} ({})", chain + 1, contents.name)
         };
         for (slot, effect) in contents.effects.iter().enumerate() {
-            if custom_effect_state(effect)
-                .is_some_and(|state| bundle::read_saved(document, state).is_ok())
+            if let Some(state) = custom_effect_state(effect)
+                && let Ok(stored) = bundle::read_saved(document, state)
             {
-                targets.push(ReviewTarget {
-                    location: ReviewLocation::Rack {
-                        owner,
-                        outer_chain,
-                        chain,
-                        slot,
+                visit(
+                    ReviewTarget {
+                        location: ReviewLocation::Rack {
+                            owner,
+                            outer_chain,
+                            chain,
+                            slot,
+                        },
+                        label: format!("{label} · Custom Audio Effect {}", slot + 1),
                     },
-                    label: format!("{label} · Custom Audio Effect {}", slot + 1),
-                });
+                    effect,
+                    stored,
+                );
             }
         }
         if outer_chain.is_none()
             && let Some(nested) = contents.instrument.payload.rack()
         {
-            collect_rack(
+            visit_rack(
                 document,
                 owner,
                 nested,
                 Some(chain),
                 &format!("{label} · Drum Rack"),
-                targets,
+                visit,
             );
         }
     }
 }
 
-pub(crate) fn rack_targets(
+// The arrangement picker has already resolved the parent. Decode its rack
+// once, even if several children have their own scripts and control lists.
+pub(crate) fn rack_controls(
     session: &ProjectSession,
     owner: RackOwner,
     row: &Value,
-) -> Vec<ReviewTarget> {
+    slot: usize,
+) -> Vec<(ReviewTarget, super::controller::Controls)> {
     let stage = match owner {
         RackOwner::Track(device) => device.stage,
         RackOwner::Master(_) => DeviceKind::Audio,
     };
-    let mut targets = Vec::new();
+    let mut controls = Vec::new();
     let document = session.document();
     if let Some((kind, state)) = rack_input(stage, row)
         && let Ok(rack) = ndms_racks::read_state(document, kind, Some(state))
     {
-        let title = match owner {
-            RackOwner::Track(Device {
-                stage: DeviceKind::Instrument,
-                ..
-            }) => "Instrument rack".into(),
-            RackOwner::Track(Device { id, .. }) => format!(
-                "Rack {}",
-                session
-                    .audio_device_slot(id)
-                    .map_or(1, |(_, index)| index + 1)
-            ),
-            RackOwner::Master(index) => format!("Rack {}", index + 1),
+        let title = match kind {
+            RackKind::Instrument => "Instrument Rack".into(),
+            RackKind::Drum => "Drum Rack".into(),
+            _ => format!("Rack {}", slot + 1),
         };
-        collect_rack(document, owner, &rack, None, &title, &mut targets);
+        visit_rack(
+            document,
+            owner,
+            &rack,
+            None,
+            &title,
+            &mut |target, child, stored| {
+                let review = super::Review::from_bundle(
+                    session,
+                    document,
+                    target.location,
+                    &serde_json::json!({"params":child.params}),
+                    stored,
+                    Kind::Audio,
+                );
+                if let Some(values) = review.controls() {
+                    controls.push((target, values));
+                }
+            },
+        );
     }
-    targets
+    controls
 }
