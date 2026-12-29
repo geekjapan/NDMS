@@ -66,26 +66,29 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> TreeUpdate {
-        self.ctx
-            .run(
-                egui::RawInput {
-                    events,
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
-                    ..Default::default()
-                },
-                |ctx| {
-                    let mut deferred = Vec::new();
-                    let mut drawn = Vec::new();
-                    self.app.shortcuts(ctx, &mut deferred);
-                    self.app.draw(ctx, &mut drawn);
-                    for action in drawn.into_iter().chain(deferred) {
-                        self.app.dispatch(action, ctx);
-                    }
-                },
-            )
+        self.output(events)
             .platform_output
             .accesskit_update
             .unwrap()
+    }
+
+    fn output(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut deferred = Vec::new();
+                let mut drawn = Vec::new();
+                self.app.shortcuts(ctx, &mut deferred);
+                self.app.draw(ctx, &mut drawn);
+                for action in drawn.into_iter().chain(deferred) {
+                    self.app.dispatch(action, ctx);
+                }
+            },
+        )
     }
 
     fn click(&mut self, tree: &TreeUpdate, label: &str) -> TreeUpdate {
@@ -401,6 +404,47 @@ fn f2154_cycle_detail_follows_panel_focus_and_preserves_the_clip() {
             .clip,
         Some(0)
     );
+}
+
+#[test]
+fn f2024_docked_outlines_stay_above_the_panel_contents() {
+    let mut h = Harness::new();
+    h.size = vec2(1500., 1000.);
+    h.app.dispatch(Action::ToggleAssistant, &h.ctx);
+    h.frame(vec![]);
+    for topic in [
+        "nota-manual:en/editing/piano-roll#notes",
+        "nota-manual:en/views/mixer#compact-strips",
+    ] {
+        let action = h.app.assistant.start_manual_topic(topic);
+        h.app.dispatch(Action::Assistant(action), &h.ctx);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let shapes = h.output(vec![]).shapes;
+        let (index, outline) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| {
+                crate::connections::assistant_manual::outlines(std::slice::from_ref(shape))
+                    .first()
+                    .map(|rect| (index, *rect))
+            })
+            .expect(topic);
+        assert!(outline.width() > 600., "{topic}: {outline:?}");
+        for edge in [
+            outline.center_top(),
+            outline.center_bottom(),
+            outline.left_center(),
+            outline.right_center(),
+        ] {
+            let cover = shapes[index + 1..].iter().find(|shape| {
+                shape.clip_rect.contains(edge)
+                    && matches!(&shape.shape, egui::Shape::Rect(rect)
+                        if rect.fill.is_opaque() && rect.rect.contains(edge))
+            });
+            assert!(cover.is_none(), "{topic}: {edge:?} is under {cover:?}");
+        }
+    }
 }
 
 #[test]

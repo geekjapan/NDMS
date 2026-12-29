@@ -1727,6 +1727,7 @@ impl Desktop {
         } else {
             edge.size(ctx, &mut self.settings.current.dock_sizes.clip, cap)
         };
+        let mut contents = Rect::NOTHING;
         egui::TopBottomPanel::bottom(CLIP_DOCK_ID)
             .resizable(false)
             .exact_height(height)
@@ -1736,6 +1737,7 @@ impl Desktop {
                 5,
             ))
             .show(ctx, |panel| {
+                contents = panel.max_rect();
                 let ui = &mut panel.new_child(egui::UiBuilder::new());
                 let mut next = tab;
                 let mut close = false;
@@ -1849,25 +1851,6 @@ impl Desktop {
                         }
                     });
                 });
-                crate::connections::assistant_manual::outline_rect(
-                    panel,
-                    panel.max_rect(),
-                    "ui:detail",
-                );
-                if clip_available && tab != Tab::Devices {
-                    let anchor = if tab == Tab::Pattern {
-                        "ui:pattern-editor"
-                    } else if midi {
-                        "ui:clip-editor"
-                    } else {
-                        "ui:audio-editor"
-                    };
-                    crate::connections::assistant_manual::outline_rect(
-                        panel,
-                        panel.max_rect(),
-                        anchor,
-                    );
-                }
                 if close {
                     self.close_detail_dock(ctx);
                     return;
@@ -2052,6 +2035,18 @@ impl Desktop {
                     edge.show(panel, area, height, tr("Reset clip editor height"));
                 }
             });
+        let outline =
+            |anchor| crate::connections::assistant_manual::outline_panel(ctx, contents, anchor);
+        outline("ui:detail");
+        if clip_available && tab != Tab::Devices {
+            outline(if tab == Tab::Pattern {
+                "ui:pattern-editor"
+            } else if midi {
+                "ui:clip-editor"
+            } else {
+                "ui:audio-editor"
+            });
+        }
     }
 
     fn floating_clip_editor(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
