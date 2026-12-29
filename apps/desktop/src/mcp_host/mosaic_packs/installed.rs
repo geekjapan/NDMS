@@ -53,6 +53,8 @@ impl Instrument {
         let audio = Directory::open(&self.samples)
             .and_then(|samples| library::prepare_audio(Some(&samples), &plan, cancelled))
             .map_err(|error| format!("Could not read the samples of this pack: {error}"))?;
+        // A sample that is gone or damaged leaves its zones out, as in the MCP path.
+        let (plan, audio) = plan.with_readable(audio);
         let overrides = plan.overrides();
         let program = plan.program.ok_or("This pack preset has no samples.")?;
         PreparedFactoryMosaicPreset::from_import(program, audio, overrides)

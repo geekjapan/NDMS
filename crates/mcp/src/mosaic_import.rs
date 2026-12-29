@@ -2,29 +2,32 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Tool contract adapted from MosaicTools.cs at ea4778c2d0b1048340542d955fdaec28642636e7.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::Arc;
 
-use ndms_instruments::mosaic_sfz::convert_sfz;
+use ndms_import::{ImportError, convert_to_wav};
+use ndms_instruments::MAX_MOSAIC_PCM_FRAMES;
+use ndms_instruments::mosaic_sfz::{convert_sfz, sfz_text};
 use ndms_instruments::soundfont::{
     Sf2Preset, Sf2PresetSelector, label_mosaic_import, prepare_mosaic_soundfont,
 };
-use ndms_media::{Audio, WavReader};
-use ndms_project::PreparedAudio;
+use ndms_project::{PreparedAudio, ProjectError, StagedWav, StreamedAudio};
 use ndms_session::{
-    EditPreview, PreparedFactoryMosaicPreset, PreparedMosaicProgram, ProjectSession, Stamp, TrackId,
+    EditPreview, MosaicSample, PreparedFactoryMosaicPreset, PreparedMosaicProgram, ProjectSession,
+    Stamp, TrackId,
 };
 use serde_json::{Value, json};
 
 use crate::{HostAction, HostRequest, HostRequestError, protocol};
 
 const MAX_SFZ_TEXT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SFZ_FRAMES: usize = 16 * 1024 * 1024;
-const MAX_SFZ_WAV_BYTES: u64 = 128 * 1024 * 1024;
 const INPUT_FAILED: &str = "Could not read an approved Mosaic input";
 const NO_ZONES: &str = "The selection produced no playable Mosaic zones";
+const STAGE_FAILED: &str = "Could not stage Mosaic sample audio";
+const INACTIVE: &str = "The import is no longer active";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum MosaicImportFormat {
@@ -397,7 +400,7 @@ fn prepare_preset(
 
 struct StagedMosaicImport {
     program: String,
-    samples: Vec<PreparedAudio>,
+    samples: Vec<MosaicSample>,
     parameters: Vec<(&'static str, f32)>,
     report: Value,
 }
@@ -425,6 +428,16 @@ fn stage(
                 })?;
             let r = &import.report;
             let sample_count = import.samples.len();
+            let samples = import
+                .samples
+                .into_iter()
+                .map(|audio| {
+                    check_cancelled(cancelled)?;
+                    PreparedAudio::stage(Arc::new(audio), 1)
+                        .map(MosaicSample::from)
+                        .map_err(|_| STAGE_FAILED)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let ignored = ignored(r.ignored.iter().map(|(&k, &v)| (k, v)));
             let label: fn(&Sf2Preset) -> String =
                 if script { preset_address } else { preset_label };
@@ -434,11 +447,7 @@ fn stage(
             }
             (
                 program,
-                import
-                    .samples
-                    .into_iter()
-                    .map(|sample| (sample, 1))
-                    .collect(),
+                samples,
                 import.parameter_overrides,
                 report_with_summary(
                     json!({
@@ -475,14 +484,6 @@ fn stage(
     if samples.is_empty() || report["imported"].as_u64() == Some(0) {
         return Err(NO_ZONES);
     }
-    let samples = samples
-        .into_iter()
-        .map(|(audio, channels)| {
-            check_cancelled(cancelled)?;
-            PreparedAudio::stage(Arc::new(audio), channels)
-                .map_err(|_| "Could not stage Mosaic sample audio")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     check_cancelled(cancelled)?;
     Ok(StagedMosaicImport {
         program,
@@ -492,89 +493,138 @@ fn stage(
     })
 }
 
-type ConvertedSfz = (String, Vec<(Audio, u16)>, Vec<(&'static str, f32)>, Value);
+/// The samples of one SFZ, each converted to a private WAV file as it is found. Only one block of
+/// audio is in memory, whatever the size of the instrument.
+pub struct SfzSamples {
+    files: Vec<StagedWav>,
+    frames_left: usize,
+}
+
+impl Default for SfzSamples {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            frames_left: MAX_MOSAIC_PCM_FRAMES,
+        }
+    }
+}
+
+impl SfzSamples {
+    /// Take the readable part of a WAV, FLAC or MP3 file, as Nota's decoder does. Returns false
+    /// for a file without any, which leaves its zones out.
+    pub fn add(
+        &mut self,
+        source: File,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool, &'static str> {
+        enum Failure {
+            Source(ImportError),
+            Staging,
+        }
+        impl From<ProjectError> for Failure {
+            fn from(_: ProjectError) -> Self {
+                Self::Staging
+            }
+        }
+        if !source.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Ok(false);
+        }
+        let staged = StreamedAudio::stage_wav_with(|out| {
+            convert_to_wav(source, out, self.frames_left, &cancelled)
+                .map(|_| ())
+                .map_err(Failure::Source)
+        });
+        check_cancelled(&cancelled)?;
+        match staged {
+            Ok(audio) => {
+                self.frames_left -= audio.source().frames;
+                self.files.push(audio.into());
+                Ok(true)
+            }
+            Err(Failure::Source(ImportError::TooLarge)) => {
+                Err("The SFZ articulation exceeds the decoded frame limit")
+            }
+            // A full disk is not a damaged sample.
+            Err(Failure::Source(ImportError::Io(error)))
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ) =>
+            {
+                Err(STAGE_FAILED)
+            }
+            Err(Failure::Source(_)) => Ok(false),
+            Err(Failure::Staging) => Err(STAGE_FAILED),
+        }
+    }
+
+    pub fn into_files(self) -> Vec<StagedWav> {
+        self.files
+    }
+}
+
+type ConvertedSfz = (String, Vec<MosaicSample>, Vec<(&'static str, f32)>, Value);
 
 fn prepare_sfz(
     source: File,
     controllers: &str,
-    mut open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
+    open_dependency: impl FnMut(&str) -> io::Result<Option<File>>,
     script: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<ConvertedSfz, &'static str> {
+    let open_dependency = RefCell::new(open_dependency);
+    let error = Cell::new(None);
+    let mut samples = SfzSamples::default();
     let text = read_text(source, MAX_SFZ_TEXT_BYTES)?;
-    let mut bytes_left = MAX_SFZ_TEXT_BYTES - text.len();
-    let mut error = None;
+    let mut bytes_left = MAX_SFZ_TEXT_BYTES.saturating_sub(text.len());
     let import = convert_sfz(
         "Instrument.sfz",
         &text,
         &controller_values(controllers),
         |name| {
-            if error.is_some() {
+            if error.get().is_some() {
                 return None;
             }
             match check_cancelled(cancelled).and_then(|_| {
-                let Some(file) = open_dependency(name).map_err(|_| INPUT_FAILED)? else {
+                let Ok(Some(file)) = (open_dependency.borrow_mut())(name) else {
                     return Ok(None);
                 };
                 let body = read_text(file, bytes_left)?;
-                bytes_left -= body.len();
+                bytes_left = bytes_left.saturating_sub(body.len());
                 Ok(Some(body))
             }) {
                 Ok(body) => body,
                 Err(message) => {
-                    error = Some(message);
+                    error.set(Some(message));
                     None
                 }
             }
         },
-        |name| Some(name.to_owned()),
+        |name| {
+            if error.get().is_some() {
+                return None;
+            }
+            // Nota counts a sample it cannot find and imports the rest (SfzImporter.cs 180).
+            let added = check_cancelled(cancelled).and_then(|_| {
+                match (open_dependency.borrow_mut())(name) {
+                    Ok(Some(file)) => samples.add(file, cancelled),
+                    _ => Ok(false),
+                }
+            });
+            added
+                .unwrap_or_else(|message| {
+                    error.set(Some(message));
+                    false
+                })
+                .then(|| name.to_owned())
+        },
     );
-    if let Some(message) = error {
+    if let Some(message) = error.get() {
         return Err(message);
     }
     let import = import.map_err(|_| "Could not parse the approved SFZ within its import limits")?;
-    if import.summary.missing_includes > 0 {
+    if import.summary.missing_includes > 0 && import.summary.imported == 0 {
         return Err("Select every SFZ include referenced by the instrument");
-    }
-    let mut frames_left = MAX_SFZ_FRAMES;
-    let mut wav_bytes_left = MAX_SFZ_WAV_BYTES;
-    let mut samples = Vec::with_capacity(import.sample_paths.len());
-    for path in import.sample_paths {
-        check_cancelled(cancelled)?;
-        if !path
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("wav"))
-        {
-            return Err("This SFZ import requires WAV samples");
-        }
-        let file = open_dependency(&path)
-            .map_err(|_| INPUT_FAILED)?
-            .ok_or("Select every WAV sample used by the SFZ articulation")?;
-        let metadata = file.metadata().map_err(|_| INPUT_FAILED)?;
-        if !metadata.is_file() {
-            return Err(INPUT_FAILED);
-        }
-        wav_bytes_left = wav_bytes_left
-            .checked_sub(metadata.len())
-            .ok_or("The SFZ articulation exceeds the input WAV byte limit")?;
-        let mut wav = WavReader::open(file).map_err(|_| "Could not decode an approved SFZ WAV")?;
-        frames_left = frames_left
-            .checked_sub(wav.len())
-            .ok_or("The SFZ articulation exceeds the decoded frame limit")?;
-        if wav.is_empty() {
-            return Err("An SFZ sample has no audio frames");
-        }
-        let mut frames = vec![[0.; 2]; wav.len()];
-        if wav.read_frames(0, &mut frames).map_err(|_| INPUT_FAILED)? != frames.len() {
-            return Err(INPUT_FAILED);
-        }
-        samples.push((
-            Audio {
-                sample_rate: wav.sample_rate(),
-                frames,
-            },
-            wav.channels(),
-        ));
     }
     let r = &import.summary;
     let ignored = ignored(r.ignored.iter().map(|(k, &v)| (k.as_str(), v)));
@@ -600,8 +650,12 @@ fn prepare_sfz(
         "missing": r.missing,
         "controllers": controllers,
     });
+    let samples: Vec<_> = samples.into_files().into_iter().map(Into::into).collect();
     if script {
         report["samples"] = json!(samples.len());
+    }
+    if r.missing_includes > 0 {
+        report["missingIncludes"] = json!(r.missing_includes);
     }
     Ok((
         import.program,
@@ -612,11 +666,7 @@ fn prepare_sfz(
 }
 
 fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), &'static str> {
-    if cancelled() {
-        Err("The import is no longer active")
-    } else {
-        Ok(())
-    }
+    if cancelled() { Err(INACTIVE) } else { Ok(()) }
 }
 
 fn read_bytes(file: File, limit: usize) -> Result<Vec<u8>, &'static str> {
@@ -635,12 +685,7 @@ fn read_bytes(file: File, limit: usize) -> Result<Vec<u8>, &'static str> {
 }
 
 fn read_text(file: File, limit: usize) -> Result<String, &'static str> {
-    let bytes = read_bytes(file, limit)?;
-    let mut text = String::from_utf8(bytes).map_err(|_| "SFZ source must use UTF-8 text")?;
-    if text.starts_with('\u{feff}') {
-        text.drain(..3);
-    }
-    Ok(text)
+    Ok(sfz_text(&read_bytes(file, limit)?))
 }
 
 fn preset_selector(preset: &str) -> Result<Sf2PresetSelector<'_>, &'static str> {
@@ -710,21 +755,26 @@ fn report_with_summary(
     ignored: &[(&str, usize)],
     script: bool,
 ) -> Value {
+    // Zones whose sample is not there. An SF2 reports skipped zones under its own name.
+    let missing = report["missing"].as_u64().unwrap_or_default();
     if script {
-        report["summary"] = json!(summary(imported, &[]));
+        report["summary"] = json!(summary(imported, missing, &[]));
         report["ignoredFamilies"] = json!(ignored.len());
     } else {
-        report["summary"] = json!(summary(imported, ignored));
+        report["summary"] = json!(summary(imported, missing, ignored));
         report["ignored"] = json!(ignored_rows(ignored));
     }
     report
 }
 
-fn summary(imported: usize, ignored: &[(&str, usize)]) -> String {
+fn summary(imported: usize, missing: u64, ignored: &[(&str, usize)]) -> String {
     let mut text = format!(
         "Imported {imported} zone{}",
         if imported == 1 { "" } else { "s" }
     );
+    if missing > 0 {
+        text.push_str(&format!("; {missing} missing"));
+    }
     if !ignored.is_empty() {
         let families: Vec<_> = ignored.iter().take(4).map(|(key, _)| *key).collect();
         text.push_str("; ignored: ");

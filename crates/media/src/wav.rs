@@ -85,6 +85,20 @@ impl WaveFormat {
         usize::from(self.encoding.bytes() * self.channels)
     }
 
+    /// The whole frames in `bytes` of data. `fact` is the length in the fact chunk.
+    fn frames(&self, bytes: usize, fact: Option<u32>) -> usize {
+        let Some(blocks) = self.blocks else {
+            return bytes / self.frame_size();
+        };
+        let coded = blocks.frames(bytes);
+        // dr_wav trusts the fact chunk for this kind alone. The encoder fills the last block
+        // with silence.
+        match (self.encoding, fact) {
+            (Encoding::MsAdpcm, Some(frames)) if frames != 0 => coded.min(frames as usize),
+            _ => coded,
+        }
+    }
+
     fn read(input: &mut impl Read, size: u32, chamber: bool) -> Result<Self, MediaError> {
         if size < 16 || size == 17 {
             return Err(MediaError::InvalidWav("truncated fmt chunk"));
@@ -97,12 +111,13 @@ impl WaveFormat {
         let block_align = le_u16(&fmt[12..14]);
         let bits = le_u16(&fmt[14..16]);
 
-        if !(matches!(channels, 1 | 2) || chamber && channels == 4) {
-            return Err(MediaError::UnsupportedWav(if chamber {
-                "expected mono, stereo, or four-channel audio"
-            } else {
-                "expected mono or stereo"
-            }));
+        let (limit, expected) = if chamber {
+            (256, "expected 1 to 256 channels")
+        } else {
+            (2, "expected mono or stereo")
+        };
+        if !(1..=limit).contains(&channels) {
+            return Err(MediaError::UnsupportedWav(expected));
         }
         if sample_rate == 0 {
             return Err(MediaError::InvalidSampleRate(sample_rate));
@@ -120,7 +135,9 @@ impl WaveFormat {
                 let extension = read_bytes::<22>(input)?;
                 let valid_bits = le_u16(&extension[0..2]);
                 let channel_mask = le_u32(&extension[2..6]);
-                if channel_mask != 0 && channel_mask.count_ones() != u32::from(channels) {
+                // Speaker positions carry no meaning for an impulse response.
+                if !chamber && channel_mask != 0 && channel_mask.count_ones() != u32::from(channels)
+                {
                     return Err(MediaError::InvalidWav("inconsistent channel mask"));
                 }
                 let guid_tail = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
@@ -182,6 +199,8 @@ struct WaveLayout {
     data_offset: u64,
     data_size: usize,
     frames: usize,
+    /// Frames named by the data chunk. An import can hold fewer.
+    declared: usize,
 }
 
 struct Rf64 {
@@ -213,7 +232,6 @@ impl WaveLayout {
     fn read(
         input: &mut (impl Read + Seek),
         file_size: u64,
-        has_suffix: bool,
         chamber: bool,
     ) -> Result<Self, MediaError> {
         input.seek(SeekFrom::Start(0))?;
@@ -234,12 +252,7 @@ impl WaveLayout {
             .checked_add(8)
             .ok_or(MediaError::TooLarge)?;
         let mut offset = rf64.as_ref().map_or(12, |ds| ds.end);
-        let length_matches = if has_suffix {
-            riff_end < file_size
-        } else {
-            riff_end == file_size
-        };
-        if riff_end < offset || !length_matches {
+        if riff_end < offset || riff_end != file_size {
             return Err(MediaError::InvalidWav("inconsistent RIFF length"));
         }
         input.seek(SeekFrom::Start(offset))?;
@@ -287,26 +300,13 @@ impl WaveLayout {
         let format = format.ok_or(MediaError::InvalidWav("missing fmt chunk"))?;
         let (data_offset, data_size) = data.ok_or(MediaError::InvalidWav("missing data chunk"))?;
         let bytes = usize::try_from(data_size).map_err(|_| MediaError::TooLarge)?;
-        if let Some(blocks) = format.blocks {
-            let coded = blocks.frames(bytes);
-            // dr_wav trusts the length in the fact chunk for this kind alone. The encoder
-            // fills the last block with silence.
-            let frames = match (format.encoding, fact) {
-                (Encoding::MsAdpcm, Some(frames)) if frames != 0 => coded.min(frames as usize),
-                _ => coded,
-            };
-            return Ok(Self {
-                frames,
-                format,
-                data_offset,
-                data_size: bytes,
-            });
-        }
-        if bytes % format.frame_size() != 0 {
+        if format.blocks.is_none() && bytes % format.frame_size() != 0 {
             return Err(MediaError::InvalidWav("data ends in a partial frame"));
         }
-        let frames = bytes / format.frame_size();
-        if rf64.is_some_and(|ds| ds.frames != 0 && ds.frames != frames as u64) {
+        let frames = format.frames(bytes, fact);
+        if format.blocks.is_none()
+            && rf64.is_some_and(|ds| ds.frames != 0 && ds.frames != frames as u64)
+        {
             return Err(MediaError::InvalidWav("inconsistent RF64 sample count"));
         }
         Ok(Self {
@@ -314,7 +314,71 @@ impl WaveLayout {
             format,
             data_offset,
             data_size: bytes,
+            declared: frames,
         })
+    }
+
+    /// Find the audio in a file that may be cut short, the way Nota's importer does: skip the RIFF
+    /// length, stop at the first data chunk and keep the whole frames that the file still holds.
+    fn read_import(
+        input: &mut (impl Read + Seek),
+        file_size: u64,
+        chamber: bool,
+    ) -> Result<Self, MediaError> {
+        input.seek(SeekFrom::Start(0))?;
+        let header = read_bytes::<12>(input)?;
+        let declared = le_u32(&header[4..8]);
+        let rf64 = match (&header[..4], &header[8..]) {
+            // The shortest header a reader can use is 36 bytes.
+            (b"RIFF", b"WAVE") if declared >= 36 => None,
+            (b"RF64", b"WAVE") if declared == u32::MAX => Some(Rf64::read(input)?),
+            _ => {
+                return Err(MediaError::UnsupportedWav(
+                    "expected little-endian RIFF or RF64 WAVE",
+                ));
+            }
+        };
+        let mut offset = rf64.as_ref().map_or(12, |ds| ds.end);
+        input.seek(SeekFrom::Start(offset))?;
+        let mut format = None;
+        let mut fact = None;
+        while offset + 8 <= file_size {
+            let chunk = read_bytes::<8>(input)?;
+            let declared = le_u32(&chunk[4..8]);
+            let payload = offset + 8;
+            if &chunk[..4] == b"data" {
+                let format: WaveFormat =
+                    format.ok_or(MediaError::InvalidWav("missing fmt chunk"))?;
+                let available = file_size - payload;
+                let size = match &rf64 {
+                    Some(ds) if declared == u32::MAX => ds.data_size,
+                    // Recorders leave this value when they never come back to the header.
+                    None if declared == u32::MAX => available,
+                    _ => u64::from(declared),
+                };
+                let bytes = |size: u64| usize::try_from(size).map_err(|_| MediaError::TooLarge);
+                let data_size = bytes(size.min(available))?;
+                return Ok(Self {
+                    data_offset: payload,
+                    data_size,
+                    frames: format.frames(data_size, fact),
+                    declared: format.frames(bytes(size)?, fact),
+                    format,
+                });
+            }
+            match &chunk[..4] {
+                b"fmt " if format.is_none() => {
+                    format = Some(WaveFormat::read(input, declared, chamber)?);
+                }
+                b"fact" if fact.is_none() && declared >= 4 => {
+                    fact = Some(le_u32(&read_bytes::<4>(input)?));
+                }
+                _ => {}
+            }
+            offset = payload + u64::from(declared) + u64::from(declared % 2);
+            input.seek(SeekFrom::Start(offset))?;
+        }
+        Err(MediaError::InvalidWav("missing data chunk"))
     }
 
     fn decode_blocks<const N: usize>(
@@ -360,7 +424,27 @@ impl WaveLayout {
             return self.decode_blocks(blocks, input, start, length, emit);
         }
         let sample_size = usize::from(format.encoding.bytes());
-        let frame_size = format.frame_size();
+        let channels = usize::from(format.channels);
+        self.read_frames(input, start, length, |index, frame| {
+            let samples = std::array::from_fn(|channel| {
+                let offset = channel.min(channels - 1) * sample_size;
+                format.encoding.decode(&frame[offset..offset + sample_size])
+            });
+            validate_frame(samples, index)?;
+            emit(samples);
+            Ok(())
+        })
+    }
+
+    /// Pass the index and the encoded bytes of each frame to `emit`.
+    fn read_frames(
+        &self,
+        input: &mut (impl Read + Seek),
+        start: usize,
+        length: usize,
+        mut emit: impl FnMut(usize, &[u8]) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        let frame_size = self.format.frame_size();
         input.seek(SeekFrom::Start(
             self.data_offset + (start * frame_size) as u64,
         ))?;
@@ -372,13 +456,7 @@ impl WaveLayout {
             let count = remaining.min(block);
             input.read_exact(&mut buffer[..count])?;
             for frame in buffer[..count].chunks_exact(frame_size) {
-                let channels = usize::from(format.channels);
-                let samples = std::array::from_fn(|channel| {
-                    let offset = channel.min(channels - 1) * sample_size;
-                    format.encoding.decode(&frame[offset..offset + sample_size])
-                });
-                validate_frame(samples, index)?;
-                emit(samples);
+                emit(index, frame)?;
                 index += 1;
             }
             remaining -= count;
@@ -403,7 +481,7 @@ impl WavReader {
         Self::open_channels(file, max_bytes, false)
     }
 
-    /// Open an impulse-response WAV, preserving the interleaved order of four-channel sources.
+    /// Open an impulse-response WAV with any channel count. Read it with `read_interleaved`.
     pub fn open_chamber(file: File) -> Result<Self, MediaError> {
         Self::open_channels(file, u64::MAX, true)
     }
@@ -414,17 +492,22 @@ impl WavReader {
             return Err(MediaError::TooLarge);
         }
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size, false, chamber)?;
+        let layout = WaveLayout::read(&mut input, file_size, chamber)?;
         Ok(Self { input, layout })
     }
 
-    /// Decode a complete RIFF/WAVE prefix followed by extra bytes.
-    /// Use for sample analysis. Project assets require an exact extent.
-    pub fn open_with_riff_suffix(file: File) -> Result<Self, MediaError> {
+    /// Open a file the user is importing. A cut or mislabelled file yields the whole frames before
+    /// its end. Project assets require an exact extent, so they use the other constructors.
+    pub fn open_import(file: File, chamber: bool) -> Result<Self, MediaError> {
         let file_size = file.metadata()?.len();
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size, true, false)?;
+        let layout = WaveLayout::read_import(&mut input, file_size, chamber)?;
         Ok(Self { input, layout })
+    }
+
+    /// Frames named by the header. Only [`Self::open_import`] can return fewer.
+    pub fn declared_len(&self) -> usize {
+        self.layout.declared
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -455,36 +538,46 @@ impl WavReader {
 
     /// Decode at most `out.len()` frames, leaving any tail after EOF untouched.
     pub fn read_frames(&mut self, start: usize, out: &mut [[f32; 2]]) -> Result<usize, MediaError> {
-        if self.channels() == 4 {
-            return Err(MediaError::UnsupportedWav(
-                "use the four-channel WAV reader",
-            ));
+        if self.channels() > 2 {
+            return Err(MediaError::UnsupportedWav("expected mono or stereo"));
         }
-        self.read_channel_frames(start, out)
-    }
-
-    pub fn read_quad_frames(
-        &mut self,
-        start: usize,
-        out: &mut [[f32; 4]],
-    ) -> Result<usize, MediaError> {
-        if self.channels() != 4 {
-            return Err(MediaError::UnsupportedWav("expected four-channel audio"));
-        }
-        self.read_channel_frames(start, out)
-    }
-
-    fn read_channel_frames<const N: usize>(
-        &mut self,
-        start: usize,
-        out: &mut [[f32; N]],
-    ) -> Result<usize, MediaError> {
         let length = self.layout.frames.saturating_sub(start).min(out.len());
         if length != 0 {
             let mut frames = out.iter_mut();
             self.layout
                 .decode(&mut self.input, start, length, |value| {
                     *frames.next().expect("frame within requested output") = value;
+                })?;
+        }
+        Ok(length)
+    }
+
+    /// Decode every channel in file order. `out` holds whole frames, and any tail after EOF is
+    /// left untouched. Returns the number of frames.
+    pub fn read_interleaved(&mut self, start: usize, out: &mut [f32]) -> Result<usize, MediaError> {
+        let WaveFormat {
+            channels, encoding, ..
+        } = self.layout.format;
+        let mut frames = out.chunks_exact_mut(usize::from(channels));
+        let length = self.layout.frames.saturating_sub(start).min(frames.len());
+        if let Some(blocks) = self.layout.format.blocks {
+            self.layout
+                .decode_blocks::<2>(blocks, &mut self.input, start, length, |samples| {
+                    let out = frames.next().expect("frame within requested output");
+                    out.copy_from_slice(&samples[..out.len()]);
+                })?;
+        } else if length != 0 {
+            self.layout
+                .read_frames(&mut self.input, start, length, |frame, bytes| {
+                    let out = frames.next().expect("frame within requested output");
+                    let samples = bytes.chunks_exact(usize::from(encoding.bytes()));
+                    for (channel, (sample, bytes)) in out.iter_mut().zip(samples).enumerate() {
+                        *sample = encoding.decode(bytes);
+                        if !sample.is_finite() {
+                            return Err(MediaError::NonFiniteSample { frame, channel });
+                        }
+                    }
+                    Ok(())
                 })?;
         }
         Ok(length)
@@ -557,7 +650,7 @@ impl Audio {
         size: u64,
         limit: Option<u64>,
     ) -> Result<(Self, u16), MediaError> {
-        let layout = WaveLayout::read(&mut input, size, false, false)?;
+        let layout = WaveLayout::read(&mut input, size, false)?;
         let channels = layout.format.channels;
         let decoded_bytes = (layout.frames as u64)
             .checked_mul(u64::from(channels) * size_of::<f32>() as u64)

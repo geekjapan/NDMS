@@ -66,6 +66,12 @@ fn reader(bytes: &[u8]) -> Result<WavReader, MediaError> {
     WavReader::open(file)
 }
 
+fn import(bytes: &[u8]) -> Result<WavReader, MediaError> {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(bytes).unwrap();
+    WavReader::open_import(file, false)
+}
+
 fn read(bytes: &[u8]) -> Result<Vec<[i16; 2]>, MediaError> {
     let (audio, _) = Audio::read_wav_bytes_with_decoded_limit(bytes, 1 << 20)?;
     let whole = |value: f32| (value * 32768.0) as i16;
@@ -175,6 +181,56 @@ fn damaged_compressed_files_are_refused() {
     ));
 }
 
+/// The importer takes what a cut file still holds, here up to the last whole group of a block.
+#[test]
+fn a_cut_compressed_import_keeps_the_frames_before_the_cut() {
+    let whole = |frames: Vec<[f32; 2]>| -> Vec<[i16; 2]> {
+        let whole = |value: f32| (value * 32768.0) as i16;
+        frames.into_iter().map(|frame| frame.map(whole)).collect()
+    };
+    let stereo = ima(2, 64, IMA_STEREO);
+    let cut = &stereo[..stereo.len() - (IMA_STEREO.len() - 64 - 26)];
+    assert!(reader(cut).is_err());
+    let mut import_reader = import(cut).unwrap();
+    assert_eq!(import_reader.declared_len(), IMA_FRAMES.len());
+    assert_eq!(import_reader.len(), 57 + 17);
+    let mut frames = vec![[0.0; 2]; 200];
+    let count = import_reader.read_frames(0, &mut frames).unwrap();
+    frames.truncate(count);
+    assert_eq!(whole(frames), IMA_FRAMES[..57 + 17]);
+
+    // The fact chunk still ends a whole Microsoft file early, and a cut one ends sooner.
+    let exact = microsoft(2, 64, Some(100), MS_STEREO);
+    assert_eq!(import(&exact).unwrap().len(), 100);
+    let cut = &exact[..exact.len() - (MS_STEREO.len() - 64)];
+    let first = import(cut).unwrap();
+    assert_eq!((first.len(), first.declared_len()), (52, 100));
+
+    // The reader for many channels gives the same samples in file order.
+    for (bytes, channels) in [(&stereo, 2), (&ima(1, 32, IMA_MONO), 1)] {
+        // A frame that does not fit whole is left out.
+        let mut interleaved = vec![9.0; 6 * channels - 1];
+        let mut pairs = [[0.0; 2]; 5];
+        let mut reader = reader(bytes).unwrap();
+        let fits = interleaved.len() / channels;
+        assert_eq!(reader.read_interleaved(55, &mut interleaved).unwrap(), fits);
+        reader.read_frames(55, &mut pairs).unwrap();
+        let expected: Vec<_> = pairs.iter().flat_map(|pair| &pair[..channels]).collect();
+        assert!(interleaved.iter().zip(expected).all(|(a, b)| a == b));
+        assert!(
+            interleaved[5 * channels..]
+                .iter()
+                .all(|value| *value == 9.0)
+        );
+        assert_eq!(
+            reader
+                .read_interleaved(usize::MAX, &mut interleaved)
+                .unwrap(),
+            0
+        );
+    }
+}
+
 #[test]
 fn an_rf64_size_table_is_skipped() {
     let data = [0.5_f32, -0.25].map(f32::to_le_bytes).concat();
@@ -198,6 +254,13 @@ fn an_rf64_size_table_is_skipped() {
     let mut short = bytes.clone();
     short[16..20].copy_from_slice(&27_u32.to_le_bytes());
     assert!(Audio::read_wav_bytes_with_decoded_limit(&short, 1 << 20).is_err());
+    // The importer skips the same table.
+    let mut frames = [[0.0; 2]; 3];
+    assert_eq!(
+        import(&bytes).unwrap().read_frames(0, &mut frames).unwrap(),
+        2
+    );
+    assert_eq!(frames[..2], audio.frames);
     let mut long = bytes;
     long[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(Audio::read_wav_bytes_with_decoded_limit(&long, 1 << 20).is_err());

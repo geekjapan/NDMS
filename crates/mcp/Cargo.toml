@@ -16,6 +16,7 @@ ndms-analysis = { path = "../analysis" }
 ndms-assistant = { path = "../assistant" }
 ndms-custom = { path = "../custom" }
 ndms-effects = { path = "../effects" }
+ndms-import = { path = "../import" }
 ndms-instruments = { path = "../instruments" }
 ndms-media = { path = "../media" }
 ndms-midi-effects = { path = "../midi-effects" }

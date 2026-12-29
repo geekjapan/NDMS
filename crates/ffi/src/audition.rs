@@ -672,8 +672,11 @@ fn keys_tone(rate: u32) -> Audio {
 }
 
 fn read_audio(path: &str) -> Option<Audio> {
-    let (audio, _) = ndms_import::decode(Path::new(path)).ok()?;
-    (!audio.frames.is_empty() && audio.frames.len() <= MAX_FRAMES).then_some(audio)
+    // Nota auditions what it can read of a damaged file (AudioFile.cpp 56-78).
+    let audio = ndms_import::decode_preview(Path::new(path), MAX_FRAMES, || false)
+        .ok()?
+        .audio;
+    (!audio.frames.is_empty()).then_some(audio)
 }
 
 fn interpolate(frames: &[Frame], position: f64) -> Frame {
@@ -1584,6 +1587,24 @@ mod tests {
         let (min, max) = peaks(rig.0);
         assert!((min - (-0.066_369_91)).abs() < 1e-6);
         assert!((max - 0.176_986_44).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_cut_source_file_is_auditioned_up_to_the_cut() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cut.wav");
+        let name = fixture(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        // Both impulses are before the cut.
+        for length in [bytes.len(), 44 + 2_000 * 8 + 5] {
+            std::fs::write(&path, &bytes[..length]).unwrap();
+            let rig = Owned::new();
+            unsafe {
+                assert_eq!(nota_audition_set_source_file(rig.0, name.as_ptr(), 0.25), 1);
+                nota_audition_render(rig.0, ptr::null(), 0, 120.0, 0.0, 0.4, 0);
+            }
+            assert_eq!(peaks(rig.0), (-0.25, 0.5));
+        }
     }
 
     #[test]

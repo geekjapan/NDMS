@@ -212,6 +212,32 @@ fn f1273_installed_packs_are_listed_under_mosaic_and_load_without_a_file_being_w
     assert!(studio.y("パック").is_some());
 }
 
+/// The zones of a sample that is gone stay out, as in main's MCP path.
+#[test]
+fn f1273_a_pack_that_lost_a_sample_loads_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples = dir.path().canonicalize().unwrap().join("Samples");
+    packs(&samples);
+    let mut studio = Studio::new(&samples);
+    studio.open();
+    studio.click("Packs");
+    studio.click("bars and bells");
+    let bells = ["bell_c4.wav", "bell_g4.wav"];
+    let [low, high] = bells.map(|name| samples.join("Downloaded/bars and bells").join(name));
+    std::fs::remove_file(high).unwrap();
+    studio.click("Bell");
+    studio.wait("track", |studio, _| studio.edits.is_some());
+    let track = studio.edits.take().unwrap().created_track.unwrap();
+    assert_eq!(studio.session.mosaic_zone_layout(track).unwrap().len(), 1);
+
+    std::fs::remove_file(low).unwrap();
+    let before = studio.session.stamp();
+    let bell = studio.browser.devices.packs.find("Bell").unwrap();
+    let error = bell.prepare(&|| false).err().unwrap();
+    assert!(error.starts_with("Could not read the samples of this pack"));
+    assert_eq!(studio.session.stamp(), before);
+}
+
 #[test]
 fn f1273_search_reaches_pack_presets_and_the_preview_plays_the_pack() {
     let dir = tempfile::tempdir().unwrap();

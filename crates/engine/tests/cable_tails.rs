@@ -26,18 +26,40 @@ fn lane(id: &str, value: f32) -> Value {
 }
 
 fn song(kind: i32, bytes: &[u8], lanes: &[Value], rate: u32) -> Renderer {
+    song_at((120., 0.25), kind, bytes, lanes, rate)
+}
+
+fn song_at(
+    (bpm, beats): (f64, f64),
+    kind: i32,
+    bytes: &[u8],
+    lanes: &[Value],
+    rate: u32,
+) -> Renderer {
     let (doc, state) = ProjectDocument::new().with_plugin_state(bytes).unwrap();
     let doc = doc
-        .with_manifest(json!({"formatVersion":39,"tracks":[{
-            "type":1,"instrument":{"kind":kind,"state":state},"automation":lanes,
-            "midiClips":[{"startBeat":0,"lengthBeats":0.25,
-                "notes":[{"pitch":62,"velocity":1.0,"start":0,"length":0.25}]}]
-        }]}))
+        .with_manifest(
+            json!({"formatVersion":39,"transport":{"bpm":bpm},"tracks":[{
+                "type":1,"instrument":{"kind":kind,"state":state},"automation":lanes,
+                "midiClips":[{"startBeat":0,"lengthBeats":beats,
+                    "notes":[{"pitch":62,"velocity":1.0,"start":0,"length":beats}]}]
+            }]}),
+        )
         .unwrap();
     Renderer::prepare(&doc, rate).unwrap()
 }
 
-fn prepare(branch: &Chain, in_rack: bool, mut lanes: Vec<Value>, rate: u32) -> Renderer {
+fn prepare(branch: &Chain, in_rack: bool, lanes: Vec<Value>, rate: u32) -> Renderer {
+    prepare_at((120., 0.25), branch, in_rack, lanes, rate)
+}
+
+fn prepare_at(
+    song: (f64, f64),
+    branch: &Chain,
+    in_rack: bool,
+    mut lanes: Vec<Value>,
+    rate: u32,
+) -> Renderer {
     if in_rack {
         let mut rack = RackState::empty(RackKind::Instrument);
         rack.chains.push(branch.clone());
@@ -45,10 +67,16 @@ fn prepare(branch: &Chain, in_rack: bool, mut lanes: Vec<Value>, rate: u32) -> R
             lane["chain"] = json!(0);
             lane["slot"] = json!(-1);
         }
-        song(3, &rack.encode().unwrap(), &lanes, rate)
+        song_at(song, 3, &rack.encode().unwrap(), &lanes, rate)
     } else {
         let child = &branch.instrument;
-        song(child.kind, child.payload.bytes().unwrap(), &lanes, rate)
+        song_at(
+            song,
+            child.kind,
+            child.payload.bytes().unwrap(),
+            &lanes,
+            rate,
+        )
     }
 }
 
@@ -360,4 +388,46 @@ fn consort_inverted_macro_crossfade_can_connect_jacks_but_a_jump_cannot() {
     );
     control["points"].as_array_mut().unwrap().remove(1);
     assert!(song(3, &bytes, &[control], 48000).duration_frames() > dry);
+}
+
+/// A recorded Reset is one frame long at the rate it was recorded at (`trigger_return` in the
+/// desktop's `record/parameters.rs`). At another rate or tempo it can fall between two frames.
+#[test]
+fn a_recorded_pendulum_reset_is_heard_at_every_rate_and_tempo() {
+    let preset = chain(8, &[]);
+    let play = |rack: bool, bpm: f64, rate: u32, pulse: Option<(f64, f64)>| {
+        let points = match pulse {
+            Some((start, end)) => json!([
+                {"beat":0,"value":0}, {"beat":start,"value":0},
+                {"beat":start,"value":1}, {"beat":end,"value":0}
+            ]),
+            None => json!([{"beat":0,"value":0}]),
+        };
+        let lane = json!({"target":3,"pluginParamId":"reset","points":points});
+        let mut renderer = prepare_at((bpm, 2.), &preset, rack, vec![lane], rate);
+        let mut sound = vec![[0.; 2]; (1.5 * 60. / bpm * f64::from(rate)) as usize];
+        renderer.process(&mut sound);
+        sound
+    };
+    let mut silent = Vec::new();
+    for rack in [false, true] {
+        for (recorded, played) in [(48_000, 48_000), (96_000, 44_100), (44_100, 96_000)] {
+            for (recorded_bpm, bpm) in [(120., 120.), (90., 174.)] {
+                let frame = bpm / 60. / f64::from(played);
+                let without = play(rack, bpm, played, None);
+                for step in 0..6 {
+                    let start = 0.1 + f64::from(step) * 0.00137;
+                    let end = start + recorded_bpm / 60. / f64::from(recorded);
+                    let heard = play(rack, bpm, played, Some((start, end)));
+                    let at = (start / frame).ceil() * frame;
+                    let exact = play(rack, bpm, played, Some((at, at + frame)));
+                    assert_ne!(exact, without, "the reference reset is audible");
+                    if heard != exact {
+                        silent.push((rack, recorded, played, bpm, step, heard == without));
+                    }
+                }
+            }
+        }
+    }
+    assert!(silent.is_empty(), "{} of 72: {silent:?}", silent.len());
 }

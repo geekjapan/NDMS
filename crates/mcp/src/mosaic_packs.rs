@@ -7,7 +7,9 @@ use std::fmt::Write;
 
 use ndms_instruments::{MOSAIC_SAMPLE_PREFIX, REGISTRATIONS};
 use ndms_project::PreparedAudio;
-use ndms_session::{EditPreview, PreparedMosaicPresetProgram, ProjectSession, Stamp, TrackId};
+use ndms_session::{
+    EditPreview, MosaicSample, PreparedMosaicPresetProgram, ProjectSession, Stamp, TrackId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -15,7 +17,7 @@ use crate::{HostAction, HostRequest, HostRequestError, protocol};
 
 const MOSAIC: i32 = 17;
 const MAX_PROGRAM_BYTES: usize = 4 * 1024 * 1024;
-const MAX_FILES: usize = 1024;
+const MAX_FILES: usize = 4096;
 const INVALID: &str = "Invalid Mosaic preset";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -108,6 +110,26 @@ pub struct MosaicPresetPlan {
     pub program: Option<String>,
     pub sample_paths: Vec<String>,
     parameters: BTreeMap<String, f32>,
+}
+
+impl MosaicPresetPlan {
+    /// Keep the samples that could be read. The program counts the zones of the others.
+    pub fn with_readable<T>(mut self, samples: Vec<Option<T>>) -> (Self, Vec<T>) {
+        if samples.iter().any(Option::is_none) {
+            let mut left = 0..;
+            let slots: Vec<_> = samples
+                .iter()
+                .map(|sample| sample.as_ref().and_then(|_| left.next()))
+                .collect();
+            self.program = self
+                .program
+                .map(|program| ndms_instruments::mosaic_program_with_samples(&program, &slots));
+            let mut slots = slots.iter();
+            self.sample_paths
+                .retain(|_| slots.next().is_some_and(Option::is_some));
+        }
+        (self, samples.into_iter().flatten().collect())
+    }
 }
 
 impl MosaicPresetDocument {
@@ -301,10 +323,12 @@ impl MosaicPresetDocument {
                     writeln!(normalized, "{line}").unwrap();
                 }
                 // The imported source and report can carry paths from another machine.
-                Some("ccs" | "report" | "rign") => (),
-                _ => return Err(INVALID),
+                // Nota also skips a record it does not know (MosaicProgram.cpp 64-116).
+                Some(_) => (),
             }
-            if plan.sample_paths.len() > MAX_FILES || zones > 4096 {
+            if plan.sample_paths.len() > MAX_FILES
+                || zones > ndms_instruments::mosaic_sfz::MAX_REGIONS
+            {
                 return Err(INVALID);
             }
         }
@@ -554,7 +578,7 @@ impl HostRequest {
         self,
         session: &ProjectSession,
         plan: MosaicPresetPlan,
-        samples: Vec<PreparedAudio>,
+        samples: Vec<impl Into<MosaicSample>>,
     ) -> Result<PreparedMosaicPreset, HostRequestError> {
         self.prepare_mosaic_preset_at(session)?
             .prepare(plan, samples)
@@ -645,7 +669,7 @@ impl MosaicPresetLoadWork {
     pub fn prepare(
         self,
         plan: MosaicPresetPlan,
-        samples: Vec<PreparedAudio>,
+        samples: Vec<impl Into<MosaicSample>>,
     ) -> Result<PreparedMosaicPreset, HostRequestError> {
         if self.is_cancelled() {
             self.reject(HostRequestError::Disconnected);
