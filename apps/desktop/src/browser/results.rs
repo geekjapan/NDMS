@@ -15,13 +15,24 @@ pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
     ui.separator();
 }
 
+const MENU_WIDTH: f32 = 44.0;
+
 pub(super) fn search(
     ui: &mut Ui,
     edit: egui::TextEdit<'_>,
     hint: &str,
-    trailing_width: f32,
+    menu: impl FnOnce(&mut Ui),
 ) -> (Rect, egui::Response) {
-    let width = ui.available_width() - trailing_width;
+    ui.horizontal(|ui| {
+        let found = search_field(ui, edit, hint);
+        menu(ui);
+        found
+    })
+    .inner
+}
+
+fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egui::Response) {
+    let width = ui.available_width() - MENU_WIDTH;
     let stroke = ui.visuals().widgets.inactive.bg_stroke;
     let mut field = egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)

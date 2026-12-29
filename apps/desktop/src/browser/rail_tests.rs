@@ -391,6 +391,25 @@ fn f1734_modular_aliases_match_one_node_and_enter_replays_the_same_kind() {
 }
 
 #[test]
+fn f1765_modular_can_hide_type_tags_and_still_search_by_category() {
+    let mut rail = Rail::new(project());
+    rail.app.view = View::Modular;
+    rail.draw(vec![]);
+    rail.click("Browser view options");
+    rail.draw(vec![]);
+    rail.click("Show type tags");
+    rail.draw(vec![]);
+    assert!(rail.node("LFO · Modulator").is_none());
+    assert!(rail.node("LFO").is_some());
+    rail.activate("Search nodes", accesskit::Action::Focus);
+    rail.draw(vec![Event::Text("converter".into())]);
+    assert!(rail.node("MIDI → CV").is_some());
+    assert!(rail.node("1 node").is_some());
+    rail.tab("History");
+    assert!(rail.node("Browser view options").is_none());
+}
+
+#[test]
 fn f1767_modular_counts_follow_search_clear_and_reopen() {
     let mut rail = Rail::new(project());
     rail.app.view = View::Modular;

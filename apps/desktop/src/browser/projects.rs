@@ -175,7 +175,14 @@ impl BrowserState {
             ui,
             egui::TextEdit::singleline(&mut self.projects.query).id_salt("project-search"),
             "Search projects",
-            0.0,
+            |ui| {
+                self.dirty |= super::devices::view_menu(
+                    ui,
+                    &mut self.preferences.devices,
+                    &mut self.devices.tag_editor,
+                    |_| {},
+                );
+            },
         );
         let sort = self.preferences.projects_sort;
         results::controls(ui, "project-browser-controls", |ui| {

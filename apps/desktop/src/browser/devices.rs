@@ -117,7 +117,7 @@ pub(super) struct State {
     pages: [Page; 3],
     filter: tags::Filter,
     notice: Option<String>,
-    tag_editor: tags::Editor,
+    pub(super) tag_editor: tags::Editor,
     last_row_click: Option<(egui::Id, f64)>,
     confirm_trash: Option<SavedEntry>,
     trash_page: Option<TrashPage>,
@@ -222,7 +222,7 @@ impl PluginView {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
-    type_tags: bool,
+    pub(super) type_tags: bool,
     category_chips: bool,
     group_by_source: bool,
     favorites_first: bool,
@@ -532,6 +532,38 @@ fn visible_rows(
     });
 }
 
+/// The menu beside the search box of every browser tab. `extra` adds the tab's own actions.
+pub(super) fn view_menu(
+    ui: &mut Ui,
+    options: &mut Preferences,
+    editor: &mut tags::Editor,
+    extra: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut changed = false;
+    let response = ui
+        .menu_button("⋮", |ui| {
+            for (option, label) in [
+                (&mut options.type_tags, "Show type tags"),
+                (&mut options.category_chips, "Show categories"),
+                (&mut options.group_by_source, "Group by source"),
+                (&mut options.favorites_first, "Favorites first"),
+            ] {
+                changed |= ui.checkbox(option, label).changed();
+            }
+            ui.separator();
+            extra(ui);
+            if ui.button("Edit Tags").clicked() {
+                editor.open = true;
+                ui.close();
+            }
+        })
+        .response;
+    project_focus(ui, response).widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Browser view options")
+    });
+    changed
+}
+
 struct Destination<'a> {
     track: TrackId,
     index: usize,
@@ -698,67 +730,40 @@ impl State {
         }
         let title_label = ui.label(theme::strong(title, 15.0));
         ui.spacing_mut().interact_size.y = 20.0;
-        let count_rect = ui
-            .horizontal(|ui| {
-                let (count_rect, search) = results::search(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.query)
-                        .id_salt(("device browser search", title)),
-                    "Search devices",
-                    44.0,
-                );
-                search
-                    .labelled_by(title_label.id)
-                    .on_hover_text("Search devices by name, category, format, vendor, or tag");
-                let response = ui
-                    .menu_button("⋮", |ui| {
-                        changed |= ui
-                            .checkbox(&mut options.type_tags, "Show type tags")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut options.category_chips, "Show categories")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut options.group_by_source, "Group by source")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut options.favorites_first, "Favorites first")
-                            .changed();
-                        ui.separator();
-                        if saved.available() {
-                            if ui
-                                .add_enabled(!target.blocked, Button::new("Import device…"))
-                                .clicked()
-                            {
-                                saved_action = Some(SavedAction::Import);
-                                ui.close();
-                            }
-                            if ui.button("Refresh device library").clicked() {
-                                saved_action = Some(SavedAction::Refresh);
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(!target.blocked, Button::new("Open Library Trash…"))
-                                .clicked()
-                            {
-                                saved_action = Some(SavedAction::OpenTrash(None));
-                                ui.close();
-                            }
-                            ui.separator();
-                        }
-                        if ui.button("Edit Tags").clicked() {
-                            self.tag_editor.open = true;
-                            ui.close();
-                        }
-                    })
-                    .response;
-                let response = project_focus(ui, response);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Device view options")
+        let (count_rect, search) = results::search(
+            ui,
+            egui::TextEdit::singleline(&mut self.query).id_salt(("device browser search", title)),
+            "Search devices",
+            |ui| {
+                changed |= view_menu(ui, options, &mut self.tag_editor, |ui| {
+                    if !saved.available() {
+                        return;
+                    }
+                    if ui
+                        .add_enabled(!target.blocked, Button::new("Import device…"))
+                        .clicked()
+                    {
+                        saved_action = Some(SavedAction::Import);
+                        ui.close();
+                    }
+                    if ui.button("Refresh device library").clicked() {
+                        saved_action = Some(SavedAction::Refresh);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(!target.blocked, Button::new("Open Library Trash…"))
+                        .clicked()
+                    {
+                        saved_action = Some(SavedAction::OpenTrash(None));
+                        ui.close();
+                    }
+                    ui.separator();
                 });
-                count_rect
-            })
-            .inner;
+            },
+        );
+        search
+            .labelled_by(title_label.id)
+            .on_hover_text("Search devices by name, category, format, vendor, or tag");
         if stage != DeviceKind::Midi {
             page.plugins.filters(ui, &rows, target.plugin_visibility);
         }
@@ -1263,17 +1268,26 @@ impl State {
         status.label(theme::secondary(format!(
             "{builtin} built-in · {plugins} {plugin_label}"
         )));
+        let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
+        (changed, commands, trash_action.or(saved_action))
+    }
+
+    /// Applies what the view menu of any browser tab opened or switched off.
+    pub(super) fn finish_view_menu(
+        &mut self,
+        ctx: &egui::Context,
+        options: &mut Preferences,
+    ) -> bool {
         if !options.category_chips {
             for page in &mut self.pages {
                 page.category = None;
             }
         }
-        if self.tag_editor.show(ui.ctx(), &mut options.tags) {
+        let changed = self.tag_editor.show(ctx, &mut options.tags);
+        if changed {
             self.filter.retain_known(&options.tags);
-            changed = true;
         }
-        let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
-        (changed, commands, trash_action.or(saved_action))
+        changed
     }
 
     pub(super) fn confirm_trash(&mut self, entry: SavedEntry) {

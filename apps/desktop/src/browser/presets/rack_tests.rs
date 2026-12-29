@@ -1303,7 +1303,16 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let mut rows = crate::browser::audition::rows::Rows::new(None);
-                    browser.show(ui, session, Some(selected), prefs, false, &mut rows);
+                    let stored = (&prefs.presets[..], &prefs.preset_trash[..]);
+                    browser.show(
+                        ui,
+                        session,
+                        Some(selected),
+                        stored,
+                        false,
+                        &mut rows,
+                        |_| {},
+                    );
                 });
             },
         )

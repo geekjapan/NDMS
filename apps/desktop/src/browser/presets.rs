@@ -628,15 +628,16 @@ impl PresetState {
         ui: &mut Ui,
         session: &ProjectSession,
         track: Option<TrackId>,
-        preferences: &Preferences,
+        (presets, preset_trash): (&[Preset], &[Preset]),
         storage_available: bool,
         preview_rows: &mut super::audition::rows::Rows,
+        menu: impl FnOnce(&mut Ui),
     ) {
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("preset-search"),
             "Search presets",
-            0.0,
+            menu,
         );
         let available = track.map_or_else(Vec::new, |track| devices(session, track));
         if !available
@@ -708,7 +709,7 @@ impl PresetState {
         let query = normalize(&self.query);
         let query = query.trim();
         let mut tree = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-        for (index, preset) in preferences.presets.iter().enumerate() {
+        for (index, preset) in presets.iter().enumerate() {
             let category = preset.category();
             let device = preset.device_label();
             if query.is_empty()
@@ -937,7 +938,7 @@ impl PresetState {
         results::count(ui, count_rect, visible, "Matching presets");
         results::status(&mut status, visible, "preset", "presets", "");
         self.reveal = reveal.filter(|_| !revealed);
-        self.show_dialog(ui.ctx(), &preferences.preset_trash, storage_available);
+        self.show_dialog(ui.ctx(), preset_trash, storage_available);
     }
 
     fn confirm_trash(&mut self, preset: &Preset) {

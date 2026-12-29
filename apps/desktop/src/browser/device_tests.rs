@@ -835,7 +835,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
         );
     }
 
-    frame(vec![click(&output, "Device view options")]);
+    frame(vec![click(&output, "Browser view options")]);
     let output = frame(Vec::new());
     let group_by_source = text_position(&output, "Group by source").unwrap();
     frame(pointer(group_by_source, egui::PointerButton::Primary, true));
@@ -1071,7 +1071,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     for label in options {
         let mut output = frame(Vec::new());
         if text_position(&output, label).is_none() {
-            frame(vec![click(&output, "Device view options")]);
+            frame(vec![click(&output, "Browser view options")]);
             output = frame(Vec::new());
         }
         let option = text_position(&output, label).unwrap();
@@ -1116,7 +1116,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     assert!(
         text_position(&output, "Arp").unwrap().y < text_position(&output, "★ Chord").unwrap().y
     );
-    frame(vec![click(&output, "Device view options")]);
+    frame(vec![click(&output, "Browser view options")]);
     let output = frame(Vec::new());
     let menu = output.platform_output.accesskit_update.as_ref().unwrap();
     for label in options {
@@ -1666,7 +1666,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
         let name = format!("ab188481-6179-457a-a53b-{index:012x}.notadevice");
         std::fs::write(trashed.parent().unwrap().join(name), "invalid package").unwrap();
     }
-    frame(vec![click(&output, "Device view options")]);
+    frame(vec![click(&output, "Browser view options")]);
     let menu = frame(vec![]);
     frame(vec![click(&menu, "Open Library Trash…")]);
     frame(vec![]);

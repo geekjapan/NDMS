@@ -49,7 +49,14 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
-    pub(super) fn show(&mut self, ui: &mut Ui, target: &BrowserTarget<'_>, query: &mut String) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        target: &BrowserTarget<'_>,
+        query: &mut String,
+        type_tags: bool,
+        menu: impl FnOnce(&mut Ui),
+    ) {
         let session = target.session;
         let track = target.selected_track.filter(|track| {
             !target.master_selected
@@ -64,7 +71,7 @@ impl Browser {
             ui,
             TextEdit::singleline(query).id_salt("node-search"),
             "Search nodes",
-            0.0,
+            menu,
         );
         let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
         let nodes: Vec<_> = MODULAR_NODES
@@ -98,7 +105,11 @@ impl Browser {
         list.show(ui, |ui| {
             for (kind, ((name, _), (category, description))) in nodes {
                 let kind = kind as u8;
-                let caption = format!("{name} · {category}");
+                let caption = if type_tags {
+                    format!("{name} · {category}")
+                } else {
+                    name.to_owned()
+                };
                 let response =
                     ui.add(Button::selectable(self.selected == Some(kind), caption).wrap());
                 let response = project_focus(ui, response.on_hover_text(description));
