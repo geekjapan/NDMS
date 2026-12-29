@@ -64,12 +64,19 @@ impl Drop for Lease {
     }
 }
 
-pub(crate) struct Writer(Arc<Active>);
+pub(crate) fn latency_ns(frames: Option<u32>, rate: u32) -> u64 {
+    u64::from(frames.unwrap_or(0)) * 1_000_000_000 / u64::from(rate)
+}
+
+pub(crate) struct Writer {
+    active: Arc<Active>,
+    latency_ns: u64,
+}
 
 impl Writer {
     /// Publish the next buffer from the serial ASIO audio callback.
-    pub(crate) fn process(&mut self, position: Option<i64>, samples: &[f32]) {
-        let active = &self.0;
+    pub(crate) fn process_at(&mut self, position: Option<i64>, samples: &[f32], callback_ns: u64) {
+        let active = &self.active;
         if !active.captures.iter().any(CaptureSlot::is_open) {
             return;
         }
@@ -80,17 +87,7 @@ impl Writer {
             }
             return;
         }
-        #[cfg(target_os = "windows")]
-        let host_time = {
-            let config = &active.config;
-            let latency_ns = u64::from(config.latency_frames.unwrap_or(0)) * 1_000_000_000
-                / u64::from(config.sample_rate);
-            Some(crate::midi_host_time().saturating_sub(latency_ns))
-        };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let host_time = Some(crate::midi_host_time());
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        let host_time = None;
+        let host_time = Some(callback_ns.saturating_sub(self.latency_ns));
         for slot in &active.captures {
             slot.process(|capture| {
                 capture.process(position, host_time, samples.len() / channels, Ok(samples));
@@ -122,8 +119,6 @@ pub(crate) fn register(
             setting: "sample rate",
         });
     }
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    let _ = crate::midi_host_time();
     let mut registry = lock(&REGISTRY);
     if registry.active.is_some() {
         return Err(IoError::AudioDeviceUnavailable(config.device_id));
@@ -144,7 +139,8 @@ pub(crate) fn register(
         captures: std::array::from_fn(|_| CaptureSlot::default()),
     });
     registry.active = Some(Arc::clone(&active));
-    Ok((Lease(Arc::clone(&active)), Writer(active)))
+    let latency_ns = latency_ns(active.config.latency_frames, active.config.sample_rate);
+    Ok((Lease(Arc::clone(&active)), Writer { active, latency_ns }))
 }
 
 pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
@@ -338,6 +334,12 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
+    impl Writer {
+        fn process(&mut self, position: Option<i64>, samples: &[f32]) {
+            self.process_at(position, samples, 1_000_000_000);
+        }
+    }
+
     static REGISTRY_TEST: Mutex<()> = Mutex::new(());
     const TEST_WAIT: Duration = Duration::from_secs(5);
 
@@ -374,6 +376,134 @@ mod tests {
             channels: 2,
             buffer_frames: Some(2),
             latency_frames: Some(3),
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn f0901_asio_round_trip_aligns_physical_samples_with_the_output_clock() {
+        use super::super::{InputChannels, InputRoute, capture::heap_ops_during};
+        use crate::{ChannelPair, Counters, GraphStamp, Output, OutputConfig, RecordingClock};
+        use ndms_recording::{AudioRoute, RecordingConfig, Source};
+
+        let _registry = lock(&REGISTRY_TEST);
+        for count_in in [0, 4] {
+            let root = tempfile::tempdir().unwrap();
+            let input_config = InputConfig {
+                buffer_frames: Some(4),
+                ..config()
+            };
+            let (lease, mut writer) = register(input_config, &[true, true], || None).unwrap();
+            let (mut stream, recorder) = ndms_recording::open(
+                root.path(),
+                RecordingConfig {
+                    generation: 1,
+                    sample_rate: 48_000,
+                    start_frame: 0,
+                    punch_in: None,
+                    punch_out: None,
+                    loop_frames: None,
+                    project_loop: None,
+                    audio_queue_frames: 32,
+                    event_queue_capacity: 8,
+                    audio: vec![AudioRoute {
+                        track: 0,
+                        channels: 1,
+                        source: Source::Physical {
+                            input_frames: 0,
+                            output_frames: 0,
+                        },
+                    }],
+                    midi: vec![],
+                    session_slots: false,
+                },
+            )
+            .unwrap();
+            let clock = RecordingClock::default();
+            let input = InputDevice::select(&lease.config().device_id)
+                .unwrap()
+                .start_recording(
+                    1,
+                    0,
+                    vec![InputRoute {
+                        channels: InputChannels::Mono(0),
+                        sink: stream.audio.remove(0),
+                    }],
+                    None,
+                    Some(clock.clone().after_count_in(count_in)),
+                )
+                .unwrap();
+
+            let stamp = GraphStamp {
+                generation: 1,
+                revision: 0,
+            };
+            let renderer =
+                crate::Renderer::prepare(&crate::ProjectDocument::new(), 48_000).unwrap();
+            let (control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
+            let (monitor, audition, mut monitor_endpoint) = crate::monitor::connect();
+            let mut out = Output {
+                stream: None,
+                control,
+                monitor,
+                audition,
+                config: OutputConfig {
+                    device_id: lease.config().device_id.clone(),
+                    device_name: "Synthetic ASIO".into(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    pair: ChannelPair::default(),
+                    cue_pair: None,
+                    buffer_frames: Some(4),
+                    latency_frames: Some(4),
+                    sample_format: "ASIO".into(),
+                },
+                counters: Arc::new(Counters::default()),
+            };
+            if count_in == 0 {
+                out.control().play();
+                out.arm_rolling_capture(stamp, None, clock.clone(), None)
+                    .unwrap();
+            } else {
+                let mixer = out.clocked_count_in_mixer(clock.clone(), Box::new(|_, _| {}));
+                out.control()
+                    .play_after_arrangement_count_in(stamp, 0, count_in as u64, mixer)
+                    .unwrap();
+            }
+            let mut routing = crate::asio_output::Routing::new(out.config().clone(), 4);
+            // Three frames from capture to switch, four from switch to playback.
+            let first = 7 + count_in as usize;
+            let mut pcm = [0.0; 32];
+            pcm[first * 2] = 0.5;
+            pcm[(first + 4) * 2] = -0.25;
+            for (index, samples) in pcm.chunks_exact(8).enumerate() {
+                let callback_ns = 1_000_000_000 + index as u64 * 4_000_000_000 / 48_000;
+                assert_eq!(
+                    heap_ops_during(|| {
+                        writer.process_at(Some((4 * index) as i64), samples, callback_ns);
+                        routing.render(
+                            &mut endpoint,
+                            &mut [0.0; 8],
+                            &out.counters,
+                            &mut monitor_endpoint,
+                            callback_ns,
+                        );
+                    }),
+                    0
+                );
+            }
+            assert_eq!(clock.host_time(), Some(1_000_083_333));
+            let status = input.stop().unwrap();
+            assert_eq!(status.next_frame, (16 - first) as u64);
+            assert_eq!(status.device_lost_frames, 0);
+            let recording = recorder.finish(5).unwrap();
+            let take = &recording.takes()[0];
+            assert_eq!(take.audio[0].missing_frames, 0);
+            let saved = ndms_media::Audio::read(&take.audio[0].path).unwrap();
+            assert_eq!(
+                saved.frames,
+                [[0.5; 2], [0.0; 2], [0.0; 2], [0.0; 2], [-0.25; 2]]
+            );
         }
     }
 
