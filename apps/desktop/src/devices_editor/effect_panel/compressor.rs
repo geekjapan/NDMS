@@ -131,6 +131,54 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     readings.save(ui, panel);
 }
 
+// The dial's position may be logarithmic or reversed (Range). Assistive
+// technology reads and sets the engineering units, including for step actions.
+pub(super) fn accessible_value(
+    ui: &Ui,
+    field: &egui::Response,
+    info: &ndms_effects::ParameterInfo,
+    original: f64,
+) -> Option<f64> {
+    use egui::accesskit::{Action, ActionData};
+    let lo = f64::from(info.minimum);
+    let hi = f64::from(info.maximum);
+    let step = (hi - lo) / 150.;
+    let requested = ui.input(|input| {
+        if !field.enabled() || !input.focused || input.key_pressed(egui::Key::Escape) {
+            return None;
+        }
+        let steps = input.num_accesskit_action_requests(field.id, Action::Increment) as f64
+            - input.num_accesskit_action_requests(field.id, Action::Decrement) as f64;
+        input
+            .accesskit_action_requests(field.id, Action::SetValue)
+            .filter_map(|request| match request.data {
+                Some(ActionData::NumericValue(v)) if v.is_finite() => Some(v),
+                _ => None,
+            })
+            .last()
+            .or_else(|| (steps != 0.).then_some(original + steps * step))
+            .map(|v| v.clamp(lo, hi))
+    });
+    let current = requested.unwrap_or(original);
+    ui.ctx().accesskit_node_builder(field.id, |node| {
+        node.set_min_numeric_value(lo);
+        node.set_max_numeric_value(hi);
+        node.set_numeric_value(current);
+        node.set_numeric_value_step(step);
+        for (action, enabled) in [
+            (Action::Increment, current < hi),
+            (Action::Decrement, current > lo),
+        ] {
+            if enabled {
+                node.add_action(action)
+            } else {
+                node.remove_action(action)
+            }
+        }
+    });
+    requested
+}
+
 fn reduction(input: f64, threshold: f64, ratio: f64, knee: f64, range: f64) -> f64 {
     let over = input - threshold;
     let slope = 1.0 - ratio.max(1.0).recip();

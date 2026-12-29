@@ -141,3 +141,62 @@ fn compressor_uses_last_hit_in_window_shows_crest_and_clears_history_without_an_
     let side = run(&data, 0.4, press(text_position(&first, "Sidechain")));
     text_position(&side, "Key -6.0 dB · 2.0 triggers / bar");
 }
+
+#[test]
+fn compressor_accessible_controls_read_and_write_db_even_on_the_reversed_range_dial() {
+    use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
+    let ctx = test_context();
+    ctx.enable_accesskit();
+    let mut song = session(1);
+    let before = song.document().manifest().clone();
+    for (label, index, lo, hi, original, wanted) in [
+        ("Thresh", 0, -60., 0., -18., -31.5),
+        ("Knee", 5, 0., 24., 6., 12.),
+        ("Range", 11, 0., 48., 48., 9.),
+    ] {
+        let tree = frame(&ctx, &song, vec![])
+            .0
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let (id, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label) && n.numeric_value().is_some())
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert_eq!(node.numeric_value(), Some(original));
+        assert_eq!(
+            (node.min_numeric_value(), node.max_numeric_value()),
+            (Some(lo), Some(hi))
+        );
+        let change = |song: &ProjectSession, action, data| {
+            frame(
+                &ctx,
+                song,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action,
+                    target: *id,
+                    data,
+                })],
+            )
+            .1
+        };
+        let edits = change(
+            &song,
+            Action::SetValue,
+            Some(ActionData::NumericValue(wanted)),
+        );
+        assert!(
+            matches!(&edits[..],[Command::SetDeviceParameter{index:i,value,..}]if *i==index && *value==wanted),
+            "{edits:?}"
+        );
+        song.apply_manual(song.stamp(), &edits).unwrap();
+        let edits = change(&song, Action::Increment, None);
+        assert!(
+            matches!(&edits[..],[Command::SetDeviceParameter{index:i,value,..}]if *i==index && *value>wanted),
+            "{edits:?}"
+        );
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &before);
+    }
+}

@@ -278,8 +278,15 @@ impl Panel<'_> {
                 released,
             );
         }
-        if let Some(value) = commit {
-            self.set(index, unit.parameter(value));
+        let value = commit.map(|v| unit.parameter(v));
+        let value = if let Quantity::Compressor(index) = unit {
+            super::compressor::accessible_value(ui, &field, &self.info[index], self.value(index))
+                .or(value)
+        } else {
+            value
+        };
+        if let Some(value) = value {
+            self.set(index, value);
         }
     }
 }
