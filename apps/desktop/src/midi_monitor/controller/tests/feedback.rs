@@ -327,8 +327,7 @@ fn rack_midi_learn_feedback_preserves_reachable_claims_and_explicit_mappings() {
     }
 }
 
-#[test]
-fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
+fn motor_profile() -> Catalog {
     use crate::midi_monitor::profiles::ProfileFiles;
     use serde_json::json;
 
@@ -349,6 +348,12 @@ fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
     files.select(vec![file]);
     let catalog = Catalog::load(&files);
     assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+    catalog
+}
+
+#[test]
+fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
+    let catalog = motor_profile();
     let ctx = Context::default();
     let mut project = session();
     let track = project.track_id(0).unwrap();
@@ -778,4 +783,106 @@ fn song_note_feedback_follows_first_mapping_and_yields_on_remove_and_undo() {
     assert_eq!(poll(&mut c, &project), [[0x91, 56, 85]]);
     project.undo(project.stamp()).unwrap();
     assert_eq!(poll(&mut c, &project), [[0x91, 56, 0]]);
+}
+
+#[test]
+fn song_motor_and_ring_use_decoded_pin_values_and_yield_to_learned_components() {
+    use ndms_session::{ControllerOverride, ControllerTarget};
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    let ctx = Context::default();
+    let mut c = controller("Test motor", "Output", None);
+    c.rematch_profile(&motor_profile());
+    let poll = |c: &mut Controller, p: &ProjectSession, input: &[[u8; 3]]| {
+        for &[status, number, value] in input {
+            let word = u32::from_be_bytes([0x20, status, number, value]);
+            c.input_for_test()
+                .queue_packet_for_test(MidiEvent::new(midi_host_time(), &[word]).unwrap());
+        }
+        c.poll(&ctx, Some(p), Some(track), true, &mut |_, _, _, _| {})
+    };
+    let pin = |target, control: &str| Command::SetControllerOverride {
+        target,
+        change: ControllerOverride::Pin {
+            profile: "test.motor".into(),
+            control: control.into(),
+            label: "Assigned".into(),
+        },
+    };
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                pin(ControllerTarget::Pan(track), "cc14:1:7"),
+                pin(ControllerTarget::Gain(track), "nrpn:1:300"),
+            ],
+        )
+        .unwrap();
+    poll(&mut c, &project, &[]);
+    assert_eq!(
+        std::mem::take(&mut output(&mut c).packets),
+        [[0xb3, 16, 85], [0xe1, 0, 64]]
+    );
+    let edits = poll(
+        &mut c,
+        &project,
+        &[
+            [0xb0, 7, 2],
+            [0xb0, 39, 17],
+            [0xb0, 99, 2],
+            [0xb0, 98, 44],
+            [0xb0, 6, 3],
+        ],
+    );
+    assert!(matches!(edits.as_slice(),[Command::SetPan{track:t,..}] if *t==track));
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    let edits = poll(&mut c, &project, &[[0xb0, 6, 109], [0xb0, 38, 1]]);
+    assert!(matches!(edits.as_slice(),[Command::SetVolume{track:t,..}] if *t==track));
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    poll(&mut c, &project, &[]);
+    assert_eq!(
+        std::mem::take(&mut output(&mut c).packets),
+        [[0xe1, 17, 2], [0xb3, 16, 109]]
+    );
+    let bind = |number| {
+        super::super::song::bind(
+            &project,
+            Control {
+                kind: Kind::Cc,
+                channel: 0,
+                number,
+            },
+            LearnTarget::Fixed(
+                track,
+                if number == 39 {
+                    Parameter::Mute
+                } else {
+                    Parameter::Solo
+                },
+            ),
+        )
+        .unwrap()
+    };
+    project
+        .apply_manual(project.stamp(), &[bind(39), bind(38)])
+        .unwrap();
+    let edits = poll(
+        &mut c,
+        &project,
+        &[
+            [0xb0, 7, 80],
+            [0xb0, 39, 127],
+            [0xb0, 99, 2],
+            [0xb0, 98, 44],
+            [0xb0, 6, 100],
+            [0xb0, 38, 127],
+        ],
+    );
+    assert_eq!(edits.len(), 2);
+    assert!(edits.contains(&Command::SetMute { track, value: true }));
+    assert!(edits.contains(&Command::SetSolo { track, value: true }));
+    assert!(output(&mut c).packets.iter().all(|p| p[0] == 0xb0));
+    project.undo(project.stamp()).unwrap();
+    let edits = poll(&mut c, &project, &[[0xb0, 7, 33], [0xb0, 39, 11]]);
+    assert!(matches!(edits.as_slice(), [Command::SetPan { .. }]));
 }

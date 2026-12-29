@@ -642,3 +642,86 @@ fn overlapping_local_and_song_notes_toggle_each_target_once_and_restore_on_undo(
     session.redo(session.stamp()).unwrap();
     assert_eq!(play(&mut c, &session), commands);
 }
+
+#[test]
+fn strip_pins_require_arm_consent_and_send_to_the_pinned_bus() {
+    let mut project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"name":"Track 0","type":0},{"type":2},{"type":2}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &project, &ctx, Some("Song controller assignments"));
+    frame(&mut c, &project, &ctx, Some("1 · Track 0 · Gain"));
+    frame(&mut c, &project, &ctx, Some("1 · Track 0 · Arm"));
+    frame(&mut c, &project, &ctx, Some("Pin to control"));
+    let edits = frame(&mut c, &project, &ctx, Some("CC 105 · Ch 1"));
+    assert!(
+        matches!(edits.as_slice(),[Command::SetControllerOverride {target:Target::Arm(t),..}] if *t==track)
+    );
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    poll(&mut c, &project, &[[0xb0, 105, 127]]);
+    assert!(c.profile_action.is_none());
+    frame(
+        &mut c,
+        &project,
+        &ctx,
+        Some("Allow pinned arm buttons this session"),
+    );
+    poll(&mut c, &project, &[[0xb0, 105, 0], [0xb0, 105, 127]]);
+    assert!(matches!(c.profile_action.take(),Some((ProfileAction::ArmStrip(t),_)) if t==track));
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                pin(Target::Select(track), 106),
+                pin(Target::Send(track, 1), 107),
+            ],
+        )
+        .unwrap();
+    poll(&mut c, &project, &[[0xb0, 105, 0], [0xb0, 105, 127]]);
+    assert!(c.profile_action.is_none());
+    poll(&mut c, &project, &[[0xb0, 106, 127]]);
+    assert!(matches!(c.profile_action.take(),Some((ProfileAction::SelectStrip(t),_)) if t==track));
+    let edits = poll(&mut c, &project, &[[0xb0, 107, 127]]);
+    assert!(matches!(edits.as_slice(),[Command::SetSend {track:t,bus:1,value:1.}] if *t==track));
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    assert_eq!(surface::send_level(&project, track, 1), Some(1.));
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(surface::send_level(&project, track, 1), Some(0.));
+}
+
+#[test]
+fn queued_packets_use_the_new_pin_in_a_separate_undo_step() {
+    let mut project = song();
+    let track = project.track_id(2).unwrap();
+    let mut c = controller();
+    c.sync_project(Some(&project));
+    c.song_mapping_edit = Some((project.stamp(), pin(Target::Pan(track), 105)));
+    let edit = poll(&mut c, &project, &[[0xb0, 105, 127]]);
+    assert!(
+        matches!(edit.as_slice(), [Command::SetControllerOverride { .. }]),
+        "{edit:?}"
+    );
+    project.apply_manual(project.stamp(), &edit).unwrap();
+    let edits = c.poll(
+        &Context::default(),
+        Some(&project),
+        Some(track),
+        true,
+        &mut |_, _, _, _| {},
+    );
+    assert_eq!(edits, [Command::SetPan { track, value: 1.0 }]);
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &project, &[[0xb0, 105, 127]]), edits);
+    project.undo(project.stamp()).unwrap();
+    assert!(matches!(
+        poll(&mut c, &project, &[[0xb0, 105, 127]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
+}
