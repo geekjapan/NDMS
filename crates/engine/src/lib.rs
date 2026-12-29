@@ -267,6 +267,8 @@ pub struct Renderer {
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     hosted_clock: Option<Arc<hosted::HostedClock>>,
+    #[cfg(unix)]
+    audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     bypass_fade_track: Option<usize>,
     duration: u64,
     external_midi_clock: Option<(Arc<ExternalMidiClock>, bool)>,

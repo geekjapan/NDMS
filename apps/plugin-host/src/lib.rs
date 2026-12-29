@@ -277,7 +277,22 @@ mod hosted {
                 return Ok(());
             }
         };
-        send(&mut output, Ok(Reply::Info(unit.info().clone())))?;
+        let info = unit.info().clone();
+        #[cfg(target_os = "macos")]
+        let supports_au_workgroup = objc2::available!(macos = 11.0)
+            && matches!(
+                info.descriptor.id,
+                PluginId::AppleLowPass | PluginId::AuInstrument { .. }
+            );
+        #[cfg(not(target_os = "macos"))]
+        let supports_au_workgroup = false;
+        wire::write(
+            &mut output,
+            &wire::OpenReply::Info(wire::OpenInfo {
+                info,
+                supports_au_workgroup,
+            }),
+        )?;
         let mut editor = Editor::default();
         let close = host_requests(unit.as_mut(), &mut editor, requests, &mut output);
         // Detach the native view before releasing its window on every exit path.
@@ -353,6 +368,10 @@ mod hosted {
                     result.map(|()| Reply::Done)
                 }
                 Request::Reset => unit.reset().map(|()| Reply::Done),
+                Request::SetAudioWorkgroup { device_uid } => {
+                    unit.set_audio_workgroup(device_uid);
+                    Ok(Reply::Done)
+                }
                 Request::SetOffline {
                     offline,
                     return_info,

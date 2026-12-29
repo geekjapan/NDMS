@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use ndms_engine::{HostedNode, PreparedHostedInsert};
-use ndms_plugins::wire::{self, Reply, Request};
+use ndms_plugins::wire::{self, OpenInfo, OpenReply as Reply, Request};
 use ndms_plugins::{
     ParameterTiming, PlaybackConfig, PluginDescriptor, PluginEvent, PluginId, PluginInfo,
     start_playback_for_callback,
@@ -20,26 +20,44 @@ use super::*;
 fn synthetic_host() {
     // SAFETY: The worker receives an owned bidirectional socket on standard input.
     let mut socket = unsafe { UnixStream::from_raw_fd(0) };
+    let mut attached = false;
     while let Some(request) = wire::read(&mut socket).unwrap() {
         let close = matches!(request, Request::Close);
         let reply = match request {
-            Request::Open { id, sample_rate } => Reply::Info(PluginInfo {
-                descriptor: PluginDescriptor {
+            Request::Open { id, sample_rate } => {
+                let info = PluginInfo {
+                    descriptor: PluginDescriptor {
+                        instrument: false,
+                        id,
+                        name: "Synthetic wet output".into(),
+                        vendor: None,
+                        category: None,
+                        version: 1,
+                    },
+                    sample_rate,
+                    latency_frames: 0,
+                    parameter_timing: ParameterTiming::BlockStart,
+                    supports_offline_info: false,
                     instrument: false,
-                    id,
-                    name: "Synthetic wet output".into(),
-                    vendor: None,
-                    category: None,
-                    version: 1,
-                },
-                sample_rate,
-                latency_frames: 0,
-                parameter_timing: ParameterTiming::BlockStart,
-                supports_offline_info: false,
-                instrument: false,
-                parameters: vec![],
-            }),
-            Request::Process { input, .. } => Reply::Audio(vec![[0.25; 2]; input.len()]),
+                    parameters: vec![],
+                };
+                Reply::Info(OpenInfo {
+                    info,
+                    supports_au_workgroup: true,
+                })
+            }
+            Request::SetAudioWorkgroup { device_uid } => {
+                assert_ne!(attached, device_uid.is_some());
+                if let Some(uid) = &device_uid {
+                    assert_eq!(uid, "synthetic-output");
+                }
+                attached = device_uid.is_some();
+                Reply::Done
+            }
+            Request::Process { input, .. } => {
+                assert!(attached);
+                Reply::Audio(vec![[0.25; 2]; input.len()])
+            }
             Request::Reset | Request::Close => Reply::Done,
             _ => panic!("unexpected request from the playback endpoint"),
         };
@@ -112,6 +130,8 @@ fn hosted_attach_rejects_a_different_worker_at_the_same_stamp() {
     let incompatible = first.continuation().unwrap();
     let compatible = second.continuation().unwrap();
     let (mut control, mut audio) = connect(render(second), FIRST);
+    let mut observe = control.audio_workgroup_observer();
+    observe(Some("synthetic-output"));
     control.play();
     let mut frames = [[0.0; 2]; ndms_plugins::BLOCK_FRAMES];
     audio.process(&mut frames);
@@ -161,4 +181,10 @@ fn hosted_attach_rejects_a_different_worker_at_the_same_stamp() {
         control.poll_session_event().unwrap().kind,
         SessionEventKind::GraphReplaced { next: FIRST, .. }
     ));
+    audio
+        .wait_for_pending_hosted_insert_wet(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    control.reclaim();
+    observe(None);
+    assert_eq!(control.snapshot().hosted_unavailable, 0);
 }

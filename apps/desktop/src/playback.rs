@@ -2117,6 +2117,11 @@ impl Playback {
         self.edit_after_custom_audio_attach = None;
         self.custom_audio_attach_error = None;
         self.custom_permissions.reset_live_audio_deferral();
+        #[cfg(target_os = "macos")]
+        if let Some(output) = &mut self.output {
+            let observe = output.control().audio_workgroup_observer();
+            output.set_audio_workgroup_observer(Some(Box::new(observe)));
+        }
         self.hosted_workers = workers;
         self.click_sounds_dirty = self.click_sounds.iter().any(Option::is_some);
         self.render_extent = None;
@@ -3177,6 +3182,10 @@ impl Playback {
             || snapshot.closed
             || snapshot.render_faulted;
         if unavailable {
+            #[cfg(target_os = "macos")]
+            if status.needs_reconnect || snapshot.closed {
+                output.set_audio_workgroup_observer(None);
+            }
             disconnect_script_requests(output.control(), &mut self.studio_requests);
         }
         if self.click_sounds_dirty
@@ -4910,6 +4919,8 @@ mod hosted_tests {
 
     #[cfg(target_os = "macos")]
     mod stock_au;
+    #[cfg(target_os = "linux")]
+    mod workgroup;
 
     #[cfg(any(
         target_os = "linux",

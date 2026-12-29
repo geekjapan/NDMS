@@ -75,6 +75,9 @@ pub enum Request {
     SaveState,
     RestoreState(PluginState),
     Reset,
+    SetAudioWorkgroup {
+        device_uid: Option<String>,
+    },
     SetOffline {
         offline: bool,
         // Existing v3 requests expect Done. Opt in to Info for mode-dependent latency.
@@ -98,6 +101,53 @@ pub enum Request {
     Close,
 }
 
+/// Capabilities are negotiated once at open. Legacy v3 clients ignore extra info fields.
+#[derive(Serialize)]
+pub struct OpenInfo {
+    #[serde(flatten)]
+    pub info: PluginInfo,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub supports_au_workgroup: bool,
+}
+
+impl<'de> Deserialize<'de> for OpenInfo {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        // Flattening buffers decimal parameters as maps with serde_json's arbitrary_precision.
+        // Decode their native types directly while keeping the flat v3 message.
+        #[derive(Deserialize)]
+        struct Fields {
+            descriptor: PluginDescriptor,
+            #[serde(with = "sample_rate")]
+            sample_rate: f64,
+            latency_frames: u32,
+            parameter_timing: crate::ParameterTiming,
+            #[serde(default)]
+            supports_offline_info: bool,
+            #[serde(default)]
+            instrument: bool,
+            parameters: Vec<crate::ParameterInfo>,
+            #[serde(default)]
+            supports_au_workgroup: bool,
+        }
+        let fields = Fields::deserialize(input)?;
+        Ok(Self {
+            info: PluginInfo {
+                descriptor: fields.descriptor,
+                sample_rate: fields.sample_rate,
+                latency_frames: fields.latency_frames,
+                parameter_timing: fields.parameter_timing,
+                supports_offline_info: fields.supports_offline_info,
+                instrument: fields.instrument,
+                parameters: fields.parameters,
+            },
+            supports_au_workgroup: fields.supports_au_workgroup,
+        })
+    }
+}
+
+pub type Reply = Response<PluginInfo>;
+pub type OpenReply = Response<OpenInfo>;
+
 #[derive(Serialize, Deserialize)]
 #[serde(
     tag = "result",
@@ -105,9 +155,9 @@ pub enum Request {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-pub enum Reply {
+pub enum Response<I> {
     Catalog(Vec<PluginDescriptor>),
-    Info(PluginInfo),
+    Info(I),
     Audio(Vec<[f32; 2]>),
     Parameter(f32),
     ParameterText(String),
@@ -226,6 +276,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_workgroup_transfers_only_a_device_uid_or_null() {
+        for uid in [Some("出力-1"), None] {
+            let mut bytes = Vec::new();
+            write(
+                &mut bytes,
+                &Request::SetAudioWorkgroup {
+                    device_uid: uid.map(str::to_owned),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes[8..]).unwrap(),
+                serde_json::json!({"op": "set_audio_workgroup", "args": {"device_uid": uid}})
+            );
+            let Some(Request::SetAudioWorkgroup { device_uid }) = read(&mut &bytes[..]).unwrap()
+            else {
+                panic!("expected a workgroup notification");
+            };
+            assert_eq!(device_uid.as_deref(), uid);
+        }
+        for invalid in [
+            r#"{"op":"set_audio_workgroup","args":{"device_uid":1234}}"#,
+            r#"{"op":"set_audio_workgroup","args":{"device_uid":null,"pointer":1234}}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn editor_preview_fits_the_v3_frame_in_the_worst_case() {
         let preview = vec![255; MAX_EDITOR_PREVIEW_BYTES];
         let mut frame = Vec::new();
@@ -291,10 +370,27 @@ mod tests {
             parameter_timing: crate::ParameterTiming::BlockStart,
             supports_offline_info: false,
             instrument: false,
-            parameters: vec![],
+            parameters: vec![crate::ParameterInfo {
+                id: 42,
+                name: "Gain".into(),
+                min: -1.0,
+                max: 1.0,
+                default: 0.125,
+            }],
         });
         let bytes = serde_json::to_string(&info).unwrap();
         assert!(bytes.contains(r#""sample_rate":48000,"#));
+        let OpenReply::Info(mut opened) = serde_json::from_str(&bytes).unwrap() else {
+            panic!("expected legacy information");
+        };
+        assert!(!opened.supports_au_workgroup);
+        assert_eq!(opened.info.parameters[0].default, 0.125);
+        opened.supports_au_workgroup = true;
+        let current = serde_json::to_string(&OpenReply::Info(opened)).unwrap();
+        let Reply::Info(legacy) = serde_json::from_str(&current).unwrap() else {
+            panic!("old client could not read new information");
+        };
+        assert_eq!(serde_json::to_string(&Reply::Info(legacy)).unwrap(), bytes);
     }
 
     #[test]

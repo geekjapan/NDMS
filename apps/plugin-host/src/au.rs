@@ -24,6 +24,7 @@ use objc2_core_foundation::{
 
 mod bundle;
 mod transport;
+mod workgroup;
 
 use transport::TransportFrame;
 
@@ -348,6 +349,7 @@ impl Drop for Instance {
 }
 
 pub struct Unit {
+    workgroup: Option<workgroup::Workgroup>,
     gestures: Option<Gestures>,
     instance: Instance,
     context: Rc<RenderContext>,
@@ -556,6 +558,7 @@ impl Unit {
             (tail.clamp(0.25, 10.0) * sample_rate).round() as u64
         };
         Ok(Self {
+            workgroup: None,
             gestures,
             instance,
             context,
@@ -581,6 +584,7 @@ impl Unit {
     }
 
     pub fn close(mut self) -> Result<(), PluginError> {
+        self.workgroup = None;
         self.gestures = None;
         self.instance.close()
     }
@@ -811,26 +815,13 @@ impl Unit {
                 .each_mut()
                 .map(|samples| samples.as_mut_ptr()),
         }));
-        let mut flags = AudioUnitRenderActionFlags::empty();
-        let result = (|| {
-            for event in midi {
-                let [message, data1, data2] = event.data.map(u32::from);
-                status("MusicDeviceMIDIEvent", unsafe {
-                    MusicDeviceMIDIEvent(self.instance.0, message, data1, data2, event.frame_offset)
-                })?;
-            }
-            // AUv2 pulls input synchronously within AudioUnitRender.
-            status("AudioUnitRender", unsafe {
-                AudioUnitRender(
-                    self.instance.0,
-                    &mut flags,
-                    NonNull::from(&mut time),
-                    0,
-                    FRAMES,
-                    NonNull::from(&mut buffers).cast(),
-                )
-            })
-        })();
+        let result = workgroup::render(
+            self.workgroup.as_mut(),
+            self.instance.0,
+            &mut time,
+            &mut buffers,
+            midi,
+        );
         self.context.call.set(None);
         result?;
         if buffers.count != 2
@@ -919,6 +910,9 @@ unsafe extern "C-unwind" fn pull_input(
 impl crate::backend::PluginBackend for Unit {
     fn info(&self) -> &PluginInfo {
         &self.info
+    }
+    fn set_audio_workgroup(&mut self, device_uid: Option<String>) {
+        workgroup::Workgroup::update(&mut self.workgroup, device_uid);
     }
     fn set_transport(&mut self, transport: Option<PluginTransport>) {
         self.transport = transport;
@@ -1018,6 +1012,9 @@ impl crate::backend::PluginBackend for Unit {
         Unit::reset(self)
     }
     fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {
+        if offline {
+            self.workgroup = None;
+        }
         Unit::set_offline(self, offline)
     }
     fn close(self: Box<Self>) -> Result<(), PluginError> {

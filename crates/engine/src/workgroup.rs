@@ -7,6 +7,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(unix)]
+pub use ndms_plugins::{AudioUnitTarget, AudioUnitWorkgroups};
+
+#[cfg(unix)]
+impl crate::Renderer {
+    /// Move newly prepared AU controls out before the graph enters the callback.
+    pub fn take_audio_units(&mut self) -> Vec<AudioUnitTarget> {
+        std::mem::take(&mut self.audio_units)
+    }
+}
+
 /// The worker that successfully joins must call this on the same thread.
 pub type Leave = Box<dyn FnOnce()>;
 type Join = Box<dyn Fn() -> Option<Leave> + Send + Sync>;
