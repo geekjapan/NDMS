@@ -532,6 +532,11 @@ fn finite(value: &Value, path: &str) {
     }
 }
 
+/// A steady -12 dB tone moves a peak meter between its level and one fall of at most 0.82
+/// (Compressor.h:132, Delay.h:137), so any reading lies within half a fall of the middle.
+const PEAK: f64 = -12.9;
+const FALL: f64 = 0.95;
+
 #[test]
 fn f2211_every_profiled_effect_reads_back_the_fields_it_describes() {
     let devices: Value = KINDS
@@ -617,7 +622,7 @@ fn f2211_every_profiled_effect_reads_back_the_fields_it_describes() {
                 assert_eq!(values["sampleRate"], 48_000., "{slug}");
             }
             match kind {
-                4 => near("inPeakDb", -12., 0.2),
+                4 => near("inPeakDb", PEAK, FALL),
                 10 | 11 | 14 | 19 => near("inputDb", -12., 3.2),
                 18 => {
                     assert_eq!(values["primed"], true);
@@ -634,7 +639,7 @@ fn f2211_every_profiled_effect_reads_back_the_fields_it_describes() {
                             .starts_with("B5")
                     );
                 }
-                _ => near("inputPeakDb", -12., 0.2),
+                _ => near("inputPeakDb", PEAK, FALL),
             }
             match kind {
                 9 | 23 | 24 | 25 => {

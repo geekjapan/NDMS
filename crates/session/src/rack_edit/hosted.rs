@@ -113,6 +113,18 @@ pub(crate) fn activate(
     Ok(true)
 }
 
+/// Where an activated plug-in of a rack is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RackPluginPlace {
+    /// `TrackId::MASTER` for a rack on Master.
+    pub track: TrackId,
+    /// None is the rack in the instrument place.
+    pub rack_slot: Option<usize>,
+    pub address: RackHostedAddress,
+    pub device: DeviceId,
+    pub plugin: PluginId,
+}
+
 #[derive(Clone)]
 pub struct RackHostedPosition {
     /// `None` is Master.
@@ -205,6 +217,11 @@ impl ProjectSession {
 
     /// Activated children only. A class in the same binary is a different plug-in.
     pub fn activated_rack_plugins(&self) -> impl Iterator<Item = (DeviceId, PluginId)> {
+        self.activated_rack_places()
+            .map(|place| (place.device, place.plugin))
+    }
+
+    pub fn activated_rack_places(&self) -> impl Iterator<Item = RackPluginPlace> {
         self.current
             .ids
             .1
@@ -212,11 +229,27 @@ impl ProjectSession {
             .filter_map(|&rack| {
                 hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)
             })
-            .flat_map(|(_, identities)| {
+            .filter_map(|(position, identities)| {
+                let (track, slot) = match position {
+                    Location::Master(index) => (TrackId::MASTER, Some(index)),
+                    Location::Track(position) => (
+                        self.track_id(position.track)?,
+                        (position.kind == DeviceKind::Audio).then_some(position.index),
+                    ),
+                };
+                Some((track, slot, identities))
+            })
+            .flat_map(|(track, rack_slot, identities)| {
                 identities
                     .children
-                    .values()
-                    .map(|leaf| (leaf.id, leaf.plugin))
+                    .iter()
+                    .map(move |(address, leaf)| RackPluginPlace {
+                        track,
+                        rack_slot,
+                        address: *address,
+                        device: leaf.id,
+                        plugin: leaf.plugin,
+                    })
             })
     }
 

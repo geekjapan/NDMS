@@ -38,6 +38,7 @@ pub struct LiveReadPublication {
     plugins: Option<Arc<crate::plugin_tools::PluginPublication>>,
     plugin_project_edit_granted: bool,
     plugin_automation: Option<crate::automation_controls::ScriptAutomation>,
+    rack_plugins: Option<crate::plugin_tools::ScriptRackPlugins>,
     downloads: Option<(Arc<crate::DownloadCatalog>, Toolsets)>,
     models: Option<Value>,
 }
@@ -90,6 +91,9 @@ impl LiveReadPublication {
                     && tools.includes("scripting")
             })
             .and_then(|grant| grant.for_scripts(session));
+        let rack_plugins = plugins
+            .as_ref()
+            .and_then(|plugins| plugins.script_rack_plugins(session));
         let downloads = host
             .catalog
             .as_ref()
@@ -140,6 +144,7 @@ impl LiveReadPublication {
             plugins,
             plugin_project_edit_granted: host.script_plugin_edits == Some(stamp.generation),
             plugin_automation,
+            rack_plugins,
             downloads,
             models,
             meters,
@@ -295,6 +300,11 @@ impl LiveReadPublication {
                 .as_ref()
                 .filter(|_| include_plugin_edits)
                 .cloned(),
+            rack_plugins: self
+                .rack_plugins
+                .as_ref()
+                .filter(|_| include_plugin_edits && self.plugin_project_edit_granted)
+                .cloned(),
             downloads: self
                 .downloads
                 .as_ref()
@@ -386,6 +396,8 @@ pub struct LiveReadSnapshot {
     plugin_project_edits: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin_automation: Option<crate::automation_controls::ScriptAutomation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rack_plugins: Option<crate::plugin_tools::ScriptRackPlugins>,
     models: Option<Value>,
     downloads: Option<crate::host_request::ScriptDownloads>,
 }
@@ -728,6 +740,90 @@ mod tests {
             .apply(stamp, &[Command::SetMasterVolume { volume: 0.66 }])
             .unwrap();
         assert!(capture(&session, tools).is_none());
+    }
+
+    #[test]
+    fn f1659_scripts_see_shared_rack_plug_ins_only_under_their_edit_grant() {
+        use crate::{ApprovedPlugin, PluginPermissions, plugin_tools::PluginPublication};
+        use ndms_session::{Command, DeviceKind, PluginId, RackEdit, RackHostedAddress};
+
+        let id = PluginId::Vst2(11);
+        let document = ProjectDocument::new();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"devices":[{"builtinKind":4},{"builtinKind":5}]}]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+        let add = RackEdit::AddHostedEffect {
+            chain: 0,
+            plugin_id: id,
+        };
+        let activate = |slot| RackEdit::ActivateHostedEffect {
+            chain: 0,
+            slot,
+            plugin_id: id,
+        };
+        let edits = [
+            RackEdit::AddChain {
+                instrument_kind: None,
+            },
+            add.clone(),
+            add,
+            activate(0),
+            activate(1),
+        ];
+        session
+            .apply(
+                session.stamp(),
+                &edits.map(|edit| Command::EditRack { rack, edit }),
+            )
+            .unwrap();
+        let child = |slot| {
+            let address = RackHostedAddress {
+                drum: None,
+                chain: 0,
+                slot: Some(slot),
+            };
+            session.rack_hosted_id(rack, address).unwrap()
+        };
+        let mut plugin = ApprovedPlugin::new(id, "Fixture Effect".into(), false, 1).unwrap();
+        // A count alone shares nothing.
+        plugin.share_parameter_count(child(0), 9);
+        plugin.share_parameters(child(1));
+        plugin.share_parameter_count(child(1), 7);
+
+        let generation = session.stamp().generation;
+        let owner = Arc::new(Mutex::new(LocalCatalogs::default()));
+        {
+            let host = &mut owner.lock().unwrap().host;
+            host.plugins = Some(Arc::new(PluginPublication::new(
+                generation,
+                vec![plugin],
+                PluginPermissions::default(),
+                0,
+            )));
+            host.set_script_catalogs(Some(generation));
+        }
+        let direct = || {
+            let view =
+                LiveReadPublication::capture(&owner, &session, Toolsets::default(), None).unwrap();
+            let raw = view.snapshot_with_plugin_project_edits(usize::MAX).unwrap();
+            let read_only: Value = serde_json::from_str(&view.snapshot().unwrap()).unwrap();
+            assert!(read_only.get("rack_plugins").is_none());
+            serde_json::from_str::<Value>(&raw).unwrap()
+        };
+        assert!(direct().get("rack_plugins").is_none());
+        owner
+            .lock()
+            .unwrap()
+            .host
+            .set_script_plugin_edits(Some(generation));
+        assert_eq!(
+            direct()["rack_plugins"],
+            json!({"stamp":session.stamp(),"children":[
+                {"track":track,"rack":1,"chain":0,"slot":1,"plugin":id,"parameters":7}
+            ]})
+        );
     }
 
     #[test]

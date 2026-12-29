@@ -199,6 +199,12 @@ fn stage_instrument_move(
 
     transfer_snapshot(&mut project.racks, source, target, copy, budget)?;
     transfer_snapshot(&mut project.rack_chains, source, target, copy, budget)?;
+    if copy
+        && let Some(chains) = project.rack_chains.get_mut(&target)
+        && let Some(macros) = &mut chains.macros
+    {
+        macros.forget_plugins();
+    }
     transfer_snapshot(&mut project.rack_layouts, source, target, copy, budget)?;
     transfer_snapshot(
         &mut project.instrument_restorations,

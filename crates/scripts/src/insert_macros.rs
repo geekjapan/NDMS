@@ -8,7 +8,9 @@ use ndms_session::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{ScriptError, project_view::ProjectView, track_order, wire::Edit};
+use crate::{
+    ScriptError, plugin_edits::MacroChild, project_view::ProjectView, track_order, wire::Edit,
+};
 
 pub(crate) const MAX_INSERT_MACRO_ITEMS: usize = 4096;
 const MAX_MAPPINGS: usize = 8192;
@@ -24,15 +26,15 @@ pub(crate) struct InsertMacroControls {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct MappingChain {
-    source: Option<i32>,
+    source: MacroChild,
     clears_source_mappings: bool,
-    children: Vec<Option<i32>>,
+    children: Vec<MacroChild>,
 }
 
 impl Default for MappingChain {
     fn default() -> Self {
         Self {
-            source: None,
+            source: MacroChild::Unavailable,
             clears_source_mappings: true,
             children: Vec::new(),
         }
@@ -125,9 +127,7 @@ impl InsertMacroControls {
                 .map(|chain| {
                     let instrument = &chain.instrument;
                     MappingChain {
-                        source: (instrument.plugin_id.is_empty()
-                            && instrument.payload.rack().is_none())
-                        .then_some(instrument.kind),
+                        source: MacroChild::capture(DeviceKind::Instrument, instrument),
                         clears_source_mappings: instrument.kind < 0
                             || instrument.payload.rack().is_some(),
                         children: (if family == DeviceKind::Midi {
@@ -136,17 +136,37 @@ impl InsertMacroControls {
                             &chain.effects
                         })
                         .iter()
-                        .map(|child| {
-                            (child.plugin_id.is_empty()
-                                && child.payload.rack().is_none()
-                                && !(family == DeviceKind::Midi && child.kind == 6))
-                                .then_some(child.kind)
-                        })
+                        .map(|child| MacroChild::capture(family, child))
                         .collect(),
                     }
                 })
                 .collect(),
         })
+    }
+
+    pub(crate) fn read_custom(
+        &mut self,
+        rack: &RackState,
+        knobs: impl Fn(&ndms_session::rack_layout::Child) -> u64,
+    ) {
+        for (chain, saved) in self.chains.iter_mut().zip(&rack.chains) {
+            for (child, saved) in chain.children.iter_mut().zip(&saved.effects) {
+                child.read_custom(saved, &knobs);
+            }
+        }
+    }
+
+    /// None is the source instrument of the chain.
+    pub(crate) fn child_mut(
+        &mut self,
+        chain: usize,
+        slot: Option<usize>,
+    ) -> Option<&mut MacroChild> {
+        let chain = self.chains.get_mut(chain)?;
+        match slot {
+            Some(slot) => chain.children.get_mut(slot),
+            None => Some(&mut chain.source),
+        }
     }
 
     pub(crate) fn appended(family: DeviceKind) -> Self {
@@ -172,7 +192,11 @@ impl InsertMacroControls {
                     return Err("rack macro mapping capacity reached");
                 }
                 let count = self.chains.len() as i32;
-                self.chains.insert(index, self.chains[chain].clone());
+                let mut copy = self.chains[chain].clone();
+                for child in copy.children.iter_mut().chain([&mut copy.source]) {
+                    *child = child.copied();
+                }
+                self.chains.insert(index, copy);
                 let copies = copies
                     .copied()
                     .map(|mut row| {
@@ -209,7 +233,7 @@ impl InsertMacroControls {
                         row.address.chain != chain as i32 || row.address.device != -1
                     });
                 }
-                source.source = Some(instrument_kind);
+                source.source = MacroChild::Builtin(instrument_kind);
                 source.clears_source_mappings = false;
             }
             RackEdit::AddChild {
@@ -217,7 +241,9 @@ impl InsertMacroControls {
                 builtin_kind,
                 ..
             } => {
-                self.chains[chain].children.push(Some(builtin_kind));
+                self.chains[chain]
+                    .children
+                    .push(MacroChild::Builtin(builtin_kind));
             }
             RackEdit::RemoveChild { chain, slot, .. } => {
                 self.chains[chain].children.remove(slot);
@@ -280,7 +306,7 @@ impl InsertMacroControls {
         let chain = usize::try_from(chain).map_err(|_| INVALID)?;
         let parameter = usize::try_from(parameter).map_err(|_| INVALID)?;
         let row = self.chains.get(chain).ok_or(INVALID)?;
-        let (kind, child, target) = match (family, device) {
+        let (kind, child, slot, target) = match (family, device) {
             (DeviceKind::Audio, -2) => {
                 let parameter = match parameter {
                     0 => RackMixParameter::Gain,
@@ -291,14 +317,16 @@ impl InsertMacroControls {
             }
             (DeviceKind::Audio, -1) => (
                 DeviceKind::Instrument,
-                row.source,
+                Some(&row.source),
+                None,
                 RackMappingTarget::Instrument { chain, parameter },
             ),
             (DeviceKind::Audio, 0..) => {
                 let slot = device as usize;
                 (
                     family,
-                    row.children.get(slot).copied().flatten(),
+                    row.children.get(slot),
+                    Some(slot),
                     RackMappingTarget::Audio {
                         chain,
                         slot,
@@ -310,7 +338,8 @@ impl InsertMacroControls {
                 let slot = (MIDI_DEVICE_BASE - device) as usize;
                 (
                     family,
-                    row.children.get(slot).copied().flatten(),
+                    row.children.get(slot),
+                    Some(slot),
                     RackMappingTarget::Midi {
                         chain,
                         slot,
@@ -321,9 +350,24 @@ impl InsertMacroControls {
             _ => return Err(INVALID),
         };
         child
-            .filter(|&child| kind.supports_rack_mapping_parameter(child, parameter))
-            .map(|_| target)
+            .and_then(|child| child.target(kind, [chain, parameter], slot, target))
             .ok_or(INVALID)
+    }
+
+    /// The session moves the parameters of a plug-in or a Custom effect without a check here.
+    fn keeps_own_parameters(&self, address: Address) -> bool {
+        let chain = usize::try_from(address.chain)
+            .ok()
+            .and_then(|chain| self.chains.get(chain));
+        chain.is_some_and(|chain| {
+            match address.device {
+                -1 => Some(&chain.source),
+                device => usize::try_from(device)
+                    .ok()
+                    .and_then(|slot| chain.children.get(slot)),
+            }
+            .is_some_and(|child| child.keeps_own_parameters())
+        })
     }
 
     fn add(
@@ -461,7 +505,9 @@ impl InsertMacroControls {
             .get(index)
             .ok_or("rack macro index outside 0..8")?;
         for row in self.mappings.iter().filter(|row| row.knob == index as i32) {
-            self.target(family, row.address)?;
+            if family == DeviceKind::Midi || !self.keeps_own_parameters(row.address) {
+                self.target(family, row.address)?;
+            }
             let value = row.value(value);
             if !value.is_finite() {
                 return Err("rack macro produced a non-finite target");

@@ -9,7 +9,9 @@ use ndms_session::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{project_view::ProjectView, rack::ChainMidiEffect, wire::Edit};
+use crate::{
+    plugin_edits::MacroChild, project_view::ProjectView, rack::ChainMidiEffect, wire::Edit,
+};
 
 pub(crate) const MAX_MACRO_SNAPSHOT_BYTES: usize = 512 * 1024;
 const MAX_MAPPINGS: usize = 8192;
@@ -37,8 +39,10 @@ struct Mapping {
 #[derive(Clone, Deserialize, Serialize)]
 struct Targets {
     instrument: Option<i32>,
+    /// The plug-in in the instrument place, when there is one.
+    plugin: Option<MacroChild>,
     nested: Option<NestedMacros>,
-    audio: Vec<Option<i32>>,
+    audio: Vec<MacroChild>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -58,12 +62,19 @@ impl Targets {
     fn new(instrument: Option<i32>) -> Self {
         Self {
             instrument,
+            plugin: None,
             nested: (instrument == Some(4)).then_some(NestedMacros {
                 default_layout: true,
                 values: [0.; 8],
                 layout_mappings: Vec::new(),
             }),
             audio: Vec::new(),
+        }
+    }
+
+    fn forget_plugins(&mut self) {
+        for child in self.audio.iter_mut().chain(&mut self.plugin) {
+            *child = child.copied();
         }
     }
 }
@@ -100,7 +111,7 @@ impl InstrumentMacros {
             + name_bytes * 6
             + (rack.mappings.len() + nested_mappings) * 176
             + rack.chains.len() * 128
-            + insert_count * 12;
+            + insert_count * 40;
         *budget = budget.checked_sub(bytes)?;
         Some(Self {
             names: rack.macro_names.clone(),
@@ -113,6 +124,8 @@ impl InstrumentMacros {
                     let instrument = &chain.instrument;
                     Targets {
                         instrument: instrument.plugin_id.is_empty().then_some(instrument.kind),
+                        plugin: (!instrument.plugin_id.is_empty())
+                            .then(|| MacroChild::capture(DeviceKind::Instrument, instrument)),
                         nested: instrument.payload.rack().map(|rack| {
                             let mut default = RackState::empty(rack.kind);
                             default.macro_values = rack.macro_values;
@@ -132,15 +145,42 @@ impl InstrumentMacros {
                         audio: chain
                             .effects
                             .iter()
-                            .map(|child| {
-                                (child.plugin_id.is_empty() && child.payload.rack().is_none())
-                                    .then_some(child.kind)
-                            })
+                            .map(|child| MacroChild::capture(DeviceKind::Audio, child))
                             .collect(),
                     }
                 })
                 .collect(),
         })
+    }
+
+    pub(crate) fn read_custom(
+        &mut self,
+        rack: &RackState,
+        knobs: impl Fn(&ndms_session::rack_layout::Child) -> u64,
+    ) {
+        for (chain, saved) in self.chains.iter_mut().zip(&rack.chains) {
+            for (child, saved) in chain.audio.iter_mut().zip(&saved.effects) {
+                child.read_custom(saved, &knobs);
+            }
+        }
+    }
+
+    /// None is the instrument place of the chain, when a plug-in is in it.
+    pub(crate) fn child_mut(
+        &mut self,
+        chain: usize,
+        slot: Option<usize>,
+    ) -> Option<&mut MacroChild> {
+        let chain = self.chains.get_mut(chain)?;
+        match slot {
+            Some(slot) => chain.audio.get_mut(slot),
+            None => chain.plugin.as_mut(),
+        }
+    }
+
+    /// The plug-ins of a copied rack or chain are new ones that nobody has approved.
+    pub(crate) fn forget_plugins(&mut self) {
+        self.chains.iter_mut().for_each(Targets::forget_plugins);
     }
 
     fn target(
@@ -165,6 +205,12 @@ impl InstrumentMacros {
                 .ok_or(unsupported)?,
             },
             -1 => {
+                let target = RackMappingTarget::Instrument { chain, parameter };
+                if let Some(plugin) = targets.plugin {
+                    return plugin
+                        .target(DeviceKind::Instrument, [chain, parameter], None, target)
+                        .ok_or(unsupported);
+                }
                 let builtin = targets.instrument.ok_or(unsupported)?;
                 if if targets.nested.is_some() {
                     parameter >= self.values.len()
@@ -173,7 +219,7 @@ impl InstrumentMacros {
                 } {
                     return Err(unsupported);
                 }
-                RackMappingTarget::Instrument { chain, parameter }
+                target
             }
             ..=MIDI_BASE => {
                 let slot = (i64::from(MIDI_BASE) - i64::from(device)) as usize;
@@ -192,20 +238,18 @@ impl InstrumentMacros {
             }
             0.. => {
                 let slot = device as usize;
-                let builtin = targets
-                    .audio
-                    .get(slot)
-                    .copied()
-                    .flatten()
-                    .ok_or(unsupported)?;
-                if !DeviceKind::Audio.supports_rack_mapping_parameter(builtin, parameter) {
-                    return Err(unsupported);
-                }
-                RackMappingTarget::Audio {
+                let target = RackMappingTarget::Audio {
                     chain,
                     slot,
                     parameter,
-                }
+                };
+                targets
+                    .audio
+                    .get(slot)
+                    .and_then(|child| {
+                        child.target(DeviceKind::Audio, [chain, parameter], Some(slot), target)
+                    })
+                    .ok_or(unsupported)?
             }
             _ => return Err(unsupported),
         })
@@ -230,7 +274,9 @@ impl InstrumentMacros {
                     return Err("rack macro mapping capacity reached");
                 }
                 let old_count = self.chains.len() as i32;
-                self.chains.insert(index, self.chains[chain].clone());
+                let mut copy = self.chains[chain].clone();
+                copy.forget_plugins();
+                self.chains.insert(index, copy);
                 let mut copies = Vec::with_capacity(added);
                 for entry in &mut self.mappings {
                     if entry.chain == chain as i32 {

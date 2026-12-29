@@ -785,9 +785,15 @@ impl ScriptHost {
                 && let Some(rack) = rack::RackKind::capture(track)
                 && let Some(device) = session.device_id(id, ndms_session::DeviceKind::Instrument, 0)
                 && let Ok(state) = session.rack_state_with_budget(device, &mut rack_budget.reads)
-                && let Some(chains) =
+                && let Some(mut chains) =
                     rack::RackChains::capture(&state, &mut rack_chain_budget, &mut macro_budget)
             {
+                if let Some(macros) = &mut chains.macros {
+                    let document = session.document();
+                    macros.read_custom(&state, |child| {
+                        ndms_session::custom_rack_slots(document, document.manifest(), child)
+                    });
+                }
                 racks.insert(public_id, rack);
                 rack_chains.insert(public_id, chains);
                 if let Some(mut layout) = rack_reads::capture(&state, &mut rack_budget.layout) {
@@ -1041,11 +1047,9 @@ impl ScriptHost {
         let plugin_catalog =
             plugin_edits::Catalog::decode(run.request.project.shared_live.as_deref())
                 .map_err(ScriptError::Input)?;
-        if plugin_catalog.automation.is_some()
-            && plugin_catalog.current_automation(run.stamp).is_none()
-        {
+        if !plugin_catalog.is_current(run.stamp) {
             return Err(ScriptError::Input(
-                "hosted automation is not shared for this revision",
+                "plug-in parameters are not shared for this revision",
             ));
         }
         let outcome = process::evaluate(&self.executable, &run.request, check)?;
@@ -1278,7 +1282,23 @@ impl ScriptHost {
         let mut mosaic_destination = None;
         let mut multisample_presets = None;
         let mut sample_frames = 0;
-        for mut edit in output.edits {
+        let direct_change = matches!(run.request.mode, RunMode::Run)
+            && matches!(
+                output.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            );
+        plugin_catalog.mark_rack_plugins(&mut project);
+        for (index, mut edit) in output.edits.into_iter().enumerate() {
+            if edit.maps_plugin(&mut project)
+                && (!direct_change
+                    || run.live_publication.is_none()
+                    || output
+                        .granted_edits
+                        .iter()
+                        .any(|grant| grant.index == index))
+            {
+                return Err(ScriptError::Input("edits exceed the tool capability"));
+            }
             if matches!(edit, wire::Edit::RebindMidiOutputRole { preview: true, .. }) {
                 return Err(ScriptError::Input("MIDI previews cannot make changes"));
             }

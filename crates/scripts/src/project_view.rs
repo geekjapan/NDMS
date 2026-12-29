@@ -284,7 +284,16 @@ impl Track {
                 }
                 device.rack = session.device_id(track, family, index).and_then(|id| {
                     let state = session.rack_state_with_budget(id, &mut budget.reads).ok()?;
-                    budget.insert(&state, Some(id), family)
+                    let mut rack = budget.insert(&state, Some(id), family)?;
+                    if let Some(controls) = &mut rack.controls
+                        && family == DeviceKind::Audio
+                    {
+                        let document = session.document();
+                        controls.read_custom(&state, |child| {
+                            ndms_session::custom_rack_slots(document, document.manifest(), child)
+                        });
+                    }
+                    Some(rack)
                 });
             }
         }

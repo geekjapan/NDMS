@@ -16,6 +16,9 @@ use crate::{
 };
 
 mod automation;
+mod mapping;
+
+pub(crate) use mapping::MacroChild;
 
 pub(crate) const OPERATIONS: &[(&str, &[&str])] = &[
     ("add_plugin_effect", &["trackId", "catalogIndex"]),
@@ -48,12 +51,14 @@ struct SharedCatalog {
     plugin_project_edits: bool,
     plugins: Option<Vec<SharedRow>>,
     plugin_automation: Option<automation::Publication>,
+    rack_plugins: Option<mapping::Publication>,
 }
 
 #[derive(Default)]
 pub(crate) struct Catalog {
     entries: Vec<Entry>,
     pub(crate) automation: Option<automation::Publication>,
+    rack_plugins: Option<mapping::Publication>,
 }
 
 impl Catalog {
@@ -95,7 +100,25 @@ impl Catalog {
         Ok(Self {
             entries,
             automation: snapshot.plugin_automation,
+            rack_plugins: snapshot.rack_plugins,
         })
+    }
+
+    /// Whether every place that this catalog names was read at `stamp`.
+    pub(crate) fn is_current(&self, stamp: ndms_session::Stamp) -> bool {
+        let automation = self.automation.as_ref().map(|shared| shared.stamp);
+        let rack_plugins = self.rack_plugins.as_ref().map(|shared| shared.stamp);
+        [automation, rack_plugins]
+            .into_iter()
+            .flatten()
+            .all(|shared| shared == stamp)
+    }
+
+    /// Open the shared plug-ins in the project's racks to macro mappings.
+    pub(crate) fn mark_rack_plugins(&self, project: &mut ProjectView) {
+        if let Some(shared) = &self.rack_plugins {
+            shared.mark(project);
+        }
     }
 
     pub(crate) fn current_automation(

@@ -215,7 +215,7 @@ impl Grants {
                         && self.plugins.catalog_shared(),
                     egui::Checkbox::new(
                         &mut self.script_plugin_edits,
-                        "Let approved local scripts insert and replace bypassed plug-ins for this project",
+                        "Let approved local scripts insert and replace bypassed plug-ins and map rack macros to running ones for this project",
                     ),
                 )
                 .on_disabled_hover_text("Share the approved plug-in catalog and enable catalog reads for local scripts.");

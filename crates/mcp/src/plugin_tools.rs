@@ -2,12 +2,13 @@
 // Tool names and wire shapes adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Mutex,
 };
 
 use ndms_session::{
-    Command, DeviceId, DeviceKind, PluginId, ProjectSession, TrackId, read_hosted_plugin_state,
+    Command, DeviceId, DeviceKind, PluginId, ProjectSession, Stamp, TrackId,
+    read_hosted_plugin_state,
 };
 use serde_json::{Value, json};
 
@@ -24,6 +25,7 @@ pub struct ApprovedPlugin {
     vendor: Option<String>,
     category: Option<String>,
     parameter_devices: BTreeSet<DeviceId>,
+    parameter_counts: BTreeMap<DeviceId, usize>,
     approval_revision: u64,
     sidechain: bool,
 }
@@ -47,6 +49,7 @@ impl ApprovedPlugin {
             vendor: None,
             category: None,
             parameter_devices: BTreeSet::new(),
+            parameter_counts: BTreeMap::new(),
             approval_revision,
             sidechain: false,
         })
@@ -73,6 +76,14 @@ impl ApprovedPlugin {
     /// Publish only instances whose exact processing approval the owner verified.
     pub fn share_parameters(&mut self, device: DeviceId) {
         self.parameter_devices.insert(device);
+    }
+
+    /// Say how many parameters the running worker of a shared instance has. Scripts need it to
+    /// give a rack macro to one of them.
+    pub fn share_parameter_count(&mut self, device: DeviceId, count: usize) {
+        if self.shares_parameters(device) {
+            self.parameter_counts.insert(device, count);
+        }
     }
 
     pub(crate) fn shares_parameters(&self, device: DeviceId) -> bool {
@@ -221,7 +232,56 @@ impl crate::host_request::HostPublications {
     }
 }
 
+/// Shared plug-ins in rack chains, at their places in one revision.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ScriptRackPlugins {
+    stamp: Stamp,
+    children: Vec<ScriptRackPlugin>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ScriptRackPlugin {
+    track: u32,
+    rack: Option<usize>,
+    chain: usize,
+    slot: Option<usize>,
+    plugin: PluginId,
+    parameters: usize,
+}
+
 impl PluginPublication {
+    /// The places that a script may map a rack macro to, under its own edit grant. Nested Drum
+    /// Racks have no script address.
+    pub(crate) fn script_rack_plugins(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<ScriptRackPlugins> {
+        const MAX_CHILDREN: usize = 1024;
+        if self.generation != session.stamp().generation {
+            return None;
+        }
+        let children: Vec<_> = session
+            .activated_rack_places()
+            .filter(|place| place.address.drum.is_none())
+            .filter_map(|place| {
+                let entry = self.entry_for(place.plugin, place.address.slot.is_none())?;
+                Some(ScriptRackPlugin {
+                    track: u32::try_from(u64::from(place.track)).ok()?,
+                    rack: place.rack_slot,
+                    chain: place.address.chain,
+                    slot: place.address.slot,
+                    plugin: place.plugin,
+                    parameters: *entry.parameter_counts.get(&place.device)?,
+                })
+            })
+            .take(MAX_CHILDREN)
+            .collect();
+        (!children.is_empty()).then(|| ScriptRackPlugins {
+            stamp: session.stamp(),
+            children,
+        })
+    }
+
     pub(crate) fn new(
         generation: u64,
         plugins: Vec<ApprovedPlugin>,

@@ -662,6 +662,15 @@ fn stage_other_edit<'js>(
             None => ctx.json_parse("-1"),
         };
     }
+    if edit.maps_plugin(&mut state.project)
+        && (!state.local_run
+            || !matches!(
+                state.declaration.as_ref().map(|tool| tool.can),
+                Some(ToolAccess::Change | ToolAccess::Destroy)
+            ))
+    {
+        return Err(state.reject(&ctx, "plug-in edits require a local change tool run"));
+    }
     if let Some(action) = crate::plugin_edits::Action::from_edit(&edit) {
         if !state.local_run
             || !matches!(
@@ -3001,6 +3010,12 @@ fn execute<'js>(
                 .map_err(|reason| Exception::throw_type(ctx, reason))?;
         state.arrangement = request.arrangement;
         state.project = request.project;
+        let Staging {
+            plugin_catalog,
+            project,
+            ..
+        } = &mut *state;
+        plugin_catalog.mark_rack_plugins(project);
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
     }
     let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect), None)?;

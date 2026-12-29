@@ -709,3 +709,213 @@ fn f2215_a_shared_plug_in_instrument_takes_a_lane_under_the_script_grant() {
     }
     assert_eq!(session.document().manifest(), &before);
 }
+
+/// An instrument rack (plug-in effect, then a chain with a plug-in instrument) before an effect
+/// rack (plug-in effect, then a Custom effect).
+fn rack_plugins() -> (ScriptHost, ProjectSession) {
+    let (host, mut session) = fixture();
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"instrument":{"kind":3},"devices":[{"builtinKind":5}]}
+    ]);
+    session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let [keys, insert] = [DeviceKind::Instrument, DeviceKind::Audio]
+        .map(|kind| session.device_id(track, kind, 0).unwrap());
+    let edits = [
+        (
+            keys,
+            RackEdit::AddChain {
+                instrument_kind: Some(0),
+            },
+        ),
+        (
+            keys,
+            RackEdit::AddHostedEffect {
+                chain: 0,
+                plugin_id: EFFECT,
+            },
+        ),
+        (
+            keys,
+            RackEdit::AddHostedInstrumentChain { plugin_id: INITIAL },
+        ),
+        (
+            insert,
+            RackEdit::AddChain {
+                instrument_kind: None,
+            },
+        ),
+        (
+            insert,
+            RackEdit::AddHostedEffect {
+                chain: 0,
+                plugin_id: EFFECT,
+            },
+        ),
+        (
+            insert,
+            RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                builtin_kind: 28,
+            },
+        ),
+    ];
+    session
+        .apply(
+            session.stamp(),
+            &edits.map(|(rack, edit)| Command::EditRack { rack, edit }),
+        )
+        .unwrap();
+    (host, session)
+}
+
+fn rack_snapshot(session: &ProjectSession) -> serde_json::Value {
+    let track = session.track_id(0).unwrap();
+    let child = |rack: Option<usize>, chain, slot: Option<usize>, plugin, parameters| json!({"track":track,"rack":rack,"chain":chain,"slot":slot,"plugin":plugin,"parameters":parameters});
+    let mut snapshot: serde_json::Value = serde_json::from_str(&snapshot(true)).unwrap();
+    snapshot["rack_plugins"] = json!({"stamp":session.stamp(),"children":[
+        child(None, 0, Some(0), EFFECT, 7),
+        child(None, 1, None, INITIAL, 3),
+        child(Some(0), 0, Some(0), EFFECT, 7),
+    ]});
+    snapshot
+}
+
+#[test]
+fn f1659_a_script_gives_macros_to_shared_plug_ins_and_custom_knobs() {
+    // Nota's scripts call the function that its MCP tools call (CatalogBridge.cs:84-87,
+    // RackTools.cs:157-176, RackCore.cpp:655-681).
+    let (host, mut session) = rack_plugins();
+    let track = session.track_id(0).unwrap();
+    let [keys, insert] = [DeviceKind::Instrument, DeviceKind::Audio]
+        .map(|kind| session.device_id(track, kind, 0).unwrap());
+    let before = session.document().manifest().clone();
+    let custom = &session.rack_state(insert).unwrap().chains[0].effects[1];
+    let knobs = ndms_session::custom_rack_slots(session.document(), &before, custom);
+    assert_ne!(knobs, 0);
+    let source = r#"
+        tool({can:"change",run({trackId}) {
+            const rack = {trackId,deviceIndex:0};
+            const place = {...rack,chain:0,targetDevice:0,paramIndex:6};
+            const first = nota.add_effect_rack_mapping({...place,macro:2,rangeMin:1,rangeMax:0});
+            nota.set_effect_rack_macro({...rack,macro:2,value:0.25});
+            const moved = nota.add_effect_rack_mapping({...place,macro:3});
+            nota.set_effect_rack_macro({...rack,macro:3,value:0.5});
+            const custom = nota.add_effect_rack_mapping({...place,macro:3,targetDevice:1,paramIndex:KNOB});
+            const synth = nota.add_macro_mapping({trackId,macro:1,chain:1,deviceIndex:-1,paramIndex:2});
+            nota.set_macro({trackId,macro:1,value:0.75});
+            const effect = nota.add_macro_mapping({trackId,macro:1,chain:0,deviceIndex:0,paramIndex:6});
+            return {replies:[first,moved,custom,synth,effect],
+                listed:nota.list_effect_rack_mappings(rack).map(row => [row.macro,row.deviceIndex,row.rangeMin])};
+        }});
+    "#
+    .replace("KNOB", &knobs.trailing_zeros().to_string());
+    let cancel = Cancellation::default();
+    let live = Some(rack_snapshot(&session).to_string());
+    let current = Arc::new(AtomicBool::new(true));
+    let staged = stage(&host, &session, &source, live, current, &cancel).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({"replies":[0,0,1,0,1],"listed":[[3,0,1],[3,1,0]]})
+    );
+    let rows = |rack| {
+        let state = session.rack_state(rack).unwrap();
+        let row = |m: &ndms_session::rack_layout::RackState| {
+            m.mappings
+                .iter()
+                .map(|m| (m.macro_index, m.chain, m.device, m.parameter, m.min, m.max))
+                .collect::<Vec<_>>()
+        };
+        row(&state)
+    };
+    let knob = knobs.trailing_zeros() as i32;
+    assert_eq!(
+        rows(insert),
+        [(3, 0, 0, 6, 1., 0.), (3, 0, 1, knob, 0., 1.)]
+    );
+    assert_eq!(rows(keys), [(1, 1, -1, 2, 0., 1.), (1, 0, 0, 6, 0., 1.)]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn f1659_a_script_reaches_only_the_plug_in_parameters_that_the_owner_shares() {
+    let (host, mut session) = rack_plugins();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    let live = || Arc::new(AtomicBool::new(true));
+    let shared = rack_snapshot(&session);
+    let mut unshared = shared.clone();
+    unshared["rack_plugins"] = json!(null);
+    let mut unedited = shared.clone();
+    unedited["plugin_project_edits"] = json!(false);
+    let map = "nota.add_effect_rack_mapping({trackId,deviceIndex:0,macro:0,chain:0,targetDevice:0,paramIndex:6})";
+    let tool = |call: &str| {
+        format!(
+            r#"tool({{can:"change",run({{trackId}}) {{ nota.set_tempo({{bpm:144}}); try {{{call}}} catch {{}} }}}})"#
+        )
+    };
+    for (call, snapshot) in [
+        (map.replace("paramIndex:6", "paramIndex:7"), &shared),
+        (map.into(), &unshared),
+        (map.into(), &unedited),
+        // The copy of a plug-in is a new one that nobody has approved.
+        (
+            format!(
+                "nota.duplicate_effect_rack_chain({{trackId,deviceIndex:0,chain:0}});{}",
+                map.replace("chain:0", "chain:1")
+            ),
+            &shared,
+        ),
+    ] {
+        let source = tool(&call);
+        let staged = stage(
+            &host,
+            &session,
+            &source,
+            Some(snapshot.to_string()),
+            live(),
+            &cancel,
+        );
+        assert!(matches!(staged, Err(ScriptError::Rejected(_))), "{call}");
+    }
+    // The original keeps its place when a chain is copied behind it.
+    let source = tool(&format!(
+        "nota.duplicate_effect_rack_chain({{trackId,deviceIndex:0,chain:0}});{map}"
+    ));
+    let share = Some(shared.to_string());
+    stage(&host, &session, &source, share.clone(), live(), &cancel).unwrap();
+
+    let source = tool(map);
+    host.approve(Fingerprint::of(&source).unwrap());
+    let plain = host
+        .prepare(&session, &source, json!({"trackId":session.track_id(0)}))
+        .unwrap();
+    assert!(host.execute(plain, &cancel).is_err());
+
+    let current = live();
+    let staged = stage(
+        &host,
+        &session,
+        &source,
+        share.clone(),
+        current.clone(),
+        &cancel,
+    )
+    .unwrap();
+    current.store(false, Ordering::Release);
+    assert!(host.commit(&mut session, staged, &cancel).is_err());
+    assert_eq!(session.document().manifest(), &before);
+
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetMasterVolume { volume: 0.66 }],
+        )
+        .unwrap();
+    assert!(stage(&host, &session, &source, share, live(), &cancel).is_err());
+}
