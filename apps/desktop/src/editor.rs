@@ -263,14 +263,20 @@ impl Editor {
     }
 
     pub(crate) fn piano_preview(&self, stamp: Stamp) -> Option<(u64, &[Command])> {
+        if self.page == Page::Pattern {
+            return self
+                .pattern
+                .preview(stamp)
+                .map(|(edit, commands)| (edit.wrapping_mul(3).wrapping_add(2), commands));
+        }
         self.multi_clip.preview(stamp).map_or_else(
             || {
                 self.tools
                     .generate
                     .audition(stamp)
-                    .map(|(edit, commands)| (edit.wrapping_mul(2), commands))
+                    .map(|(edit, commands)| (edit.wrapping_mul(3), commands))
             },
-            |(edit, commands)| Some((edit.wrapping_mul(2).wrapping_add(1), commands)),
+            |(edit, commands)| Some((edit.wrapping_mul(3).wrapping_add(1), commands)),
         )
     }
 

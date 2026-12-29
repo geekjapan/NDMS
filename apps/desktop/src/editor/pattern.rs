@@ -163,6 +163,8 @@ struct Stroke {
     origin: Pos2,
     last: Pos2,
     values: BTreeMap<usize, f64>,
+    preview: Vec<Command>,
+    revision: u64,
 }
 
 impl Stroke {
@@ -230,6 +232,12 @@ fn velocity_at(rect: Rect, point: Pos2) -> f64 {
 }
 
 impl Pattern {
+    pub(super) fn preview(&self, stamp: Stamp) -> Option<(u64, &[Command])> {
+        let stroke = self.stroke.as_ref()?;
+        (stroke.stamp == stamp && !stroke.preview.is_empty())
+            .then_some((stroke.revision, stroke.preview.as_slice()))
+    }
+
     pub(super) fn cancel(&mut self) {
         self.stroke = None;
         self.wheel = None;
@@ -314,7 +322,8 @@ impl Pattern {
                 input.pointer.button_down(primary),
                 input.pointer.button_released(primary),
                 input.modifiers.shift,
-                !input.focused
+                !ui.is_enabled()
+                    || !input.focused
                     || input.key_pressed(Key::Escape)
                     || input.events.iter().any(|event| {
                         matches!(
@@ -693,41 +702,49 @@ impl Pattern {
                                             Gesture::Paint(!cell.on_grid)
                                         },
                                         values: BTreeMap::new(),
+                                        preview: Vec::new(),
+                                        revision: 0,
                                     });
                                 }
-                                cell.controls(
-                                    ui,
-                                    &response,
-                                    |velocity| create(start, velocity),
-                                    cancelled || self.stroke.is_some(),
-                                    &mut self.wheel,
-                                    stamp,
-                                    out,
-                                );
+                                if !cancelled && self.stroke.is_none() {
+                                    cell.controls(ui, &response, |v| create(start, v), &mut self.wheel, stamp, out);
+                                }
                             }
                         });
                         if let Some(stroke) = self.stroke.as_mut().filter(|stroke| {
                             stroke.row == row && stroke.viewport == viewport && !rects.is_empty()
                         }) {
-                            if let Some(point) = point {
+                            if let Some(point) = point && (point != stroke.last || stroke.values.is_empty() || released) {
                                 stroke.advance(point, &rects);
                                 ui.ctx().request_repaint();
-                            }
-                            if released {
-                                let stroke = self.stroke.take().unwrap();
-                                for (index, velocity) in stroke.values {
+                                let mut edits = Vec::new();
+                                let mode = match stroke.mode {
+                                    Gesture::ShiftPending if released => Gesture::Accent,
+                                    other => other,
+                                };
+                                for (&index, &velocity) in &stroke.values {
                                     let start = (first_step + index) as f64 * step_beats;
-                                    let mode = if matches!(stroke.mode, Gesture::ShiftPending) {
-                                        Gesture::Accent
-                                    } else {
-                                        stroke.mode
-                                    };
-                                    cells[index].write(
-                                        mode,
-                                        velocity,
-                                        |velocity| create(start, velocity),
-                                        out,
-                                    );
+                                    cells[index].write(mode, velocity, |v| create(start, v), &mut edits);
+                                }
+                                if released {
+                                    out.extend(edits);
+                                } else {
+                                    if let Some(scene) = target.session_slot && !edits.is_empty() {
+                                        edits = vec![Command::EditSessionClip {
+                                            track: target.track.id, scene, clip: target.id, edits,
+                                        }];
+                                    }
+                                    if edits != stroke.preview {
+                                        stroke.revision = ui.ctx().cumulative_pass_nr();
+                                        stroke.preview = edits;
+                                    }
+                                }
+                            }
+                            if !released && !stroke.preview.is_empty() && !matches!(stroke.mode, Gesture::Paint(false)) {
+                                let at = stroke.last;
+                                let index = rects.partition_point(|rect| rect.right() <= at.x).min(rects.len() - 1);
+                                if let Some(&velocity) = stroke.values.get(&index).or_else(|| stroke.values.values().next()) {
+                                    velocity_tip(ui, (at, velocity));
                                 }
                             }
                         }
@@ -1044,7 +1061,6 @@ impl Cell {
         ui: &mut Ui,
         response: &egui::Response,
         create: impl Fn(f64) -> Command,
-        stroke_active: bool,
         wheel: &mut Option<Wheel>,
         stamp: Stamp,
         out: &mut Vec<Command>,
@@ -1058,9 +1074,6 @@ impl Cell {
                     ui.close();
                 }
             });
-        }
-        if stroke_active {
-            return;
         }
         if response.hovered() && self.on_grid {
             let mut velocity = self.loudest;
