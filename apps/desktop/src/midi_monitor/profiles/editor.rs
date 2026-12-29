@@ -212,6 +212,7 @@ impl Role {
             Self::Mode(Mode::Volume) => "Volume mode".into(),
             Self::Mode(Mode::Pan) => "Pan mode".into(),
             Self::Mode(Mode::Send(index)) => format!("Send {} mode", index + 1),
+            Self::CycleSends => "Cycle sends".into(),
             Self::Action(action) => {
                 function(self).map_or_else(|| format!("{action:?}"), |f| f.title.to_owned())
             }

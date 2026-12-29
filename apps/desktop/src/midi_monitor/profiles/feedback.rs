@@ -108,7 +108,12 @@ impl Runtime {
                         Mode::Volume => track_value(index, Parameter::Gain),
                         Mode::Pan => track_value(index, Parameter::Pan),
                         Mode::Device => knobs.get(index).and_then(|k| k.normalized_at(None)),
-                        Mode::Send(_) => None,
+                        Mode::Send(bus) => session
+                            .track_id(bank + index)
+                            .and_then(|track| {
+                                crate::midi_monitor::surface::send_level(session, track, bus)
+                            })
+                            .map(|level| level / 2.0),
                     },
                     _ => None,
                 },

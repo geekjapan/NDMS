@@ -551,3 +551,93 @@ fn f1055_ring_uses_the_page_and_mode_shown_by_remote_and_the_controller_list() {
         "B3 10 40"
     );
 }
+
+#[test]
+fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
+    use crate::devices_editor::DeviceEditor;
+    use crate::midi_monitor::Monitor;
+    use ndms_mcp::ControllerAction::Controllers;
+    use ndms_remote::KnobTarget;
+    use serde_json::json;
+    let mut project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":0, "sends":[0.5,1.5,0,0]},
+                    {"type":2, "returnIndex":0}, {"type":2, "returnIndex":1}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    let mut monitor = Monitor {
+        controller: controller("Ring input", "Output", None),
+        profiles: ring_profile(json!({"role":"mode-send","message":"cc","channel":1,"number":40})),
+        ..Default::default()
+    };
+    monitor.controller.sync_project(Some(&project));
+    monitor.controller.rematch_profile(&monitor.profiles);
+    let ctx = Context::default();
+    let poll = |monitor: &mut Monitor, session: &ProjectSession, packets: &[[u8; 3]]| {
+        let c = &mut monitor.controller;
+        for &[status, number, value] in packets {
+            let word = u32::from_be_bytes([0x20, status, number, value]);
+            c.input_for_test()
+                .queue_packet_for_test(MidiEvent::new(midi_host_time(), &[word]).unwrap());
+        }
+        c.poll(&ctx, Some(session), Some(track), true, &mut |_, _, _, _| {})
+    };
+    let cycle = |monitor: &mut Monitor, session: &ProjectSession, label: &str| {
+        assert!(
+            poll(
+                monitor,
+                session,
+                &[[0xB0, 40, 127], [0xB0, 40, 127], [0xB0, 40, 0]]
+            )
+            .is_empty()
+        );
+        let uid = monitor.mcp_input(session);
+        let info = monitor.mcp(&Controllers, session, uid.as_deref()).unwrap();
+        assert_eq!(info[0]["knobMode"], label);
+    };
+    assert!(poll(&mut monitor, &project, &[]).is_empty());
+    cycle(&mut monitor, &project, "Send A");
+    assert_eq!(
+        monitor
+            .remote_focus(&project, Some(track), &DeviceEditor::default())
+            .unwrap()
+            .target,
+        KnobTarget::Send { origin: 0, bus: 0 }
+    );
+    let commands = poll(&mut monitor, &project, &[[0xB0, 27, 127]]);
+    assert_eq!(
+        commands,
+        [Command::SetSend {
+            track,
+            bus: 0,
+            value: 2.
+        }]
+    );
+    project.apply_manual(project.stamp(), &commands).unwrap();
+    poll(&mut monitor, &project, &[]);
+    project.undo(project.stamp()).unwrap();
+    poll(&mut monitor, &project, &[]);
+    project.redo(project.stamp()).unwrap();
+    poll(&mut monitor, &project, &[]);
+    cycle(&mut monitor, &project, "Send B");
+    assert_eq!(
+        output(&mut monitor.controller).packets,
+        [
+            [0xB3, 16, 32],
+            [0xB3, 16, 127],
+            [0xB3, 16, 32],
+            [0xB3, 16, 127],
+            [0xB3, 16, 95]
+        ]
+    );
+    monitor.controller.profile.step_surface_bank(&project, 1);
+    assert!(poll(&mut monitor, &project, &[[0xB0, 27, 30]]).is_empty());
+    cycle(&mut monitor, &project, "Device");
+    let empty = session();
+    poll(&mut monitor, &empty, &[]);
+    cycle(&mut monitor, &empty, "Device");
+}

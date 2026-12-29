@@ -55,6 +55,7 @@ enum Role {
     MasterFader,
     Bank(isize),
     Mode(Mode),
+    CycleSends,
     Action(ProfileAction),
     Pair(functions::Pair),
     Free,
@@ -973,6 +974,7 @@ fn declaration(entry: &Value, allow_actions: bool) -> Result<(Address, Declarati
         Some("mode-device") => Role::Mode(Mode::Device),
         Some("mode-volume") => Role::Mode(Mode::Volume),
         Some("mode-pan") => Role::Mode(Mode::Pan),
+        Some("mode-send") => Role::CycleSends,
         Some("button" | "pad") => {
             index(128)?;
             Role::Free

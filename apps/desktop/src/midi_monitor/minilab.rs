@@ -107,6 +107,11 @@ impl Readback<'_> {
                     value.or_else(|| current(self.session, track, parameter))?,
                 )
             }
+            Movement::Mixer(Target::Send(track, bus)) => (
+                track_name(self.session, track)?.to_owned(),
+                super::profiles::Mode::Send(bus).label(),
+                super::surface::send_level(self.session, track, bus)? / 2.0,
+            ),
             Movement::Mixer(Target::Master) => {
                 let value = self
                     .latched(AutomationTarget::MasterVolume)
