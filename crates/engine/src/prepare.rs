@@ -392,14 +392,20 @@ pub(super) fn renderer(
     }
     let mut enable_part = |source: i64, part: i64| -> Result<(), RenderError> {
         if let (Ok(source), Ok(part)) = (usize::try_from(source), usize::try_from(part)) {
-            match prepared.get_mut(source) {
-                Some(TrackSource::Instrument(instrument)) => instrument.enable_part_tap(part)?,
-                Some(TrackSource::Frozen { .. }) => {}
-                _ => {
-                    return Err(unsupported(
-                        "Sidechain",
-                        "a part without a source instrument",
-                    ));
+            // A key may outlive its part, or its instrument may be bypassed. Without a
+            // tap it reads silence (Nota RenderSessionAndMonitor.cpp:452-470).
+            if let Some(TrackSource::Instrument(instrument)) = prepared.get_mut(source) {
+                match instrument.enable_part_tap(part) {
+                    Err(
+                        RenderError::Unsupported { .. }
+                        | RenderError::Instrument {
+                            source:
+                                ndms_instruments::InstrumentError::Invalid(_)
+                                | ndms_instruments::InstrumentError::Unsupported(_),
+                            ..
+                        },
+                    ) => {}
+                    tapped => tapped?,
                 }
             }
         }
@@ -417,16 +423,10 @@ pub(super) fn renderer(
             .chain(listening.then_some(instrument))
         {
             if device["bypassed"].as_bool() != Some(true) {
-                let tap = enable_part(
+                enable_part(
                     setting(device, "sidechainSource", -1)?,
                     setting(device, "sidechainPart", -1)?,
-                );
-                // A saved plug-in key may outlive its pad. An absent tap feeds silence.
-                if device["builtinKind"] != -1
-                    || matches!(tap, Err(RenderError::OutputAllocation(_)))
-                {
-                    tap?;
-                }
+                )?;
             }
         }
         for route in list(track, "nestedSidechains")? {

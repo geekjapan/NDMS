@@ -4404,6 +4404,7 @@ impl Desktop {
                     }),
                     _ => true,
                 });
+                self.follow_controller(&commands, ctx);
                 let commands = self.controller_parameter_commands(commands);
                 if !commands.is_empty() {
                     self.edit_device_commands(ctx, None, &commands, true);
@@ -7390,6 +7391,7 @@ mod tests {
         let ctx = Context::default();
         ctx.enable_accesskit();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        app.show_mixer = true;
         let mut frame = |events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -7444,6 +7446,7 @@ mod tests {
         let ctx = Context::default();
         ctx.enable_accesskit();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        app.show_mixer = true;
         let frame = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

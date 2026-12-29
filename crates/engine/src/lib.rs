@@ -930,10 +930,12 @@ impl Renderer {
         }
         let player = !preview && self.midi.as_ref().is_some_and(MidiRender::uses_player);
         // Post-FX MIDI wires are produced once per span, before the mixer pulls sources.
-        let split_wires =
-            output.len() > MIX_FRAMES && self.midi.as_ref().is_some_and(MidiRender::has_routes);
+        // Instrument parts keep one span for the keys that read their previous block.
+        let split_spans = output.len() > MIX_FRAMES
+            && (self.mixer.loops_part_keys()
+                || self.midi.as_ref().is_some_and(MidiRender::has_routes));
         if self.modulation.is_none()
-            && !split_wires
+            && !split_spans
             && (self.hybrid.is_none() || output.len() <= MIX_FRAMES)
             && (preview
                 || (self.metronome.is_none()
@@ -1351,6 +1353,7 @@ impl Renderer {
                     },
                 ),
             );
+            mixer.publish_part_keys(|part| part_output(tracks, &[], tracks.len(), part));
             if let Some(waves) = waves {
                 waves.finish(output.len());
             }
@@ -2696,9 +2699,7 @@ pub(crate) struct InstrumentKeys<'a> {
 impl<'a> InstrumentKeys<'a> {
     pub fn span(self, offset: usize, end: usize) -> Self {
         Self {
-            direct: self
-                .direct
-                .map(|key| key.get(offset..end).unwrap_or_default()),
+            direct: self.direct.map(|key| key_span(key, offset..end)),
             ..self
         }
     }
@@ -2720,11 +2721,20 @@ impl<'a> InstrumentKeys<'a> {
             part_output(self.before, self.after, self.target, part).unwrap_or_default()
         });
         Some(ndms_effects::Sidechain {
-            frames: source.get(offset..offset + len).unwrap_or_default(),
+            frames: key_span(source, offset..offset + len),
             gain_db: key.gain_db,
             mix: key.mix,
         })
     }
+}
+
+/// One span of a key. A part that is gone, bypassed or muted has none and reads silence,
+/// because a detector without a full span listens to its own input instead
+/// (Nota RenderSessionAndMonitor.cpp:452-470).
+fn key_span(key: &[Frame], span: std::ops::Range<usize>) -> &[Frame] {
+    static SILENCE: [Frame; MIX_FRAMES] = [[0.0; 2]; MIX_FRAMES];
+    let len = span.len().min(MIX_FRAMES);
+    key.get(span).unwrap_or(&SILENCE[..len])
 }
 
 fn part_output<'a>(

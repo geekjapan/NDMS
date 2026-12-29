@@ -1486,7 +1486,7 @@ fn effect_sidechain<'a>(
         None => key.frames,
     };
     Some(Sidechain {
-        frames: data.get(offset..end).unwrap_or_default(),
+        frames: crate::key_span(data, offset..end),
         gain_db: key.gain_db,
         mix: key.mix,
     })
