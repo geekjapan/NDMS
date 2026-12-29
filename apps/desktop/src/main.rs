@@ -2538,10 +2538,25 @@ impl Desktop {
                                 );
                             }
                             let stamp = session.stamp();
-                            return edit.commit(
+                            return edit.commit_with_playback(
                                 session,
                                 writing.then_some(playback.beat),
                                 |target| parameter_recording.owns(stamp, target),
+                                |session, track| {
+                                    let sender = playback.device_meters(session).and_then(|m| {
+                                        m.instrument_actions(session, track).cloned()
+                                    });
+                                    let end = writing.then(|| {
+                                        let rate = playback
+                                            .active_render_sample_rate()
+                                            .unwrap_or(song::EXPORT_RATE);
+                                        tempo.beat_at_sample(
+                                            tempo.sample_at(playback.beat, rate) + 1.,
+                                            rate,
+                                        )
+                                    });
+                                    (sender, end)
+                                },
                             );
                         }
                     };
@@ -3370,8 +3385,9 @@ impl Desktop {
                 let recording = self.recording.capturing()
                     || self.parameter_recording_pending()
                     || (self.tempo_recording.write_armed() && self.playback.playing);
-                if let Some(workspace) = &mut self.workspace
-                    && self.assistant.poll_tool(
+                if let Some(workspace) = &mut self.workspace {
+                    let meters = self.playback.device_meters(&workspace.session);
+                    if self.assistant.poll_tool(
                         &mut workspace.session,
                         (&self.scripts, self.scripts_visible),
                         recording,
@@ -3381,9 +3397,10 @@ impl Desktop {
                             loop_record_replace: self.recording.loop_record_replace(),
                             session_selection: None,
                         },
-                    )
-                {
-                    self.revision_changed(ctx);
+                        meters.as_ref(),
+                    ) {
+                        self.revision_changed(ctx);
+                    }
                 }
             }
             Action::Assistant(action) => {

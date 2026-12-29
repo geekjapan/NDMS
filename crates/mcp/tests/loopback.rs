@@ -4501,6 +4501,8 @@ mod library_presets;
 mod device_contract;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
+#[path = "loopback/instrument_profiles.rs"]
+mod instrument_profiles;
 #[path = "loopback/keys.rs"]
 mod keys;
 

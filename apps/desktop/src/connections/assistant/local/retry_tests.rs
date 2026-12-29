@@ -712,7 +712,8 @@ fn opted_in_tool_reply_runs_only_after_review_and_never_sends_the_result() {
                             &mut session,
                             (&scripts, false),
                             false,
-                            Default::default()
+                            Default::default(),
+                            None
                         ));
                     }
                 });
