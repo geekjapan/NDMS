@@ -178,13 +178,17 @@ impl Controls {
                 cv_control(ui, &text, index);
                 self.automation(ui, panel, index, &response, Some(response.id));
                 if let Some((value, released)) = touch {
+                    let value = scale.raw(display(value));
+                    if !released {
+                        panel.preview(index, value);
+                    }
                     crate::record::parameters::touch(
                         ui.ctx(),
                         panel.stamp,
                         Command::SetDeviceParameter {
                             device: panel.card.id,
                             index,
-                            value: scale.raw(display(value)),
+                            value,
                         },
                         released,
                     );

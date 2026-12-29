@@ -255,6 +255,9 @@ impl Panel<'_> {
         controls.automation(ui, self, index, &knob, Some(field.id));
         controls.automation(ui, self, index, &field, Some(field.id));
         if let Some((value, released)) = touch {
+            if !released {
+                self.preview(index, value);
+            }
             crate::record::parameters::touch(
                 ui.ctx(),
                 self.stamp,

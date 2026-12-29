@@ -5641,10 +5641,13 @@ impl eframe::App for Desktop {
                 &previews,
                 recorded_master_pan.or(master_pan),
             );
-            self.playback.apply_effect_parameter_previews(
-                &workspace.session,
-                &self.parameter_recording.effect_previews(&workspace.session),
-            );
+            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
+            if self.device_editing_blocked() {
+                effects.clear();
+            }
+            effects.extend(self.parameter_recording.effect_previews(&workspace.session));
+            self.playback
+                .apply_effect_parameter_previews(&workspace.session, &effects);
         }
         #[cfg(any(
             target_os = "macos",

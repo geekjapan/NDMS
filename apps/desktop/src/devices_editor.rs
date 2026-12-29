@@ -22,7 +22,7 @@ mod compare;
 mod controller_focus;
 mod custom;
 mod effect_panel;
-pub(crate) use effect_panel::Request as EffectRequest;
+pub(crate) use effect_panel::{Request as EffectRequest, take_effect_previews};
 mod envelope;
 pub(crate) mod factory_kits;
 mod filter_graph;
