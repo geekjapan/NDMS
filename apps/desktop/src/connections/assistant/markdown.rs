@@ -122,11 +122,11 @@ fn blocks(ui: &mut Ui, lines: &[&str], depth: usize) -> Option<String> {
             at += 1;
         } else {
             let end = (at + 1..lines.len())
-                .find(|&next| !continues_paragraph(lines, next))
+                .find(|&next| underlines(lines[next]) || !continues_paragraph(lines, next))
                 .unwrap_or(lines.len());
-            let paragraph: Vec<_> = lines[at..end].iter().map(|line| line.trim()).collect();
-            target = inline(ui, &paragraph.join(" "), false).or(target);
-            at = end;
+            let heading = lines.get(end).is_some_and(|line| underlines(line));
+            target = inline(ui, &paragraph(&lines[at..end]), heading).or(target);
+            at = end + usize::from(heading);
         }
     }
     target
@@ -215,6 +215,7 @@ impl Marker {
             } else if end == next
                 && !code
                 && continues_paragraph(lines, next)
+                && !underlines(line)
                 && Self::parse(line).is_none()
             {
                 item.push(line.trim_start());
@@ -227,6 +228,32 @@ impl Marker {
         item.truncate(end - at);
         (item, end)
     }
+}
+
+/// The lines of a paragraph as one text. A line that ends in two spaces or a backslash breaks.
+fn paragraph(lines: &[&str]) -> String {
+    let mut text = String::new();
+    for (at, line) in lines.iter().enumerate() {
+        let words = line.trim();
+        if at + 1 == lines.len() {
+            text += words;
+        } else if (words.len() - words.trim_end_matches('\\').len()) % 2 == 1 {
+            text += &words[..words.len() - 1];
+            text.push('\n');
+        } else {
+            text += words;
+            text.push(if line.ends_with("  ") { '\n' } else { ' ' });
+        }
+    }
+    text
+}
+
+/// Whether `line` makes a heading of the paragraph above it.
+fn underlines(line: &str) -> bool {
+    let marks = line.trim();
+    indent(line) < CODE_INDENT
+        && !marks.is_empty()
+        && (marks.bytes().all(|b| b == b'=') || marks.bytes().all(|b| b == b'-'))
 }
 
 fn continues_paragraph(lines: &[&str], at: usize) -> bool {
