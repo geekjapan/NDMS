@@ -1265,7 +1265,7 @@ mod tests {
             let session =
                 ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap());
             let stamp = session.stamp();
-            let (mut stream, recorder) = ndms_recording::open(
+            let (stream, recorder) = ndms_recording::open(
                 scratch.path(),
                 RecordingConfig {
                     generation: stamp.generation,
@@ -1372,7 +1372,7 @@ mod tests {
         );
         let stamp = session.stamp();
         let scratch = tempfile::tempdir().unwrap();
-        let (mut stream, recorder) = ndms_recording::open(
+        let (stream, recorder) = ndms_recording::open(
             scratch.path(),
             RecordingConfig {
                 generation: stamp.generation,
@@ -1524,7 +1524,7 @@ mod tests {
                     .unwrap(),
             );
             let stamp = session.stamp();
-            let (mut stream, recorder) = open(
+            let (stream, recorder) = open(
                 scratch.path(),
                 RecordingConfig {
                     generation: stamp.generation,

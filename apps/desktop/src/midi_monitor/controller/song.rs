@@ -5,6 +5,7 @@
 use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
 
 use super::*;
+use crate::midi_monitor::cue_learn::Transport;
 use crate::midi_monitor::mapping;
 use crate::midi_monitor::mapping::MappingRange;
 use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
@@ -111,7 +112,7 @@ fn same_pin(a: &Change, b: &Change) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct Song {
+pub(in crate::midi_monitor) struct Song {
     changes: Vec<(Target, Change)>,
     defaults: Vec<(Target, Change)>,
     inherited: Vec<(Target, Change)>,
@@ -120,9 +121,11 @@ pub(super) struct Song {
     pub(super) learn: bool,
     pub(super) phone_connected: bool,
     learned: Vec<SongMidiMapping>,
-    pub(super) routes: mapping::SongRoutes,
+    pub(in crate::midi_monitor) routes: mapping::SongRoutes,
     picker: Option<Target>,
     allow_transport: bool,
+    /// Transport buttons this user learned into the open song. Others wait for consent.
+    own_transport: BTreeSet<(LaunchSource, Transport)>,
     allow_arm: bool,
 }
 
@@ -177,10 +180,10 @@ impl Song {
         if let Some(session) = session {
             for row in &self.learned {
                 let m = row.mapping;
-                let Some(control) = Control::from_launch(m.source) else {
+                if matches!(m.source, LaunchSource::Phone { .. }) {
                     continue;
-                };
-                let routes = self.routes.entry(control).or_default();
+                }
+                let routes = self.routes.entry(m.source).or_default();
                 let Some(target) = resolve(row, session) else {
                     continue;
                 };
@@ -201,6 +204,9 @@ impl Song {
                 }
                 routes.push((target, range));
             }
+        }
+        if changed_project {
+            self.own_transport.clear();
         }
         self.using_defaults = session.is_some_and(|s| {
             s.document()
@@ -371,7 +377,64 @@ impl Song {
     }
 
     pub(super) fn claims(&self, control: Control) -> bool {
-        self.routes.contains_key(&control)
+        control
+            .launch_source()
+            .is_some_and(|source| self.routes.contains_key(&source))
+    }
+
+    pub(in crate::midi_monitor) fn assigned(
+        &self,
+        source: LaunchSource,
+    ) -> &[(LearnTarget, MappingRange)] {
+        self.routes.get(&source).map_or(&[], Vec::as_slice)
+    }
+
+    /// The transport button that this movement presses. A song file cannot press one before
+    /// the user has learned it here or allowed the song's transport buttons.
+    pub(in crate::midi_monitor) fn transport(
+        &self,
+        source: LaunchSource,
+        edges: (bool, bool),
+    ) -> Option<ProfileAction> {
+        self.assigned(source)
+            .iter()
+            .find_map(|(target, range)| match *target {
+                LearnTarget::Transport(button)
+                    if range.presses(edges)
+                        && (self.allow_transport
+                            || self.own_transport.contains(&(source, button))) =>
+                {
+                    Some(button.action())
+                }
+                _ => None,
+            })
+    }
+
+    /// Save a control moved by the user into the song.
+    pub(in crate::midi_monitor) fn learn(
+        &mut self,
+        session: &ProjectSession,
+        source: LaunchSource,
+        target: LearnTarget,
+    ) -> Result<Command, &'static str> {
+        let button = match target {
+            LearnTarget::Transport(button) => Some(button),
+            _ => None,
+        };
+        let command = bind(session, source, target)?;
+        self.own_transport
+            .extend(button.map(|button| (source, button)));
+        Ok(command)
+    }
+
+    fn has_transport(&self) -> bool {
+        self.changes.iter().any(|(t, c)| {
+            matches!(c, Change::Pin { .. }) && TRANSPORT.iter().any(|entry| entry.0 == *t)
+        }) || self
+            .routes
+            .values()
+            .flatten()
+            .any(|(target, _)| matches!(target, LearnTarget::Transport(_)))
     }
 }
 
@@ -379,6 +442,9 @@ fn mixer_target(target: Target) -> Option<LearnTarget> {
     Some(match target {
         Target::Master => LearnTarget::Master,
         Target::CueLevel => LearnTarget::CueLevel,
+        Target::Play => LearnTarget::Transport(Transport::Play),
+        Target::Stop => LearnTarget::Transport(Transport::Stop),
+        Target::Record => LearnTarget::Transport(Transport::Record),
         t => {
             let (track, param) = mixer(t)?;
             LearnTarget::Fixed(track, param)
@@ -405,12 +471,9 @@ fn resolve(row: &SongMidiMapping, session: &ProjectSession) -> Option<LearnTarge
 
 pub(super) fn bind(
     session: &ProjectSession,
-    control: Control,
+    source: LaunchSource,
     target: LearnTarget,
 ) -> Result<Command, &'static str> {
-    let source = control
-        .launch_source()
-        .ok_or("Use a MIDI CC or note to learn into a song.")?;
     let (target, name) = song_target(session, target)?;
     Ok(Command::SetSongMidiMapping {
         target,
@@ -436,10 +499,18 @@ fn song_target(
             SongMidiTarget::Mixer(Target::CueLevel),
             "Cue level".to_owned(),
         ),
+        LearnTarget::Transport(button) => (
+            SongMidiTarget::Mixer(match button {
+                Transport::Play => Target::Play,
+                Transport::Stop => Target::Stop,
+                Transport::Record => Target::Record,
+            }),
+            button.label().to_owned(),
+        ),
         LearnTarget::Device(d) => d
             .song_target(session)
             .ok_or("Select an available built-in or Custom device parameter.")?,
-        _ => return Err("Select a fixed track, Cue level or a device parameter."),
+        _ => return Err("Select a fixed track, Cue level, transport button or device parameter."),
     })
 }
 
@@ -451,11 +522,13 @@ impl Controller {
         selected: Option<TrackId>,
     ) {
         let learn = ui.add_enabled(
-            (self.input_connected() && !self.listening_paused) || self.song.phone_connected,
+            (self.input_connected() && !self.listening_paused)
+                || self.gamepads.connected()
+                || self.song.phone_connected,
             egui::Checkbox::new(&mut self.song.learn, "Save MIDI Learn in song"),
         );
         if learn
-            .on_hover_text("Save fixed mixer, Cue and built-in or Custom device controls with the song. Use a MIDI CC or note, or grant a phone Control access in Remote.")
+            .on_hover_text("Save fixed mixer, Cue, transport and built-in or Custom device controls with the song. Use a MIDI CC or note or a gamepad control, or grant a phone Control access in Remote.")
             .changed()
         {
             self.pending = None;
@@ -608,12 +681,10 @@ impl Controller {
                 .response
                 .on_hover_text("Connect a generic controller profile to pin one of its controls.");
             });
-            if self.song.changes.iter().any(|(t, c)| {
-                matches!(c, Change::Pin { .. }) && TRANSPORT.iter().any(|entry| entry.0 == *t)
-            }) {
+            if self.song.has_transport() {
                 ui.checkbox(
                     &mut self.song.allow_transport,
-                    "Allow pinned transport buttons this session",
+                    "Allow this song’s transport buttons this session",
                 );
             }
             if self

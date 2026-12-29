@@ -8,6 +8,7 @@ use ndms_session::{Command, TrackId};
 use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::GridTarget;
+use crate::midi_monitor::cue_learn::{Transport, transport_menu};
 use crate::palette::DetachedOrigin;
 use crate::record::live_midi::MidiTake;
 use crate::settings::{
@@ -44,6 +45,11 @@ pub(crate) use right_dock::review_custom_source;
 #[cfg(test)]
 mod tap_tempo_tests;
 pub(crate) mod time_ruler;
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod transport_learn_tests;
 pub(super) mod transport_overflow;
 mod transport_readouts;
 #[cfg(test)]
@@ -871,6 +877,7 @@ impl Desktop {
             ))
             .on_disabled_hover_text(tr("Play needs a supported audio arrangement"));
         crate::connections::assistant_manual::outline(ui, &play_button, "ui:transport.play");
+        transport_menu(&play_button, Transport::Play);
         if play_button.clicked() {
             actions.push(if playing {
                 Action::PlayPause
@@ -886,6 +893,7 @@ impl Desktop {
                 self.settings.current.label(ctx, Shortcut::Stop)
             ));
         crate::connections::assistant_manual::outline(ui, &stop_button, "ui:transport.stop");
+        transport_menu(&stop_button, Transport::Stop);
         if stop_button.clicked() {
             actions.push(Action::Stop);
         }
@@ -922,6 +930,7 @@ impl Desktop {
                 tr("Record"),
             )
         });
+        transport_menu(&record, Transport::Record);
         if record.clicked() {
             actions.push(Action::Recording(crate::record::RecordingAction::Toggle));
         }

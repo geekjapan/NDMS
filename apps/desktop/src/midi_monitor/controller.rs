@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
-mod song;
+pub(super) mod song;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -15,9 +15,10 @@ use ndms_io::{
 };
 use ndms_session::{Command, LaunchMapping, LaunchTarget, ProjectSession, Stamp, TrackId};
 
+use super::cue_learn::{Target as CuePick, Transport};
 use super::mapping::{
-    Control, ControlEdit, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, device,
-    track_name,
+    Control, ControlEdit, Edits, Kind, LearnTarget, Parameter, Port, Preferences, Signal, Source,
+    device, track_name,
 };
 use super::profiles::{Catalog, Editor, Overrides, ProfileAction, ProfileFiles, Runtime, Wizard};
 use super::{
@@ -164,6 +165,7 @@ enum LearnPicker {
     Master,
     Cue,
     CueLevel,
+    Transport(Transport),
     Device(device::Target),
 }
 
@@ -1060,6 +1062,7 @@ impl Controller {
                 LearnPicker::Mixer(parameter) => parameter.label(),
                 LearnPicker::Cue => Parameter::Cue.label(),
                 LearnPicker::CueLevel => Parameter::CueLevel.label(),
+                LearnPicker::Transport(button) => button.label(),
                 LearnPicker::Device(target) => devices
                     .iter()
                     .find(|(device, _)| *device == target)
@@ -1084,6 +1087,13 @@ impl Controller {
                         LearnPicker::CueLevel,
                         Parameter::CueLevel.label(),
                     );
+                    for button in Transport::ALL {
+                        ui.selectable_value(
+                            &mut self.picker,
+                            LearnPicker::Transport(button),
+                            button.label(),
+                        );
+                    }
                     if !devices.is_empty() {
                         ui.separator();
                     }
@@ -1116,6 +1126,9 @@ impl Controller {
                     ))
                 }),
                 LearnPicker::CueLevel => session.map(|_| (LearnTarget::CueLevel, "Cue mix")),
+                LearnPicker::Transport(button) => {
+                    session.map(|_| (LearnTarget::Transport(button), "Transport"))
+                }
                 LearnPicker::Device(target) => devices
                     .iter()
                     .any(|(device, _)| *device == target)
@@ -1359,7 +1372,7 @@ impl Controller {
     ) -> (GamepadActivity, Edits) {
         self.sync_project(routing.session);
         let mut activity = GamepadActivity::default();
-        let edits = self.gamepads.frame(
+        let mut edits = self.gamepads.frame(
             poll,
             routing,
             routing.session.map(|session| session_launch::Routing {
@@ -1371,12 +1384,18 @@ impl Controller {
             gamepad::Learner {
                 rack_mappings: &self.rack_mappings,
                 preferences: &mut self.preferences,
+                learn_in_song: self.song.learn && self.learn_armed != Some(LearnOrigin::Remote),
+                song: &mut self.song,
                 pending: &mut self.pending,
                 error: &mut self.learn_error,
                 since: self.learn_since,
             },
             &mut activity,
         );
+        if let Some(action) = edits.transport.take() {
+            let pressed_at = poll.sampled_at.unwrap_or_else(midi_host_time);
+            self.profile_action.get_or_insert((action, pressed_at));
+        }
         (activity, edits)
     }
 
@@ -1635,9 +1654,11 @@ impl Controller {
                 && let Some(pick) = cue_pick
                 && pick.stamp == session.stamp()
             {
-                self.learn_target(pick.track.map_or(LearnTarget::CueLevel, |track| {
-                    LearnTarget::Fixed(track, Parameter::Cue)
-                }));
+                self.learn_target(match pick.target {
+                    CuePick::Cue(track) => LearnTarget::Fixed(track, Parameter::Cue),
+                    CuePick::CueLevel => LearnTarget::CueLevel,
+                    CuePick::Transport(button) => LearnTarget::Transport(button),
+                });
             }
             if self.learn_session
                 && self.learn_input_available()
@@ -1760,7 +1781,8 @@ impl Controller {
         let source = self.preferences.source.clone();
         // Rack and Session edits become visible to routing only after this poll.
         let mut learned_source = None;
-        while *budget > 0 {
+        // A gamepad press from this frame is dispatched before later packets.
+        while *budget > 0 && self.profile_action.is_none() {
             if let Some(peer) = peer {
                 match Self::peek_input(&mut self.input, &mut self.input_head) {
                     MidiInputPoll::Empty => {
@@ -2012,9 +2034,11 @@ impl Controller {
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
                                 }
-                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel if learn_in_song => {
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel | LearnTarget::Transport(_) if learn_in_song => {
                                     learned_source = Some(signal.control);
-                                    song::bind(session, signal.control, target)
+                                    signal.control.launch_source()
+                                        .ok_or("Use a MIDI CC or note to learn into a song.")
+                                        .and_then(|source| self.song.learn(session, source, target))
                                         .map(|command| edits.song_mappings.push(command))
                                 }
                                 _ => self.preferences.bind(
@@ -2076,6 +2100,19 @@ impl Controller {
                             {
                                 continue;
                             }
+                            let edges = (was_pressed, signal.pressed());
+                            let transport = song_input
+                                .then_some(signal.control.launch_source())
+                                .flatten()
+                                .and_then(|source| self.song.transport(source, edges))
+                                .or_else(|| {
+                                    let source = Source::Midi(port, signal.control);
+                                    self.preferences.transport(source, edges, session)
+                                })
+                                .filter(|action| {
+                                    profile_actions
+                                        && (enabled || action.available_while_recording())
+                                });
                             if protocol.is_none() && self.profile.active.is_some() && !explicit {
                                 let Some(profile_input) =
                                     self.profile.decode(signal, was_pressed, |control| {
@@ -2200,6 +2237,10 @@ impl Controller {
                                 if minilab_display && let Some(target) = target {
                                     self.minilab_movement = Some(target);
                                 }
+                            }
+                            if let Some(action) = transport {
+                                self.profile_action = Some((action, packet.host_time));
+                                break;
                             }
                         }
                     }

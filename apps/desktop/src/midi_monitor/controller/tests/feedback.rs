@@ -886,11 +886,7 @@ fn song_motor_and_ring_use_decoded_pin_values_and_yield_to_learned_components() 
     let bind = |number| {
         super::super::song::bind(
             &project,
-            Control {
-                kind: Kind::Cc,
-                channel: 0,
-                number,
-            },
+            ndms_session::LaunchSource::Cc { channel: 0, number },
             LearnTarget::Fixed(
                 track,
                 if number == 39 {
