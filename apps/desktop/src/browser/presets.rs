@@ -1863,3 +1863,6 @@ mod rack_tests;
 
 #[cfg(test)]
 mod storage_tests;
+
+#[cfg(test)]
+mod sampler_tests;
