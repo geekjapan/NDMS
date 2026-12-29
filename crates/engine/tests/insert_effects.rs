@@ -1035,3 +1035,39 @@ fn auto_shift_reads_an_automated_scale_at_the_detector_hop() {
     assert!(actual[..4096] == reference[..4096]);
     assert!(actual[6000..] != reference[6000..]);
 }
+
+#[test]
+fn auto_shift_in_a_master_rack_prefers_its_midi_track_scale_to_an_earlier_track() {
+    let tone: Vec<_> = (0..8192)
+        .map(|i| [(0.3 * (std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64).sin()) as f32; 2])
+        .collect();
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/tone.wav"}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,0]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,8]}]}
+            ],
+            "master":{
+                "devices":[{"builtinKind":5,"state":"plugin-states/rack.bin"}],
+                "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":2}]
+            }
+        }),
+        &[("tone.wav", &tone)],
+    );
+    let render = |scale, follow| {
+        write_rack(
+            &dir,
+            vec![ndms_racks::Child {
+                kind: 10,
+                params: vec![0., scale, 1., 0.15, 0.5, 1., 0.3636, 0., 0.5, follow],
+                ..Default::default()
+            }],
+        );
+        compare_paths(&doc, tone.len())
+    };
+    let followed = render(0.25, 1.);
+    assert!(followed == render(1., 0.));
+    assert!(followed != render(0.25, 0.));
+}
