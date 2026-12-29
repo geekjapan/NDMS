@@ -322,14 +322,14 @@ impl Effects {
                     let t = (PI * cutoff.min(sr as f32 * 0.4) / sr as f32).tan();
                     let a = (t - 1.0) / (t + 1.0);
                     let memory = &mut self.phaser_memory[channel];
-                    let mut shifted = *sample + memory[4] * 0.35;
+                    let mut shifted = memory[4].mul_add(0.35, *sample);
                     for stage in &mut memory[..4] {
-                        let y = a * shifted + *stage;
-                        *stage = shifted - a * y;
+                        let y = a.mul_add(shifted, *stage);
+                        *stage = (-a).mul_add(y, shifted);
                         shifted = y;
                     }
                     memory[4] = shifted;
-                    *sample += (0.5 * (*sample + shifted) - *sample) * phaser;
+                    *sample = (0.5 * (*sample + shifted) - *sample).mul_add(phaser, *sample);
                 }
             }
             self.chorus[self.chorus_position] = stereo;
@@ -339,15 +339,18 @@ impl Effects {
                 for (channel, sample) in stereo.iter_mut().enumerate() {
                     self.chorus_phase[channel] =
                         phase_wrap(self.chorus_phase[channel] + [0.52, 0.63][channel] / sr);
-                    let phase = self.chorus_phase[channel] as f32 * TAU + [0.0, 1.7][channel];
-                    let delay = base + depth * phase.sin();
+                    let phase =
+                        (self.chorus_phase[channel] as f32).mul_add(TAU, [0.0, 1.7][channel]);
+                    let delay = depth.mul_add(phase.sin(), base);
                     let tap =
                         (self.chorus_position as f32 - delay).rem_euclid(CHORUS_FRAMES as f32);
                     let index = tap as usize;
                     let weight = tap - index as f32;
-                    let wet = self.chorus[index & (CHORUS_FRAMES - 1)][channel] * (1.0 - weight)
-                        + self.chorus[(index + 1) & (CHORUS_FRAMES - 1)][channel] * weight;
-                    *sample = *sample * (1.0 - 0.5 * chorus) + wet * 0.7 * chorus;
+                    let wet = self.chorus[index & (CHORUS_FRAMES - 1)][channel].mul_add(
+                        1.0 - weight,
+                        self.chorus[(index + 1) & (CHORUS_FRAMES - 1)][channel] * weight,
+                    );
+                    *sample = sample.mul_add(1.0 - 0.5 * chorus, wet * 0.7 * chorus);
                 }
             }
             self.chorus_position = (self.chorus_position + 1) & (CHORUS_FRAMES - 1);
@@ -371,5 +374,13 @@ impl Effects {
 }
 
 pub(super) fn tremolo_shape(phase: f64, inverse_tanh: f32) -> f32 {
-    tanh_precise(2.2 * (phase as f32 * TAU).sin()) * inverse_tanh
+    let x = 2.2 * (phase as f32 * TAU).sin();
+    // Keys.cpp fuses the tanhPrecise polynomial. Rounding each product changes the cabinet tail.
+    let square = x * x;
+    let numerator = x * square.mul_add(square.mul_add(378. + square, 17_325.), 135_135.);
+    let denominator = square.mul_add(
+        square.mul_add(square.mul_add(28., 3_150.), 62_370.),
+        135_135.,
+    );
+    numerator / denominator * inverse_tanh
 }

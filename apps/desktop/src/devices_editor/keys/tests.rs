@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::devices_editor::{DeviceEditor, tests as editor};
 
+mod render;
+
 struct Harness {
     ctx: egui::Context,
     editor: DeviceEditor,
