@@ -12,9 +12,10 @@ impl VisibleNote<'_> {
         painter: &Painter,
         grid: RollGeometry<'_>,
         selected: bool,
+        preview: Option<&ExpressionPreview>,
     ) {
         let mpe = &self.note.data()["mpe"];
-        if mpe.is_null() || !self.rect.is_positive() {
+        if mpe.is_null() && preview.is_none() || !self.rect.is_positive() {
             return;
         }
 
@@ -30,18 +31,25 @@ impl VisibleNote<'_> {
         };
         let painter = painter.with_clip_rect(clip);
         let curve = |key: &str, y: &dyn Fn(f32) -> f32| {
-            let pairs = array(&mpe[key]).chunks_exact(2);
             let mut points = Vec::new();
-            for pair in pairs {
-                let (Some(time), Some(value)) = (pair[0].as_f64(), pair[1].as_f64()) else {
-                    continue;
-                };
+            let mut add = |time: f64, value: f64| {
                 let x = grid.x(start + time).clamp(full.left(), full.right());
                 let y = y(value as f32);
                 if points.is_empty() && x > full.left() {
                     points.push(pos2(full.left(), y));
                 }
                 points.push(pos2(x, y));
+            };
+            if let Some(draft) = preview.filter(|p| p.field == key) {
+                for p in &draft.points {
+                    add(p.time, p.value);
+                }
+            } else {
+                for pair in array(&mpe[key]).chunks_exact(2) {
+                    if let (Some(time), Some(value)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                        add(time, value);
+                    }
+                }
             }
             if let Some(last) = points.last()
                 && last.x < full.right()

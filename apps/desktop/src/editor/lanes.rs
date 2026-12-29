@@ -31,6 +31,7 @@ enum AutomationControl {
 #[derive(Default)]
 pub(super) struct Lanes {
     expression: usize,
+    pub(super) roll_expression: bool,
     controller_resize: Option<controller::Resize>,
     cc_gesture: Option<controller::gesture::State>,
     cc_selection: Option<((ndms_session::ClipId, u16, Stamp), usize)>,
@@ -58,7 +59,14 @@ struct Point {
     curve: f64,
 }
 
+pub(super) struct ExpressionPreview {
+    pub(super) note: NoteId,
+    field: &'static str,
+    points: Vec<Point>,
+}
+
 enum PointEdit {
+    Preview { old: Point, new: Point },
     Set { old: Option<Point>, new: Point },
     Delete(Point),
 }
@@ -82,8 +90,9 @@ impl Lanes {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         note: Option<(NoteId, &Value)>,
+        inline: bool,
         out: &mut Vec<Command>,
-    ) {
+    ) -> Option<ExpressionPreview> {
         const DIMENSIONS: [(ExpressionDimension, &str, &str, [f64; 2]); 3] = [
             (ExpressionDimension::Bend, "Bend", "bend", [-96.0, 96.0]),
             (
@@ -105,14 +114,18 @@ impl Lanes {
                 )));
             }
         });
-        let height = (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0);
+        let height = if inline {
+            (ui.available_height() - 12.).clamp(28., 150.)
+        } else {
+            (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0)
+        };
         let (dimension, label, field, range) = DIMENSIONS[self.expression];
         if let Some((note, data)) = note {
             let mut points: Vec<_> = array(&data["mpe"][field])
                 .chunks_exact(2)
                 .filter_map(|pair| point(pair[0].as_f64()?, pair[1].as_f64()?, 0.0))
                 .collect();
-            let span = super::number(&data["length"], 1.0).max(0.001);
+            let span = super::number(&data["length"], 1.0).max(f64::EPSILON);
             let geometry = Plot {
                 time: [0.0, span],
                 range,
@@ -130,18 +143,30 @@ impl Lanes {
                 None,
                 None,
             ) {
-                let old = match edit {
-                    PointEdit::Set { old, .. } => old,
-                    PointEdit::Delete(old) => Some(old),
+                let (old, new) = match edit {
+                    PointEdit::Preview { old, new } => (Some(old), Some(new)),
+                    PointEdit::Set { old, new } => (old, Some(new)),
+                    PointEdit::Delete(old) => (Some(old), None),
                 };
-                if let Some(old) = old {
-                    points.retain(|point| point.time != old.time);
+                if let Some(old) = old
+                    && let Some(index) = points.iter().position(|p| *p == old)
+                {
+                    points.remove(index);
                 }
-                if let PointEdit::Set { new, .. } = edit {
-                    points.retain(|point| point.time != new.time);
+                if let Some(new) = new {
+                    if points.iter().any(|p| p.time == new.time) {
+                        return None;
+                    }
                     points.push(new);
+                    points.sort_by(|a, b| a.time.total_cmp(&b.time));
                 }
-                points.sort_by(|a, b| a.time.total_cmp(&b.time));
+                if matches!(edit, PointEdit::Preview { .. }) {
+                    return Some(ExpressionPreview {
+                        note,
+                        field,
+                        points,
+                    });
+                }
                 out.push(Command::SetNoteExpression {
                     note,
                     dimension,
@@ -149,12 +174,14 @@ impl Lanes {
                 });
             }
         } else {
+            self.graph_drag = None;
             ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                 ui.label(secondary(
                     "Select a note in the piano roll to edit per-note expression.",
                 ));
             });
         }
+        None
     }
 
     pub(super) fn automation(
@@ -346,6 +373,7 @@ impl Lanes {
             None,
         ) {
             match edit {
+                PointEdit::Preview { .. } => {}
                 PointEdit::Delete(old) => out.push(set(old.time, None)),
                 PointEdit::Set { old, new } => {
                     if let Some(old) = old.filter(|old| old.time != new.time) {
@@ -539,12 +567,12 @@ impl Lanes {
         let stamp = target.session.stamp();
         if self
             .graph_drag
-            .is_some_and(|(_, revision, _)| revision != stamp)
+            .is_some_and(|(active, revision, _)| revision != stamp || active != id)
         {
             self.graph_drag = None;
         }
         let focused = ui.input(|input| input.focused);
-        let escape = (response.has_focus() || response.lost_focus())
+        let escape = (response.has_focus() || response.lost_focus() || self.graph_drag.is_some())
             && super::shortcut_pressed(
                 ui,
                 eframe::egui::Modifiers::NONE,
@@ -561,6 +589,7 @@ impl Lanes {
         if response.drag_started_by(primary)
             && let Some(point) = ui.input(|i| i.pointer.press_origin()).and_then(nearby)
         {
+            response.request_focus();
             self.graph_drag = Some((id, stamp, point));
         }
         if let Some((_, _, old)) = self
@@ -571,6 +600,9 @@ impl Lanes {
             let new = location(pointer, old.curve);
             painter.line_segment([screen(old), screen(new)], Stroke::new(1.0, INK));
             painter.circle_filled(screen(new), 4.0, INK);
+            if matches!(id, Graph::Expression(..)) && response.dragged_by(primary) {
+                return Some(PointEdit::Preview { old, new });
+            }
             if response.drag_stopped_by(primary) {
                 self.graph_drag = None;
                 if !points

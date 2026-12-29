@@ -1792,6 +1792,7 @@ impl Editor {
         clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
         visible: &[VisibleNote<'_>],
+        preview: Option<&lanes::ExpressionPreview>,
     ) {
         for clip in &clips.clips {
             let target = clip.target;
@@ -1851,7 +1852,12 @@ impl Editor {
                     tone
                 },
             );
-            shown.paint_expression(painter, grid, selected);
+            shown.paint_expression(
+                painter,
+                grid,
+                selected,
+                preview.filter(|draft| source.ids.get(note.index) == Some(&draft.note)),
+            );
             if !clip.locked && art_id != 0 && entry.is_none() {
                 painter.circle_filled(shown.rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
             }

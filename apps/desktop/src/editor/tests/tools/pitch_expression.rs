@@ -562,3 +562,108 @@ fn mpe_short_notes_hold_a_single_value_across_the_visible_note_width_under_load(
         _ => true,
     }));
 }
+
+#[test]
+fn mpe_lane_drag_previews_on_the_focused_note_and_commits_once_on_release() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    roll.click(roll.at(3., 62), Modifiers::NONE);
+    roll.click(roll.at(1., 60), Modifiers::SHIFT);
+    let selection = roll.editor.selected_notes.clone();
+    assert_eq!(selection.len(), 2);
+    for label in ["Lanes", "MPE", "Pressure"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let frame = roll.frame(vec![]).0;
+    let note = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == AMBER && r.rect.width() > 100. => Some(r.rect),
+            _ => None,
+        })
+        .expect("selected note");
+    let graph = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r)
+                if r.fill == WELL && r.rect.height() > 20. && r.rect.top() > note.bottom() =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("expression lane")
+        .shrink2(vec2(6., 4.));
+    let at = |time: f32, value: f32| {
+        pos2(
+            graph.left() + time * graph.width(),
+            graph.bottom() - value * graph.height(),
+        )
+    };
+    let start = at(0.25, 0.4);
+    let point = at(0.5, 0.9);
+    let pressure = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) if mesh.calc_bounds().intersects(note) => {
+                    Some(mesh.calc_bounds().top())
+                }
+                _ => None,
+            })
+            .expect("pressure on note")
+    };
+    let expected = note.bottom() - 0.9 * (note.height() - 1.);
+    for cancel in [true, false] {
+        assert!(
+            roll.button(start, PointerButton::Primary, true, Modifiers::NONE)
+                .is_empty()
+        );
+        let (draft, commands) = roll.frame(vec![Event::PointerMoved(point)]);
+        assert!(commands.is_empty());
+        assert!((pressure(&draft) - expected).abs() < 0.01);
+        assert_eq!(roll.session.document().manifest(), &before);
+        if cancel {
+            let (cancelled, edits) = roll.frame(vec![press(Key::Escape)]);
+            assert!(edits.is_empty());
+            assert_eq!(pressure(&cancelled), pressure(&frame));
+        }
+        let commands = roll.button(point, PointerButton::Primary, false, Modifiers::NONE);
+        if cancel {
+            assert!(commands.is_empty());
+            continue;
+        }
+        assert_eq!(commands.len(), 1);
+        roll.apply(&commands);
+    }
+    assert_eq!(roll.editor.selected_notes, selection);
+    assert_eq!(roll.notes(0)[0]["mpe"]["pressure"][0], 0.5);
+    assert_eq!(roll.notes(0)[0]["mpe"], roll.notes(1)[0]["mpe"]);
+    assert_eq!(
+        roll.notes(0)[2],
+        before["tracks"][0]["midiClips"][0]["notes"][2]
+    );
+    let after = roll.session.document().manifest().clone();
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+    let dir = tempfile::tempdir().unwrap();
+    let saved =
+        ndms_storage::save_as(roll.session.document(), &dir.path().join("curve.nota")).unwrap();
+    roll.session = ProjectSession::new(ProjectDocument::open(saved.root()).unwrap());
+    roll.selection.track = roll.session.track_id(0).unwrap();
+    let reopened = roll.frame(vec![]).0;
+    let restored = reopened
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Mesh(mesh) if mesh.calc_bounds().width() > 100. => Some(mesh.calc_bounds()),
+            _ => None,
+        })
+        .expect("saved pressure after reopening without a selection");
+    assert!((restored.height() - 0.9 * (note.height() - 1.)).abs() < 0.01);
+}

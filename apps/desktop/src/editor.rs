@@ -885,6 +885,17 @@ impl Editor {
                 {
                     self.lanes.cancel_gestures();
                 }
+                if midi
+                    && !session_slot
+                    && self.page == Page::Clip
+                    && self.controller_lanes.roll_open
+                    && ui
+                        .toggle_value(&mut self.lanes.roll_expression, "MPE")
+                        .on_hover_text("Edit the focused note’s expression below the piano roll")
+                        .changed()
+                {
+                    self.lanes.cancel_gestures();
+                }
                 if self.page == Page::Clip {
                     let panel = if midi {
                         &mut self.clip_panel.midi
@@ -981,7 +992,8 @@ impl Editor {
                     let note = self
                         .note
                         .map(|id| (id, &target.data["notes"][self.note_index]));
-                    self.lanes.expression(ui, target, note, &mut commands);
+                    self.lanes
+                        .expression(ui, target, note, false, &mut commands);
                     let controls = lanes::controller::gesture::Controls {
                         grid: self.edit_grid(target),
                         tool: tools::Tool::Select,
@@ -1149,9 +1161,11 @@ impl Editor {
         let mut add_note = false;
         let mut duplicate = false;
         let aligned_lanes = clips.inline_lanes_aligned();
-        let show_lanes = self.controller_lanes.roll_open && aligned_lanes;
-        let show_velocity = self.controller_lanes.roll_open && clips.strip_height() > 0.0;
-        if self.controller_lanes.roll_open && !aligned_lanes {
+        let show_mpe = self.controller_lanes.roll_open && self.lanes.roll_expression;
+        let show_lanes = self.controller_lanes.roll_open && (aligned_lanes || show_mpe);
+        let show_velocity =
+            self.controller_lanes.roll_open && !show_mpe && clips.strip_height() > 0.0;
+        if self.controller_lanes.roll_open && !show_lanes {
             self.lanes.cancel_gestures();
             ui.label(secondary(
                 "Open MPE & CC to edit this loop’s source controllers.",
@@ -1789,7 +1803,13 @@ impl Editor {
             clips.velocity_lane(ui, grid);
         }
 
-        if show_lanes {
+        let mut expression_preview = None;
+        if show_mpe {
+            let note = self
+                .note
+                .map(|id| (id, &target.data["notes"][self.note_index]));
+            expression_preview = self.lanes.expression(ui, target, note, true, out);
+        } else if show_lanes {
             let controls = self
                 .tools
                 .lane_controls(self.edit_grid(target), using_secondary);
@@ -1842,7 +1862,7 @@ impl Editor {
         });
         if clips.multi() {
             let visible = clips.visible(grid);
-            self.paint_multi_notes(&body, clips, grid, &visible);
+            self.paint_multi_notes(&body, clips, grid, &visible, expression_preview.as_ref());
             if let Some(point) = handle_hover
                 && let Some(hit) = ClipSet::hit(&visible, point)
             {
@@ -1961,7 +1981,14 @@ impl Editor {
                     offset: 0.,
                     rect,
                 }
-                .paint_expression(&body, grid, selected);
+                .paint_expression(
+                    &body,
+                    grid,
+                    selected,
+                    expression_preview
+                        .as_ref()
+                        .filter(|draft| draft.note == note.id),
+                );
             }
             if art_id != 0 && articulation.is_none() {
                 body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
