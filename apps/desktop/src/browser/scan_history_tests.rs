@@ -500,6 +500,76 @@ fn f1748_checking_earlier_scans_adds_no_text_to_the_browser() {
     });
 }
 
+/// Nota's lists are virtual. A row outside the view must cost no text layout, but the arrow keys
+/// and a screen reader still reach it.
+#[test]
+fn f1748_a_long_list_lays_out_only_the_rows_in_view() {
+    let root = tempfile::tempdir().unwrap();
+    let mut studio = Studio::open(root.path());
+    let library = root.path().join("many.so");
+    fs::write(&library, b"synthetic").unwrap();
+    let title = |n: u32| format!("Wide {n:03}");
+    let name = |n: u32| format!("{} Review required", title(n));
+    let listed: Vec<_> = (0..300)
+        .map(|n| plugin(PluginId::Vst2(n + 1), &title(n), false, Some("Fx|Reverb")))
+        .collect();
+    studio.record(&staged(BinaryFormat::Vst2, &library), false, &listed);
+    studio.press(REVERB);
+    studio.wait("the long list", |studio| {
+        labels(&studio.frame(Vec::new())).contains(&name(0))
+    });
+    let drawn = |output: &egui::FullOutput| {
+        let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        });
+        texts
+            .filter(|text| text.starts_with("Wide "))
+            .collect::<BTreeSet<_>>()
+    };
+    // The plug-ins follow the built-in effects.
+    let last = |studio: &mut Studio| {
+        let output = studio.frame(Vec::new());
+        let node = control(&output, &name(150), accesskit::Action::Focus).unwrap();
+        studio.frame(vec![Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target: node,
+                data: None,
+            },
+        )]);
+        node
+    };
+    let output = studio.frame(Vec::new());
+    assert!(drawn(&output).len() < 60, "{:?}", drawn(&output));
+    let shown = labels(&output);
+    assert!((0..300).all(|n| shown.contains(&name(n))));
+
+    let focused = last(&mut studio);
+    let step = |studio: &mut Studio| {
+        studio.frame(vec![Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..40 {
+            studio.frame(Vec::new());
+        }
+        studio.frame(Vec::new())
+    };
+    for n in 151..154 {
+        let output = step(&mut studio);
+        assert!(drawn(&output).contains(&title(n)), "{:?}", drawn(&output));
+        assert!(drawn(&output).len() < 60);
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        assert_ne!(tree.focus, focused);
+        let node = control(&output, &name(n), accesskit::Action::Focus);
+        assert_eq!(Some(tree.focus), node, "the arrow key moves the focus");
+    }
+}
+
 /// Prints how long the check and the drawing of a large history take. Set
 /// `NDMS_SCAN_HISTORY` to "files,bytes,classes" for another size.
 #[test]
