@@ -1950,6 +1950,8 @@ impl DeviceEditor {
             .and_then(|cached| cached.values.as_ref());
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if card.stage == DeviceKind::Instrument
+            // Modular nodes keep their own header, without MIDI Learn, as in Nota.
+            && modular_small.is_none()
             && let Some(0 | keys::KIND | mosaic::KIND) = kind(card)
             && chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id)
             && let Some(Ok(values)) = instrument
