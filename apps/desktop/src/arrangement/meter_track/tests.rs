@@ -275,3 +275,207 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
     assert!(accent_at(bar4 + 0.5 * beat_width, roll.center().y));
     assert!(!accent_at(bar3 + beat_width, roll.center().y));
 }
+
+fn unmarked(numerator: u32, denominator: u32) -> Harness {
+    let mut ui = Harness::new(48.);
+    ui.app.settings.current.arrangement_show_meter_track = true;
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] = json!({
+        "bpm": 120, "timeSigNumerator": numerator, "timeSigDenominator": denominator
+    });
+    let doc = doc.with_manifest(manifest).unwrap();
+    open(&mut ui, doc);
+    ui
+}
+
+fn open(ui: &mut Harness, document: ProjectDocument) {
+    ui.app.replace(document, &ui.ctx);
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 48.;
+}
+
+/// The transport signature as shown, and whether it can be edited.
+fn signature(output: &FullOutput) -> (f64, f64, bool) {
+    let (_, numerator) = control(output, "Time signature numerator");
+    let (_, denominator) = control(output, "Time signature denominator");
+    assert_eq!(numerator.is_disabled(), denominator.is_disabled());
+    (
+        numerator.numeric_value().unwrap(),
+        denominator.numeric_value().unwrap(),
+        !numerator.is_disabled(),
+    )
+}
+
+fn transport(ui: &Harness) -> &serde_json::Value {
+    &ui.workspace().session.document().manifest()["transport"]
+}
+
+fn base(ui: &Harness) -> (u64, u64) {
+    let field = |key: &str| transport(ui)[key].as_u64().unwrap();
+    (field("timeSigNumerator"), field("timeSigDenominator"))
+}
+
+/// Bar, numerator and denominator of every stored marker.
+fn markers(ui: &Harness) -> Vec<[u64; 3]> {
+    transport(ui)["meterMarkers"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|row| ["bar", "numerator", "denominator"].map(|key| row[key].as_u64().unwrap()))
+        .collect()
+}
+
+fn lane_at(output: &FullOutput, beat: f32) -> Pos2 {
+    let ruler = bounds(control(output, "Seek using time ruler").1);
+    let lane = bounds(control(output, "Time signature lane").1);
+    pos2(ruler.left() + beat * 48., lane.center().y)
+}
+
+#[test]
+fn f0061_first_marker_at_bar_one_owns_the_signature_until_undo_and_after_reopening() {
+    let mut ui = unmarked(7, 8);
+    let shown = ui.frame(vec![]);
+    let lane = bounds(control(&shown, "Time signature lane").1);
+    assert_eq!(signature(&shown), (7., 8., true));
+    assert!(!paints_text(&shown, "7/8", lane));
+
+    // Repeating the base signature still places a marker.
+    let editor = click(&mut ui, lane_at(&shown, 0.4), PointerButton::Secondary);
+    assert!(!control(&editor, "Bar").1.is_disabled());
+    assert!(!paints_text(&editor, "Delete marker", SCREEN));
+    click(&mut ui, at(&editor, "Apply meter"), PointerButton::Primary);
+    assert_eq!(markers(&ui), [[0, 7, 8]]);
+    let marked = ui.frame(vec![]);
+    assert!(paints_text(&marked, "7/8", lane));
+    assert_eq!(signature(&marked), (7., 8., false));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    let undone = ui.frame(vec![]);
+    assert!(!paints_text(&undone, "7/8", lane));
+    assert_eq!(signature(&undone), (7., 8., true));
+    assert!(!ui.workspace().session.can_undo());
+
+    let editor = click(&mut ui, lane_at(&undone, 0.4), PointerButton::Secondary);
+    let editor = ui.frame(vec![set_number(&editor, "Numerator", 3.)]);
+    let editor = click(&mut ui, at(&editor, "4"), PointerButton::Primary);
+    click(&mut ui, at(&editor, "Apply meter"), PointerButton::Primary);
+    ui.app.dispatch(Action::Seek(3.5), &ui.ctx);
+    let marked = ui.frame(vec![]);
+    assert_eq!((markers(&ui), base(&ui)), (vec![[0, 3, 4]], (7, 8)));
+    assert_eq!(signature(&marked), (3., 4., false));
+    assert!(paints_text(&marked, "2.1.50 bars", SCREEN));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    let undone = ui.frame(vec![]);
+    assert_eq!(signature(&undone), (7., 8., true));
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    let redone = ui.frame(vec![]);
+    assert_eq!(signature(&redone), (3., 4., false));
+
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("first-marker.nota");
+    ndms_storage::save_as(ui.workspace().session.document(), &bundle).unwrap();
+    open(&mut ui, ProjectDocument::open(&bundle).unwrap());
+    ui.app.dispatch(Action::Seek(3.5), &ui.ctx);
+    let reopened = ui.frame(vec![]);
+    assert_eq!((markers(&ui), base(&ui)), (vec![[0, 3, 4]], (7, 8)));
+    assert_eq!(signature(&reopened), (3., 4., false));
+    assert!(paints_text(&reopened, "3/4", lane));
+    assert!(paints_text(&reopened, "2.1.50 bars", SCREEN));
+    assert!(!ui.workspace().session.can_undo());
+}
+
+#[test]
+fn f0061_adding_and_deleting_markers_on_an_unmarked_song_keeps_its_base_signature() {
+    let mut ui = unmarked(3, 4);
+    let shown = ui.frame(vec![]);
+    let lane = bounds(control(&shown, "Time signature lane").1);
+
+    // Bar 3 starts at beat 6; the first marker also pins the base signature at bar 1.
+    let editor = click(&mut ui, lane_at(&shown, 6.2), PointerButton::Secondary);
+    let editor = ui.frame(vec![set_number(&editor, "Numerator", 5.)]);
+    click(&mut ui, at(&editor, "Apply meter"), PointerButton::Primary);
+    assert_eq!(markers(&ui), [[0, 3, 4], [2, 5, 4]]);
+    ui.app.dispatch(Action::Seek(6.), &ui.ctx);
+    assert_eq!(signature(&ui.frame(vec![])), (5., 4., false));
+    ui.app.dispatch(Action::Seek(5.99), &ui.ctx);
+    let marked = ui.frame(vec![]);
+    assert_eq!(signature(&marked), (3., 4., false));
+
+    // The marker at bar 1 changes in place. It has no other bar and no Delete.
+    let editor = click(&mut ui, lane_at(&marked, 0.4), PointerButton::Primary);
+    assert!(control(&editor, "Bar").1.is_disabled());
+    assert!(!paints_text(&editor, "Delete marker", SCREEN));
+    let editor = ui.frame(vec![set_number(&editor, "Numerator", 2.)]);
+    click(&mut ui, at(&editor, "Apply meter"), PointerButton::Primary);
+    assert_eq!(markers(&ui), [[0, 2, 4], [2, 5, 4]]);
+    assert_eq!(base(&ui), (3, 4));
+
+    // Bar 3 now starts at beat 4. Deleting it leaves the signature with the lane.
+    let marked = ui.frame(vec![]);
+    let editor = click(&mut ui, lane_at(&marked, 4.4), PointerButton::Primary);
+    click(
+        &mut ui,
+        at(&editor, "Delete marker"),
+        PointerButton::Primary,
+    );
+    let deleted = ui.frame(vec![]);
+    assert_eq!(markers(&ui), [[0, 2, 4]]);
+    assert_eq!(signature(&deleted), (2., 4., false));
+    assert!(!paints_text(&deleted, "5/4", lane));
+
+    for expected in [
+        vec![[0, 2, 4], [2, 5, 4]],
+        vec![[0, 3, 4], [2, 5, 4]],
+        vec![],
+    ] {
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!((markers(&ui), base(&ui)), (expected, (3, 4)));
+    }
+    let restored = ui.frame(vec![]);
+    assert_eq!(signature(&restored), (3., 4., true));
+    assert!(!paints_text(&restored, "3/4", lane));
+    assert!(!ui.workspace().session.can_undo());
+}
+
+#[test]
+fn f0061_dragging_onto_an_occupied_bar_stops_at_the_last_free_bar() {
+    let mut ui = unmarked(4, 4);
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"]["meterMarkers"] = json!([
+        {"bar": 0, "numerator": 4, "denominator": 4},
+        {"bar": 2, "numerator": 2, "denominator": 4},
+        {"bar": 5, "numerator": 3, "denominator": 4}
+    ]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    open(&mut ui, doc);
+    let shown = ui.frame(vec![]);
+    // Bars 3 to 6 start at beats 8, 10, 12 and 14.
+    let press = lane_at(&shown, 8.3);
+    let grab = |ui: &mut Harness| {
+        ui.frame(vec![Event::PointerMoved(press), pointer(press, true)]);
+    };
+    grab(&mut ui);
+    ui.frame(vec![Event::PointerMoved(lane_at(&shown, 14.3))]);
+    ui.frame(vec![pointer(lane_at(&shown, 14.3), false)]);
+    assert!(!ui.workspace().session.can_undo());
+
+    grab(&mut ui);
+    ui.frame(vec![Event::PointerMoved(lane_at(&shown, 12.3))]);
+    ui.frame(vec![Event::PointerMoved(lane_at(&shown, 14.3))]);
+    ui.frame(vec![pointer(lane_at(&shown, 14.3), false)]);
+    assert_eq!(markers(&ui), [[0, 4, 4], [4, 2, 4], [5, 3, 4]]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(markers(&ui), [[0, 4, 4], [2, 2, 4], [5, 3, 4]]);
+
+    grab(&mut ui);
+    ui.frame(vec![Event::PointerMoved(lane_at(&shown, 12.3))]);
+    ui.frame(vec![keyboard(egui::Key::Escape)]);
+    ui.frame(vec![pointer(lane_at(&shown, 12.3), false)]);
+    assert_eq!(markers(&ui), [[0, 4, 4], [2, 2, 4], [5, 3, 4]]);
+    assert!(!ui.workspace().session.can_undo());
+}

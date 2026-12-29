@@ -125,8 +125,91 @@ fn implicit_base_survives_first_add_and_invalid_edits_leave_history_intact() {
     assert!(!session.can_undo());
 }
 
+fn row(bar: u32, numerator: u32, denominator: u32) -> Value {
+    json!({
+        "bar": bar, "numerator": numerator, "denominator": denominator,
+        "clickCount": 0, "clickAccents": 0, "gridCount": 0, "gridAccents": 0
+    })
+}
+
 #[test]
-fn initial_meter_edit_updates_legacy_fields_and_imported_meter_can_move() {
+fn first_marker_at_bar_one_is_stored_even_when_it_repeats_the_base_signature() {
+    for markers in [Value::Null, json!([])] {
+        for (numerator, denominator) in [(3, 4), (7, 8)] {
+            let doc = document(markers.clone());
+            let mut session = ProjectSession::new(doc.clone());
+            session
+                .apply(session.stamp(), &[set(None, 0, numerator, denominator)])
+                .unwrap();
+            let mut expected = doc.manifest().clone();
+            expected["transport"]["meterMarkers"] = json!([row(0, numerator, denominator)]);
+            assert_eq!(session.document().manifest(), &expected);
+
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), doc.manifest());
+            assert!(!session.can_undo());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &expected);
+        }
+    }
+}
+
+#[test]
+fn reopened_markers_change_and_delete_without_touching_the_base_signature() {
+    let mut session = ProjectSession::new(document(Value::Null));
+    session
+        .apply(session.stamp(), &[set(None, 0, 3, 4)])
+        .unwrap();
+    session
+        .apply(session.stamp(), &[set(None, 2, 5, 8)])
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("meters.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+
+    let reopened = ProjectDocument::open(&bundle).unwrap();
+    let transport = |session: &ProjectSession| session.document().manifest()["transport"].clone();
+    let mut expected = document(Value::Null).manifest()["transport"].clone();
+    expected["meterMarkers"] = json!([row(0, 3, 4), row(2, 5, 8)]);
+    let mut session = ProjectSession::new(reopened);
+    let saved = transport(&session);
+    assert_eq!(saved, expected);
+
+    session
+        .apply(session.stamp(), &[set(Some(0), 0, 2, 4)])
+        .unwrap();
+    expected["meterMarkers"] = json!([row(0, 2, 4), row(2, 5, 8)]);
+    assert_eq!(transport(&session), expected);
+    session
+        .apply(session.stamp(), &[Command::DeleteMeterMarker { bar: 2 }])
+        .unwrap();
+    expected["meterMarkers"] = json!([row(0, 2, 4)]);
+    assert_eq!(transport(&session), expected);
+    assert!(
+        session
+            .apply(session.stamp(), &[Command::DeleteMeterMarker { bar: 0 }])
+            .is_err()
+    );
+
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(transport(&session), saved);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn a_project_without_markers_has_no_marker_to_edit() {
+    let doc = document(Value::Null);
+    let mut session = ProjectSession::new(doc.clone());
+    for command in [set(Some(0), 0, 3, 4), Command::DeleteMeterMarker { bar: 0 }] {
+        assert!(session.apply(session.stamp(), &[command]).is_err());
+        assert_eq!(session.document().manifest(), doc.manifest());
+    }
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn initial_marker_edit_keeps_the_base_signature_and_imported_meter_can_move() {
     let mut session = ProjectSession::new(document(json!([
         {"bar": 0, "numerator": 7, "denominator": 8},
         {"bar": 2, "numerator": 5, "denominator": 6}
@@ -138,8 +221,9 @@ fn initial_meter_edit_updates_legacy_fields_and_imported_meter_can_move() {
         )
         .unwrap();
     let manifest = session.document().manifest();
-    assert_eq!(manifest["transport"]["timeSigNumerator"], 5);
-    assert_eq!(manifest["transport"]["timeSigDenominator"], 4);
+    assert_eq!(manifest["transport"]["timeSigNumerator"], 7);
+    assert_eq!(manifest["transport"]["timeSigDenominator"], 8);
+    assert_eq!(manifest["transport"]["meterMarkers"][0]["numerator"], 5);
     let map = MeterMap::from_manifest(manifest).unwrap();
     assert_eq!(map.beat_at_bar(3), 15.0);
     assert_eq!(map.at_beat(15.0).marker.denominator, 6);
