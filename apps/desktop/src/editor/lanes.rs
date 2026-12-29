@@ -15,6 +15,7 @@ use crate::theme::*;
 mod bend;
 pub(super) mod controller;
 mod expression;
+mod mpe;
 mod range_move;
 pub(super) mod rows;
 mod segment;
@@ -32,7 +33,8 @@ enum AutomationControl {
 #[derive(Default)]
 pub(super) struct Lanes {
     expression: usize,
-    bend_range: Option<f64>,
+    bend_ranges: std::collections::BTreeMap<Option<ndms_session::ClipId>, f64>,
+    mpe: mpe::State,
     bend: Option<bend::BendStroke>,
     pub(super) roll_expression: bool,
     controller_resize: Option<controller::Resize>,
@@ -62,15 +64,27 @@ struct Point {
     curve: f64,
 }
 
+#[derive(Clone)]
 pub(super) struct ExpressionPreview {
     pub(super) note: NoteId,
     field: &'static str,
     points: Vec<Point>,
 }
 
-pub(super) enum ExpressionView<'a> {
-    Panel,
-    Roll(Option<&'a ExpressionPreview>),
+pub(super) type ExpressionPreviews = std::collections::BTreeMap<NoteId, ExpressionPreview>;
+
+const DIMENSIONS: [(ExpressionDimension, &str, &str); 3] = [
+    (ExpressionDimension::Bend, "Bend", "bend"),
+    (ExpressionDimension::Pressure, "Pressure", "pressure"),
+    (ExpressionDimension::Slide, "Slide", "slide"),
+];
+
+fn peak_bend(data: &Value) -> f64 {
+    array(&data["mpe"]["bend"])
+        .chunks_exact(2)
+        .filter_map(|p| p[1].as_f64())
+        .map(f64::abs)
+        .fold(0., f64::max)
 }
 
 fn expression_points(data: &Value, field: &str) -> Vec<Point> {
@@ -81,7 +95,6 @@ fn expression_points(data: &Value, field: &str) -> Vec<Point> {
 }
 
 enum PointEdit {
-    Preview { old: Point, new: Point },
     Set { old: Option<Point>, new: Point },
     Delete(Point),
 }
@@ -89,6 +102,7 @@ enum PointEdit {
 impl Lanes {
     pub(super) fn cancel_gestures(&mut self) {
         self.bend = None;
+        self.mpe = mpe::State::default();
         self.graph_drag = None;
         self.controller_resize = None;
         self.cc_gesture = None;
@@ -101,55 +115,69 @@ impl Lanes {
         self.range_gesture = None;
     }
 
+    pub(super) fn change_clip(&mut self) {
+        *self = Self {
+            roll_expression: self.roll_expression,
+            expression: self.expression,
+            bend_ranges: std::mem::take(&mut self.bend_ranges),
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn change_scope(&mut self) {
+        self.mpe = mpe::State::default();
+        self.bend_ranges.remove(&None);
+    }
+
+    fn expression_controls(
+        &mut self,
+        ui: &mut Ui,
+        clip: Option<ndms_session::ClipId>,
+        peak: impl FnOnce() -> f64,
+    ) -> [f64; 2] {
+        let mut range = [0., 1.];
+        for (index, (_, label, _)) in DIMENSIONS.iter().enumerate() {
+            if ui
+                .selectable_value(&mut self.expression, index, *label)
+                .changed()
+            {
+                self.mpe = mpe::State::default();
+                self.graph_drag = None;
+                self.bend = None;
+            }
+        }
+        if self.expression == 0 {
+            let limit = self.bend_scale(ui, clip, peak());
+            range = [-limit, limit];
+        }
+        range
+    }
+
     pub(super) fn expression(
         &mut self,
         ui: &mut Ui,
         target: SelectedClip<'_>,
         note: Option<(NoteId, &Value)>,
-        view: ExpressionView<'_>,
         out: &mut Vec<Command>,
-    ) -> Option<ExpressionPreview> {
-        const DIMENSIONS: [(ExpressionDimension, &str, &str); 3] = [
-            (ExpressionDimension::Bend, "Bend", "bend"),
-            (ExpressionDimension::Pressure, "Pressure", "pressure"),
-            (ExpressionDimension::Slide, "Slide", "slide"),
-        ];
-        let mut range = [0., 1.];
-        ui.horizontal_wrapped(|ui| {
-            for (index, (_, label, _)) in DIMENSIONS.iter().enumerate() {
-                ui.selectable_value(&mut self.expression, index, *label);
-            }
-            if self.expression == 0 {
-                let peak = note.map_or(0., |(_, data)| {
-                    array(&data["mpe"]["bend"])
-                        .chunks_exact(2)
-                        .filter_map(|p| p[1].as_f64())
-                        .map(f64::abs)
-                        .fold(0., f64::max)
+    ) {
+        let range = ui
+            .horizontal_wrapped(|ui| {
+                let range = self.expression_controls(ui, Some(target.id), || {
+                    note.map_or(0., |(_, data)| peak_bend(data))
                 });
-                let limit = self.bend_scale(ui, peak);
-                range = [-limit, limit];
-            }
-            if let Some((_, data)) = note {
-                ui.label(secondary(format!(
-                    "{} expression",
-                    super::note_name(super::number(&data["pitch"], 60.0) as u8)
-                )));
-            }
-        });
-        let height = if matches!(view, ExpressionView::Roll(_)) {
-            (ui.available_height() - 12.).clamp(28., 150.)
-        } else {
-            (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0)
-        };
+                if let Some((_, data)) = note {
+                    ui.label(secondary(format!(
+                        "{} expression",
+                        super::note_name(super::number(&data["pitch"], 60.0) as u8)
+                    )));
+                }
+                range
+            })
+            .inner;
+        let height = (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0);
         let (dimension, label, field) = DIMENSIONS[self.expression];
         if let Some((note, data)) = note {
-            let mut points = match view {
-                ExpressionView::Roll(Some(draft)) if draft.note == note && draft.field == field => {
-                    draft.points.clone()
-                }
-                _ => expression_points(data, field),
-            };
+            let mut points = expression_points(data, field);
             let span = super::number(&data["length"], 1.0).max(f64::EPSILON);
             let geometry = Plot {
                 time: [0.0, span],
@@ -169,7 +197,6 @@ impl Lanes {
                 None,
             ) {
                 let (old, new) = match edit {
-                    PointEdit::Preview { old, new } => (Some(old), Some(new)),
                     PointEdit::Set { old, new } => (old, Some(new)),
                     PointEdit::Delete(old) => (Some(old), None),
                 };
@@ -180,17 +207,10 @@ impl Lanes {
                 }
                 if let Some(new) = new {
                     if points.iter().any(|p| p.time == new.time) {
-                        return None;
+                        return;
                     }
                     points.push(new);
                     points.sort_by(|a, b| a.time.total_cmp(&b.time));
-                }
-                if matches!(edit, PointEdit::Preview { .. }) {
-                    return Some(ExpressionPreview {
-                        note,
-                        field,
-                        points,
-                    });
                 }
                 out.push(Command::SetNoteExpression {
                     note,
@@ -206,7 +226,6 @@ impl Lanes {
                 ));
             });
         }
-        None
     }
 
     pub(super) fn automation(
@@ -398,7 +417,6 @@ impl Lanes {
             None,
         ) {
             match edit {
-                PointEdit::Preview { .. } => {}
                 PointEdit::Delete(old) => out.push(set(old.time, None)),
                 PointEdit::Set { old, new } => {
                     if let Some(old) = old.filter(|old| old.time != new.time) {
@@ -625,9 +643,6 @@ impl Lanes {
             let new = location(pointer, old.curve);
             painter.line_segment([screen(old), screen(new)], Stroke::new(1.0, INK));
             painter.circle_filled(screen(new), 4.0, INK);
-            if matches!(id, Graph::Expression(..)) && response.dragged_by(primary) {
-                return Some(PointEdit::Preview { old, new });
-            }
             if response.drag_stopped_by(primary) {
                 self.graph_drag = None;
                 if !points

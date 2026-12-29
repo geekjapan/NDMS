@@ -1138,12 +1138,12 @@ fn strip_overflow_toggles_reference_tracks_and_gutter_menu_reveals_a_clip_by_bar
     assert!(!roll.session.can_undo());
 }
 
-fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
+fn sized_roll(roll: &mut Roll, width: f32, height: f32) -> egui::FullOutput {
     roll.tick += 1;
     let song = Song::read(&roll.session, &roll.assets);
-    let output = roll.ctx.run(
+    roll.ctx.run(
         RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 360.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
             time: Some(f64::from(roll.tick) / 60.),
             ..Default::default()
         },
@@ -1163,7 +1163,11 @@ fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
                 );
             });
         },
-    );
+    )
+}
+
+fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
+    let output = sized_roll(roll, width, 360.);
     let tree = output.platform_output.accesskit_update.unwrap();
     let rect = |name: &str| {
         let bounds = tree
@@ -1481,4 +1485,505 @@ fn mpe_in_a_scrolled_loop_follows_each_onset_even_when_the_note_is_clipped() {
             "missing bend in occurrence at {onset}"
         );
     }
+}
+
+fn expression_lane(roll: &mut Roll, name: &str) -> Rect {
+    grid(roll);
+    for label in ["Lanes", "MPE", name] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let (canvas, shapes) = grid(roll);
+    let lane = shapes
+        .into_iter()
+        .find_map(|s| match s.shape {
+            Shape::Rect(r)
+                if r.fill == WELL && r.rect.top() > canvas.bottom() && r.rect.height() > 15. =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("MPE lane below the roll");
+    assert_eq!(lane.x_range(), canvas.x_range());
+    lane.shrink2(vec2(0., 6.))
+}
+
+fn lane_at(lane: Rect, beat: f32, value: f32) -> Pos2 {
+    pos2(at(lane, beat, 60).x, lane.bottom() - lane.height() * value)
+}
+
+#[test]
+fn mpe_lane_follows_the_loop_even_outside_the_visible_pitch_rows() {
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        let note = &mut manifest["tracks"][0]["midiClips"][1]["notes"][0];
+        note["pitch"] = json!(1);
+        note["mpe"] = json!({"pressure": [0.125, 0.25, 0.375, 0.75]});
+        [(0, 1), (1, 0)]
+    });
+    let before = roll.session.document().manifest().clone();
+    let lane = expression_lane(&mut roll, "Pressure");
+    let point = |beat, value| lane_at(lane, beat, value);
+    let frame = roll.frame(vec![]).0;
+    for onset in [7.25, 9.25] {
+        let expected = [
+            point(onset, 0.25),
+            point(onset + 0.125, 0.25),
+            point(onset + 0.375, 0.75),
+            point(onset + 0.5, 0.75),
+        ];
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Path(p) if p.points.len() == 4 && p.points.iter().zip(expected).all(|(a,b)| a.distance(b) < 0.1))));
+    }
+    assert!(roll.click(point(7.5, 0.5), Modifiers::NONE).is_empty());
+    assert_eq!(roll.editor.selected_notes, BTreeSet::from([roll.ids(1)[0]]));
+    let edits = roll.stroke(&[point(9.375, 0.25), point(9.5, 1.2)]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let pressure = &roll.notes(1)[0]["mpe"]["pressure"];
+    assert!((pressure[0].as_f64().unwrap() - 0.25).abs() < 1e-5);
+    assert_eq!(pressure[1], 1.);
+    assert_eq!(pressure[2], 0.375);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+fn mpe_chord() -> Roll {
+    roll_with_clips(false, false, |manifest| {
+        let clips = &mut manifest["tracks"][0]["midiClips"];
+        clips[0]["notes"][0]["length"] = json!(1.5);
+        clips[0]["notes"][0]["mpe"] = json!({"bend":[0,1],"extra":123});
+        clips[1]["startBeat"] = json!(2.0);
+        clips[1]["notes"][0]["start"] = json!(0.75);
+        clips[1]["notes"][0]["length"] = json!(0.5);
+        let other = &mut manifest["tracks"][1]["midiClips"][0];
+        other["startBeat"] = json!(2.);
+        other["lengthBeats"] = json!(9.);
+        other["notes"][0]["start"] = json!(0.75);
+        other["notes"][0]["length"] = json!(1.);
+        [(0, 1), (1, 0)]
+    })
+}
+
+#[test]
+fn mpe_draw_edits_only_the_selected_spans_at_press_across_tracks_as_one_undo() {
+    let mut roll = mpe_chord();
+    let before = roll.session.document().manifest().clone();
+    let (canvas, _) = grid(&mut roll);
+    for (beat, pitch, mods) in [
+        (2.8, 60, Modifiers::NONE),
+        (3., 63, Modifiers::SHIFT),
+        (5.7, 62, Modifiers::SHIFT),
+    ] {
+        assert!(roll.click(at(canvas, beat, pitch), mods).is_empty());
+    }
+    let selection = roll.editor.selected_notes.clone();
+    assert_eq!(selection.len(), 3);
+    roll.choose(Key::Num2);
+    let lane = expression_lane(&mut roll, "Slide");
+    let point = |beat, value| lane_at(lane, beat, value);
+    assert!(roll.stroke(&[point(6.4, 0.3), point(3., 0.5)]).is_empty());
+    let a = point(3., 0.25);
+    let b = point(3.5, 0.75);
+    let c = point(3.125, 1.);
+    for cancel in [true, false] {
+        assert!(
+            roll.button(a, PointerButton::Primary, true, Modifiers::NONE)
+                .is_empty()
+        );
+        let (_, commands) = roll.frame(vec![
+            Event::PointerMoved(point(3.25, 0.8)),
+            Event::PointerMoved(b),
+            Event::PointerMoved(c),
+        ]);
+        assert!(commands.is_empty());
+        if cancel {
+            roll.choose(Key::Escape);
+        }
+        let (_, commands) = roll.frame(vec![click(c, false), Event::PointerMoved(point(4., 0.))]);
+        assert_eq!(roll.editor.selected_notes, selection);
+        if cancel {
+            assert!(commands.is_empty());
+        } else {
+            assert_eq!(commands.len(), 2);
+            roll.apply(&commands);
+        }
+    }
+    let after = roll.session.document().manifest().clone();
+    for (track, relative) in [(0, 0.5), (1, 0.25)] {
+        let mpe = &after["tracks"][track]["midiClips"][0]["notes"][0]["mpe"];
+        let expected = [
+            relative - 0.001,
+            0.5,
+            relative,
+            0.25,
+            relative + 0.125,
+            1.,
+            relative + 0.5,
+            0.75,
+        ];
+        assert_eq!(array(&mpe["slide"]).len(), expected.len(), "{mpe}");
+        for (v, want) in array(&mpe["slide"]).iter().zip(expected) {
+            assert!((v.as_f64().unwrap() - want).abs() < 1e-5, "{mpe}");
+        }
+    }
+    assert_eq!(roll.notes(0)[0]["mpe"]["extra"], 123);
+    assert_eq!(roll.notes(0)[0]["mpe"]["bend"], json!([0, 1]));
+    assert_eq!(
+        roll.notes(0)[1],
+        before["tracks"][0]["midiClips"][0]["notes"][1]
+    );
+    assert_eq!(
+        roll.notes(1)[0],
+        before["tracks"][0]["midiClips"][1]["notes"][0]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+    let dir = tempfile::tempdir().unwrap();
+    let saved =
+        ndms_storage::save_as(roll.session.document(), &dir.path().join("set.nota")).unwrap();
+    let reopened = ProjectDocument::open(saved.root()).unwrap();
+    assert_eq!(reopened.manifest()["tracks"], after["tracks"]);
+}
+
+#[test]
+fn mpe_line_alt_and_paint_stay_inside_the_highest_note_and_shift_adds_to_selection() {
+    for (key, mods) in [
+        (Key::Num4, Modifiers::NONE),
+        (Key::Num2, Modifiers::ALT),
+        (Key::Num3, Modifiers::NONE),
+    ] {
+        let mut roll = mpe_chord();
+        let (canvas, _) = grid(&mut roll);
+        roll.click(at(canvas, 5.75, 62), Modifiers::NONE);
+        roll.choose(key);
+        let lane = expression_lane(&mut roll, "Pressure");
+        let a = lane_at(lane, 2.875, 0.25);
+        let b = lane_at(lane, 4., 1.);
+        assert!(
+            roll.button(a, PointerButton::Primary, true, mods | Modifiers::SHIFT)
+                .is_empty()
+        );
+        assert!(
+            roll.frame(vec![Event::PointerMoved(lane_at(lane, 3.2, 0.))])
+                .1
+                .is_empty()
+        );
+        let commands = roll.button(b, PointerButton::Primary, false, mods);
+        assert_eq!(commands.len(), 1);
+        roll.apply(&commands);
+        assert_eq!(roll.editor.selected_notes.len(), 2);
+        let mpe =
+            &roll.session.document().manifest()["tracks"][1]["midiClips"][0]["notes"][0]["mpe"];
+        let pressure = array(&mpe["pressure"]);
+        assert_eq!(pressure[pressure.len() - 2], 1.);
+        assert_eq!(pressure[pressure.len() - 1], 1.);
+        if key == Key::Num3 {
+            assert!(pressure.len() >= 10);
+            assert_eq!(pressure[0], 0.);
+            assert_eq!(pressure[1], 0.25);
+            assert_eq!(pressure[3], 0.25);
+        } else {
+            assert_eq!(pressure.len(), 6);
+            assert_eq!(pressure[3], 0.25);
+        }
+        roll.undo();
+    }
+}
+
+fn lane_chord() -> Roll {
+    let mut roll = mpe_chord();
+    let track = roll.session.track_id(1).unwrap();
+    let clip = roll.session.clip_id(track, ClipKind::Midi, 0).unwrap();
+    let other = roll.session.note_id(clip, 0).unwrap();
+    let source = roll.ids(0)[0];
+    roll.apply(&[
+        Command::SetNoteExpression {
+            note: source,
+            dimension: ndms_session::ExpressionDimension::Pressure,
+            points: vec![[0.5, 0.4], [1., 0.7]],
+        },
+        Command::SetNoteExpression {
+            note: other,
+            dimension: ndms_session::ExpressionDimension::Pressure,
+            points: vec![[0.25, 0.4], [0.5, 0.1]],
+        },
+    ]);
+    let (canvas, _) = grid(&mut roll);
+    roll.click(at(canvas, 2.8, 60), Modifiers::NONE);
+    roll.click(at(canvas, 3., 63), Modifiers::SHIFT);
+    assert_eq!(roll.editor.selected_notes.len(), 2);
+    roll
+}
+
+#[test]
+fn mpe_box_moves_overlapping_points_across_tracks_and_keeps_their_order_on_undo() {
+    let mut roll = lane_chord();
+    let before = roll.session.document().manifest().clone();
+    let lane = expression_lane(&mut roll, "Pressure");
+    let at = |t, v| lane_at(lane, t, v);
+    assert!(roll.stroke(&[at(2.8, 0.15), at(3.15, 0.55)]).is_empty());
+    let commands = roll.stroke(&[at(3., 0.4), at(3.9, 1.)]);
+    assert_eq!(commands.len(), 2);
+    roll.apply(&commands);
+    let after = roll.session.document().manifest().clone();
+    let read = |track: usize| {
+        array(&after["tracks"][track]["midiClips"][0]["notes"][0]["mpe"]["pressure"])
+    };
+    for (track, want) in [(0, [1., 0.7, 1.4, 1.]), (1, [0.5, 0.1, 1., 1.])] {
+        for (actual, want) in read(track).iter().zip(want) {
+            assert!(
+                (actual.as_f64().unwrap() - want).abs() < 1e-5,
+                "{actual} and {want}"
+            );
+        }
+    }
+    let edits = roll.stroke(&[at(3.9, 1.), at(3.8, 0.8)]);
+    assert_eq!(edits.len(), 2);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+}
+
+#[test]
+fn mpe_erase_sweeps_only_crossed_points_and_stale_gestures_do_not_commit() {
+    let mut roll = lane_chord();
+    let lane = expression_lane(&mut roll, "Pressure");
+    let at = |t, v| lane_at(lane, t, v);
+    roll.click(at(3., 0.4), Modifiers::NONE);
+    roll.choose(Key::Num5);
+    let a = at(2.8, 0.4);
+    let b = at(3.3, 0.4);
+    assert!(
+        roll.button(a, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    roll.apply(&[Command::SetTempo { bpm: 98. }]);
+    assert!(
+        roll.button(b, PointerButton::Primary, false, Modifiers::NONE)
+            .is_empty()
+    );
+    let before = roll.session.document().manifest().clone();
+    let edits = roll.stroke(&[a, b]);
+    assert_eq!(edits.len(), 2);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0)[0]["mpe"]["pressure"], json!([1., 0.7]));
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][1]["midiClips"][0]["notes"][0]["mpe"]["pressure"],
+        json!([0.5, 0.1])
+    );
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn mpe_double_click_adds_and_deletes_one_point_then_clear_acts_on_the_selection() {
+    let mut roll = lane_chord();
+    let lane = expression_lane(&mut roll, "Pressure");
+    let pos = lane_at(lane, 3.25, 0.9);
+    let before = roll.session.document().manifest().clone();
+    for expected in [6, 4] {
+        assert!(roll.click(pos, Modifiers::NONE).is_empty());
+        let edits = roll.click(pos, Modifiers::NONE);
+        assert_eq!(edits.len(), 1);
+        roll.apply(&edits);
+        assert_eq!(array(&roll.notes(0)[0]["mpe"]["pressure"]).len(), expected);
+        roll.tick += 60;
+    }
+    assert_eq!(roll.session.document().manifest(), &before);
+    for label in ["Clear Pressure", "Clear All Expression"] {
+        let click = lane_at(lane, 3.1, 0.2);
+        for down in [true, false] {
+            assert!(
+                roll.button(click, PointerButton::Secondary, down, Modifiers::NONE)
+                    .is_empty()
+            );
+        }
+        let edits = roll.control(label).1;
+        roll.apply(&edits);
+        let mpe = &roll.notes(0)[0]["mpe"];
+        assert!(mpe.get("pressure").is_none());
+        assert_eq!(mpe.get("bend").is_none(), label == "Clear All Expression");
+        assert_eq!(mpe["extra"], 123);
+        assert!(
+            roll.session.document().manifest()["tracks"][1]["midiClips"][0]["notes"][0]["mpe"]
+                .is_null()
+        );
+        assert_eq!(
+            roll.notes(0)[1],
+            before["tracks"][0]["midiClips"][0]["notes"][1]
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn mpe_ignores_locked_notes_and_deduplicates_linked_sources_at_release() {
+    let mut roll = roll_with_clips(false, true, |manifest| {
+        manifest["tracks"][0]["midiClips"][1]["startBeat"] = json!(2.);
+        let other = &mut manifest["tracks"][1]["midiClips"][0];
+        other["startBeat"] = json!(2.);
+        other["lengthBeats"] = json!(9.);
+        other["notes"][0]["start"] = json!(0.5);
+        other["notes"][0]["mpe"] = json!({"pressure":[0.,0.2]});
+        [(0, 1), (1, 0)]
+    });
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    let locked = roll
+        .session
+        .clip_id(roll.session.track_id(1).unwrap(), ClipKind::Midi, 0)
+        .unwrap();
+    roll.editor.multi_clip.locked.insert(locked);
+    roll.click(at(canvas, 2.75, 60), Modifiers::NONE);
+    key(&mut roll, Key::A, Modifiers::COMMAND);
+    assert_eq!(roll.editor.selected_notes.len(), 4);
+    roll.choose(Key::Num2);
+    let lane = expression_lane(&mut roll, "Pressure");
+    let edits = roll.stroke(&[lane_at(lane, 2.625, 0.25), lane_at(lane, 2.875, 0.75)]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    assert!(roll.notes(0)[0]["mpe"]["pressure"].is_array());
+    assert_eq!(roll.notes(0)[0]["mpe"], roll.notes(1)[0]["mpe"]);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][1],
+        before["tracks"][1]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+fn sustained_notes() -> Roll {
+    roll_with_clips(false, false, |manifest| {
+        for track in [0, 1] {
+            manifest["tracks"][track]["midiClips"][0]["notes"][0]["length"] = json!(1.0);
+        }
+        [(0, 1), (1, 0)]
+    })
+}
+
+#[test]
+fn pitch_expression_tracks_the_selection_across_clips_even_without_an_active_note() {
+    let mut roll = sustained_notes();
+    let (canvas, _) = grid(&mut roll);
+    let first = at(canvas, 2.75, 60);
+    let second = at(canvas, 8.5, 63);
+    let before = roll.session.document().manifest().clone();
+    roll.click(second, Modifiers::NONE);
+    for with_first in [false, true] {
+        if with_first {
+            roll.click(first, Modifiers::SHIFT);
+        }
+        assert!(roll.control("Pitch expression").1.is_empty());
+        let commands = roll.control("Generate vibrato").1;
+        assert_eq!(commands.len(), if with_first { 2 } else { 1 });
+        roll.apply(&commands);
+        let tracks = &roll.session.document().manifest()["tracks"];
+        assert_eq!(
+            tracks[0]["midiClips"][0]["notes"][0]["mpe"]["bend"].is_array(),
+            with_first
+        );
+        assert!(tracks[1]["midiClips"][0]["notes"][0]["mpe"]["bend"].is_array());
+        assert_eq!(
+            tracks[0]["midiClips"][1],
+            before["tracks"][0]["midiClips"][1]
+        );
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn lilt_generation_and_bypass_are_atomic_for_the_selected_notes_in_multiple_clips() {
+    let mut roll = sustained_notes();
+    roll.editor.pitch_expression.lilt.decoder = Some(super::pitch_expression::fixture_decoders);
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    roll.click(at(canvas, 2.75, 60), Modifiers::NONE);
+    roll.click(at(canvas, 8.5, 63), Modifiers::SHIFT);
+    for label in ["Pitch expression", "LILT ⏵"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let mut commands = roll.control("Generate LILT").1;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while commands.is_empty() && std::time::Instant::now() < end {
+        std::thread::yield_now();
+        commands = roll.frame(vec![]).1;
+    }
+    assert_eq!(commands.len(), 2);
+    roll.apply(&commands);
+    let generated = roll.session.document().manifest().clone();
+    for track in [0, 1] {
+        let notes = &generated["tracks"][track]["midiClips"][0]["notes"];
+        assert!(notes[0]["mpe"]["liltVibrato"].is_array());
+        assert_eq!(
+            notes[1],
+            before["tracks"][track]["midiClips"][0]["notes"][1]
+        );
+    }
+    for label in ["Bypass LILT", "Remove LILT"] {
+        roll.control("Pitch expression");
+        let commands = roll.control(label).1;
+        assert_eq!(commands.len(), 2);
+        roll.apply(&commands);
+        for track in [0, 1] {
+            let settings = &roll.session.document().manifest()["tracks"][track]["midiClips"][0]["notes"]
+                [0]["mpe"]["liltSettings"];
+            if label == "Bypass LILT" {
+                assert_eq!(settings[33], 1.);
+            } else {
+                assert!(settings.is_null());
+            }
+        }
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &generated);
+    }
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn mpe_stays_below_the_keys_in_a_small_dock_and_cancels_when_the_lane_disappears() {
+    let mut roll = mpe_chord();
+    roll.choose(Key::Num2);
+    let lane = expression_lane(&mut roll, "Pressure");
+    let from = pos2(lane.left() + lane.width() * 3. / 11., lane.center().y);
+    assert!(
+        roll.button(from, PointerButton::Primary, true, Modifiers::NONE)
+            .is_empty()
+    );
+    let mut visible = 0;
+    for (width, height) in [(280., 145.), (460., 210.), (680., 300.), (940., 360.)] {
+        let frame = sized_roll(&mut roll, width, height);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let bounds = |label: &str| {
+            tree.nodes.iter().find_map(|(_, node)| {
+                node.label().filter(|name| name.starts_with(label))?;
+                node.bounds()
+            })
+        };
+        if let Some(lane) = bounds("Pressure expression lane") {
+            let keys = bounds("Piano roll, 3 clips").unwrap();
+            assert!(lane.y0 >= keys.y1 && lane.y1 <= f64::from(height));
+            assert!(lane.x0 < lane.x1 && lane.y0 < lane.y1);
+            visible += 1;
+        }
+        for primitive in roll.ctx.tessellate(frame.shapes, frame.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
+            }
+        }
+    }
+    assert!((1..4).contains(&visible));
+    assert!(
+        roll.button(
+            from + vec2(12., 5.),
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE
+        )
+        .is_empty()
+    );
+    assert!(!roll.session.can_undo());
 }

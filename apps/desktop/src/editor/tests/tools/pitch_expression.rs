@@ -261,7 +261,7 @@ struct LiltDecoder {
     vibrato: bool,
 }
 
-fn fixture_decoders() -> Decoders {
+pub(super) fn fixture_decoders() -> Decoders {
     Decoders {
         vibrato: Box::new(LiltDecoder { vibrato: true }),
         expression: Box::new(LiltDecoder { vibrato: false }),
@@ -582,7 +582,7 @@ fn selected_expression_note(frame: &egui::FullOutput) -> Rect {
 }
 
 #[test]
-fn mpe_lane_drag_previews_on_the_focused_note_and_commits_once_on_release() {
+fn mpe_lane_drag_previews_in_roll_time_and_commits_once_on_release() {
     let mut roll = Roll::new();
     let before = roll.session.document().manifest().clone();
     roll.click(roll.at(3., 62), Modifiers::NONE);
@@ -606,10 +606,10 @@ fn mpe_lane_drag_previews_on_the_focused_note_and_commits_once_on_release() {
             _ => None,
         })
         .expect("expression lane")
-        .shrink2(vec2(6., 4.));
+        .shrink2(vec2(0., 6.));
     let at = |time: f32, value: f32| {
         pos2(
-            graph.left() + time * graph.width(),
+            note.left() + time * note.width(),
             graph.bottom() - value * graph.height(),
         )
     };
@@ -680,11 +680,11 @@ fn mpe_lane_drag_previews_on_the_focused_note_and_commits_once_on_release() {
 }
 
 #[test]
-fn bend_lane_fits_the_focused_curve_and_offers_a_wider_drawing_range() {
+fn bend_lane_fits_unselected_notes_and_remembers_the_pick_for_each_clip() {
     let mut roll =
         Roll::with_note_fixture(false, |notes| notes[2]["mpe"] = json!({"bend":[0.,-15.]}));
     roll.click(roll.at(1., 60), Modifiers::NONE);
-    for label in ["Lanes", "MPE", "±2 st", "±12 st"] {
+    for label in ["Lanes", "MPE"] {
         assert!(roll.control(label).1.is_empty());
     }
     let text = |frame: &egui::FullOutput, label: &str| {
@@ -693,20 +693,15 @@ fn bend_lane_fits_the_focused_curve_and_offers_a_wider_drawing_range() {
             .iter()
             .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
     };
-    let frame = roll.frame(vec![]).0;
-    assert!(text(&frame, "±12 st"));
-    let tone =
-        track_color(Song::read(&roll.session, &roll.assets).tracks[0].color).gamma_multiply(0.8);
-    let note = frame
-        .shapes
-        .iter()
-        .find_map(|s| match &s.shape {
-            Shape::Rect(r) if r.fill == tone => Some(r.rect.center()),
-            _ => None,
-        })
-        .unwrap();
-    roll.click(note, Modifiers::NONE);
     assert!(text(&roll.frame(vec![]).0, "±24 st"));
+    for label in ["±24 st", "±48 st"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    assert!(text(&roll.frame(vec![]).0, "±48 st"));
+    roll.selection.clip = Some(1);
+    assert!(text(&roll.frame(vec![]).0, "±24 st"));
+    roll.selection.clip = Some(0);
+    assert!(text(&roll.frame(vec![]).0, "±48 st"));
     assert!(!roll.session.can_undo());
 }
 

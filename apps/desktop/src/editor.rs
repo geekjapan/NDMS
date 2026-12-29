@@ -108,6 +108,7 @@ pub(crate) struct Editor {
     scrub: Option<(Stamp, playhead::Scrub)>,
     seek: Option<f64>,
     velocity_wheel: Option<velocity_wheel::VelocityWheel>,
+    velocity_wheel_reversed: bool,
     zoom: f64,
     follow_end: f64,
     follow_origin: Option<f64>,
@@ -729,7 +730,7 @@ impl Editor {
             self.note_copy = None;
             self.cancel_gestures();
             self.pattern = pattern::Pattern::default();
-            self.lanes = lanes::Lanes::default();
+            self.lanes.change_clip();
             if !same_track {
                 self.follow_origin = None;
                 self.clear_notes();
@@ -892,7 +893,7 @@ impl Editor {
                     && self.controller_lanes.roll_open
                     && ui
                         .toggle_value(&mut self.lanes.roll_expression, "MPE")
-                        .on_hover_text("Edit the focused note’s expression below the piano roll")
+                        .on_hover_text("Edit expression for one or more notes below the piano roll")
                         .changed()
                 {
                     self.lanes.cancel_gestures();
@@ -993,13 +994,7 @@ impl Editor {
                     let note = self
                         .note
                         .map(|id| (id, &target.data["notes"][self.note_index]));
-                    self.lanes.expression(
-                        ui,
-                        target,
-                        note,
-                        lanes::ExpressionView::Panel,
-                        &mut commands,
-                    );
+                    self.lanes.expression(ui, target, note, &mut commands);
                     let controls = lanes::controller::gesture::Controls {
                         grid: self.edit_grid(target),
                         tool: tools::Tool::Select,
@@ -1031,12 +1026,12 @@ impl Editor {
         }
         if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {
             let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
-            if let Some(command) =
+            if let Some(edits) =
                 self.pitch_expression
                     .lilt
                     .poll(target, &self.selected_notes, accept)
             {
-                commands.push(command);
+                commands.extend(edits);
             }
         } else {
             self.pitch_expression.lilt.cancel();
@@ -1260,7 +1255,7 @@ impl Editor {
                     ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
                     palette(ui, self);
                 });
-                if self.note.is_some() {
+                if !self.selected_notes.is_empty() {
                     ui.menu_button("Note properties", |ui| self.note_properties(ui, clips, out));
                 }
             });
@@ -1333,7 +1328,7 @@ impl Editor {
             }
         }
         let show_note_row = !compact_tools && !previewing && !self.clip_panel.midi.shown;
-        if show_note_row && self.note.is_some() {
+        if show_note_row && !self.selected_notes.is_empty() {
             self.note_properties(ui, clips, out);
         } else if show_note_row {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
@@ -1814,7 +1809,7 @@ impl Editor {
             clips.velocity_lane(ui, grid);
         }
 
-        let mut expression_preview = None;
+        let mut expression_preview = lanes::ExpressionPreviews::new();
         let mut input_taken = scrubbing;
         if show_mpe {
             let bend = if can_resize && !scrubbing && !previewing && response.enabled() {
@@ -1830,22 +1825,10 @@ impl Editor {
                 None
             };
             input_taken |= bend.is_some();
-            let note = bend
-                .as_ref()
-                .map(|draft| draft.note)
-                .or(self.note)
-                .and_then(|id| clips.note(id))
-                .map(|note| (note.id, note.data()));
-            expression_preview = self
-                .lanes
-                .expression(
-                    ui,
-                    target,
-                    note,
-                    lanes::ExpressionView::Roll(bend.as_ref()),
-                    out,
-                )
-                .or(bend);
+            let controls = self
+                .tools
+                .lane_controls(self.edit_grid(target), using_secondary);
+            expression_preview = self.expression_lane(ui, clips, grid, controls, bend, out);
         } else if show_lanes {
             let controls = self
                 .tools
@@ -1899,7 +1882,7 @@ impl Editor {
         });
         if clips.multi() {
             let visible = clips.visible(grid);
-            self.paint_multi_notes(&body, clips, grid, &visible, expression_preview.as_ref());
+            self.paint_multi_notes(&body, clips, grid, &visible, &expression_preview);
             if let Some(point) = handle_hover
                 && let Some(hit) = ClipSet::hit(&visible, point)
             {
@@ -2022,9 +2005,7 @@ impl Editor {
                     &body,
                     grid,
                     selected,
-                    expression_preview
-                        .as_ref()
-                        .filter(|draft| draft.note == note.id),
+                    expression_preview.get(&note.id),
                 );
             }
             if art_id != 0 && articulation.is_none() {
@@ -2591,7 +2572,13 @@ impl Editor {
 
     fn note_properties(&mut self, ui: &mut Ui, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
         let target = clips.active.target;
-        let Some(note) = self.note else { return };
+        let Some(note) = self.note else {
+            ui.add_enabled_ui(!self.dragging_notes() && !self.tools.active(), |ui| {
+                self.pitch_expression
+                    .show(ui, clips, &self.selected_notes, out);
+            });
+            return;
+        };
         let data = &target.data["notes"][self.note_index];
         ui.push_id(note, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -2658,7 +2645,7 @@ impl Editor {
                 }
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
                     self.pitch_expression
-                        .show(ui, target, &self.selected_notes, out);
+                        .show(ui, clips, &self.selected_notes, out);
                 });
             })
         });
@@ -2735,7 +2722,7 @@ impl Editor {
             |ui, section, _| match section {
                 Section::Clip => self.midi_properties(ui, target, out, true),
                 Section::Notes => {
-                    if self.note.is_some() {
+                    if !self.selected_notes.is_empty() {
                         side_panel::more(ui, 6.0, |ui| self.note_properties(ui, clips, out));
                     } else {
                         ui.label(secondary("Select a note to edit its properties."));

@@ -756,6 +756,7 @@ impl<'a> Candidate<'a> {
                     NoteEdit::Duplicate {
                         index,
                         start: *start,
+                        seconds_per_beat: pitch_expression::seconds_per_beat(&self.manifest),
                     },
                 )?;
             }
@@ -1588,7 +1589,14 @@ impl<'a> Candidate<'a> {
         }
         let mut value = original.clone();
         set_number(&mut value, "start", start, 0.0)?;
-        if !copy {
+        if copy {
+            lilt::retime(
+                &mut value,
+                length,
+                pitch_expression::seconds_per_beat(&self.manifest),
+                true,
+            )?;
+        } else {
             list(self.clip_mut(source)?, "notes")?.remove(index);
             self.ids.clip_mut(source).notes.remove(index);
         }
@@ -1998,6 +2006,7 @@ enum NoteEdit<'a> {
     Duplicate {
         index: usize,
         start: f64,
+        seconds_per_beat: f64,
     },
     Split {
         index: usize,
@@ -2088,9 +2097,15 @@ impl NoteEdit<'_> {
                 set_number(&mut notes[index], "start", start, 0.)?;
                 Ok(NoteIdentityChange::Keep)
             }
-            Self::Duplicate { index, start } => {
+            Self::Duplicate {
+                index,
+                start,
+                seconds_per_beat,
+            } => {
                 let mut copy = notes[index].clone();
                 set_number(&mut copy, "start", start, 0.)?;
+                let length = note_length(&copy)?;
+                lilt::retime(&mut copy, length, seconds_per_beat, true)?;
                 notes.push(copy);
                 Ok(NoteIdentityChange::Append(1))
             }
@@ -2158,8 +2173,27 @@ fn set_expression(
         *mpe = json!({});
     }
     let mpe = object(mpe, "mpe")?;
+    if let Some(stored) = mpe.get(field).filter(|value| !value.is_null())
+        && !stored.as_array().is_some_and(|points| {
+            points.len().is_multiple_of(2) && points.iter().all(Value::is_number)
+        })
+    {
+        return Err(SessionError::MalformedField("note.mpe curve"));
+    }
     if points.is_empty() {
-        if mpe.remove(field).is_some() && mpe.is_empty() {
+        let mut removed = mpe.remove(field).is_some();
+        if dimension == ExpressionDimension::Bend {
+            for key in lilt::LAYERS
+                .into_iter()
+                .chain(["bendRoute", "liltSettings"])
+            {
+                removed |= mpe.remove(key).is_some();
+            }
+        }
+        if !removed {
+            return Ok(());
+        }
+        if mpe.is_empty() {
             note.remove("mpe");
         }
     } else {
@@ -2171,10 +2205,15 @@ fn set_expression(
                     .zip(&flat)
                     .all(|(value, number)| value.as_f64() == Some(*number))
         });
-        if !same {
-            mpe.insert(field.into(), json!(flat));
+        if same {
+            return Ok(());
+        }
+        mpe.insert(field.into(), json!(flat));
+        if dimension == ExpressionDimension::Bend {
+            pitch_expression::ensure_bend_route(mpe);
         }
     }
+    note.remove("ndmsAbiExprId");
     Ok(())
 }
 

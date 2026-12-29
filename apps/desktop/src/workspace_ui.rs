@@ -247,6 +247,9 @@ impl Desktop {
             workspace.editor.single_click_adds_note =
                 self.settings.current.piano_roll_single_click_adds_note;
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
+            workspace.editor.set_velocity_wheel_reversed(
+                self.settings.current.piano_roll_velocity_wheel_reversed,
+            );
             self.transport(ctx, actions);
             let detail_docked = self.detail_docked();
             self.cancel_hidden_automation();
@@ -1901,6 +1904,9 @@ impl Desktop {
         workspace.editor.clip_panel_side = clip_panel_side;
         workspace.editor.clip_panel = self.settings.current.clip_panel;
         workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
+        workspace
+            .editor
+            .set_velocity_wheel_reversed(self.settings.current.piano_roll_velocity_wheel_reversed);
         workspace.editor.set_arrangement_references(
             workspace
                 .arrangement

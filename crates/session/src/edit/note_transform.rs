@@ -69,6 +69,7 @@ pub(super) fn apply(
             }
         }
     }
+    let seconds = super::pitch_expression::seconds_per_beat(&candidate.manifest);
     for peer in peers {
         let tracks = candidate.tracks();
         let peer_notes = items(&candidate.clip(peer)["notes"]);
@@ -76,7 +77,7 @@ pub(super) fn apply(
             .iter()
             .map(|&(source, authored)| {
                 if let Some(index) = source {
-                    rewrite(peer_notes[index].clone(), authored)
+                    rewrite(peer_notes[index].clone(), authored, seconds, true)
                 } else {
                     let mut note = authored_note(
                         authored.pitch,
@@ -98,7 +99,7 @@ pub(super) fn apply(
         let mut removed = 0;
         for (index, note) in std::mem::take(notes).into_iter().enumerate() {
             match updates.get(&index) {
-                Some(Some(authored)) => kept.push(rewrite(note, *authored)?),
+                Some(Some(authored)) => kept.push(rewrite(note, *authored, seconds, false)?),
                 Some(None) => removed += 1,
                 None => kept.push(note),
             }
@@ -120,7 +121,12 @@ pub(super) fn apply(
     Ok(())
 }
 
-fn rewrite(mut note: Value, authored: SessionNote) -> Result<Value, SessionError> {
+fn rewrite(
+    mut note: Value,
+    authored: SessionNote,
+    seconds: f64,
+    copy: bool,
+) -> Result<Value, SessionError> {
     let SessionNote {
         pitch,
         start,
@@ -129,11 +135,18 @@ fn rewrite(mut note: Value, authored: SessionNote) -> Result<Value, SessionError
         ..
     } = authored;
     authored_note(pitch, start, length, velocity)?;
+    set_number(&mut note, "start", start, 0.0)?;
+    let generated = super::lilt::retime(&mut note, length, seconds, copy)?;
     if let Some(old) = note["length"].as_f64()
         && old > 0.0
         && old != length
     {
-        if stretch_expression(&mut note, old, length)? {
+        let fields: &[&str] = if generated {
+            &["pressure", "slide", "bendRoute"]
+        } else {
+            &super::NOTE_EXPRESSION_TIME_FIELDS
+        };
+        if stretch_expression(&mut note, old, length, fields)? {
             object(&mut note, "note")?.remove("ndmsAbiExprId");
         }
         validate_note_expression_length(&note, length)?;
@@ -141,18 +154,22 @@ fn rewrite(mut note: Value, authored: SessionNote) -> Result<Value, SessionError
     if note["pitch"].as_f64() != Some(f64::from(pitch)) {
         object(&mut note, "note")?.insert("pitch".into(), Value::from(pitch));
     }
-    set_number(&mut note, "start", start, 0.0)?;
     set_number(&mut note, "length", length, 0.0)?;
     set_number(&mut note, "velocity", velocity, 1.0)?;
     Ok(note)
 }
 
-fn stretch_expression(note: &mut Value, old: f64, length: f64) -> Result<bool, SessionError> {
+pub(super) fn stretch_expression(
+    note: &mut Value,
+    old: f64,
+    length: f64,
+    fields: &[&str],
+) -> Result<bool, SessionError> {
     let Some(mpe) = note.get_mut("mpe").and_then(Value::as_object_mut) else {
         return Ok(false);
     };
     let mut changed = false;
-    for field in super::NOTE_EXPRESSION_TIME_FIELDS {
+    for &field in fields {
         let Some(value) = mpe.get_mut(field).filter(|value| !value.is_null()) else {
             continue;
         };

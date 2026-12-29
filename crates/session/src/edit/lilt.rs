@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{ClipId, ExpressionDimension, NoteId, NoteLiltEdit, ProjectSession, SessionError};
 
-const LAYERS: [&str; 4] = ["liltVibrato", "liltExpression", "liltRelease", "liltDrift"];
+mod retime;
+pub(super) use retime::retime;
+
+pub(super) const LAYERS: [&str; 4] = ["liltVibrato", "liltExpression", "liltRelease", "liltDrift"];
 const ROUTE: usize = 15;
 const BYPASS: usize = 16;
 const MAX_POINTS_PER_NOTE: usize = 600_000;
@@ -344,6 +347,10 @@ fn combine(
     let mut beats: Vec<_> = layers.iter().flatten().map(|&[beat, _]| beat).collect();
     beats.sort_unstable_by(f64::total_cmp);
     beats.dedup();
+    if beats.last().is_some_and(|&beat| beat > length) {
+        beats.truncate(beats.partition_point(|&beat| beat < length));
+        beats.push(length);
+    }
     let mut cursors = vec![0; layers.len()];
     let points: Vec<_> = beats
         .into_iter()
