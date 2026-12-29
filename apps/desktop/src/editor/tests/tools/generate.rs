@@ -299,6 +299,8 @@ fn palette_randomize_resets_an_out_of_range_seed_before_the_first_preview() {
         .collect();
     assert_eq!(pitches, [60, 55, 62, 69]);
     assert!(roll.control("More…").1.is_empty());
+    // Zero is valid for manual entry, but never drawn by New seed.
+    multi_clip::set_numeric(&mut roll, "Seed 1", 0.0);
     assert!(roll.control("New seed").1.is_empty());
     let (output, edits) = roll.frame(Vec::new());
     assert!(edits.is_empty());
@@ -308,7 +310,7 @@ fn palette_randomize_resets_an_out_of_range_seed_before_the_first_preview() {
         .iter()
         .find_map(|(_, node)| node.value()?.strip_prefix("Seed "))
         .unwrap();
-    assert!((2..=999).contains(&seed.parse::<i32>().unwrap()));
+    assert!((1..=999).contains(&seed.parse::<i32>().unwrap()));
     multi_clip::set_numeric(&mut roll, &format!("Seed {seed}"), 1.0);
     assert_eq!(preview(&roll), first);
     assert!(!roll.session.can_undo());

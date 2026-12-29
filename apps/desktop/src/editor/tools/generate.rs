@@ -440,7 +440,7 @@ impl Generate {
                     .on_hover_text("Repeat a tool result with the same seed")
                     .changed();
                 if ui.button("New seed").clicked() {
-                    this.seed = random::reroll_seed(this.seed, max_seed);
+                    this.seed = random::reroll_seed(max_seed);
                     changed = true;
                 }
                 if ui.button("Reset").clicked()
