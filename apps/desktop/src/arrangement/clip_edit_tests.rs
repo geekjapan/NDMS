@@ -340,6 +340,10 @@ fn f0283_copy_to_session_finds_common_free_run_sorts_each_track_and_appends_scen
     ui.chord(Modifiers::COMMAND, Key::A);
     let before = ui.manifest().clone();
     ui.chord(Modifiers::COMMAND | Modifiers::SHIFT, Key::C);
+    assert_eq!(
+        ui.app.notice.as_ref().unwrap().message,
+        "Copied 3 clips to Session starting at scene 4."
+    );
     assert_eq!(ui.manifest()["sceneCount"], 5);
     let tracks = &ui.manifest()["tracks"];
     for row in [0, 1] {
@@ -398,6 +402,10 @@ fn f0283_copy_to_scene_menu_targets_the_chosen_row_and_preserves_the_other_slots
     ui.frame(vec![Event::PointerMoved(target)]);
     let submenu = ui.frame(vec![]);
     click_control(&mut ui, &submenu, "Scene 3");
+    assert_eq!(
+        ui.app.notice.as_ref().unwrap().message,
+        "Copied 1 clip to Session scene 3."
+    );
     let slots = &ui.manifest()["tracks"][0]["sessionSlots"];
     assert_eq!(slots.as_array().unwrap().len(), 1);
     assert_eq!(slots[0]["scene"], 2);
@@ -929,4 +937,24 @@ fn f0170_cancelled_shift_band_leaves_no_editable_range() {
     assert!(!ui.workspace().arrangement.has_time_selection());
     ui.chord(Modifiers::COMMAND | Modifiers::SHIFT, Key::I);
     assert_eq!(ui.workspace().session.stamp(), before);
+}
+
+#[test]
+fn f0283_unavailable_source_cancels_the_entire_session_transfer_and_reports_failure() {
+    let mut ui = Harness::with_tracks(json!([
+        {"type":1,"midiClips":[{"startBeat":1.,"lengthBeats":1.,"name":"First"}]},
+        {"type":0,"audioClips":[{"startBeat":1.,"lengthFrames":24000,"sourceSampleRate":24000,
+            "sample":"samples/unavailable.wav","name":"Missing"}]}
+    ]));
+    let initial = ui.frame(vec![]);
+    click_control(&mut ui, &initial, "First");
+    ui.chord(Modifiers::COMMAND, Key::A);
+    assert_eq!(ui.selected_titles().len(), 2);
+    let before = ui.manifest().clone();
+    let stamp = ui.workspace().session.stamp();
+    ui.chord(Modifiers::COMMAND | Modifiers::SHIFT, Key::C);
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+    assert_eq!(ui.manifest(), &before);
+    assert!(ui.app.notice.as_ref().unwrap().error);
+    assert!(!ui.workspace().session.can_undo());
 }

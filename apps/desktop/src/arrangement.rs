@@ -2044,6 +2044,17 @@ impl Arrangement {
         );
         self.sizing.column_handle(ui, body, columns);
         self.sizing.advance(ui, scroll.inner);
+        // The desktop dispatches the edit first. A failed batch keeps its error notice.
+        let mut scenes = result.commands.iter().filter_map(|edit| match edit {
+            Command::ArrangementClipToSession { scene, .. } => Some(*scene + 1),
+            _ => None,
+        });
+        if let Some(first) = scenes.next() {
+            result.notice = Some(match 1 + scenes.count() {
+                1 => format!("Copied 1 clip to Session scene {first}."),
+                count => format!("Copied {count} clips to Session starting at scene {first}."),
+            });
+        }
         result
     }
 
