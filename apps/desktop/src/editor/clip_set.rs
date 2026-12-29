@@ -106,7 +106,7 @@ pub(super) struct Placement<'a> {
 pub(super) struct ClipSet<'a> {
     pub(super) clips: Vec<OpenClip<'a>>,
     pub(super) active: OpenClip<'a>,
-    references: Vec<OpenClip<'a>>,
+    pub(super) references: Vec<OpenClip<'a>>,
     track_mode: bool,
     pub(super) origin: f64,
     pub(super) length: f64,

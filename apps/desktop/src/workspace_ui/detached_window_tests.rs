@@ -1146,6 +1146,56 @@ fn follow_wheel(at: egui::Pos2, delta: egui::Vec2, modifiers: Modifiers) -> Vec<
 }
 
 #[test]
+fn piano_playhead_drags_seek_the_shared_transport_in_either_window_without_editing() {
+    for id in [ROOT, clip_id()] {
+        let mut ui = piano_follow_fixture();
+        if id != ROOT {
+            ui.click(ROOT, "Float");
+        }
+        let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+        let mut point_at = |beat| {
+            ui.app.playback.beat = beat;
+            ui.idle(id);
+            let (canvas, x) = ui.inspect(id, piano_follow_line).unwrap();
+            egui::pos2(x, canvas.top() + 24.0)
+        };
+        let end = point_at(14.0);
+        let start = point_at(13.25);
+        assert!(end.x > start.x + 5.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        ui.frame(raw(
+            id,
+            true,
+            vec![Event::PointerMoved(start), button(start, true)],
+        ));
+        let mut seeks = Vec::new();
+        ui.frame_with(
+            raw(id, true, vec![Event::PointerMoved(end)]),
+            |app, action, ctx| {
+                if let Action::Seek(beat) = &action {
+                    seeks.push(*beat);
+                }
+                app.dispatch(action, ctx);
+            },
+        );
+        assert_eq!(seeks, [14.0], "{id:?} from {start:?} to {end:?}");
+        ui.frame(raw(id, true, vec![button(end, false)]));
+        ui.idle(ROOT);
+        assert_eq!(ui.app.playback.beat, 14.0, "{id:?}");
+        assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        assert_eq!(
+            control(&ui.root, "Playhead beat").1.numeric_value(),
+            Some(15.0)
+        );
+    }
+}
+
+#[test]
 fn f0120_docked_clip_follow_waits_for_a_gesture_and_retains_project_position_after_refresh() {
     let mut ui = piano_follow_fixture();
     ui.app.playback.beat = 25.0;

@@ -146,6 +146,14 @@ impl Default for Tools {
 }
 
 impl Tools {
+    pub(super) fn current(&self, secondary: bool) -> Tool {
+        if secondary {
+            self.secondary
+        } else {
+            self.primary
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.stroke.is_some()
     }
@@ -353,11 +361,7 @@ impl Editor {
         using_secondary: bool,
         out: &mut Vec<Command>,
     ) -> bool {
-        let tool = if using_secondary {
-            self.tools.secondary
-        } else {
-            self.tools.primary
-        };
+        let tool = self.tools.current(using_secondary);
         if !self.tools.active() && tool == Tool::Select && !self.tools.lasso {
             return false;
         }

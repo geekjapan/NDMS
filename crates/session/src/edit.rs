@@ -732,6 +732,11 @@ impl<'a> Candidate<'a> {
                     },
                 )?;
             }
+            WheelNoteVelocity { values, .. } => {
+                for &(note, velocity) in values {
+                    self.apply(&SetNoteVelocity { note, velocity })?;
+                }
+            }
             SetNoteVelocity { note, velocity } => {
                 validate_number(*velocity, 0., 1., "note velocity must be between 0 and 1")?;
                 let (position, index) = self.note_position(*note)?;
@@ -1209,6 +1214,7 @@ impl<'a> Candidate<'a> {
                     | SetNoteMute { .. }
                     | SetNotePitch { .. }
                     | SetNoteLength { .. }
+                    | WheelNoteVelocity { .. }
                     | SetNoteVelocity { .. }
                     | SetNoteArticulation { .. }
                     | SetNoteExpression { .. }

@@ -1772,6 +1772,9 @@ impl Desktop {
                     .current
                     .controller_lanes
                     .clone_from(&workspace.editor.controller_lanes);
+                if let Some(beat) = workspace.editor.take_seek() {
+                    actions.push(Action::Seek(beat));
+                }
                 if !commands.is_empty() {
                     actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
                 }
@@ -1910,6 +1913,9 @@ impl Desktop {
             .current
             .controller_lanes
             .clone_from(&workspace.editor.controller_lanes);
+        if let Some(beat) = workspace.editor.take_seek() {
+            actions.push(Action::Seek(beat));
+        }
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
         }

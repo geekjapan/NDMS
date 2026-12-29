@@ -866,6 +866,12 @@ pub enum Command {
         note: NoteId,
         pitch: u8,
     },
+    /// One live update of the piano roll's wheel gesture, identified by its initial revision.
+    #[serde(skip)]
+    WheelNoteVelocity {
+        start: crate::Stamp,
+        values: Vec<(NoteId, f64)>,
+    },
     SetNoteVelocity {
         note: NoteId,
         velocity: f64,
