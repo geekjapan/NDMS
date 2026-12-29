@@ -1645,6 +1645,7 @@ impl ScriptPanel {
                 .show(
                     ui,
                     self.library.available(),
+                    session,
                     &self.script_calls,
                     &mut self.source_editor,
                 )

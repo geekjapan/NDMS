@@ -7,10 +7,11 @@ use std::sync::{Arc, LazyLock};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, vec2};
 use ndms_scripts::{
-    CallableTool, Fingerprint, MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolDeclaration,
-    ToolPatchPorts, preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
-    tool_patch_value_wire_error,
+    CallableTool, Fingerprint, MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ParameterKind,
+    ToolDeclaration, ToolPatchPorts, preview_tool_patch_with_tools, tool_patch_block_kinds,
+    tool_patch_ports, tool_patch_value_wire_error,
 };
+use ndms_session::ProjectSession;
 use serde_json::{Value, json};
 
 use crate::theme;
@@ -392,12 +393,13 @@ impl Editor {
         ui: &mut Ui,
         source: &mut String,
         name: &str,
+        session: &ProjectSession,
         tools: &[Arc<CallableTool>],
     ) {
         let area = ui
             .scope_builder(
                 egui::UiBuilder::new().sense(egui::Sense::focusable_noninteractive()),
-                |ui| self.show_graph(ui, source, name, tools),
+                |ui| self.show_graph(ui, source, name, session, tools),
             )
             .response;
         self.focus_area = Some(area.id);
@@ -420,6 +422,7 @@ impl Editor {
         ui: &mut Ui,
         source: &mut String,
         name: &str,
+        session: &ProjectSession,
         tools: &[Arc<CallableTool>],
     ) {
         ui.horizontal(|ui| {
@@ -505,7 +508,7 @@ impl Editor {
         }
         self.board(ui, &graph);
         if let Some(id) = self.selected.clone() {
-            changed |= self.inspector(ui, &mut graph, &id, tools);
+            changed |= self.inspector(ui, &mut graph, &id, session, tools);
         }
         if !graph.wires().is_empty() {
             ui.collapsing("Connections", |ui| {
@@ -635,6 +638,7 @@ impl Editor {
         ui: &mut Ui,
         graph: &mut Graph,
         id: &str,
+        session: &ProjectSession,
         tools: &[Arc<CallableTool>],
     ) -> bool {
         let block = graph.block(id).expect("selected block");
@@ -737,6 +741,9 @@ impl Editor {
         });
         let mut update = None;
         if let Some((field, text)) = &mut self.field {
+            if let Some(value) = select_value(ui, session, tools, block, field) {
+                update = Some((field.clone(), Some(value)));
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{field} (JSON value)"));
                 ui.add(egui::TextEdit::singleline(text).char_limit(32 * 1024));
@@ -758,6 +765,93 @@ impl Editor {
         }
         false
     }
+}
+
+fn select_value(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    tools: &[Arc<CallableTool>],
+    block: &Value,
+    field: &str,
+) -> Option<Value> {
+    let kind = block["type"].as_str()?;
+    let current = &block["params"][field];
+    let parameter = user_tool_declaration(kind, tools).and_then(|tool| tool.params.get(field));
+    let parameter_kind = parameter.map(|p| p.kind);
+    let track = parameter_kind == Some(ParameterKind::Track)
+        || (kind == "value.track" && field == "value")
+        || ((kind.starts_with("event.") || kind.starts_with("op."))
+            && matches!(field, "trackId" | "track"));
+    if track {
+        let tracks = session.document().manifest()["tracks"].as_array()?;
+        let mut selected = None;
+        egui::ScrollArea::vertical()
+            .max_height(110.0)
+            .id_salt("patch-track")
+            .show_rows(
+                ui,
+                ui.spacing().interact_size.y,
+                tracks.len(),
+                |ui, range| {
+                    for index in range {
+                        let Some(id) = session
+                            .track_id(index)
+                            .and_then(|id| u32::try_from(u64::from(id)).ok())
+                        else {
+                            continue;
+                        };
+                        let name = tracks[index]["name"].as_str().unwrap_or_default();
+                        if ui
+                            .selectable_label(current == id, format!("{id} · {name}"))
+                            .clicked()
+                        {
+                            selected = Some(json!(id));
+                        }
+                    }
+                },
+            );
+        return selected;
+    }
+
+    let boolean = parameter_kind == Some(ParameterKind::Bool)
+        || (kind == "value.yesNo" && field == "value")
+        || (kind == "value.param" && field == "default" && block["params"]["kind"] == "yesNo")
+        || (matches!(kind, "logic.and" | "logic.or" | "logic.not") && matches!(field, "a" | "b"));
+    let choices: &[&str] = match (kind, field) {
+        ("logic.math", "op") => &["+", "−", "×", "÷", "mod", "min", "max", "power"],
+        ("logic.compare", "op") => &["=", "≠", "<", "≤", ">", "≥"],
+        ("logic.if", "op") => &["is yes", "=", "≠", "<", "≤", ">", "≥"],
+        ("value.param", "kind") => &["number", "int", "yesNo", "text", "track"],
+        (event, "onStop") if event.starts_with("event.") => &["restore", "keep"],
+        _ => &[],
+    };
+    let options = parameter
+        .and_then(|p| p.options.as_deref())
+        .unwrap_or_default();
+    if !boolean && choices.is_empty() && options.is_empty() {
+        return None;
+    }
+    ui.horizontal_wrapped(|ui| {
+        let mut selected = None;
+        if boolean {
+            for (label, value) in [("Yes", true), ("No", false)] {
+                if ui.selectable_label(current == value, label).clicked() {
+                    selected = Some(json!(value));
+                }
+            }
+        }
+        for choice in choices
+            .iter()
+            .copied()
+            .chain(options.iter().map(String::as_str))
+        {
+            if ui.selectable_label(current == choice, choice).clicked() {
+                selected = Some(json!(choice));
+            }
+        }
+        selected
+    })
+    .inner
 }
 
 fn wire_points(from: Rect, to: Rect) -> [Pos2; 4] {

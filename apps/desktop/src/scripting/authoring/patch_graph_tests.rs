@@ -615,3 +615,72 @@ fn desktop_routes_patch_shortcuts_by_focus() {
     shortcut(&ctx, &mut desktop, Key::Z, Modifiers::COMMAND);
     assert!(entries(desktop.workspace.as_ref().unwrap().session.document()).is_empty());
 }
+
+#[test]
+fn patch_choices_and_track_ids_round_trip_through_history_and_project_save() {
+    let mut app = Headless::new();
+    app.session
+        .apply(
+            app.session.stamp(),
+            &[Command::CreateTrack {
+                kind: ndms_session::TrackKind::Audio,
+                name: "Signal".into(),
+            }],
+        )
+        .unwrap();
+    let id = u64::from(app.session.track_id(0).unwrap());
+    let source = json!({
+        "format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"beat","type":"event.beat"},
+            {"id":"yes","type":"value.yesNo"},
+            {"id":"track","type":"value.track"},
+            {"id":"calc","type":"logic.math","params":{"a":2,"b":3}},
+            {"id":"print","type":"logic.print"}
+        ],
+        "wires":[{"from":"start.fired","to":"print.run"},{"from":"calc.out","to":"print.value"}]
+    })
+    .to_string();
+    let before = app.session.stamp();
+    app.panel
+        .stage_mcp_patch(&app.session, None, &source, "Test choices")
+        .unwrap();
+    app.click("Review tool patch");
+    app.click("beat\nevent.beat");
+    app.click("Set onStop");
+    app.click("keep");
+    app.click("yes\nvalue.yesNo");
+    app.click("Set value");
+    app.click("No");
+    app.click("track\nvalue.track");
+    app.click("Set value");
+    app.click(&format!("{id} · Signal"));
+    app.click("calc\nlogic.math");
+    app.click("Set op");
+    app.click("×");
+    app.click("Undo patch edit");
+    app.click("Redo patch edit");
+    app.click("Show as script");
+    assert!(app.sees("((2)*(3))"));
+    assert_eq!(app.session.stamp(), before);
+    app.click("Save to project");
+    let session = &mut app.session;
+    let saved = review_session_script(session, 0).unwrap();
+    let patch: Value = serde_json::from_str(saved.source()).unwrap();
+    assert_eq!(patch["blocks"][1]["params"]["onStop"], "keep");
+    assert_eq!(patch["blocks"][2]["params"]["value"], false);
+    assert_eq!(patch["blocks"][3]["params"]["value"], id);
+    assert_eq!(patch["blocks"][4]["params"]["op"], "×");
+    session.undo(session.stamp()).unwrap();
+    assert!(entries(session.document()).is_empty());
+    session.redo(session.stamp()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("choices.nota");
+    ndms_history::save_version(session.document(), &path, None).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        review_session_script(&reopened, 0).unwrap().source(),
+        saved.source()
+    );
+}

@@ -194,6 +194,7 @@ impl Draft {
         &mut self,
         ui: &mut Ui,
         library_available: bool,
+        session: &ProjectSession,
         tools: &[Arc<CallableTool>],
         source_editor: &mut Option<egui::Id>,
     ) -> Option<Intent> {
@@ -254,7 +255,7 @@ impl Draft {
             });
             if !self.patch_graph.raw {
                 self.patch_graph
-                    .show(ui, &mut asset.source, &asset.name, tools);
+                    .show(ui, &mut asset.source, &asset.name, session, tools);
             }
         }
         let hint = if asset.kind == ScriptAssetKind::ToolPatch {
