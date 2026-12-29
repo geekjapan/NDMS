@@ -326,6 +326,24 @@ impl Editor {
         }
     }
 
+    fn changed(&self) -> bool {
+        let mut rows = self.rows.iter().zip(&self.assigned);
+        rows.any(|((original, _), assigned)| original != assigned)
+    }
+
+    /// Put every assignment back as the profile itself has it.
+    fn restore_all(&mut self) {
+        self.rows.retain(|(original, _)| original.is_some());
+        self.assigned = self.rows.iter().map(|(original, _)| *original).collect();
+        self.selected = 0;
+        self.capture = None;
+        self.conflict = None;
+        self.error = None;
+        self.learned.clear();
+        self.settling = None;
+        self.list_missing_functions();
+    }
+
     /// The rows by group, in the order the list shows them.
     fn groups(&self) -> Vec<(&'static str, Vec<usize>)> {
         let mut groups: Vec<_> = wizard::GROUPS
@@ -864,6 +882,14 @@ impl Editor {
                 }
                 if ui.button("Cancel editing").clicked() {
                     return Some(false);
+                }
+                let restore = if self.key.location.starts_with("shipped:") {
+                    "Back to shipped profile"
+                } else {
+                    "Back to original profile"
+                };
+                if self.changed() && ui.button(restore).clicked() {
+                    self.restore_all();
                 }
                 None
             })
@@ -1896,6 +1922,53 @@ mod tests {
                 .action(),
             Some(ProfileAction::Track(1))
         );
+    }
+
+    #[test]
+    fn f1055_every_change_to_a_shipped_profile_goes_back_at_once() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let catalog = Catalog::default();
+        let profile = catalog.matched("X-Touch Mini").unwrap();
+        let mut overrides = Overrides::default();
+        let mut editor = Editor::new(profile, &overrides).unwrap();
+        let originals = editor.assigned.clone();
+        let control = |number| {
+            Address::Plain(Control {
+                kind: Kind::Cc,
+                channel: 3,
+                number,
+            })
+        };
+        editor.assigned[0] = None;
+        editor.assigned[1] = Some(control(50));
+        let missing = editor.assigned.iter().position(Option::is_none);
+        let missing = missing.filter(|&index| index != 0).unwrap_or_else(|| {
+            let gaps = editor.rows.iter().zip(&editor.assigned).skip(1);
+            1 + gaps
+                .map(|(_, assigned)| assigned)
+                .position(Option::is_none)
+                .unwrap()
+        });
+        editor.assigned[missing] = Some(control(51));
+        editor.save(&mut overrides).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.apply_assignments(&overrides);
+        let profile = catalog.matched("X-Touch Mini").unwrap();
+
+        let mut editor = Editor::new(profile, &overrides).unwrap();
+        assert_ne!(editor.assigned, originals);
+        let mut result = None;
+        click(&ctx, "Back to shipped profile", |ui| {
+            result = editor.show(ui, &mut overrides);
+        });
+        assert_eq!(editor.assigned, originals);
+        assert!(!overrides.0.is_empty(), "nothing is saved yet");
+        click(&ctx, "Save assignments", |ui| {
+            result = editor.show(ui, &mut overrides);
+        });
+        assert_eq!(result, Some(true));
+        assert!(overrides.0.is_empty());
     }
 
     #[test]
