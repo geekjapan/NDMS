@@ -20,7 +20,8 @@ use crate::identity::DevicePosition;
 use crate::{DeviceKind, ProjectSession, SessionError, TrackId, TrackKind};
 
 use super::{
-    code, defaults, get, get_mut, insert, node, read_native_state, set_native_state, set_parameter,
+    Location, code, defaults, get, get_mut, insert, insert_master, master_row, read_native_state,
+    set_native_state, set_parameter,
 };
 
 mod grain;
@@ -41,6 +42,8 @@ pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
 
 const TAG: &str = "preset";
 const UNSUPPORTED: SessionError = SessionError::InvalidEdit("device preset is unavailable");
+const MASTER_AUDIO_ONLY: SessionError =
+    SessionError::InvalidEdit("Master only accepts audio effects");
 const VIEW_FLAGS: u32 = ParameterInfo::EDITOR_VIEW | ParameterInfo::NO_PRESET;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -444,19 +447,27 @@ fn current_values(
     }
 }
 
+fn locate(
+    session: &ProjectSession,
+    track: TrackId,
+    kind: DeviceKind,
+    index: usize,
+) -> Option<Location> {
+    session.device_id(track, kind, index)?;
+    if track == TrackId::MASTER {
+        return Some(Location::Master(index));
+    }
+    let track = session.track_index(track)?;
+    Some(DevicePosition { track, kind, index }.into())
+}
+
 fn read_node(
     session: &ProjectSession,
     track: TrackId,
     kind: DeviceKind,
     index: usize,
 ) -> Option<&Value> {
-    session.device_id(track, kind, index)?;
-    let pos = DevicePosition {
-        track: session.track_index(track)?,
-        kind,
-        index,
-    };
-    Some(node(session.document().manifest(), pos))
+    Some(locate(session, track, kind, index)?.node(session.document().manifest()))
 }
 
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
@@ -582,6 +593,8 @@ impl PresetPatch {
         let controls = controls(self.kind, self.builtin_kind).ok_or(UNSUPPORTED)?;
         if self.twin_patterns.is_some()
             && (self.kind != DeviceKind::Instrument || self.builtin_kind != 18)
+            || self.aurora_tables.is_some()
+                && (self.kind != DeviceKind::Instrument || self.builtin_kind != AURORA)
             || self.grain_input().is_some()
                 && (self.kind != DeviceKind::Instrument || self.builtin_kind != 10)
             || self.sampler.is_some()
@@ -618,30 +631,43 @@ impl PresetPatch {
     }
 }
 
-pub(super) fn apply_master(
+/// Nota's Master takes audio effects like any track (EngineDevices.cpp:654-668).
+pub(super) fn append(
     edit: &mut Candidate<'_>,
+    track: TrackId,
+    kind: DeviceKind,
     builtin: i32,
-    row: &mut Value,
-    patch: &PresetPatch,
-    tag: &(String, String),
-) -> Result<(), SessionError> {
-    if patch.kind != DeviceKind::Audio || patch.builtin_kind != builtin {
-        return Err(UNSUPPORTED);
-    }
-    patch.validate()?;
-    let mut values = current_values(&edit.document, row, patch.kind, builtin)?;
-    for (current, value) in values.iter_mut().zip(&patch.values) {
-        if let Some(value) = value {
-            *current = *value;
+) -> Result<Location, SessionError> {
+    if track == TrackId::MASTER {
+        if kind != DeviceKind::Audio {
+            return Err(MASTER_AUDIO_ONLY);
         }
+        let index = edit.ids.master_audio_devices_mut().len();
+        insert_master(edit, index, master_row(builtin)?)?;
+        return Ok(Location::Master(index));
     }
-    row["params"] = json!(values);
-    let state = effect::stored(builtin, &patch.effect_state);
-    if !state.is_empty() {
-        row["state"] = json!(edit.stage_tracked_state(state)?);
+    let track = edit.track_index(track)?;
+    let index = edit.ids.0[track].devices(kind).len();
+    insert(edit, track, kind, builtin, index)?;
+    Ok(DevicePosition { track, kind, index }.into())
+}
+
+fn existing(
+    edit: &Candidate<'_>,
+    track: TrackId,
+    kind: DeviceKind,
+    index: usize,
+) -> Result<Option<Location>, SessionError> {
+    if track == TrackId::MASTER {
+        if kind != DeviceKind::Audio {
+            return Err(MASTER_AUDIO_ONLY);
+        }
+        let device = edit.ids.master_audio_device_id(index);
+        return Ok(device.map(|_| Location::Master(index)));
     }
-    row[TAG] = json!(PresetTag::new(tag.0.clone(), tag.1.clone(), values));
-    Ok(())
+    let track = edit.track_index(track)?;
+    Ok((index < edit.ids.0[track].devices(kind).len())
+        .then(|| DevicePosition { track, kind, index }.into()))
 }
 
 pub(super) fn apply(
@@ -653,39 +679,65 @@ pub(super) fn apply(
     let kind = patch.kind;
     let builtin = patch.builtin_kind;
     patch.validate()?;
-    let (track, index) = match target {
+    let location = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
             let name = patch.instrument_track_name().ok_or(UNSUPPORTED)?;
             edit.create_track(TrackKind::Instrument, name)?;
             let track = edit.ids.0.len() - 1;
-            insert(edit, track, kind, builtin, 0)?;
-            (track, 0)
+            let index = 0;
+            insert(edit, track, kind, builtin, index)?;
+            DevicePosition { track, kind, index }.into()
         }
         PresetTarget::Append(track) if kind != DeviceKind::Instrument => {
-            let track = edit.track_index(track)?;
-            let index = edit.ids.0[track].devices(kind).len();
-            insert(edit, track, kind, builtin, index)?;
-            (track, index)
+            append(edit, track, kind, builtin)?
         }
-        PresetTarget::InPlace { track, index } => {
-            let track = edit.track_index(track)?;
-            if index >= edit.ids.0[track].devices(kind).len() {
-                return Err(SessionError::InvalidEdit("device not found"));
-            }
-            (track, index)
-        }
+        PresetTarget::InPlace { track, index } => existing(edit, track, kind, index)?
+            .ok_or(SessionError::InvalidEdit("device not found"))?,
         _ => {
             return Err(SessionError::InvalidEdit(
                 "preset target has the wrong device family",
             ));
         }
     };
-    let pos = DevicePosition { track, kind, index };
-    if code(get(edit, pos), kind)? != builtin {
+    if code(location.node(&edit.manifest), kind)? != builtin {
         return Err(SessionError::InvalidEdit(
             "preset needs a matching built-in device",
         ));
     }
+    if kind == DeviceKind::Instrument {
+        apply_instrument(edit, location.track()?, patch)?;
+    } else {
+        set_values(edit, location, patch)?;
+        if effect::has_state(kind, builtin) {
+            effect::apply(edit, location, &patch.effect_state)?;
+        }
+    }
+    if let Some((id, name)) = tag {
+        if id.is_empty() && name.is_empty() {
+            object(location.get_mut(edit)?, "device")?.remove(TAG);
+            return Ok(());
+        }
+        let node = location.node(&edit.manifest);
+        let loaded = current_values(&edit.document, node, kind, builtin)?;
+        object(location.get_mut(edit)?, "device")?.insert(
+            TAG.into(),
+            json!(PresetTag {
+                id: id.clone(),
+                name: name.clone(),
+                loaded
+            }),
+        );
+    }
+    Ok(())
+}
+
+fn apply_instrument(
+    edit: &mut Candidate<'_>,
+    pos: DevicePosition,
+    patch: &PresetPatch,
+) -> Result<(), SessionError> {
+    let DevicePosition { track, .. } = pos;
+    let builtin = patch.builtin_kind;
     if let Some(input) = patch.grain_input() {
         let (asset, root, source) = input.prepare()?;
         let sample_id = crate::PreparedSampleInfo::id_for(asset.info());
@@ -710,9 +762,6 @@ pub(super) fn apply(
     if let Some(sampler) = &patch.sampler {
         sampler.apply(edit, pos)?;
     } else if let Some(tables) = &patch.aurora_tables {
-        if kind != DeviceKind::Instrument || builtin != AURORA {
-            return Err(UNSUPPORTED);
-        }
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(AURORA, original.as_deref())?;
         let mut edited: Vec<_> = current
@@ -727,14 +776,14 @@ pub(super) fn apply(
             &edited,
             None,
         )?;
-    } else if kind == DeviceKind::Instrument && builtin == 18 {
+    } else if builtin == 18 {
         let original = read_native_state(edit, pos)?;
         let mut program = TwinProgram::read(original.as_deref())?;
         program.apply_preset(&patch.values, patch.twin_patterns.as_ref())?;
         if let Some(bytes) = program.edited_state() {
             set_native_state(edit, pos, bytes)?;
         }
-    } else if kind == DeviceKind::Instrument && builtin != 1 {
+    } else if builtin != 1 {
         let original = read_native_state(edit, pos)?;
         let current = ndms_instruments::parameter_values(builtin, original.as_deref())?;
         let legacy = if builtin == 10 {
@@ -769,29 +818,20 @@ pub(super) fn apply(
             mosaic.apply(edit, id)?;
         }
     } else {
-        for (index, value) in patch.values.iter().enumerate() {
-            if let Some(value) = value {
-                set_parameter(edit, pos, index, f64::from(*value))?;
-            }
-        }
-        if effect::has_state(kind, builtin) {
-            effect::apply(edit, pos, &patch.effect_state)?;
-        }
+        set_values(edit, pos.into(), patch)?;
     }
-    if let Some((id, name)) = tag {
-        if id.is_empty() && name.is_empty() {
-            object(get_mut(edit, pos)?, "device")?.remove(TAG);
-            return Ok(());
+    Ok(())
+}
+
+fn set_values(
+    edit: &mut Candidate<'_>,
+    location: Location,
+    patch: &PresetPatch,
+) -> Result<(), SessionError> {
+    for (index, value) in patch.values.iter().enumerate() {
+        if let Some(value) = value {
+            set_parameter(edit, location, index, f64::from(*value))?;
         }
-        let loaded = current_values(&edit.document, get(edit, pos), kind, builtin)?;
-        object(get_mut(edit, pos)?, "device")?.insert(
-            TAG.into(),
-            json!(PresetTag {
-                id: id.clone(),
-                name: name.clone(),
-                loaded
-            }),
-        );
     }
     Ok(())
 }

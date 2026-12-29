@@ -10,7 +10,7 @@ use ndms_custom::{
 use serde_json::json;
 
 use super::{PresetTarget, TAG, UNSUPPORTED, read_node};
-use crate::device::{clipboard::assets::CustomAssets, code, get, get_mut, insert};
+use crate::device::{CUSTOM_MASTER, clipboard::assets::CustomAssets, code, get, get_mut, insert};
 use crate::edit::{Candidate, object};
 use crate::identity::DevicePosition;
 use crate::program_authoring::{
@@ -204,6 +204,11 @@ pub(in crate::device) fn apply(
     kind: DeviceKind,
     preset: &CustomPreset,
 ) -> Result<(), SessionError> {
+    if let PresetTarget::Append(track) | PresetTarget::InPlace { track, .. } = target
+        && track == TrackId::MASTER
+    {
+        return Err(CUSTOM_MASTER);
+    }
     let (saved, source, _) = preset.program(kind)?;
     let assets = preset.assets(&saved, source)?;
     let builtin = custom_preset_kind(kind);

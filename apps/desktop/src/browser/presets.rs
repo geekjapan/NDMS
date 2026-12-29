@@ -972,7 +972,9 @@ impl PresetState {
         menu: impl FnOnce(&mut Ui),
     ) {
         let session = browser.session;
-        let track = browser.selected_track;
+        let track = browser
+            .selected_track
+            .or(browser.master_selected.then_some(TrackId::MASTER));
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("preset-search"),
@@ -992,7 +994,7 @@ impl PresetState {
         results::controls(ui, "preset-capture-controls", |ui| {
             if available.is_empty() {
                 ui.label(theme::secondary(
-                    "Select a track with a built-in effect, instrument or rack.",
+                    "Select a track or the Master with a built-in effect, instrument or rack.",
                 ));
             } else {
                 egui::ComboBox::from_id_salt("preset-target")
@@ -1160,8 +1162,7 @@ impl PresetState {
                     let destination = super::device_drop::Target::preset_activation(
                         browser,
                         preset.family.kind(),
-                    )
-                    .filter(|_| !browser.master_selected || preset.family == Family::Instrument);
+                    );
                     let mut apply = false;
                     ui.horizontal_wrapped(|ui| {
                         apply = ui
@@ -1228,7 +1229,7 @@ impl PresetState {
                         })
                         .flatten();
                         if let Some(PortableRack(rack)) = &preset.rack
-                            && let Some(track_index) = session.track_index(device.track)
+                            && let Some((owner, node)) = owner_node(session, device.track)
                             && let Some(rack_type) = device.rack_label()
                             && let Ok(preview) = session.preview_rack_replacement(
                                 session.stamp(),
@@ -1241,13 +1242,10 @@ impl PresetState {
                             self.dialog = Some(PresetDialog::ReplaceRack {
                                 name: preset.name.clone(),
                                 destination: format!(
-                                    "Track {} · {rack_type} at position {}",
-                                    track_index + 1,
+                                    "{owner} · {rack_type} at position {}",
                                     device.index + 1,
                                 ),
-                                track_name: confirmation_track_name(
-                                    &session.document().manifest()["tracks"][track_index]["name"],
-                                ),
+                                track_name: confirmation_track_name(&node["name"]),
                                 preview: Box::new(preview),
                             });
                         } else {
@@ -1264,8 +1262,12 @@ impl PresetState {
                         } else {
                             ("Create track", "Add to track")
                         };
+                        let master = track == Some(TrackId::MASTER);
+                        let add = if master { "Add rack to Master" } else { add };
                         let placement = match preset.family {
                             Family::Instrument => Some((create, PresetTarget::NewTrack)),
+                            // A Custom device on the Master needs a source review.
+                            Family::Audio if master && preset.custom.is_some() => None,
                             Family::Audio => track.map(|track| (add, PresetTarget::Append(track))),
                             Family::Midi => track
                                 .filter(|track| {
@@ -1766,11 +1768,20 @@ fn confirmation_track_name(name: &Value) -> String {
         .collect()
 }
 
+/// The heading for a track or the Master, and its project node.
+fn owner_node(session: &ProjectSession, track: TrackId) -> Option<(String, &Value)> {
+    let manifest = session.document().manifest();
+    if track == TrackId::MASTER {
+        return Some(("Master".into(), &manifest["master"]));
+    }
+    let index = session.track_index(track)?;
+    Some((format!("Track {}", index + 1), &manifest["tracks"][index]))
+}
+
 fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
-    let Some(index) = session.track_index(track) else {
+    let Some((_, value)) = owner_node(session, track) else {
         return Vec::new();
     };
-    let value = &session.document().manifest()["tracks"][index];
     let mut devices = Vec::new();
     for (family, field, kind_key) in [
         (Family::Audio, "devices", "builtinKind"),
@@ -1802,6 +1813,9 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
                 let Some(registered_name) = registered_name else {
                     continue;
                 };
+                if track == TrackId::MASTER && preset::is_custom(family.kind(), kind) {
+                    continue;
+                }
                 let name = item["name"].as_str().unwrap_or(registered_name);
                 if let Some(device) =
                     device(session, track, index, family, kind, name, &item["params"])
@@ -2308,6 +2322,9 @@ mod tests {
 
 #[cfg(test)]
 mod grain_tests;
+
+#[cfg(test)]
+mod master_tests;
 
 #[cfg(test)]
 mod rack_tests;

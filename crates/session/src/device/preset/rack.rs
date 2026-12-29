@@ -19,10 +19,15 @@ use serde_json::{Value, json};
 use crate::{
     DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
 };
-use crate::{device, edit::Candidate, identity::DevicePosition, rack_edit};
+use crate::{
+    device::{self, Location},
+    edit::Candidate,
+    identity::DevicePosition,
+    rack_edit,
+};
 
-use super::PresetTarget;
 use super::mosaic::{embed_sample, remap_program};
+use super::{PresetTarget, append, existing, locate};
 
 mod custom;
 mod grain;
@@ -64,12 +69,12 @@ pub fn capture_rack(
     kind: DeviceKind,
     index: usize,
 ) -> Result<RackPreset, SessionError> {
-    let track = session
-        .track_index(track)
-        .ok_or(SessionError::UnknownTrack(track))?;
+    if track != TrackId::MASTER && session.track_index(track).is_none() {
+        return Err(SessionError::UnknownTrack(track));
+    }
     let document = session.document();
-    let position = DevicePosition { track, kind, index };
-    let node = device::node(document.manifest(), position);
+    let position = locate(session, track, kind, index).ok_or(UNSUPPORTED)?;
+    let node = position.node(document.manifest());
     let builtin = device::code(node, kind)?;
     rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
     let mut state = rack_edit::read_at(document, node, position)?;
@@ -86,7 +91,9 @@ pub fn capture_rack(
         }
         Ok(())
     })?;
-    check_grain_sources(&state, document, track, None)?;
+    if let Location::Track(position) = position {
+        check_grain_sources(&state, document, position.track, None)?;
+    }
 
     let mut samples = Vec::new();
     let mut embed = |reference: &str| -> Result<usize, SessionError> {
@@ -162,9 +169,9 @@ fn apply_preset(
     let (target, reviewed_before) = match placement {
         Placement::Standard(target) => (target, None),
         Placement::Reviewed(rack) => {
-            let position = device::position(edit, rack)?;
-            let node = device::get(edit, position);
-            if position.kind != kind || device::code(node, kind)? != builtin {
+            let position = Location::resolve(&edit.ids, rack)?;
+            let node = position.node(&edit.manifest);
+            if position.kind() != kind || device::code(node, kind)? != builtin {
                 return Err(UNSUPPORTED);
             }
             let before = rack_edit::read_at(&edit.document, node, position)?;
@@ -208,11 +215,14 @@ fn apply_preset(
             // The same plug-in in the same slot, even with identical saved bytes,
             // belongs to a new instance. Only Undo may recover the old identity.
             edit.ids.1.remove(&rack);
-            let track = edit.ids.0[position.track].id;
+            let track = match position {
+                Location::Track(position) => edit.ids.0[position.track].id,
+                Location::Master(_) => TrackId::MASTER,
+            };
             (
                 PresetTarget::InPlace {
                     track,
-                    index: position.index,
+                    index: position.index(),
                 },
                 Some(before),
             )
@@ -279,26 +289,20 @@ fn apply_preset(
         edit.prepared_samples.push(asset);
     }
 
-    let (track, index) = match target {
+    let position = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
             edit.create_track(TrackKind::Instrument, label)?;
             let track = edit.ids.0.len() - 1;
-            device::insert(edit, track, kind, builtin, 0)?;
-            (track, 0)
+            let index = 0;
+            device::insert(edit, track, kind, builtin, index)?;
+            DevicePosition { track, kind, index }.into()
         }
         PresetTarget::Append(track) if kind != DeviceKind::Instrument => {
-            let track = edit.track_index(track)?;
-            let index = edit.ids.0[track].devices(kind).len();
-            device::insert(edit, track, kind, builtin, index)?;
-            (track, index)
+            append(edit, track, kind, builtin)?
         }
         PresetTarget::InPlace { track, index } => {
-            let track = edit.track_index(track)?;
-            if index >= edit.ids.0[track].devices(kind).len() {
-                return Err(UNSUPPORTED);
-            }
-            let position = DevicePosition { track, kind, index };
-            let node = device::get(edit, position);
+            let position = existing(edit, track, kind, index)?.ok_or(UNSUPPORTED)?;
+            let node = position.node(&edit.manifest);
             if device::code(node, kind).ok() != Some(builtin) {
                 return Err(UNSUPPORTED);
             }
@@ -312,7 +316,9 @@ fn apply_preset(
                     before
                 }
             };
-            check_grain_sources(&before, &edit.document, track, None)?;
+            if let Location::Track(position) = position {
+                check_grain_sources(&before, &edit.document, position.track, None)?;
+            }
             // Explicit replacement retires the old children and their assignments
             // even when the portable bytes happen to match.
             if !reviewed
@@ -339,19 +345,16 @@ fn apply_preset(
             edit.sample_prune_candidates.extend(old_samples);
             let host = rack_edit::host(position)?;
             let removed = vec![None; before.chains.len()];
-            links::remap_chains(
-                &mut edit.manifest,
-                links::LinkOwner::Track(track),
-                host,
-                &removed,
-            )?;
-            edit.sync_track_sidecars()?;
-            clear_chain_mappings(edit.document.to_mut(), track, host, rack_kind)?;
-            (track, index)
+            links::remap_chains(&mut edit.manifest, position.owner(), host, &removed)?;
+            // A MIDI map row cannot name the Master.
+            if let Location::Track(position) = position {
+                edit.sync_track_sidecars()?;
+                clear_chain_mappings(edit.document.to_mut(), position.track, host, rack_kind)?;
+            }
+            position
         }
         _ => return Err(UNSUPPORTED),
     };
-    let position = DevicePosition { track, kind, index };
     for (digest, source) in &preset.custom_sources {
         custom::stage(edit, digest, source)?;
     }
@@ -360,7 +363,7 @@ fn apply_preset(
     } else {
         rack_edit::stage(edit, position, &state)?;
     }
-    let row = crate::edit::object(device::get_mut(edit, position)?, "rack")?;
+    let row = crate::edit::object(position.get_mut(edit)?, "rack")?;
     // Ungroup must not restore old labels, bypass settings or parameters by slot.
     row.remove(crate::rack_grouping::cards::FIELD);
     row.insert("bypassed".into(), json!(preset.bypassed));

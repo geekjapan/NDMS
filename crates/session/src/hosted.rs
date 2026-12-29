@@ -143,6 +143,9 @@ pub(crate) fn insert(
     name: Option<&str>,
 ) -> Result<(), SessionError> {
     let effect = effect_row(plugin_id, name)?;
+    if track == TrackId::MASTER {
+        return device::insert_master(edit, index, effect);
+    }
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();
     if index > count {
@@ -168,16 +171,8 @@ pub(crate) fn append_master(
     plugin_id: PluginId,
     name: &str,
 ) -> Result<(), SessionError> {
-    let effect = effect_row(plugin_id, Some(name))?;
-    let master = object(&mut edit.manifest, "project")?
-        .entry("master")
-        .or_insert_with(|| json!({}));
-    if master.is_null() {
-        *master = json!({});
-    }
-    list(master, "devices")?.push(effect);
-    edit.ids.master_audio_devices_mut().push(DeviceId::new());
-    Ok(())
+    let index = edit.ids.master_audio_devices_mut().len();
+    insert(edit, TrackId::MASTER, index, plugin_id, Some(name))
 }
 
 fn effect_row(plugin_id: PluginId, name: Option<&str>) -> Result<Value, SessionError> {
@@ -294,19 +289,22 @@ pub(crate) fn apply_preset(
     } else {
         DeviceKind::Instrument
     };
-    let track = edit.track_index(track)?;
-    let device = *edit.ids.0[track]
-        .devices(kind)
-        .get(index.unwrap_or_default())
-        .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
-    let pos = device::position(edit, device)?;
+    let index = index.unwrap_or_default();
+    let device = if track == TrackId::MASTER && kind == DeviceKind::Audio {
+        edit.ids.master_audio_device_id(index)
+    } else {
+        let track = edit.track_index(track)?;
+        edit.ids.0[track].devices(kind).get(index).copied()
+    }
+    .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
+    let location = device::Location::resolve(&edit.ids, device)?;
     if existing.is_some_and(|expected| expected != device)
-        || id(device::get(edit, pos))? != Some(plugin)
+        || id(location.node(&edit.manifest))? != Some(plugin)
     {
         return Err(SessionError::InvalidEdit("plug-in preset target changed"));
     }
     set_state(edit, device, None, bytes)?;
-    device::get_mut(edit, pos)?["preset"] = json!(crate::preset::PresetTag::new(
+    location.get_mut(edit)?["preset"] = json!(crate::preset::PresetTag::new(
         String::new(),
         name.into(),
         Vec::new()

@@ -924,3 +924,59 @@ fn state_presets_need_data_consent_and_restore_in_one_edit() {
         );
     }
 }
+
+#[test]
+fn f2254_the_owner_review_names_the_master_and_the_preset_applies_there() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = start(&ctx, root.path(), "library", ProjectDocument::new());
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let insert = Command::AppendMasterBuiltinEffect {
+        kind: 4,
+        preset: None,
+    };
+    session.apply(session.stamp(), &[insert]).unwrap();
+    let value = Command::SetDeviceParameter {
+        device: session.master_audio_device_id(0).unwrap(),
+        index: 0,
+        value: 6.0,
+    };
+    session.apply(session.stamp(), &[value]).unwrap();
+    app.mcp.host.presets.review = true;
+    let args = |index: i32| json!({"trackId":0,"deviceIndex":index,"displayName":"Master sound"});
+    let mut review = |app: &mut crate::Desktop, index, decision: &str| {
+        let mut named = false;
+        let reply = call(app, &ctx, "save_preset", args(index), |app| {
+            if app.mcp.host.presets.pending.is_none() {
+                return;
+            }
+            ctx.enable_accesskit();
+            let frame = ctx.run(Default::default(), |ctx| app.mcp_reviews(ctx));
+            let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+            named |= nodes.iter().any(|(_, node)| {
+                [node.label(), node.value()].contains(&Some("Audio effect 1 on Master"))
+            });
+            click_review(app, &ctx, decision);
+        });
+        (reply, named)
+    };
+    let (denied, named) = review(&mut app, 0, "Deny");
+    assert_declined(&denied);
+    assert!(named);
+    // The Master has no instrument and no MIDI effects.
+    for index in [-1, -1000, 1] {
+        let (reply, _) = review(&mut app, index, "Save preset");
+        assert_eq!(result(&reply), false);
+    }
+    let (saved, _) = review(&mut app, 0, "Save preset");
+    assert_eq!(result(&saved), true);
+    app.mcp.host.presets.share = true;
+    let path = list(&mut app, &ctx)[0]["path"].clone();
+    assert_eq!(apply(&mut app, &ctx, &path, json!(0)), "");
+    let session = &app.workspace.as_ref().unwrap().session;
+    let devices = session.document().manifest()["master"]["devices"]
+        .as_array()
+        .unwrap();
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[1]["params"][0], 6.0);
+}
