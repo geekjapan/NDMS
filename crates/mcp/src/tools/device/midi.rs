@@ -5,6 +5,7 @@
 use super::{Command, DeviceKind, MidiEffectKind, Resolved, Value, json, raw};
 use std::collections::BTreeMap;
 
+mod arp;
 mod chord;
 mod length;
 mod random;
@@ -21,7 +22,7 @@ pub(super) fn profile(target: &Resolved<'_>) -> Option<&'static Profile> {
         MidiEffectKind::NoteLength => Some(&length::PROFILE),
         MidiEffectKind::Random => Some(&random::PROFILE),
         MidiEffectKind::Velocity => Some(&velocity::PROFILE),
-        _ => None,
+        MidiEffectKind::Arpeggiator => Some(&arp::PROFILE),
     }
 }
 
@@ -35,6 +36,7 @@ enum Field {
     Objects,
     Integers,
     Strings,
+    Numbers,
 }
 use Field::*;
 
@@ -49,6 +51,7 @@ impl Field {
             Objects => "object[]",
             Integers => "integer[]",
             Strings => "string[]",
+            Numbers => "number[]",
         }
     }
 
@@ -64,6 +67,9 @@ impl Field {
             Strings => value
                 .as_array()
                 .is_some_and(|a| a.iter().all(Value::is_string)),
+            Numbers => value
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| Number.accepts(x))),
             Object | Objects => false,
         }
     }
@@ -87,6 +93,7 @@ struct Part {
 
 pub(super) struct Profile {
     parts: &'static [Part],
+    actions: &'static [(&'static str, &'static str)],
     slug: &'static str,
     guide: &'static str,
     set_guide: &'static str,
@@ -118,8 +125,13 @@ impl Profile {
             "name":part.name,"count":part.count,"indexType":part.index.name(),"indexDescription":null,
             "guide":part.guide,"values":specs(part.values,part.required)
         })).collect::<Vec<_>>();
+        let actions = self
+            .actions
+            .iter()
+            .map(|(name, description)| json!({"name":name,"description":description}))
+            .collect::<Vec<_>>();
         json!({"slug":self.slug,"version":1,"guide":self.guide,"setGuide":self.set_guide,
-            "values":specs(self.values,false),"parts":parts,"readouts":readouts,"readOptions":[],"actions":[]})
+            "values":specs(self.values,false),"parts":parts,"readouts":readouts,"readOptions":[],"actions":actions})
     }
 
     pub(super) fn readouts(

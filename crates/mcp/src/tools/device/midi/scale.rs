@@ -21,6 +21,7 @@ const FOLDS: &[&str] = &["nearest", "down", "up"];
 const CUSTOM: usize = SCALE_MASKS.len();
 
 pub(super) const PROFILE: Profile = Profile {
+    actions: &[],
     slug: "nota-scale",
     view: 20,
     guide: "Read relative semitone degrees, note names, the C..B fold map before transpose and live notes.",

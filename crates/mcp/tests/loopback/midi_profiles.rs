@@ -327,3 +327,82 @@ fn scale_note_clones_the_active_mask_relative_to_root_and_survives_undo() {
         }
     });
 }
+
+#[test]
+fn arp_lanes_use_display_units_and_step_edits_preserve_other_steps() {
+    exercise(0, |fx| {
+        let before = fx.state();
+        let global=fx.edit(json!({"values":{"order":"As Played","rate":"1/8t","freeMs":250,
+            "gatePercent":175,"swingPercent":25,"velAmtPercent":60,"octaves":12,"octaveMode":"up_down",
+            "retrig":"beat","hold":true,"transpose":-12,"steps":3,"loopMode":"ping pong","view":"S"}}));
+        let r = &global["readouts"];
+        assert_eq!(r["order"], "as-played");
+        assert_eq!(r["sync"], false);
+        assert_eq!(r["rate"], "1/8T");
+        assert_eq!(r["octaves"], 8);
+        assert_eq!(r["loopMode"], "ping-pong");
+        assert_eq!(r["currentStep"], -1);
+        assert_eq!(r["chord"], json!([]));
+        assert_eq!(
+            (
+                raw(&global, 2),
+                raw(&global, 3),
+                raw(&global, 7),
+                raw(&global, 125)
+            ),
+            (4., 1.75, 0.5, 0.6)
+        );
+        fx.undo_redo(&before, &global);
+        for (name, base, input, expected) in [
+            ("velocity", 13, 64., 64. / 127.),
+            ("length", 29, 150., 1.5),
+            ("chance", 45, 35., 0.35),
+            ("ratchet", 61, 6.5, 6.),
+            ("transpose", 77, -2.5, -2.),
+            ("on", 93, 0.4, 0.),
+            ("cc", 109, 140., 127.),
+        ] {
+            let old = fx.state();
+            let lane =
+                fx.edit(json!({"part":"lane","partIndex":name,"values":{"values":[input,1]}}));
+            assert_eq!(raw(&lane, base), expected);
+            assert_eq!(raw(&lane, base + 2), raw(&old, base + 2));
+            assert_eq!(
+                lane["readouts"]["lanes"][name].as_array().unwrap().len(),
+                16
+            );
+            fx.undo_redo(&old, &lane);
+        }
+        let cc=fx.edit(json!({"part":"LANE","partIndex":" CC ","values":{"values":(0..19).collect::<Vec<_>>()}}));
+        assert_eq!(raw(&cc, 124), 15.);
+        assert_eq!(raw(&cc, 125), 0.6);
+        let step = fx.edit(
+            json!({"part":"step","partIndex":16,"values":{"velocity":92,"length":175,
+            "chance":42,"ratchet":9,"transpose":-99,"on":false}}),
+        );
+        let lanes = &step["readouts"]["lanes"];
+        assert_eq!(lanes["velocity"][15], 92.0);
+        assert_eq!(lanes["length"][15], 175.0);
+        assert_eq!(lanes["chance"][15], 42.0);
+        assert_eq!(lanes["ratchet"][15], 8.0);
+        assert_eq!(lanes["transpose"][15], -24.0);
+        assert_eq!(lanes["on"][15], false);
+        assert_eq!(lanes["cc"][15], 15.0);
+        fx.undo_redo(&cc, &step);
+        let clamped = fx.edit(json!({"part":"step","partIndex":0,"values":{"on":true}}));
+        assert_eq!(clamped["readouts"]["lanes"]["on"][0], true);
+        let rate = fx.edit(json!({"values":{"rate":"1/4"}}));
+        assert_eq!(rate["readouts"]["sync"], true);
+        for bad in [
+            json!({"part":"lane","partIndex":1,"values":{"values":[1]}}),
+            json!({"part":"lane","partIndex":"chance","values":{"values":[1,null]}}),
+            json!({"part":"lane","partIndex":"mute","values":{"values":[1]}}),
+            json!({"part":"lane","partIndex":"cc"}),
+            json!({"part":"step","partIndex":5,"values":{"cc":5}}),
+            json!({"part":"step","partIndex":5,"values":{"on":true},"raw":[{"index":500,"value":0}]}),
+            json!({"values":{"order":"invalid","steps":1}}),
+        ] {
+            fx.rejects(bad);
+        }
+    });
+}

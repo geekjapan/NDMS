@@ -22,6 +22,7 @@ const TYPES: &[(&str, &[i32])] = &[
 ];
 
 pub(super) const PROFILE: Profile = Profile {
+    actions: &[],
     slug: "nota-chord",
     view: 24,
     guide: "Read the matching chord type or custom, six shifts, the last chord and strum progress.",

@@ -5,6 +5,7 @@ use super::*;
 
 const DISTRIBUTIONS: &[&str] = &["gauss", "even", "walk"];
 pub(super) const PROFILE: Profile = Profile {
+    actions: &[],
     parts: &[],
     slug: "nota-random",
     view: 11,

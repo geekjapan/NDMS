@@ -8,6 +8,7 @@ const DIVISIONS: &[&str] = &["1/32", "1/16", "1/8", "1/4", "1/2", "1/1", "1/8.",
 const BEATS: [f64; 8] = [0.125, 0.25, 0.5, 1., 2., 4., 0.75, 2. / 3.];
 
 pub(super) const PROFILE: Profile = Profile {
+    actions: &[],
     parts: &[],
     slug: "nota-length",
     view: 12,

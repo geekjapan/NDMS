@@ -7,6 +7,7 @@ const MODES: &[&str] = &["curve", "compand", "fixed"];
 const DIRECTIONS: &[&str] = &["both", "up", "down"];
 
 pub(super) const PROFILE: Profile = Profile {
+    actions: &[],
     parts: &[],
     slug: "nota-velocity",
     view: 8,
