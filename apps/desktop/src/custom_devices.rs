@@ -350,6 +350,7 @@ impl Approvals {
                     }
                     if let (Some(kind), Some(id)) =
                         (kind(stage, row), session.device_id(track, stage, slot))
+                        && !self.active.contains_key(&GrantKey::Track(id))
                         && let Ok(stored) = bundle::read(session.document(), row)
                     {
                         let binding = Key::binding(kind, &stored.identity);
@@ -397,6 +398,7 @@ impl Approvals {
             }
             true
         });
+        self.restore(session);
     }
 
     pub(crate) fn apply(

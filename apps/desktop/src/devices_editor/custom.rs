@@ -741,7 +741,7 @@ impl Inspector {
                 review.validation.is_ok() && !selection.remembered,
                 egui::Button::new("Approve and remember on this computer"),
             )
-            .on_hover_text("Allow the same validated Custom DSP and samples when opening any project on this computer.")
+            .on_hover_text("Allow these exact Custom DSP and sample contents when adding a saved device or opening a project on this computer.")
             .clicked()
         {
             self.request = Some(Action::Remember {
