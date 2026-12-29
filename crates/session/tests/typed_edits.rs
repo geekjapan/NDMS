@@ -448,6 +448,37 @@ fn manual_mix_persists_through_save_undo_and_redo_without_consuming_a_step() {
     );
 }
 
+/// Playback ignores these ends (RenderRoutingPlan.cpp 112-207). Editing and saving keep them.
+#[test]
+fn unresolved_cv_links_survive_edits_undo_and_reopening() {
+    let links = json!([
+        {"source":99,"targetTrack":1,"targetKind":0,"device":0,"param":7,"base":0.25},
+        {"source":1,"targetTrack":1,"targetKind":0,"device":6,"param":7,"base":0.5},
+        {"source":1,"targetTrack":1,"targetKind":1,"device":-1,"param":3,"base":0.75},
+        {"source":1,"targetKind":0,"device":0,"targetChain":4,"targetSlot":2,"param":999,"base":1.0}
+    ]);
+    let mut song = session(json!([
+        {"type":0,"name":"Source","modulators":[{"id":1,"kind":0}],"cvLinks":links},
+        {"type":0,"name":"Target","devices":[{"builtinKind":4}]}
+    ]));
+    let rename = Command::RenameTrack {
+        track: song.track_id(1).unwrap(),
+        name: "Renamed".into(),
+    };
+    song.apply(song.stamp(), &[rename]).unwrap();
+    let kept = |song: &ProjectSession| song.document().manifest()["tracks"][0]["cvLinks"].clone();
+    assert_eq!(kept(&song), links);
+    song.undo(song.stamp()).unwrap();
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(kept(&song), links);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("links.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(reopened.manifest()["tracks"][0]["cvLinks"], links);
+    ndms_engine::Renderer::prepare(&reopened, 48_000).unwrap();
+}
+
 #[test]
 fn manual_mix_respects_batch_boundaries_and_fader_gestures() {
     let mut song = session(json!([{"type":0,"volume":1.0},{"type":2,"returnIndex":0}]));
