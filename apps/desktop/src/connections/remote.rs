@@ -15,6 +15,11 @@ use crate::{
     studio::SessionSelection, theme,
 };
 
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod browser;
 mod presentation;
 mod qr;
 
