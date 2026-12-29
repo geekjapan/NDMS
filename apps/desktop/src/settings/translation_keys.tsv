@@ -107,6 +107,7 @@ browser.no_projects_yet	No projects yet
 browser.no_samples_yet	No samples yet
 browser.nodes_n	{0} nodes	plural
 browser.one_shots	One-shots
+browser.packs	Packs
 browser.patch_caps	Patch
 browser.plug_ins	{0} plug-ins	plural
 browser.preset	Preset

@@ -18,6 +18,7 @@ use super::{
     },
     device_drop, factory_presets,
     library::normalize,
+    mosaic_packs::{MOSAIC, Packs},
     results, tags,
 };
 use crate::custom_devices::export::{Confirmation, Destination as ExportDestination};
@@ -134,6 +135,7 @@ pub(super) struct State {
     /// Plug-ins from earlier scans. They are listed, but nothing here can add or load them.
     pub(super) unreviewed: Vec<PluginDescriptor>,
     pub(super) review: Option<PluginId>,
+    pub(super) packs: Packs,
 }
 
 #[derive(Clone, Default)]
@@ -280,6 +282,8 @@ struct Row {
     unreviewed: bool,
     /// The category and type as the chosen language writes them, for the search.
     translated: String,
+    /// The search finds a preset of an installed sample pack under this row.
+    pack_hit: bool,
 }
 
 impl Row {
@@ -323,6 +327,10 @@ impl Row {
     fn duplicate_key(&self) -> Option<(String, String)> {
         self.plugin().then_some(())?;
         duplicate_key(&self.name, self.vendor.as_deref())
+    }
+
+    fn is_mosaic(&self, stage: DeviceKind) -> bool {
+        stage == DeviceKind::Instrument && matches!(self.source, Source::Builtin(MOSAIC))
     }
 
     fn factory(&self, stage: DeviceKind) -> Option<&'static factory_presets::DevicePresets> {
@@ -378,6 +386,7 @@ impl Row {
                 options.favorites.contains(&self.key),
             )
             && (self.matches_query(options, query)
+                || self.pack_hit
                 || self
                     .factory(stage)
                     .is_some_and(|presets| presets.matches(query)))
@@ -493,6 +502,7 @@ fn catalog(
                 alias,
                 vendor: None,
                 unreviewed: false,
+                pack_hit: false,
                 translated: String::new(),
             }
         })
@@ -516,6 +526,7 @@ fn catalog(
                 _ => plugin.vendor.clone(),
             },
             unreviewed,
+            pack_hit: false,
             translated: String::new(),
         })
     }));
@@ -816,6 +827,9 @@ impl State {
 
         let query = normalize(&self.query);
         let terms: Vec<_> = query.split_whitespace().collect();
+        if let Some(mosaic) = rows.iter_mut().find(|row| row.is_mosaic(stage)) {
+            mosaic.pack_hit = self.packs.matches(&terms);
+        }
         visible_rows(
             &mut rows,
             stage,
@@ -1040,6 +1054,10 @@ impl State {
                                         kind == 12,
                                         preview_rows,
                                     );
+                                }
+                                if row.is_mosaic(stage) {
+                                    preset_rows +=
+                                        self.packs.show(ui, device_terms, target, preview_rows);
                                 }
                             }
                         } else {

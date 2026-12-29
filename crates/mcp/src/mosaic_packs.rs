@@ -489,7 +489,8 @@ pub fn mosaic_pack_folders(
 }
 
 impl MosaicPresetPlan {
-    fn overrides(&self) -> Vec<(&'static str, f32)> {
+    /// The value of each Mosaic control. The preset's own value wins over the default.
+    pub fn overrides(&self) -> Vec<(&'static str, f32)> {
         REGISTRATIONS
             .iter()
             .find(|r| r.kind == MOSAIC)

@@ -9,6 +9,7 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "MIDI Effects" => "MIDIエフェクト",
         "Files" => "ファイル",
         "Presets" => "プリセット",
+        "Packs" => "パック",
         "Projects" => "プロジェクト",
         "Map" => "マップ",
         "History" => "履歴",

@@ -17,6 +17,9 @@ mod device_preview_tests;
 mod factory_preset_tests;
 #[path = "language_tests.rs"]
 mod language_tests;
+#[cfg(unix)]
+#[path = "mosaic_pack_tests.rs"]
+mod mosaic_pack_tests;
 #[path = "row_tests.rs"]
 mod row_tests;
 #[cfg(target_os = "linux")]

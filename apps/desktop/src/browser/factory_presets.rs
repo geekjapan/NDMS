@@ -34,11 +34,62 @@ struct Folder {
     presets: Vec<&'static FactoryPreset>,
 }
 
-fn matches(text: &str, terms: &[&str]) -> bool {
+pub(super) fn matches(text: &str, terms: &[&str]) -> bool {
     terms.is_empty() || {
         let text = normalize(text);
         terms.iter().all(|term| text.contains(term))
     }
+}
+
+/// A preset row: play it, double-click it to apply it, or drag it.
+pub(super) fn leaf(
+    ui: &mut Ui,
+    name: &str,
+    stage: DeviceKind,
+    target: &super::BrowserTarget<'_>,
+    preview_rows: &mut Rows,
+    source: impl Fn() -> super::device_drop::Source,
+    item: Item,
+) {
+    let tr = &Translation::of(ui.ctx());
+    let stamp = (!target.blocked).then_some(target.session.stamp());
+    ui.horizontal(|ui| {
+        let destination = super::device_drop::Target::preset_activation(target, stage);
+        let can_preview = !matches!(item, Item::Unavailable(_));
+        let width = if can_preview {
+            ui.available_width() - DevicePreview::BUTTON_WIDTH - ui.spacing().item_spacing.x
+        } else {
+            ui.available_width()
+        };
+        let response = ui
+            .add_enabled_ui(stamp.is_some(), |ui| {
+                ui.add_sized(
+                    [width.max(0.0), 28.0],
+                    theme::quiet_button(name)
+                        .sense(egui::Sense::click_and_drag())
+                        .truncate(),
+                )
+            })
+            .inner
+            .on_hover_text(if destination.is_some() {
+                tr.text("Double-click to apply or drag to a track or device chain.")
+            } else {
+                tr.text("Drag to a compatible track or device chain.")
+            });
+        if let Some(stamp) = stamp
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
+            source().start(&response, stamp);
+        }
+        let response = project_focus(ui, response);
+        let play = can_preview && DevicePreview::button(ui, name, stamp.is_some());
+        preview_rows.record(&response, item, play);
+        if let Some(destination) = destination
+            && preview_rows.activation(&response).is_some()
+        {
+            source().queue(ui.ctx(), target.session.stamp(), destination);
+        }
+    });
 }
 
 fn stage_index(stage: DeviceKind) -> usize {
@@ -192,57 +243,21 @@ impl DevicePresets {
         target: &super::BrowserTarget<'_>,
         preview_rows: &mut Rows,
     ) -> usize {
-        let tr = &Translation::of(ui.ctx());
-        let stamp = (!target.blocked).then_some(target.session.stamp());
         let mut show_leaf = |ui: &mut Ui, preset: &'static FactoryPreset| {
-            ui.horizontal(|ui| {
-                let destination =
-                    super::device_drop::Target::preset_activation(target, preset.kind);
-                let can_preview = DevicePreview::supports(preset.kind, preset.builtin_kind);
-                let width = if can_preview {
-                    ui.available_width() - DevicePreview::BUTTON_WIDTH - ui.spacing().item_spacing.x
-                } else {
-                    ui.available_width()
-                };
-                let response = ui
-                    .add_enabled_ui(stamp.is_some(), |ui| {
-                        ui.add_sized(
-                            [width.max(0.0), 28.0],
-                            theme::quiet_button(preset.name())
-                                .sense(egui::Sense::click_and_drag())
-                                .truncate(),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(if destination.is_some() {
-                        tr.text("Double-click to apply or drag to a track or device chain.")
-                    } else {
-                        tr.text("Drag to a compatible track or device chain.")
-                    });
-                if let Some(stamp) = stamp
-                    && response.drag_started_by(egui::PointerButton::Primary)
-                {
-                    super::device_drop::Source::Factory(preset).start(&response, stamp);
-                }
-                let response = project_focus(ui, response);
-                let mut play = false;
-                let item = if can_preview {
-                    play = DevicePreview::button(ui, preset.name(), stamp.is_some());
-                    Item::Factory(preset)
-                } else {
-                    Item::Unavailable("This factory preset has no self-contained preview.")
-                };
-                preview_rows.record(&response, item, play);
-                if let Some(destination) = destination
-                    && preview_rows.activation(&response).is_some()
-                {
-                    super::device_drop::Source::Factory(preset).queue(
-                        ui.ctx(),
-                        target.session.stamp(),
-                        destination,
-                    );
-                }
-            });
+            let item = if DevicePreview::supports(preset.kind, preset.builtin_kind) {
+                Item::Factory(preset)
+            } else {
+                Item::Unavailable("This factory preset has no self-contained preview.")
+            };
+            leaf(
+                ui,
+                preset.name(),
+                preset.kind,
+                target,
+                preview_rows,
+                || super::device_drop::Source::Factory(preset),
+                item,
+            );
         };
         ui.indent("factory presets", |ui| {
             let mut rows = 0;

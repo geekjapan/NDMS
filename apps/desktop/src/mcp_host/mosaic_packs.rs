@@ -12,6 +12,8 @@ use ndms_session::{ProjectSession, Stamp};
 mod directory;
 pub(crate) mod generated;
 
+pub(crate) mod installed;
+
 mod library;
 
 #[cfg(test)]

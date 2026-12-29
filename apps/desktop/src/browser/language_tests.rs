@@ -32,7 +32,7 @@ fn french() -> Translation {
     preferences.translation()
 }
 
-fn japanese() -> Translation {
+pub(super) fn japanese() -> Translation {
     let mut preferences = Preferences::default();
     preferences.language = Language::Japanese;
     preferences.translation()

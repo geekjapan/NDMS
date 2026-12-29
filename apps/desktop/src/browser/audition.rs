@@ -19,6 +19,7 @@ use ndms_session::{
 };
 use serde_json::json;
 
+use super::mosaic_packs::PackPreset;
 use super::sample_player::{self, Sample};
 use crate::{playback::Playback, settings::Translation, theme, workspace_ui::project_focus};
 
@@ -38,9 +39,26 @@ pub(super) struct DevicePreview {
     subject: Subject,
 }
 
+/// The sound that a Mosaic preview plays.
+#[derive(Clone)]
+enum Multisample {
+    Factory(&'static str),
+    Pack(Arc<PackPreset>),
+}
+
+impl PartialEq for Multisample {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Factory(a), Self::Factory(b)) => a == b,
+            (Self::Pack(a), Self::Pack(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum Subject {
-    Notes(PresetPatch, Input, Option<&'static str>),
+    Notes(PresetPatch, Input, Option<Multisample>),
     Effect(PresetPatch),
     Kit { id: String, rhythm: bool },
 }
@@ -102,7 +120,7 @@ impl Plan {
             .on_hover_text(detail);
     }
 
-    fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
+    pub(super) fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
         if cancelled.load(Relaxed) {
             return Err("Audition cancelled.".into());
         }
@@ -111,7 +129,9 @@ impl Plan {
                 let input = self.demo.render(self.sample, cancelled)?;
                 render_audio_effect(patch, input, cancelled)
             }
-            Subject::Notes(patch, input, mosaic) => render_excerpt(patch, input, mosaic, cancelled),
+            Subject::Notes(patch, input, mosaic) => {
+                render_excerpt(patch, input, mosaic.as_ref(), cancelled)
+            }
             Subject::Kit { id, rhythm } => render(kit_excerpt(&id, rhythm, cancelled)?, cancelled),
         }
     }
@@ -155,7 +175,15 @@ impl DevicePreview {
             && preset.name() != "Init"
             && let Subject::Notes(_, _, source) = &mut preview.subject
         {
-            *source = Some(preset.name());
+            *source = Some(Multisample::Factory(preset.name()));
+        }
+        preview
+    }
+
+    fn pack(preset: &Arc<PackPreset>) -> Self {
+        let mut preview = Self::preset(&preset.name, preset.patch.clone());
+        if let Subject::Notes(_, _, source) = &mut preview.subject {
+            *source = Some(Multisample::Pack(preset.clone()));
         }
         preview
     }
@@ -486,7 +514,7 @@ impl Audition {
 fn render_excerpt(
     patch: PresetPatch,
     input: Input,
-    mosaic: Option<&str>,
+    mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
 ) -> Result<Audio, String> {
     let arp = ndms_midi_effects::MidiEffectKind::Arpeggiator;
@@ -690,7 +718,7 @@ fn preset_notes(
     patch: PresetPatch,
     notes: Vec<ndms_session::SessionNote>,
     bpm: f64,
-    mosaic: Option<&str>,
+    mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
 ) -> Result<Excerpt, String> {
     let result = || -> Result<Excerpt, Box<dyn std::error::Error>> {
@@ -774,7 +802,7 @@ fn prepare_instrument_source(
     session: &mut ProjectSession,
     track: TrackId,
     builtin_kind: i32,
-    mosaic: Option<&str>,
+    mosaic: Option<&Multisample>,
     cancelled: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cancelled.load(Relaxed) {
@@ -808,11 +836,19 @@ fn prepare_instrument_source(
             )?;
         }
         17 => {
-            let sound = factory_mosaic_presets()
-                .iter()
-                .find(|preset| preset.name == mosaic.unwrap_or("Felt Piano"))
-                .ok_or("The stock Mosaic preview source is unavailable.")?;
-            let preset = PreparedFactoryMosaicPreset::prepare(sound, || cancelled.load(Relaxed))?;
+            let cancelled = || cancelled.load(Relaxed);
+            let factory = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
+                let sound = factory_mosaic_presets()
+                    .iter()
+                    .find(|preset| preset.name == name)
+                    .ok_or("The stock Mosaic preview source is unavailable.")?;
+                Ok(PreparedFactoryMosaicPreset::prepare(sound, cancelled)?)
+            };
+            let preset = match mosaic {
+                Some(Multisample::Pack(preset)) => preset.prepare(&cancelled)?,
+                Some(Multisample::Factory(name)) => factory(name)?,
+                None => factory("Felt Piano")?,
+            };
             session.apply(
                 session.stamp(),
                 &[Command::LoadFactoryMosaicPreset {

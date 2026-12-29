@@ -141,6 +141,9 @@ impl BrowserState {
 
     pub(crate) fn refresh_sample_packs(&mut self, ctx: &Context, packs: BTreeSet<PathBuf>) {
         let refreshing = self.requests.iter().any(|r| matches!(r, Request::Refresh));
+        if !packs.is_empty() {
+            self.devices.packs.rescan();
+        }
         let mut roots = BTreeSet::new();
         for pack in packs {
             let Some(root) = pack.parent().and_then(Path::parent) else {

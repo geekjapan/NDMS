@@ -210,18 +210,17 @@ impl Scan {
         let mut wav_budget = MAX_WAV;
         let mut generated = Vec::new();
         let mut total_bytes = 0_u64;
-        for Pack {
-            id,
-            folder,
-            prefix,
-            version,
-            root: pack,
-        } in installed(samples, &mut budget)?
-        {
+        for pack in installed(samples, &mut budget)? {
+            let Pack {
+                id,
+                folder,
+                version,
+                ..
+            } = &pack;
             if cancelled() {
                 return Err(invalid());
             }
-            let existing = match preset_root.child(&folder) {
+            let existing = match preset_root.child(folder) {
                 Ok(dir) => dir
                     .entries(&mut budget)?
                     .into_iter()
@@ -232,34 +231,20 @@ impl Scan {
             };
             if let Some(version) = version.as_deref()
                 && preset_root
-                    .child(&folder)
+                    .child(folder)
                     .ok()
                     .and_then(|dir| dir.marker(".nota-mosaic", 512).ok())
                     .is_some_and(|stamp| stamp.trim() == format!("v1 {id} {version}"))
             {
                 continue;
             }
-            let paths = pack.files(&cancelled, &mut budget)?;
-            let mut instruments = sfz_presets(
-                &pack,
-                &paths,
-                &id,
-                &folder,
-                &prefix,
+            let instruments = pack.instruments(
+                &mut budget,
                 &mut text_budget,
+                &mut sample_budget,
+                &mut wav_budget,
                 &cancelled,
             )?;
-            if instruments.is_empty() {
-                let sources = pitch_inputs(
-                    &pack,
-                    &paths,
-                    &mut sample_budget,
-                    &mut wav_budget,
-                    &cancelled,
-                )?;
-                instruments =
-                    mosaic_pack_folders(&folder, &id, &prefix, &sources).map_err(|_| invalid())?;
-            }
             let mut names = existing;
             for preset in instruments {
                 let name = format!("{}{EXTENSION}", preset.display_name);
@@ -300,6 +285,78 @@ struct Pack {
     prefix: String,
     version: Option<String>,
     root: Directory,
+}
+
+impl Pack {
+    /// Its SFZ programs, or else what its file names map to.
+    fn instruments(
+        &self,
+        budget: &mut usize,
+        text_budget: &mut u64,
+        sample_budget: &mut usize,
+        wav_budget: &mut u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Vec<MosaicPresetDocument>> {
+        let Self {
+            id,
+            folder,
+            prefix,
+            root,
+            ..
+        } = self;
+        let paths = root.files(cancelled, budget)?;
+        let programs = sfz_presets(root, &paths, id, folder, prefix, text_budget, cancelled)?;
+        if !programs.is_empty() {
+            return Ok(programs);
+        }
+        let sources = pitch_inputs(root, &paths, sample_budget, wav_budget, cancelled)?;
+        mosaic_pack_folders(folder, id, prefix, &sources).map_err(|_| invalid())
+    }
+}
+
+/// The instruments of every installed pack. A pack that cannot be read is left out.
+pub(super) fn instruments(
+    samples: &Directory,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    let mut text_budget = MAX_CATALOG_BYTES;
+    let mut bytes = MAX_CATALOG_BYTES;
+    for pack in installed(samples, &mut { SCAN_BUDGET })? {
+        let instruments = pack.instruments(
+            &mut { SCAN_BUDGET },
+            &mut text_budget,
+            &mut { MAX_PITCH_FRAMES },
+            &mut { MAX_WAV },
+            &cancelled,
+        );
+        if cancelled() {
+            return Err(invalid());
+        }
+        let mut names = BTreeSet::new();
+        for mut preset in instruments.unwrap_or_default() {
+            // MosaicLibrary.cs:294 writes a mapped name in words. The MCP scan keeps the file's.
+            if preset.display_name != pack.folder {
+                preset.display_name = pretty(&preset.display_name);
+            }
+            if !names.insert(preset.display_name.to_lowercase()) {
+                continue;
+            }
+            let size = serde_json::to_vec(&preset).map_err(|_| invalid())?.len() as u64;
+            let Some(left) = bytes
+                .checked_sub(size)
+                .filter(|_| entries.len() < MAX_PRESETS)
+            else {
+                return Ok(entries);
+            };
+            bytes = left;
+            entries.push(Entry {
+                row: preset.row(&pack.folder),
+                preset,
+            });
+        }
+    }
+    Ok(entries)
 }
 
 fn installed(samples: &Directory, budget: &mut usize) -> io::Result<Vec<Pack>> {

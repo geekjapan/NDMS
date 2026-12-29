@@ -14,6 +14,7 @@ use ndms_session::{
 };
 use serde_json::Value;
 
+use super::mosaic_packs::{MOSAIC, PackPreset};
 use crate::devices_editor::{TrackDrop, pristine_instrument, stage_values};
 
 const REQUEST: &str = "browser-device-drop";
@@ -34,7 +35,9 @@ pub(crate) enum Source {
         state: Arc<ndms_plugins::PluginState>,
     },
     Factory(&'static FactoryPreset),
-    Mosaic(&'static FactoryPreset, MosaicLoad),
+    Pack(Arc<PackPreset>),
+    /// A factory or pack preset of Mosaic whose samples are being prepared.
+    Mosaic(Box<Source>, MosaicLoad),
     User(PresetPatch, String),
     SavedInstrument(crate::custom_devices::library::Drag),
 }
@@ -61,9 +64,10 @@ impl Source {
             Self::Builtin(stage, _)
             | Self::Plugin(stage, _, _)
             | Self::PluginPreset { stage, .. } => *stage,
-            Self::Factory(preset) | Self::Mosaic(preset, _) => preset.kind,
+            Self::Factory(preset) => preset.kind,
+            Self::Mosaic(preset, _) => preset.stage(),
             Self::User(patch, _) => patch.kind,
-            Self::SavedInstrument(_) | Self::Rhythm(_) => DeviceKind::Instrument,
+            Self::SavedInstrument(_) | Self::Rhythm(_) | Self::Pack(_) => DeviceKind::Instrument,
         }
     }
 
@@ -79,14 +83,19 @@ impl Source {
         match self {
             Self::Builtin(_, kind) => Some(*kind),
             Self::Rhythm(_) => Some(12),
-            Self::Factory(preset) | Self::Mosaic(preset, _) => Some(preset.builtin_kind),
+            Self::Factory(preset) => Some(preset.builtin_kind),
+            Self::Pack(_) => Some(MOSAIC),
+            Self::Mosaic(preset, _) => preset.builtin(),
             Self::User(patch, _) => Some(patch.builtin_kind),
             Self::Plugin(..) | Self::PluginPreset { .. } | Self::SavedInstrument(_) => None,
         }
     }
 
     fn is_preset(&self) -> bool {
-        matches!(self, Self::Factory(_) | Self::Mosaic(..) | Self::User(..))
+        matches!(
+            self,
+            Self::Factory(_) | Self::Pack(_) | Self::Mosaic(..) | Self::User(..)
+        )
     }
 
     fn mosaic(&self) -> Result<Option<PreparedFactoryMosaicPreset>, String> {
@@ -102,7 +111,9 @@ impl Source {
 
     fn patch(&self) -> Result<Option<TaggedPatch>, String> {
         let preset = match self {
-            Self::Factory(preset) | Self::Mosaic(preset, _) => (
+            Self::Mosaic(preset, _) => return preset.patch(),
+            Self::Pack(preset) => (preset.patch.clone(), (String::new(), preset.name.clone())),
+            Self::Factory(preset) => (
                 preset
                     .placement_patch()
                     .ok_or("Factory preset is unavailable.")?,
@@ -328,26 +339,34 @@ impl Request {
             }
             self.source = Source::Rhythm(kit);
         }
-        if let Source::Factory(row) = self.source
-            && row.kind == DeviceKind::Instrument
-            && row.builtin_kind == 17
-        {
+        let sound = match &self.source {
+            Source::Pack(_) => true,
+            Source::Factory(row) => {
+                row.kind == DeviceKind::Instrument && row.builtin_kind == MOSAIC
+            }
+            _ => false,
+        };
+        if sound {
+            let source = self.source.clone();
             let load = MosaicLoad::default();
             let worker = Arc::downgrade(&load);
             let repaint = ctx.clone();
             let task = std::thread::Builder::new()
                 .name("browser-mosaic".into())
                 .spawn(move || {
-                    let prepared = ndms_session::factory_mosaic_presets()
-                        .iter()
-                        .find(|preset| preset.name == row.name())
-                        .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
-                        .and_then(|preset| {
-                            PreparedFactoryMosaicPreset::prepare(preset, || {
-                                worker.strong_count() == 0
-                            })
-                            .map_err(|error| error.to_string())
-                        });
+                    let cancelled = || worker.strong_count() == 0;
+                    let prepared = match &source {
+                        Source::Pack(preset) => preset.prepare(&cancelled),
+                        Source::Factory(row) => ndms_session::factory_mosaic_presets()
+                            .iter()
+                            .find(|preset| preset.name == row.name())
+                            .ok_or_else(|| "This Mosaic sound is unavailable.".to_owned())
+                            .and_then(|preset| {
+                                PreparedFactoryMosaicPreset::prepare(preset, cancelled)
+                                    .map_err(|error| error.to_string())
+                            }),
+                        _ => unreachable!("only a Mosaic sound is prepared"),
+                    };
                     if let Some(load) = worker.upgrade() {
                         let _ = load.set(prepared);
                         repaint.request_repaint();
@@ -356,7 +375,7 @@ impl Request {
             if let Err(error) = task {
                 let _ = load.set(Err(error.to_string()));
             }
-            self.source = Source::Mosaic(row, load);
+            self.source = Source::Mosaic(Box::new(self.source), load);
         }
         ctx.data_mut(|data| data.insert_temp(REQUEST.into(), Some(self)));
         ctx.request_repaint();
