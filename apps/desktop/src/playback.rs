@@ -367,6 +367,13 @@ impl From<OutputSettings> for OutputRoute {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeConnection {
+    Select,
+    Resume,
+    ChangeBuffer,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 enum OutputMode {
     #[default]
@@ -1816,6 +1823,7 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
     ) -> Result<(), String> {
+        let resume = self.playing.then_some(self.beat);
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -1825,16 +1833,23 @@ impl Playback {
             self.asio_recovery = None;
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
-                self.release_output();
+                self.release_output_to_reopen();
             }
             if route.mode.is_exclusive() {
-                return self.connect_wasapi_exclusive(ctx, session, route);
+                return self
+                    .connect_wasapi_exclusive(ctx, session, route, resume)
+                    .inspect_err(|_| self.retire_unconnected_loads());
             }
         }
         self.selecting_mapped_output = true;
-        let result = self.connect_at(ctx, session, route, None, false);
+        let result = self.connect_at(ctx, session, route, resume, NativeConnection::Select);
         if result.is_err() {
             self.selecting_mapped_output = false;
+            self.retire_unconnected_loads();
+        } else if let Some(beat) = resume.filter(|_| !self.preparing)
+            && let Ok(tempo) = session.playback_tempo()
+        {
+            self.start_playing(&tempo, beat);
         }
         result
     }
@@ -1845,7 +1860,7 @@ impl Playback {
         session: &ProjectSession,
         mut route: OutputRoute,
         start_at: Option<f64>,
-        change_buffer: bool,
+        reason: NativeConnection,
     ) -> Result<(), String> {
         let pairs_device = self.restore_output_pairs(&mut route);
         let settings = &route.settings;
@@ -1854,18 +1869,18 @@ impl Playback {
         }
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        let negotiation = if change_buffer {
-            Output::negotiate_buffer_change(settings)
-        } else if start_at.is_none() && settings.sample_rate.is_some() {
-            // An explicit Apply must not replace a working route with a fallback clock.
-            Output::negotiate(settings)
-        } else {
-            Output::negotiate_playback(settings)
+        let negotiation = match reason {
+            NativeConnection::ChangeBuffer => Output::negotiate_buffer_change(settings),
+            // An explicit rate must not replace a working route with a fallback clock.
+            NativeConnection::Select if settings.sample_rate.is_some() => {
+                Output::negotiate(settings)
+            }
+            _ => Output::negotiate_playback(settings),
         };
         if let Ok(next) = &negotiation {
             Self::verify_pairs_device(pairs_device.as_deref(), next)?;
         }
-        if change_buffer
+        if reason == NativeConnection::ChangeBuffer
             && let (Some(output), Ok(next)) = (&self.output, &negotiation)
             && output.config().device_id != next.config().device_id
         {
@@ -2269,7 +2284,13 @@ impl Playback {
             return self.prepare_open(ctx, session, plan, native, route, Some(self.beat));
         }
         if needs_reconnect || self.external_midi.graph_dirty {
-            self.connect_at(ctx, session, self.route.clone(), Some(self.beat), false)?;
+            self.connect_at(
+                ctx,
+                session,
+                self.route.clone(),
+                Some(self.beat),
+                NativeConnection::Resume,
+            )?;
             if self.preparing {
                 return Ok(());
             }
@@ -2318,6 +2339,14 @@ impl Playback {
         self.arrangement_play_anchor = self.beat;
         self.playing = false;
         self.peak = [0.0; 2];
+        // The old stream still plays while its replacement is prepared.
+        if let Some(GraphRequest {
+            destination: GraphDestination::Open { start_at, .. },
+            ..
+        }) = &mut self.pending
+        {
+            *start_at = None;
+        }
     }
 
     pub(crate) fn browser_preview_output_available(&self) -> bool {
@@ -2416,6 +2445,24 @@ impl Playback {
             self.asio_recovery = None;
         }
         self.release_output();
+    }
+
+    /// Close a device that cannot stay open beside its replacement. Healthy plug-ins keep
+    /// running until the next graph takes over their live settings.
+    #[cfg(any(
+        all(test, target_os = "linux"),
+        all(windows, target_pointer_width = "64")
+    ))]
+    fn release_output_to_reopen(&mut self) {
+        let healthy = self
+            .output
+            .as_ref()
+            .is_none_or(|output| output.snapshot().hosted_unavailable == 0);
+        let workers = std::mem::take(&mut self.hosted_workers);
+        self.release_output();
+        if healthy {
+            self.hosted_workers = workers;
+        }
     }
 
     fn release_output(&mut self) {
@@ -2736,6 +2783,7 @@ impl Playback {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if self.output.is_none() {
+            self.hosted_workers.clear();
             self.hosted_loads.disconnect();
         }
     }
@@ -3114,7 +3162,7 @@ impl Playback {
                         #[cfg(all(windows, target_pointer_width = "64"))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
                             if let Err(error) =
-                                self.open_wasapi_shared_fallback(ctx, session, fallback)
+                                self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
                             {
                                 self.setup_failed(error);
                             }

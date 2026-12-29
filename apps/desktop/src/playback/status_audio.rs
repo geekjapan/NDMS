@@ -142,7 +142,7 @@ impl Playback {
         let mut route = self.route.clone();
         route.settings.buffer_frames = frames;
         let resume = self.playing.then_some(self.beat);
-        self.connect_at(ctx, session, route, resume, true)?;
+        self.connect_at(ctx, session, route, resume, NativeConnection::ChangeBuffer)?;
         if let Some(beat) = resume.filter(|_| !self.preparing) {
             self.start_playing(tempo, beat);
         }
