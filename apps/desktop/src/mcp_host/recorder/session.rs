@@ -7,6 +7,7 @@ use crate::{Action, Desktop};
 use ndms_project::ProjectDocument;
 use ndms_session::TrackId;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn fixture(ctx: &Context, root: &Path) -> Desktop {
@@ -220,7 +221,6 @@ fn review(app: &mut Desktop, ctx: &Context, tool: &str, args: Value, approve: bo
 
 #[test]
 fn f2228_session_controls_during_an_approved_fixed_take_preserve_the_recording_and_landing() {
-    use ndms_midi::MidiEventKind;
     let directory = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     let mut app = fixture(&ctx, directory.path());
@@ -254,19 +254,7 @@ fn f2228_session_controls_during_an_approved_fixed_take_preserve_the_recording_a
     until(&mut app, &ctx, |app| {
         app.recording.slot_indicator() == Some((armed, 0, false))
     });
-    let now = ndms_io::midi_host_time();
-    app.recording.record_gamepad_notes(
-        now,
-        vec![(
-            now,
-            MidiEventKind::NoteOn {
-                pitch: 66,
-                velocity: 0.6,
-                note_id: 1,
-            },
-        )],
-        false,
-    );
+    send_note(&mut app, true);
     let view = result(&call(&mut app, &ctx, "get_session", json!({})));
     assert_eq!(view["filledSlots"][0]["state"], "recording");
     assert_eq!(
@@ -287,19 +275,7 @@ fn f2228_session_controls_during_an_approved_fixed_take_preserve_the_recording_a
     until(&mut app, &ctx, |app| active(app, other, 0));
     result(&call(&mut app, &ctx, "stop_slot", json!({"trackId":other})));
     until(&mut app, &ctx, |app| !active(app, other, 0));
-    let now = ndms_io::midi_host_time();
-    app.recording.record_gamepad_notes(
-        now,
-        vec![(
-            now,
-            MidiEventKind::NoteOff {
-                pitch: 66,
-                velocity: 0,
-                note_id: 1,
-            },
-        )],
-        false,
-    );
+    send_note(&mut app, false);
     assert_eq!(
         call(&mut app, &ctx, "launch_scene", json!({"scene":2}))["result"]["isError"],
         true
@@ -337,4 +313,143 @@ fn f2228_session_controls_during_an_approved_fixed_take_preserve_the_recording_a
     assert_eq!(session.document().manifest(), &before);
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
+}
+
+fn send_note(app: &mut Desktop, on: bool) {
+    use ndms_midi::MidiEventKind;
+    let event = if on {
+        MidiEventKind::NoteOn {
+            pitch: 66,
+            velocity: 0.6,
+            note_id: 1,
+        }
+    } else {
+        MidiEventKind::NoteOff {
+            pitch: 66,
+            velocity: 0,
+            note_id: 1,
+        }
+    };
+    let now = ndms_io::midi_host_time();
+    app.recording
+        .record_gamepad_notes(now, vec![(now, event)], false);
+}
+
+#[test]
+fn f2228_studio_and_approved_playback_stops_finish_the_take_without_firing_its_rule() {
+    for tool in [
+        "stop_slot",
+        "stop_all_session",
+        "back_to_arrangement",
+        "studio",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = fixture(&ctx, directory.path());
+        app.mcp.host.allow_recorder = true;
+        app.mcp.host.launch = true;
+        connect(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let armed = session.track_id(0).unwrap();
+        let other = session.track_id(1).unwrap();
+        let before = session.document().manifest().clone();
+        result(&call(
+            &mut app,
+            &ctx,
+            "launch_slot",
+            json!({"trackId":other,"scene":0}),
+        ));
+        until(&mut app, &ctx, |app| active(app, other, 0));
+        result(&review(
+            &mut app,
+            &ctx,
+            "record_session_slot",
+            json!({"trackId":armed,"scene":0}),
+            true,
+        ));
+        until(&mut app, &ctx, |app| {
+            app.recording.slot_indicator() == Some((armed, 0, false))
+        });
+        send_note(&mut app, true);
+        let params = if tool == "stop_slot" {
+            json!({"trackId":armed})
+        } else {
+            json!({})
+        };
+        if tool != "studio" {
+            http_tests::assert_declined(&review(&mut app, &ctx, tool, params.clone(), false));
+            assert!(app.recording.capturing() && active(&app, other, 0));
+        } else {
+            result(&call(&mut app, &ctx, "get_session", json!({})));
+        }
+        send_note(&mut app, false);
+        if tool == "studio" {
+            app.dispatch(Action::Studio(StudioPlayback::StopAll), &ctx);
+        } else {
+            result(&review(&mut app, &ctx, tool, params, true));
+        }
+        until(&mut app, &ctx, |app| {
+            !app.recording.holds_transport()
+                && (tool != "stop_slot" || active(app, other, 0))
+                && app
+                    .playback
+                    .studio_ready(&app.workspace.as_ref().unwrap().session)
+        });
+        assert!(!active(&app, other, 1), "{tool}");
+        assert_eq!(active(&app, other, 0), tool == "stop_slot", "{tool}");
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["sessionSlots"][0]["notes"][0]["pitch"],
+            66,
+            "{tool}"
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn f2228_replacing_an_authorization_on_the_same_track_invalidates_a_pending_stop() {
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = fixture(&ctx, directory.path());
+    app.mcp.host.allow_recorder = true;
+    app.mcp.host.launch = true;
+    connect(&mut app, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let armed = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    let old = app.recording.test_pending_slot(stamp, armed, 0);
+    assert_eq!(
+        call(&mut app, &ctx, "launch_scene", json!({"scene":0}))["result"]["isError"],
+        true
+    );
+    assert!(!app.playback.playing);
+    let mut new = None;
+    let reply = http_tests::call(
+        &mut app,
+        &ctx,
+        "stop_session_record_slot",
+        json!({"trackId":armed}),
+        |app| {
+            if app.mcp.host.recorder.0.is_some() {
+                assert!(new.is_none());
+                new = Some(app.recording.test_pending_slot(stamp, armed, 0));
+                let _ = ctx.run(Default::default(), |ctx| app.mcp_reviews(ctx));
+            }
+        },
+    );
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(old.send(Ok(())).is_err());
+    assert!(app.recording.capturing());
+    result(&review(
+        &mut app,
+        &ctx,
+        "stop_session_record_slot",
+        json!({"trackId":armed}),
+        true,
+    ));
+    assert!(new.unwrap().send(Ok(())).is_err());
+    assert!(!app.recording.capturing());
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }

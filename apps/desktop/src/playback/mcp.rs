@@ -136,15 +136,19 @@ impl Playback {
         })
     }
 
-    pub(crate) fn submit_session(&mut self, session: &ProjectSession, request: HostRequest) {
+    pub(crate) fn submit_session(
+        &mut self,
+        session: &ProjectSession,
+        request: HostRequest,
+    ) -> bool {
         let current = session.stamp();
         if request.expected_stamp() != current || request.is_cancelled() {
             request.finish(Err(HostRequestError::Disconnected), current);
-            return;
+            return false;
         }
         let HostAction::Session(action) = *request.action() else {
             request.finish(Err(HostRequestError::Denied), current);
-            return;
+            return false;
         };
         let result = self
             .output
@@ -157,8 +161,12 @@ impl Playback {
                 self.transport_changed();
                 self.studio_requests
                     .insert(id, Some(super::StudioRequest::Mcp(Box::new(request))));
+                true
             }
-            Err(error) => request.finish(Err(error), current),
+            Err(error) => {
+                request.finish(Err(error), current);
+                false
+            }
         }
     }
 

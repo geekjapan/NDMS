@@ -619,12 +619,12 @@ static TOOLS: &[Tool] = &[
         "stop_all_session",
         ["session"],
         HostChange,
-        "Stop Session playback without returning the tracks to Arrangement."
+        "Stop Session playback. Ending slot takes requires owner approval and skips their landing rules."
     ),
-    tool!("stop_slot", ["session"], HostChange, "Stop the track's active Session slot.", "trackId":"integer"),
-    tool!("cancel_scene_launch", ["session"], HostChange, "Cancel the specified queued scene before launch and return whether it was cancelled.", "scene":"integer"),
+    tool!("stop_slot", ["session"], HostChange, "Stop the track's active Session slot. Ending a take requires owner approval and skips its landing rule.", "trackId":"integer"),
+    tool!("cancel_scene_launch", ["session"], HostChange, "Cancel the queued scene and direct slot launches in this row. Return whether any launch was cancelled.", "scene":"integer"),
     tool!("cancel_slot_launch", ["session"], HostChange, "Cancel queued launches in the specified scene on this track and its group descendants. Return whether any launch was cancelled.", "trackId":"integer","scene":"integer"),
-    tool!("back_to_arrangement", ["session"], HostChange, "Return Session playback to Arrangement through the owner. A per-track return requires owner support.", "trackId":"integer?"),
+    tool!("back_to_arrangement", ["session"], HostChange, "Return Session playback to Arrangement. Returning all tracks ends slot takes with owner approval and skips their landing rules.", "trackId":"integer?"),
     tool!("get_session_notes", ["session"], Read, "Read the notes in a Session MIDI slot.", "trackId":"integer","scene":"integer"),
     tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"group_track_ids"),
     tool!("ungroup", ["arrangement"], Change, "Dissolve a group and reparent its children to the group's parent.", "groupId":"integer"),

@@ -567,6 +567,11 @@ impl Desktop {
             HostAction::Session(action) => {
                 if recorder::allows_playback(&self.recording, &workspace.session, *action) {
                     self.playback.submit_session(&workspace.session, request);
+                } else if self.mcp.host.allow_recorder
+                    && self.recording.slot_indicator().is_some()
+                    && recorder::recording_stop(*action).is_some()
+                {
+                    self.submit_recording_review(request, stamp);
                 } else {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
                 }
@@ -575,12 +580,7 @@ impl Desktop {
                 .playback
                 .submit_device_action(&workspace.session, request),
             HostAction::DeviceAction(_) => request.finish(Err(HostRequestError::Denied), stamp),
-            HostAction::Recorder(_) => {
-                self.mcp
-                    .host
-                    .recorder
-                    .submit(request, stamp, self.recording.active_take_journal())
-            }
+            HostAction::Recorder(_) => self.submit_recording_review(request, stamp),
             HostAction::Appearance(_) | HostAction::Theme(_) => {
                 let scene = self.mcp.host.appearance.preview_scene(self, ctx, &request);
                 self.mcp.host.appearance.submit(request, stamp, scene)
@@ -653,6 +653,7 @@ impl Desktop {
         if self.pending_project_save.is_some() || self.review_mcp_history(ctx) {
             return;
         }
+        let take = self.mcp.host.recorder.current_take(self);
         let Some(workspace) = self
             .workspace
             .as_mut()
@@ -691,14 +692,18 @@ impl Desktop {
                 return;
             }
         }
-        let (shown, approved) = self.mcp.host.recorder.show(
-            ctx,
-            &workspace.session,
-            self.recording.active_take_journal(),
-        );
+        let (shown, approved) = self.mcp.host.recorder.show(ctx, &workspace.session, take);
         if shown {
             if let Some(request) = approved {
-                if matches!(
+                if let HostAction::Session(action) = *request.action() {
+                    let track = match action {
+                        ndms_mcp::SessionAction::StopSlot { track } => Some(track),
+                        _ => None,
+                    };
+                    if self.playback.submit_session(&workspace.session, request) {
+                        self.stop_slot_capture(track);
+                    }
+                } else if matches!(
                     request.action(),
                     HostAction::Recorder(ndms_mcp::RecorderAction::CaptureScene { .. })
                 ) {

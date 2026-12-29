@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction, SessionAction};
 use ndms_session::{ProjectSession, Stamp};
+
+use crate::{Desktop, record::ScriptRecorderSnapshot};
 
 pub(super) fn allows_playback(
     recording: &crate::record::RecordingState,
@@ -41,29 +43,62 @@ pub(super) fn allows_playback(
     }
 }
 
+// The Studio stop commands finish any affected slot takes and suppress their landing rules.
+// Require the recording grant and a separate owner confirmation before doing that over MCP.
+pub(super) fn recording_stop(action: SessionAction) -> Option<RecorderAction> {
+    match action {
+        SessionAction::StopSlot { track } => Some(RecorderAction::StopSlot { track }),
+        SessionAction::StopAll | SessionAction::BackToArrangement { track: None } => {
+            Some(RecorderAction::Stop)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Review(Option<Pending>);
 
 struct Pending {
     request: HostRequest,
-    take: Option<PathBuf>,
+    take: Option<TakeGuard>,
+}
+
+#[derive(PartialEq)]
+pub(super) enum TakeGuard {
+    Retry(Option<PathBuf>),
+    Stop(Box<ScriptRecorderSnapshot>),
+}
+
+impl TakeGuard {
+    fn for_request(app: &Desktop, request: &HostRequest) -> Option<Self> {
+        match request.action() {
+            HostAction::Recorder(RecorderAction::RetryTake) => Some(Self::Retry(
+                app.recording.active_take_journal().map(PathBuf::from),
+            )),
+            HostAction::Session(_)
+            | HostAction::Recorder(RecorderAction::Stop | RecorderAction::StopSlot { .. }) => {
+                // Include pending authorization attempts and all joined takes, even on a reused track.
+                Some(Self::Stop(Box::new(app.script_recorder_snapshot())))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn submit_recording_review(&mut self, request: HostRequest, stamp: Stamp) {
+        if self.mcp.host.recorder.0.is_some() {
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+        } else {
+            let take = TakeGuard::for_request(self, &request);
+            self.mcp.host.recorder.0 = Some(Pending { request, take });
+        }
+    }
 }
 
 impl Review {
-    pub(super) fn submit(&mut self, request: HostRequest, stamp: Stamp, take: Option<&Path>) {
-        if self.0.is_some() {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-        } else {
-            let take = if matches!(
-                request.action(),
-                HostAction::Recorder(RecorderAction::RetryTake)
-            ) {
-                take.map(Path::to_owned)
-            } else {
-                None
-            };
-            self.0 = Some(Pending { request, take });
-        }
+    pub(super) fn current_take(&self, app: &Desktop) -> Option<TakeGuard> {
+        TakeGuard::for_request(app, &self.0.as_ref()?.request)
     }
 
     pub(super) fn revoke(&mut self, stamp: Stamp) {
@@ -76,7 +111,7 @@ impl Review {
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        take: Option<&Path>,
+        take: Option<TakeGuard>,
     ) -> (bool, Option<HostRequest>) {
         let stamp = session.stamp();
         let Some(Pending {
@@ -90,11 +125,16 @@ impl Review {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return (false, None);
         }
-        let HostAction::Recorder(action) = request.action() else {
+        let action = match *request.action() {
+            HostAction::Recorder(action) => Some(action),
+            HostAction::Session(action) => recording_stop(action),
+            _ => None,
+        };
+        let Some(action) = action.as_ref() else {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         };
-        if matches!(action, RecorderAction::RetryTake) && take != expected_take.as_deref() {
+        if take != expected_take {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return (false, None);
         }
@@ -145,6 +185,12 @@ impl Review {
             let capture = matches!(action, RecorderAction::CaptureScene { .. });
             ui.heading(if capture { "Review local MCP scene capture" } else { "Review local MCP recording request" });
             ui.label(prompt);
+            if let HostAction::Session(action) = request.action() {
+                ui.small(match action {
+                    SessionAction::BackToArrangement { .. } => "Return to Arrangement without launching the recorded slots or their landing scenes.",
+                    _ => "Stop Session playback on the affected tracks without launching the recorded slots or their landing scenes.",
+                });
+            }
             if starting {
                 ui.small("Recording uses the track’s configured input and the Recorder’s device selection. The client receives only an operation result.");
             }
