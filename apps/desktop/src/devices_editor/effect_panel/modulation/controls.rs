@@ -7,6 +7,7 @@ use super::super::{
     physical::Dial,
 };
 use super::{Panel, Ui, scope, selector};
+use crate::settings::loc;
 
 pub(in crate::devices_editor::effect_panel) struct Lfo<const N: usize> {
     pub sync: usize,
@@ -86,7 +87,7 @@ impl<const N: usize> Lfo<N> {
         controls: &Controls,
         mut dials: Vec<Dial>,
     ) {
-        ui.strong("LFO");
+        ui.strong(loc("LFO"));
         controls.segments(ui, panel, self.sync, "Rate mode", &["Hz", "Sync"]);
         if panel.value(self.sync) >= 0.5 {
             ui.label(format!("Rate · {:.2} BPM", self.bpm(panel)));

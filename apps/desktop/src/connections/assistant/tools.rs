@@ -129,9 +129,9 @@ impl Published {
         let mut shown = false;
         for tool in self.tools.iter().filter(|tool| tool.allowed(mode)) {
             if !shown {
-                ui.label(theme::secondary(
+                ui.label(theme::secondary(crate::settings::loc(
                     "Choose published tools to share in this chat. Each call needs your approval.",
-                ));
+                )));
                 shown = true;
             }
             let mut selected = sharing.selected.contains_key(&tool.name);
@@ -284,7 +284,9 @@ impl Offer {
     }
 
     pub fn definitions(&self, ui: &mut Ui) {
-        ui.label("Tool definitions shared with this request");
+        ui.label(crate::settings::loc(
+            "Tool definitions shared with this request",
+        ));
         for tool in &self.tools {
             ui.monospace(tool.function().to_string());
         }
@@ -618,13 +620,16 @@ impl AssistantPanel {
         call.run.progress(ui);
         if call.running().is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
-            if ui.add(theme::quiet_button("Stop tool")).clicked() {
+            if ui
+                .add(theme::quiet_button(crate::settings::loc("Stop tool")))
+                .clicked()
+            {
                 self.stop_tool("Stopped");
                 return None;
             }
             return Some(AssistantAction::PollTool);
         }
-        ui.label(theme::strong("Review tool call", 14.));
+        ui.label(theme::strong(crate::settings::loc("Review tool call"), 14.));
         ui.label(&call.turn.question);
         ui.monospace(&call.tool.name);
         ui.label(&call.tool.description);
@@ -671,7 +676,10 @@ impl AssistantPanel {
                 approved,
             };
             ui.ctx().request_repaint();
-        } else if ui.add(theme::quiet_button("Decline tool")).clicked() {
+        } else if ui
+            .add(theme::quiet_button(crate::settings::loc("Decline tool")))
+            .clicked()
+        {
             self.stop_tool("Declined");
         }
         None

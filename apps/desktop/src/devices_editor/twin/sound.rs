@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // Control groupings and selector positions from TwinInstrumentCard at ea4778c2.
 use super::{Controls, Tab};
+use crate::settings::loc;
 use eframe::egui::Ui;
 
 const DIVISIONS: &[&str] = &[
@@ -96,7 +97,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, tab: Tab, part: &st
                         controls.number(ui, &id("mmmode"), "Mode");
                         ui.weak("LP · BP · HP · Notch");
                     } else {
-                        ui.label("Slope");
+                        ui.label(loc("Slope"));
                         controls.choice(ui, &id("ldslope"), &["12 dB", "24 dB"]);
                     }
                 });

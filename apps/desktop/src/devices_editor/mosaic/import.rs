@@ -2,6 +2,7 @@
 // Progress and cancellation follow Nota's MosaicInstrumentCard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -370,7 +371,7 @@ impl<T> Import<T> {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label("Choosing files…");
-                    ui.button("Cancel").clicked()
+                    ui.button(loc("Cancel")).clicked()
                 })
                 .inner
             }
@@ -389,7 +390,7 @@ impl<T> Import<T> {
                             job.bytes as f64 / 1048576.0
                         )
                     });
-                    ui.button("Cancel").clicked()
+                    ui.button(loc("Cancel")).clicked()
                 })
                 .inner
             }
@@ -412,14 +413,14 @@ impl<T> Import<T> {
                         apply(preset.clone());
                         true
                     } else {
-                        ui.button("Cancel").clicked()
+                        ui.button(loc("Cancel")).clicked()
                     }
                 })
                 .inner
             }
             Phase::Failed(error) => {
                 ui.colored_label(theme::color(theme::WARNING), error);
-                ui.button("Dismiss").clicked()
+                ui.button(loc("Dismiss")).clicked()
             }
         }
     }

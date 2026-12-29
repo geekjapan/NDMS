@@ -2,6 +2,7 @@
 // Adapted from Nota BeatRepeatViews and BeatRepeatDeviceBody at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, PERCENT, Scale};
@@ -29,7 +30,7 @@ fn repeat_button(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let on = panel.value(REPEAT) >= 0.5;
     let latch = panel.value(LATCH) >= 0.5;
     let response = ui
-        .add(egui::Button::selectable(held || on, "Repeat").sense(Sense::click_and_drag()))
+        .add(egui::Button::selectable(held || on, loc("Repeat")).sense(Sense::click_and_drag()))
         .on_hover_text(if latch {
             "Toggle repeat"
         } else {
@@ -87,7 +88,7 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             && ui
                 .add_enabled(
                     panel.observer.is_some() && panel.card.value["bypassed"] != true,
-                    egui::Button::new("Trigger"),
+                    egui::Button::new(loc("Trigger")),
                 )
                 .on_hover_text("Trigger one repeat burst")
                 .clicked()
@@ -214,10 +215,10 @@ fn grid_index(panel: &Panel<'_>) -> usize {
 
 fn capture(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, grid: f32, passes: usize) {
     let selected = grid_index(panel);
-    ui.label("Interval");
+    ui.label(loc("Interval"));
     controls.segments(ui, panel, 0, "Interval", &INTERVALS);
     ui.horizontal_wrapped(|ui| {
-        ui.label("Grid");
+        ui.label(loc("Grid"));
         let response = egui::ComboBox::from_id_salt("grid-length")
             .selected_text(GRIDS[selected])
             .width(72.)

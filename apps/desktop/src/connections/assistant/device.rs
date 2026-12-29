@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_mcp::builtin_device_name;
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
@@ -83,7 +84,7 @@ pub(super) fn choose(
     egui::ComboBox::from_id_salt("assistant-device")
         .selected_text(&label)
         .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, "None");
+            ui.selectable_value(selected, None, loc("None"));
             for (device, name) in choices {
                 ui.selectable_value(selected, Some(device), name);
             }
@@ -91,7 +92,7 @@ pub(super) fn choose(
         .response
         .widget_info(|| egui::WidgetInfo {
             current_text_value: Some(label.clone()),
-            ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Target device")
+            ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, loc("Target device"))
         });
 }
 

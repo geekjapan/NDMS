@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller mapping behavior adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui;
@@ -579,14 +580,14 @@ impl Editor {
                 self.conflict = None;
                 self.error = None;
             }
-            if ui.button("Clear assignment").clicked() {
+            if ui.button(loc("Clear assignment")).clicked() {
                 self.assigned[self.selected] = None;
                 self.capture = None;
                 self.conflict = None;
                 self.error = None;
             }
             if let Some(original) = self.rows[self.selected].0 {
-                if ui.button("Restore assignment").clicked() {
+                if ui.button(loc("Restore assignment")).clicked() {
                     self.capture = None;
                     self.assign(original);
                 }
@@ -611,7 +612,7 @@ impl Editor {
         if self.capture.is_some() {
             match self.candidate() {
                 Candidate::Empty => {
-                    ui.label("Move a control or press a button on this MIDI input.");
+                    ui.label(loc("Move a control or press a button on this MIDI input."));
                 }
                 Candidate::Single(address, _) => {
                     ui.horizontal_wrapped(|ui| {
@@ -628,10 +629,14 @@ impl Editor {
                     });
                 }
                 Candidate::Multiple => {
-                    ui.label("Received multiple MIDI addresses. Cancel Learn and try again.");
+                    ui.label(loc(
+                        "Received multiple MIDI addresses. Cancel Learn and try again.",
+                    ));
                 }
                 Candidate::Interrupted => {
-                    ui.label("MIDI capture was interrupted. Select Learn assignment to retry.");
+                    ui.label(loc(
+                        "MIDI capture was interrupted. Select Learn assignment to retry.",
+                    ));
                 }
             }
         }
@@ -642,17 +647,17 @@ impl Editor {
                 self.rows[other].1.role.label()
             ));
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Move here").clicked() {
+                if ui.button(loc("Move here")).clicked() {
                     self.resolve_conflict(false);
                 }
                 if self.conflict.is_some()
                     && self.assigned[self.selected]
                         .is_some_and(|address| can_assign(address, self.rows[other].1))
-                    && ui.button("Swap assignments").clicked()
+                    && ui.button(loc("Swap assignments")).clicked()
                 {
                     self.resolve_conflict(true);
                 }
-                if ui.button("Keep original assignment").clicked() {
+                if ui.button(loc("Keep original assignment")).clicked() {
                     self.conflict = None;
                 }
             });
@@ -666,7 +671,7 @@ impl Editor {
                 if ui
                     .add_enabled(
                         self.conflict.is_none() && !self.learning(),
-                        egui::Button::new("Save assignments"),
+                        egui::Button::new(loc("Save assignments")),
                     )
                     .clicked()
                 {

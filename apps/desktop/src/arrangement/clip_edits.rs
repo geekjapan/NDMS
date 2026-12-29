@@ -2,6 +2,7 @@
 // Adapted from Nota ArrangementView, ArrangementView.Link, KeyMoves and EngineSessionScenes at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
@@ -473,7 +474,9 @@ impl Arrangement {
                     },
                 );
             });
-            submenu.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Copy to scene"));
+            submenu.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, true, loc("Copy to scene"))
+            });
         }
         if let Some(edit) = requested {
             self.apply_clip_edit(session, song, edit, commands);

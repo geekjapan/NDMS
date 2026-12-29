@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // Expression pad and matrix interactions follow Nota at ea4778c2.
 
+use crate::settings::loc;
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
 use ndms_session::{
     Command, Stamp,
@@ -534,7 +535,7 @@ fn show_matrix(
         ComboBox::from_id_salt("hidden-routes")
             .width(ui.available_width().min(155.0))
             .truncate()
-            .selected_text("Routes off the grid")
+            .selected_text(loc("Routes off the grid"))
             .show_ui(ui, |ui| {
                 for route in hidden {
                     if !ui
@@ -563,7 +564,7 @@ fn show_matrix(
     egui::Grid::new("twin-matrix")
         .min_col_width(width)
         .show(ui, |ui| {
-            ui.label("Source");
+            ui.label(loc("Source"));
             for column in 0..destinations.len() {
                 axis_picker(
                     ui,
@@ -814,10 +815,10 @@ fn route_cell(
         let choice = popup.show(|ui| {
             ui.label(&title);
             ui.separator();
-            if ui.button("Type value…").clicked() {
+            if ui.button(loc("Type value…")).clicked() {
                 ui.close();
                 Some(CellEdit::TypeValue)
-            } else if ui.button("Clear").clicked() {
+            } else if ui.button(loc("Clear")).clicked() {
                 ui.close();
                 Some(CellEdit::Remove(route.slot))
             } else {

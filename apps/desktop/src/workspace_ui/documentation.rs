@@ -9,6 +9,7 @@ use ndms_session::DeviceKind;
 const MANUAL: &str = "https://nota-daw.github.io/nota-docs/";
 
 pub(crate) fn set_language(ctx: &Context, translation: &Translation) {
+    translation.run(ctx);
     ctx.data_mut(|data| {
         data.insert_temp(
             Id::new("manual-language-folder"),

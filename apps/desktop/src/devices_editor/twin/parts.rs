@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // TwinParts.LoadIntoPart and TwinInstrumentCard at ea4778c2.
+use crate::settings::loc;
 use eframe::egui::{ComboBox, Context, Id, Ui};
 use ndms_instruments::twin_authoring::{TwinPart as Part, part_parameter_range};
 use ndms_session::{
@@ -162,7 +163,7 @@ pub(super) fn voice(
             controls.number(ui, &format!("{prefix}.{id}"), label);
         }
         if layout >= 0.25 {
-            ui.label("Octave");
+            ui.label(loc("Octave"));
             controls.choice(
                 ui,
                 &format!("{prefix}.octave"),
@@ -170,7 +171,7 @@ pub(super) fn voice(
             );
             controls.number(ui, "share", "Share");
         }
-        ui.label("Bend");
+        ui.label(loc("Bend"));
         controls.choice(ui, "bendrange", &["±2", "±5", "±12", "±24"]);
     });
     if layout >= 0.75 {
@@ -207,7 +208,10 @@ fn split(ui: &mut Ui, controls: &mut Controls<'_>, scope: &[f32]) {
     let id = ui.id().with("learn");
     let stamp = controls.chain.session.stamp();
     let mut learning = Gesture::<Option<i32>>::take(ui, id, stamp);
-    if ui.selectable_label(learning.is_some(), "Learn").clicked() {
+    if ui
+        .selectable_label(learning.is_some(), loc("Learn"))
+        .clicked()
+    {
         learning = if learning.is_none() { Some(None) } else { None };
     }
     if let Some(v) = next {

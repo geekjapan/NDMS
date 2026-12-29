@@ -18,7 +18,7 @@ pub(super) fn reply(ui: &mut Ui, answer: &str) -> Option<String> {
     }
     if ui
         .add(theme::quiet_button("Copy reply"))
-        .on_hover_text("Copy the original Markdown")
+        .on_hover_text(crate::settings::loc("Copy the original Markdown"))
         .clicked()
     {
         ui.ctx().copy_text(answer.to_owned());

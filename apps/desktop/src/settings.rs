@@ -22,7 +22,7 @@ mod shortcuts;
 pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
-pub(crate) use translations::Translation;
+pub(crate) use translations::{Translation, loc};
 #[cfg(test)]
 mod user_theme_tests;
 use shortcuts::Slot;
@@ -775,7 +775,12 @@ pub enum Language {
 }
 
 impl Language {
+    /// The wording of a running language file, else of this built-in language.
     pub fn text(self, english: &str) -> &str {
+        translations::running_text(english).unwrap_or_else(|| self.builtin_text(english))
+    }
+
+    fn builtin_text(self, english: &str) -> &str {
         if self == Self::English {
             return english;
         }
@@ -802,6 +807,53 @@ impl Language {
             "Remove stop button" => "停止ボタンを外す",
             "Duplicate below" => "下に複製",
             "Delete clip" => "クリップを削除",
+            "Choose a folder for the stems" => "ステムの保存先フォルダーを選択",
+            "The open plug-in editor may have unsaved settings." => {
+                "開いているプラグインエディターに未保存の設定がある場合があります。"
+            }
+            "Choose again to use the inherited color" => "もう一度選ぶと継承した色に戻ります",
+            "Captured" => "キャプチャ",
+            "Track diagram" => "トラックの配線図",
+            "Dock Modular" => "Modular を戻す",
+            "Open Modular window" => "Modular を別ウィンドウで開く",
+            "Audio in" => "オーディオ入力",
+            "Find device or track" => "デバイス・トラックを検索",
+            "Selected paths" => "選択した経路",
+            "No matching nodes" => "一致するノードなし",
+            "Track summaries" => "トラックの要約",
+            "Inspect MIDI sources" => "MIDI 送信元を確認",
+            "Inspect CV routes" => "CV 配線を確認",
+            "Drag a compatible CV output here" => "対応する CV 出力をここにドラッグ",
+            "Remove CV" => "CV を削除",
+            "Go to source" => "送信元へ移動",
+            "CV source parameter" => "CV 送信元パラメーター",
+            "CV target parameter" => "CV 接続先パラメーター",
+            "Filter parameters" => "パラメーターを絞り込む",
+            "No matching parameters" => "対象のパラメーターがありません",
+            "Missing source. Review MIDI sources in the mixer." => {
+                "送信元がありません。ミキサーで MIDI 送信元を確認してください。"
+            }
+            "Drag another track’s MIDI output here." => {
+                "別のトラックの MIDI 出力をここへドラッグします。"
+            }
+            "Missing MIDI source" => "不明な MIDI 送信元",
+            "Open Scope window" => "スコープを別ウィンドウで開く",
+            "Bypass" => "バイパス",
+            "Order" => "順序",
+            "Move earlier" => "前に移動",
+            "Move later" => "後に移動",
+            "Activate plug-ins in the device chain." => {
+                "プラグインの有効化はデバイスチェーンで行います。"
+            }
+            "Actions" => "操作",
+            "Preparing workspace…" => "作業画面を準備中…",
+            "Device editor is open in a separate window." => {
+                "デバイスエディターを別ウィンドウで表示中です。"
+            }
+            "Finish the active operation to edit devices." => {
+                "デバイスを編集するには、進行中の操作を完了してください。"
+            }
+            "Dock device editor" => "デバイスエディターをドックに戻す",
             "MIDI clip" => "MIDI クリップ",
             "Audio clip" => "オーディオクリップ",
             "{count} clips" => "{count} 個のクリップ",

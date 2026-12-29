@@ -209,9 +209,9 @@ impl LocalPanel {
                     });
                     if self.enabled {
                         if recording {
-                            ui.label(theme::secondary(
+                            ui.label(theme::secondary(crate::settings::loc(
                                 "Recording is active. Use manual search in Ask.",
-                            ));
+                            )));
                         } else {
                             self.request_ui(ui, mode, context, access);
                         }
@@ -220,7 +220,9 @@ impl LocalPanel {
                 if mode == Mode::Ask
                     && !self.question.trim().is_empty()
                     && ui
-                        .add(theme::quiet_button("Search manual with this request"))
+                        .add(theme::quiet_button(crate::settings::loc(
+                            "Search manual with this request",
+                        )))
                         .clicked()
                 {
                     self.manual_query = Some(self.question.clone());
@@ -528,15 +530,15 @@ impl LocalPanel {
             return;
         }
         if access.chat_full && (mode == Mode::Ask || self.offer_tools) {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(crate::settings::loc(
                 "Start a new chat to send another request.",
-            ));
+            )));
             return;
         }
         theme::text_edit(
             ui,
             egui::TextEdit::multiline(&mut self.question)
-                .hint_text("Your request")
+                .hint_text(crate::settings::loc("Your request"))
                 .desired_rows(2)
                 .char_limit(1_024),
         );

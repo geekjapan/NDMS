@@ -227,10 +227,7 @@ fn brand(
     language: Language,
     border: egui::Color32,
 ) {
-    let preparing = match language {
-        Language::English => "Preparing workspace…",
-        Language::Japanese => "作業画面を準備中…",
-    };
+    let preparing = language.text("Preparing workspace…");
     let padding = 22.0_f32.min(text.width() * 0.15);
     let width = if row {
         160.0

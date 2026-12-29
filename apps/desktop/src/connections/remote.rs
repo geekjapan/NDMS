@@ -319,7 +319,11 @@ impl ListenSettings {
                 if disconnected {
                     ui.add_enabled(false, egui::Button::selectable(true, &selected));
                 }
-                ui.selectable_value(&mut choice, AddressChoice::Manual, "Enter manually");
+                ui.selectable_value(
+                    &mut choice,
+                    AddressChoice::Manual,
+                    crate::settings::loc("Enter manually"),
+                );
                 if previous != choice {
                     ui.close();
                 }
@@ -374,7 +378,7 @@ impl ListenSettings {
                 ui.label("TCP port");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.port)
-                        .hint_text("Automatic")
+                        .hint_text(crate::settings::loc("Automatic"))
                         .desired_width(90.0)
                         .char_limit(5),
                 )
@@ -408,7 +412,7 @@ impl ListenSettings {
                  trust. Control approval permits transport and editing actions.",
             );
             self.address_controls(ui, &mut read_interfaces);
-            ui.label("Allowed client IPv4 addresses (comma-separated)");
+            ui.label(crate::settings::loc("Allowed client IPv4 addresses (comma-separated)"));
             let peers_changed = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.client_ips)
@@ -428,7 +432,7 @@ impl ListenSettings {
             ui.add_enabled_ui(has_project && network.is_ok() && port.is_ok(), |ui| {
                 ui.checkbox(
                     &mut self.accepted,
-                    "I trust this network and accept plaintext access for this start.",
+                    crate::settings::loc("I trust this network and accept plaintext access for this start."),
                 );
             });
             if let (Ok((network, approved)), Ok(port)) = (network, port)
@@ -454,7 +458,7 @@ impl ListenSettings {
             if self.address_changed {
                 ui.colored_label(
                     theme::color(theme::DANGER),
-                    "The selected address changed or is unavailable. Check it and confirm again.",
+                    crate::settings::loc("The selected address changed or is unavailable. Check it and confirm again."),
                 );
             }
             None
@@ -669,10 +673,10 @@ impl RemotePanel {
                 if self.hub.is_private() {
                     ui.colored_label(
                         theme::color(theme::DANGER),
-                        "Private network active · pairing and control traffic are unencrypted",
+                        crate::settings::loc("Private network active · pairing and control traffic are unencrypted"),
                     );
                 } else {
-                    ui.label(theme::secondary("Loopback only"));
+                    ui.label(theme::secondary(crate::settings::loc("Loopback only")));
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme::color(theme::GREEN), format!("Listening · {}", self.hub.host_name()));
@@ -680,10 +684,10 @@ impl RemotePanel {
                         format!("Open client at {address}"),
                         format!("http://{address}/"),
                     );
-                    if ui.add(theme::quiet_button("Copy link")).on_hover_text("Copy the client address without a pairing code").clicked() {
+                    if ui.add(theme::quiet_button(crate::settings::loc("Copy link"))).on_hover_text(crate::settings::loc("Copy the client address without a pairing code")).clicked() {
                         ui.ctx().copy_text(format!("http://{address}/"));
                     }
-                    if ui.add(theme::quiet_button("Stop Remote")).clicked() {
+                    if ui.add(theme::quiet_button(crate::settings::loc("Stop Remote"))).clicked() {
                         action = Some(Intent::Stop);
                     }
                 });
@@ -698,7 +702,7 @@ impl RemotePanel {
                             "{} s left",
                             code.remaining.as_secs() + 1
                         )));
-                        if ui.add(theme::quiet_button("Close pairing")).clicked() {
+                        if ui.add(theme::quiet_button(crate::settings::loc("Close pairing"))).clicked() {
                             action = Some(Intent::ClosePairing);
                         }
                     }
@@ -708,7 +712,7 @@ impl RemotePanel {
                         qr::show(ui, qr);
                     } else {
                         ui.label(theme::secondary(
-                            "QR unavailable. Enter the pairing code on your phone.",
+                            crate::settings::loc("QR unavailable. Enter the pairing code on your phone."),
                         ));
                     }
                 }
@@ -722,14 +726,14 @@ impl RemotePanel {
                     );
                 }
                 if self.hub.is_stopping() {
-                    ui.label(theme::secondary("Closing the old Remote connections…"));
+                    ui.label(theme::secondary(crate::settings::loc("Closing the old Remote connections…")));
                     ui.ctx().request_repaint_after(Duration::from_millis(33));
                     return;
                 }
                 if saved.keep_on.is_some() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Remote is set to start with NDMS, but it is not running.");
-                        if ui.add(theme::quiet_button("Turn off Remote")).clicked() {
+                        ui.label(crate::settings::loc("Remote is set to start with NDMS, but it is not running."));
+                        if ui.add(theme::quiet_button(crate::settings::loc("Turn off Remote"))).clicked() {
                             action = Some(Intent::Stop);
                         }
                     });
@@ -744,11 +748,11 @@ impl RemotePanel {
             }
         });
         if self.running() && !self.capabilities.notes {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(crate::settings::loc(
                 "Connect audio and select an instrument track to play notes.",
-            ));
+            )));
         }
-        ui.label(theme::strong("Paired clients", 14.0));
+        ui.label(theme::strong(crate::settings::loc("Paired clients"), 14.0));
         if self.trust.remembers() {
             ui.label(theme::secondary(format!(
                 "Clients reconnect without a code until you revoke access or they stay away for {} \
@@ -766,11 +770,11 @@ impl RemotePanel {
             Vec::new()
         };
         if devices.is_empty() {
-            ui.label(theme::secondary("No clients paired."));
+            ui.label(theme::secondary(crate::settings::loc("No clients paired.")));
         } else {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(crate::settings::loc(
                 "Control grants transport, session launch, MIDI controller and mixer access.",
-            ));
+            )));
             ScrollArea::vertical()
                 .id_salt("remote-clients")
                 .max_height(215.0)
@@ -963,11 +967,13 @@ fn device_row(ui: &mut Ui, trusted: &TrustedDevice, client: Option<&Client>) -> 
                         return Some(Intent::Access(device.id.clone(), access));
                     }
                     if let Some(client) = client
-                        && ui.add(theme::quiet_button("Disconnect")).clicked()
+                        && ui
+                            .add(theme::quiet_button(crate::settings::loc("Disconnect")))
+                            .clicked()
                     {
                         return Some(Intent::Disconnect(client.connection));
                     }
-                    ui.add(theme::quiet_button("Revoke access"))
+                    ui.add(theme::quiet_button(crate::settings::loc("Revoke access")))
                         .clicked()
                         .then(|| Intent::Revoke(device.id.clone()))
                 })

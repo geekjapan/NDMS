@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use ndms_mcp::ApprovedHostedAutomation;
 use ndms_session::{DeviceId, PluginId, ProjectSession, TrackId};
 
@@ -249,7 +250,7 @@ impl Playback {
             if entries.is_empty() {
                 return;
             }
-            ui.menu_button("Master plug-ins", |ui| {
+            ui.menu_button(loc("Master plug-ins"), |ui| {
                 for (slot, plugin) in entries {
                     let active = self.hosted_permissions.iter().any(|consent| {
                         Some(consent.owner)

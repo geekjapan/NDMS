@@ -16,6 +16,7 @@ pub(crate) use {
     sharing::{SampleCandidate, detect_root},
 };
 
+use crate::settings::loc;
 use std::{
     future::Future,
     path::PathBuf,
@@ -152,7 +153,7 @@ impl AnalysisPanel {
             return None;
         }
         let mut project = None;
-        egui::Window::new("Audio analysis")
+        egui::Window::new(loc("Audio analysis"))
             .default_width(560.0)
             .open(open)
             .show(ctx, |ui| {
@@ -284,7 +285,7 @@ impl AnalysisPanel {
             });
             if ndms_analysis::ONNX_ENABLED && runtime_pin().is_some() {
                 ui.horizontal(|ui| {
-                    if ui.button("Choose model folder…").clicked() {
+                    if ui.button(loc("Choose model folder…")).clicked() {
                         self.open_dialog(ctx, async {
                             crate::chooser::AsyncFileDialog::new()
                                 .set_title("Choose a folder with the pinned ONNX assets")
@@ -295,7 +296,7 @@ impl AnalysisPanel {
                     }
                     if let Some(folder) = self.assets.as_ref().map(|assets| &assets.folder) {
                         ui.label(file_label(folder));
-                        if ui.button("Clear models").clicked() {
+                        if ui.button(loc("Clear models")).clicked() {
                             self.invalidate_model_sharing();
                             self.error = None;
                         }
@@ -303,16 +304,18 @@ impl AnalysisPanel {
                 });
                 self.asset_status(ui);
             } else {
-                ui.label("This build or platform does not support the pinned ONNX Runtime.");
+                ui.label(loc(
+                    "This build or platform does not support the pinned ONNX Runtime.",
+                ));
             }
         } else {
-            ui.label(
+            ui.label(loc(
                 "Rank selected samples by timbre. This operation runs locally without a model.",
-            );
+            ));
         }
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("Choose source audio…").clicked() {
+            if ui.button(loc("Choose source audio…")).clicked() {
                 self.open_dialog(ctx, async {
                     audio_picker("Choose the source audio")
                         .pick_file()
@@ -325,13 +328,13 @@ impl AnalysisPanel {
             }
         });
         if self.operation == Operation::Separation {
-            ui.label("WAV, FLAC or MP3, from 0.1 seconds to 10 minutes.");
+            ui.label(loc("WAV, FLAC or MP3, from 0.1 seconds to 10 minutes."));
         } else {
             ui.label(format!("WAV, FLAC or MP3, up to {MAX_SECONDS} seconds."));
         }
         if self.operation == Operation::Similarity {
             ui.horizontal(|ui| {
-                if ui.button("Choose candidate samples…").clicked() {
+                if ui.button(loc("Choose candidate samples…")).clicked() {
                     self.open_dialog(ctx, async {
                         audio_picker("Choose candidate samples")
                             .pick_files()
@@ -350,7 +353,7 @@ impl AnalysisPanel {
             });
             ui.checkbox(
                 &mut self.retain_sample_audio,
-                "Keep candidate audio for reviewed MCP loading",
+                loc("Keep candidate audio for reviewed MCP loading"),
             );
         }
         let ready = self.source.is_some()
@@ -442,13 +445,13 @@ impl AnalysisPanel {
                     ui.label(file);
                     match status {
                         Some(AssetStatus::Verified) => {
-                            ui.label("Verified");
+                            ui.label(loc("Verified"));
                         }
                         Some(status) => {
                             ui.colored_label(crate::theme::DANGER, status.to_string());
                         }
                         None => {
-                            ui.label("Folder not selected");
+                            ui.label(loc("Folder not selected"));
                         }
                     }
                     ui.end_row();
@@ -489,7 +492,7 @@ impl AnalysisPanel {
         if ui
             .add_enabled(
                 !worker.cancellation.is_cancelled(),
-                egui::Button::new("Cancel operation"),
+                egui::Button::new(loc("Cancel operation")),
             )
             .clicked()
         {
@@ -502,7 +505,7 @@ impl AnalysisPanel {
         ui.separator();
         let filename = match &**output {
             Output::Midi(notes) if notes.is_empty() => {
-                ui.label("No notes were detected.");
+                ui.label(loc("No notes were detected."));
                 return;
             }
             Output::Midi(notes) => {
@@ -510,11 +513,11 @@ impl AnalysisPanel {
                 "Transcription.nota"
             }
             Output::Stems(_) => {
-                ui.label("Four stereo stems are ready to save as tracks.");
+                ui.label(loc("Four stereo stems are ready to save as tracks."));
                 "Separated Stems.nota"
             }
             Output::Matches { rows, skipped, .. } => {
-                ui.label("Matches, closest first");
+                ui.label(loc("Matches, closest first"));
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
                     .show(ui, |ui| {
@@ -530,7 +533,7 @@ impl AnalysisPanel {
                 return;
             }
         };
-        if ui.button("Save as new editable project…").clicked() {
+        if ui.button(loc("Save as new editable project…")).clicked() {
             self.open_dialog(ctx, async move {
                 crate::chooser::AsyncFileDialog::new()
                     .set_title("Save a separate NDMS project")
@@ -544,7 +547,7 @@ impl AnalysisPanel {
         if let Some(saved) = &self.saved {
             ui.horizontal(|ui| {
                 ui.label(format!("Saved {}", file_label(saved)));
-                if ui.button("Open saved project…").clicked() {
+                if ui.button(loc("Open saved project…")).clicked() {
                     *open = Some(saved.clone());
                 }
             });

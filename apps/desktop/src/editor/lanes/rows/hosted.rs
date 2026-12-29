@@ -142,8 +142,10 @@ pub(super) fn menu<'a>(
                 .filter(|(last, _)| last + 1 >= frame)
                 .map(|(_, text)| text)
                 .unwrap_or_default();
-            let search =
-                ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter parameters"));
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut filter)
+                    .hint_text(crate::settings::loc("Filter parameters")),
+            );
             ui.ctx()
                 .accesskit_node_builder(search.id, |node| node.set_label("Filter parameters"));
             let query = filter.to_lowercase();
@@ -152,7 +154,7 @@ pub(super) fn menu<'a>(
                 .filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query))
                 .collect::<Vec<_>>();
             if matches.is_empty() {
-                ui.label("No matching parameters.");
+                ui.label(crate::settings::loc("No matching parameters."));
             } else {
                 let mut scroll = egui::ScrollArea::vertical().max_height(260.);
                 if search.changed() {
@@ -169,7 +171,7 @@ pub(super) fn menu<'a>(
                     },
                 );
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(crate::settings::loc("Cancel")).clicked() {
                 ui.close();
             }
         });

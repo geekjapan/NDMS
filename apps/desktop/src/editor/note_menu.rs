@@ -2,6 +2,7 @@
 // Adapted from Nota PianoRollView.Articulations.cs, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::settings::loc;
 
 impl Editor {
     pub(super) fn note_context_menu(
@@ -63,7 +64,7 @@ impl Editor {
                     at - note.note.start >= 1. / 1024. && note.note.end - at >= 1. / 1024.
                 });
                 if ui
-                    .add_enabled(can_split, egui::Button::new("Split note"))
+                    .add_enabled(can_split, egui::Button::new(loc("Split note")))
                     .clicked()
                 {
                     self.split_selection(clips, Some(hit), beat, out);
@@ -73,7 +74,7 @@ impl Editor {
                 if ui
                     .add_enabled(
                         join.is_some(),
-                        egui::Button::new("Join notes").shortcut_text("N"),
+                        egui::Button::new(loc("Join notes")).shortcut_text("N"),
                     )
                     .clicked()
                 {
@@ -81,7 +82,7 @@ impl Editor {
                     ui.close();
                 }
                 if !target.track_data["articulationMap"].is_null() {
-                    ui.menu_button("Articulation", |ui| {
+                    ui.menu_button(loc("Articulation"), |ui| {
                         self.articulation_choices(ui, clips, target, out)
                     });
                 }

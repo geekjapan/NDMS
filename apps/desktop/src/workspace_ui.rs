@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align, Button, Context, Key, Layout, Rect, RichText, Sense, Stroke, Ui, ViewportBuilder,
     ViewportClass, ViewportId, pos2, vec2,
@@ -1056,7 +1057,7 @@ impl Desktop {
             if field.inner.is_some() || self.tempo_recording.in_progress() {
                 actions.push(Action::TempoGesture(stamp, field.inner));
             }
-            ui.label(secondary("BPM"));
+            ui.label(secondary(loc("BPM")));
         });
     }
 
@@ -3383,7 +3384,7 @@ impl Desktop {
         }
         let language = self.settings.preview().ui_language();
         let [kept, _] = self.settings.current.kept_listeners();
-        egui::Window::new("Local MCP")
+        egui::Window::new(loc("Local MCP"))
             .open(&mut visible)
             .default_width(445.0)
             .vscroll(true)
@@ -3394,7 +3395,7 @@ impl Desktop {
                     .show(ui, can_start, kept.is_some(), language, actions);
                 if let Some(server) = self.mcp.server.as_mut() {
                     ui.separator();
-                    ui.strong("Optional access for this connection");
+                    ui.strong(loc("Optional access for this connection"));
                     self.mcp.host.show(
                         ui,
                         server,
@@ -3509,12 +3510,9 @@ impl Desktop {
                 ui.label(secondary(detail).monospace());
             });
             if self.device_editor.has_plugin_editor() {
-                ui.label(secondary(match language {
-                    Language::English => "The open plug-in editor may have unsaved settings.",
-                    Language::Japanese => {
-                        "開いているプラグインエディターに未保存の設定がある場合があります。"
-                    }
-                }));
+                ui.label(secondary(
+                    language.text("The open plug-in editor may have unsaved settings."),
+                ));
             }
             ui.add_space(9.0);
             ui.separator();
@@ -3811,14 +3809,9 @@ impl Desktop {
                         }));
                     }
                     if self.device_editor.has_plugin_editor() {
-                        ui.label(secondary(match language {
-                            Language::English => {
-                                "The open plug-in editor may have unsaved settings."
-                            }
-                            Language::Japanese => {
-                                "開いているプラグインエディターに未保存の設定がある場合があります。"
-                            }
-                        }));
+                        ui.label(secondary(
+                            language.text("The open plug-in editor may have unsaved settings."),
+                        ));
                     }
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
@@ -4466,13 +4459,13 @@ impl crate::McpSettings {
             }
             ui.horizontal(|ui| {
                 ui.label(digits(&endpoint, 12.0))
-                    .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
-                if ui.add(quiet_button("Copy endpoint")).clicked() {
+                    .on_hover_text(loc("Streamable HTTP endpoint on IPv4 loopback"));
+                if ui.add(quiet_button(loc("Copy endpoint"))).clicked() {
                     ui.ctx().copy_text(endpoint.clone());
                 }
             });
             ui.add_space(8.0);
-            if ui.add(quiet_button("Stop local server")).clicked() {
+            if ui.add(quiet_button(loc("Stop local server"))).clicked() {
                 actions.push(Action::StopMcp);
             }
             Some(endpoint)
@@ -4489,19 +4482,19 @@ impl crate::McpSettings {
                 .num_columns(2)
                 .spacing([15.0, 8.0])
                 .show(ui, |ui| {
-                    let label = ui.label(secondary("Port"));
+                    let label = ui.label(secondary(loc("Port")));
                     ui.add(egui::DragValue::new(&mut self.port))
                         .labelled_by(label.id)
-                        .on_hover_text("Leave at 0 to choose an available port.");
+                        .on_hover_text(loc("Leave at 0 to choose an available port."));
                     ui.end_row();
-                    let label = ui.label(secondary("Toolsets"));
+                    let label = ui.label(secondary(loc("Toolsets")));
                     ui.horizontal(|ui| {
                         crate::theme::text_edit(
                             ui,
                             egui::TextEdit::singleline(&mut self.toolsets).desired_width(145.0),
                         )
                         .labelled_by(label.id)
-                        .on_hover_text("Enter a comma-separated list of toolsets.");
+                        .on_hover_text(loc("Enter a comma-separated list of toolsets."));
                         if ui.small_button("core").clicked() {
                             self.toolsets = "core".into();
                         }
@@ -4519,7 +4512,7 @@ impl crate::McpSettings {
             )));
             if ui
                 .add_enabled(can_start, primary_button("Start local server"))
-                .on_disabled_hover_text("Open or create a project first.")
+                .on_disabled_hover_text(loc("Open or create a project first."))
                 .clicked()
             {
                 actions.push(Action::StartMcp);

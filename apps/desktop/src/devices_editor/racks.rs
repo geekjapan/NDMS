@@ -667,7 +667,7 @@ fn child_actions(
                 index: count,
             });
         }
-        if ui.button("Remove device").clicked() {
+        if ui.button(crate::settings::loc("Remove device")).clicked() {
             edit.remove(
                 child.name.clone(),
                 RackEdit::RemoveChild { chain, kind, slot },

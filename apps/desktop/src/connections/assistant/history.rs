@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -362,7 +363,7 @@ impl History {
                 let entry = theme::text_edit(
                     ui,
                     egui::TextEdit::singleline(&mut name)
-                        .hint_text("Chat name")
+                        .hint_text(loc("Chat name"))
                         .char_limit(256)
                         .desired_width(145.0),
                 );
@@ -382,9 +383,12 @@ impl History {
                     && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let pressed_escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
                 let save = ui
-                    .add_enabled(!name.trim().is_empty(), theme::quiet_button("Save name"))
+                    .add_enabled(
+                        !name.trim().is_empty(),
+                        theme::quiet_button(loc("Save name")),
+                    )
                     .clicked();
-                let cancel = ui.add(theme::quiet_button("Cancel rename")).clicked();
+                let cancel = ui.add(theme::quiet_button(loc("Cancel rename"))).clicked();
                 (save || pressed_enter, cancel || pressed_escape)
             })
             .inner;
@@ -407,7 +411,7 @@ impl History {
                 .truncate()
                 .show_ui(ui, |ui| {
                     if self.saved.chats.is_empty() {
-                        ui.label("No saved chats");
+                        ui.label(loc("No saved chats"));
                     }
                     for (index, chat) in self.saved.chats.iter().enumerate() {
                         if ui
@@ -422,9 +426,9 @@ impl History {
                 .response
                 .widget_info(|| egui::WidgetInfo {
                     current_text_value: Some(title.clone()),
-                    ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Chat history")
+                    ..egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, loc("Chat history"))
                 });
-            let clear=ui.add(theme::quiet_button("New chat"));
+            let clear=ui.add(theme::quiet_button(loc("New chat")));
             super::manual::outline(ui,&clear,"ui:assistant.clear");
             if clear.clicked() {
                 requested = Some(Destination::New);
@@ -433,26 +437,26 @@ impl History {
                 || self.has_unsaved_turns();
             if ui.add_enabled(
                 self.root.is_some() && !self.unavailable && !self.draft.turns.is_empty() && changed,
-                theme::quiet_button("Save chat"),
-            ).on_hover_text("Keep the entire Ask and Act chat, including tool arguments and results, on this device. Review them for private text before saving.").clicked() {
+                theme::quiet_button(loc("Save chat")),
+            ).on_hover_text(loc("Keep the entire Ask and Act chat, including tool arguments and results, on this device. Review them for private text before saving.")).clicked() {
                 self.save_chat();
             }
-            if ui.add_enabled(self.current.is_some(), theme::quiet_button("Rename chat")).clicked() {
+            if ui.add_enabled(self.current.is_some(), theme::quiet_button(loc("Rename chat"))).clicked() {
                 self.rename = Some(self.draft.title());
                 focus_rename = true;
                 self.confirm_remove = false;
                 self.confirm_switch = None;
             }
-            if ui.add_enabled(self.current.is_some(), theme::quiet_button("Remove chat")).clicked() {
+            if ui.add_enabled(self.current.is_some(), theme::quiet_button(loc("Remove chat"))).clicked() {
                 self.confirm_remove = true;
                 self.confirm_switch = None;
                 self.rename = None;
             }
         });
         if self.root.is_some() && !self.draft.turns.is_empty() && self.current.is_none() {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Save chat keeps these messages and tool results on this device.",
-            ));
+            )));
         }
         self.show_rename(ui, focus_rename);
         if let Some(destination) = requested {
@@ -466,14 +470,14 @@ impl History {
         }
         if let Some(destination) = self.confirm_switch {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Discard the unsaved messages in this chat?");
+                ui.label(loc("Discard the unsaved messages in this chat?"));
                 if ui
-                    .add(theme::quiet_button("Discard unsaved messages"))
+                    .add(theme::quiet_button(loc("Discard unsaved messages")))
                     .clicked()
                 {
                     select = Some(destination.index());
                 }
-                if ui.add(theme::quiet_button("Keep editing")).clicked() {
+                if ui.add(theme::quiet_button(loc("Keep editing"))).clicked() {
                     self.confirm_switch = None;
                 }
             });
@@ -485,8 +489,10 @@ impl History {
                 } else {
                     "Remove this saved chat?"
                 });
-                remove = ui.add(theme::quiet_button("Remove saved chat")).clicked();
-                if ui.add(theme::quiet_button("Cancel removal")).clicked() {
+                remove = ui
+                    .add(theme::quiet_button(loc("Remove saved chat")))
+                    .clicked();
+                if ui.add(theme::quiet_button(loc("Cancel removal"))).clicked() {
                     self.confirm_remove = false;
                 }
             });

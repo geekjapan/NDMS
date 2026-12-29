@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Ui};
@@ -64,7 +65,7 @@ impl ConfirmRackEdit {
             ui.heading(format!("{} {}?", self.verb, self.subject));
             ui.label("Linked settings may be removed. You can undo this edit.");
             ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = ui.button(loc("Cancel")).clicked();
                 let confirm = ui
                     .button(format!("Confirm {}", self.verb.to_lowercase()))
                     .clicked();
@@ -510,7 +511,7 @@ impl RackControls {
         if zones_open {
             self.show_zones(ui, chains, edit);
         }
-        ui.collapsing("Macros", |ui| self.macros.show_slots(ui, edit, true));
+        ui.collapsing(loc("Macros"), |ui| self.macros.show_slots(ui, edit, true));
     }
 
     fn settings(&self, ui: &mut Ui, edit: &mut RackEditor<'_>) {
@@ -999,7 +1000,7 @@ fn add_effect(
 
 fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, chain: usize) {
     ui.separator();
-    ui.menu_button("Plug-ins", |ui| {
+    ui.menu_button(loc("Plug-ins"), |ui| {
         let mut plugins: Vec<_> = edit
             .plugins
             .iter()

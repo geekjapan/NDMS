@@ -2,6 +2,7 @@
 // Format and matching adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 // Bundled profiles are adapted from Nota ea4778c2, src/managed/Nota.App/Controllers/Profiles.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -738,8 +739,12 @@ impl Catalog {
             eframe::egui::ComboBox::from_id_salt("controller-profile")
                 .selected_text(label)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut runtime.choice, None, "Auto");
-                    ui.selectable_value(&mut runtime.choice, Some("none".into()), "Plain MIDI");
+                    ui.selectable_value(&mut runtime.choice, None, loc("Auto"));
+                    ui.selectable_value(
+                        &mut runtime.choice,
+                        Some("none".into()),
+                        loc("Plain MIDI"),
+                    );
                     ui.selectable_value(&mut runtime.choice, Some(MIXER_ID.into()), MIXER_NAME);
                     for profile in self
                         .profiles
@@ -758,14 +763,16 @@ impl Catalog {
                 let mut pickup = runtime.pickup_enabled();
                 if ui
                     .checkbox(&mut pickup, "Fader pickup")
-                    .on_hover_text("Wait until an absolute control reaches the current value.")
+                    .on_hover_text(loc(
+                        "Wait until an absolute control reaches the current value.",
+                    ))
                     .changed()
                 {
                     runtime.pickup_choice = Some(pickup);
                     runtime.reset_pickup();
                 }
                 if runtime.protocol() == Some(Protocol::Hui) {
-                    ui.label("HUI has eight faders.");
+                    ui.label(loc("HUI has eight faders."));
                 }
             }
         });

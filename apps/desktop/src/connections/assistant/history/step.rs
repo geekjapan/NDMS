@@ -2,6 +2,7 @@
 // Adapted from Nota DAW ToolStepView, Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{Turn, valid_text};
+use crate::settings::loc;
 use crate::theme;
 use eframe::egui::{self, Ui};
 use serde::{Deserialize, Serialize};
@@ -178,14 +179,14 @@ impl Step {
                 .max_height(260.)
                 .show(ui, |ui| {
                     ui.monospace(&self.tool);
-                    ui.strong("Arguments");
+                    ui.strong(loc("Arguments"));
                     ui.monospace(&arguments);
                     if let Some((title, value)) = &details {
                         ui.strong(*title);
                         ui.monospace(value);
                     }
                 });
-            if ui.add(theme::quiet_button("Copy tool call")).clicked() {
+            if ui.add(theme::quiet_button(loc("Copy tool call"))).clicked() {
                 let mut text = format!(
                     "`{}`\n\n**Arguments**\n\n```json\n{arguments}\n```",
                     self.tool

@@ -160,7 +160,7 @@ pub(in crate::devices_editor::racks) fn show(
                 }
             }
             if selection.view == View::Pads && selection.bank.is_some() {
-                ui.checkbox(&mut selection.fold, "Fold");
+                ui.checkbox(&mut selection.fold, crate::settings::loc("Fold"));
             }
         });
     }
@@ -317,7 +317,7 @@ pub(in crate::devices_editor::racks) fn show(
                     }
                     chain.controls.mix(ui, rack.controls.kind, index, edit);
                     chain.controls.pad_controls(ui, index, edit);
-                    if ui.button("Open chain").clicked() {
+                    if ui.button(crate::settings::loc("Open chain")).clicked() {
                         selection.view = View::Chain;
                     }
                 } else {
@@ -366,7 +366,7 @@ fn pad_picker(
         |&(_, index)| rack.chains[index].name.clone(),
     );
     ui.horizontal(|ui| {
-        let label = ui.label("Pad");
+        let label = ui.label(crate::settings::loc("Pad"));
         let width = (ui.available_width() - 2.0 * ui.spacing().button_padding.x).clamp(1.0, 220.0);
         egui::ComboBox::from_id_salt("drum-chain-pad")
             .selected_text(selected_text)
@@ -507,7 +507,7 @@ fn pad_menu(
             selection.rename = true;
             ui.close();
         }
-        ui.menu_button("Choke group", |ui| {
+        ui.menu_button(crate::settings::loc("Choke group"), |ui| {
             for group in 0..=8_u8 {
                 if ui
                     .selectable_label(
@@ -530,12 +530,12 @@ fn pad_menu(
                 }
             }
         });
-        if ui.button("Open chain").clicked() {
+        if ui.button(crate::settings::loc("Open chain")).clicked() {
             select(selection, key);
             selection.view = View::Chain;
             ui.close();
         }
-        if ui.button("Remove pad").clicked() {
+        if ui.button(crate::settings::loc("Remove pad")).clicked() {
             edit.remove(chain.name.clone(), RackEdit::RemoveChain { chain: index });
             ui.close();
         }

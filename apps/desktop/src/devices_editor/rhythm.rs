@@ -2,6 +2,7 @@
 // Rhythm card behavior follows Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_session::{
@@ -140,7 +141,7 @@ pub(super) fn show(
                 sample_drop(ui, &response, chain, pad);
                 response.context_menu(|ui| {
                     let voice = pad;
-                    if ui.button("Load sample…").clicked() {
+                    if ui.button(loc("Load sample…")).clicked() {
                         choose_sample(ui, chain, voice);
                         ui.close();
                     }
@@ -228,7 +229,7 @@ pub(super) fn show(
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label("Bank");
+            ui.label(loc("Bank"));
             for (bank, label) in BANK_NAMES.into_iter().enumerate() {
                 let mut label = egui::RichText::new(label);
                 if head.is_some_and(|(_, playing)| playing == bank) {
@@ -267,7 +268,7 @@ pub(super) fn show(
                             }
                         }
                     }
-                    if ui.button("Clear bank").clicked() {
+                    if ui.button(loc("Clear bank")).clicked() {
                         edit(RhythmEdit::ClearBank { bank });
                         ui.close();
                     }
@@ -560,7 +561,7 @@ fn sound(
                 sample: false,
             });
         }
-        if ui.selectable_label(sample, "Sample").clicked() {
+        if ui.selectable_label(sample, loc("Sample")).clicked() {
             play_sample(ui, chain, voice, asset, edit);
         }
         let label = asset

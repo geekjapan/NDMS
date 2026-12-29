@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::{path::PathBuf, sync::Weak};
 
 use ndms_history::{HistoryIndex, VersionAnnotation};
@@ -170,7 +171,9 @@ pub(super) fn review(
     let annotation = match request {
         VersionRequest::Annotate(annotation) => annotation,
         VersionRequest::Save { note } => {
-            ui.label("Save the current edits as a version in a new project copy?");
+            ui.label(loc(
+                "Save the current edits as a version in a new project copy?",
+            ));
             if let Some(text) = note {
                 ui.label(text);
             }
@@ -179,7 +182,9 @@ pub(super) fn review(
         VersionRequest::Switch { version_id, .. } => {
             ui.label(format!("Open version {version_id} in a new project copy?"));
             if dirty {
-                ui.strong("Opening this version discards unsaved edits in the current project.");
+                ui.strong(loc(
+                    "Opening this version discards unsaved edits in the current project.",
+                ));
             }
             return buttons(ui, id, "Open version as…", "Cancel");
         }

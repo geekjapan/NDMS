@@ -7,6 +7,7 @@ use crate::devices_editor::parameters::{
     graph_entry::{self, Edit, Field},
     units::Quantity,
 };
+use crate::settings::loc;
 use ndms_session::{MosaicGroupEdit, MosaicRoundRobin};
 
 fn choose(ui: &mut Ui, layout: &MosaicLayout, selected: &mut usize) {
@@ -31,7 +32,7 @@ pub(super) fn layer(
     let zone = layout.zones[selected];
     let mut group = zone.group;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Layer");
+        ui.label(loc("Layer"));
         choose(ui, layout, &mut group);
         if group != zone.group {
             changes.group = Some(group);
@@ -77,7 +78,7 @@ pub(super) fn show(
         if !layout.groups.is_empty() {
             choose(ui, layout, selected);
         }
-        if ui.button("+ Group").clicked() {
+        if ui.button(loc("+ Group")).clicked() {
             commands.push(target.command(MosaicEdit::Group {
                 index: None,
                 changes: MosaicGroupEdit::default(),

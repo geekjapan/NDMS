@@ -2,6 +2,7 @@
 // Adapted from Nota ForgeViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
@@ -283,7 +284,7 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
         );
         ui.label(format!("Amount +{:.1} dB", amount * 30.0));
         if bypassed {
-            ui.label("Bypassed");
+            ui.label(loc("Bypassed"));
         }
         harmonics(ui, scope, view);
     } else {

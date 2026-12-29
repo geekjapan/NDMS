@@ -2,6 +2,7 @@
 // Export range and estimate behavior adapted from Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::ops::Range;
 
 use eframe::egui::{self, RichText, Ui};
@@ -253,7 +254,7 @@ impl ExportForm {
                         text_edit(
                             ui,
                             egui::TextEdit::singleline(value)
-                                .hint_text("bar.beat")
+                                .hint_text(loc("bar.beat"))
                                 .desired_width(124.0),
                         )
                         .labelled_by(label.id);

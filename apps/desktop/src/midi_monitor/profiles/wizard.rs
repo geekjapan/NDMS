@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Guided controller setup adapted from Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui;
 use ndms_custom::ProgramDigest;
 use serde_json::{Value, json};
@@ -389,7 +390,7 @@ impl Wizard {
         verify_port: impl FnOnce(&Port) -> bool,
     ) -> Option<bool> {
         ui.label(format!("Set up {}", self.port.name));
-        ui.label("Learn one MIDI control at a time.");
+        ui.label(loc("Learn one MIDI control at a time."));
         let Some(&step) = self.steps.get(self.index) else {
             return self.show_review(ui, catalog, files, verify_port);
         };
@@ -427,7 +428,7 @@ impl Wizard {
                 seed.address.label()
             ));
         }
-        if seeded && self.pending_left.is_none() && ui.button("Keep assignment").clicked() {
+        if seeded && self.pending_left.is_none() && ui.button(loc("Keep assignment")).clicked() {
             self.go_to(self.index + 1);
             return None;
         }
@@ -469,11 +470,15 @@ impl Wizard {
                         Some((address, suggestion))
                     }
                     Candidate::Multiple => {
-                        ui.label("Received multiple MIDI addresses. Retry with one control.");
+                        ui.label(loc(
+                            "Received multiple MIDI addresses. Retry with one control.",
+                        ));
                         None
                     }
                     Candidate::Interrupted => {
-                        ui.label("MIDI capture was interrupted. Select Listen again to retry.");
+                        ui.label(loc(
+                            "MIDI capture was interrupted. Select Listen again to retry.",
+                        ));
                         None
                     }
                 });
@@ -482,10 +487,12 @@ impl Wizard {
                 candidate
         {
             if suggestion.is_none() && self.encoder_override.is_none() {
-                ui.label("Encoder type unclear. Turn right, then left, or choose a type.");
+                ui.label(loc(
+                    "Encoder type unclear. Turn right, then left, or choose a type.",
+                ));
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label("Encoder type");
+                ui.label(loc("Encoder type"));
                 let encoders = [
                     (Encoder::Absolute, "Absolute"),
                     (Encoder::Twos, "Relative (two's complement)"),
@@ -520,15 +527,17 @@ impl Wizard {
                     })
                 )
             {
-                ui.label("Move a fader or knob for this step.");
+                ui.label(loc("Move a fader or knob for this step."));
                 None
             } else if matches!(step.role, Role::Action(Action::Jog(_)))
                 && self.encoder(address, suggestion) == Encoder::Absolute
             {
-                ui.label("Turn a relative encoder for the jog wheel.");
+                ui.label(loc("Turn a relative encoder for the jog wheel."));
                 None
             } else if !self.available(self.index, address) {
-                ui.label("This MIDI address is already assigned to another function.");
+                ui.label(loc(
+                    "This MIDI address is already assigned to another function.",
+                ));
                 None
             } else {
                 Some((address, self.encoder(address, suggestion)))
@@ -555,16 +564,16 @@ impl Wizard {
                 self.encoder_override = None;
                 self.capture = Some(Capture::new(ndms_io::midi_host_time()));
             } else if ui
-                .add_enabled(candidate.is_some(), egui::Button::new("Use control"))
+                .add_enabled(candidate.is_some(), egui::Button::new(loc("Use control")))
                 .clicked()
             {
                 if let Some(capture) = &mut self.capture {
                     // The next input poll may still report another control or dropped packets.
                     capture.requested = candidate;
                 }
-            } else if ui.button("Skip step").clicked() {
+            } else if ui.button(loc("Skip step")).clicked() {
                 self.skip_to(self.index + 1);
-            } else if ui.button("Skip group").clicked() {
+            } else if ui.button(loc("Skip group")).clicked() {
                 let end = self.steps[self.index..]
                     .iter()
                     .take_while(|s| s.group == step.group)
@@ -574,7 +583,7 @@ impl Wizard {
             } else if ui
                 .add_enabled(
                     self.index > 0 || self.pending_left.is_some(),
-                    egui::Button::new("Back"),
+                    egui::Button::new(loc("Back")),
                 )
                 .clicked()
             {
@@ -586,10 +595,10 @@ impl Wizard {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Review profile").clicked() {
+            if ui.button(loc("Review profile")).clicked() {
                 self.go_to(self.steps.len());
             }
-            ui.button("Cancel setup").clicked().then_some(false)
+            ui.button(loc("Cancel setup")).clicked().then_some(false)
         })
         .inner
     }
@@ -601,19 +610,21 @@ impl Wizard {
         files: &mut ProfileFiles,
         verify_port: impl FnOnce(&Port) -> bool,
     ) -> Option<bool> {
-        ui.label("Review learned assignments");
+        ui.label(loc("Review learned assignments"));
         let count = self.controls().count();
         let complete = (self.editing() || count > 0) && count <= MAX_CONTROLS;
         let submit = if self.editing() {
-            ui.label("Apply changes to the draft, then save them in the assignment editor.");
+            ui.label(loc(
+                "Apply changes to the draft, then save them in the assignment editor.",
+            ));
             "Apply to assignments"
         } else {
             "Save profile"
         };
         if count > MAX_CONTROLS {
-            ui.label("At most 128 assigned controls can be saved.");
+            ui.label(loc("At most 128 assigned controls can be saved."));
         } else if !complete {
-            ui.label("Learn at least one control to save this profile.");
+            ui.label(loc("Learn at least one control to save this profile."));
         }
         egui::ScrollArea::vertical()
             .id_salt("learned-assignments")
@@ -643,10 +654,10 @@ impl Wizard {
                     Err(error) => self.error = Some(error),
                 }
             }
-            if ui.button("Back to setup").clicked() {
+            if ui.button(loc("Back to setup")).clicked() {
                 self.go_to(self.last_step);
             }
-            ui.button("Cancel setup").clicked().then_some(false)
+            ui.button(loc("Cancel setup")).clicked().then_some(false)
         })
         .inner
     }

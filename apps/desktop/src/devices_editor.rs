@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Button, ComboBox, RichText, ScrollArea, Ui};
@@ -1555,7 +1556,7 @@ impl DeviceEditor {
                                 }
                             }
                         }
-                        if ui.button("Remove").clicked() {
+                        if ui.button(loc("Remove")).clicked() {
                             self.remove_cards(chain, &[card], commands);
                         }
                     });
@@ -1673,7 +1674,7 @@ impl DeviceEditor {
         } = card;
         let Chain { session, track, .. } = chain;
         if size == ModularCardSize::Xs && !is_plugin(card) {
-            ui.collapsing("Parameters", |ui| {
+            ui.collapsing(loc("Parameters"), |ui| {
                 let instrument = self
                     .instrument_values
                     .as_ref()
@@ -1846,7 +1847,7 @@ impl DeviceEditor {
                 !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
             })
         {
-            let label = ui.label(theme::secondary("Sidechain source"));
+            let label = ui.label(theme::secondary(loc("Sidechain source")));
             let change = sidechain::effect(
                 ui,
                 chain.session,

@@ -80,15 +80,9 @@ fn track_summary(strip: &Strip<'_>, language: Language) -> String {
     let cv = array(&data["cvLinks"]).len();
     let nodes = 2 + midi + devices + mods;
     let source = if instrument {
-        super::label(&data["instrument"]["name"]).unwrap_or(match language {
-            Language::English => "Instrument",
-            Language::Japanese => "楽器",
-        })
+        super::label(&data["instrument"]["name"]).unwrap_or(language.text("Instrument"))
     } else {
-        match language {
-            Language::English => "Audio in",
-            Language::Japanese => "オーディオ入力",
-        }
+        language.text("Audio in")
     };
     let name = &strip.name;
     match language {
@@ -241,24 +235,15 @@ impl Editor {
             .projection
             .as_ref()
             .expect("current routing projection");
-        let [find, audio, midi, cv, paths, no_match] = match language {
-            Language::English => [
-                "Find device or track",
-                "Audio",
-                "MIDI",
-                "CV",
-                "Selected paths",
-                "No matching nodes",
-            ],
-            Language::Japanese => [
-                "デバイス・トラックを検索",
-                "オーディオ",
-                "MIDI",
-                "CV",
-                "選択した経路",
-                "一致するノードなし",
-            ],
-        };
+        let [find, audio, midi, cv, paths, no_match] = [
+            "Find device or track",
+            "Audio",
+            "MIDI",
+            "CV",
+            "Selected paths",
+            "No matching nodes",
+        ]
+        .map(|label| language.text(label));
         let mut scroll_to = self.reveal.take().filter(|id| {
             graph.nodes.iter().any(|node| {
                 node.id == *id
@@ -271,10 +256,7 @@ impl Editor {
         }
         ui.horizontal_wrapped(|ui| {
             if self.view == View::Global {
-                let caption = match language {
-                    Language::English => "Track summaries",
-                    Language::Japanese => "トラックの要約",
-                };
+                let caption = language.text("Track summaries");
                 if ui.checkbox(&mut self.summaries, caption).changed() {
                     self.patch = None;
                     self.cv = cv::Editor::default();
@@ -285,10 +267,7 @@ impl Editor {
                 }
             }
             if !self.detached {
-                let fit = match language {
-                    Language::English => "Fit",
-                    Language::Japanese => "全体表示",
-                };
+                let fit = language.text("Fit");
                 ui.toggle_value(&mut self.fit, fit);
             }
             let label = ui.label(find);
@@ -927,7 +906,7 @@ impl Editor {
                                         }
                                     }
                                     if !connected {
-                                        ui.label("No connection");
+                                        ui.label(crate::settings::loc("No connection"));
                                     }
                                 });
                             } else if !outputs
@@ -947,10 +926,7 @@ impl Editor {
                                         )),
                                         Sense::click(),
                                     )
-                                    .on_hover_text(match language {
-                                        Language::English => "Inspect MIDI sources",
-                                        Language::Japanese => "MIDI 送信元を確認",
-                                    });
+                                    .on_hover_text(language.text("Inspect MIDI sources"));
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
@@ -976,10 +952,7 @@ impl Editor {
                                         ui.id().with((port, "cv-inspector", stamp.revision)),
                                         Sense::click(),
                                     )
-                                    .on_hover_text(match language {
-                                        Language::English => "Inspect CV routes",
-                                        Language::Japanese => "CV 配線を確認",
-                                    });
+                                    .on_hover_text(language.text("Inspect CV routes"));
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
@@ -998,14 +971,9 @@ impl Editor {
                                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                     .show(|ui| {
                                         if !connected {
-                                            ui.label(match language {
-                                                Language::English => {
-                                                    "Drag a compatible CV output here"
-                                                }
-                                                Language::Japanese => {
-                                                    "対応する CV 出力をここにドラッグ"
-                                                }
-                                            });
+                                            ui.label(
+                                                language.text("Drag a compatible CV output here"),
+                                            );
                                         }
                                         if jack != Jack::Cv {
                                             cv::inspect_input(

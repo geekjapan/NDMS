@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::settings::loc;
 
 pub(super) struct Dialog {
     target: Target,
@@ -46,7 +47,7 @@ impl PluginInspector {
             ui.label(theme::secondary(format!("Preset · {name}")));
         }
         let (save, load) = ui.horizontal_wrapped(|ui| {
-            let save = ui.add_enabled(!pending && can_save, egui::Button::new("Save preset"))
+            let save = ui.add_enabled(!pending && can_save, egui::Button::new(loc("Save preset")))
                 .on_disabled_hover_text("Load plug-in parameters first or wait for the current edit to finish.")
                 .clicked();
             let load = ui.add_enabled(!pending && editor.is_none(), egui::Button::new("Load preset"))
@@ -186,7 +187,7 @@ impl crate::Desktop {
                     ui.label("Reading plug-in settings…");
                 }
                 Action::Save { name, state, error } => {
-                    ui.label("Preset name");
+                    ui.label(loc("Preset name"));
                     ui.add(egui::TextEdit::singleline(name).char_limit(120));
                     ui.label(theme::secondary(
                         "Plug-in settings may include file paths. This preset stays on this device.",
@@ -230,7 +231,7 @@ impl crate::Desktop {
                     });
                 }
             }
-            ui.button("Cancel").clicked()
+            ui.button(loc("Cancel")).clicked()
         });
         if saved {
             inspector.notice = Some((device, "Preset saved.".into()));

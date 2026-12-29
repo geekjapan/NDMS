@@ -74,7 +74,7 @@ pub(super) fn show(
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.label("Rate");
+            ui.label(crate::settings::loc("Rate"));
             controls.choices(ui, rate, &["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"]);
             controls.number(ui, swing, "Swing %", 50., 75., 1);
             controls.choices(ui, order, &["Fwd", "Back", "Rnd"]);

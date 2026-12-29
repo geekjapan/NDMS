@@ -2,6 +2,7 @@
 // Consolidation selection and playhead navigation follow Nota ArrangementView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{
     self, Align2, Button, Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
@@ -1319,8 +1320,8 @@ impl Arrangement {
         self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
             let response = ui.interact(footer_canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())
-                .on_hover_text("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.");
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Master tempo automation lane"));
+                .on_hover_text(loc("Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead."));
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, loc("Master tempo automation lane")));
             response
         });
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -1791,7 +1792,7 @@ impl Arrangement {
                                 ui.id().with(("recording-midi", track.id)),
                                 Sense::click(),
                             )
-                            .on_hover_text("Show recording in piano roll");
+                            .on_hover_text(loc("Show recording in piano roll"));
                         recording.widget_info(|| {
                             WidgetInfo::labeled(
                                 WidgetType::Button,
@@ -2888,7 +2889,7 @@ impl Arrangement {
                 mute,
                 state_button("M", track.mute, WARNING).corner_radius(cell),
             )
-            .on_hover_text("Mute")
+            .on_hover_text(loc("Mute"))
             .clicked()
         {
             commands.push(Command::SetMute {
@@ -2901,7 +2902,7 @@ impl Arrangement {
                 solo,
                 state_button("S", track.solo, SOLO).corner_radius(cell),
             )
-            .on_hover_text("Solo")
+            .on_hover_text(loc("Solo"))
             .clicked()
         {
             commands.push(Command::SetSolo {
@@ -3298,7 +3299,7 @@ impl Arrangement {
                 };
                 menu::submenu(ui, Glyph::Arrow, "Convert", |ui| {
                     if self.can_transcribe {
-                        ui.strong("Melody and harmony · Basic Pitch");
+                        ui.strong(loc("Melody and harmony · Basic Pitch"));
                         action(
                             ui,
                             "Melody to new MIDI track",
@@ -3323,16 +3324,16 @@ impl Arrangement {
                     );
                     if !self.can_transcribe {
                         ui.separator();
-                        ui.label("Melody and harmony require Basic Pitch.");
-                        if ui.button("Set up Basic Pitch…").clicked() {
+                        ui.label(loc("Melody and harmony require Basic Pitch."));
+                        if ui.button(loc("Set up Basic Pitch…")).clicked() {
                             input.setup_transcription = true;
                             ui.close();
                         }
                     }
                 });
                 menu::submenu(ui, Glyph::Arrow, "Estimate MIDI (local DSP)", |ui| {
-                    ui.label("Playback timing · Up to 30 seconds");
-                    ui.label("Lower accuracy · No model required");
+                    ui.label(loc("Playback timing · Up to 30 seconds"));
+                    ui.label(loc("Lower accuracy · No model required"));
                     action(
                         ui,
                         "Estimate melody (YIN)",

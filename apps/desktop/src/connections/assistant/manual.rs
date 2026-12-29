@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Manual index and walkthrough design from Nota ea4778c2. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, OpenUrl, Response, ScrollArea, Ui};
 use ndms_assistant::{ManualHit, ManualTopic, manual_topic};
 
@@ -178,10 +179,10 @@ impl Reader {
             }
             ui.horizontal_wrapped(|ui| {
                 let back = ui
-                    .add_enabled(step > 0, egui::Button::new("Back"))
+                    .add_enabled(step > 0, egui::Button::new(loc("Back")))
                     .clicked();
-                let next = (step + 1 < count).then(|| ui.button("Next"));
-                let done = ui.button("Done");
+                let next = (step + 1 < count).then(|| ui.button(loc("Next")));
+                let done = ui.button(loc("Done"));
                 if std::mem::take(&mut self.entered) {
                     let button = next.as_ref().unwrap_or(&done);
                     button.request_focus();
@@ -221,14 +222,14 @@ impl Reader {
             };
             ui.horizontal_wrapped(|ui| {
                 if let Some(topic) = topic {
-                    if !expanded && ui.button("Read section").clicked() {
+                    if !expanded && ui.button(loc("Read section")).clicked() {
                         self.follow(ui, topic.hit.source);
                     }
-                    if !topic.steps.is_empty() && ui.button("Show me").clicked() {
+                    if !topic.steps.is_empty() && ui.button(loc("Show me")).clicked() {
                         action = Some(self.begin(topic));
                     }
                 }
-                if ui.button("Copy Markdown").clicked() {
+                if ui.button(loc("Copy Markdown")).clicked() {
                     ui.ctx().copy_text(content.to_owned());
                 }
                 let link = if topic.is_some() {
@@ -302,13 +303,15 @@ impl AssistantPanel {
     }
 
     pub(super) fn show_ask(&mut self, ui: &mut Ui) -> Option<AssistantAction> {
-        ui.label(theme::secondary("Search the manual included with NDMS."));
+        ui.label(theme::secondary(loc(
+            "Search the manual included with NDMS.",
+        )));
         let submit = ui
             .horizontal(|ui| {
                 let input = theme::text_edit(
                     ui,
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search manual")
+                        .hint_text(loc("Search manual"))
                         .char_limit(2000)
                         .desired_width((ui.available_width() - 66.0).max(12.0)),
                 );
@@ -363,7 +366,7 @@ impl AssistantPanel {
         let reader = &mut self.manual_reader;
         let results = self.search_results.as_deref()?;
         if results.is_empty() {
-            ui.label(theme::secondary("No manual topics matched."));
+            ui.label(theme::secondary(loc("No manual topics matched.")));
             if markdown::link(ui, "Browse manual") {
                 let query = ndms_assistant::manual_query_prefix(&self.search);
                 reader.follow(

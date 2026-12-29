@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
+use crate::settings::loc;
 
 /// Distance from a window edge that takes it.
 const EDGE: f32 = 5.0;
@@ -38,9 +39,9 @@ impl Arrangement {
             Sense::click_and_drag(),
         );
         response.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, true, "Scroll arrangement overview")
+            WidgetInfo::labeled(WidgetType::Button, true, loc("Scroll arrangement overview"))
         });
-        let response = response.on_hover_text("Drag to scroll the arrangement");
+        let response = response.on_hover_text(loc("Drag to scroll the arrangement"));
 
         let end = self.scale(0.0, song).beat(width);
         let span = self.content_end(song).max(self.follow_end).max(end);

@@ -214,10 +214,11 @@ pub(super) fn show(ui: &mut egui::Ui, translation: &Translation, filter: &str) -
         let mut heading = false;
         let menu = (group == "View" && cfg!(not(target_os = "macos"))).then_some(ALT_ROW);
         for &(keys, action) in menu.iter().chain(rows) {
+            let gesture = translation.text(keys);
             let gesture = if cfg!(target_os = "macos") {
-                keys.replace("Ctrl+", "Cmd+").replace("Alt+", "Option+")
+                gesture.replace("Ctrl+", "Cmd+").replace("Alt+", "Option+")
             } else {
-                keys.to_owned()
+                gesture.to_owned()
             };
             let name = translation.text(action);
             let category = translation.text(group);

@@ -2,6 +2,7 @@
 // Adapted from Nota StrataDeviceBody at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{Align, FontSelection, TextStyle, text::LayoutJob};
 
 use super::{AMBER, Button, DANGER, GRID, LAYERS, Panel, RichText, Sense, Ui, WELL, egui, saved};
@@ -89,7 +90,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
     ui.horizontal_wrapped(|ui| {
         if let Some(s) = scope.filter(|_| counting) {
             ui.strong(format!("−{:.0}", s[30]));
-            ui.label("Count-in");
+            ui.label(loc("Count-in"));
         } else if mode == 1 {
             ui.colored_label(themed(DANGER), "Recording first loop");
         } else if total > 0 {

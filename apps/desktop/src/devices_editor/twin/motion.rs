@@ -79,7 +79,7 @@ pub(super) fn show(
             .truncate()
             .selected_text(target.map_or("No target", name))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut target, None, "No target");
+                ui.selectable_value(&mut target, None, crate::settings::loc("No target"));
                 for id in [
                     format!("{}.morph", &side[..2]),
                     "padx".into(),
@@ -101,13 +101,16 @@ pub(super) fn show(
             commit = Some(Edit::MotionTarget { lane, target });
         }
         let mut smooth = current.smooth;
-        if ui.checkbox(&mut smooth, "Smooth").changed() {
+        if ui
+            .checkbox(&mut smooth, crate::settings::loc("Smooth"))
+            .changed()
+        {
             commit = Some(Edit::Smooth { lane, smooth });
         }
         if ui
             .add_enabled(
                 armed || source.is_some(),
-                egui::Button::selectable(armed, "Rec motion"),
+                egui::Button::selectable(armed, crate::settings::loc("Rec motion")),
             )
             .clicked()
         {

@@ -465,7 +465,9 @@ impl Controller {
             self.follow_selection = false;
         }
         if !self.song.learned.is_empty() && !self.preferences.bindings.is_empty() {
-            ui.label("Song mappings take priority over local mappings to the same fixed control.");
+            ui.label(crate::settings::loc(
+                "Song mappings take priority over local mappings to the same fixed control.",
+            ));
         }
         for (
             i,
@@ -516,9 +518,9 @@ impl Controller {
                             .speed(0.01)
                             .prefix("Max "),
                     );
-                    ui.checkbox(&mut m.invert, "Invert");
+                    ui.checkbox(&mut m.invert, crate::settings::loc("Invert"));
                     let remove = ui
-                        .add(quiet_button("Remove from song"))
+                        .add(quiet_button(crate::settings::loc("Remove from song")))
                         .on_hover_text(format!("Remove song mapping to {title}"))
                         .clicked();
                     if m != *binding || remove {
@@ -535,7 +537,7 @@ impl Controller {
             });
         }
         let mut edit = None;
-        ui.collapsing("Song controller assignments", |ui| {
+        ui.collapsing(crate::settings::loc("Song controller assignments"), |ui| {
             let mut targets = Vec::new();
             if let Some(track) = selected.filter(|t| session.track_index(*t).is_some()) {
                 targets.extend([
@@ -572,11 +574,11 @@ impl Controller {
                 });
             self.song.picker = Some(target);
             if track_free(target) {
-                ui.label("Master, cue level and transport changes also set this computer’s defaults for songs without their own assignments.");
+                ui.label(crate::settings::loc("Master, cue level and transport changes also set this computer’s defaults for songs without their own assignments."));
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!self.song.unbound(target), quiet_button("Unbind"))
+                    .add_enabled(!self.song.unbound(target), quiet_button(crate::settings::loc("Unbind")))
                     .clicked()
                 {
                     edit = Some((target, Change::Unbind));
@@ -585,7 +587,7 @@ impl Controller {
                     p.protocol.is_none() && self.input_connected() && !self.listening_paused
                 });
                 ui.add_enabled_ui(active.is_some(), |ui| {
-                    ui.menu_button("Pin to control", |ui| {
+                    ui.menu_button(crate::settings::loc("Pin to control"), |ui| {
                         if let Some(profile) = active {
                             ui.label(&profile.name);
                             egui::ScrollArea::vertical()
@@ -627,7 +629,7 @@ impl Controller {
             {
                 ui.checkbox(
                     &mut self.song.allow_arm,
-                    "Allow pinned arm buttons this session",
+                    crate::settings::loc("Allow pinned arm buttons this session"),
                 );
             }
             for (i, (t, change)) in self.song.changes.iter().enumerate() {
@@ -643,7 +645,7 @@ impl Controller {
                 ui.push_id(i, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("{} · {description}", label(*t, session)));
-                        if ui.add(quiet_button("Back to default")).clicked() {
+                        if ui.add(quiet_button(crate::settings::loc("Back to default"))).clicked() {
                             edit = Some((*t, Change::Reset));
                         }
                     })

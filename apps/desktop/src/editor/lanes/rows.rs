@@ -132,7 +132,7 @@ impl<'a> Owner<'a> {
         if ui
             .push_id(
                 ("reenable-lane", stamp.generation, stamp.revision, index),
-                |ui| ui.button("Re-enable automation"),
+                |ui| ui.button(crate::settings::loc("Re-enable automation")),
             )
             .inner
             .clicked()
@@ -618,7 +618,7 @@ impl<'a> Owner<'a> {
         }
         option(ui, PAN, "Pan".into(), false);
         if self.node["type"] == 1 && self.id().is_some() {
-            ui.menu_button("MIDI controllers", |ui| {
+            ui.menu_button(crate::settings::loc("MIDI controllers"), |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(260.)
                     .show(ui, |ui| {
@@ -689,7 +689,7 @@ impl<'a> Owner<'a> {
                         .show(ui, |ui| {
                             let controls = row.controls(self, kind, index);
                             if controls.is_empty() {
-                                ui.weak("No editable parameters");
+                                ui.weak(crate::settings::loc("No editable parameters"));
                             }
                             for (id, control) in controls {
                                 option(ui, *id, control.label(), false);

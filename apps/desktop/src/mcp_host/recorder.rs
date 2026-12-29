@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Context};
@@ -223,10 +224,10 @@ impl Review {
                 });
             }
             if starting {
-                ui.small("Recording uses the track’s configured input and the Recorder’s device selection. The client receives only an operation result.");
+                ui.small(loc("Recording uses the track’s configured input and the Recorder’s device selection. The client receives only an operation result."));
             }
             ui.horizontal(|ui| {
-                if ui.button("Decline").clicked() {
+                if ui.button(loc("Decline")).clicked() {
                     return Some(false);
                 }
                 let approve = match action {

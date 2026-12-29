@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Source choices follow Nota's SidechainSourcePicker and F0442 (ea4778c2).
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -253,7 +254,7 @@ pub(super) fn hosted(
         let mix = row["sidechainMix"].as_f64().unwrap_or(1.);
         ui.label("Key dB");
         let next_gain = number(ui, gain, -24.0..=24.0, 0.1, 1, "Sidechain gain");
-        ui.label("Mix %");
+        ui.label(loc("Mix %"));
         let next_mix = number(ui, mix * 100., 0.0..=100.0, 1., 1, "Sidechain mix");
         if next_gain.is_some() || next_mix.is_some() {
             commands.push(Command::SetHostedSidechainLevels {

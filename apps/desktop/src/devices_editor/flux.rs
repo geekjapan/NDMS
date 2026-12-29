@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Vector and React behavior follows Nota at ea4778c2.
 
+use crate::settings::loc;
 use std::time::Duration;
 
 use eframe::egui::{ComboBox, Ui};
@@ -105,7 +106,7 @@ pub(super) fn show(
     };
     number(ui, "listen", "Listen", &mut edit);
     choice(ui, "target", "React target", TARGETS, &mut edit);
-    ui.strong("Macros");
+    ui.strong(loc("Macros"));
     number(ui, "age", "Age", &mut edit);
     number(ui, "motion", "Motion", &mut edit);
     choice(ui, "motrate", "Motion rate", RATES, &mut edit);

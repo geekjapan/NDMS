@@ -90,7 +90,12 @@ fn show_links(
                     }
                 });
             } else {
-                ui.label(theme::secondary("Routing unavailable for this endpoint.").color(WARNING));
+                ui.label(
+                    theme::secondary(crate::settings::loc(
+                        "Routing unavailable for this endpoint.",
+                    ))
+                    .color(WARNING),
+                );
             }
         });
     }

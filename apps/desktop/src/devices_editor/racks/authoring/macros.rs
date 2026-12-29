@@ -570,7 +570,7 @@ impl Macros {
     ) {
         let mut done = false;
         ui.horizontal_wrapped(|ui| {
-            done = ui.button("Done").clicked();
+            done = ui.button(crate::settings::loc("Done")).clicked();
             ui.colored_label(
                 theme::color(theme::SOLO),
                 format!("Mapping Macro {}", index + 1),

@@ -2,6 +2,7 @@
 // Adapted from Nota PatchInspector.cs and DevicePatchCatalog.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Ui};
 use ndms_session::device_patch::{Block, BlockPorts, Definition, DevicePatch, Signal};
 use serde_json::Value;
@@ -137,7 +138,7 @@ impl Editor {
             }
             if block.block_type == "value.number" {
                 ui.horizontal(|ui| {
-                    ui.label("Value");
+                    ui.label(loc("Value"));
                     edit = self.input_value(ui, index, block, "value", Some(0.0));
                 });
             }
@@ -210,7 +211,7 @@ impl Editor {
                                 {
                                     self.reveal = Some(id.into());
                                 }
-                                let disconnect = ui.small_button("Disconnect");
+                                let disconnect = ui.small_button(loc("Disconnect"));
                                 if project_focus(ui, disconnect).clicked() {
                                     edit = Some(Edit::Disconnect(wire_index));
                                 }
@@ -225,7 +226,7 @@ impl Editor {
                                         edit = Some(value);
                                     }
                                 } else {
-                                    ui.label(theme::secondary("Not wired"));
+                                    ui.label(theme::secondary(loc("Not wired")));
                                 }
                             }
                         })

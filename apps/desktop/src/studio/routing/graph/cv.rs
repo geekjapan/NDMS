@@ -303,10 +303,7 @@ impl Editor {
                     .iter()
                     .find(|strip| Some(strip.id) == source.owner)
                     .map_or("Master", |strip| strip.name.as_str());
-                let caption = match language {
-                    Language::English => "Go to source",
-                    Language::Japanese => "送信元へ移動",
-                };
+                let caption = language.text("Go to source");
                 if ui.button(format!("{caption} · {owner} / {name}")).clicked() {
                     locate = true;
                     ui.close();
@@ -362,18 +359,12 @@ impl Editor {
         let Some(picker) = &mut self.picker else {
             return;
         };
-        let [source, target, filter] = match language {
-            Language::English => [
-                "CV source parameter",
-                "CV target parameter",
-                "Filter parameters",
-            ],
-            Language::Japanese => [
-                "CV 送信元パラメーター",
-                "CV 接続先パラメーター",
-                "パラメーターを絞り込む",
-            ],
-        };
+        let [source, target, filter] = [
+            "CV source parameter",
+            "CV target parameter",
+            "Filter parameters",
+        ]
+        .map(|label| language.text(label));
         let title = match picker.pick {
             Pick::Source(_) => source,
             Pick::Target(_) => target,
@@ -421,10 +412,7 @@ impl Editor {
                     }
                 }
                 if parameters.is_empty() {
-                    ui.label(match language {
-                        Language::English => "No matching parameters",
-                        Language::Japanese => "対象のパラメーターがありません",
-                    });
+                    ui.label(language.text("No matching parameters"));
                 }
                 let move_selection = ui.input_mut(|i| {
                     if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
@@ -588,10 +576,7 @@ pub(super) fn inspect_input(
     } else if let Some(node) = source {
         ui.label(node.title.as_str());
     }
-    let remove = match language {
-        Language::English => "Remove CV",
-        Language::Japanese => "CV を削除",
-    };
+    let remove = language.text("Remove CV");
     if ui.button(remove).clicked() {
         clear_input(session, to, input);
         ui.close();

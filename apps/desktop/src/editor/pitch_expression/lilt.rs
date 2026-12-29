@@ -2,6 +2,7 @@
 // Take editing adapted from PianoRollView.Lilt.cs at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     f64::consts::TAU,
@@ -146,14 +147,14 @@ impl Lilt {
                 ui.label(message);
             }
             if working {
-                if ui.button("Cancel LILT generation").clicked() {
+                if ui.button(loc("Cancel LILT generation")).clicked() {
                     self.cancel();
                     self.message = None;
                 }
                 return;
             }
             if models_ready {
-                ui.menu_button("LILT controls", |ui| {
+                ui.menu_button(loc("LILT controls"), |ui| {
                     for (index, (name, max, min)) in [
                         ("Speed (Hz)", 12.0, 1.0),
                         ("Depth (cents)", 100.0, 0.0),

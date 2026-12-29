@@ -14,17 +14,21 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt,
     fs::{File, Metadata},
     io::Read,
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
 };
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const REFERENCE: &str = include_str!("translation_keys.tsv");
+
+/// Keys of Nota whose name spells an NDMS label.
+const REFERENCE_BY_NAME: &str = include_str!("translation_keys_by_name.tsv");
 
 struct Reference {
     key: &'static str,
@@ -36,6 +40,7 @@ struct Reference {
 static ENGLISH: LazyLock<Vec<Reference>> = LazyLock::new(|| {
     REFERENCE
         .lines()
+        .chain(REFERENCE_BY_NAME.lines())
         .filter_map(|line| {
             let (key, label) = line.split_once('\t')?;
             let (label, counted) = label
@@ -134,14 +139,29 @@ pub(crate) struct Translation {
 impl Translation {
     pub(crate) fn text<'a>(&'a self, label: &'a str) -> &'a str {
         match &self.pack {
-            Some(pack) => pack
-                .0
-                .literals
-                .get(label)
-                .or_else(|| pack.0.labels.get(label))
-                .map_or(label, String::as_str),
-            None => self.builtin.text(label),
+            Some(pack) => pack.text(label).unwrap_or(label),
+            None => self.builtin.builtin_text(label),
         }
+    }
+
+    /// Makes this the language of `loc` and `Language::text` while `ctx` lives, as `Loc` in
+    /// Nota runs in one language. A language file that was shown once stays in memory.
+    pub(crate) fn run(&self, ctx: &egui::Context) {
+        let shown = ctx.data_mut(|data| {
+            let id = egui::Id::new("running-language");
+            Arc::downgrade(data.get_temp_mut_or_default::<Arc<()>>(id))
+        });
+        RUNNING.with_borrow_mut(|running| {
+            let pack = match (&self.pack, running.pack) {
+                (Some(pack), Some(old)) if Arc::ptr_eq(&pack.0, &old.0) => Some(old),
+                (pack, _) => pack.clone().map(|pack| &*Box::leak(Box::new(pack))),
+            };
+            *running = Running {
+                builtin: self.builtin,
+                pack,
+                shown,
+            };
+        });
     }
 
     pub(super) fn builtin_language(&self) -> Language {
@@ -175,6 +195,40 @@ impl Translation {
             _ => "",
         }
     }
+}
+
+struct Running {
+    builtin: Language,
+    pack: Option<&'static Pack>,
+    /// Gone when the window of this language is.
+    shown: Weak<()>,
+}
+
+thread_local! {
+    static RUNNING: RefCell<Running> = const {
+        RefCell::new(Running {
+            builtin: Language::English,
+            pack: None,
+            shown: Weak::new(),
+        })
+    };
+}
+
+fn running() -> (Language, Option<&'static Pack>) {
+    RUNNING.with_borrow(|running| match running.shown.strong_count() {
+        0 => (Language::English, None),
+        _ => (running.builtin, running.pack),
+    })
+}
+
+/// What the running language file has for `label`.
+pub(super) fn running_text(label: &str) -> Option<&'static str> {
+    running().1?.text(label)
+}
+
+/// `label` in the running language, else in English. Nota's `Loc.T`.
+pub(crate) fn loc(label: &'static str) -> &'static str {
+    running().0.text(label)
 }
 
 impl Settings {
@@ -575,6 +629,12 @@ fn valid_key(key: &str) -> bool {
 }
 
 impl Pack {
+    fn text(&self, label: &str) -> Option<&str> {
+        let data = &self.0;
+        let text = data.literals.get(label).or_else(|| data.labels.get(label));
+        text.map(String::as_str)
+    }
+
     fn coverage(&self) -> usize {
         self.0.labels.len() * 100 / *LABEL_COUNT
     }
@@ -734,5 +794,7 @@ impl Pack {
     }
 }
 
+#[cfg(test)]
+mod source_tests;
 #[cfg(test)]
 mod tests;

@@ -3,6 +3,7 @@
 // Selected zone readouts follow MosaicInstrumentCard at ea4778c2.
 
 use super::*;
+use crate::settings::loc;
 
 pub(super) fn choose(ui: &mut Ui, zones: &[MosaicZoneLayout], index: usize) -> usize {
     let label = |i: usize| format!("{} · {}", i + 1, note_name(zones[i].root));
@@ -64,7 +65,7 @@ pub(super) fn summary(ui: &mut Ui, layout: &MosaicLayout, zone: MosaicZoneLayout
         if zone.velocity_fade_in > 0 {
             ui.small(format!("Xf vel {}", zone.velocity_fade_in));
         }
-        ui.small_button("Open in Sample").clicked()
+        ui.small_button(loc("Open in Sample")).clicked()
     })
     .inner
 }
@@ -175,7 +176,7 @@ pub(super) fn voices(
         }
         if let [active, limit, _, _, _, down, ..] = scope {
             if enabled && *down > 0.5 {
-                ui.colored_label(theme::color(theme::GREEN), "Down");
+                ui.colored_label(theme::color(theme::GREEN), loc("Down"));
             }
             ui.small(format!("{active:.0} / {limit:.0} voices"));
         }
