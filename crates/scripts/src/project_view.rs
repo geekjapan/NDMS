@@ -23,6 +23,8 @@ pub(crate) struct ProjectView {
     pub tracks: Vec<Track>,
     pub(crate) midi_roles: crate::midi_roles::MidiRoles,
     pub(crate) sidechains: crate::sidechains::Sidechains,
+    #[serde(default, skip_serializing_if = "crate::links::Links::is_empty")]
+    pub(crate) links: crate::links::Links,
     pub transport: Transport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session_selection: Option<ScriptSessionSelection>,
@@ -317,16 +319,6 @@ impl Track {
         ] {
             for (index, device) in devices.0.iter_mut().flatten().enumerate() {
                 device.id = session.device_id(track_id, family, index);
-                if family == DeviceKind::Midi
-                    && let Some(id) = device.id
-                    && let Some((target, parameter)) = session.arp_cc_transfer_candidate(id)
-                {
-                    device.arp_cc_target = Some(ArpCcTarget {
-                        target,
-                        parameter,
-                        initially_mappable: session.arp_cc_transfer_target(id).is_some(),
-                    });
-                }
             }
         }
         if self.kind == "instrument" && !track["instrument"]["pluginId"].is_null() {
@@ -416,8 +408,6 @@ impl DeviceChain {
 pub(crate) struct Device {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<DeviceId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) arp_cc_target: Option<ArpCcTarget>,
     pub(crate) kind: i32,
     pub(crate) hosted: bool,
     pub(crate) name: Option<String>,
@@ -429,18 +419,10 @@ pub(crate) struct Device {
     pub(crate) rack: Option<InsertRack>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-pub(crate) struct ArpCcTarget {
-    pub(crate) target: DeviceId,
-    pub(crate) parameter: usize,
-    pub(crate) initially_mappable: bool,
-}
-
 impl Device {
     pub(crate) fn capture(node: &Value, kind_field: &str) -> Self {
         Self {
             id: None,
-            arp_cc_target: None,
             kind: node[kind_field]
                 .as_i64()
                 .and_then(|value| i32::try_from(value).ok())
@@ -823,7 +805,6 @@ impl ProjectView {
             let index = devices.len();
             devices.push(Device {
                 id: None,
-                arp_cc_target: None,
                 kind,
                 hosted: false,
                 name: None,
@@ -842,7 +823,9 @@ impl ProjectView {
         match action {
             BuiltinDeviceEdit::Append { .. } => unreachable!(),
             BuiltinDeviceEdit::Remove { .. } => {
-                devices.remove(index);
+                if let Some(id) = devices.remove(index).id {
+                    self.links.remove_device(id);
+                }
             }
             BuiltinDeviceEdit::MoveAudio { to, .. } => {
                 if to >= devices.len() {
