@@ -67,6 +67,7 @@ impl Preferences {
         } else {
             let speaker = volume_button(ui, self.volume());
             egui::Popup::menu(&speaker)
+                .align(egui::RectAlign::TOP_START)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     changed |= self.volume_slider(ui, voice, 110.);
@@ -979,6 +980,7 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().show(ctx, |ui| {
+                            ui.add_space(180.);
                             ui.allocate_ui(vec2(width, 360.), |ui| {
                                 if files {
                                     browser.show_sample_details(
@@ -1031,6 +1033,11 @@ mod tests {
                 .find(|(_, n)| n.role() == Role::Slider)
                 .expect("volume fader");
             assert!(node.bounds().unwrap().width() >= 110.);
+            assert!(
+                node.bounds().unwrap().y1 <= speaker.y0,
+                "fader {:?} should open above speaker {speaker:?}",
+                node.bounds()
+            );
             for label in ["Loop", "WAVE"] {
                 assert!(
                     popup.iter().any(|(_, node)| node.label() == Some(label)),
