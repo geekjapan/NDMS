@@ -4,9 +4,10 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ndms_engine::Renderer;
+use ndms_engine::{GraphMap, Renderer};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{GraphStamp, connect};
+use serde_json::json;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
@@ -121,5 +122,92 @@ fn measure(
         p99: durations[(durations.len() * 99).div_ceil(100) - 1],
         max: *durations.last().unwrap(),
         overruns: durations.iter().filter(|elapsed| **elapsed > limit).count(),
+    }
+}
+
+/// The callback that installs the graph of an edited song, next to the callbacks around it.
+#[test]
+#[ignore = "software benchmark, run with --release --test timing -- --ignored --nocapture"]
+fn an_edit_of_a_64_track_song_at_48_khz() {
+    if cfg!(debug_assertions) {
+        panic!("run the software benchmark in release mode");
+    }
+    const TRACKS: usize = 64;
+    const EDITS: usize = 300;
+    let song = |volume: f64| {
+        let tracks: Vec<_> = (0..TRACKS)
+            .map(|track| {
+                let notes: Vec<_> = (0..3)
+                    .map(|note| json!({"pitch":48 + track % 24 + note * 4,"length":4000.0}))
+                    .collect();
+                json!({"type":1,"volume":if track == 0 { volume } else { 0.01 },
+                    "instrument":{"kind":0},"midiEffects":[{"kind":4}],
+                    "devices":[{"builtinKind":2},{"builtinKind":3},{"builtinKind":1}],
+                    "midiClips":[{"startBeat":0.0,"lengthBeats":4000.0,"notes":notes}]})
+            })
+            .collect();
+        let manifest = json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks,
+            "master":{"devices":[{"builtinKind":2}]}});
+        ProjectDocument::new().with_manifest(manifest).unwrap()
+    };
+    let songs = [song(0.01), song(0.02)];
+    let (mut plain, mut replaced, mut continued) = (vec![], vec![], vec![]);
+    let (mut mapping, mut preparing) = (vec![], vec![]);
+    for hand_over in [false, true] {
+        let stamp = |revision| GraphStamp {
+            generation: 1,
+            revision,
+        };
+        let renderer = Renderer::prepare(&songs[0], RATE).unwrap();
+        let (mut control, mut audio) = connect(renderer, stamp(0));
+        let mut output = [[0.0; 2]; BLOCK];
+        control.play();
+        for _ in 0..200 {
+            audio.process(&mut output);
+        }
+        for revision in 1..=EDITS {
+            let (old, next) = (&songs[(revision - 1) % 2], &songs[revision % 2]);
+            let start = Instant::now();
+            let renderer = Renderer::prepare(next, RATE).unwrap();
+            preparing.push(start.elapsed());
+            let start = Instant::now();
+            let map = GraphMap::in_place(old, next);
+            mapping.push(start.elapsed());
+            let stamp = stamp(revision as u64);
+            if hand_over {
+                control.publish_edit(stamp, renderer, map).unwrap();
+            } else {
+                control.publish(stamp, renderer).unwrap();
+            }
+            for block in 0..5 {
+                let start = Instant::now();
+                audio.process(black_box(&mut output));
+                let elapsed = start.elapsed();
+                match (block, hand_over) {
+                    (0, true) => continued.push(elapsed),
+                    (0, false) => replaced.push(elapsed),
+                    _ => plain.push(elapsed),
+                }
+            }
+            assert_eq!(control.snapshot().stamp, stamp);
+            assert_eq!(control.reclaim(), 1);
+        }
+    }
+    for (name, times) in [
+        ("block without an edit", &mut plain),
+        ("block that replaces the graph", &mut replaced),
+        ("block that hands it over", &mut continued),
+        ("GraphMap on the control thread", &mut mapping),
+        ("Renderer::prepare on the control thread", &mut preparing),
+    ] {
+        times.sort_unstable();
+        let at = |percent: usize| times[(times.len() * percent).div_ceil(100) - 1];
+        println!(
+            "{name}: p10={:?} p50={:?} p99={:?} max={:?}",
+            at(10),
+            at(50),
+            at(99),
+            at(100)
+        );
     }
 }

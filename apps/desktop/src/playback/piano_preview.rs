@@ -480,8 +480,8 @@ mod tests {
             }
             .unwrap();
             assert!(matches!(
-                crate::Desktop::classify_edit(Some(before), &session, true, false),
-                crate::playback::GraphChange::MidiNotes
+                crate::Desktop::classify_edit(Some(before), &session),
+                crate::playback::GraphChange::Edit
             ));
             control
                 .publish_edit(

@@ -382,7 +382,7 @@ impl Playback {
         self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
         self.published = Some(super::GraphSource::new(session, doc.into_owned()).into());
         self.graph_target = Some(stamp);
-        self.unpublished_non_routing_edit = None;
+        self.unpublished_edit = None;
     }
 
     /// The transport moves only when the caller steps the returned clock.
@@ -875,7 +875,7 @@ mod tests {
                 Vec::new(),
                 GraphDestination::Publish {
                     beat: 0.0,
-                    change: GraphChange::Replace,
+                    change: GraphChange::Edit,
                 },
             )
             .unwrap();

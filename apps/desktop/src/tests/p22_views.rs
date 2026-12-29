@@ -400,7 +400,7 @@ fn modular_destination_move_reaches_mixer_and_held_session_audio_through_undo() 
         .expect("Echo option in the Modular send destination picker");
     let routing = RoutingEdit::before(ui.session());
     ui.frame(Some(node_action(*echo, None)));
-    assert!(routing.matches(ui.session()));
+    assert!(Desktop::classify_edit(Some(routing), ui.session()) == GraphChange::Edit);
 
     let assert_sends = |ui: &mut Harness, room: f64, echo: f64| {
         let (frame, _) = ui.frame(None);
@@ -430,7 +430,7 @@ fn modular_destination_move_reaches_mixer_and_held_session_audio_through_undo() 
 
     let routing = RoutingEdit::before(ui.session());
     ui.app.dispatch(Action::Undo, &ui.ctx);
-    assert!(routing.matches(ui.session()));
+    assert!(Desktop::classify_edit(Some(routing), ui.session()) == GraphChange::Edit);
     assert!(!ui.session().can_undo());
     assert_sends(&mut ui, 0.75, 0.0);
     assert_eq!(

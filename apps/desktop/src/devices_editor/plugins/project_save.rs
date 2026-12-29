@@ -163,7 +163,7 @@ impl crate::devices_editor::DeviceEditor {
                     if before.is_some_and(|before| before.presentation_only(session)) {
                         crate::playback::GraphChange::Presentation
                     } else {
-                        crate::playback::GraphChange::Replace
+                        crate::playback::GraphChange::Edit
                     }
                 }))
             })),

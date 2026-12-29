@@ -441,10 +441,12 @@ fn a_key_input_hears_the_notes_that_its_source_holds() {
 #[test]
 fn writing_out_the_default_synth_keeps_its_notes() {
     let song = |instrument| with_track(&ProjectDocument::new(), held(instrument));
-    let (implicit, explicit) = (song(json!({})), song(json!({"kind":0})));
-    let plain = play_through(&[&implicit, &implicit]);
-    let edited = play_through(&[&implicit, &explicit]);
-    assert_same(&edited[1], &plain[1], "the default synth");
+    let explicit = song(json!({"kind":0}));
+    for implicit in [song(json!({})), song(Value::Null)] {
+        let plain = play_through(&[&implicit, &implicit]);
+        let edited = play_through(&[&implicit, &explicit, &implicit]);
+        assert_same(&edited[1], &plain[1], "the default synth");
+    }
 }
 
 #[test]

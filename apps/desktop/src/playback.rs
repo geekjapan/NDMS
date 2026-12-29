@@ -105,6 +105,8 @@ use crate::theme::*;
 
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 pub(crate) use asio::Selection as AsioSelection;
+#[cfg(test)]
+pub(crate) use graph_source::Follower;
 pub(crate) use routing_edit::RoutingEdit;
 
 pub(crate) type RhythmPreview =
@@ -227,8 +229,8 @@ pub(crate) struct RecordingActivity {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GraphChange {
-    Replace,
-    MidiNotes,
+    /// Everything that the edit leaves alone plays on.
+    Edit,
     Tempo,
     ListenerTempo,
     /// A listener tempo that the running take continues through.
@@ -237,11 +239,8 @@ pub(crate) enum GraphChange {
         source: GraphStamp,
         effect: ndms_engine::EffectId,
     },
-    SessionGates,
-    SessionSlotLength((usize, usize)),
     Presentation,
     PreserveRender,
-    Routing,
     CustomAudioApproval,
     CustomReplacement,
 }
@@ -931,7 +930,8 @@ pub struct Playback {
     stereo: Option<(GraphStamp, Arc<StereoReadback>)>,
     mixer_levels: Vec<Option<MixerLevel>>,
     mixer_master_level: Option<(GraphStamp, MixerLevel)>,
-    unpublished_non_routing_edit: Option<GraphChange>,
+    /// The edits that no graph has yet.
+    unpublished_edit: Option<GraphChange>,
     /// Faders the running graph took over from a later revision, until a new graph replaces it.
     held_mix: Vec<(ndms_session::AutomationTarget, f64)>,
     routing_release: Option<RoutingRelease>,
@@ -2384,7 +2384,7 @@ impl Playback {
         self.restore_click_output();
         self.graph_target = Some(stamp);
         self.routing_release = None;
-        self.unpublished_non_routing_edit = None;
+        self.unpublished_edit = None;
         self.snapshot = None;
         self.slots.clear();
         self.studio_requests.clear();
@@ -2732,7 +2732,7 @@ impl Playback {
         self.stereo_gate.set_enabled(false);
         self.mixer_levels.clear();
         self.mixer_master_level = None;
-        self.unpublished_non_routing_edit = None;
+        self.unpublished_edit = None;
         self.held_mix.clear();
         self.hosted_install = None;
         self.custom_audio_attach.clear();
@@ -2775,7 +2775,7 @@ impl Playback {
     }
 
     pub fn update_graph(&mut self, ctx: &Context, session: &ProjectSession) {
-        self.update_graph_for_change(ctx, session, GraphChange::Replace);
+        self.update_graph_for_change(ctx, session, GraphChange::Edit);
     }
 
     pub(crate) fn has_graph(&self) -> bool {
@@ -2788,7 +2788,7 @@ impl Playback {
         };
         if self.pending.as_ref().is_some_and(|job| {
             !presentation_only || job.hosted_attach.is_none() || job.target != old
-        }) || self.unpublished_non_routing_edit.is_some()
+        }) || self.unpublished_edit.is_some()
             || old.generation != target.generation
             || old.revision.checked_add(1) != Some(target.revision)
             || output.control().publish_applied_revision(target).is_err()
@@ -2859,7 +2859,7 @@ impl Playback {
             if self.graph_target == Some(stamp(session)) {
                 return true;
             }
-            change = GraphChange::Replace;
+            change = GraphChange::Edit;
         }
         if matches!(
             change,
@@ -2886,16 +2886,11 @@ impl Playback {
                 return true;
             }
             // An outstanding or rejected edit must be prepared from the latest document.
-            change = GraphChange::Routing;
+            change = GraphChange::Edit;
         }
-        if !self.listener_graph.transport.is_empty() {
-            change = match change {
-                GraphChange::Routing | GraphChange::SessionGates => GraphChange::ListenerTempo,
-                GraphChange::Replace
-                | GraphChange::MidiNotes
-                | GraphChange::SessionSlotLength(_) => GraphChange::Tempo,
-                other => other,
-            };
+        if !self.listener_graph.transport.is_empty() && change == GraphChange::Edit {
+            // The project's own clock comes back with the edit.
+            change = self.edit_with_tempo(session);
         }
         if !self.connecting_output()
             && let Some((receipt, bindings)) = &self.hosted_install
@@ -2905,13 +2900,9 @@ impl Playback {
                 self.hosted_install = None;
                 self.custom_audio_attach.clear();
             } else {
-                let change = match self.edit_after_custom_audio_attach {
-                    Some((_, prior)) if prior.changes_tempo() || change.changes_tempo() => {
-                        GraphChange::Tempo
-                    }
-                    Some(_) => GraphChange::Replace,
-                    None => change,
-                };
+                if let Some((_, prior)) = self.edit_after_custom_audio_attach {
+                    change = self.combined_change(session, prior, change);
+                }
                 self.edit_after_custom_audio_attach = Some((stamp(session), change));
                 return false;
             }
@@ -2919,72 +2910,13 @@ impl Playback {
         let previous_release = self.routing_release.take();
         self.withdraw_device_action();
         // Unpublished revisions are folded into this graph even when their preparation failed.
-        let routing_pending = self.pending.as_ref().is_some_and(|job| {
-            job.hosted_attach.is_none()
-                && matches!(
-                    job.destination,
-                    GraphDestination::Publish {
-                        change: GraphChange::Routing,
-                        ..
-                    }
-                )
-        });
-        let only_session_gates_pending = change == GraphChange::SessionGates
-            && self.pending.as_ref().is_some_and(|job| {
-                matches!(
-                    job.destination,
-                    GraphDestination::Publish {
-                        change: GraphChange::SessionGates,
-                        ..
-                    }
-                )
-            });
-        let same_schedule = matches!(
-            change,
-            GraphChange::MidiNotes | GraphChange::SessionSlotLength(_)
-        ) && self.unpublished_non_routing_edit == Some(change);
-        if self.unpublished_non_routing_edit.is_some()
-            && !only_session_gates_pending
-            && !same_schedule
-            || routing_pending
-                && matches!(
-                    change,
-                    GraphChange::SessionGates
-                        | GraphChange::SessionSlotLength(_)
-                        | GraphChange::MidiNotes
-                )
-        {
-            // A second edit may replace a tempo job before the callback sees it.
-            change = if self.carrying_take
-                && (change == GraphChange::TakeTempo
-                    || self.unpublished_non_routing_edit == Some(GraphChange::TakeTempo))
-            {
-                GraphChange::TakeTempo
-            } else if matches!(
-                self.unpublished_non_routing_edit,
-                Some(GraphChange::ListenerTempo | GraphChange::TakeTempo)
-            ) && matches!(
-                change,
-                GraphChange::ListenerTempo | GraphChange::TakeTempo | GraphChange::Routing
-            ) {
-                match change {
-                    GraphChange::TakeTempo => change,
-                    _ => GraphChange::ListenerTempo,
-                }
-            } else if change.changes_tempo()
-                || self
-                    .unpublished_non_routing_edit
-                    .is_some_and(GraphChange::changes_tempo)
-            {
-                GraphChange::Tempo
-            } else {
-                GraphChange::Replace
-            };
+        if let Some(prior) = self.unpublished_edit {
+            change = self.combined_change(session, prior, change);
         }
         if !change.continues() {
             self.external_midi.playing(false);
         }
-        self.unpublished_non_routing_edit = (change != GraphChange::Routing).then_some(change);
+        self.unpublished_edit = Some(change);
         self.hosted_permissions
             .retain(|permission| resolve_consent(session, permission).is_some());
         if let Some(GraphRequest {
@@ -3050,6 +2982,35 @@ impl Playback {
         }
     }
 
+    /// The change from the published graph to one with both edits.
+    fn combined_change(
+        &self,
+        session: &ProjectSession,
+        prior: GraphChange,
+        change: GraphChange,
+    ) -> GraphChange {
+        use GraphChange::{Edit, ListenerTempo, TakeTempo, Tempo};
+        match (prior, change) {
+            (TakeTempo, _) | (_, TakeTempo) if self.carrying_take => TakeTempo,
+            (Edit | ListenerTempo | TakeTempo, TakeTempo) => TakeTempo,
+            (ListenerTempo | TakeTempo, ListenerTempo) => ListenerTempo,
+            (ListenerTempo | TakeTempo, Edit) | (Edit, ListenerTempo) => {
+                self.edit_with_tempo(session)
+            }
+            _ if prior.changes_tempo() || change.changes_tempo() => Tempo,
+            _ => Edit,
+        }
+    }
+
+    /// A tempo change that comes with an edit. Launched slots continue only as they were.
+    fn edit_with_tempo(&self, session: &ProjectSession) -> GraphChange {
+        if (self.published.as_ref()).is_some_and(|graph| graph.same_slots(session)) {
+            GraphChange::ListenerTempo
+        } else {
+            GraphChange::Tempo
+        }
+    }
+
     fn prepare_live_change(
         &mut self,
         ctx: &Context,
@@ -3099,6 +3060,8 @@ impl Playback {
         self.external_midi.playing(self.playing);
         self.held_mix.clear();
         self.hosted_workers = bindings.workers;
+        let same_devices = (self.published.as_ref())
+            .is_some_and(|published| published.same_devices(&bindings.source));
         self.published = Some(bindings.source);
         self.render_extent = Some((target, bindings.duration));
         self.disk_observer = bindings.disk_observer;
@@ -3121,7 +3084,8 @@ impl Playback {
         {
             *stamp = target;
         }
-        if bindings.change == GraphChange::Routing
+        if bindings.change == GraphChange::Edit
+            && same_devices
             && let (Some(next), Some(old)) =
                 (&mut bindings.device_meters, self.device_meters.take())
             && let Some(output) = &self.output
@@ -3140,7 +3104,7 @@ impl Playback {
         self.cv_monitors = bindings.cv_monitors;
         self.stereo = bindings.stereo;
         if self.graph_target == Some(target) {
-            self.unpublished_non_routing_edit = None;
+            self.unpublished_edit = None;
             self.error = None;
         }
     }
@@ -3411,13 +3375,9 @@ impl Playback {
                             control.carry_take(target, map.tracks().clone());
                         }
                         match change {
-                            GraphChange::Routing
+                            GraphChange::Edit
                             | GraphChange::Presentation
-                            | GraphChange::PreserveRender
-                            | GraphChange::SessionGates
-                            | GraphChange::SessionSlotLength(_)
-                            | GraphChange::MidiNotes
-                            | GraphChange::Replace => match map {
+                            | GraphChange::PreserveRender => match map {
                                 Some(map) => control.publish_edit(target, renderer, map),
                                 None => control.publish(target, renderer),
                             },
@@ -3515,7 +3475,7 @@ impl Playback {
                         self.cv_monitors = cv_monitors;
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
-                        self.unpublished_non_routing_edit = None;
+                        self.unpublished_edit = None;
                         self.held_mix.clear();
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
@@ -4055,9 +4015,9 @@ impl Playback {
         }
         (self.graph_target == Some(target)
             && meters.graph.generation == target.generation
-            && match self.unpublished_non_routing_edit {
+            && match self.unpublished_edit {
                 Some(GraphChange::Tempo) => false,
-                Some(GraphChange::Replace) => {
+                Some(GraphChange::Edit) => {
                     (self.published.as_ref()).is_some_and(|graph| graph.same_layout(session))
                 }
                 _ => true,
@@ -5335,7 +5295,7 @@ fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
             Vec::new(),
             GraphDestination::Publish {
                 beat: 1.0,
-                change: GraphChange::Replace,
+                change: GraphChange::Edit,
             },
         )?;
         let (target, graph) = job.result.recv_timeout(Duration::from_secs(10))?;
@@ -5411,7 +5371,7 @@ fn render_workers_follow_graph_edits_with_lookahead_disabled()
                 Vec::new(),
                 GraphDestination::Publish {
                     beat: 0.0,
-                    change: GraphChange::Replace,
+                    change: GraphChange::Edit,
                 },
             )?;
             let (target, result) = job.result.recv_timeout(Duration::from_secs(10))?;
@@ -5611,7 +5571,7 @@ mod hosted_tests {
                 }],
             )
             .unwrap();
-        playback.update_graph_for_change(&ctx, &session, GraphChange::Routing);
+        playback.update_graph_for_change(&ctx, &session, GraphChange::Edit);
         let edited = stamp(&session);
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
@@ -5831,7 +5791,7 @@ mod hosted_tests {
                 let edited = session.document().with_manifest(manifest).unwrap();
                 session.replace(edited);
             }
-            playback.update_graph_for_change(&ctx, &session, GraphChange::Routing);
+            playback.update_graph_for_change(&ctx, &session, GraphChange::Edit);
             assert_eq!(
                 receipt.outcome(),
                 Some(ndms_realtime::HostedAttachOutcome::Withdrawn)

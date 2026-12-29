@@ -893,7 +893,7 @@ impl Desktop {
             let change = if matches!(tempo, Ok(true)) {
                 crate::playback::GraphChange::Tempo
             } else {
-                crate::playback::GraphChange::Replace
+                crate::playback::GraphChange::Edit
             };
             self.revision_changed_for_graph(ctx, change);
         }

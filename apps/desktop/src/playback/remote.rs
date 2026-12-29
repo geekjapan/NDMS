@@ -114,7 +114,7 @@ impl Playback {
             && self.pending.is_none()
             && self.hosted_install.is_none()
             && self.custom_replacement.is_none()
-            && self.unpublished_non_routing_edit.is_none()
+            && self.unpublished_edit.is_none()
             && self.listener_graph.transport.is_empty()
     }
 

@@ -160,7 +160,12 @@ const NOT_PLAYED: [&str; 10] = [
 ];
 
 fn same_except(old: &Value, next: &Value, ignored: &[&str]) -> bool {
-    let (Some(old), Some(next)) = (old.as_object(), next.as_object()) else {
+    // A project can leave out a device that has only default values.
+    let empty = serde_json::Map::new();
+    let [Some(old), Some(next)] = [old, next].map(|value| match value {
+        Value::Null => Some(&empty),
+        value => value.as_object(),
+    }) else {
         return old == next;
     };
     let ignored = |key: &str| NOT_PLAYED.contains(&key) || ignored.contains(&key);
@@ -695,7 +700,16 @@ fn instrument_edit(old: Row<'_>, next: Row<'_>) -> InstrumentEdit {
     }
     // The controls of a Sampler or Grain are also part of its sampler.
     let compatible = same_except(before, after, &["state", "params", "kind", "sampler"])
-        && same_except(&before["sampler"], &after["sampler"], &["params"])
+        // A Grain reads its root while it plays (devices/EngineDevices.cpp 497-504).
+        && same_except(
+            &before["sampler"],
+            &after["sampler"],
+            if kind == 10 {
+                &["params", "rootNote"]
+            } else {
+                &["params"]
+            },
+        )
         && ndms_instruments::compatible_control_edit(
             kind as i32,
             (old.document, before),

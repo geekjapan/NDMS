@@ -687,8 +687,7 @@ impl ScriptPanel {
         }
         match before {
             Some(before) if before != clock(session) => GraphChange::ListenerTempo,
-            Some(_) => GraphChange::Routing,
-            None => GraphChange::Replace,
+            _ => GraphChange::Edit,
         }
     }
 
