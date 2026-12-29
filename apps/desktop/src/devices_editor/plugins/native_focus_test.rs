@@ -98,7 +98,6 @@ fn native_editor_routes_keys_and_restores_parent_focus() {
 #[ignore = "requires private Xvfb, Openbox, xdotool, sibling workers and the self-built VST3 editor"]
 fn f1669_approved_insert_renders_native_changes_across_undo_and_redo() {
     use crate::devices_editor::tests::{frame, test_context, text_position};
-    use std::sync::atomic::AtomicBool;
 
     let binary = fixture_binary();
     let scanner = super::worker("ndms-plugin-scan").unwrap();
@@ -161,7 +160,7 @@ fn f1669_approved_insert_renders_native_changes_across_undo_and_redo() {
         let plan = app.playback.hosted_plan(session).unwrap();
         assert!(plan.is_active());
         let mut render = plan
-            .prepare_offline(session.document(), 48_000, &AtomicBool::new(false))
+            .prepare_offline(session.document(), 48_000, &Default::default())
             .unwrap();
         let mut tap = [[0.; 2]; 512];
         render
