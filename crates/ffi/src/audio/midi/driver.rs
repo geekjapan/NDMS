@@ -288,3 +288,70 @@ fn failed_reopen_ends_the_held_take_and_allows_retry_and_undo() {
     assert_eq!(nota_engine_redo(handle), NotaResult::Ok);
     assert_eq!(notes(), Some((1, 2, Some(60), Some(62))));
 }
+
+#[test]
+fn applied_inputs_and_mpe_survive_a_new_engine() {
+    use std::{fs, process::Command};
+    const CHILD: &str = "NDMS_MIDI_PREFERENCES_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("midi.json");
+        fs::write(
+            &file,
+            r#"{"disabledInputUids":["11"],"mpe":false,"mpeBendRange":24,"other":[7]}"#,
+        )
+        .unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "audio::midi::driver::applied_inputs_and_mpe_survive_a_new_engine",
+            ])
+            .env(CHILD, "1")
+            .env("NOTA_DATA_DIR", directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(data["other"], json!([7]));
+        assert_eq!(data["disabledInputUids"], json!(["22"]));
+        return;
+    }
+
+    let session = Session::new();
+    let handle = session.0;
+    attach(11);
+    attach(22);
+    assert_eq!(
+        unsafe { nota_midi_input_enabled(handle, c"11".as_ptr()) },
+        0
+    );
+    assert_eq!(nota_midi_mpe_enabled(handle), 0);
+    assert_eq!(nota_midi_mpe_bend_range(handle), 24);
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    assert!(!connected(11) && connected(22));
+    assert_eq!(
+        unsafe { nota_midi_set_input_enabled(handle, c"11".as_ptr(), 1) },
+        NotaResult::Ok
+    );
+    assert_eq!(
+        unsafe { nota_midi_set_input_enabled(handle, c"22".as_ptr(), 0) },
+        NotaResult::Ok
+    );
+    assert_eq!(nota_midi_set_mpe(handle, 1, 36), NotaResult::Ok);
+    assert!(!connected(11) && connected(22));
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    assert!(connected(11) && !connected(22));
+    drop(session);
+
+    let next = Session::new();
+    attach(11);
+    attach(22);
+    assert_eq!(nota_midi_mpe_enabled(next.0), 1);
+    assert_eq!(nota_midi_mpe_bend_range(next.0), 36);
+    assert_eq!(nota_midi_apply(next.0), NotaResult::Ok);
+    assert!(connected(11) && !connected(22));
+}
