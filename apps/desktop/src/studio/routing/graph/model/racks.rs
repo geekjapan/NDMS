@@ -329,6 +329,8 @@ impl Row {
             child.plugin_id.clone()
         } else if child.kind == -1 {
             "Empty".into()
+        } else if child.payload.rack().is_some() {
+            "Drum Rack".into()
         } else {
             registered_slug(stage, child.kind)
                 .map_or_else(|| format!("Device {}", child.kind), device_name)
