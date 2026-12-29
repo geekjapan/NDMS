@@ -289,9 +289,9 @@ struct Track {
 }
 
 impl Track {
-    fn release_events(&self, mut emit: impl FnMut(MidiEvent)) {
+    fn release_events(&self, channels: u16, mut emit: impl FnMut(MidiEvent)) {
         for channel in 0..16 {
-            if self.channels & (1 << channel) == 0 {
+            if channels & (1 << channel) == 0 {
                 continue;
             }
             emit(self.destination.event(
@@ -687,7 +687,7 @@ impl MidiTimeline {
     /// Release channels on this snapshot's destinations before switching graphs or bindings.
     pub fn release_events(&self, mut emit: impl FnMut(MidiEvent)) {
         for track in &self.tracks {
-            track.release_events(&mut emit);
+            track.release_events(track.channels, &mut emit);
         }
     }
 

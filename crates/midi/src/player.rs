@@ -227,7 +227,7 @@ pub struct MidiPlayer {
     repeats: Vec<Option<Repetition>>,
     return_tracks: Vec<Option<bool>>,
     chase: Vec<bool>,
-    resized: Vec<bool>,
+    edited_channels: Vec<u16>,
     scratch: Vec<Scheduled>,
     held: Vec<reconcile::Held>,
     changes_at_edit: Vec<(usize, MidiEvent)>,
@@ -273,7 +273,7 @@ impl MidiPlayer {
             repeats: vec![None; count],
             return_tracks: vec![None; count],
             chase: vec![false; count],
-            resized: vec![false; count],
+            edited_channels: vec![0; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
             held: Vec::with_capacity(MAX_BLOCK_EVENTS),
             changes_at_edit: Vec::with_capacity(MAX_BLOCK_EVENTS),
@@ -415,7 +415,7 @@ impl MidiPlayer {
         Some((slot.scene, position.saturating_sub(clock.frame(cycle, 0.0))))
     }
 
-    /// Rebind a graph whose only authored difference is one Session slot's length.
+    /// Rebind after editing one Session slot's length or MIDI notes.
     pub fn rebind_resized_slot(
         &mut self,
         old: &MidiTimeline,
@@ -503,8 +503,9 @@ impl MidiPlayer {
                 let new_index = slot_after(track, *index).expect("validated active slot");
                 let before = &old.tracks[track].slots[*index];
                 let after = &next.tracks[track].slots[new_index];
-                if before.length() != after.length() {
-                    self.resized[track] = before.midi().is_some();
+                if resized_slot == Some((track, before.scene)) && before.midi().is_some() {
+                    self.edited_channels[track] |= old.tracks[track].channels;
+                    self.chase[track] = true;
                 }
                 if before.rules.bypass && !after.rules.bypass {
                     let interval = follow_length(after);
@@ -1565,10 +1566,10 @@ impl MidiPlayer {
             }
 
             for (index, track) in timeline.tracks.iter().enumerate() {
-                if std::mem::take(&mut self.resized[index]) {
-                    // The old loop's note-offs may no longer occur on the new loop's clock.
-                    flush(track, self.position, &mut self.scratch)?;
-                    self.chase[index] = true;
+                // A cleared slot no longer lists the channels whose voices we must release.
+                let channels = std::mem::take(&mut self.edited_channels[index]);
+                if channels != 0 {
+                    flush_channels(track, channels, self.position, &mut self.scratch)?;
                 }
             }
 
@@ -2079,9 +2080,18 @@ struct ScheduleCallbacks<'a> {
 }
 
 fn flush(track: &Track, frame: u64, output: &mut Vec<Scheduled>) -> Result<(), MidiError> {
+    flush_channels(track, track.channels, frame, output)
+}
+
+fn flush_channels(
+    track: &Track,
+    channels: u16,
+    frame: u64,
+    output: &mut Vec<Scheduled>,
+) -> Result<(), MidiError> {
     let mut sink = Sink::new(output, MAX_BLOCK_EVENTS, frame..frame.saturating_add(1));
     let mut result = Ok(());
-    track.release_events(|event| {
+    track.release_events(channels, |event| {
         if result.is_ok() {
             result = sink.put(frame, event);
         }
