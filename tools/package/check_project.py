@@ -20,6 +20,44 @@ from package import ROOT, TARGETS, file_names, layout, signed_artifact_option, s
 from update import check_manifest
 
 
+def linux_runtime(root, binaries, document):
+    root = root.resolve(strict=True)
+    loader = root / "lib64/ld-linux-x86-64.so.2"
+    if not loader.resolve(strict=True).is_relative_to(root):
+        raise ValueError("Dynamic loader outside the sysroot")
+    paths = [root / prefix / "x86_64-linux-gnu" for prefix in ("lib", "usr/lib")]
+    runner = (loader, "--inhibit-cache", "--library-path", os.pathsep.join(map(str, paths)))
+    libraries = {}
+    for name, info in document["dependencies"].items():
+        listing = subprocess.run([*runner, "--list", binaries / name], check=True, timeout=10,
+                                 text=True, capture_output=True)
+        # glibc 2.27 --list exits successfully even for missing symbol versions.
+        if listing.stderr.strip():
+            raise ValueError(f"Loader diagnostics for {name}: {listing.stderr.strip()}")
+        loaded = set()
+        for line in listing.stdout.splitlines():
+            entry = line.strip().rsplit(" (", 1)[0]
+            if entry == "linux-vdso.so.1":
+                continue
+            soname, _, location = entry.partition(" => ")
+            path = Path(location or soname)
+            if not path.is_absolute() or not path.resolve(strict=True).is_relative_to(root):
+                raise ValueError(f"{name} resolved a library outside the sysroot: {entry}")
+            key = Path(soname).name
+            loaded.add(key)
+            if libraries.setdefault(key, path) != path:
+                raise ValueError(f"Inconsistent library resolution: {key}")
+        if not set(info["linked_libraries"]) <= loaded:
+            raise ValueError(f"Incomplete dynamic loader report for {name}")
+    hashes = {name: sha256(path) for name, path in libraries.items()}
+    build = document["source"]["binary_build_source"]
+    if not isinstance(build, dict) or "linux_sysroot" not in build:
+        raise ValueError("Missing build sysroot record")
+    if hashes.get("libc.so.6") != build["linux_sysroot"]["libc_sha256"]:
+        raise ValueError("Runtime libc differs from the build sysroot")
+    return runner, hashes
+
+
 def verify_pcm(path, reference):
     data = path.read_bytes()
     if len(data) != len(reference) or not data or len(data) % 8:
@@ -33,7 +71,7 @@ def verify_pcm(path, reference):
     return error
 
 
-def exercise(cli, work):
+def exercise(cli, work, *, runner=()):
     reference = ROOT / "tests/reference"
     pin = json.loads((reference / "reference.json").read_bytes())
     pcm = reference / "offline128.f32le"
@@ -49,7 +87,7 @@ def exercise(cli, work):
            "NDMS_DESKTOP_STATE_DIR": str(work / "state")}
 
     def run(*args):
-        result = subprocess.run([cli, *args], cwd=work, env=env, check=True,
+        result = subprocess.run([*runner, cli, *args], cwd=work, env=env, check=True,
                                 stdout=subprocess.PIPE, timeout=60)
         return json.loads(result.stdout)
 
@@ -123,23 +161,33 @@ def main():
     parser.add_argument("stage", type=Path)
     parser.add_argument("manifest_sha256")
     parser.add_argument("work", type=Path, help="new directory for projects and rendered PCM")
-    parser.add_argument("--linux-x11", action="store_true",
-                        help="also exercise AppRun, Undo, Redo and Save As in an offline Xvfb test environment")
+    linux = parser.add_mutually_exclusive_group()
+    linux.add_argument("--linux-x11", action="store_true",
+                       help="also exercise AppRun, Undo, Redo and Save As in an offline Xvfb test environment")
+    linux.add_argument("--linux-sysroot", type=Path,
+                       help="use the trusted x86_64 GNU sysroot loader and libraries for the headless checks")
     signed_artifact_option(parser)
     args = parser.parse_args()
     try:
         kind, _ = TARGETS[args.target]
         if args.linux_x11 and (kind != "linux" or Path("/dev/snd").exists()):
             raise ValueError("X11 exercise requires a Linux package and no /dev/snd")
+        if args.linux_sysroot and args.target != "x86_64-unknown-linux-gnu":
+            raise ValueError("Runtime sysroot check requires Linux x86_64")
         if args.work.resolve().is_relative_to(args.stage.resolve()):
             raise ValueError("Keep project results outside the package")
         check_manifest(args.target, args.stage, args.manifest_sha256)
         document = verify_package(args.target, args.stage, signed_artifact=args.signed_artifact)
-        smoke_versions(args.target, args.stage, document)
         binaries, _ = layout(args.stage, kind)
+        runner = ()
+        if args.linux_sysroot:
+            runner, libraries = linux_runtime(args.linux_sysroot, binaries.absolute(), document)
+        smoke_versions(args.target, args.stage, document, runner=runner)
         cli = binaries.absolute() / file_names(kind)[1]
         args.work.mkdir(mode=0o700)
-        report = exercise(cli, args.work.resolve())
+        report = exercise(cli, args.work.resolve(), runner=runner)
+        if args.linux_sysroot:
+            report["linux_sysroot_libraries"] = libraries
         if args.linux_x11:
             report["linux_x11"] = exercise_x11(args.stage, cli, args.work.resolve())
         report.update(target=args.target, version=document["version"],
