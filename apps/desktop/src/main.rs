@@ -1198,7 +1198,13 @@ impl Desktop {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(test)]
     fn save_working_copy(&mut self, ctx: &Context) -> bool {
+        self.write_working_copy(ctx, None)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn write_working_copy(&mut self, ctx: &Context, next: Option<&Transition>) -> bool {
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1227,7 +1233,7 @@ impl Desktop {
                 return false;
             }
         };
-        self.adopt_saved_copy(ctx, saved, Some(&backup))
+        self.finish_saved_copy(ctx, saved, Some(&backup), next)
     }
 
     fn begin_project_save(
@@ -1336,9 +1342,11 @@ impl Desktop {
                 } else {
                     match save.destination {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        SaveDestination::WorkingCopy => self.save_working_copy(ctx),
+                        SaveDestination::WorkingCopy => {
+                            self.write_working_copy(ctx, save.transition.as_ref())
+                        }
                         SaveDestination::Copy { path, version } => {
-                            self.save_to(ctx, &path, version)
+                            self.write_copy(ctx, &path, version, save.transition.as_ref())
                         }
                     }
                 }
@@ -1440,7 +1448,18 @@ impl Desktop {
         self.begin_project_save(ctx, SaveDestination::Copy { path, version }, transition)
     }
 
+    #[cfg(test)]
     fn save_to(&mut self, ctx: &Context, destination: &Path, version: bool) -> bool {
+        self.write_copy(ctx, destination, version, None)
+    }
+
+    fn write_copy(
+        &mut self,
+        ctx: &Context,
+        destination: &Path,
+        version: bool,
+        next: Option<&Transition>,
+    ) -> bool {
         let Some(workspace) = &self.workspace else {
             return false;
         };
@@ -1466,7 +1485,7 @@ impl Desktop {
                 return false;
             }
         };
-        self.adopt_saved_copy(ctx, document, None)
+        self.finish_saved_copy(ctx, document, None, next)
     }
 
     fn open_checked_out_version(&mut self, ctx: &Context, document: ProjectDocument) {
@@ -1492,6 +1511,16 @@ impl Desktop {
         document: ProjectDocument,
         previous: Option<&Path>,
     ) -> bool {
+        self.finish_saved_copy(ctx, document, previous, None)
+    }
+
+    fn finish_saved_copy(
+        &mut self,
+        ctx: &Context,
+        document: ProjectDocument,
+        previous: Option<&Path>,
+        next: Option<&Transition>,
+    ) -> bool {
         let path = document.root().to_path_buf();
         let workspace = self.workspace.as_mut().expect("workspace already checked");
         let new_location = workspace.path() != Some(path.as_path());
@@ -1515,22 +1544,25 @@ impl Desktop {
         match adopted {
             Ok(()) => {
                 self.dirty_since = None;
-                self.browser.reset_for_saved_copy();
-                self.scripts.reset();
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
-                if self
-                    .playback
-                    .update_graph_for_change(ctx, &workspace.session, change)
-                {
-                    self.studio
-                        .keep_held_slot_after_routing(workspace.session.stamp());
-                }
-                self.browser
-                    .poll_import_graph(ctx, &workspace.session, &self.playback);
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
                 let complete = layout.is_ok() && arrangement_layout.is_ok();
+                let closing = complete && next.is_some_and(Transition::quits);
+                if !closing {
+                    self.browser.reset_for_saved_copy();
+                    self.scripts.reset();
+                    if self
+                        .playback
+                        .update_graph_for_change(ctx, &workspace.session, change)
+                    {
+                        self.studio
+                            .keep_held_slot_after_routing(workspace.session.stamp());
+                    }
+                    self.browser
+                        .poll_import_graph(ctx, &workspace.session, &self.playback);
+                }
                 if !complete {
                     workspace.session.mark_recovered();
                     self.dirty_since = Some(Instant::now());
@@ -1553,7 +1585,9 @@ impl Desktop {
                 if let Some(backup) = previous {
                     message.push_str(&format!(" · Previous copy in {}", backup.display()));
                 }
-                self.reset_connections();
+                if !closing {
+                    self.reset_connections();
+                }
                 self.remember(path);
                 self.status(message);
                 self.update_save_location(new_location || !complete);

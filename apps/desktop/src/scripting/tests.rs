@@ -3918,7 +3918,7 @@ tool({name:"Versions",can:"destroy",params:{mode:{type:"text"}},run({mode}) {
 #[test]
 fn shutdown_waits_for_script_execution_and_verification_without_applying_results() {
     use eframe::egui::{ViewportCommand, ViewportId};
-    for checking in [true, false] {
+    for (checking, save) in [(true, false), (false, false), (true, true), (false, true)] {
         let ctx = Context::default();
         let mut app = crate::Desktop::empty(None, vec![]);
         app.replace(ndms_project::ProjectDocument::new(), &ctx);
@@ -3946,7 +3946,20 @@ fn shutdown_waits_for_script_execution_and_verification_without_applying_results
                 controller: None,
             });
         }
-        app.request_transition(crate::Transition::Quit, &ctx);
+        let root = tempfile::tempdir().unwrap();
+        if save {
+            let path = root.path().join("saved.nota");
+            assert!(app.save_as_destination(
+                &ctx,
+                Some(path.clone()),
+                false,
+                Some(crate::Transition::Quit)
+            ));
+            assert!(ndms_project::ProjectDocument::open(&path).is_ok());
+        } else {
+            app.request_transition(crate::Transition::Quit, &ctx);
+        }
+        let saved_stamp = app.workspace.as_ref().unwrap().session.stamp();
         let mut closed = || {
             ctx.run(Default::default(), |ctx| app.poll_shutdown(ctx))
                 .viewport_output[&ViewportId::ROOT]
@@ -3961,7 +3974,7 @@ fn shutdown_waits_for_script_execution_and_verification_without_applying_results
             run.send(Err(ScriptError::Cancelled)).ok().unwrap();
         }
         assert!(closed());
-        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), saved_stamp);
         assert!(!app.scripts.busy());
     }
 }
