@@ -1868,8 +1868,8 @@ impl Preferences {
             .map_or_else(String::new, |binding| ctx.format_shortcut(&binding))
     }
 
-    pub(crate) fn consume_bounce(&self, input: &mut InputState) -> bool {
-        let mut triggered = self.consume(input, PasteBounced);
+    pub(crate) fn consume_bounce(&self, input: &mut InputState, down: &mut bool) -> bool {
+        let mut triggered = false;
         let native = Modifiers::COMMAND.plus(Modifiers::SHIFT);
         if Slot::ALL.into_iter().any(|slot| {
             self.slot_binding(PasteBounced, slot) == Some(KeyboardShortcut::new(native, Key::V))
@@ -1877,21 +1877,23 @@ impl Preferences {
             // egui-winit replaces a paste key press with clipboard text and sends only
             // the key release when the system clipboard is empty.
             let modifiers = input.modifiers;
-            input.events.retain(|event| match event {
-                Event::Paste(_) if modifiers.matches_exact(native) => false,
-                Event::Key {
-                    key: Key::V,
-                    pressed: false,
-                    modifiers,
-                    ..
-                } if modifiers.matches_exact(native) => {
-                    triggered = true;
-                    false
-                }
-                _ => true,
+            input.events.retain(|event| {
+                let pressed = match event {
+                    Event::Paste(_) if modifiers.matches_exact(native) => true,
+                    Event::Key {
+                        key: Key::V,
+                        pressed,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_exact(native) => *pressed,
+                    _ => return true,
+                };
+                triggered |= !*down;
+                *down = pressed;
+                false
             });
         }
-        triggered
+        self.consume(input, PasteBounced) || triggered
     }
 
     pub fn consume(&self, input: &mut InputState, command: Shortcut) -> bool {

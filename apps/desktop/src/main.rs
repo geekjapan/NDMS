@@ -553,6 +553,7 @@ struct Desktop {
     notice: Option<Notice>,
     export: Option<files::ExportJob>,
     freeze: Option<freeze::Job>,
+    bounce_key_down: bool,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
@@ -780,6 +781,7 @@ impl Desktop {
             notice: None,
             export: None,
             freeze: None,
+            bounce_key_down: false,
             export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
@@ -5079,6 +5081,21 @@ impl Desktop {
     }
 
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if self.bounce_key_down {
+            ctx.input_mut(|input| {
+                self.bounce_key_down = input.focused && !input.key_released(egui::Key::V);
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        Event::Key {
+                            key: egui::Key::V,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                });
+            });
+        }
         if self.modal.is_some()
             || midi_monitor::ports::editing(ctx)
             || self.operation_modal_active()
@@ -5250,7 +5267,7 @@ impl Desktop {
                 if arrangement_visible
                     && !popup_open
                     && input.focused
-                    && shortcuts.consume_bounce(input)
+                    && shortcuts.consume_bounce(input, &mut self.bounce_key_down)
                 {
                     actions.push(Action::PasteBounced(workspace.session.stamp(), None));
                 }

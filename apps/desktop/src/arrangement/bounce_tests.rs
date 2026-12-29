@@ -8,13 +8,7 @@ pub(super) fn select_range(ui: &mut Harness, name: &str, from: f32, to: f32) {
     let beat = ui.workspace().arrangement.pixels_per_beat as f32;
     let at = |time: f32| pos2(lane.left() + beat * time, lane.center().y);
     let (start, end) = (at(from), at(to));
-    let shift = Modifiers::SHIFT;
-    ui.frame_with_modifiers(
-        vec![Event::PointerMoved(start), pointer_with(start, true, shift)],
-        shift,
-    );
-    ui.frame_with_modifiers(vec![Event::PointerMoved(end)], shift);
-    ui.frame_with_modifiers(vec![pointer_with(end, false, shift)], shift);
+    shift_drag(ui, start, end);
     let range = ui
         .workspace()
         .arrangement
@@ -27,11 +21,29 @@ pub(super) fn select_range(ui: &mut Harness, name: &str, from: f32, to: f32) {
     );
     assert_eq!(
         range.tracks,
-        vec![ui.workspace().session.track_id(0).unwrap()]
+        vec![
+            ui.workspace()
+                .song
+                .tracks
+                .iter()
+                .find(|track| track.title == name)
+                .unwrap()
+                .id
+        ]
     );
     let output = ui.frame(vec![]);
     click(ui, title(row(&output, "Print")), Modifiers::NONE);
     assert!(ui.workspace().arrangement.time_range.is_none());
+}
+
+fn shift_drag(ui: &mut Harness, start: Pos2, end: Pos2) {
+    let shift = Modifiers::SHIFT;
+    ui.frame_with_modifiers(
+        vec![Event::PointerMoved(start), pointer_with(start, true, shift)],
+        shift,
+    );
+    ui.frame_with_modifiers(vec![Event::PointerMoved(end)], shift);
+    ui.frame_with_modifiers(vec![pointer_with(end, false, shift)], shift);
 }
 
 fn selected() -> Harness {
@@ -162,16 +174,8 @@ fn f1858_native_paste_release_cancel_and_changed_project_discard_the_result() {
         ..command()
     };
     ui.frame_with_modifiers(vec![Event::Paste("synthetic".into())], modifiers);
-    ui.frame_with_modifiers(
-        vec![Event::Key {
-            key: egui::Key::V,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers,
-        }],
-        modifiers,
-    );
+    assert!(ui.app.freeze.is_some());
+    release_v(&mut ui, modifiers);
     assert!(ui.app.freeze.is_some());
     ui.app.dispatch(Action::CancelFreeze, &ui.ctx);
     finish(&mut ui);
@@ -193,4 +197,78 @@ fn f1858_native_paste_release_cancel_and_changed_project_discard_the_result() {
     assert_eq!(manifest(&ui), &changed);
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(manifest(&ui), &before);
+}
+
+fn release_v(ui: &mut Harness, modifiers: Modifiers) {
+    ui.frame_with_modifiers(
+        vec![Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }],
+        modifiers,
+    );
+}
+
+#[test]
+fn f1858_one_paste_per_key_and_empty_clipboard_can_bounce_audio_in_place() {
+    let mut ui = selected();
+    let modifiers = Modifiers {
+        shift: true,
+        ..command()
+    };
+    ui.frame_with_modifiers(vec![Event::Paste("synthetic".into())], modifiers);
+    finish(&mut ui);
+    ready(&mut ui);
+    let before = manifest(&ui).clone();
+    let original = print_pcm(&ui).to_vec();
+    release_v(&mut ui, modifiers);
+    assert!(ui.app.freeze.is_none(), "key release repeated the paste");
+    select_range(&mut ui, "Print", 5., 6.);
+    release_v(&mut ui, modifiers);
+    assert!(ui.app.freeze.is_some());
+    finish(&mut ui);
+    let clips = manifest(&ui)["tracks"][1]["audioClips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0]["name"], "Print");
+    assert_eq!(print_pcm(&ui).len(), original.len());
+    assert!(print_pcm(&ui).iter().any(|frame| frame[0].abs() > 0.001));
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(manifest(&ui), &before);
+    assert_eq!(print_pcm(&ui), original);
+}
+
+#[test]
+fn f1858_a_new_multitrack_selection_replaces_the_last_single_source() {
+    let mut ui = selected();
+    let frame = ui.frame(vec![]);
+    let source = row(&frame, "Source arrangement lane");
+    let print = row(&frame, "Print arrangement lane");
+    shift_drag(
+        &mut ui,
+        pos2(source.left() + 128., source.center().y),
+        pos2(print.left() + 192., print.center().y),
+    );
+    let workspace = ui.workspace();
+    let track = workspace.session.track_id(1).unwrap();
+    assert!(
+        !workspace
+            .arrangement
+            .can_paste_bounced(&workspace.session, track)
+    );
+    let stamp = workspace.session.stamp();
+    ui.app
+        .dispatch(Action::PasteBounced(stamp, Some((track, 3.))), &ui.ctx);
+    assert!(ui.app.freeze.is_none());
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+    assert!(
+        ui.app
+            .notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("just one track")
+    );
 }
