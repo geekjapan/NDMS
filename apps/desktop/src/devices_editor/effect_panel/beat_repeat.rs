@@ -325,7 +325,7 @@ fn timeline(ui: &mut Ui, panel: &Panel<'_>, bar: f32, interval: f32, grid: f32) 
                 .fold(0.0, f32::max);
             let ink = match kind.round() as u8 {
                 1 => slice,
-                2 => slice.gamma_multiply(0.25 + 0.6 * gain.clamp(0.0, 1.0)),
+                2 => slice.gamma_multiply_u8((60.0 + 150.0 * gain.clamp(0.0, 1.0)) as u8),
                 _ => dry,
             };
             let height = (((level + 48.0) / 48.0).clamp(0.0, 1.0) * area.height()).max(2.0);
@@ -412,11 +412,14 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         .filter(|beats| *beats > 0.0);
     let slice = live_slice.unwrap_or(grid) / interval;
     let gate_end = |off: f32, gate: f32| (off + gate.max(slice)).min(1.0);
+    let mut active = None;
     if let Some(g) = plot.drag(ui) {
         let d_off = (g.start.x - x(off)).abs();
         let d_gate = (g.start.x - x(gate_end(off, gate))).abs();
         let f = (g.at.x - rect.left()) / rect.width();
+        active = Some(OFFSET);
         if d_gate <= 8.0 && d_gate < d_off {
+            active = Some(GATE);
             let next = choice(f64::from(f - off), 16);
             gate = panel.edit(g, GATE, next as f64 / 16.0) as f32;
         } else {
@@ -458,13 +461,22 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
             }
         }
     }
-    p.vline(x(off), rect.y_range(), Stroke::new(1.5, role("VizInk")));
+    // BeatRepeatViews.cs:204-206
+    let line = |index: usize, rest: &'static str| {
+        let token = if active == Some(index) {
+            "Accent"
+        } else {
+            rest
+        };
+        Stroke::new(1.5, role(token))
+    };
+    p.vline(x(off), rect.y_range(), line(OFFSET, "VizInk"));
     p.extend(Shape::dashed_line(
         &[
             egui::pos2(x(end), rect.top()),
             egui::pos2(x(end), rect.bottom()),
         ],
-        Stroke::new(1.5, role("TextSecondary")),
+        line(GATE, "TextSecondary"),
         3.0,
         3.0,
     ));
@@ -575,7 +587,13 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, later: usize) {
     });
     p.add(Shape::line(curve(cutoff, width), Stroke::new(1.7, ink)));
     if enabled {
-        p.circle_stroke(point(f, cutoff, width), 4.0, Stroke::new(1.5, ink));
+        // FilterGraphBase.cs:136
+        let core = if plot.gesture.is_some() {
+            ink
+        } else {
+            role("BgSunken")
+        };
+        p.circle(point(f, cutoff, width), 4.0, core, Stroke::new(1.5, ink));
     }
     ui.label(format!(
         "{} · {:.0} Hz · {:.2} oct",
