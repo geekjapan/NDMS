@@ -8,7 +8,7 @@ use std::sync::{
     },
 };
 
-use ndms_engine::{NodeId, Renderer, SessionObserver};
+use ndms_engine::{NodeId, Renderer, SessionObserver, TrackMap};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::{GraphStamp, SessionRequestId, Shared};
@@ -364,12 +364,7 @@ impl Audio {
 
     /// Continue the running take on the graph that replaces its own, on the same source track.
     /// A take armed just before that graph was published may still be queued.
-    pub(super) fn carry(
-        &mut self,
-        from: GraphStamp,
-        to: GraphStamp,
-        tracks: Option<&[Option<usize>]>,
-    ) {
+    pub(super) fn carry(&mut self, from: GraphStamp, to: GraphStamp, tracks: Option<&TrackMap>) {
         for _ in 0..QUEUE_CAPACITY {
             if self.active.is_none() {
                 self.active = self.pending.pop().ok();
@@ -398,7 +393,7 @@ impl Audio {
             && let Some(writer) = &mut active.writer
             && let NodeId::Track(track) = writer.node
         {
-            match tracks.get(track).copied().flatten() {
+            match tracks.next(track) {
                 Some(track) => writer.node = NodeId::Track(track),
                 None => writer.publication.fail(BusCaptureFault::SourceUnavailable),
             }

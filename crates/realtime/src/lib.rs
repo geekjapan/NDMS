@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 pub use ndms_engine::SessionMeter;
 #[cfg(unix)]
 use ndms_engine::workgroup::AudioUnitWorkgroups;
-use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError};
+use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError, TrackMap};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -270,7 +270,7 @@ struct Graph {
     previews: Arc<mix::Previews>,
     effect_previews: Arc<effect_preview::Previews>,
     // The new index of every outgoing track, when the running take continues here.
-    take_tracks: Option<Box<[Option<usize>]>>,
+    take_tracks: Option<TrackMap>,
 }
 
 #[derive(Clone, Copy)]
@@ -797,7 +797,7 @@ pub struct Control {
     pending_hosted_attach: Option<PendingHostedAttach>,
     listener_applied: Option<Arc<AtomicBool>>,
     // The track order that the next publication gives a running take.
-    take_tracks: Option<(GraphStamp, Box<[Option<usize>]>)>,
+    take_tracks: Option<(GraphStamp, TrackMap)>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -961,8 +961,8 @@ impl Control {
     }
 
     /// Keep the running take through the next publication, which must have this stamp.
-    /// `tracks` holds the new index of every track of the graph published before it.
-    pub fn carry_take(&mut self, stamp: GraphStamp, tracks: Box<[Option<usize>]>) {
+    /// `tracks` starts from the graph published before it.
+    pub fn carry_take(&mut self, stamp: GraphStamp, tracks: TrackMap) {
         self.take_tracks = Some((stamp, tracks));
     }
 
@@ -2675,12 +2675,12 @@ impl AudioEndpoint {
                     graph.stamp,
                     &graph.renderer,
                     takes_tempo,
-                    graph.take_tracks.as_deref(),
+                    graph.take_tracks.as_ref(),
                 );
                 self.bus.carry(
                     current.render_stamp,
                     graph.render_stamp,
-                    graph.take_tracks.as_deref(),
+                    graph.take_tracks.as_ref(),
                 );
             }
             graph

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ndms_engine::{Renderer, SceneError, SessionObserver, SessionTransition};
+use ndms_engine::{Renderer, SceneError, SessionObserver, SessionTransition, TrackMap};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::GraphStamp;
@@ -606,7 +606,7 @@ impl SessionAudio {
     }
 
     /// Keep the pass open on the next graph. Slots that graph could not continue stop.
-    /// `tracks` holds the new index of every outgoing track, or nothing for the same order.
+    /// Without `tracks`, both graphs have the same track order.
     #[allow(clippy::too_many_arguments)]
     pub fn carry_take(
         &mut self,
@@ -616,7 +616,7 @@ impl SessionAudio {
         next: GraphStamp,
         renderer: &Renderer,
         tempo: bool,
-        tracks: Option<&[Option<usize>]>,
+        tracks: Option<&TrackMap>,
     ) {
         let landing = renderer.position();
         self.shift_capture_clock(frame, landing);
@@ -626,7 +626,7 @@ impl SessionAudio {
         }
         for track in 0..previous.session_track_count() {
             let continued = match tracks {
-                Some(tracks) => tracks.get(track).copied().flatten(),
+                Some(tracks) => tracks.next(track),
                 None => Some(track),
             };
             if let Some(scene) = previous.active_slot(track)

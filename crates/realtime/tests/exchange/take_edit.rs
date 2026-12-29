@@ -2,7 +2,7 @@
 // Nota ea4778c2 publishes an edited graph under a running take and follows tracks by ID.
 
 use super::*;
-use ndms_engine::SlotCapture;
+use ndms_engine::{SlotCapture, TrackMap};
 use ndms_realtime::{AudioEndpoint, BusCapture, Control, SessionEvent, SessionPass};
 
 const BLOCK: usize = 96;
@@ -160,7 +160,7 @@ fn every_kind_of_edit_leaves_the_same_recorded_samples_as_an_unedited_take() {
         take.run(3);
         for edit in 1..=3 {
             take.control
-                .carry_take(revision(edit), Box::new([Some(0), Some(1)]));
+                .carry_take(revision(edit), TrackMap::new(&["a", "b"], &["a", "b"]));
             publish(
                 &mut take.control,
                 revision(edit),
@@ -211,19 +211,25 @@ fn a_recorded_track_is_followed_when_tracks_are_added_removed_and_reordered() {
     take.run(3);
     // Move the source to the end, then insert a track before it, then remove the first two.
     // The last two edits reach the same callback.
-    take.control
-        .carry_take(revision(1), Box::new([Some(0), Some(2), Some(1)]));
+    take.control.carry_take(
+        revision(1),
+        TrackMap::new(&["a", "b", "c"], &["a", "c", "b"]),
+    );
     take.control
         .publish(revision(1), material.gains(&[0.25, 0.75, 1.0]))
         .unwrap();
     take.run(3);
-    take.control
-        .carry_take(revision(2), Box::new([Some(1), Some(2), Some(3)]));
+    take.control.carry_take(
+        revision(2),
+        TrackMap::new(&["a", "c", "b"], &["new", "a", "c", "b"]),
+    );
     take.control
         .publish(revision(2), material.gains(&[0.1, 0.25, 0.75, 1.0]))
         .unwrap();
-    take.control
-        .carry_take(revision(3), Box::new([None, None, Some(0), Some(1)]));
+    take.control.carry_take(
+        revision(3),
+        TrackMap::new(&["new", "a", "c", "b"], &["c", "b"]),
+    );
     take.control
         .publish(revision(3), material.gains(&[0.75, 1.0]))
         .unwrap();
@@ -243,7 +249,7 @@ fn removing_the_recorded_bus_keeps_its_frames_and_the_session_pass() {
     let mut take = Take::start(material.gains(&[0.5, 1.0]), NodeId::Track(1));
     take.run(4);
     take.control
-        .carry_take(revision(1), Box::new([Some(0), None]));
+        .carry_take(revision(1), TrackMap::new(&["a", "b"], &["a"]));
     take.control
         .publish(revision(1), material.gains(&[0.5]))
         .unwrap();
@@ -265,7 +271,7 @@ fn an_edit_published_before_the_first_recorded_block_does_not_reject_the_take() 
 
     let mut take = Take::start(material.gains(&[0.5, 1.0]), NodeId::Track(1));
     take.control
-        .carry_take(revision(1), Box::new([Some(1), Some(0)]));
+        .carry_take(revision(1), TrackMap::new(&["a", "b"], &["b", "a"]));
     take.control
         .publish(revision(1), material.gains(&[1.0, 0.5]))
         .unwrap();
@@ -317,7 +323,7 @@ fn a_carried_pass_reports_the_slots_the_next_graph_does_not_continue() {
     };
     take.run(2);
     take.control
-        .carry_take(revision(1), Box::new([Some(0), Some(1)]));
+        .carry_take(revision(1), TrackMap::new(&["a", "b"], &["a", "b"]));
     take.control
         .publish_routing_edit(revision(1), material.renderer(tracks(false)))
         .unwrap();
@@ -360,7 +366,7 @@ fn a_publication_that_does_not_carry_still_ends_the_take() {
     take.run(2);
     // A mapping belongs to one publication.
     take.control
-        .carry_take(revision(1), Box::new([Some(0), Some(1)]));
+        .carry_take(revision(1), TrackMap::new(&["a", "b"], &["a", "b"]));
     take.control
         .publish(revision(1), material.gains(&[0.5, 1.0]))
         .unwrap();
