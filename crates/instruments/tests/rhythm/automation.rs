@@ -314,3 +314,44 @@ fn handoff_restores_authored_targets_even_when_the_macro_knob_did_not_move() {
         assert!(!fits(&other));
     }
 }
+
+#[test]
+fn pattern_selection_survives_a_kit_handoff_but_not_a_stop_or_seek() {
+    let mut a = new(None, Value::Null, 48000).unwrap();
+    let mut b = new(None, Value::Null, 48000).unwrap();
+    let scope = b.observe_synth_scope().unwrap();
+    let playing_bank = || {
+        let mut values = [0.; 21];
+        scope.read(&mut values);
+        values[1]
+    };
+    assert_no_heap(|| {
+        a.set_automated_parameter(94, 1.);
+        a.set_transport(0., 2048., true);
+        render::<512>(&mut a, None);
+        b.set_automated_parameter(94, 1.);
+        b.set_automated_parameter(93, 1.);
+        b.continue_rhythm_from(&mut a);
+        b.set_transport(0.25, 2048., true);
+        render::<512>(&mut b, None);
+        assert_eq!(playing_bank(), 0.);
+        b.set_transport(1., 2048., true);
+        render::<512>(&mut b, None);
+        assert_eq!(playing_bank(), 3.);
+        b.set_transport(1.25, 2048., false);
+        b.set_automated_parameter(93, 1. / 3.);
+        b.set_transport(1.25, 2048., true);
+        render::<512>(&mut b, None);
+        assert_eq!(playing_bank(), 1.);
+        b.set_automated_parameter(93, 2. / 3.);
+        b.release_for_playback_seek();
+        b.set_transport(2., 2048., true);
+        render::<512>(&mut b, None);
+        assert_eq!(playing_bank(), 2.);
+        b.set_automated_parameter(93, 0.);
+        b.reset();
+        b.set_transport(1., 2048., true);
+        render::<128>(&mut b, None);
+        assert_eq!(playing_bank(), 0.);
+    });
+}

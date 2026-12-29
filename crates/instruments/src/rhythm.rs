@@ -881,6 +881,7 @@ impl Rhythm {
     }
 
     pub(crate) fn continue_pattern_from(&mut self, previous: &Self) {
+        self.beat = previous.beat;
         self.play_bank = previous.play_bank;
         self.last_step = previous.last_step;
         self.last_triggered_step = previous.last_triggered_step;
@@ -1304,6 +1305,13 @@ impl VoiceEngine for Rhythm {
         self.set_samples_per_beat(samples_per_beat);
         if !beat.is_finite() {
             return;
+        }
+        if !playing {
+            self.play_bank = self.bank();
+            self.last_step = None;
+            self.last_triggered_step = None;
+        } else if self.playing && (self.beat - beat).abs() * self.samples_per_beat > 2. {
+            self.last_triggered_step = None;
         }
         self.beat = beat;
         if playing {

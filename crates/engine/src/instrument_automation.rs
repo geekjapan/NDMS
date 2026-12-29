@@ -27,6 +27,7 @@ struct Lane {
     curve: Automation,
     applied: Option<f32>,
     can_restart_release: bool,
+    rhythm_bank: bool,
 }
 
 pub(crate) struct InstrumentAutomation {
@@ -189,6 +190,7 @@ impl InstrumentAutomation {
                 curve,
                 applied: None,
                 can_restart_release: false,
+                rhythm_bank: target_kind == 12 && id == "bank",
             });
         }
         if !prepared.lanes.is_empty() {
@@ -383,6 +385,17 @@ impl InstrumentAutomation {
             } else {
                 value.clamp(0.0, 1.0)
             };
+            lane.applied = Some(value);
+            // RhythmMachine samples a bank lane at the unswung grid beat.
+            // A seek can start inside the delay before an odd step fires.
+            let value = if lane.rhythm_bank {
+                let step = (beat * 4. + 1e-9).floor() * 0.25;
+                let next = clock.instrument_sample(step + 0.25) - frame as f64;
+                *span = (*span).min((next - 1e-7).ceil().max(1.) as usize);
+                lane.curve.value_at(step + 1e-7).clamp(0., 1.)
+            } else {
+                value
+            };
             match (lane.address, &mut *instrument) {
                 (Address::Instrument(index), TrackInstrument::Leaf(leaf)) => {
                     leaf.set_automated_parameter(index, value);
@@ -398,7 +411,6 @@ impl InstrumentAutomation {
                 }
                 _ => {}
             }
-            lane.applied = Some(value);
         }
     }
 }

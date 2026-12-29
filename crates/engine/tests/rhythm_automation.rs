@@ -228,3 +228,27 @@ fn snare_punch_and_macro_reverb_tail_follow_their_own_pad() {
     allocator::assert_no_heap(|| live.process(&mut audio));
     assert!(audio.iter().flatten().any(|v| v.abs() > 0.001));
 }
+
+#[test]
+fn swung_bank_lane_uses_the_sixteenth_grid_even_when_seeking_into_the_delay() {
+    let mut bytes = with_parameter_value(12, Some(&kit()), 5, 0.).unwrap();
+    // Only bank B has a snare on step two.
+    let snare = 4 + 95 * 4 + 4 + (8 * 16 + 16 + 1) * 3;
+    bytes[snare..snare + 3].copy_from_slice(&[1, 196, 0]);
+    for (before, after, audible) in [(0., 1. / 3., false), (1. / 3., 0., true)] {
+        let mut bank = lane("bank", before);
+        bank["points"] = json!([{"beat":0.,"value":before},
+            {"beat":0.3125,"value":before},{"beat":0.3125,"value":after}]);
+        let mut renderer = song(12, &bytes, vec![lane("swing", 1.), bank], 48000);
+        for start in [0, 8000] {
+            renderer.seek(start);
+            let notes = renderer.render(9600 - start as usize, 73).unwrap();
+            let at = notes.frames.iter().position(|f| f[0].abs() > 0.0001);
+            assert_eq!(
+                at,
+                audible.then_some(9000 - start as usize),
+                "{start} {before}"
+            );
+        }
+    }
+}
