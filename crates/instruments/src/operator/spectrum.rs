@@ -57,22 +57,39 @@ impl Spectrum {
         let head = self.head.load(Relaxed) as usize;
         let samples: [f32; RING] =
             std::array::from_fn(|i| f32::from_bits(self.ring[(head + i) % RING].load(Relaxed)));
+        // Advance independent Goertzel filters together, keeping the recurrence for each bin.
         let mut magnitudes = [0.; BINS];
         let mut peak = 1e-9_f64;
-        for (k, magnitude) in magnitudes[..bars.len()].iter_mut().enumerate() {
-            let frequency = (k + 1) as f64 * base;
-            if frequency > self.rate * 0.45 {
+        const WIDTH: usize = 8;
+        for first in (0..bars.len()).step_by(WIDTH) {
+            let mut count = 0;
+            let mut coefficients = [(0., 0.); WIDTH];
+            for (i, pair) in coefficients.iter_mut().enumerate() {
+                let frequency = (first + i + 1) as f64 * base;
+                if frequency > self.rate * 0.45 || first + i >= bars.len() {
+                    break;
+                }
+                *pair = (TAU * frequency / self.rate).sin_cos();
+                count += 1;
+            }
+            if count == 0 {
                 break;
             }
-            let (sin, cos) = (TAU * frequency / self.rate).sin_cos();
-            let (mut last, mut previous) = (0., 0.);
+            let mut last = [0.; WIDTH];
+            let mut previous = [0.; WIDTH];
             for &sample in &samples {
-                let next = f64::from(sample) + 2. * cos * last - previous;
-                previous = last;
-                last = next;
+                for i in 0..WIDTH {
+                    let next = f64::from(sample) + 2. * coefficients[i].1 * last[i] - previous[i];
+                    previous[i] = last[i];
+                    last[i] = next;
+                }
             }
-            *magnitude = (last - previous * cos).hypot(previous * sin);
-            peak = peak.max(*magnitude);
+            for i in 0..count {
+                let (sin, cos) = coefficients[i];
+                let magnitude = (last[i] - previous[i] * cos).hypot(previous[i] * sin);
+                magnitudes[first + i] = magnitude;
+                peak = peak.max(magnitude);
+            }
         }
         for (bar, magnitude) in bars.iter_mut().zip(magnitudes) {
             *bar = (magnitude / peak) as f32;

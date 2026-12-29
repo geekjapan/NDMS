@@ -455,3 +455,22 @@ fn f1121_operator_preserves_the_spectrum_and_follows_one_trigger_across_all_four
     assert_eq!(scope.read(&mut data), 40);
     assert_eq!(data, idle[..40]);
 }
+
+#[test]
+fn f1121_operator_limits_harmonics_and_normalizes_short_reads_before_master_gain() {
+    let mut synth = instrument(9, &[("volume", 0.), ("denvexp", 1.)]);
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut audio = [[0.; 2]; 12];
+    synth.process(&mut audio, &[note(1, 120, true)]);
+    assert_eq!(audio, [[0.; 2]; 12]);
+    let mut data = [0.; 40];
+    assert_eq!(scope.read(&mut data), 40);
+    assert_eq!(data[0].max(data[1]), 1.);
+    assert_eq!(data[2..32], [0.; 30]);
+    // A is linear but D's bend makes all four operators track the start of the stage.
+    assert!((data[33] - 0.25).abs() < 1e-6);
+    let mut short = [f32::NAN; 2];
+    assert_eq!(scope.read(&mut short[..1]), 1);
+    assert_eq!(short[0], 1.);
+    assert!(short[1].is_nan());
+}
