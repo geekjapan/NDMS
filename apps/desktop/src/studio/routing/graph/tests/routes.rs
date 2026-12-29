@@ -441,5 +441,5 @@ fn f0317_the_key_of_one_part_leaves_that_part() {
     let commands = graph.click(&session, "Disconnect").commands;
     let changed = edited(&mut session, &commands, "/tracks/1/devices/0");
     assert_eq!(changed["sidechainSource"], -1);
-    assert_eq!(changed["sidechainPart"], -1);
+    assert!(changed["sidechainPart"].is_null());
 }
