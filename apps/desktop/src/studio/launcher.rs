@@ -16,11 +16,11 @@ use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNIN
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 use super::{
-    MAX_SCENES, SessionClipDetail, SessionLayout, StudioInput, StudioLaunch, StudioPlayback,
-    StudioRuntime, index, label, project_tracks, scene_count, track_name,
+    MAX_SCENES, SessionClipDetail, SessionLayout, SlotClipboard, StudioInput, StudioLaunch,
+    StudioPlayback, StudioRuntime, index, label, project_tracks, scene_count, track_name,
 };
 
-use super::authoring::Target;
+use super::authoring::{SlotAddress, Target};
 
 mod slot_length;
 
@@ -168,7 +168,7 @@ impl SessionGrid {
                 let source_slots = array(&track["sessionSlots"]);
                 let slots = source_slots
                     .iter()
-                    .filter(|_| kind != TrackKind::Group)
+                    .filter(|_| kind.editable())
                     .filter_map(|slot| {
                         let scene = index(&slot["scene"]).unwrap_or(0);
                         if scene >= scene_count {
@@ -278,13 +278,10 @@ impl SessionGrid {
     fn visible_tracks<'a>(
         &'a self,
         folded: &'a BTreeSet<TrackId>,
-        show_cue: bool,
     ) -> impl Iterator<Item = &'a TrackColumn> {
         self.tracks
             .iter()
-            .filter(move |track| {
-                show_cue || track.kind != TrackKind::Return || !track.slots.is_empty()
-            })
+            .filter(|track| track.kind != TrackKind::Return)
             .filter(move |track| track.ancestors.iter().all(|id| !folded.contains(id)))
     }
 
@@ -293,17 +290,18 @@ impl SessionGrid {
         if self.scene_count == 0 {
             return Vec::new();
         }
-        self.visible_tracks(folded, false)
-            .filter(|track| track.kind != TrackKind::Return)
-            .map(|track| track.id)
-            .collect()
+        self.visible_tracks(folded).map(|track| track.id).collect()
     }
 
     pub(super) fn show(
         &self,
         ui: &mut Ui,
         runtime: &StudioRuntime,
-        (session, held): (&ProjectSession, &mut Option<HeldSlot>),
+        (session, held, clipboard): (
+            &ProjectSession,
+            &mut Option<HeldSlot>,
+            &mut Option<SlotClipboard>,
+        ),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
         (layout, selected, show_cue, fold_id): (SessionLayout, Option<Target>, bool, egui::Id),
@@ -314,6 +312,11 @@ impl SessionGrid {
             track_headers,
         } = layout;
         let stamp = session.stamp();
+        if clipboard.is_some_and(|slot| {
+            session.session_clip_id(slot.source.track, slot.source.scene) != Some(slot.clip)
+        }) {
+            *clipboard = None;
+        }
         let language = track_menu.language;
         let tr = |s: &'static str| language.text(s);
         let mut input = StudioInput::default();
@@ -647,8 +650,13 @@ impl SessionGrid {
         let folded = ui
             .data(|data| data.get_temp::<BTreeSet<TrackId>>(fold_id))
             .unwrap_or_default();
-        let visible: Vec<_> = self.visible_tracks(&folded, show_cue).collect();
+        let mut visible: Vec<_> = self.visible_tracks(&folded).collect();
         let navigation = GridNavigation::begin(ui, stamp, orientation, &visible, self.scene_count);
+        visible.extend(
+            self.tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Return),
+        );
         if let Some(target) = navigation.request {
             input.selection = Some(target);
             if let Target::Slot { track, .. } = target {
@@ -662,6 +670,7 @@ impl SessionGrid {
             launch,
             stamp,
             held,
+            clipboard,
             edit,
             input: &mut input,
             track_menu,
@@ -681,7 +690,11 @@ impl SessionGrid {
     }
 
     fn show_down(&self, ui: &mut Ui, tracks: &[&TrackColumn], controls: &mut GridControls<'_>) {
-        let track_width = TRACK_WIDTH + controls.cue_room();
+        let track_width = if tracks.iter().any(|track| track.kind == TrackKind::Group) {
+            SCENE_WIDTH
+        } else {
+            TRACK_WIDTH
+        } + controls.cue_room();
         let scroll = egui::ScrollArea::horizontal()
             .id_salt("session-tracks")
             .auto_shrink([false, false])
@@ -702,6 +715,11 @@ impl SessionGrid {
                             });
                         });
                     }
+                    lane_cell(ui, track_width, |ui| {
+                        ui.spacing_mut().item_spacing.x = EDIT_GAP;
+                        controls.master_header(ui, track_width - 49. - EDIT_GAP);
+                        controls.mixer_button(ui, None);
+                    });
                 });
                 if tracks.iter().any(|track| track.kind == TrackKind::Audio) {
                     ui.horizontal(|ui| {
@@ -748,6 +766,7 @@ impl SessionGrid {
                                             });
                                         });
                                     }
+                                    blank_cell(ui, track_width);
                                 });
                             });
                         }
@@ -786,7 +805,7 @@ impl SessionGrid {
             .id_salt("session-lanes")
             .animated(false)
             .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, tracks.len() + 1, |ui, rows| {
+            .show_rows(ui, ROW_HEIGHT, tracks.len() + 2, |ui, rows| {
                 if let Some(Target::Slot { track, .. }) = controls.navigation.request
                     && let Some(row) = tracks
                         .iter()
@@ -840,8 +859,9 @@ impl SessionGrid {
                                         );
                                     }
                                     for row in rows.clone() {
-                                        let track = row.checked_sub(1).map(|index| tracks[index]);
-                                        ui.push_id(track.map(|track| track.id), |ui| {
+                                        let track =
+                                            row.checked_sub(1).and_then(|index| tracks.get(index));
+                                        ui.push_id((row == 0, track.map(|track| track.id)), |ui| {
                                             ui.horizontal(|ui| {
                                                 if first > 0 {
                                                     ui.add_space(first as f32 * stride);
@@ -856,8 +876,10 @@ impl SessionGrid {
                                                                 scene,
                                                                 SCENE_WIDTH,
                                                             );
-                                                        } else {
+                                                        } else if row == 0 {
                                                             controls.scene(self, ui, scene);
+                                                        } else {
+                                                            blank_cell(ui, SCENE_WIDTH);
                                                         }
                                                     });
                                                 }
@@ -873,6 +895,11 @@ impl SessionGrid {
                     ui.vertical(|ui| {
                         for row in rows {
                             lane_cell(ui, end_width, |ui| {
+                                if row > tracks.len() {
+                                    ui.add_space(45. + EDIT_GAP + controls.cue_room());
+                                    controls.mixer_button(ui, None);
+                                    return;
+                                }
                                 let Some(track) = row.checked_sub(1).map(|index| tracks[index])
                                 else {
                                     if monitor_room > 0.0 {
@@ -887,23 +914,13 @@ impl SessionGrid {
                                 };
                                 ui.push_id((track.id, controls.stamp.revision), |ui| {
                                     ui.spacing_mut().item_spacing.x = EDIT_GAP;
-                                    controls.stop_track(self, ui, track);
-                                    controls.cue_track(ui, track);
-                                    let mixer = ui.add_sized(
-                                        [49.0, 28.0],
-                                        Button::new(language.text("Mixer")).truncate(),
-                                    );
-                                    mixer.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            true,
-                                            format!("{} · {}", language.text("Mixer"), track.name),
-                                        )
-                                    });
-                                    if mixer.clicked() {
-                                        controls.input.select_track = Some(track.id);
-                                        controls.input.open_mixer = true;
+                                    if track.kind == TrackKind::Return {
+                                        ui.add_space(45. + EDIT_GAP);
+                                    } else {
+                                        controls.stop_track(self, ui, track);
                                     }
+                                    controls.cue_track(ui, track);
+                                    controls.mixer_button(ui, Some(track));
                                     controls.monitor_track(ui, track);
                                 });
                             });
@@ -935,7 +952,9 @@ impl SessionGrid {
         ui.vertical(|ui| {
             for row in rows {
                 lane_cell(ui, width, |ui| {
-                    if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
+                    if row > tracks.len() {
+                        controls.master_header(ui, width);
+                    } else if let Some(track) = row.checked_sub(1).map(|index| tracks[index]) {
                         ui.push_id(track.id, |ui| {
                             controls.track_header(self, ui, track, width, false);
                         });
@@ -1143,12 +1162,19 @@ impl SessionGrid {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GridDrag {
+    Slot(SlotAddress, TrackKind),
+    Scene(usize),
+}
+
 struct GridControls<'a> {
     session: &'a ProjectSession,
     runtime: &'a StudioRuntime,
     launch: Option<&'a StudioLaunch>,
     stamp: Stamp,
     held: &'a mut Option<HeldSlot>,
+    clipboard: &'a mut Option<SlotClipboard>,
     edit: &'a mut Option<Target>,
     input: &'a mut StudioInput,
     track_menu: TrackMenu<'a>,
@@ -1186,9 +1212,83 @@ impl GridControls<'_> {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Scene(scene);
             let launch = grid.show_scene(ui, scene, self.stamp, self.launch, self.input);
-            let edit = edit_button(ui, format!("Edit scene {}", scene + 1));
+            let edit = ui
+                .push_id((self.stamp.revision, scene), |ui| {
+                    edit_button(ui, format!("Edit scene {}", scene + 1))
+                        .interact(egui::Sense::drag())
+                })
+                .inner;
+            self.drag_cell(
+                ui,
+                GridDrag::Scene(scene),
+                Some(&edit),
+                launch.rect.union(edit.rect),
+            );
             if edit.clicked() {
                 *self.edit = Some(target);
+            }
+            let mut menu = |ui: &mut Ui| {
+                ui.add_enabled_ui(!self.runtime.session_recording, |ui| {
+                    let active = self
+                        .launch
+                        .and_then(|launch| launch.slots.as_ref())
+                        .map(|slots| slots.active.as_slice())
+                        .unwrap_or_default();
+                    let room = grid.scene_count < MAX_SCENES;
+                    let action = if ui
+                        .add_enabled(room, Button::new("Insert scene below"))
+                        .clicked()
+                    {
+                        Command::InsertSessionScene { scene: scene + 1 }
+                    } else if ui
+                        .add_enabled(
+                            room && !active.is_empty(),
+                            Button::new("Capture playing clips below"),
+                        )
+                        .clicked()
+                    {
+                        self.input.commands.push(Command::CaptureSessionScene {
+                            at: scene + 1,
+                            active: active.to_vec(),
+                        });
+                        let name = match self.track_menu.language {
+                            Language::English => "Captured",
+                            Language::Japanese => "キャプチャ",
+                        };
+                        Command::SetSessionScene {
+                            scene: scene + 1,
+                            settings: SessionScenePatch {
+                                name: Some(name.into()),
+                                ..Default::default()
+                            },
+                        }
+                    } else if ui
+                        .add_enabled(room, Button::new("Duplicate scene"))
+                        .clicked()
+                    {
+                        Command::DuplicateSessionScene { scene }
+                    } else if ui
+                        .add_enabled(grid.scene_count > 1, Button::new("Delete scene"))
+                        .clicked()
+                    {
+                        Command::DeleteSessionScene { scene }
+                    } else {
+                        return;
+                    };
+                    self.input.commands.push(action);
+                    ui.close();
+                });
+            };
+            edit.context_menu(&mut menu);
+            if launch.enabled() {
+                launch.context_menu(menu);
+            } else {
+                ui.interact(
+                    launch.rect,
+                    launch.id.with("scene-menu"),
+                    egui::Sense::click(),
+                )
+                .context_menu(menu);
             }
             self.cell_focus(ui, target, &launch, None, Some(&edit));
         });
@@ -1202,6 +1302,10 @@ impl GridControls<'_> {
         scene: usize,
         width: f32,
     ) {
+        if track.kind == TrackKind::Return {
+            blank_cell(ui, width);
+            return;
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = EDIT_GAP;
             let target = Target::Slot {
@@ -1231,10 +1335,16 @@ impl GridControls<'_> {
                 if launch_only { EDIT_WIDTH } else { width },
             );
             let body = filled.map(|slot| {
-                let response = ui.add_sized(
-                    [width - EDIT_WIDTH - EDIT_GAP, ROW_HEIGHT],
-                    Button::selectable(self.selected == Some(target), &slot.title).truncate(),
-                );
+                let response = ui
+                    .push_id((self.stamp.revision, track.id, scene), |ui| {
+                        ui.add_sized(
+                            [width - EDIT_WIDTH - EDIT_GAP, ROW_HEIGHT],
+                            Button::selectable(self.selected == Some(target), &slot.title)
+                                .sense(egui::Sense::click_and_drag())
+                                .truncate(),
+                        )
+                    })
+                    .inner;
                 let caption = format!("{} · {} · Scene {}", slot.title, track.name, scene + 1);
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -1265,62 +1375,30 @@ impl GridControls<'_> {
             let slot_rect = body
                 .as_ref()
                 .map_or(launch.rect, |body| launch.rect.union(body.rect));
-            if let Some(slot) = track.slots.get(&scene)
-                && (slot.audio || track.kind == TrackKind::Midi)
-            {
+            let edit = editable.then(|| {
+                ui.push_id((self.stamp.revision, track.id, scene, "edit"), |ui| {
+                    edit_button(
+                        ui,
+                        format!("Edit slot on {} in scene {}", track.name, scene + 1),
+                    )
+                })
+                .inner
+            });
+            if let Some(edit) = &edit {
                 let fallback;
-                let menu = if launch.enabled() {
+                let menu = if launch.enabled() && launch.sense.senses_click() {
                     &launch
                 } else {
                     fallback = ui.interact(
                         launch.rect,
-                        launch.id.with("slot-menu"),
+                        launch.id.with(("slot-menu", self.stamp.revision)),
                         egui::Sense::click(),
                     );
                     &fallback
                 };
-                let meter = grid.slot_meter(self.launch);
-                let mut show_menu = |ui: &mut Ui| {
-                    if slot.audio {
-                        if let Some(audio) = super::slot_audio(self.session, track.id, scene) {
-                            crate::file_reveal::clip_menu(
-                                ui,
-                                self.session.document(),
-                                audio,
-                                &mut self.input.clip_location,
-                            );
-                            if self.input.clip_location.is_some() {
-                                self.input.selection = Some(target);
-                                self.input.select_track = Some(track.id);
-                            }
-                        }
-                        return;
-                    }
-                    for (label, length_beats) in [
-                        ("Double length", slot.length * 2.),
-                        ("Halve length", slot.length / 2.),
-                    ] {
-                        if ui
-                            .add_enabled(
-                                !self.runtime.session_recording
-                                    && meter.valid(slot.length)
-                                    && meter.valid(length_beats),
-                                Button::new(self.track_menu.language.text(label)),
-                            )
-                            .clicked()
-                        {
-                            self.input.selection = Some(target);
-                            self.input.select_track = Some(track.id);
-                            self.input.commands.push(Command::SetSessionSlotLength {
-                                track: track.id,
-                                scene,
-                                length_beats,
-                            });
-                            ui.close();
-                        }
-                    }
-                };
+                let mut show_menu = |ui: &mut Ui| self.slot_menu(ui, grid, track, scene);
                 menu.context_menu(&mut show_menu);
+                edit.context_menu(&mut show_menu);
                 if let Some(body) = &body {
                     body.context_menu(show_menu);
                 }
@@ -1339,12 +1417,6 @@ impl GridControls<'_> {
             if let Some((drop, _)) = crate::midi_drop::take(ui, slot_rect) {
                 self.input.midi_drop = Some((drop, track.id, scene));
             }
-            let edit = editable.then(|| {
-                edit_button(
-                    ui,
-                    format!("Edit slot on {} in scene {}", track.name, scene + 1),
-                )
-            });
             if edit.as_ref().is_some_and(Response::clicked) {
                 self.input.selection = Some(target);
                 self.input.select_track = Some(track.id);
@@ -1353,12 +1425,244 @@ impl GridControls<'_> {
             let rect = edit
                 .as_ref()
                 .map_or(slot_rect, |edit| slot_rect.union(edit.rect));
+            if editable {
+                self.drag_cell(
+                    ui,
+                    GridDrag::Slot(
+                        SlotAddress {
+                            track: track.id,
+                            scene,
+                        },
+                        track.kind,
+                    ),
+                    body.as_ref(),
+                    rect,
+                );
+            }
             if track.kind == TrackKind::Midi {
                 self.take_kit_drop(ui, rect, Some(track.id));
             }
             self.track_device_drop(ui, rect, track.id, scene);
             self.cell_focus(ui, target, &launch, body.as_ref(), edit.as_ref());
         });
+    }
+
+    fn slot_menu(&mut self, ui: &mut Ui, grid: &SessionGrid, column: &TrackColumn, scene: usize) {
+        let track = column.id;
+        let cell = SlotAddress { track, scene };
+        let slot = column.slots.get(&scene);
+        let select = |input: &mut StudioInput| {
+            input.selection = Some(Target::Slot { track, scene });
+            input.select_track = Some(track);
+        };
+        if let Some(audio) = super::slot_audio(self.session, track, scene) {
+            crate::file_reveal::clip_menu(
+                ui,
+                self.session.document(),
+                audio,
+                &mut self.input.clip_location,
+            );
+            if self.input.clip_location.is_some() {
+                select(self.input);
+            }
+        }
+        ui.add_enabled_ui(!self.runtime.session_recording, |ui| {
+            let label = |s| self.track_menu.language.text(s);
+            if let Some(slot) = slot {
+                if !slot.audio && column.kind == TrackKind::Midi {
+                    let meter = grid.slot_meter(self.launch);
+                    for (name, length_beats) in [
+                        ("Double length", slot.length * 2.),
+                        ("Halve length", slot.length / 2.),
+                    ] {
+                        if ui
+                            .add_enabled(
+                                meter.valid(slot.length) && meter.valid(length_beats),
+                                Button::new(label(name)),
+                            )
+                            .clicked()
+                        {
+                            select(self.input);
+                            self.input.commands.push(Command::SetSessionSlotLength {
+                                track,
+                                scene,
+                                length_beats,
+                            });
+                            ui.close();
+                        }
+                    }
+                }
+                let mut bypass = super::filled_slot(self.session, track, scene)
+                    .and_then(|row| row["followBypass"].as_bool())
+                    .unwrap_or(false);
+                if ui.checkbox(&mut bypass, "Bypass follow actions").changed() {
+                    select(self.input);
+                    self.input.commands.push(Command::SetSessionSlot {
+                        track,
+                        scene,
+                        settings: SessionSlotPatch {
+                            follow_bypass: Some(bypass),
+                            ..Default::default()
+                        },
+                    });
+                    ui.close();
+                }
+                ui.separator();
+                if let Some(clip) = self.session.session_clip_id(track, scene) {
+                    for (name, cut) in [("Copy", false), ("Cut", true)] {
+                        if ui.button(label(name)).clicked() {
+                            select(self.input);
+                            *self.clipboard = Some(SlotClipboard {
+                                source: cell,
+                                clip,
+                                cut,
+                            });
+                            ui.close();
+                        }
+                    }
+                }
+            } else {
+                if column.kind == TrackKind::Midi && ui.button("New MIDI clip").clicked() {
+                    self.input.commands.push(Command::CreateSessionMidiClip {
+                        track,
+                        scene,
+                        length_beats: 4.,
+                    });
+                    ui.close();
+                }
+                let enabled = column.no_stop.contains(&scene);
+                let name = if enabled {
+                    "Add stop button"
+                } else {
+                    "Remove stop button"
+                };
+                if ui.button(name).clicked() {
+                    self.input.commands.push(Command::SetSessionSlotStopButton {
+                        track,
+                        scene,
+                        enabled,
+                    });
+                    ui.close();
+                }
+            }
+            let paste = self.clipboard.filter(|clip| {
+                let source = clip.source;
+                source != cell
+                    && super::slot_audio(self.session, source.track, source.scene).is_some()
+                        == (column.kind == TrackKind::Audio)
+            });
+            let name = if slot.is_some() {
+                "Paste and replace"
+            } else {
+                "Paste"
+            };
+            if ui
+                .add_enabled(paste.is_some(), Button::new(label(name)))
+                .clicked()
+                && let Some(clip) = paste
+            {
+                self.input.commands = clip.source.transfer(self.session, cell, clip.cut);
+                ui.close();
+            }
+            if slot.is_some() {
+                let below = SlotAddress {
+                    track,
+                    scene: scene + 1,
+                };
+                if ui
+                    .add_enabled(
+                        below.scene < grid.scene_count && !column.slots.contains_key(&below.scene),
+                        Button::new("Duplicate below"),
+                    )
+                    .clicked()
+                {
+                    self.input.commands = cell.transfer(self.session, below, false);
+                    ui.close();
+                }
+                if ui.button("Delete clip").clicked() {
+                    self.input
+                        .commands
+                        .push(Command::ClearSessionSlot { track, scene });
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    fn drag_cell(&mut self, ui: &Ui, cell: GridDrag, handle: Option<&Response>, rect: Rect) {
+        if !ui.is_enabled() || self.runtime.session_recording || learning_launch(ui) {
+            return;
+        }
+        if let Some(handle) = handle
+            && handle.drag_started_by(egui::PointerButton::Primary)
+        {
+            handle.dnd_set_drag_payload((self.stamp, cell));
+            self.input.selection = Some(match cell {
+                GridDrag::Scene(scene) => Target::Scene(scene),
+                GridDrag::Slot(SlotAddress { track, scene }, _) => Target::Slot { track, scene },
+            });
+        }
+        if !ui.rect_contains_pointer(rect) {
+            return;
+        }
+        let Some(drag) = egui::DragAndDrop::payload::<(Stamp, GridDrag)>(ui.ctx()) else {
+            return;
+        };
+        if drag.0 != self.stamp {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return;
+        }
+        let (released, copy) = ui.input(|i| (i.pointer.primary_released(), i.modifiers.alt));
+        let (label, cursor) = match (drag.1, cell) {
+            (GridDrag::Slot(from, source_kind), GridDrag::Slot(to, kind))
+                if from != to && kind == source_kind =>
+            {
+                if released {
+                    self.input.commands = from.transfer(self.session, to, !copy);
+                }
+                let label = match (copy, handle.is_some()) {
+                    (true, true) => "Duplicate and replace",
+                    (false, true) => "Move and replace",
+                    (true, false) => "Duplicate slot",
+                    (false, false) => "Move slot",
+                };
+                (
+                    label,
+                    if copy {
+                        egui::CursorIcon::Copy
+                    } else {
+                        egui::CursorIcon::Move
+                    },
+                )
+            }
+            (GridDrag::Scene(from), GridDrag::Scene(to)) if from != to => {
+                if released {
+                    self.input
+                        .commands
+                        .push(Command::MoveSessionScene { from, to });
+                }
+                ("Move scene", egui::CursorIcon::Move)
+            }
+            _ => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                return;
+            }
+        };
+        if released {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+        } else {
+            ui.ctx().set_cursor_icon(cursor);
+            ui.painter()
+                .rect_stroke(rect, 4., Stroke::new(2., AMBER), egui::StrokeKind::Inside);
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
+                ui.layer_id(),
+                ui.id().with("session-drop"),
+                rect,
+            )
+            .at_pointer()
+            .show(|ui| ui.label(label));
+        }
     }
 
     fn cell_focus(
@@ -1431,6 +1735,40 @@ impl GridControls<'_> {
         }
     }
 
+    fn master_header(&mut self, ui: &mut Ui, width: f32) {
+        let header = column_header(
+            ui,
+            width,
+            self.track_menu.language.text("Master"),
+            "Out 1/2",
+        );
+        if header.clicked() {
+            self.input.select_master = true;
+        }
+        if header.double_clicked() {
+            self.input.open_mixer = true;
+        }
+    }
+
+    fn mixer_button(&mut self, ui: &mut Ui, track: Option<&TrackColumn>) {
+        let language = self.track_menu.language;
+        let title = language.text("Mixer");
+        let name = track.map_or(language.text("Master"), |track| track.name.as_str());
+        let mixer = ui.add_sized([49., 28.], Button::new(title).truncate());
+        mixer.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                mixer.enabled(),
+                format!("{title} · {name}"),
+            )
+        });
+        if mixer.clicked() {
+            self.input.select_track = track.map(|track| track.id);
+            self.input.select_master = track.is_none();
+            self.input.open_mixer = true;
+        }
+    }
+
     fn track_header(
         &mut self,
         grid: &SessionGrid,
@@ -1446,7 +1784,12 @@ impl GridControls<'_> {
                 ui.spacing_mut().button_padding.x = 4.0;
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let width = if with_stop {
-                    width - 49.0 - self.cue_room()
+                    let action_width = if track.kind == TrackKind::Return {
+                        49.
+                    } else {
+                        45.
+                    };
+                    width - action_width - EDIT_GAP - self.cue_room()
                 } else {
                     width
                 };
@@ -1457,11 +1800,15 @@ impl GridControls<'_> {
                     self.track_menu,
                     (self.fold_id, self.folded),
                     width,
-                    (&grid.group_links, self.stamp),
+                    (grid, self.stamp),
                 );
                 if with_stop {
                     self.cue_track(ui, track);
-                    self.stop_track(grid, ui, track);
+                    if track.kind == TrackKind::Return {
+                        self.mixer_button(ui, Some(track));
+                    } else {
+                        self.stop_track(grid, ui, track);
+                    }
                 }
             });
         });
@@ -1641,6 +1988,11 @@ fn scroll_to_row(ui: &Ui, row: usize, first: usize) {
         egui::Rect::from_min_size(point, egui::vec2(1.0, ROW_HEIGHT)),
         Some(egui::Align::Center),
     );
+}
+
+fn blank_cell(ui: &mut Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3., theme::color(WELL));
 }
 
 fn lane_cell(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
@@ -1915,6 +2267,30 @@ fn press_source(ui: &Ui, response: &Response) -> Option<PressSource> {
     })
 }
 
+fn column_header(ui: &mut Ui, width: f32, title: &str, detail: &str) -> Response {
+    let header = ui
+        .add_sized([width.max(1.), 28.], Button::new("").truncate())
+        .on_hover_text(format!("{title} · {detail}"));
+    header.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, header.enabled(), title)
+    });
+    ui.ctx()
+        .accesskit_node_builder(header.id, |node| node.set_description(detail));
+    let bounds = header.rect.shrink2(egui::vec2(4., 1.));
+    if bounds.is_positive() && ui.is_rect_visible(bounds) {
+        let painter = ui.painter().with_clip_rect(bounds);
+        for (text, font, ink, y) in [
+            (title, theme::display(11.), theme::color(theme::INK), 0.),
+            (detail, theme::readable(9.), theme::color(MUTED), 12.),
+        ] {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width());
+            painter.galley(bounds.min + egui::vec2(0., y), painter.layout_job(job), ink);
+        }
+    }
+    header
+}
+
 fn show_track(
     ui: &mut Ui,
     track: &TrackColumn,
@@ -1922,8 +2298,9 @@ fn show_track(
     track_menu: TrackMenu<'_>,
     (fold_id, folded): (egui::Id, &BTreeSet<TrackId>),
     mut header_width: f32,
-    (links, stamp): (&GroupLinks, Stamp),
+    (grid, stamp): (&SessionGrid, Stamp),
 ) {
+    let links = &grid.group_links;
     if track.kind == TrackKind::Group {
         header_width -= 26.0;
         let folded_group = folded.contains(&track.id);
@@ -1963,18 +2340,26 @@ fn show_track(
     if linked {
         header_width -= 18.0;
     }
-    let header = ui
-        .add_sized(
-            [header_width, 28.0],
-            Button::new(theme::strong(&track.name, 13.0)).truncate(),
-        )
-        .on_hover_text(format!("Select {}", track.name));
+    let language = track_menu.language;
+    let mut detail = match track.kind {
+        TrackKind::Audio => language.text("Audio").to_owned(),
+        TrackKind::Midi => "MIDI".to_owned(),
+        TrackKind::Return => language.text("Return").to_owned(),
+        TrackKind::Group => format!("{} · {}", language.text("Group"), grid.members(track).len()),
+    };
+    if track.kind != TrackKind::Return
+        && let Some(parent) = track.ancestors.first()
+        && let Some(parent) = grid.tracks.iter().find(|column| column.id == *parent)
+    {
+        detail.push_str(" · ");
+        detail.push_str(&parent.name);
+    }
+    let header = column_header(ui, header_width, &track.name, &detail);
     mark_color(ui, &header, track.effective_color);
     if header.clicked() {
         input.select_track = Some(track.id);
     }
     TrackMenu::context(&header, |ui| {
-        let language = track_menu.language;
         let kind = language.text(match track.kind {
             TrackKind::Audio => "Audio",
             TrackKind::Midi => "Instrument",

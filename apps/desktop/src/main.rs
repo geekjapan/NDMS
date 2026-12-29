@@ -3853,11 +3853,14 @@ impl Desktop {
                                 ctx.request_repaint();
                             }
                         }
-                        self.studio.keep_selection_after_edit(
+                        if let Some(track) = self.studio.keep_selection_after_edit(
                             stamp,
-                            workspace.session.stamp(),
+                            &workspace.session,
                             &commands,
-                        );
+                        ) {
+                            workspace.arrangement.select(track);
+                            workspace.editor.cancel_gestures();
+                        }
                         self.device_editor.finish_child_window_edit(
                             &workspace.session,
                             stamp,

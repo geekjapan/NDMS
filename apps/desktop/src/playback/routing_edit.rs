@@ -76,7 +76,12 @@ impl RoutingEdit {
         let after = session.document().manifest();
         self.same_tracks(session)
             && before != after
-            && same_except(before, after, &["tracks", "transport", "master", "mixer"])
+            && same_except(
+                before,
+                after,
+                &["tracks", "transport", "master", "mixer", "session"],
+            )
+            && same_session(&before["session"], &after["session"])
             && same_except(&before["transport"], &after["transport"], &["masterVolume"])
             && same_except(&before["mixer"], &after["mixer"], &["cueVolume", "panLaw"])
             && same_except(&before["master"], &after["master"], &["pan", "cvLinks"])
@@ -97,8 +102,23 @@ impl RoutingEdit {
                         "devices",
                         "midiEffects",
                         "cvLinks",
+                        "sessionSlots",
                     ],
-                ) && same_rows(&old["devices"], &next["devices"], |old, next| {
+                ) && same_rows(&old["sessionSlots"], &next["sessionSlots"], |old, next| {
+                    same_except(
+                        old,
+                        next,
+                        &[
+                            "followA",
+                            "followB",
+                            "chanceA",
+                            "chanceB",
+                            "followBeats",
+                            "jumpScene",
+                            "followBypass",
+                        ],
+                    )
+                }) && same_rows(&old["devices"], &next["devices"], |old, next| {
                     same_except(
                         old,
                         next,
@@ -163,6 +183,26 @@ impl RoutingEdit {
         }
         resized
     }
+}
+
+fn same_session(before: &Value, after: &Value) -> bool {
+    if !same_except(before, after, &["follow", "scenes"]) {
+        return false;
+    }
+    let old = rows(&before["scenes"]);
+    let new = rows(&after["scenes"]);
+    let (short, long) = if old.len() <= new.len() {
+        (old, new)
+    } else {
+        (new, old)
+    };
+    short
+        .iter()
+        .zip(long)
+        .all(|(a, b)| same_except(a, b, &["follow", "followBeats"]))
+        && long[short.len()..]
+            .iter()
+            .all(|row| same_except(row, &Value::Null, &["index", "follow", "followBeats"]))
 }
 
 fn midi_presentation(old: &Value, next: &Value) -> bool {
@@ -439,5 +479,58 @@ mod tests {
             )
             .unwrap();
         assert_eq!(before.resized_session_slot(&session), None);
+    }
+
+    #[test]
+    fn live_follow_edits_preserve_session_playback_without_accepting_new_slot_content() {
+        let document = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "sceneCount":2,
+                "tracks":[{"type":1, "sessionSlots":[{"scene":0, "lengthBeats":4}]}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(document);
+        let track = session.track_id(0).unwrap();
+        for command in [
+            Command::SetSessionFollowEnabled { enabled: false },
+            Command::SetSessionScene {
+                scene: 0,
+                settings: ndms_session::SessionScenePatch {
+                    follow_next_after_beats: Some(8.),
+                    ..Default::default()
+                },
+            },
+            Command::SetSessionSlot {
+                track,
+                scene: 0,
+                settings: ndms_session::SessionSlotPatch {
+                    follow_a: Some(4),
+                    follow_b: Some(9),
+                    jump_scene: Some(1),
+                    chance_a: Some(75),
+                    chance_b: Some(25),
+                    follow_beats: Some(2.),
+                    follow_bypass: Some(true),
+                    ..Default::default()
+                },
+            },
+        ] {
+            let before = RoutingEdit::before(&session);
+            session.apply_manual(session.stamp(), &[command]).unwrap();
+            assert!(before.matches(&session));
+            let after = RoutingEdit::before(&session);
+            session.undo(session.stamp()).unwrap();
+            assert!(after.matches(&session));
+            session.redo(session.stamp()).unwrap();
+            assert!(before.matches(&session));
+        }
+        let before = RoutingEdit::before(&session);
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::ClearSessionSlot { track, scene: 0 }],
+            )
+            .unwrap();
+        assert!(!before.matches(&session));
     }
 }

@@ -1766,6 +1766,7 @@ impl Arrangement {
                                     lane,
                                     scale,
                                     track.color,
+                                    assets,
                                     slot,
                                     clip.span,
                                 );
@@ -3749,10 +3750,14 @@ fn paint_session_recording(
     lane: Rect,
     scale: Scale<'_>,
     color: usize,
+    assets: &Assets,
     slot: &serde_json::Value,
     mut span: ndms_recording::SessionSpan,
 ) {
-    let length = slot["lengthBeats"].as_f64().unwrap_or(4.0);
+    let length = slot["lengthBeats"]
+        .as_f64()
+        .filter(|v| *v > 0.)
+        .unwrap_or(4.);
     let looping = slot["loop"].as_bool().unwrap_or(true);
     if !looping {
         span.end_beat = span.end_beat.min(span.start_beat + length - span.phase);
@@ -3765,7 +3770,7 @@ fn paint_session_recording(
     span.phase += start - span.start_beat;
     span.start_beat = start;
     span.end_beat = end;
-    let clip = crate::song::Clip::session_slot(slot);
+    let clip = Clip::session_slot(slot);
     let ink = track_color(color);
     let paint_piece = |start, end| {
         let rect = clip_rect(scale.x(start), scale.x(end), lane.top(), lane.height());
@@ -3780,11 +3785,63 @@ fn paint_session_recording(
         );
         rect
     };
-    if slot["audio"].is_object() {
-        if let Ok(starts) = ndms_recording::repetitions(span, length, looping) {
-            for at in starts {
-                paint_piece(at.max(start), (at + length).min(end));
+    if let ClipContent::Audio {
+        reference,
+        source_start,
+        gain,
+        reverse,
+    } = &clip.content
+    {
+        let Ok(starts) = ndms_recording::repetitions(span, length, looping) else {
+            return;
+        };
+        let wave = assets
+            .waveforms
+            .get(reference)
+            .and_then(|result| result.as_ref().ok());
+        let audio = &slot["audio"];
+        let offset = audio["sourceOffsetFrames"]
+            .as_f64()
+            .unwrap_or(*source_start as f64)
+            .max(0.);
+        let available = wave.map_or(0., |wave| wave.frames as f64);
+        let limit = audio["lengthFrames"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map_or(available, |n| (offset + n as f64).min(available));
+        let warp = (audio["warpEnabled"].as_i64().unwrap_or(0) != 0)
+            .then(|| warp::read_mapping(audio, offset..limit, length, true))
+            .flatten()
+            .map(|mapping| {
+                let window = warp::play_window(audio, mapping.beats);
+                (mapping, window)
+            });
+        for at in starts {
+            let rect = paint_piece(at.max(start), (at + length).min(end));
+            let Some(wave) = wave.filter(|_| limit > offset) else {
+                continue;
+            };
+            let area = waveform_rect(rect);
+            if !area.is_positive() {
+                continue;
             }
+            audio_view::waveform(
+                &painter.with_clip_rect(lane),
+                area,
+                wave,
+                waveform_style(),
+                themed(INK),
+                |x| {
+                    let phase = ((scale.beat(x) - at) / length).clamp(0., 1.);
+                    let phase = if *reverse { 1. - phase } else { phase };
+                    if let Some((mapping, [lo, hi])) = &warp {
+                        warp::source_at(&mapping.markers, lo + phase * (hi - lo))
+                    } else {
+                        offset + phase * (limit - offset)
+                    }
+                },
+                |_| *gain as f32 * span.gain,
+            );
         }
     } else {
         let rect = paint_piece(start, end);
@@ -4372,6 +4429,124 @@ impl Grid<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_pass_audio_shows_each_partial_loop_with_its_trim_direction_and_gain() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_appearance(
+            &ctx,
+            false,
+            Appearance {
+                waveform_style: WaveformStyle::Solid,
+                ..Default::default()
+            },
+        );
+        let mut assets = Assets::empty(false);
+        let frames = [
+            [[-1., 1.]; 200],
+            [[-0.25, 0.25]; 200],
+            [[-0.75, 0.75]; 200],
+            [[-1., 1.]; 200],
+        ]
+        .concat();
+        let wave = crate::song::Waveform::from_frames(48_000, &frames);
+        assets
+            .waveforms
+            .insert("pulse.wav".into(), Ok(std::sync::Arc::new(wave)));
+        let draw = |gain: f64, velocity: f32, reverse: bool, looping: bool, warped: bool| {
+            let doc = ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+                "formatVersion":39,"sceneCount":1,
+                "tracks":[{"type":0,"sessionSlots":[{"scene":0,"name":"Signal","lengthBeats":4,"loop":looping,
+                    "audio":{"sample":"pulse.wav","sourceOffsetFrames":200,"lengthFrames":400,"gain":gain,"reversed":reverse,
+                        "warpEnabled": i32::from(warped),"warpBeats":4,"warpPlayStart":2,"warpPlayEnd":4,
+                        "warpMarkers":[{"src":200,"beat":0},{"src":400,"beat":2},{"src":600,"beat":4}]}
+                }]}]
+            })).unwrap();
+            let session = ProjectSession::new(doc);
+            let song = Song::read(&session, &assets);
+            let previews = [crate::record::SessionClipPreview {
+                track: session.track_id(0).unwrap(),
+                scene: 0,
+                span: ndms_recording::SessionSpan {
+                    start_beat: 0.,
+                    end_beat: 4.,
+                    phase: 2.,
+                    gain: velocity,
+                },
+            }];
+            let mut arrangement = Arrangement {
+                pixels_per_beat: 80.,
+                ..Default::default()
+            };
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        arrangement.show(
+                            ui,
+                            &session,
+                            &song,
+                            &assets,
+                            ArrangementTransport {
+                                session_recording: &previews,
+                                ..(0., true).into()
+                            },
+                            add_track::TrackMenu {
+                                language: crate::settings::Language::English,
+                                recent: &[],
+                            },
+                            &crate::mixer::CueOutput::Disabled,
+                        );
+                    });
+                },
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|title| {
+                    if !matches!(&title.shape, Shape::Text(t) if t.galley.text() == "Signal") {
+                        return None;
+                    }
+                    let area = title.clip_rect;
+                    let height = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| {
+                            let Shape::Mesh(mesh) = &shape.shape else {
+                                return None;
+                            };
+                            if !area.contains_rect(shape.clip_rect)
+                                || shape.clip_rect.width() < area.width() * 0.8
+                            {
+                                return None;
+                            }
+                            Some(mesh.calc_bounds().height())
+                        })
+                        .fold(0., f32::max);
+                    assert!(height > 1., "Missing waveform in {area:?}");
+                    Some(height)
+                })
+                .collect::<Vec<_>>()
+        };
+        let forward = draw(1., 1., false, true, false);
+        assert_eq!(forward.len(), 2);
+        assert_eq!(draw(1., 1., false, true, true), [forward[0], forward[0]]);
+        assert!((forward[0] / forward[1] - 3.).abs() < 0.1, "{forward:?}");
+        assert_eq!(draw(1., 1., true, true, false), [forward[1], forward[0]]);
+        assert_eq!(draw(1., 1., false, false, false), [forward[0]]);
+        for heights in [
+            draw(0.5, 1., false, true, false),
+            draw(1., 0.5, false, true, false),
+        ] {
+            assert_eq!(heights.len(), 2);
+            for (actual, original) in heights.iter().zip(&forward) {
+                assert!((actual * 2. - original).abs() < 0.1);
+            }
+        }
+    }
 
     #[test]
     fn extending_a_reversed_clip_to_song_start_keeps_its_right_edge() {

@@ -9,6 +9,7 @@ use super::*;
 mod groups;
 mod layout;
 mod slot_length;
+mod transfer;
 
 const TRACK_MENU: TrackMenu<'static> = TrackMenu {
     language: Language::English,
@@ -1116,4 +1117,68 @@ fn session_launch_learn_clicks_arm_a_target_without_launching_it() {
         assert_eq!(pick.stamp, session.stamp());
         assert_eq!(pick.target, target);
     }
+}
+
+#[test]
+fn enabling_session_follow_on_screen_continues_the_playing_slot_at_its_original_deadline() {
+    use crate::{Desktop, GraphChange, RoutingEdit};
+    use ndms_engine::Renderer;
+    use ndms_realtime::{GraphStamp, SessionEventKind, connect};
+
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "sceneCount":2, "session":{"follow":false, "launchQuant":0},
+                "tracks":[{"type":1, "instrument":{"kind":0}, "sessionSlots":[
+                    {"scene":0,"lengthBeats":4,"followA":4,"notes":[{"pitch":60,"length":3}]},
+                    {"scene":1,"lengthBeats":4,"notes":[]}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let graph = |session: &ProjectSession| GraphStamp {
+        generation: session.stamp().generation,
+        revision: session.stamp().revision,
+    };
+    let (mut live, mut audio) = connect(
+        Renderer::prepare(session.document(), 48000).unwrap(),
+        graph(&session),
+    );
+    live.play();
+    live.queue_slot(graph(&session), 0, 0).unwrap();
+    for _ in 0..100 {
+        audio.process(&mut [[0.; 2]; 480]);
+    }
+    let mut panel = StudioState::default();
+    let ctx = edit_context();
+    let mut click = |label| click_session(&ctx, &mut panel, &session, &edit_runtime(), label);
+    click("Session settings…");
+    click("Enable follow actions");
+    let change = click("Save Session settings");
+    let before = RoutingEdit::before(&session);
+    session
+        .apply_manual(session.stamp(), &change.commands)
+        .unwrap();
+    assert_eq!(session.document().manifest()["session"]["follow"], true);
+    assert!(matches!(
+        Desktop::classify_edit(Some(before), &session, true, false),
+        GraphChange::Routing
+    ));
+    live.publish_routing_edit(
+        graph(&session),
+        Renderer::prepare(session.document(), 48000).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..101 {
+        audio.process(&mut [[0.; 2]; 480]);
+    }
+    let starts = std::iter::from_fn(|| live.poll_session_event())
+        .filter_map(|event| match event.kind {
+            SessionEventKind::Transition(change) if change.started => {
+                Some((change.scene, change.frame))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts, [(0, 0), (1, 96000)]);
 }

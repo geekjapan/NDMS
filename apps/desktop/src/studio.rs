@@ -35,10 +35,18 @@ pub(crate) struct StudioState {
     session_fold_id: Option<(u64, egui::Id)>,
     routing: routing::RoutingEditor,
     held: Option<launcher::HeldSlot>,
+    clipboard: Option<SlotClipboard>,
     authoring: authoring::Editor,
     clip_detail: authoring::Editor,
     detail_preview: Option<ClipDetailPreview>,
     selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy)]
+struct SlotClipboard {
+    source: authoring::SlotAddress,
+    clip: ClipId,
+    cut: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +69,7 @@ pub(crate) struct StudioInput {
     pub(crate) midi_drop: Option<(crate::midi_drop::MidiDrop, TrackId, usize)>,
     pub(crate) audio_drop: Option<(crate::browser::AudioDrop, TrackId, usize)>,
     pub(crate) select_track: Option<TrackId>,
+    pub(crate) select_master: bool,
     pub(crate) add_track: Option<AddTrack>,
     pub(crate) track_navigation: Option<(TrackId, crate::arrangement::add_track::TrackNavigation)>,
     pub(crate) delete_track: Option<TrackId>,
@@ -434,7 +443,7 @@ impl StudioState {
                 grid.show(
                     ui,
                     runtime,
-                    (session, &mut self.held),
+                    (session, &mut self.held, &mut self.clipboard),
                     &mut edit,
                     track_menu,
                     (
@@ -478,10 +487,70 @@ impl StudioState {
     pub(crate) fn keep_selection_after_edit(
         &mut self,
         previous: Stamp,
-        current: Stamp,
+        session: &ProjectSession,
         commands: &[Command],
-    ) {
+    ) -> Option<TrackId> {
+        let current = session.stamp();
+        if previous.generation != current.generation
+            || previous.revision.checked_add(1) != Some(current.revision)
+        {
+            return None;
+        }
         let target = match commands {
+            [Command::CopySessionSlot { track, scene, .. }]
+            | [
+                Command::ClearSessionSlot { .. },
+                Command::CopySessionSlot { track, scene, .. },
+            ]
+            | [Command::ClearSessionSlot { track, scene }]
+            | [Command::SetSessionSlotStopButton { track, scene, .. }]
+            | [Command::CreateSessionMidiClip { track, scene, .. }] => {
+                if let Some(Command::CopySessionSlot {
+                    source_track,
+                    source_scene,
+                    move_slot: true,
+                    ..
+                }) = commands.last()
+                    && let Some(clipboard) = &mut self.clipboard
+                    && (clipboard.source.track, clipboard.source.scene)
+                        == (*source_track, *source_scene)
+                    && let Some(clip) = session.session_clip_id(*track, *scene)
+                {
+                    *clipboard = SlotClipboard {
+                        source: authoring::SlotAddress {
+                            track: *track,
+                            scene: *scene,
+                        },
+                        clip,
+                        cut: false,
+                    };
+                }
+                self.select_target(
+                    session,
+                    authoring::Target::Slot {
+                        track: *track,
+                        scene: *scene,
+                    },
+                );
+                return Some(*track);
+            }
+            [Command::MoveSessionScene { to: scene, .. }]
+            | [Command::InsertSessionScene { scene }]
+            | [
+                Command::CaptureSessionScene { at: scene, .. },
+                Command::SetSessionScene { .. },
+            ]
+            | [Command::DeleteSessionScene { scene }] => {
+                self.select_target(
+                    session,
+                    authoring::Target::Scene((*scene).min(scene_count(session).saturating_sub(1))),
+                );
+                return None;
+            }
+            [Command::DuplicateSessionScene { scene }] => {
+                self.select_target(session, authoring::Target::Scene(scene + 1));
+                return None;
+            }
             [Command::EditSessionClip { track, scene, .. }] => authoring::Target::Slot {
                 track: *track,
                 scene: *scene,
@@ -513,23 +582,24 @@ impl StudioState {
                     scene,
                     settings,
                 },
-            ] if settings.color.is_some() => authoring::Target::Slot {
-                track: *track,
-                scene: *scene,
-            },
+            ] if settings.color.is_some() || settings.follow_bypass.is_some() => {
+                authoring::Target::Slot {
+                    track: *track,
+                    scene: *scene,
+                }
+            }
             [Command::SetSessionScene { scene, settings }] if settings.color.is_some() => {
                 authoring::Target::Scene(*scene)
             }
-            _ => return,
+            _ => return None,
         };
         if let Some(selection) = &mut self.selection
             && selection.stamp == previous
             && selection.target == target
-            && previous.generation == current.generation
-            && previous.revision.checked_add(1) == Some(current.revision)
         {
             selection.stamp = current;
         }
+        None
     }
 
     pub(crate) fn keep_held_slot_after_routing(&mut self, stamp: Stamp) {

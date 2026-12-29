@@ -1065,7 +1065,9 @@ impl Desktop {
                             vec![track],
                         ));
                     }
-                    if let Some(track) = input.select_track {
+                    if input.select_master {
+                        actions.push(Action::SelectMixerMaster(stamp.generation));
+                    } else if let Some(track) = input.select_track {
                         actions.push(Action::SelectTrack(track));
                     }
                     if !input.commands.is_empty() {

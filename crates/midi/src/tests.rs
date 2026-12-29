@@ -1367,3 +1367,110 @@ fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase
         [(375, true, 60), (400, false, 60)]
     );
 }
+
+fn follow_fixture(action: u8, bypass: bool, enabled: bool, beats: f64) -> MidiTimeline {
+    timeline(
+        json!([{"type":1, "sessionSlots":[
+            {"scene":0, "lengthBeats":4, "followA":action, "followBeats":beats, "followBypass":bypass},
+            {"scene":1, "lengthBeats":4, "quant":8}
+        ]}]),
+        json!({"launchQuant":0, "follow":enabled}),
+    )
+}
+
+#[test]
+fn live_follow_changes_use_elapsed_beats_without_relaunching() {
+    let next = (4, false, true, 4.);
+    let bypass = (4, true, true, 4.);
+    let none = (0, false, true, 4.);
+    let disabled = (4, false, false, 4.);
+    for (before, after, expected) in [
+        (next, next, Some(4.)),
+        (next, bypass, None),
+        (bypass, next, Some(4.)),
+        (none, next, Some(4.)),
+        (next, none, None),
+        (next, disabled, None),
+        (disabled, next, Some(4.)),
+        (next, (4, false, true, 3.), Some(3.)),
+        (next, (4, false, true, 7.), Some(7.)),
+        (next, (4, false, true, 1.), Some(2.)),
+        (next, (4, false, true, 0.), Some(4.)),
+    ] {
+        let old = follow_fixture(before.0, before.1, before.2, before.3);
+        let new = follow_fixture(after.0, after.1, after.2, after.3);
+        let mut player = old.new_player();
+        player.queue_slot(&old, 0, 0).unwrap();
+        player.process(&old, 1000, |_| {}).unwrap();
+        assert!(player.rebind_session(&old, &new, &mut new.new_player()));
+        assert_eq!(player.active_slot(&new, 0), Some((0, 0.)));
+        let mut starts = vec![];
+        player
+            .process_with_changes(
+                &new,
+                3000,
+                |_| {},
+                |event| {
+                    if event.started {
+                        starts.push((event.scene, event.frame_offset));
+                    }
+                },
+            )
+            .unwrap();
+        let wanted: Vec<_> = expected
+            .map(|beat| (1, ((beat - 2.) * 500.) as u32))
+            .into_iter()
+            .collect();
+        assert_eq!(starts, wanted, "{before:?} to {after:?}");
+        assert_eq!(
+            player.active_slot(&new, 0),
+            Some(expected.map_or((0, 0.), |beat| (1, beat)))
+        );
+    }
+}
+
+#[test]
+fn live_follow_bypass_skips_elapsed_cycles_even_while_queued_and_globally_disabled() {
+    let held = follow_fixture(4, true, false, 4.);
+    let disabled = follow_fixture(4, false, false, 4.);
+    let enabled = follow_fixture(4, false, true, 4.);
+    let mut player = held.new_player();
+    player.queue_slot(&held, 0, 0).unwrap();
+    player.process(&held, 2500, |_| {}).unwrap();
+    player.queue_slot(&held, 0, 1).unwrap();
+    assert!(player.rebind_session(&held, &disabled, &mut disabled.new_player()));
+    player.process(&disabled, 500, |_| {}).unwrap();
+    assert!(player.cancel_slot(0));
+    assert!(player.rebind_session(&disabled, &enabled, &mut enabled.new_player()));
+    player.process(&enabled, 1000, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&enabled, 0), Some((0, 0.)));
+    player.process(&enabled, 1, |_| {}).unwrap();
+    assert_eq!(player.active_slot(&enabled, 0), Some((1, 8.)));
+}
+
+#[test]
+fn live_follow_scene_uses_current_global_switch_and_scene_interval() {
+    let prepare = |enabled, beats| {
+        timeline(
+            json!([{"type":1,"sessionSlots":[{"scene":0},{"scene":1}]}]),
+            json!({"launchQuant":1, "follow":enabled, "scenes":[{"index":0,"follow":true,"followBeats":beats}]}),
+        )
+    };
+    for (old_enabled, enabled, interval, expected) in [
+        (true, false, 4., None),
+        (false, true, 4., Some(4.)),
+        (true, true, 6., Some(6.)),
+    ] {
+        let old = prepare(old_enabled, 4.);
+        let next = prepare(enabled, interval);
+        let mut player = old.new_player();
+        player.queue_scene(&old, 0).unwrap();
+        player.process(&old, 1000, |_| {}).unwrap();
+        assert!(player.rebind_session(&old, &next, &mut next.new_player()));
+        player.process(&next, 2500, |_| {}).unwrap();
+        assert_eq!(
+            player.active_slot(&next, 0),
+            Some(expected.map_or((0, 0.), |beat| (1, beat)))
+        );
+    }
+}
