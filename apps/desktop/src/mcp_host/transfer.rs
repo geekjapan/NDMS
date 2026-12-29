@@ -56,7 +56,7 @@ fn render(app: &Desktop, block: usize) -> Vec<[f32; 2]> {
 
 /// Labels on the device cards of one track. `press` clicks a card control by label.
 fn cards(app: &mut Desktop, ctx: &Context, track: TrackId, press: Option<&str>) -> Vec<String> {
-    let mut frame = |app: &mut Desktop, click: Option<NodeId>| {
+    let frame = |app: &mut Desktop, click: Option<NodeId>| {
         let session = &app.workspace.as_ref().unwrap().session;
         let events = click.map(|target| {
             egui::Event::AccessKitActionRequest(ActionRequest {
@@ -284,7 +284,7 @@ mod plugin {
 
     use ndms_mcp::PluginPermissions;
     use ndms_plugins::{BinaryFormat, PluginHost, PluginId, StagedBinary};
-    use ndms_session::{RackHostedAddress, read_hosted_plugin_state};
+    use ndms_session::{Command, RackHostedAddress, read_hosted_plugin_state};
 
     use super::*;
     use crate::devices_editor::RackHostedRequest;
@@ -469,14 +469,36 @@ mod plugin {
         result(&transfer(&mut app, &ctx, second, first, true));
         assert_eq!((active(&app), levels(&app)), (true, (1., 0.25)));
 
+        // Master keeps its own approval, separate from the track it was copied from.
+        result(&transfer(&mut app, &ctx, second, TrackId::MASTER, true));
+        assert_eq!(levels(&app), (1., 0.25));
+        let approval = crate::Action::MasterHostedApproval {
+            stamp: stamp(&app),
+            slot: 0,
+            plugin: GAIN,
+            enabled: true,
+        };
+        app.dispatch(approval, &ctx);
+        assert_eq!(levels(&app), (1., 0.25));
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let enable = Command::SetDeviceBypass {
+            device: session.master_audio_device_id(0).unwrap(),
+            bypassed: false,
+        };
+        session.apply(session.stamp(), &[enable]).unwrap();
+        app.revision_changed(&ctx);
+        assert_eq!(levels(&app), (0.25, 0.063));
+
         let path = fixture.path().join("Moved.nota");
         let session = &app.workspace.as_ref().unwrap().session;
         ndms_storage::save_as(session.document(), &path).unwrap();
         app.replace(ProjectDocument::open(&path).unwrap(), &ctx);
         assert!(!active(&app));
         let session = &app.workspace.as_ref().unwrap().session;
-        for row in session.document().manifest()["tracks"].as_array().unwrap() {
-            let reference = row["devices"][0]["state"].as_str().unwrap();
+        let manifest = session.document().manifest();
+        let tracks = manifest["tracks"].as_array().unwrap();
+        for bus in tracks.iter().chain([&manifest["master"]]) {
+            let reference = bus["devices"][0]["state"].as_str().unwrap();
             let state = read_hosted_plugin_state(session.document(), GAIN, reference).unwrap();
             assert_eq!(state.as_bytes(), saved);
         }
