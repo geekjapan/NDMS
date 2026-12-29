@@ -534,3 +534,12 @@ fn verify_recall(rows: impl Iterator<Item = CatalogRow>) {
         assert_recalled(&reopened);
     }
 }
+
+#[test]
+fn auto_shift_factory_presets_survive_edit_history_and_reopen() {
+    let rows = shipped_rows()
+        .filter(|row| row.kind == DeviceKind::Audio && row.builtin_kind == 10)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 34);
+    verify_recall(rows.into_iter());
+}
