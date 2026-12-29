@@ -17,6 +17,7 @@ impl BrowserState {
                 view.query.clone_from(&self.query);
                 view.selected.clone_from(&self.selected);
                 view.library.clone_from(&self.library);
+                view.index = self.index.theme_preview();
                 view.files = self.files.clone();
                 view.files.key = None;
                 view.files.focus_path = false;

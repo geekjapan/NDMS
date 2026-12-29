@@ -822,9 +822,74 @@ fn f1916_text_size_changes_editors_but_keeps_device_card_text_fixed() {
     }
 }
 
+fn capture_theme(app: &Desktop, ctx: &Context, surfaces: &[&str]) -> Vec<Vec<u8>> {
+    use ndms_mcp::{HostAction, ThemeAction, parse_script_theme_action};
+    let args = json!({
+        "theme": theme::templates().studio.data().to_string(),
+        "surfaces": surfaces,
+    });
+    let HostAction::Theme(ThemeAction::Render(preview)) =
+        parse_script_theme_action("preview_theme", &args, None).unwrap()
+    else {
+        unreachable!()
+    };
+    let scene = app.theme_preview_scene(ctx, &preview);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| render_theme(&preview, scene, || false))
+            .join()
+            .unwrap()
+            .unwrap()
+    })
+}
+
+#[test]
+fn live_theme_preview_respects_window_size_and_the_browser_filter() {
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let mut app = sample_desktop(false, ThemePreviewSurface::Overview);
+    let frame = |app: &mut Desktop, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx, &mut Vec::new()),
+        )
+    };
+    frame(&mut app, vec![]);
+    let output = frame(&mut app, vec![]);
+    let images = capture_theme(&app, &ctx, &["overview", "top-bar", "browser"]);
+    let dimensions = |png: &[u8]| {
+        let reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    assert_eq!(dimensions(&images[0]), (1920, 1080));
+    for (id, image) in ["transport", "sample-browser"]
+        .into_iter()
+        .zip(&images[1..])
+    {
+        let rect = egui::panel::PanelState::load(&ctx, id.into()).unwrap().rect;
+        assert_eq!(
+            dimensions(image),
+            (rect.width().round() as u32, rect.height().round() as u32)
+        );
+    }
+    frame(&mut app, vec![widget(&output, "Loops", Action::Click)]);
+    let filtered = capture_theme(&app, &ctx, &["browser"]);
+    assert!(
+        images[2] != filtered[0],
+        "the sample filter must affect the browser preview"
+    );
+}
+
 #[test]
 fn theme_preview_reflects_the_open_workspace_without_editing_it_or_its_audio() {
-    use ndms_mcp::{HostAction, ThemeAction, parse_script_theme_action};
     use ndms_session::Command;
     let ctx = Context::default();
     theme::install_offscreen(&ctx, false);
@@ -842,15 +907,6 @@ fn theme_preview_reflects_the_open_workspace_without_editing_it_or_its_audio() {
         false,
     ));
     app.browser_visible = true;
-    let args = json!({
-        "theme": theme::templates().studio.data().to_string(),
-        "surfaces":["overview","top-bar","arrangement","browser"],
-    });
-    let HostAction::Theme(ThemeAction::Render(preview)) =
-        parse_script_theme_action("preview_theme", &args, None).unwrap()
-    else {
-        unreachable!()
-    };
     let audio = |app: &Desktop| {
         ndms_engine::Renderer::prepare(app.workspace.as_ref().unwrap().session.document(), 48000)
             .unwrap()
@@ -859,14 +915,11 @@ fn theme_preview_reflects_the_open_workspace_without_editing_it_or_its_audio() {
             .frames
     };
     let capture = |app: &Desktop| {
-        let look = app.theme_preview_scene(&ctx, &preview);
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| render_theme(&preview, look, || false))
-                .join()
-                .unwrap()
-                .unwrap()
-        })
+        capture_theme(
+            app,
+            &ctx,
+            &["overview", "top-bar", "arrangement", "browser"],
+        )
     };
     let original = audio(&app);
     assert!(original.iter().flatten().any(|s| *s != 0.));
