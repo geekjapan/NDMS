@@ -1452,8 +1452,9 @@ fn waveform_brackets_win_over_markers_and_playhead_and_trim_only_on_release() {
             );
             let (preview, edits) = draw(vec![Event::PointerMoved(end)]);
             assert!(edits.is_empty());
+            // AudioClipEditorView.cs:875
             assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
-                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==color(INK))));
+                Shape::LineSegment{points:[a,b],stroke} if a.x==b.x && (a.x-end.x).abs()<0.5 && stroke.color==role("TextStrong"))));
             if cancel {
                 assert!(
                     draw(vec![envelope_key(Key::Escape, Modifiers::NONE)])
@@ -2574,19 +2575,20 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.25), vec2(0., 1.), true));
         assert!(commands.is_empty());
-        assert!(has_line(&output, color(INK), 0.25));
-        assert!(has_line(&output, color(INK), 0.85));
+        // AudioClipEditorView.cs:875
+        assert!(has_line(&output, role("TextStrong"), 0.25));
+        assert!(has_line(&output, role("TextStrong"), 0.85));
         let (output, commands) =
             view.draw(&session, 0, 4., wave_wheel(at(0.4), vec2(-1., 0.), false));
         assert!(commands.is_empty());
-        assert!(has_line(&output, color(INK), 0.13));
+        assert!(has_line(&output, role("TextStrong"), 0.13));
         if warp {
             assert!(has_line(&output, color(MUTED), 0.43));
         }
         let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
         assert!(has_line(&output, color(AMBER), 0.0));
         let (output, _) = view.click(&session, 0, 4., &output, "Sample");
-        assert!(has_line(&output, color(INK), 0.13));
+        assert!(has_line(&output, role("TextStrong"), 0.13));
         let start = at(0.13);
         let end = at(0.43);
         view.draw(
