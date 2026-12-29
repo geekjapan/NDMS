@@ -127,15 +127,22 @@ impl ToolContext {
         if self.scale.contains(pitch) {
             return pitch;
         }
-        (0..=127)
-            .filter(|&candidate| self.scale.contains(candidate))
-            .min_by_key(|&candidate| {
-                (
-                    (candidate - pitch).abs(),
-                    if prefer_up { -candidate } else { candidate },
-                )
-            })
-            .expect("scale contains MIDI pitches")
+        // Shape and Mirror Pitch can leave the MIDI range before the final clamp.
+        for distance in 1..=12 {
+            let up = pitch + distance;
+            let down = pitch - distance;
+            let up_ok = up <= 127 && self.scale.contains(up);
+            if prefer_up && up_ok {
+                return up;
+            }
+            if down >= 0 && self.scale.contains(down) {
+                return down;
+            }
+            if up_ok {
+                return up;
+            }
+        }
+        pitch
     }
 
     fn steps(self, rate: f64) -> usize {

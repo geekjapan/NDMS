@@ -30,7 +30,6 @@ pub(super) fn arpeggiate(input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) ->
         if end - start < rate * 0.5 {
             end = start + rate;
         }
-        end = end.min(ctx.len);
         let mut pitches = BTreeMap::new();
         for octave in 0..octave_count {
             for note in chord {
@@ -77,7 +76,8 @@ pub(super) fn arpeggiate(input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) ->
         let velocity = chord.iter().map(|note| note.velocity).sum::<f64>() / chord.len() as f64;
         for step in 0..=MAX_OUTPUT {
             let time = start + step as f64 * rate;
-            if time >= end - 1e-6 {
+            // Decay follows the full chord even if the clip cuts off its tail.
+            if time >= end - 1e-6 || time >= ctx.len - 1e-9 {
                 break;
             }
             let fade = if end - start <= rate {

@@ -268,7 +268,7 @@ fn tool_preview(roll: &Roll) -> Option<Value> {
     )
 }
 
-fn set_numeric(roll: &mut Roll, display: &str, value: f64) {
+pub(super) fn set_numeric(roll: &mut Roll, display: &str, value: f64) {
     use eframe::egui::accesskit::ActionData;
 
     let tree = roll

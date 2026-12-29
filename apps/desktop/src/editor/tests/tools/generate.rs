@@ -108,3 +108,37 @@ fn clip_end_and_close_retriggers_keep_the_minimum_length_and_drop_duplicates() {
     roll.undo();
     assert_eq!(roll.notes(0), original);
 }
+
+#[test]
+fn arpeggio_decay_uses_the_full_chord_at_the_clip_end() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        *notes = json!([{"pitch":60,"start":3.5,"length":1.0,"velocity":0.8}]);
+    });
+    roll.generate("Arpeggiate", true);
+    assert!(roll.control("More…").1.is_empty());
+    multi_clip::set_numeric(&mut roll, "0.00×", 1.0);
+    assert!(roll.control("More…").1.is_empty());
+    let (_, commands) = roll.control("Apply");
+    roll.apply(&commands);
+    let notes = roll.notes(0);
+    assert_eq!(notes.len(), 2);
+    close(&notes[1]["start"], 3.75);
+    close(&notes[1]["velocity"], 0.6);
+}
+
+#[test]
+fn shape_snaps_before_clamping_the_pitch_to_the_midi_range() {
+    let mut roll = Roll::new();
+    roll.editor.scale.enabled = true;
+    roll.editor.scale.root = 4;
+    roll.generate("Shape", false);
+    assert!(roll.control("More…").1.is_empty());
+    multi_clip::set_numeric(&mut roll, "C4 (60)", 127.0);
+    assert!(roll.control("More…").1.is_empty());
+    let (_, commands) = roll.control("Apply");
+    roll.apply(&commands);
+    let notes = roll.notes(0);
+    assert_eq!(notes.len(), 16);
+    assert_eq!(notes[2]["pitch"], 127);
+    assert_eq!(notes[12]["pitch"], 126);
+}
