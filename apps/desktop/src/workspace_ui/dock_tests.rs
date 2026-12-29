@@ -854,8 +854,149 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
     assert!(!playing(&app.frame(vec![])));
     select(&mut app, 1);
     assert!(playing(&app.frame(vec![])));
+    let cell = rect(&app.frame(vec![]), "C2 · Source beat 1.500")
+        .unwrap()
+        .center();
+    app.click_at(cell);
+    for (action, count) in [(None, 1), (Some(Action::Undo), 0), (Some(Action::Redo), 1)] {
+        if let Some(action) = action {
+            app.app.dispatch(action, &app.context);
+        }
+        let row = &app.manifest()["tracks"][0];
+        assert_eq!(
+            row["sessionSlots"][0]["notes"].as_array().unwrap().len(),
+            count
+        );
+        assert_eq!(row["sessionSlots"][1]["notes"], serde_json::json!([]));
+        assert_eq!(row["midiClips"][0]["notes"], serde_json::json!([]));
+        wait(&mut app, true);
+        assert!(playing(&app.frame(vec![])));
+    }
     app.app.playback.stop();
     assert!(!playing(&app.frame(vec![])));
+}
+
+#[test]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+fn f0666_pattern_drag_plays_before_release_and_escape_restores_silence() {
+    use std::time::{Duration, Instant};
+    for slot in [false, true] {
+        let mut app = Harness::new(Preferences::default());
+        let document = ndms_project::ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39,"sceneCount":2,"session":{"launchQuant":0},
+                "tracks":[{"type":1,"name":"Keys","instrument":{"kind":0},
+                    "midiClips":[{"startBeat":0,"lengthBeats":128,"notes":[],
+                        "loop":{"begin":0,"end":1,"offset":0,"duration":128}}],
+                    "sessionSlots":[{"scene":1,"lengthBeats":1,"loop":true,"notes":[]}]
+                }]
+            }))
+            .unwrap();
+        app.app.workspace = Some(Workspace::new(document, &app.context, false));
+        app.app.editor_visible = true;
+        app.app.devices_detail_visible = false;
+        app.app.show_mixer = false;
+        app.size.y = 1040.;
+        let workspace = app.app.workspace.as_mut().unwrap();
+        workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+        workspace.editor.select_detail_tab(true);
+        let session = &workspace.session;
+        let track = session.track_id(0).unwrap();
+        let tempo = session.playback_tempo().unwrap();
+        if slot {
+            app.app.view = View::Session;
+            app.app.studio.set_session_selection(
+                session,
+                crate::studio::SessionSelection::Slot { track, scene: 1 },
+            );
+        }
+        app.app
+            .playback
+            .prepare_test_output(&app.context, session, Some(0.))
+            .unwrap();
+        let tick = |app: &mut Harness| {
+            let session = &mut app.app.workspace.as_mut().unwrap().session;
+            let p = &mut app.app.playback;
+            p.tick(
+                &app.context,
+                session,
+                &tempo,
+                128.,
+                Default::default(),
+                |_| {},
+            );
+            assert!(p.error.is_none(), "{:?}", p.error);
+            p.studio_ready(session) && p.playing
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tick(&mut app) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let session = &app.app.workspace.as_ref().unwrap().session;
+        if slot {
+            app.app
+                .playback
+                .studio_action(
+                    session,
+                    crate::studio::StudioPlayback::LaunchSlot { track, scene: 1 },
+                )
+                .unwrap();
+        }
+        let mut capture = app.app.playback.capture_test_master(session);
+        let frame = app.frame(vec![]);
+        let a = rect(&frame, "C2 · Source beat 1.000").unwrap().center();
+        let b = rect(&frame, "C2 · Source beat 1.750").unwrap().center();
+        app.frame(vec![Event::PointerMoved(a), pointer(a, true)]);
+        app.frame(vec![Event::PointerMoved(b)]);
+        let mut read = |app: &mut Harness| {
+            assert!(tick(app), "playback stopped during the stroke");
+            app.app.typing_input(&app.context);
+            assert_eq!(capture.fault(), None);
+            let mut frames = [[0.; 2]; 2048];
+            let count = capture.read(&mut frames);
+            std::thread::sleep(Duration::from_millis(2));
+            (
+                count,
+                frames[..count].iter().flatten().any(|x| x.abs() > 1e-4),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !read(&mut app).1 {
+            assert!(
+                Instant::now() < deadline,
+                "no audio from held stroke, Session = {slot}"
+            );
+        }
+        app.frame(vec![Event::Key {
+            key: eframe::egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        app.frame(vec![pointer(b, false)]);
+        let w = app.app.workspace.as_ref().unwrap();
+        assert!(w.editor.piano_preview(w.session.stamp()).is_none());
+        let mut silent = 0;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while silent < 32_000 {
+            let (count, sounded) = read(&mut app);
+            silent = if sounded { 0 } else { silent + count };
+            assert!(
+                Instant::now() < deadline,
+                "preview kept sounding, Session = {slot}"
+            );
+        }
+        assert_eq!(capture.dropped_frames(), 0);
+        capture.seal();
+        assert!(!app.app.workspace.as_ref().unwrap().session.can_undo());
+        app.app.playback.stop();
+    }
 }
 
 #[test]
