@@ -21,7 +21,7 @@ mod devices;
 mod search;
 mod semantic;
 mod session;
-pub(crate) use devices::{Insert, UndoNotice};
+pub(crate) use devices::{Insert, PendingKit, UndoNotice};
 pub(crate) use session::SessionStep;
 
 pub(crate) struct Palette {
@@ -51,6 +51,7 @@ pub(crate) enum UsageKey {
     Builtin(DeviceKind, i32),
     Plugin(ndms_plugins::PluginId),
     Factory(Cow<'static, str>),
+    Kit(i32, Cow<'static, str>),
     User(UserPresetId),
     Modular(u8),
 }
@@ -93,6 +94,10 @@ impl UsageKey {
             Self::Factory(id) => ndms_session::preset::factory_catalog()
                 .iter()
                 .any(|row| row.id == *id),
+            Self::Kit(4 | 12, id) => ndms_instruments::factory_kits::factory_kits()
+                .iter()
+                .any(|kit| kit.id == *id),
+            Self::Kit(..) => false,
             Self::Modular(kind) => usize::from(*kind) < MODULAR_NODES.len(),
             _ => true,
         }

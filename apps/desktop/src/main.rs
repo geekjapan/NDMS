@@ -621,6 +621,7 @@ struct Desktop {
     palette_host: egui::ViewportId,
     palette_return_focus: Option<egui::Id>,
     palette_undo: Option<palette::UndoNotice>,
+    palette_kit: Option<palette::PendingKit>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -851,6 +852,7 @@ impl Desktop {
             palette_host: egui::ViewportId::ROOT,
             palette_return_focus: None,
             palette_undo: None,
+            palette_kit: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -4491,8 +4493,10 @@ impl Desktop {
         {
             workspace.arrangement.select_added_track(track);
             self.show_devices_detail();
+            self.finish_palette_kit(ctx, previous, track);
         }
         if let Err(error) = import {
+            self.palette_kit = None;
             self.error("Could not import audio or apply a library action", error);
         }
     }

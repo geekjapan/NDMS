@@ -586,3 +586,118 @@ fn explicit_cancel_click_alongside_ime_shutdown_returns_to_the_search() {
     node(&nodes, "→ Keys · replace Volt");
     assert_eq!(session(&app).stamp(), before);
 }
+
+fn wait_for_kit(app: &mut Desktop, ctx: &Context, previous: Stamp) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while session(app).stamp() == previous {
+        app.poll_panels(ctx);
+        assert!(std::time::Instant::now() < deadline, "kit did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert_eq!(session(app).stamp().revision, previous.revision + 1);
+    assert!(app.palette_kit.is_none());
+    assert_eq!(
+        app.palette_undo.as_ref().unwrap().stamp,
+        session(app).stamp()
+    );
+}
+
+#[test]
+fn f1880_drum_kits_search_both_surfaces_commit_once_and_follow_the_original_target() {
+    for (device, kind) in [("drum rack", 4), ("rhythm", 12)] {
+        let ctx = Context::default();
+        let mut app = desktop(&ctx);
+        let before = session(&app).document().manifest().clone();
+        let start = session(&app).stamp();
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text(format!("#volta {device}"))],
+        );
+        node(&nodes, "→ New instrument track");
+        activate_device(&mut app, &ctx, Modifiers::SHIFT);
+        assert!(app.palette.is_some());
+        wait_for_kit(&mut app, &ctx, start);
+        let track = session(&app).track_id(1).unwrap();
+        let rendered = session(&app).document().manifest().clone();
+        assert_eq!(rendered["tracks"][0], before["tracks"][0]);
+        assert_eq!(rendered["tracks"][1]["instrument"]["kind"], kind);
+        assert_eq!(rendered["tracks"][1]["midiClips"][0]["lengthBeats"], 4.);
+        assert!(
+            matches!(app.palette_usage.recent.first(),Some(UsageKey::Kit(k,id)) if *k==kind && id=="volta")
+        );
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(track)
+        );
+        let (nodes, _) = frame(&mut app, &ctx, vec![]);
+        let hint = nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()))
+            .find(|text| text.starts_with("→ "));
+        assert!(
+            hint.is_some_and(|s| s.starts_with("→ Volta · apply to")),
+            "{device}: {hint:?}"
+        );
+        assert_eq!(
+            reopened(&app).manifest()["tracks"][1]["instrument"]["kind"],
+            kind
+        );
+        app.toggle_palette(&ctx);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &rendered);
+    }
+}
+
+#[test]
+fn f1880_kit_replacement_is_confirmed_and_new_track_override_preserves_the_original() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    open(&mut app, &ctx);
+    let start = session(&app).stamp();
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("#volta rhythm".into())],
+    );
+    activate_device(&mut app, &ctx, Modifiers::NONE);
+    wait_for_kit(&mut app, &ctx, start);
+    let first = session(&app).document().manifest().clone();
+    open(&mut app, &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("#kompakt drum rack".into())],
+    );
+    review(&mut app, &ctx, Modifiers::NONE);
+    let start = session(&app).stamp();
+    click(&mut app, &ctx, "Replace");
+    wait_for_kit(&mut app, &ctx, start);
+    let track = session(&app).track_id(1).unwrap();
+    assert_eq!(
+        session(&app)
+            .rhythm_state(track)
+            .unwrap()
+            .factory_kit_id
+            .as_deref(),
+        Some("kompakt")
+    );
+    assert!(session(&app).track_id(2).is_none());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &first);
+    let start = session(&app).stamp();
+    open(&mut app, &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("#kompakt drum rack".into())],
+    );
+    activate_device(&mut app, &ctx, Modifiers::COMMAND);
+    wait_for_kit(&mut app, &ctx, start);
+    let after = session(&app).document().manifest();
+    assert_eq!(after["tracks"][1], first["tracks"][1]);
+    assert_eq!(after["tracks"][2]["instrument"]["kind"], 4);
+}
