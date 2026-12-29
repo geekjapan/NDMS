@@ -185,8 +185,11 @@ def ndms_api(root):
     host_changes = rust_entries(host, "CHANGE_OPERATIONS")
     host_destroys = rust_entries(host, "DESTROY_OPERATIONS")
     if (host_reads != {"controller_sent"}
-            or host_changes != {"controller_inject", "convert_audio_to_midi", "separate_stems"}
-            or host_destroys != {"export_master", "export_stems"}):
+            or host_changes != {"controller_inject", "convert_audio_to_midi", "separate_stems",
+                                "scan_sample_packs", "open_plugin_editor", "close_plugin_editor",
+                                "set_plugin_state"}
+            or host_destroys != {"export_master", "export_stems", "save_preset",
+                                 "install_downloads", "remove_downloads"}):
         raise ValueError("unexpected reviewed host operations")
     require(" ".join(worker.split()),
             "let host_available = move |name: &str| direct && offered.iter().any(|operation| operation == name);",
@@ -310,10 +313,19 @@ def ndms_api(root):
     entries["preview_file"]["requires"] += " for the selected shared sample"
     for name in session:
         entries[name]["source"] = "crates/scripts/src/playback.rs"
+    host_permissions = {
+        "save_preset": "a declared destroy tool and preset storage permission",
+        "scan_sample_packs": "installed Mosaic pack scan permission",
+        "set_plugin_state": "a saved state shared for the same approved plug-in device",
+        **dict.fromkeys(("install_downloads", "remove_downloads"),
+                        "a declared destroy tool and a shared local pack or skill catalog"),
+        **dict.fromkeys(("open_plugin_editor", "close_plugin_editor"), "approved plug-in editor access"),
+        **dict.fromkeys(("controller_inject", "controller_sent"), "virtual test port permission"),
+        **dict.fromkeys(("export_master", "export_stems"), "a declared destroy tool and owner-selected destination"),
+        **dict.fromkeys(("convert_audio_to_midi", "separate_stems"), "approved local model and clip analysis permission"),
+    }
     for name in host_reads | host_changes | host_destroys:
-        permission = ("virtual test port permission" if name.startswith("controller_") else
-                      "a declared destroy tool and owner-selected destination" if name in host_destroys else
-                      "approved local model and clip analysis permission")
+        permission = host_permissions[name]
         entries[name].update(source="crates/scripts/src/host_tools.rs",
                              requires=f"direct local run with {permission} and owner confirmation")
     for name in (*midi_changes, *midi_destroys):
@@ -348,7 +360,7 @@ def ndms_api(root):
     entries["load_mosaic_preset"].update(source="crates/scripts/src/mosaic.rs",
                                          requires="local run with factory Mosaic presets")
     for name in shared:
-        target = {"read_custom_device": "Custom audio effect", "get_plugin_state": "saved plug-in insert state"}.get(name, "script")
+        target = {"read_custom_device": "Custom audio effect", "get_plugin_state": "saved plug-in instrument or insert state"}.get(name, "script")
         entries[name]["requires"] = f"reviewed {target} shared for one local run"
     entries["create_multisample"].update(
         source="crates/scripts/src/mosaic/import.rs",

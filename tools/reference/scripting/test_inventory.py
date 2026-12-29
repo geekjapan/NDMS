@@ -67,6 +67,19 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "destroy" if name.startswith("export_") else "change")
             self.assertIn("owner confirmation", inventory[name]["requires"])
             self.assertNotIn(name, advertised)
+        for name, kind, permission in (
+            ("install_downloads", "destroy", "local pack or skill"),
+            ("remove_downloads", "destroy", "local pack or skill"),
+            ("save_preset", "destroy", "preset storage"),
+            ("scan_sample_packs", "change", "Mosaic pack"),
+            ("open_plugin_editor", "change", "approved plug-in"),
+            ("close_plugin_editor", "change", "approved plug-in"),
+            ("set_plugin_state", "change", "same approved plug-in"),
+        ):
+            self.assertEqual(inventory[name]["kind"], kind)
+            self.assertIn(permission, inventory[name]["requires"])
+            self.assertIn("owner confirmation", inventory[name]["requires"])
+            self.assertNotIn(name, advertised)
         for name, kind in (("controller_sent", "read"), ("controller_inject", "change")):
             self.assertEqual(inventory[name]["kind"], kind)
             self.assertIn("virtual test port", inventory[name]["requires"])
@@ -138,6 +151,8 @@ class InventoryTest(unittest.TestCase):
             ("host_tools.rs", '"controller_sent"', '"missing"'),
             ("host_tools.rs", '"export_master"', '"export_stems"'),
             ("host_tools.rs", '"separate_stems"', '"missing"'),
+            ("host_tools.rs", '"install_downloads"', '"INSTALL_DOWNLOADS"'),
+            ("host_tools.rs", '"set_plugin_state"', '"missing"'),
             ("worker.rs", "direct && offered.iter()", "offered.iter()"),
             ("prelude.js", "callUserTool(name, args", "reference(name, args"),
             ("worker.rs", "reads, destructive, user_operations", "reads, destructive"),
