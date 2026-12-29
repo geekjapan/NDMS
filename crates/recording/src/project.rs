@@ -185,6 +185,14 @@ impl Recording {
             && let Some(parameters) =
                 checkpoint.prepare(session, expected, self.selected_take().unwrap_or_default())?
         {
+            // A checkpoint can reach disk before any media or the stop marker.
+            // Keep the validated edits without inventing a clip or a stop position.
+            if self.interrupted() && self.takes.is_empty() {
+                return Ok((
+                    parameters.document().clone(),
+                    RecordedPass::with_parameters(parameters),
+                ));
+            }
             return self.prepare_with_parameters(&parameters);
         }
         self.prepare_project(snapshot.document(), None)
