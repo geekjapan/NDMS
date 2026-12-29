@@ -32,6 +32,7 @@ pub struct AudioMetadata {
     pub sample_rate: u32,
     pub channels: u16,
     /// Playable frames after trim. A preview may not know the exact length until decode.
+    /// A damaged file being imported can end before this count.
     pub frames: Option<u64>,
     /// Leading frames discarded by the gapless decoder, when declared by the file.
     pub delay_frames: Option<u32>,
@@ -54,13 +55,26 @@ pub struct DecodedChamberIr {
     pub metadata: AudioMetadata,
 }
 
+/// What to do with a source that holds less than it declares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// Project audio: every declared frame and a matching checksum.
+    Exact,
+    /// Windows of project audio: every declared frame in the window.
+    Window,
+    /// A file the user is importing. Like Nota's import job (AudioImport.cpp 147-192), take the
+    /// frames that can be read, skip damaged ones and fail only when none is left.
+    Import,
+}
+
 /// Decode a bounded Chamber source while retaining its four convolution paths in file order.
+/// A damaged file yields the frames that can be read.
 pub fn decode_chamber_ir(
     file: File,
     max_frames: usize,
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedChamberIr, ImportError> {
-    let blocks = AudioBlocks::open_channels(file, true, true)?;
+    let blocks = AudioBlocks::open_channels(file, true, Reading::Import)?;
     let mut metadata = blocks.metadata();
     if metadata.channels != 4 {
         let decoded = decode_blocks(blocks, max_frames, cancelled)?;
@@ -130,6 +144,7 @@ pub fn decode_chamber_ir(
 }
 
 /// Decode content-detected WAV, AIFF, FLAC or MP3 to stereo float frames and the original channel count.
+/// Rejects a source that is cut short or fails its checksum.
 pub fn decode(path: &Path) -> Result<(Audio, u16), ImportError> {
     decode_file(open_file(path)?)
 }
@@ -142,13 +157,14 @@ pub fn decode_file(file: File) -> Result<(Audio, u16), ImportError> {
 
 /// Decode the first `max_seconds` of mono or stereo WAV, AIFF, FLAC or MP3 as mono float32 WAV.
 /// Reject a prefix whose PCM payload exceeds `max_pcm_bytes` (excluding the RIFF header).
+/// A damaged file yields the frames that can be read.
 pub fn decode_mono_wav_prefix(
     file: File,
     max_seconds: usize,
     max_pcm_bytes: usize,
 ) -> Result<Vec<u8>, ImportError> {
     const HEADER_BYTES: usize = 44;
-    let blocks = AudioBlocks::open(file)?;
+    let blocks = AudioBlocks::open_import(file)?;
     let metadata = blocks.metadata();
     let sample_rate = metadata.sample_rate;
     if !(8_000..=384_000).contains(&sample_rate) {
@@ -218,25 +234,19 @@ pub fn decode_with_metadata(path: &Path) -> Result<DecodedAudio, ImportError> {
 }
 
 fn decode_file_with_metadata(file: File) -> Result<DecodedAudio, ImportError> {
-    decode_bounded(file, usize::MAX, || false)
+    decode_blocks(AudioBlocks::open(file)?, usize::MAX, || false)
 }
 
-/// Decode a complete preview with an explicit in-memory frame budget.
+/// Decode a file the user chose, with an explicit in-memory frame budget.
 /// The owner can cancel a stale selection between decoded blocks.
+/// A damaged file yields the frames that can be read.
 pub fn decode_preview(
     path: &Path,
     max_frames: usize,
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedAudio, ImportError> {
-    decode_bounded(open_file(path)?, max_frames, cancelled)
-}
-
-fn decode_bounded(
-    file: File,
-    max_frames: usize,
-    cancelled: impl Fn() -> bool,
-) -> Result<DecodedAudio, ImportError> {
-    decode_blocks(AudioBlocks::open(file)?, max_frames, cancelled)
+    let blocks = AudioBlocks::open_import(open_file(path)?)?;
+    decode_blocks(blocks, max_frames, cancelled)
 }
 
 fn decode_blocks(
@@ -296,14 +306,20 @@ enum BlockSource {
 
 impl AudioBlocks {
     pub(crate) fn open(file: File) -> Result<Self, ImportError> {
-        Self::open_channels(file, false, true)
+        Self::open_channels(file, false, Reading::Exact)
     }
 
-    fn open_channels(file: File, chamber: bool, verify: bool) -> Result<Self, ImportError> {
-        let (file, header) = probe_source(file)?;
+    pub(crate) fn open_import(file: File) -> Result<Self, ImportError> {
+        Self::open_channels(file, false, Reading::Import)
+    }
+
+    fn open_channels(file: File, chamber: bool, reading: Reading) -> Result<Self, ImportError> {
+        let (file, header) = probe_source(file, reading)?;
         let (source, metadata) = match header {
             SourceHeader::Wav => {
-                let reader = if chamber {
+                let reader = if reading == Reading::Import {
+                    WavReader::open_import(file, chamber)?
+                } else if chamber {
                     WavReader::open_chamber(file)?
                 } else {
                     WavReader::open(file)?
@@ -327,7 +343,7 @@ impl AudioBlocks {
                 (BlockSource::Aiff(reader), metadata)
             }
             SourceHeader::Other => {
-                let stream = PacketStream::open(file, verify, chamber)?;
+                let stream = PacketStream::open(file, reading, chamber)?;
                 let metadata = stream.metadata;
                 (BlockSource::Compressed(stream), metadata)
             }
@@ -420,7 +436,14 @@ pub struct Preview {
 
 impl Preview {
     pub fn open(path: &Path) -> Result<Self, ImportError> {
-        let blocks = AudioBlocks::open_channels(open_file(path)?, false, false)?;
+        let blocks = AudioBlocks::open_channels(open_file(path)?, false, Reading::Window)?;
+        Ok(Self { blocks })
+    }
+
+    /// Preview a file the user chose. A damaged file yields the frames that can be read, so a
+    /// window can come back short.
+    pub fn open_import(path: &Path) -> Result<Self, ImportError> {
+        let blocks = AudioBlocks::open_import(open_file(path)?)?;
         Ok(Self { blocks })
     }
 
@@ -473,25 +496,6 @@ impl Preview {
 
     /// Return up to `count` stereo frames starting at the gapless sample position `start`.
     pub fn read_frames(&mut self, start: u64, count: usize) -> Result<Vec<[f32; 2]>, ImportError> {
-        self.read_window(start, count, false)
-    }
-
-    /// A progressive FLAC import can finish at the last complete packet on early EOF.
-    /// Decoder errors and gaps in the requested range still fail the import.
-    pub fn read_import_frames(
-        &mut self,
-        start: u64,
-        count: usize,
-    ) -> Result<Vec<[f32; 2]>, ImportError> {
-        self.read_window(start, count, self.metadata().format == InputFormat::Flac)
-    }
-
-    fn read_window(
-        &mut self,
-        start: u64,
-        count: usize,
-        allow_short: bool,
-    ) -> Result<Vec<[f32; 2]>, ImportError> {
         let metadata = self.metadata();
         let mut frames = Vec::new();
         if count == 0 || metadata.frames.is_some_and(|total| start >= total) {
@@ -534,13 +538,18 @@ impl Preview {
             .start_ts
             .checked_add(seek_frame)
             .ok_or(ImportError::TooLarge)?;
-        stream.format.seek(
+        let import = stream.import;
+        match stream.format.seek(
             SeekMode::Accurate,
             SeekTo::TimeStamp {
                 ts,
                 track_id: stream.track,
             },
-        )?;
+        ) {
+            // The window starts after the last frame that can be read.
+            Err(error) if import && !is_io_failure(&error) => return Ok(frames),
+            result => result?,
+        };
         stream.decoder.reset();
         let channels = usize::from(metadata.channels);
         let mut next = start;
@@ -551,7 +560,10 @@ impl Preview {
                 continue;
             }
             if timestamp > next {
-                return Err(ImportError::InvalidAudio("seek skipped requested frames"));
+                if !import {
+                    return Err(ImportError::InvalidAudio("seek skipped requested frames"));
+                }
+                next = timestamp;
             }
             let take = (packet_frames - skip).min(count - frames.len());
             append_frames(
@@ -564,11 +576,84 @@ impl Preview {
             }
             next = next.checked_add(take as u64).ok_or(ImportError::TooLarge)?;
         }
-        if !allow_short && metadata.frames.is_some() && frames.len() != count {
+        if !import && metadata.frames.is_some() && frames.len() != count {
             return Err(ImportError::InvalidAudio("incomplete preview window"));
         }
         Ok(frames)
     }
+}
+
+/// Reads a damaged or whole import once, from its first readable frame to its last.
+pub struct ImportReader {
+    blocks: AudioBlocks,
+    position: usize,
+    pending: Vec<[f32; 2]>,
+}
+
+impl ImportReader {
+    pub fn open(path: &Path) -> Result<Self, ImportError> {
+        let mut blocks = AudioBlocks::open_import(open_file(path)?)?;
+        if let BlockSource::Wav(reader) = &blocks.source {
+            blocks.metadata.frames = Some(reader.declared_len() as u64);
+        }
+        Ok(Self {
+            blocks,
+            position: 0,
+            pending: Vec::new(),
+        })
+    }
+
+    /// The source as its header describes it, whatever can be read of it.
+    pub fn metadata(&self) -> AudioMetadata {
+        self.blocks.metadata()
+    }
+
+    /// Up to `count` of the next stereo frames. A short result is the end of the audio.
+    pub fn read(&mut self, count: usize) -> Result<Vec<[f32; 2]>, ImportError> {
+        let total = self.metadata().frames.map_or(usize::MAX, |total| {
+            usize::try_from(total).unwrap_or(usize::MAX)
+        });
+        let count = count.min(total - self.position);
+        let pcm = |available: usize| {
+            let count = count.min(available.saturating_sub(self.position));
+            let mut frames = Vec::new();
+            frames
+                .try_reserve_exact(count)
+                .map_err(|_| ImportError::TooLarge)?;
+            frames.resize(count, [0.0; 2]);
+            Ok::<_, ImportError>(frames)
+        };
+        let frames = match &mut self.blocks.source {
+            BlockSource::Wav(reader) => {
+                let mut frames = pcm(reader.len())?;
+                reader.read_frames(self.position, &mut frames)?;
+                frames
+            }
+            BlockSource::Aiff(reader) => {
+                let mut frames = pcm(total)?;
+                reader.read_frames(self.position as u64, &mut frames)?;
+                frames
+            }
+            BlockSource::Compressed(stream) => {
+                let channels = stream.metadata.channels;
+                while self.pending.len() < count {
+                    let Some((_, samples)) = stream.next_samples()? else {
+                        break;
+                    };
+                    append_frames(samples, channels, &mut self.pending)?;
+                }
+                let rest = self.pending.split_off(count.min(self.pending.len()));
+                std::mem::replace(&mut self.pending, rest)
+            }
+        };
+        self.position += frames.len();
+        Ok(frames)
+    }
+}
+
+/// A read that failed, as opposed to a file that ended or holds damaged audio.
+fn is_io_failure(error: &CodecError) -> bool {
+    matches!(error, CodecError::IoError(error) if error.kind() != io::ErrorKind::UnexpectedEof)
 }
 
 struct PacketStream {
@@ -578,10 +663,11 @@ struct PacketStream {
     track: u32,
     start_ts: u64,
     metadata: AudioMetadata,
+    import: bool,
 }
 
 impl PacketStream {
-    fn open(file: File, verify: bool, chamber: bool) -> Result<Self, ImportError> {
+    fn open(file: File, reading: Reading, chamber: bool) -> Result<Self, ImportError> {
         let source = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
         let format = symphonia::default::get_probe()
             .format(
@@ -647,6 +733,7 @@ impl PacketStream {
             delay_frames: params.delay,
             padding_frames: params.padding,
         };
+        let verify = reading == Reading::Exact;
         let decoder = symphonia::default::get_codecs().make(params, &DecoderOptions { verify })?;
         Ok(Self {
             track: track.id,
@@ -658,6 +745,7 @@ impl PacketStream {
             decoder,
             buffer: None,
             metadata,
+            import: reading == Reading::Import,
         })
     }
 
@@ -668,15 +756,18 @@ impl PacketStream {
     ) -> Result<u64, ImportError> {
         let channels = usize::from(self.metadata.channels);
         let expected = self.metadata.frames;
+        let import = self.import;
+        // An import that has everything it was promised has no use for the rest.
+        let max_frames = max_frames.min(expected.filter(|_| import).unwrap_or(u64::MAX));
         let mut frames = 0;
         while let Some((timestamp, samples)) = self.next_samples()? {
-            if timestamp != frames {
+            if !import && timestamp != frames {
                 return Err(ImportError::InvalidAudio("discontinuous packet timestamps"));
             }
             let next = frames
                 .checked_add((samples.len() / channels) as u64)
                 .ok_or(ImportError::TooLarge)?;
-            if expected.is_some_and(|count| next > count) {
+            if !import && expected.is_some_and(|count| next > count) {
                 return Err(ImportError::InvalidAudio(
                     "decoded frame count exceeds source length",
                 ));
@@ -684,14 +775,14 @@ impl PacketStream {
             let end = next.min(max_frames);
             emit(&samples[..(end - frames) as usize * channels])?;
             frames = end;
-            if frames == max_frames && expected.is_none_or(|len| len > frames) {
+            if frames == max_frames && (import || expected.is_none_or(|len| len > frames)) {
                 return Ok(frames);
             }
         }
         if self.decoder.finalize().verify_ok == Some(false) {
             return Err(ImportError::InvalidAudio("audio checksum mismatch"));
         }
-        if frames == 0 || expected.is_some_and(|count| count.min(max_frames) != frames) {
+        if frames == 0 || !import && expected.is_some_and(|count| count.min(max_frames) != frames) {
             return Err(ImportError::InvalidAudio(
                 "missing or incomplete audio frames",
             ));
@@ -706,12 +797,21 @@ impl PacketStream {
                 Err(CodecError::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     return Ok(None);
                 }
+                Err(error) if self.import && !is_io_failure(&error) => return Ok(None),
                 Err(error) => return Err(error.into()),
             };
             if packet.track_id() != self.track {
                 continue;
             }
-            let decoded = self.decoder.decode(&packet)?;
+            let decoded = match self.decoder.decode(&packet) {
+                Ok(decoded) => decoded,
+                // The packet is in memory, so any error is damage. Like Nota's decoders, an MP3
+                // goes on with its next frame and a FLAC ends. The FLAC packets that fail their
+                // CRC never get here.
+                Err(_) if self.import && self.metadata.format == InputFormat::Mp3 => continue,
+                Err(_) if self.import => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
             let spec = *decoded.spec();
             let channels = usize::from(self.metadata.channels);
             if spec.rate != self.metadata.sample_rate || spec.channels.count() != channels {
@@ -769,7 +869,7 @@ enum SourceHeader {
     Other,
 }
 
-fn probe_source(mut file: File) -> Result<(File, SourceHeader), ImportError> {
+fn probe_source(mut file: File, reading: Reading) -> Result<(File, SourceHeader), ImportError> {
     if !file.metadata()?.is_file() {
         return Err(ImportError::InvalidAudio("input must be a regular file"));
     }
@@ -781,7 +881,7 @@ fn probe_source(mut file: File) -> Result<(File, SourceHeader), ImportError> {
         (b"FORM", b"AIFF") => SourceHeader::Aiff,
         _ => SourceHeader::Other,
     };
-    if kind == SourceHeader::Wav && &header[..4] == b"RIFF" {
+    if reading != Reading::Import && kind == SourceHeader::Wav && &header[..4] == b"RIFF" {
         let declared_size = u32::from_le_bytes(header[4..8].try_into().unwrap());
         if u64::from(declared_size) + 8 != file.metadata()?.len() {
             return Err(ImportError::InvalidAudio("inconsistent RIFF length"));

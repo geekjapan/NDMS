@@ -16,7 +16,7 @@ use crate::{AudioMetadata, ImportError, InputFormat, PEAK_BLOCK_FRAMES, Peak, Pr
 #[derive(Debug)]
 pub struct StagedImport {
     pub wav_path: PathBuf,
-    /// Metadata from the source before it was converted to canonical WAV.
+    /// Metadata from the source before it was converted to canonical WAV, with the frames read.
     pub source: AudioMetadata,
     pub waveform: Waveform,
     pub waveform_cache_hit: bool,
@@ -57,6 +57,7 @@ impl ImportJob {
 }
 
 /// Stage audio synchronously. Reuses a verified canonical file for identical decoded content.
+/// A source that is cut short or damaged yields the frames that can be read.
 pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, ImportError> {
     stage_import_with_progress(source, staging_root, |_, _| Ok(()))
 }
@@ -155,7 +156,7 @@ fn stage_blocks(
 ) -> Result<StagedImport, ImportError> {
     let root = staging_directory(staging_root)?;
     let path = source;
-    let blocks = AudioBlocks::open(open_file(path)?)?;
+    let blocks = AudioBlocks::open_import(open_file(path)?)?;
     let mut source = blocks.metadata();
     let channels = source.channels;
     if let Some(frames) = source.frames {

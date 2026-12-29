@@ -301,7 +301,7 @@ fn audio_path(path: &Path, resident: bool) -> Result<PathBuf, AnalysisError> {
 fn read_audio(path: &Path, job: &mut Job<'_>) -> Result<(PathBuf, Audio, u16), AnalysisError> {
     job.cancellation.check()?;
     let path = audio_path(path, true)?;
-    let reader = Preview::open(&path)
+    let reader = Preview::open_import(&path)
         .map_err(|_| AnalysisError::Audio("cannot read the selected WAV, FLAC or MP3 audio"))?;
     let (audio, channels) = read_preview(reader, job)?;
     Ok((path, audio, channels))
@@ -370,7 +370,7 @@ fn read_candidate(
     job: &mut Job<'_>,
 ) -> Result<(Audio, u16, Option<Audio>), AnalysisError> {
     let path = audio_path(path, true)?;
-    if let Ok(reader) = Preview::open(&path) {
+    if let Ok(reader) = Preview::open_import(&path) {
         let (audio, channels) = read_preview(reader, job)?;
         return Ok((audio, channels, None));
     }

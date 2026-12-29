@@ -136,6 +136,8 @@ struct WaveLayout {
     format: WaveFormat,
     data_offset: u64,
     frames: usize,
+    /// Frames named by the data chunk. An import can hold fewer.
+    declared: usize,
 }
 
 struct Rf64 {
@@ -164,7 +166,6 @@ impl WaveLayout {
     fn read(
         input: &mut (impl Read + Seek),
         file_size: u64,
-        has_suffix: bool,
         chamber: bool,
     ) -> Result<Self, MediaError> {
         input.seek(SeekFrom::Start(0))?;
@@ -185,12 +186,7 @@ impl WaveLayout {
             .checked_add(8)
             .ok_or(MediaError::TooLarge)?;
         let mut offset = if rf64.is_some() { 48 } else { 12 };
-        let length_matches = if has_suffix {
-            riff_end < file_size
-        } else {
-            riff_end == file_size
-        };
-        if riff_end < offset || !length_matches {
+        if riff_end < offset || riff_end != file_size {
             return Err(MediaError::InvalidWav("inconsistent RIFF length"));
         }
 
@@ -244,7 +240,63 @@ impl WaveLayout {
             frames,
             format,
             data_offset,
+            declared: frames,
         })
+    }
+
+    /// Find the audio in a file that may be cut short, the way Nota's importer does: skip the RIFF
+    /// length, stop at the first data chunk and keep the whole frames that the file still holds.
+    fn read_import(
+        input: &mut (impl Read + Seek),
+        file_size: u64,
+        chamber: bool,
+    ) -> Result<Self, MediaError> {
+        input.seek(SeekFrom::Start(0))?;
+        let header = read_bytes::<12>(input)?;
+        let declared = le_u32(&header[4..8]);
+        let (rf64, mut offset) = match (&header[..4], &header[8..]) {
+            // The shortest header a reader can use is 36 bytes.
+            (b"RIFF", b"WAVE") if declared >= 36 => (None, 12),
+            (b"RF64", b"WAVE") if declared == u32::MAX => (Some(Rf64::read(input)?), 48),
+            _ => {
+                return Err(MediaError::UnsupportedWav(
+                    "expected little-endian RIFF or RF64 WAVE",
+                ));
+            }
+        };
+        let mut format = None;
+        while offset + 8 <= file_size {
+            let chunk = read_bytes::<8>(input)?;
+            let declared = le_u32(&chunk[4..8]);
+            let payload = offset + 8;
+            if &chunk[..4] == b"data" {
+                let format: WaveFormat =
+                    format.ok_or(MediaError::InvalidWav("missing fmt chunk"))?;
+                let available = file_size - payload;
+                let size = match &rf64 {
+                    Some(ds) if declared == u32::MAX => ds.data_size,
+                    // Recorders leave this value when they never come back to the header.
+                    None if declared == u32::MAX => available,
+                    _ => u64::from(declared),
+                };
+                let frames = |bytes: u64| {
+                    usize::try_from(bytes / format.frame_size() as u64)
+                        .map_err(|_| MediaError::TooLarge)
+                };
+                return Ok(Self {
+                    data_offset: payload,
+                    frames: frames(size.min(available))?,
+                    declared: frames(size)?,
+                    format,
+                });
+            }
+            if &chunk[..4] == b"fmt " && format.is_none() {
+                format = Some(WaveFormat::read(input, declared, chamber)?);
+            }
+            offset = payload + u64::from(declared) + u64::from(declared % 2);
+            input.seek(SeekFrom::Start(offset))?;
+        }
+        Err(MediaError::InvalidWav("missing data chunk"))
     }
 
     fn decode<const N: usize>(
@@ -310,17 +362,22 @@ impl WavReader {
             return Err(MediaError::TooLarge);
         }
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size, false, chamber)?;
+        let layout = WaveLayout::read(&mut input, file_size, chamber)?;
         Ok(Self { input, layout })
     }
 
-    /// Decode a complete RIFF/WAVE prefix followed by extra bytes.
-    /// Use for sample analysis. Project assets require an exact extent.
-    pub fn open_with_riff_suffix(file: File) -> Result<Self, MediaError> {
+    /// Open a file the user is importing. A cut or mislabelled file yields the whole frames before
+    /// its end. Project assets require an exact extent, so they use the other constructors.
+    pub fn open_import(file: File, chamber: bool) -> Result<Self, MediaError> {
         let file_size = file.metadata()?.len();
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size, true, false)?;
+        let layout = WaveLayout::read_import(&mut input, file_size, chamber)?;
         Ok(Self { input, layout })
+    }
+
+    /// Frames named by the header. Only [`Self::open_import`] can return fewer.
+    pub fn declared_len(&self) -> usize {
+        self.layout.declared
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -452,7 +509,7 @@ impl Audio {
         size: u64,
         limit: Option<u64>,
     ) -> Result<(Self, u16), MediaError> {
-        let layout = WaveLayout::read(&mut input, size, false, false)?;
+        let layout = WaveLayout::read(&mut input, size, false)?;
         let channels = layout.format.channels;
         let decoded_bytes = (layout.frames as u64)
             .checked_mul(u64::from(channels) * size_of::<f32>() as u64)
