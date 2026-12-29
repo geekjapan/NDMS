@@ -1994,8 +1994,10 @@ fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
         let mut roll = roll_with_clips(false, false, |manifest| {
             manifest["tracks"][0]["articulationMap"] = json!({
                 "format":"nota-articulation-map","version":1,"name":"Synthetic","id":"test",
-                "articulations":[{"id":2,"name":"Short","colorArgb":0xffa3427cu32}]
+                "articulations":[{"id":2,"name":"Short","colorArgb":0xffa3427cu32,"trigger":"momentary","triggerLeadMs":20,"actions":[{"kind":"keyswitch","channel":2,"data1":24,"data2":99}]}]
             });
+            manifest["tracks"][0]["midiClips"][0]["controllers"] =
+                json!([{"ctl":11,"beats":[0.2],"values":[0.7]}]);
             [(0, 1), (1, 0)]
         });
         roll.editor.clip_panel.track_mode = track_mode;
@@ -2063,6 +2065,43 @@ fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
         assert_eq!(
             roll.session.document().manifest()["tracks"],
             expected["tracks"]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let saved = ndms_storage::save_as(
+            roll.session.document(),
+            &dir.path().join("right-click.nota"),
+        )
+        .unwrap();
+        let reopened = ProjectDocument::open(saved.root()).unwrap();
+        assert_eq!(reopened.manifest()["tracks"], expected["tracks"]);
+        let timeline = ndms_midi::MidiTimeline::prepare(
+            &reopened,
+            &roll.session.playback_tempo().unwrap(),
+            1000,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        timeline.arrangement_track_events(0, 0, 4000, |e| match e.kind {
+            ndms_midi::MidiEventKind::ArticulationAction(
+                ndms_midi::ArticulationAction::KeyOn {
+                    pitch: 24,
+                    velocity: 99,
+                    ..
+                },
+            ) => events.push((e.frame_offset, 24)),
+            ndms_midi::MidiEventKind::NoteOn { pitch, .. } => events.push((e.frame_offset, pitch)),
+            _ => {}
+        });
+        assert_eq!(
+            events,
+            [
+                (1230, 24),
+                (1250, 60),
+                (2730, 24),
+                (2750, 62),
+                (3605, 24),
+                (3625, 58)
+            ]
         );
     }
 }
