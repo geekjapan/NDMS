@@ -1876,18 +1876,20 @@ impl Capture {
         let Some(plan) = &self.count_in else { return };
         match playback.arrangement_count_in_playing(plan) {
             Some(false) => {}
-            Some(true) => {
-                self.count_in_waiting = false;
-                if let Err(error) = self.recorder.complete_count_in() {
-                    self.report.problem.get_or_insert_with(|| error.to_string());
-                }
-            }
+            Some(true) => self.complete_arrangement_count_in(),
             None => {
-                self.stop_at(self.span.start);
+                self.request_stop();
                 self.report.problem.get_or_insert_with(|| {
-                    "Playback changed before the Arrangement count-in finished.".into()
+                    "Playback changed while the Arrangement recording was starting.".into()
                 });
             }
+        }
+    }
+
+    fn complete_arrangement_count_in(&mut self) {
+        self.count_in_waiting = false;
+        if let Err(error) = self.recorder.complete_count_in() {
+            self.report.problem.get_or_insert_with(|| error.to_string());
         }
     }
 
@@ -2018,6 +2020,10 @@ impl Capture {
         }
         if let Some(bus) = &self.bus {
             bus.capture.seal();
+            // The tap publishes only post-count-in frames, even if playback has since closed.
+            if self.count_in_waiting && bus.end_frame() > self.span.start {
+                self.complete_arrangement_count_in();
+            }
         }
         let frame = if self.count_in_waiting {
             self.span.start
