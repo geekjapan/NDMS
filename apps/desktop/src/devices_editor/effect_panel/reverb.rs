@@ -332,7 +332,7 @@ impl Trace {
             ));
         } else if let Some((seen, age, ref_db)) = self.hit {
             let elapsed = age + (now - seen).max(0.0);
-            if elapsed > WINDOWS[WINDOWS.len() - 1] || history.wet.iter().all(|&db| db <= -120.0) {
+            if elapsed > WINDOWS[WINDOWS.len() - 1] {
                 *self = Self::default();
                 return;
             }
@@ -504,4 +504,67 @@ fn measured_decay_keeps_its_onset_after_it_leaves_the_observer_ring() {
 
     trace.update(None, 1.7);
     assert!(trace.input.is_empty() && trace.wet.is_empty());
+}
+
+// ReverbViews.cs:77–116 keeps a measured hit for the full 16s window, even
+// after both the input and the end of a short tail have left the 6.144s ring.
+#[cfg(test)]
+#[test]
+fn reverb_measured_impulse_survives_the_ring_until_the_display_window_expires() {
+    use ndms_effects::{EFFECT_SCOPE_CAPACITY, Effect, ProcessContext};
+    for decay in [0., 1.] {
+        let mut params: Vec<_> = ndms_effects::builtin_parameters(2)
+            .unwrap()
+            .iter()
+            .map(|p| p.default)
+            .collect();
+        params[0] = decay;
+        params[19] = 1.;
+        let row = serde_json::json!({"builtinKind":2,"params":params});
+        let mut effect = Effect::prepare(&row, 48_000, 192).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let mut scope = [0.; EFFECT_SCOPE_CAPACITY];
+        let mut trace = Trace::default();
+        let mut tail_peak = 0f32;
+        for block in 0..4250 {
+            let mut frames = [[0.; 2]; 192];
+            if block == 16 {
+                frames[0] = [0.75, -0.5];
+            }
+            let mut span = frames.len();
+            effect.prepare_offline_span(&mut span);
+            effect.process(
+                &mut frames,
+                ProcessContext {
+                    start_frame: block * 192,
+                    beat: block as f64 * 0.008,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+            if (2000..2250).contains(&block) {
+                tail_peak = frames
+                    .as_flattened()
+                    .iter()
+                    .fold(tail_peak, |m, v| m.max(v.abs()));
+            }
+            if (block + 1) % 125 == 0 {
+                let n = observer.read_desktop_scope(&mut scope);
+                let now = (block + 1) as f64 * POINT_SECONDS;
+                trace.update(History::read(&scope[..n]), now);
+                if (1.0..=16.).contains(&now) {
+                    assert_eq!(
+                        trace.input.first().copied(),
+                        Some((0., 0.)),
+                        "at {now}s with decay={decay}"
+                    );
+                    assert!(trace.wet.last().is_some_and(|(sec, _)| *sec > now - 0.1));
+                }
+            }
+        }
+        assert_eq!(tail_peak > 1e-7, decay == 1.);
+        assert!(trace.input.is_empty() && trace.wet.is_empty());
+    }
 }
