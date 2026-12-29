@@ -238,11 +238,16 @@ impl PluginPublication {
         session: &'a ProjectSession,
     ) -> Result<(DeviceId, PluginId, &'a Value), String> {
         let (device, plugin, node) = address.resolve(session).ok_or("Unknown hosted device")?;
+        self.name(plugin, address.audio_index.is_none())
+            .map(|_| (device, plugin, node))
+            .ok_or_else(|| "The hosted device has no published approval".into())
+    }
+
+    pub(crate) fn name(&self, plugin: PluginId, instrument: bool) -> Option<&str> {
         self.plugins
             .iter()
-            .any(|entry| entry.id == plugin && entry.instrument == address.audio_index.is_none())
-            .then_some((device, plugin, node))
-            .ok_or_else(|| "The hosted device has no published approval".into())
+            .find(|item| item.id == plugin && item.instrument == instrument)
+            .map(|item| item.name.as_str())
     }
 
     pub(crate) fn listing(&self) -> Value {

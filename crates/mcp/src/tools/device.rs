@@ -614,16 +614,38 @@ fn rack_edit(
     Ok(result)
 }
 
-fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
+fn rack_queries(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+    host: &HostPublications,
+) -> Result<Value, String> {
     let target = rack_target(session, args)?;
     let root = session.rack_state(target.root).map_err(session_error)?;
-    let layout = RackLayout::from(target.select(&root)?);
+    let rack = target.select(&root)?;
+    let layout = RackLayout::from(rack);
     let view = match name {
         "get_effect_rack" => RackLayoutView::Effect,
         "get_midi_rack" => RackLayoutView::Midi,
         _ => RackLayoutView::Instrument,
     };
-    Ok(view.format(Some(&layout)))
+    let mut result = view.format(Some(&layout));
+    if matches!(view, RackLayoutView::Instrument)
+        && let Some(catalog) = host
+            .plugins
+            .as_ref()
+            .filter(|catalog| catalog.generation == session.stamp().generation)
+    {
+        for (index, chain) in rack.chains.iter().enumerate() {
+            if chain.instrument.kind == -1
+                && let Ok(id) = chain.instrument.plugin_id.parse()
+                && let Some(name) = catalog.name(id, true)
+            {
+                result["chains"][index]["instrumentName"] = json!(name);
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy)]
@@ -762,7 +784,7 @@ pub(super) fn query(
         "get_device_sidechain" => sidechain_read(args, session),
         "get_instrument_sidechain" => instrument_sidechain_read(args, session),
         "list_sidechain_sources" => list_sidechain_sources(session),
-        "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session),
+        "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session, host),
         "list_device_kinds" | "list_midi_fx_kinds" | "list_instrument_kinds" => kinds(name),
         "list_devices" | "list_midi_fx" => {
             let kind = if name == "list_devices" {

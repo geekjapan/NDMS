@@ -481,3 +481,35 @@ fn f2252_approved_formats_and_insert_names_are_visible_to_mcp() {
         assert_eq!(row["bypassed"], true);
     }
 }
+
+#[test]
+fn f2237_rack_names_use_only_the_shared_instrument_catalog() {
+    use ndms_session::RackEdit;
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins,instruments").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ReplaceBuiltinInstrument { track, kind: 3 }],
+        )
+        .unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::AddHostedInstrumentChain { plugin_id: SYNTH },
+            }],
+        )
+        .unwrap();
+    for (published, expected) in [(Some(catalog(1)), "Fixture Synth"), (None, "")] {
+        server.set_plugin_catalog(session.stamp().generation, published, permissions());
+        owner(&mut server, &mut session, |client| {
+            let view = result(&client.tool("get_rack", json!({"trackId":track}), None));
+            assert_eq!(view["chains"][0]["instrumentName"], expected);
+        });
+    }
+}
