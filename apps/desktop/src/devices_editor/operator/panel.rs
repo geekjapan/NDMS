@@ -32,6 +32,7 @@ pub(in crate::devices_editor) struct Live<'a> {
     pub scope: &'a [f32],
     pub spectrum: Option<(f64, &'a [f32])>,
     pub pitch_wheel: Option<wheel::Route<'a>>,
+    pub voices: Option<u32>,
     pub actions: Option<&'a ndms_effects::ActionSender>,
 }
 
@@ -57,6 +58,7 @@ pub(in crate::devices_editor) fn show(
         spectrum,
         pitch_wheel: wheel,
         actions,
+        voices,
     } = live;
     if !scope.is_empty() || spectrum.is_some_and(|(_, pcm)| !pcm.is_empty()) {
         ui.ctx()
@@ -69,6 +71,7 @@ pub(in crate::devices_editor) fn show(
         commands,
         definitions: reg.parameters,
         actions,
+        voices,
         scope,
         algorithm: units::step(params[0].value(), ALGORITHMS.len() - 1),
         range: units::bend_range(params[44].value()),
@@ -112,6 +115,7 @@ struct Panel<'a> {
     definitions: &'a [ndms_instruments::Parameter],
     commands: &'a mut Vec<Command>,
     scope: &'a [f32],
+    voices: Option<u32>,
     actions: Option<&'a ndms_effects::ActionSender>,
     algorithm: usize,
     range: f64,
@@ -554,7 +558,14 @@ impl Panel<'_> {
 
     fn global(&mut self, ui: &mut Ui) {
         ui.push_id("global", |ui| {
-            ui.label(theme::strong("Global", 12.));
+            ui.horizontal(|ui| {
+                ui.label(theme::strong("Global", 12.));
+                if self.params[42].value() >= 0.5
+                    && let Some(active) = self.voices
+                {
+                    ui.label(format!("{}/1", active.min(1)));
+                }
+            });
             let numbers = Numbers::new(ui, Some(self.chain.session.stamp()), vec![38, 1, 35, 39]);
             for (index, label) in [(38, "FM"), (1, "Feedback"), (35, "Tone"), (39, "Glide")] {
                 ui.horizontal(|ui| {

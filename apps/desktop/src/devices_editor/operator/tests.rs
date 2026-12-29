@@ -196,6 +196,7 @@ fn spectrum_frame(
                     &params,
                     &mut commands,
                     Live {
+                        voices: None,
                         actions: None,
                         scope: &[],
                         spectrum: Some((48_000., audio)),
@@ -695,8 +696,19 @@ fn rack_operator_shows_live_envelopes_harmonics_and_an_isolated_wheel() {
 
 #[test]
 fn played_track_follows_the_performance_wheels_and_centering_does_not_edit_the_patch() {
-    let session = project();
+    let mut session = project();
     let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 42,
+                value: 1.,
+            }],
+        )
+        .unwrap();
     let stamp = session.stamp();
     let graph = ndms_realtime::GraphStamp {
         generation: stamp.generation,
@@ -759,6 +771,7 @@ fn played_track_follows_the_performance_wheels_and_centering_does_not_edit_the_p
     draw(click(editor::text_position(&closed.shapes, "Operator")));
     let panel = draw(vec![]).0;
     editor::text_position(&panel.shapes, "50%");
+    editor::text_position(&panel.shapes, "1/1");
     let pos = node_point(&panel, "Pitch bend", 0.15);
     assert!(
         draw(vec![Event::PointerMoved(pos), button(pos, true)])
@@ -771,6 +784,29 @@ fn played_track_follows_the_performance_wheels_and_centering_does_not_edit_the_p
     assert_eq!(values(&session)[43..46], [0.5, 1. / 11., 0.]);
 }
 
+fn audition(session: &ProjectSession) -> [[f32; 2]; 1024] {
+    let doc = session.document();
+    let mut op =
+        ndms_instruments::Instrument::prepare(doc, &doc.manifest()["tracks"][0], 48_000).unwrap();
+    let mut pcm = [[0.; 2]; 1024];
+    op.process(
+        &mut pcm,
+        &[ndms_midi::MidiEvent {
+            track: 0,
+            role: 0,
+            frame_offset: 0,
+            channel: 0,
+            kind: ndms_midi::MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch: 69,
+                velocity: 0.75,
+            },
+        }],
+    );
+    assert!(pcm.iter().any(|s| s[0].abs() > 1e-5));
+    pcm
+}
+
 #[test]
 fn physical_input_drives_the_selected_operator_and_survives_save_undo_and_redo() {
     let mut session = project();
@@ -781,29 +817,6 @@ fn physical_input_drives_the_selected_operator_and_survives_save_undo_and_redo()
     ctx.options_mut(|opts| opts.input_options.max_double_click_delay = 0.01);
     let mut frame = |session: &ProjectSession, events| {
         editor::frame_with_events_at_height(&ctx, &mut devices, session, track, events, 1400.)
-    };
-    let audition = |session: &ProjectSession| {
-        let doc = session.document();
-        let mut op =
-            ndms_instruments::Instrument::prepare(doc, &doc.manifest()["tracks"][0], 48_000)
-                .unwrap();
-        let mut pcm = [[0.; 2]; 1024];
-        op.process(
-            &mut pcm,
-            &[ndms_midi::MidiEvent {
-                track: 0,
-                role: 0,
-                frame_offset: 0,
-                channel: 0,
-                kind: ndms_midi::MidiEventKind::NoteOn {
-                    note_id: 1,
-                    pitch: 69,
-                    velocity: 0.75,
-                },
-            }],
-        );
-        assert!(pcm.iter().any(|s| s[0].abs() > 1e-5));
-        pcm
     };
     let original = audition(&session);
     let first = frame(&session, vec![]).0;
@@ -984,4 +997,47 @@ fn coarse_knob_level_and_modulation_have_one_commit_and_cancel_stale_drags() {
         session.redo(session.stamp()).unwrap();
         assert_eq!(values(&session), updated);
     }
+}
+
+#[test]
+fn factory_operator_patches_display_ratios_and_preserve_all_controls_and_audio() {
+    use ndms_session::preset::{PresetTarget, factory_catalog};
+    let folder = tempfile::tempdir().unwrap();
+    let presets = factory_catalog()
+        .iter()
+        .filter(|p| p.kind == DeviceKind::Instrument && p.builtin_kind == KIND);
+    let mut count = 0;
+    for preset in presets {
+        let mut session = project();
+        let initial = values(&session);
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::InPlace { track, index: 0 },
+                    patch: preset.patch(true).unwrap(),
+                    tag: Some((preset.id.clone(), preset.name().into())),
+                }],
+            )
+            .unwrap();
+        let loaded = values(&session);
+        let pcm = audition(&session);
+        let panel = spectrum_frame(&editor::test_context(), &session, &[], vec![]);
+        for index in [2, 10, 18, 26] {
+            let ratio = ndms_instruments::OPERATOR_RATIOS[(loaded[index] * 15.).round() as usize];
+            editor::text_position(&panel.shapes, &format!("×{ratio}"));
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(values(&session), initial);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(values(&session), loaded);
+        let path = folder.path().join(format!("patch-{count}.nota"));
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(values(&reopened), loaded);
+        assert_eq!(audition(&reopened), pcm);
+        count += 1;
+    }
+    assert_eq!(count, 25);
 }

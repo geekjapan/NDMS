@@ -1821,6 +1821,9 @@ impl DeviceEditor {
                             &params,
                             commands,
                             operator::Live {
+                                voices: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.active_voices(chain.session, chain.track)
+                                }),
                                 actions: self.device_meters.as_ref().and_then(|meters| {
                                     meters.instrument_actions(chain.session, chain.track)
                                 }),

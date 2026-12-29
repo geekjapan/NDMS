@@ -408,6 +408,8 @@ impl Page {
                         params,
                         &mut edits,
                         operator::Live {
+                            voices: rack
+                                .and_then(|(rack, i)| u32::try_from(rack.voice_count(i)?).ok()),
                             actions: rack.and_then(|(rack, i)| rack.instrument_actions(i)),
                             scope: &scope[..n],
                             spectrum: None,
