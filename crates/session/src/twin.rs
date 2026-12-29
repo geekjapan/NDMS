@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::edit::{Candidate, object, validate_span};
 use crate::{ClipKind, EditPreview, ProjectSession, SessionError, TrackId};
+use ndms_racks::{Payload, RackKind, RackState};
 
 pub use native::{TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinRoute};
 
@@ -330,6 +331,20 @@ impl ScriptTwinSnapshot {
     }
 }
 
+/// Where a Twin card reads its patterns and routes.
+#[derive(Clone, Copy, Debug)]
+pub enum TwinSource<'a> {
+    Track(TrackId),
+    /// The saved state of a Twin on a rack chain.
+    Chain(&'a [u8]),
+}
+
+impl From<TrackId> for TwinSource<'_> {
+    fn from(track: TrackId) -> Self {
+        Self::Track(track)
+    }
+}
+
 impl ProjectSession {
     pub fn script_twin_snapshot(&self, track: TrackId) -> Result<ScriptTwinSnapshot, SessionError> {
         let index = self
@@ -353,33 +368,40 @@ impl ProjectSession {
         Ok(program(self.document(), index)?.parameters()?)
     }
 
-    pub fn twin_motion_lanes(
+    pub fn twin_motion_lanes<'a>(
         &self,
-        track: TrackId,
+        source: impl Into<TwinSource<'a>>,
         pattern: u8,
     ) -> Result<[native::MotionLane; 4], SessionError> {
-        let index = self
-            .track_index(track)
-            .ok_or(SessionError::UnknownTrack(track))?;
-        Ok(program(self.document(), index)?.motion_lanes(pattern)?)
+        Ok(self.twin_program(source.into())?.motion_lanes(pattern)?)
     }
 
-    pub fn twin_pattern(&self, track: TrackId, pattern: u8) -> Result<TwinPattern, SessionError> {
-        let index = self
-            .track_index(track)
-            .ok_or(SessionError::UnknownTrack(track))?;
-        Ok(program(self.document(), index)?.pattern(pattern)?.into())
-    }
-
-    pub fn twin_routes(
+    pub fn twin_pattern<'a>(
         &self,
-        track: TrackId,
+        source: impl Into<TwinSource<'a>>,
+        pattern: u8,
+    ) -> Result<TwinPattern, SessionError> {
+        Ok(self.twin_program(source.into())?.pattern(pattern)?.into())
+    }
+
+    pub fn twin_routes<'a>(
+        &self,
+        source: impl Into<TwinSource<'a>>,
         part: TwinPart,
     ) -> Result<Vec<TwinRoute>, SessionError> {
-        let index = self
-            .track_index(track)
-            .ok_or(SessionError::UnknownTrack(track))?;
-        Ok(program(self.document(), index)?.routes(part.native())?)
+        Ok(self.twin_program(source.into())?.routes(part.native())?)
+    }
+
+    fn twin_program(&self, source: TwinSource<'_>) -> Result<TwinProgram, SessionError> {
+        match source {
+            TwinSource::Track(track) => {
+                let index = self
+                    .track_index(track)
+                    .ok_or(SessionError::UnknownTrack(track))?;
+                program(self.document(), index)
+            }
+            TwinSource::Chain(state) => read_chain_program(state),
+        }
     }
 }
 
@@ -429,6 +451,34 @@ fn read_program(
     )?)
 }
 
+fn read_chain_program(state: &[u8]) -> Result<TwinProgram, SessionError> {
+    Ok(TwinProgram::read((!state.is_empty()).then_some(state))?)
+}
+
+pub(crate) fn apply_rack(
+    rack: &mut RackState,
+    chain: usize,
+    edit: &TwinEdit,
+) -> Result<bool, SessionError> {
+    let child = rack
+        .chains
+        .get_mut(chain)
+        .map(|chain| &mut chain.instrument)
+        .filter(|child| {
+            matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                && child.kind == native::KIND
+                && child.plugin_id.is_empty()
+        })
+        .ok_or(SessionError::InvalidEdit("chain needs a Twin instrument"))?;
+    let mut program = read_chain_program(child.payload.bytes().unwrap_or_default())?;
+    edit_program(&mut program, edit)?;
+    let Some(state) = program.edited_state() else {
+        return Ok(false);
+    };
+    child.payload = Payload::Bytes(state.to_vec());
+    Ok(true)
+}
+
 pub(crate) fn apply(
     candidate: &mut Candidate<'_>,
     track: TrackId,
@@ -436,8 +486,30 @@ pub(crate) fn apply(
 ) -> Result<(), SessionError> {
     let index = candidate.track_index(track)?;
     let mut program = read_program(&candidate.document, &candidate.manifest["tracks"][index])?;
+    if let TwinEdit::PatternToClip {
+        pattern,
+        start_beat,
+    } = edit
+    {
+        pattern_to_clip(candidate, index, &mut program, *pattern, *start_beat)?;
+    } else {
+        edit_program(&mut program, edit)?;
+    }
+    if let Some(bytes) = program.edited_state() {
+        let (document, reference) = candidate.document.with_plugin_state(bytes)?;
+        candidate.document = std::borrow::Cow::Owned(document);
+        object(
+            &mut candidate.manifest["tracks"][index]["instrument"],
+            "instrument",
+        )?
+        .insert("state".into(), json!(reference));
+    }
+    Ok(())
+}
+
+fn edit_program(program: &mut TwinProgram, edit: &TwinEdit) -> Result<(), SessionError> {
     match edit {
-        TwinEdit::Sequence { pattern, change } => change.apply(&mut program, *pattern)?,
+        TwinEdit::Sequence { pattern, change } => change.apply(program, *pattern)?,
         TwinEdit::ReplacePattern {
             pattern,
             steps,
@@ -478,38 +550,42 @@ pub(crate) fn apply(
             )?;
         }
         TwinEdit::RemoveRoute { part, slot } => program.remove_route(part.native(), *slot)?,
-        TwinEdit::PatternToClip {
-            pattern,
-            start_beat,
-        } => {
-            let clip = program.pattern_to_clip(*pattern)?;
-            validate_span(*start_beat, clip.length)?;
-            for lane in &clip.motion {
-                crate::curves::replace_instrument_automation_span(
-                    candidate,
-                    index,
-                    lane.id,
-                    *start_beat,
-                    clip.length,
-                    &lane.points,
-                )?;
-            }
-            let notes = clip.notes.iter().map(|note| json!({
-                "pitch": note.pitch, "start": note.start, "length": note.length, "velocity": note.velocity,
-            })).collect::<Vec<_>>();
-            candidate.insert_clip(index, ClipKind::Midi, json!({
-                "startBeat": start_beat, "lengthBeats": clip.length, "active": true, "notes": notes,
-            }))?;
+        TwinEdit::PatternToClip { .. } => {
+            return Err(SessionError::InvalidEdit(
+                "a clip from a rack Twin would play every chain",
+            ));
         }
     }
-    if let Some(bytes) = program.edited_state() {
-        let (document, reference) = candidate.document.with_plugin_state(bytes)?;
-        candidate.document = std::borrow::Cow::Owned(document);
-        object(
-            &mut candidate.manifest["tracks"][index]["instrument"],
-            "instrument",
-        )?
-        .insert("state".into(), json!(reference));
-    }
     Ok(())
+}
+
+fn pattern_to_clip(
+    candidate: &mut Candidate<'_>,
+    index: usize,
+    program: &mut TwinProgram,
+    pattern: u8,
+    start_beat: f64,
+) -> Result<(), SessionError> {
+    let clip = program.pattern_to_clip(pattern)?;
+    validate_span(start_beat, clip.length)?;
+    for lane in &clip.motion {
+        crate::curves::replace_instrument_automation_span(
+            candidate,
+            index,
+            lane.id,
+            start_beat,
+            clip.length,
+            &lane.points,
+        )?;
+    }
+    let notes = clip.notes.iter().map(|note| json!({
+        "pitch": note.pitch, "start": note.start, "length": note.length, "velocity": note.velocity,
+    })).collect::<Vec<_>>();
+    candidate.insert_clip(
+        index,
+        ClipKind::Midi,
+        json!({
+            "startBeat": start_beat, "lengthBeats": clip.length, "active": true, "notes": notes,
+        }),
+    )
 }
