@@ -658,7 +658,7 @@ fn resample(source: &[f32], size: usize) -> Vec<f32> {
 }
 
 fn quantize(value: f32, levels: f32) -> f32 {
-    (value.clamp(0.0, 1.0) * levels).round() / levels
+    (value.clamp(0.0, 1.0) * levels).round_ties_even() / levels
 }
 
 fn paint(
@@ -824,6 +824,24 @@ mod tests {
                 .manifest(),
             &after
         );
+    }
+
+    #[test]
+    fn line_rounds_half_levels_to_even_before_writing_the_pattern() {
+        let ctx = test_context();
+        let song = session(19);
+        tab(&ctx, &song, "Pattern");
+        tab(&ctx, &song, "Line");
+        let rect = plot(&frame(&ctx, &song, vec![]).0);
+        let point = |column: f32, value: f32| {
+            egui::pos2(
+                egui::lerp(rect.x_range(), (column + 0.5) / 16.0),
+                egui::lerp(rect.y_range(), 1.0 - value),
+            )
+        };
+        let edits = drag(&ctx, &song, point(0.0, 0.25), point(4.0, 0.5));
+        assert_eq!(changed(&edits[1..2], 29), 0.25);
+        assert_eq!(changed(&edits[3..4], 31), 0.5);
     }
 
     #[test]
