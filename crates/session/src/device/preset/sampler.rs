@@ -135,6 +135,7 @@ impl SamplerPreset {
             builtin_kind: 1,
             values: controls.into_iter().map(Some).collect(),
             sampler: Some(self.clone()),
+            twin_patterns: None,
             grain_source: None,
             grain_sample: None,
             aurora_tables: None,

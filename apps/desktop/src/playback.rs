@@ -541,7 +541,7 @@ impl DeviceMeters {
         (snapshot, actions)
     }
 
-    fn instrument_reader(
+    pub(crate) fn instrument_reader(
         &self,
         session: &ProjectSession,
         track: TrackId,

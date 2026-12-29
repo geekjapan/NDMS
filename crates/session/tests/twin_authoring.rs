@@ -758,3 +758,178 @@ fn twin_recording_keeps_named_lanes_pattern_bytes_and_held_audio_across_undo_and
     assert_eq!(state(&reopened), edited);
     assert_eq!(render(reopened.document()), pcm);
 }
+
+#[test]
+fn sequence_edits_retain_hidden_steps_extensions_and_only_touch_the_requested_fields() {
+    let mut bytes = ndms_instruments::twin_authoring::TwinProgram::read(None)
+        .unwrap()
+        .capture_state()
+        .unwrap();
+    bytes.extend(b"keep");
+    let (mut session, track) = new(&bytes);
+    let edit = |change| Command::EditTwin {
+        track,
+        edit: TwinEdit::Sequence { pattern: 7, change },
+    };
+    use TwinSequenceEdit::*;
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(Length(64)),
+                edit(AddNote { step: 63, pitch: 0 }),
+                edit(AddNote {
+                    step: 63,
+                    pitch: 127,
+                }),
+                edit(Velocity {
+                    step: 63,
+                    velocity: 83,
+                }),
+                edit(Gate {
+                    step: 63,
+                    gate: 101,
+                }),
+            ],
+        )
+        .unwrap();
+    let full = state(&session);
+    assert!(full.ends_with(b"keep"));
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[0, 127], 83, 101)
+    );
+    session.apply(session.stamp(), &[edit(Length(4))]).unwrap();
+    assert_eq!(session.twin_pattern(track, 7).unwrap().steps.len(), 4);
+    let stamp = session.stamp();
+    for change in [
+        Length(0),
+        Length(65),
+        Gate { step: 0, gate: 102 },
+        Velocity {
+            step: 0,
+            velocity: 0,
+        },
+        AddNote {
+            step: 0,
+            pitch: 128,
+        },
+        Rest(64),
+    ] {
+        assert!(session.apply(stamp, &[edit(change)]).is_err());
+        assert_eq!(session.stamp(), stamp);
+    }
+    session.apply(stamp, &[edit(Length(64))]).unwrap();
+    assert_eq!(state(&session), full);
+    session
+        .apply(session.stamp(), &[edit(RemoveNote { step: 63, pitch: 0 })])
+        .unwrap();
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[127], 83, 101)
+    );
+    session.apply(session.stamp(), &[edit(Rest(63))]).unwrap();
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[], 83, 101)
+    );
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(state(&session), full);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.twin_pattern(track, 7).unwrap().steps[63],
+        note(&[127], 83, 101)
+    );
+}
+
+#[test]
+fn motion_edit_preserves_unassigned_lanes_and_bakes_only_real_targets() {
+    use TwinSequenceEdit::*;
+    let (mut session, track) = new(b"TWN1\0\0\0\0");
+    let edit = |change| Command::EditTwin {
+        track,
+        edit: TwinEdit::Sequence { pattern: 4, change },
+    };
+    let target = parameter_index("up.b.ldcut");
+    let value = |lane, step, value| edit(MotionValue { lane, step, value });
+    session
+        .apply(
+            session.stamp(),
+            &[
+                edit(Length(4)),
+                edit(AddNote { step: 1, pitch: 0 }),
+                edit(MotionTarget {
+                    lane: 3,
+                    target: Some(target),
+                }),
+                edit(Smooth {
+                    lane: 3,
+                    smooth: true,
+                }),
+                value(3, 1, Some(0.125)),
+                value(3, 3, Some(1.)),
+                value(2, 0, Some(0.)),
+            ],
+        )
+        .unwrap();
+    let before = state(&session);
+    let lanes = session.twin_motion_lanes(track, 4).unwrap();
+    assert_eq!(lanes[3].target, Some(target));
+    assert!(lanes[3].smooth);
+    assert_eq!(lanes[3].values[0], None);
+    assert!((lanes[3].values[1].unwrap() - 0.125).abs() < 0.00001);
+    assert_eq!(lanes[3].values[3], Some(1.));
+    assert_eq!(lanes[2].values[0], Some(0.));
+    assert_eq!(lanes[2].target, None);
+    let stamp = session.stamp();
+    for change in [
+        edit(MotionTarget {
+            lane: 0,
+            target: Some(parameter_index("seq.rate")),
+        }),
+        value(4, 1, Some(0.)),
+        value(0, 64, Some(0.5)),
+        value(0, 0, Some(f32::NAN)),
+        edit(ClearMotion(4)),
+    ] {
+        assert!(session.apply(stamp, &[change]).is_err());
+        assert_eq!(state(&session), before);
+    }
+    session.apply(stamp, &[value(3, 1, None)]).unwrap();
+    assert_eq!(
+        session.twin_motion_lanes(track, 4).unwrap()[3].values[1],
+        None
+    );
+    session
+        .apply(session.stamp(), &[edit(ClearMotion(3))])
+        .unwrap();
+    assert_eq!(session.twin_motion_lanes(track, 4).unwrap()[3], lanes[0]);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(state(&session), before);
+    apply(
+        &mut session,
+        track,
+        TwinEdit::PatternToClip {
+            pattern: 4,
+            start_beat: 8.,
+        },
+    );
+    let automation = &session.document().manifest()["tracks"][0]["automation"];
+    assert_eq!(automation.as_array().unwrap().len(), 1);
+    assert_eq!(automation[0]["pluginParamId"], "up.b.ldcut");
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(state(&session), before);
+    session.redo(session.stamp()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Motion.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let loaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        loaded
+            .twin_motion_lanes(loaded.track_id(0).unwrap(), 4)
+            .unwrap(),
+        lanes
+    );
+}

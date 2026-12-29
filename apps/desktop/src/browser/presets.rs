@@ -10,6 +10,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
+use ndms_instruments::twin_authoring::{PresetPatterns, TwinProgram};
 
 use eframe::egui::{self, Ui};
 use ndms_session::preset::{self, GrainSample, GrainSource, PresetPatch, PresetTarget, RackPreset};
@@ -65,6 +66,8 @@ pub(super) struct Preset {
     params: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    twin: Option<PortableTwinPatterns>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grain: Option<PortableGrain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,13 +328,46 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
     }
 }
 
+#[derive(Clone)]
+struct PortableTwinPatterns(PresetPatterns);
+
+impl Serialize for PortableTwinPatterns {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(self.0.bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for PortableTwinPatterns {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() != PresetPatterns::SIZE.div_ceil(3) * 4 {
+            return Err(de::Error::custom("Invalid Twin preset length"));
+        }
+        let bytes = STANDARD.decode(text).map_err(de::Error::custom)?;
+        PresetPatterns::from_bytes(bytes)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+impl super::BrowserState {
+    pub(crate) fn twin_part_presets(&self) -> Vec<(String, PresetPatch)> {
+        self.preferences
+            .presets
+            .iter()
+            .filter(|p| p.family == Family::Instrument && p.kind == 18)
+            .filter_map(|p| Some((p.name.clone(), p.load_patch()?)))
+            .collect()
+    }
+}
+
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.rack.is_some()
             || self.grain.is_some()
             || self.sampler.is_some()
             || (self.family == Family::Instrument
-                && (self.kind == i64::from(AURORA) || self.kind == 10))
+                && (self.kind == i64::from(AURORA) || matches!(self.kind, 10 | 18)))
         {
             return None;
         }
@@ -362,6 +398,7 @@ impl Preset {
             kind: i64::from(kind),
             params: values.into_iter().map(f64::from).collect(),
             aurora: None,
+            twin: None,
             grain: None,
             sampler: None,
             rack: None,
@@ -466,6 +503,12 @@ impl Preset {
                 }
             }
         }
+        if let Some(patterns) = &self.twin {
+            if self.family != Family::Instrument || self.aurora.is_some() {
+                return None;
+            }
+            patch = patch.with_twin_patterns(patterns.0.clone())?;
+        }
         Some(patch)
     }
 
@@ -530,6 +573,7 @@ impl Device<'_> {
                 kind: i64::from(self.kind),
                 params: Vec::new(),
                 aurora: None,
+                twin: None,
                 grain: None,
                 sampler: None,
                 rack: Some(PortableRack(Arc::new(rack))),
@@ -545,7 +589,7 @@ impl Device<'_> {
         } else {
             None
         };
-        let params = if sampler.is_some() {
+        let mut params: Vec<f64> = if sampler.is_some() {
             Vec::new()
         } else if self.shared_count.is_some() {
             preset::capture(session, self.track, self.family.kind(), self.index)
@@ -561,6 +605,22 @@ impl Device<'_> {
                 .map(Value::as_f64)
                 .collect::<Option<Vec<_>>>()
                 .ok_or("Invalid device parameters")?
+        };
+        let twin = if self.family == Family::Instrument && self.kind == 18 {
+            let doc = session.document();
+            let track = session
+                .track_index(self.track)
+                .ok_or("The selected track is no longer available.")?;
+            let instrument = &doc.manifest()["tracks"][track]["instrument"];
+            let bank = TwinProgram::from_instrument(doc, instrument)
+                .and_then(|program| program.preset_patterns())
+                .map_err(|error| error.to_string())?;
+            // Editor size belongs to the destination, independent of this sound.
+            let view = ndms_instruments::twin_authoring::twin_parameter_index("view").unwrap();
+            params[view] = 0.;
+            Some(PortableTwinPatterns(bank))
+        } else {
+            None
         };
         let aurora = if self.family == Family::Instrument && self.kind == AURORA {
             let doc = session.document();
@@ -590,6 +650,7 @@ impl Device<'_> {
             kind: i64::from(self.kind),
             params,
             aurora,
+            twin,
             grain,
             sampler,
             rack: None,
@@ -1967,3 +2028,6 @@ mod storage_tests;
 
 #[cfg(test)]
 mod sampler_tests;
+
+#[cfg(test)]
+mod twin_tests;
