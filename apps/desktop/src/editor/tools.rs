@@ -209,17 +209,20 @@ impl Tools {
     }
 
     pub(super) fn using_secondary(&mut self, ui: &Ui, focused: bool) -> bool {
+        let keys = editor_keys::bindings(ui.ctx(), Scope::Roll, Modifiers::NONE, Key::Tab);
         self.secondary_held = focused
             && ui.input(|input| {
-                input.key_down(Key::Tab)
-                    && (self.secondary_held
-                        || input.events.iter().any(|event| {
-                            matches!(
-                                event,
-                                egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
-                                    if !modifiers.any()
-                            )
-                        }))
+                if !editor_keys::accept_input(input) {
+                    return false;
+                }
+                keys.into_iter().flatten().any(|binding| {
+                    let pressed = input.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::Key { key, pressed: true, modifiers, .. }
+                        if *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+                ));
+                    input.key_down(binding.logical_key) && (self.secondary_held || pressed)
+                })
             });
         self.secondary_held
     }
@@ -244,16 +247,30 @@ impl Tools {
         } else {
             self.primary
         };
-        for (index, (tool, _, name)) in TOOLS.into_iter().enumerate() {
-            let number = index + 1;
+        let hold = editor_keys::label(ui.ctx(), Modifiers::NONE, Key::Tab);
+        for (tool, key, name) in TOOLS {
+            let primary = editor_keys::label(ui.ctx(), Modifiers::NONE, key);
+            let alternate = editor_keys::label(ui.ctx(), Modifiers::SHIFT, key);
             let secondary = if self.secondary == tool {
                 " · secondary"
             } else {
                 ""
             };
+            let mut help = format!("{name}{secondary}");
+            if !primary.is_empty() {
+                help.push_str(&format!(" ({primary})"));
+            }
+            help.push_str("\nRight-click");
+            if !alternate.is_empty() {
+                help.push_str(&format!(" or {alternate}"));
+            }
+            help.push_str(" to set the secondary tool.");
+            if !hold.is_empty() {
+                help.push_str(&format!(" Hold {hold} in the grid to use it."));
+            }
             let response = ui
                 .selectable_label(active == tool, name)
-                .on_hover_text(format!("{name} ({number}){secondary}\nRight-click or Shift+{number} to set the secondary tool. Hold Tab in the grid to use it."));
+                .on_hover_text(help);
             if response.clicked() {
                 self.primary = tool;
             }

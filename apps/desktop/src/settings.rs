@@ -9,6 +9,7 @@ use std::{
 
 mod appearance;
 pub(crate) use appearance::catalog_theme_card;
+pub(crate) mod editor_keys;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
@@ -268,6 +269,80 @@ pub enum Shortcut {
     FocusNext,
     #[serde(rename = "device.focusPrevious")]
     FocusPrevious,
+    #[serde(rename = "roll.moveLeft")]
+    RollMoveLeft,
+    #[serde(rename = "roll.moveRight")]
+    RollMoveRight,
+    #[serde(rename = "roll.transposeUp")]
+    RollTransposeUp,
+    #[serde(rename = "roll.transposeDown")]
+    RollTransposeDown,
+    #[serde(rename = "roll.octaveUp")]
+    RollOctaveUp,
+    #[serde(rename = "roll.octaveDown")]
+    RollOctaveDown,
+    #[serde(rename = "roll.shorten")]
+    RollShorten,
+    #[serde(rename = "roll.lengthen")]
+    RollLengthen,
+    #[serde(rename = "roll.velocityUp")]
+    RollVelocityUp,
+    #[serde(rename = "roll.velocityDown")]
+    RollVelocityDown,
+    #[serde(rename = "roll.velocityUpFine")]
+    RollVelocityUpFine,
+    #[serde(rename = "roll.velocityDownFine")]
+    RollVelocityDownFine,
+    #[serde(rename = "roll.fold")]
+    RollFold,
+    #[serde(rename = "roll.quantize")]
+    RollQuantize,
+    #[serde(rename = "clip.tool.select")]
+    ClipToolSelect,
+    #[serde(rename = "clip.tool.secondary.select")]
+    ClipToolSecondarySelect,
+    #[serde(rename = "clip.tool.draw")]
+    ClipToolDraw,
+    #[serde(rename = "clip.tool.secondary.draw")]
+    ClipToolSecondaryDraw,
+    #[serde(rename = "clip.tool.paint")]
+    ClipToolPaint,
+    #[serde(rename = "clip.tool.secondary.paint")]
+    ClipToolSecondaryPaint,
+    #[serde(rename = "clip.tool.line")]
+    ClipToolLine,
+    #[serde(rename = "clip.tool.secondary.line")]
+    ClipToolSecondaryLine,
+    #[serde(rename = "clip.tool.erase")]
+    ClipToolErase,
+    #[serde(rename = "clip.tool.secondary.erase")]
+    ClipToolSecondaryErase,
+    #[serde(rename = "clip.tool.split")]
+    ClipToolSplit,
+    #[serde(rename = "clip.tool.secondary.split")]
+    ClipToolSecondarySplit,
+    #[serde(rename = "clip.tool.mute")]
+    ClipToolMute,
+    #[serde(rename = "clip.tool.secondary.mute")]
+    ClipToolSecondaryMute,
+    #[serde(rename = "clip.tool.holdSecondary")]
+    ClipToolHoldSecondary,
+    #[serde(rename = "envelope.moveLeft")]
+    EnvelopeMoveLeft,
+    #[serde(rename = "envelope.moveLeftFine")]
+    EnvelopeMoveLeftFine,
+    #[serde(rename = "envelope.moveRight")]
+    EnvelopeMoveRight,
+    #[serde(rename = "envelope.moveRightFine")]
+    EnvelopeMoveRightFine,
+    #[serde(rename = "envelope.moveUp")]
+    EnvelopeMoveUp,
+    #[serde(rename = "envelope.moveUpFine")]
+    EnvelopeMoveUpFine,
+    #[serde(rename = "envelope.moveDown")]
+    EnvelopeMoveDown,
+    #[serde(rename = "envelope.moveDownFine")]
+    EnvelopeMoveDownFine,
     UserTool([u8; 16]),
 }
 
@@ -340,6 +415,7 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
                         .then_some((id, name))
                 }),
         )
+        .chain(editor_keys::ROWS.iter().map(|&(id, label, ..)| (id, label)))
         .chain(EnvelopeCommand::ALL.map(|(command, name, _)| (Shortcut::envelope(command), name)))
         .chain(crate::palette::SessionStep::ALL.map(|(_, id, name, _)| (id, name)))
         .map(|(id, name)| (id, name as &'a str))
@@ -2141,14 +2217,24 @@ impl Preferences {
             GridTriplets,
             GridSnap,
             GridAdaptive,
-        ] {
+        ]
+        .into_iter()
+        .chain(editor_keys::ROWS.iter().map(|row| row.0))
+        {
             if let Some(binding) = prefs.slot_binding(id, Slot::Primary)
                 && !prefs.shortcuts.contains_key(&id)
                 && prefs
                     .shortcuts
-                    .values()
-                    .chain(prefs.alternate_shortcuts.values().flatten())
-                    .any(|&assigned| assigned == binding)
+                    .iter()
+                    .chain(
+                        prefs
+                            .alternate_shortcuts
+                            .iter()
+                            .filter_map(|(id, key)| Some((id, key.as_ref()?))),
+                    )
+                    .any(|(&other, &assigned)| {
+                        assigned == binding && !editor_keys::distinct_scopes(other, id)
+                    })
             {
                 prefs.cleared_shortcuts.insert(id);
             }
@@ -2282,6 +2368,28 @@ fn valid_replacement(command: Shortcut, binding: KeyboardShortcut) -> bool {
         )
     {
         return false;
+    }
+    if editor_keys::row(command).is_some()
+        && !m.command
+        && matches!(
+            key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Num0
+                | Key::Num1
+                | Key::Num2
+                | Key::Num3
+                | Key::Num4
+                | Key::Num5
+                | Key::Num6
+                | Key::Num7
+                | Key::Num8
+                | Key::Num9
+        )
+    {
+        return true;
     }
     if m.command {
         if cfg!(target_os = "macos")

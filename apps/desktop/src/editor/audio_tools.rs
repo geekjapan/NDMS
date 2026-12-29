@@ -276,7 +276,7 @@ impl AudioTools {
                     }
                     let response = ui
                         .selectable_value(&mut self.primary, tool, label)
-                        .on_hover_text(format!("{label} ({})", key.name()));
+                        .on_hover_text(editor_keys::label(ui.ctx(), Modifiers::NONE, key));
                     response.widget_info(|| {
                         WidgetInfo::selected(
                             WidgetType::SelectableLabel,
@@ -819,6 +819,8 @@ impl AudioTools {
                 response.request_focus();
                 visual = Some(self.write_items(target.id, lane, &authored, &items, out));
             } else if response.has_focus()
+                && response.enabled()
+                && !egui::Popup::is_any_open(&response.ctx)
                 && (items.iter().any(|item| item.selected) || self.controls.range.is_some())
             {
                 let direction = [
@@ -828,8 +830,29 @@ impl AudioTools {
                     (Key::ArrowDown, 0.0, -1.0),
                 ]
                 .into_iter()
-                .find(|(key, _, _)| roll_arrow_from_audio(response, Modifiers::NONE, *key));
-                if let Some((_, time, level)) = direction {
+                .find_map(|(key, time, level)| {
+                    let fine = take_editor_key(
+                        &response.ctx,
+                        Scope::Envelope,
+                        Modifiers::SHIFT,
+                        key,
+                        true,
+                    );
+                    let scale = if fine { 0.25 } else { 1.0 };
+                    (fine
+                        || take_editor_key(
+                            &response.ctx,
+                            Scope::Envelope,
+                            Modifiers::NONE,
+                            key,
+                            true,
+                        ))
+                    .then_some((time * scale, level * scale))
+                });
+                if let Some((time, level)) = direction {
+                    response
+                        .ctx
+                        .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
                     let cut = self
                         .controls
                         .range
@@ -1173,19 +1196,6 @@ fn paint_curve(
         frame.y(lane, value_at(&sorted, lane, frame.material.length)),
     ));
     painter.add(egui::Shape::line(line, stroke));
-}
-
-fn roll_arrow_from_audio(response: &Response, modifiers: Modifiers, key: Key) -> bool {
-    if !response
-        .ctx
-        .input_mut(|input| input.consume_key(modifiers, key))
-    {
-        return false;
-    }
-    response
-        .ctx
-        .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-    true
 }
 
 fn paint_value(painter: &egui::Painter, frame: Frame<'_>, lane: Lane, point: Point) {

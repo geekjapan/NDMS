@@ -13,6 +13,9 @@ impl Slot {
 
     pub(super) fn default_binding(self, id: Shortcut) -> Option<KeyboardShortcut> {
         if self == Self::Primary {
+            if let Some(row) = editor_keys::row(id) {
+                return Some(row.4);
+            }
             return command_bindings()
                 .find(|(command, ..)| *command == id)
                 .map(|(_, _, binding)| binding);
@@ -207,6 +210,7 @@ impl Preferences {
             .filter(|&(other, other_slot)| {
                 (id, slot) != (other, other_slot)
                     && self.slot_binding(other, other_slot) == Some(binding)
+                    && !editor_keys::distinct_scopes(id, other)
                     && !(shares_loop_binding(id, other, binding)
                         && slot.default_binding(id) == Some(binding)
                         && other_slot.default_binding(other) == Some(binding))
@@ -235,6 +239,9 @@ impl Preferences {
         let mut text = self.translation().text(name).to_owned();
         text.push(' ');
         text.push_str(name);
+        if let Some((_, _, code, ..)) = editor_keys::row(id) {
+            text.push_str(&format!(" {code}"));
+        }
         if let Some((_, _, _, code, aliases)) = id.info() {
             text.push_str(&format!(" {code} {aliases}"));
         }

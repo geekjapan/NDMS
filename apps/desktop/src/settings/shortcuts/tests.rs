@@ -741,3 +741,39 @@ fn f2043_palette_key_capture_changes_the_opener_after_restart() {
         );
     }
 }
+
+#[test]
+fn f2043_editor_scope_conflicts_and_modified_keys_survive_preferences_storage() {
+    let mut pane = SettingsPane::new();
+    pane.ctx
+        .memory_mut(|memory| memory.request_focus(egui::Id::new("ndms.shortcut-filter")));
+    pane.frame(vec![Event::Text("roll.transposeUp".into())]);
+    let default = KeyboardShortcut::new(Modifiers::NONE, Key::ArrowUp);
+    pane.click(&format!(
+        "Transpose up · Primary shortcut · {}",
+        pane.ctx.format_shortcut(&default)
+    ));
+    pane.press(Key::K, Modifiers::COMMAND | Modifiers::ALT);
+    pane.click("Confirm");
+    pane.click("Apply");
+    let mut store = super::super::tests::Store::default();
+    eframe::set_value(&mut store, "preferences", &pane.settings.current);
+    let prefs = Preferences::load(Some(&store));
+    assert_eq!(
+        prefs.bindings(RollTransposeUp)[0],
+        Some(KeyboardShortcut::new(
+            Modifiers::COMMAND | Modifiers::ALT,
+            Key::K
+        ))
+    );
+    assert_eq!(prefs.bindings(EnvelopeMoveUp)[0], Some(default));
+    assert!(prefs.reset_conflicts(RollTransposeUp).is_empty());
+    assert_eq!(
+        prefs.conflicts_for(
+            RollTransposeUp,
+            Slot::Alternative,
+            KeyboardShortcut::new(Modifiers::NONE, Key::ArrowRight)
+        ),
+        vec![(RollMoveRight, Slot::Primary)]
+    );
+}

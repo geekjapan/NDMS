@@ -929,3 +929,54 @@ fn transform_batch_rejects_invalid_note_with_no_partial_delete_or_history() {
     assert_eq!(roll.ids(0), ids);
     assert_eq!(roll.ids(1), peer_ids);
 }
+
+#[test]
+fn f2043_primary_secondary_and_hold_follow_rebindings_then_reset() {
+    let mut roll = Roll::new();
+    let chord = |key| egui::KeyboardShortcut::new(Modifiers::NONE, key);
+    let prefs = serde_json::from_value(json!({
+        "shortcuts": {
+            "clip.tool.draw": chord(Key::F6),
+            "clip.tool.secondary.draw": chord(Key::F7),
+            "clip.tool.holdSecondary": chord(Key::F8)
+        }
+    }))
+    .unwrap();
+    editor_keys::install(&roll.ctx, &prefs);
+    roll.focus();
+    let anchor = roll.at(2.25, 55);
+    roll.choose(Key::Num2);
+    assert!(roll.click(anchor, Modifiers::NONE).is_empty());
+    roll.choose(Key::F6);
+    let edits = roll.click(anchor, Modifiers::NONE);
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), 4);
+    roll.undo();
+    let mut roll = Roll::new();
+    editor_keys::install(&roll.ctx, &prefs);
+    roll.focus();
+    roll.key(Key::Num5, Modifiers::SHIFT, true);
+    roll.key(Key::Num5, Modifiers::SHIFT, false);
+    assert!(roll.editor.tools.current(true) == crate::editor::tools::Tool::Erase);
+    roll.choose(Key::F7);
+    assert!(roll.editor.tools.current(false) == crate::editor::tools::Tool::Select);
+    assert!(roll.editor.tools.current(true) == crate::editor::tools::Tool::Draw);
+    let anchor = roll.at(3.5, 54);
+    roll.key(Key::Tab, Modifiers::NONE, true);
+    assert!(roll.click(anchor, Modifiers::NONE).is_empty());
+    roll.key(Key::Tab, Modifiers::NONE, false);
+    let anchor = roll.at(1.75, 56);
+    roll.key(Key::F8, Modifiers::NONE, true);
+    let edits = roll.click(anchor, Modifiers::NONE);
+    roll.key(Key::F8, Modifiers::NONE, false);
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), 4);
+    roll.undo();
+    let anchor = roll.at(2.75, 58);
+    assert!(roll.click(anchor, Modifiers::NONE).is_empty());
+    editor_keys::install(&roll.ctx, &Default::default());
+    roll.choose(Key::Num2);
+    assert!(!roll.click(anchor, Modifiers::NONE).is_empty());
+}

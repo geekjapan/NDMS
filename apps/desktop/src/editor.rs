@@ -20,6 +20,7 @@ mod tools;
 mod velocity_wheel;
 pub(crate) mod warp;
 
+use crate::settings::editor_keys::{self, Scope};
 use std::collections::BTreeSet;
 
 use clip_set::{ClipSet, MultiClip};
@@ -1272,7 +1273,8 @@ impl Editor {
         let fold_shortcut = !self.dragging_notes()
             && !self.tools.active()
             && ui.memory(|memory| memory.has_focus(ui.id().with("piano-roll-grid")))
-            && ui.input_mut(|input| input.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F));
+            && keyboard
+            && shortcut_pressed(ui, Modifiers::ALT | Modifiers::SHIFT, Key::F);
         if fold_shortcut {
             requested_fold = !folded;
         }
@@ -2304,6 +2306,25 @@ impl Editor {
                             .map(|&note| Command::DeleteNote { note }),
                     );
                     self.clear_notes();
+                    return;
+                }
+                if shortcut_pressed(ui, Modifiers::NONE, Key::Q) {
+                    for (note, index) in self.selected_note_indices(ids) {
+                        let event = &notes[index];
+                        let beat = target.clip.start + event.start;
+                        let delta = bounded_note_delta(
+                            event.start,
+                            event.end,
+                            length,
+                            self.tools.quantized_start(beat) - beat,
+                        );
+                        if delta.abs() > 1e-9 {
+                            out.push(Command::MoveNote {
+                                note,
+                                start: event.start + delta,
+                            });
+                        }
+                    }
                     return;
                 }
                 for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
@@ -3883,7 +3904,34 @@ fn roll_arrow(ui: &Ui, modifiers: Modifiers, key: Key) -> bool {
 }
 
 fn take_key(ui: &Ui, pattern: Modifiers, key: Key, repeats: bool) -> bool {
-    ui.input_mut(|input| take_key_input(input, pattern, key, repeats))
+    take_editor_key(ui.ctx(), Scope::Roll, pattern, key, repeats)
+}
+
+fn take_editor_key(
+    ctx: &Context,
+    scope: Scope,
+    pattern: Modifiers,
+    key: Key,
+    repeats: bool,
+) -> bool {
+    let bindings = editor_keys::bindings(ctx, scope, pattern, key);
+    if matches!(
+        key,
+        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+    ) && ctx.input(|input| input.key_pressed(key))
+    {
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    ctx.input_mut(|input| {
+        if !editor_keys::accept_input(input) {
+            return false;
+        }
+        let mut found = false;
+        for binding in bindings.into_iter().flatten() {
+            found |= take_key_input(input, binding.modifiers, binding.logical_key, repeats);
+        }
+        found
+    })
 }
 
 fn take_key_input(
