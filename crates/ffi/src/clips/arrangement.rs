@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use ndms_session::whole_frames;
+use ndms_session::{AudioRegion, AudioSource, whole_frames};
 use serde_json::{Value, json};
 
 use crate::state::Engine;
@@ -474,6 +474,23 @@ pub(super) fn place_clip(clip: &mut Value, start: f64) {
     clip["startBeat"] = json!(start);
 }
 
+/// A tempo mapping keeps a clip's own timing until its geometry changes
+/// (retainedGeometryChanged, Track.h:142).
+fn drop_moved_timing(original: &Value, edited: &mut Value) {
+    let moved = [
+        "startBeat",
+        "sourceOffsetFrames",
+        "lengthFrames",
+        "warpPlayStart",
+        "warpPlayEnd",
+    ]
+    .iter()
+    .any(|&key| field(original, key, 0.0) != field(edited, key, 0.0));
+    if moved && let Some(fields) = edited.as_object_mut() {
+        fields.remove("retainedTiming");
+    }
+}
+
 fn move_placement(
     e: &mut Engine,
     from: i32,
@@ -755,9 +772,7 @@ pub extern "C" fn nota_clip_trim(
                 reshape_midi_time(&mut result, -delta, 1.0);
             }
         } else {
-            if !current["retainedTiming"].is_null()
-                || current["warpEnabled"].as_i64().unwrap_or(0) != 0
-            {
+            if current["warpEnabled"].as_i64().unwrap_or(0) != 0 {
                 return Err(INVALID);
             }
             let sample = source_sample(e, current).ok_or(INVALID)?;
@@ -773,13 +788,16 @@ pub extern "C" fn nota_clip_trim(
                 (first, (boundary - first).round())
             } else {
                 let offset = (offset + change).clamp(0.0, total - 1.0);
-                (offset, frames.clamp(1.0, (total - offset).floor()))
+                let available = AudioRegion::frames_after(offset, sample.frame_count() as u64);
+                (offset, frames.clamp(1.0, available))
             };
             result["sourceOffsetFrames"] = json!(offset);
             result["lengthFrames"] = json!(frames as i64);
         }
         if a.kind == MIDI {
             result["lengthBeats"] = json!(length);
+        } else {
+            drop_moved_timing(a.get(e), &mut result);
         }
         e.edit_manifest(|m| {
             *a.content_mut(m)? = result;
@@ -886,7 +904,7 @@ pub extern "C" fn nota_clip_resize_audio(
             }
         } else if original["warpEnabled"].as_i64().unwrap_or(0) != 0 {
             let width = field(original, "warpBeats", 0.0);
-            if width <= 0.0 || !original["retainedTiming"].is_null() {
+            if width <= 0.0 {
                 return Err(INVALID);
             }
             let minimum = MIN_BEATS.min(width);
@@ -911,48 +929,24 @@ pub extern "C" fn nota_clip_resize_audio(
             result["warpPlayStart"] = json!(first);
             result["warpPlayEnd"] = json!(last);
         } else {
-            if !original["retainedTiming"].is_null() {
-                return Err(INVALID);
-            }
             let sample = source_sample(e, original).ok_or(INVALID)?;
             let (offset, old_length) = region(original, sample).ok_or(INVALID)?;
-            let rate = source_rate(original, f64::from(sample.sample_rate()));
-            let head_seconds = e.seconds_at_beat(old_start);
-            let change = (e.seconds_at_beat(start) - head_seconds) * rate;
-            let total = sample.frame_count() as f64;
-            let earlier = |frames: f64| e.beat_at_seconds((head_seconds - frames / rate).max(0.0));
-            let frames = |start| {
-                ((e.seconds_at_beat(request_end.max(start + MIN_BEATS)) - e.seconds_at_beat(start))
-                    * rate)
-                    .round()
+            let source = AudioSource {
+                frames: sample.frame_count() as u64,
+                rate: source_rate(original, f64::from(sample.sample_rate())),
+                reversed: original["reversed"].as_bool().unwrap_or(false),
             };
-            let (actual, new_offset, length) = if original["reversed"].as_bool().unwrap_or(false) {
-                let old_head = offset + old_length;
-                let head = (old_head - change).clamp(1.0, total);
-                let actual = if old_head - change > total {
-                    earlier(total - old_head)
-                } else {
-                    start
-                };
-                let length = frames(actual).clamp(1.0, head.floor());
-                (actual, head - length, length)
-            } else {
-                let new_offset = (offset + change).clamp(0.0, total - 1.0);
-                let actual = if offset + change < 0.0 {
-                    earlier(offset)
-                } else {
-                    start
-                };
-                (
-                    actual,
-                    new_offset,
-                    frames(actual).clamp(1.0, (total - new_offset).floor()),
-                )
-            };
-            result["startBeat"] = json!(actual);
-            result["sourceOffsetFrames"] = json!(new_offset);
-            result["lengthFrames"] = json!(length as i64);
+            let region = AudioRegion {
+                start_beat: old_start,
+                offset,
+                frames: old_length,
+            }
+            .resize(e.tempo(), &source, start, length);
+            result["startBeat"] = json!(region.start_beat);
+            result["sourceOffsetFrames"] = json!(region.offset);
+            result["lengthFrames"] = json!(region.frames as i64);
         }
+        drop_moved_timing(a.get(e), &mut result);
         e.edit_manifest(|m| {
             *a.content_mut(m)? = result;
             Ok(())
@@ -1011,8 +1005,8 @@ pub extern "C" fn nota_clip_stretch_audio(
             }
             markers.last_mut().ok_or(INVALID)?["beat"] = json!(full);
         } else {
-            clip["warpMarkers"] =
-                json!([{"src":offset,"beat":0.0},{"src":offset+frames,"beat":full}]);
+            let last_frame = (offset + frames).min(sample.frame_count() as f64);
+            clip["warpMarkers"] = json!([{"src":offset,"beat":0.0},{"src":last_frame,"beat":full}]);
         }
         if clip["warpMode"].is_null() {
             clip["warpMode"] = json!(3);

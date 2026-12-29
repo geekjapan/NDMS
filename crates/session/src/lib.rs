@@ -4,6 +4,7 @@ pub mod articulation;
 mod assets;
 mod audio_analysis;
 mod audio_clock;
+mod audio_region;
 pub use audio_analysis::{AudioAnalysisEdit, AudioAnalysisReceipt, AudioClipAnalysis};
 mod clip_edit;
 mod clipboard;
@@ -89,6 +90,7 @@ pub use track_authoring::TrackSnapshot;
 pub mod twin;
 
 pub use audio_clock::whole_frames;
+pub use audio_region::{AudioRegion, AudioSource};
 pub use clip_edit::audio_warp_editable;
 pub use clipboard::ClipSnapshot;
 pub use command::SampleInstrumentKind;

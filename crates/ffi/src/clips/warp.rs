@@ -200,17 +200,17 @@ pub extern "C" fn nota_clip_set_warp(
             // Nota measures the seed with samplesPerBeat, the tempo at the playhead.
             let duration = frames / f64::from(sample.sample_rate());
             let width = duration * e.bpm() / 60.0;
-            (width.is_finite() && width > 0.0).then_some((offset, frames, width))
+            let last = (offset + frames).min(sample.frame_count() as f64);
+            (width.is_finite() && width > 0.0).then_some((offset, last, width))
         } else {
             None
         };
         a.edit_warp(e, |clip| {
-            if let Some((offset, frames, width)) = seed {
+            if let Some((offset, last, width)) = seed {
                 clip.as_object_mut()
                     .ok_or(INVALID)?
                     .remove("warpSourceWindow");
-                clip["warpMarkers"] =
-                    json!([{"src":offset,"beat":0.0},{"src":offset+frames,"beat":width}]);
+                clip["warpMarkers"] = json!([{"src":offset,"beat":0.0},{"src":last,"beat":width}]);
                 clip["warpBeats"] = json!(width);
                 clip["warpPlayStart"] = json!(0);
                 clip["warpPlayEnd"] = json!(0);

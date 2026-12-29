@@ -6,12 +6,14 @@ use std::{ffi::CString, ptr::null};
 
 use serde_json::Value;
 
-use super::arrangement::{clip_end, nota_clip_resize_audio};
+use super::arrangement::{
+    clip_end, nota_clip_resize_audio, nota_clip_stretch_audio, nota_clip_trim,
+};
 use super::consolidate::nota_clips_consolidate_range;
 use super::ranges::nota_clips_delete_range;
 use super::takes::{nota_take_record_test, nota_track_restore_take, nota_track_take_comp};
 use super::warp::{nota_clip_set_warp, nota_clip_set_warp_markers};
-use super::{AUDIO, nota_clip_set_reverse};
+use super::{AUDIO, nota_clip_set_arrangement_loop, nota_clip_set_reverse};
 use crate::automation::write::nota_track_begin_automation_write;
 use crate::automation::{
     NotaAutomationPoint, nota_track_add_automation_lane, nota_track_automation_set_points,
@@ -23,6 +25,9 @@ use crate::freeze::{
 };
 use crate::sections::nota_arrangement_insert_time;
 use crate::state::MASTER_TRACK_ID as MASTER;
+use crate::transport::mapping::{
+    nota_tempo_mapping_begin, nota_tempo_mapping_finish, nota_tempo_mapping_preview,
+};
 use crate::transport::nota_transport_set_loop;
 use crate::transport::tempo::TARGET as TEMPO;
 use crate::{
@@ -123,6 +128,13 @@ impl Rig {
         self.touch_tempo();
         assert_eq!(nota_transport_set_bpm(self.engine, bpm), NotaResult::Ok);
         self.spin();
+    }
+
+    fn reverse(&self, on: bool) {
+        assert_eq!(
+            nota_clip_set_reverse(self.engine, self.track, 0, i32::from(on)),
+            NotaResult::Ok
+        );
     }
 
     fn warp(&self) {
@@ -481,4 +493,136 @@ fn time_inserted_under_a_held_tempo_cuts_on_that_tempo() {
     access(rig.engine, (), (), |e| {
         assert_eq!(e.document().manifest()["transport"]["bpm"], 120.0);
     });
+}
+
+/// Move beat 3 to 90 % of its time. The clip keeps the timing it had before.
+fn keep_timing(rig: &Rig) {
+    let edit = nota_tempo_mapping_begin(rig.engine, 3.0);
+    let target = nota_tempo_beat_to_seconds(rig.engine, 3.0) * 0.9;
+    let mut preview = std::mem::MaybeUninit::uninit();
+    assert_eq!(
+        unsafe { nota_tempo_mapping_preview(rig.engine, edit, target, preview.as_mut_ptr()) },
+        NotaResult::Ok
+    );
+    assert_eq!(
+        nota_tempo_mapping_finish(rig.engine, edit, 1),
+        NotaResult::Ok
+    );
+    assert!(rig.track()["audioClips"][0]["retainedTiming"].is_object());
+}
+
+#[test]
+fn an_edge_edit_ends_the_timing_kept_by_a_tempo_mapping() {
+    type Edit = extern "C" fn(*mut NotaEngine, i32, i32, f64, f64) -> NotaResult;
+    let (resize, trim): (Edit, Edit) = (nota_clip_resize_audio, nota_clip_trim);
+    for (edit, reversed, [start, length], [got_start, offset, frames]) in [
+        (resize, false, [0.9, 2.2], [0.9, 20_800., 57_707.]),
+        (resize, false, [0.05, 1.3], [0.25, 0., 33_046.]),
+        (resize, false, [0.25, 9.], [0.25, 0., 96_000.]),
+        (resize, true, [0.9, 2.2], [0.9, 17_493., 57_707.]),
+        (resize, true, [0.05, 1.3], [0.25, 62_954., 33_046.]),
+        (trim, false, [0.9, 2.2], [0.9, 20_800., 57_707.]),
+        (trim, false, [0.05, 1.3], [0.05, 0., 39_446.]),
+        (trim, true, [0.9, 2.2], [0.9, 17_493., 57_707.]),
+        (trim, true, [0.05, 1.3], [0.05, 56_554., 39_446.]),
+    ] {
+        let rig = Rig::with_clip(RISING);
+        rig.reverse(reversed);
+        keep_timing(&rig);
+        assert_eq!(
+            edit(rig.engine, rig.track, 0, start, length),
+            NotaResult::Ok
+        );
+        let clip = &rig.track()["audioClips"][0];
+        near(clip["startBeat"].as_f64().unwrap(), got_start, 1e-12);
+        near(
+            clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0),
+            offset,
+            1e-6,
+        );
+        near(clip["lengthFrames"].as_f64().unwrap(), frames, 0.0);
+        assert!(clip["retainedTiming"].is_null());
+    }
+
+    for (reversed, [start, length], [got_start, first, last]) in [
+        (false, [0.9, 2.2], [0.9, 0.65, 2.85]),
+        (true, [0.05, 1.3], [0.25, 4.9, 6.0]),
+    ] {
+        let rig = Rig::with_clip(RISING);
+        rig.reverse(reversed);
+        rig.warp();
+        keep_timing(&rig);
+        assert_eq!(
+            nota_clip_resize_audio(rig.engine, rig.track, 0, start, length),
+            NotaResult::Ok
+        );
+        let clip = &rig.track()["audioClips"][0];
+        near(clip["startBeat"].as_f64().unwrap(), got_start, 1e-12);
+        near(clip["warpPlayStart"].as_f64().unwrap(), first, 1e-12);
+        near(clip["warpPlayEnd"].as_f64().unwrap(), last, 1e-12);
+        assert!(clip["retainedTiming"].is_null());
+    }
+}
+
+#[test]
+fn a_loop_keeps_its_timing_until_its_start_moves() {
+    for (edit, start, kept) in [
+        (
+            nota_clip_resize_audio as extern "C" fn(_, _, _, _, _) -> _,
+            0.25,
+            true,
+        ),
+        (nota_clip_resize_audio, 0.9, false),
+        (nota_clip_trim, 0.25, true),
+        (nota_clip_trim, 0.9, false),
+    ] {
+        let rig = Rig::with_clip(RISING);
+        assert_eq!(
+            nota_clip_set_arrangement_loop(rig.engine, rig.track, 0, 0.25, 1.75, 0.5, 5.0, 1),
+            NotaResult::Ok
+        );
+        keep_timing(&rig);
+        assert_eq!(edit(rig.engine, rig.track, 0, start, 2.2), NotaResult::Ok);
+        let clip = &rig.track()["audioClips"][0];
+        near(
+            clip["loop"]["offset"].as_f64().unwrap_or(0.0),
+            start + 0.25,
+            1e-12,
+        );
+        near(clip["loop"]["duration"].as_f64().unwrap(), 2.2, 0.0);
+        assert_eq!(!clip["retainedTiming"].is_null(), kept);
+    }
+}
+
+#[test]
+fn a_clip_trimmed_from_the_left_plays_to_the_last_source_frame() {
+    // Nota counts what is left from the whole frame under a fractional offset.
+    for edit in [
+        nota_clip_resize_audio as extern "C" fn(_, _, _, _, _) -> _,
+        nota_clip_trim,
+    ] {
+        let rig = Rig::with_clip(RISING);
+        rig.hold(77.0);
+        assert_eq!(edit(rig.engine, rig.track, 0, 0.9, 2.2), NotaResult::Ok);
+        let clip = &rig.track()["audioClips"][0];
+        near(
+            clip["sourceOffsetFrames"].as_f64().unwrap(),
+            24_311.688_311_688,
+            1e-6,
+        );
+        assert_eq!(clip["lengthFrames"], 71_689);
+        near(rig.clips()[0][1], 1.916_685_069_444_4, 1e-10);
+
+        // The last frame starts inside the file, so the clip still warps, stretches and plays.
+        for prepare in [
+            (|rig| nota_clip_set_warp(rig.engine, rig.track, 0, 1, 5)) as fn(&Rig) -> NotaResult,
+            |rig| nota_clip_stretch_audio(rig.engine, rig.track, 0, 0.9, 3.0),
+        ] {
+            assert_eq!(prepare(&rig), NotaResult::Ok);
+            let last = &rig.track()["audioClips"][0]["warpMarkers"][1]["src"];
+            assert_eq!(*last, 96_000.0);
+            rig.spin();
+            assert_eq!(crate::history::nota_engine_undo(rig.engine), NotaResult::Ok);
+        }
+    }
 }

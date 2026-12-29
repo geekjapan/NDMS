@@ -4,7 +4,7 @@
 
 mod click;
 pub(crate) mod clock;
-mod mapping;
+pub(crate) mod mapping;
 pub(crate) mod placement;
 mod presentation;
 mod sections;
