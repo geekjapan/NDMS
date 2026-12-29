@@ -170,6 +170,12 @@ const remoteTheme = (() => {
         store();
       });
     },
+    // What the Theme choice wears now, and where it comes from, as Nota's Sheets.svelte.
+    wearing() {
+      if (!last) return 'Until NDMS answers: Studio Dark';
+      const mode = phone.matches ? 'dark' : 'light';
+      return followPhone && last[mode] ? `NDMS’s ${mode}-mode theme` : 'As NDMS wears it';
+    },
     trackInk(fill) { return readableInk(fill, last?.ink ?? ['#17181a', '#ffffff']); },
   };
 })();

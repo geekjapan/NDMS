@@ -1103,6 +1103,7 @@ impl Desktop {
             Shortcut::UngroupTracks,
         ]
         .map(|shortcut| self.settings.current.label(ctx, shortcut));
+        workspace.arrangement.players = self.remote.players();
         let mut modular_palette = None;
         let mut view_area = Rect::NOTHING;
         egui::CentralPanel::default()
@@ -1589,6 +1590,8 @@ impl Desktop {
         }));
         let stamp = workspace.session.stamp();
         let plugins = self.device_editor.browser_plugin_catalog(stamp.generation);
+        self.browser
+            .list_unreviewed(self.settings.unreviewed_plugins(ctx, &plugins));
         let side = self.settings.preview().dock_placement.browser;
         self.browser.side = side;
         let edge = dock::Edge::Browser(side);
@@ -1660,6 +1663,17 @@ impl Desktop {
             .inner;
         if !commands.is_empty() {
             actions.push(Action::PanelCommands(stamp, commands));
+        }
+        if let Some(id) = self.browser.take_plugin_review()
+            && let Some(format) = id.binary_format()
+            && let Some(path) = self.settings.unreviewed_file(id)
+        {
+            self.device_editor.select_discovered_plugin(
+                &workspace.session,
+                format,
+                path.to_owned(),
+            );
+            self.settings.open_plugins();
         }
         if let Some(insert) = self.browser.modular.insert.take() {
             actions.push(Action::AddBrowserModulator(insert));
@@ -2055,6 +2069,7 @@ impl Desktop {
                         .then_some(&self.settings.current),
                 );
                 workspace.editor.show_time = self.settings.current.transport_show_time;
+                workspace.editor.playhead = self.playback.beat;
                 workspace.editor.set_pattern_playing(self.playback.playing);
                 workspace.editor.grid_settings = self.settings.current.clip_grid;
                 workspace
@@ -4514,6 +4529,25 @@ impl crate::McpSettings {
                     .on_hover_text("Streamable HTTP endpoint on IPv4 loopback");
                 if ui.add(quiet_button("Copy endpoint")).clicked() {
                     ui.ctx().copy_text(endpoint.clone());
+                }
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label(secondary("Port"));
+                ui.add(
+                    egui::DragValue::new(&mut self.port)
+                        .range(1..=u16::MAX)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label.id);
+                let moves = can_start && self.port != 0 && self.port != server.local_addr().port();
+                if ui
+                    .add_enabled(moves, quiet_button("Change port"))
+                    .on_hover_text(
+                        "Clients need the new address. Optional access is granted again.",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::StartMcp);
                 }
             });
             ui.add_space(8.0);

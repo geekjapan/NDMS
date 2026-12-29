@@ -16,7 +16,7 @@ use ndms_import::{SampleFacts, SampleKey, SampleKeyMode, SampleKind, SampleSumma
 use ndms_project::ProjectKey;
 use serde::{Deserialize, Serialize};
 
-use super::{Entry, theme};
+use super::{Entry, Translation, theme};
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 pub(super) struct Signature {
@@ -408,42 +408,97 @@ impl Index {
     }
 
     pub(super) fn status(&self, ui: &mut Ui) {
+        let tr = &Translation::shared(ui.ctx());
         if let Some(error) = self.error {
-            ui.label(theme::secondary(error).color(theme::WARNING));
+            ui.label(theme::secondary(tr.text(error)).color(theme::WARNING));
         }
         if let Some(pending) = &self.ranking {
-            ui.label(theme::secondary(format!(
-                "Finding sounds similar to {}…",
-                super::navigation::name(&pending.path)
+            ui.label(theme::secondary(tr.format(
+                "Finding sounds similar to {0}…",
+                &[super::navigation::name(&pending.path)],
             )));
         } else if let Some((path, rows)) = &self.similar
             && rows.is_empty()
         {
             if self.analysing() {
-                ui.label(theme::secondary(format!(
-                    "Finding sounds similar to {}…",
-                    super::navigation::name(path)
+                ui.label(theme::secondary(tr.format(
+                    "Finding sounds similar to {0}…",
+                    &[super::navigation::name(path)],
                 )));
             } else {
-                ui.label(theme::secondary("No similar sounds found."));
+                ui.label(theme::secondary(tr.text("No similar sounds found.")));
             }
         }
-        if self.worker.is_some() {
-            ui.label(theme::secondary(format!(
-                "Analysing samples… {}/{}",
-                self.entries.len() + self.skipped.len(),
-                self.total
-            )));
-        } else if !self.skipped.is_empty() {
-            ui.label(theme::secondary(format!(
-                "{} samples could not be analysed",
-                self.skipped.len()
+        if self.worker.is_none() && !self.skipped.is_empty() {
+            ui.label(theme::secondary(tr.count(
+                "{0} samples could not be analysed",
+                "{0} sample could not be analysed",
+                self.skipped.len(),
             )));
         }
     }
 
+    /// What follows the count while the library is read: AnalysingSuffix in BrowserView.cs:690-695.
+    pub(super) fn progress(&self, tr: &Translation) -> Option<String> {
+        self.worker.as_ref()?;
+        let done = self.entries.len() + self.skipped.len();
+        let percent = (done * 100).checked_div(self.total)?.min(100);
+        Some(tr.format(" · analysing {0} %", &[&percent.to_string()]))
+    }
+
+    /// An index that looked at `skipped` out of `total` files. It works on while the second
+    /// value lives.
+    #[cfg(test)]
+    pub(super) fn stalled(skipped: Vec<PathBuf>, total: usize) -> (Self, Box<dyn std::any::Any>) {
+        let (send, receive) = mpsc::sync_channel(1);
+        let (prioritize, _) = mpsc::sync_channel(1);
+        let index = Self {
+            worker: Some(Worker {
+                cancel: Default::default(),
+                receive,
+                prioritize,
+            }),
+            skipped: skipped.into_iter().collect(),
+            total,
+            ..Default::default()
+        };
+        (index, Box::new(send))
+    }
+
     pub(super) fn facts(&self, path: &Path) -> Option<SampleFacts> {
         self.entries.get(path).map(|e| e.facts)
+    }
+
+    /// "124 BPM · A minor · loop · 7.7 s", as in SampleInfo.cs:61-70. Empty until analysed.
+    pub(super) fn describe(&self, path: &Path) -> String {
+        let Some(Indexed {
+            duration, facts, ..
+        }) = self.entries.get(path)
+        else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        if facts.bpm > 0.0 {
+            parts.push(format!("{} BPM", bpm(facts.bpm)));
+        }
+        if let Some(key) = facts.key {
+            let name = key.to_string();
+            parts.push(match key.mode {
+                SampleKeyMode::Major => format!("{name} major"),
+                SampleKeyMode::Minor => format!("{} minor", name.trim_end_matches('m')),
+                SampleKeyMode::Note => name,
+            });
+        }
+        match facts.kind {
+            SampleKind::Loop => parts.push("loop".into()),
+            SampleKind::OneShot => parts.push("one-shot".into()),
+            SampleKind::Unknown => {}
+        }
+        if *duration > 0.0 {
+            let decimals = usize::from(*duration < 10.0);
+            parts.push(format!("{duration:.decimals$} s"));
+        }
+        parts.join(" · ")
     }
 
     pub(super) fn analysing(&self) -> bool {
@@ -529,9 +584,13 @@ impl Index {
     }
 
     pub(super) fn similar_control(&mut self, ui: &mut Ui) -> bool {
+        let tr = &Translation::shared(ui.ctx());
         if let Some(path) = self.similar_anchor()
             && ui
-                .small_button(format!("Similar to {}  ×", super::navigation::name(path)))
+                .small_button(format!(
+                    "{}  ×",
+                    tr.format("Similar to {0}", &[super::navigation::name(path)])
+                ))
                 .clicked()
         {
             self.ranking = None;
@@ -547,6 +606,7 @@ impl Index {
         document: &ndms_project::ProjectDocument,
         beat: f64,
     ) -> bool {
+        let tr = &Translation::shared(ui.ctx());
         let before = self.filter;
         let filter = &mut self.filter;
         ui.horizontal_wrapped(|ui| {
@@ -557,14 +617,14 @@ impl Index {
                 (SampleKind::OneShot, "One-shots"),
             ] {
                 let on = filter.kind == Some(kind);
-                if ui.selectable_label(on, label).clicked() {
+                if ui.selectable_label(on, tr.text(label)).clicked() {
                     filter.kind = (!on).then_some(kind);
                 }
             }
-            ui.menu_button(filter.caption(), |ui| {
+            ui.menu_button(filter.caption(tr), |ui| {
                 for (label, bound) in [("Min BPM", &mut filter.min), ("Max BPM", &mut filter.max)] {
                     ui.horizontal(|ui| {
-                        ui.label(label);
+                        ui.label(tr.text(label));
                         ui.add(
                             egui::DragValue::new(bound)
                                 .range(0.0..=999.0)
@@ -574,14 +634,14 @@ impl Index {
                     });
                 }
                 if let Ok(tempo) = ndms_transport::TempoMap::from_manifest(document.manifest())
-                    && ui.button("Project tempo ±5%").clicked()
+                    && ui.button(tr.text("Project tempo ±5%")).clicked()
                 {
-                    let bpm = tempo.bpm_at(beat.max(0.));
+                    let bpm = tempo.clock_bpm(beat.max(0.));
                     filter.min = (bpm * 0.95).floor();
                     filter.max = (bpm * 1.05).ceil();
                     ui.close();
                 }
-                if ui.button("Any tempo").clicked() {
+                if ui.button(tr.text("Any tempo")).clicked() {
                     filter.min = 0.;
                     filter.max = 0.;
                     ui.close();
@@ -590,17 +650,17 @@ impl Index {
             ui.menu_button(
                 filter
                     .key
-                    .map_or_else(|| "Key".to_string(), |k| k.to_string()),
+                    .map_or_else(|| tr.text("Key").to_owned(), |k| k.to_string()),
                 |ui| {
                     if let Some(key) = document.project_key()
                         && ui
-                            .button(format!("Project key · {}", key.short()))
+                            .button(tr.format("Project key · {0}", &[key.short()]))
                             .clicked()
                     {
                         filter.key = Some(project_key(key));
                         ui.close();
                     }
-                    if ui.button("Any key").clicked() {
+                    if ui.button(tr.text("Any key")).clicked() {
                         filter.key = None;
                         ui.close();
                     }
@@ -684,12 +744,12 @@ impl Filter {
         })
     }
 
-    fn caption(self) -> String {
+    fn caption(self, tr: &Translation) -> String {
         match (self.min > 0., self.max > 0.) {
             (true, true) => format!("{}–{}", bpm(self.min), bpm(self.max)),
             (true, false) => format!("≥ {}", bpm(self.min)),
             (false, true) => format!("≤ {}", bpm(self.max)),
-            _ => "BPM".into(),
+            _ => tr.text("BPM").into(),
         }
     }
 }
@@ -706,6 +766,7 @@ pub(super) fn caption(facts: SampleFacts) -> String {
 mod tests {
     use super::super::BrowserState;
     use super::*;
+    use ndms_import::SampleFactSource;
     use ndms_media::Audio;
     use ndms_project::ProjectDocument;
     use ndms_session::ProjectSession;
@@ -890,6 +951,124 @@ mod tests {
         );
         assert_eq!(browser.files.location.as_deref(), anchor.parent());
         assert!(browser.index.similar().is_none());
+    }
+
+    #[test]
+    fn f1795_a_file_row_tells_what_was_heard_when_the_pointer_rests_on_it() {
+        use egui::{Event, Pos2, RawInput, Rect, Shape, vec2};
+
+        fn text_at(shape: &Shape, found: &mut Vec<(String, Pos2)>) {
+            match shape {
+                Shape::Text(text) => found.push((
+                    text.galley.text().to_owned(),
+                    text.visual_bounding_rect().center(),
+                )),
+                Shape::Vec(group) => group.iter().for_each(|shape| text_at(shape, found)),
+                _ => {}
+            }
+        }
+        let minor = Some(SampleKey {
+            tonic: 9,
+            mode: SampleKeyMode::Minor,
+        });
+        let note = Some(SampleKey {
+            tonic: 6,
+            mode: SampleKeyMode::Note,
+        });
+        let samples = [
+            (
+                "Beat.wav",
+                7.74,
+                SampleKind::Loop,
+                124.,
+                minor,
+                "124 BPM · A minor · loop · 7.7 s",
+            ),
+            (
+                "Boom.wav",
+                12.4,
+                SampleKind::OneShot,
+                0.,
+                note,
+                "F# · one-shot · 12 s",
+            ),
+            (
+                "Haze.wav",
+                0.5,
+                SampleKind::Unknown,
+                93.52,
+                None,
+                "93.5 BPM · 0.5 s",
+            ),
+        ];
+        let session = ProjectSession::new(ProjectDocument::new());
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut browser = BrowserState::default();
+        let mut entries = BTreeMap::new();
+        for (name, duration, kind, bpm, key, _) in samples {
+            browser.library.push(Entry::new(name.into(), "Kits".into()));
+            let facts = SampleFacts {
+                kind,
+                kind_source: SampleFactSource::Audio,
+                bpm,
+                bpm_source: SampleFactSource::Audio,
+                key,
+                key_source: SampleFactSource::Audio,
+            };
+            entries.insert(
+                PathBuf::from(name),
+                Indexed {
+                    duration,
+                    signature: Signature {
+                        length: 0,
+                        modified: SystemTime::UNIX_EPOCH,
+                        #[cfg(any(unix, windows))]
+                        identity: (0, 0),
+                        #[cfg(unix)]
+                        changed: (0, 0),
+                    },
+                    facts,
+                    timbre: Timbre::from_values([0.5; 16]).unwrap(),
+                },
+            );
+        }
+        browser.rebuild_files();
+        browser.index.entries = entries.into();
+        let mut draw = |events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 600.))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    browser.show_files(ui, &session, None, 0.);
+                });
+            });
+            let mut texts = Vec::new();
+            for paint in &output.shapes {
+                text_at(&paint.shape, &mut texts);
+            }
+            texts
+        };
+        for (name, .., heard) in samples {
+            let rows = draw(vec![]);
+            let (_, row) = rows.iter().find(|(text, _)| text == name).unwrap();
+            for _ in 0..3 {
+                draw(vec![Event::PointerMoved(*row)]);
+            }
+            let shown = draw(vec![]);
+            let expected = format!("{name} · {heard}");
+            assert!(
+                shown.iter().any(|(text, _)| text.starts_with(&expected)),
+                "{expected} in {shown:?}"
+            );
+        }
     }
 
     #[test]

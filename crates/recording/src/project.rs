@@ -795,12 +795,17 @@ impl Recording {
                 None if edited => continue,
                 slot => slot.ok_or(RecordingError::Data("Session slot"))?,
             };
+            let launched = |beat| {
+                let beats_per_frame =
+                    timeline.map.clock_bpm(beat) / (60.0 * f64::from(timeline.rate));
+                crate::launch_beat(document.manifest(), track_index, beat, beats_per_frame)
+            };
             let placed_beat = |frame| {
-                if !project_loop && timeline.anchors.is_empty() {
+                launched(if !project_loop && timeline.anchors.is_empty() {
                     timeline.beat(take.start_frame + (frame - take.capture_start))
                 } else {
                     timeline.beat(frame)
-                }
+                })
             };
             let lap_spans = timeline.played_laps(start..stop, launch, capture)?;
             let wraps = if timeline.laps.is_some() {
@@ -822,7 +827,7 @@ impl Recording {
             });
             let wrap_spans =
                 SessionWrap::captured_spans(wraps, launch..stop, start..stop, capture, |frame| {
-                    timeline.map.frame_to_beat(frame, timeline.rate)
+                    launched(timeline.map.frame_to_beat(frame, timeline.rate))
                 });
             let length = slot["lengthBeats"].as_f64().unwrap_or(4.0);
             let looping = slot["loop"].as_bool().unwrap_or(true);
@@ -1146,7 +1151,7 @@ impl Timeline {
             let beat = self.beat(start);
             let bpm = match &self.retimed {
                 Some(take) => take.opening_bpm,
-                None => self.map.bpm_at(beat),
+                None => self.map.clock_bpm(beat),
             };
             beat + offset as f64 * bpm / (60.0 * f64::from(self.rate))
         }

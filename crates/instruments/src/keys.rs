@@ -639,8 +639,8 @@ impl VoiceEngine for Keys {
         ]))
     }
 
-    fn supports_lfo_preview(&self) -> bool {
-        true
+    fn lfo_count(&self) -> usize {
+        1
     }
 
     fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {

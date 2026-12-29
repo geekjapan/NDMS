@@ -10,6 +10,9 @@ use ndms_session::{ProjectSession, TrackId};
 
 use super::stamp;
 
+/// The IDs of phone notes start with 101, apart from live controllers and scheduled keyswitches.
+pub(crate) const PHONE_NOTES: u64 = 0xa000_0000_0000_0000;
+
 #[derive(Default)]
 pub(crate) struct Input {
     generation: u64,
@@ -32,8 +35,7 @@ pub(super) fn route(
         input.held.clear();
         input.generation = graph.generation;
     }
-    // Keep 101 for remote voices separate from live controllers and scheduled keyswitches.
-    let note_id = |pitch: u8| 0xa000_0000_0000_0000 | (event.connection << 7) | u64::from(pitch);
+    let note_id = |pitch: u8| PHONE_NOTES | (event.connection << 7) | u64::from(pitch);
     let (track, channel, kind) = match event.action {
         HostAction::NoteOn {
             track,

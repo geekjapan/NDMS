@@ -13,7 +13,6 @@ use ndms_transport::{
 };
 use serde_json::{Value, json};
 
-use super::clock;
 use crate::{
     NotaEngine, NotaResult, access, automation::NotaAutomationPoint, change, state::Engine,
 };
@@ -91,14 +90,13 @@ impl Edit {
         let bar_beats = 4.0 * numerator / denominator;
         let next_bar = ((beat / bar_beats).floor() + 1.0) * bar_beats;
         let solver = TempoMapping::new(manifest, beat, next_bar).ok()?;
-        let mut edit = Self {
+        let edit = Self {
             revision: engine.revision(),
             tempo: solver.original().clone(),
             solver,
             flat_bpm,
             candidate: None,
         };
-        edit.tempo.prepare_playback();
         Some(edit)
     }
 
@@ -107,7 +105,6 @@ impl Edit {
             .as_ref()
             .map_or_else(|| self.solver.original(), |candidate| &candidate.map)
             .clone();
-        self.tempo.prepare_playback();
         self.candidate = candidate;
     }
 
@@ -225,7 +222,7 @@ fn retained_tracks(
                 });
                 start_seconds
             };
-            let start = clock::beat_at_seconds(candidate, start_seconds);
+            let start = candidate.beat_at_seconds(start_seconds);
             if !(0.0..=MAX_BEAT).contains(&start) {
                 return Err(INVALID);
             }
@@ -238,7 +235,7 @@ fn retained_tracks(
         let mut takes = track["takes"].as_array().cloned();
         for take in takes.iter_mut().flatten() {
             let origin = take["originBeat"].as_f64().ok_or(INVALID)?;
-            let origin = clock::beat_at_seconds(candidate, engine.seconds_at_beat(origin));
+            let origin = candidate.beat_at_seconds(engine.seconds_at_beat(origin));
             if !origin.is_finite() || origin.abs() > MAX_BEAT {
                 return Err(INVALID);
             }
@@ -406,9 +403,9 @@ pub extern "C" fn nota_tempo_mapping_convert(
             return f64::NAN;
         };
         if to_beat != 0 {
-            clock::beat_at_seconds(&edit.tempo, value)
+            edit.tempo.beat_at_seconds(value)
         } else {
-            clock::seconds_at(&edit.tempo, value)
+            edit.tempo.seconds_at(value)
         }
     })
 }

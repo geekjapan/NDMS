@@ -106,6 +106,41 @@ fn recovered_scene_tempo_places_clips_at_live_beats_and_writes_an_instant_step()
     assert_eq!(clips[1]["notes"][0]["pitch"], 64);
 }
 
+/// EngineSessionPass.cpp:61. A launch frame is only the nearest one to its grid beat.
+#[test]
+fn quantized_launches_land_on_their_grid_beats_under_a_tempo_lane() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut manifest = project(json!([{"target": 6, "points": [
+        {"beat": 0, "value": 90, "curve": 0.0}, {"beat": 5, "value": 163, "curve": 0.0}
+    ]}]))
+    .document()
+    .manifest()
+    .clone();
+    manifest["session"] = json!({"launchQuant": 1});
+    manifest["tracks"][0]["sessionSlots"][1]["quant"] = json!(0.25);
+    let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let source = ProjectSession::new(document);
+    let clock = TempoMap::from_manifest(source.document().manifest()).unwrap();
+    let [first, second, end] = [2.0, 3.25, 5.0].map(|beat| clock.beat_to_frame(beat, 48_000));
+    for (frame, beat) in [(first, 2.0), (second, 3.25)] {
+        assert_ne!(clock.frame_to_beat(frame, 48_000), beat);
+    }
+    let (mut stream, recorder) = open(scratch.path(), config(0)).unwrap();
+    assert!(stream.session.change(GENERATION, first, 0, Some(0)));
+    assert!(stream.session.change(GENERATION, second, 0, Some(1)));
+    let path = scratch.path().join("recorded.nota");
+    recorder
+        .finish(end)
+        .unwrap()
+        .commit(&source, source.stamp(), &path)
+        .unwrap();
+    let saved = ProjectDocument::open(&path).unwrap();
+    let clips = &saved.manifest()["tracks"][0]["midiClips"];
+    assert_eq!(clips[0]["startBeat"], 2.0);
+    assert_eq!(clips[0]["lengthBeats"], 1.25);
+    assert_eq!(clips[1]["startBeat"], 3.25);
+}
+
 #[test]
 fn initial_override_snapshot_anchors_clips_when_the_base_clock_has_drifted() {
     let scratch = tempfile::tempdir().unwrap();

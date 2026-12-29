@@ -24,7 +24,7 @@ use crate::{
 pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;
-pub(super) use strata::Capture;
+pub(super) use strata::{Capture, Take as StrataTake};
 
 pub(super) struct Job {
     storing_loop: bool,
@@ -48,6 +48,13 @@ enum Completed {
 }
 
 impl EffectTarget {
+    /// Whether the target still names the rack or Rhythm that holds the requested child.
+    fn is_parent(&self, session: &ProjectSession) -> bool {
+        [DeviceKind::Audio, DeviceKind::Instrument]
+            .into_iter()
+            .any(|stage| session.device_id(self.track, stage, self.slot) == Some(self.device))
+    }
+
     fn resolve(&self, session: &ProjectSession) -> Option<(EffectId, u32)> {
         let stage = if matches!(self.request, EffectRequest::LoadGrain(_)) {
             DeviceKind::Instrument
@@ -450,18 +457,47 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
+        let is_parent = target.is_parent(session);
         if let EffectRequest::LoadRackIr(destination, path) = target.request {
             let PreparedSampleTarget::RackChamber { rack, slot, .. } = destination else {
                 return Err("Select a rack Chamber effect.".into());
             };
-            if target.device != rack
-                || ![DeviceKind::Audio, DeviceKind::Instrument]
-                    .into_iter()
-                    .any(|stage| session.device_id(target.track, stage, target.slot) == Some(rack))
-            {
+            if target.device != rack || !is_parent {
                 return Err("The rack changed. Select it again.".into());
             }
             return self.begin_chamber_ir(ctx, target.stamp, destination, slot, path);
+        }
+        if let EffectRequest::ExportChild(export) = target.request {
+            if target.stamp != session.stamp() || !is_parent {
+                return Err("The device changed. Select it again.".into());
+            }
+            self.check_card_job()?;
+            return self.export_request(ctx, *export);
+        }
+        if let EffectRequest::RackStrata {
+            target: strata,
+            rack,
+            bypassed,
+            action,
+        } = target.request
+        {
+            if target.stamp != session.stamp() || !is_parent {
+                return Err("The rack changed. Select it again.".into());
+            }
+            let node = devices_editor::node_id(session, target.track)
+                .ok_or("The rack changed. Select it again.")?;
+            let slot = match rack {
+                ndms_engine::RackAddress::Audio(slot) => Some(slot),
+                _ => None,
+            };
+            let place = strata::Place {
+                track: target.track,
+                target: strata,
+                effect: EffectId { node, slot },
+                rack: Some(rack),
+                bypassed,
+            };
+            return self.strata_action(ctx, target.stamp, place, action);
         }
         if let EffectRequest::MasterUtilityGain(gain) = target.request {
             if target.track != ndms_session::TrackId::MASTER
@@ -480,7 +516,14 @@ impl Desktop {
             .ok_or("The device changed. Select it again.")?;
         if let EffectRequest::DeviceAction(action) = &target.request {
             if kind == 15 {
-                return self.strata_action(ctx, &target, effect, *action);
+                let place = strata::Place {
+                    track: target.track,
+                    target: target.device.into(),
+                    effect,
+                    rack: None,
+                    bypassed: insert_row(session, effect)["bypassed"] == true,
+                };
+                return self.strata_action(ctx, target.stamp, place, *action);
             }
             self.playback
                 .submit_card_action(session, effect, kind, *action)
@@ -504,9 +547,7 @@ impl Desktop {
             }
             return Ok(());
         }
-        if self.card_job.is_some() || self.strata_capture.is_some() {
-            return Err("Another device file is still being processed.".into());
-        }
+        self.check_card_job()?;
         match (kind, target.request) {
             (10, EffectRequest::LoadGrain(path)) => {
                 let root = path
@@ -546,13 +587,29 @@ impl Desktop {
                 target.slot,
                 path,
             ),
-            (15, EffectRequest::ExportWave(name, audio)) => {
+            (15, export @ EffectRequest::ExportWave(..))
+            | (15, export @ EffectRequest::ExportWavePrepared(..))
+            | (22, export @ EffectRequest::ExportMono(..)) => self.export_request(ctx, export),
+            _ => Err("The action is unavailable for this device.".into()),
+        }
+    }
+
+    fn check_card_job(&self) -> Result<(), String> {
+        if self.card_job.is_some() || self.strata_capture.is_some() {
+            return Err("Another device file is still being processed.".into());
+        }
+        Ok(())
+    }
+
+    fn export_request(&mut self, ctx: &Context, export: EffectRequest) -> Result<(), String> {
+        match export {
+            EffectRequest::ExportWave(name, audio) => {
                 self.export_card_wave(ctx, name, 2, move || Some(audio))
             }
-            (15, EffectRequest::ExportWavePrepared(name, prepare)) => {
+            EffectRequest::ExportWavePrepared(name, prepare) => {
                 self.export_card_wave(ctx, name, 2, prepare)
             }
-            (22, EffectRequest::ExportMono(name, sample_rate, samples)) => {
+            EffectRequest::ExportMono(name, sample_rate, samples) => {
                 self.export_card_wave(ctx, name, 1, move || {
                     Some(Audio {
                         sample_rate,
@@ -650,7 +707,9 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Edit,
                 };
-                let previous = rack_sample.map(|_| workspace.session.document_identity());
+                // These edits leave the chain around an open rack device as it is.
+                let previous = (storing_loop || rack_sample.is_some())
+                    .then(|| workspace.session.document_identity());
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
                         if let Some(previous) = previous {

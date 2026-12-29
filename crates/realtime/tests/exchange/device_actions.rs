@@ -293,7 +293,7 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
         slot: Some(0),
     };
     let mut initial = prepare(120, RATE);
-    let observer = initial.observe_effects().remove(0).observer.unwrap();
+    let mut observer = initial.observe_effects().remove(0).observer.unwrap();
     let (mut control, mut audio) = connect(initial, FIRST);
     control.play();
     control
@@ -339,8 +339,10 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
     let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
     let mut next = prepare(150, RATE);
     if mapped {
-        // The app observes every graph. The running loop keeps its own reader.
-        next.observe_effects();
+        // The app observes every graph, and its readers follow the running loop.
+        let next = next.observe_effects().remove(0).observer.unwrap();
+        next.follow(&observer);
+        observer = next;
     }
     control
         .publish_strata_tempo(revision(2), next, (revision(1), effect), map)
@@ -352,7 +354,9 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
     assert_eq!(observer.read_scope(&mut scope), scope.len());
     assert_eq!(scope[0], 2.0);
     assert_eq!(scope[2], 48.0 / 128.0);
-    assert_eq!(scope[34], instance);
+    if !mapped {
+        assert_eq!(scope[34], instance);
+    }
     let after = control.snapshot();
     assert_eq!(after.stamp, revision(3));
     assert_eq!(after.session_bpm, 150.0);
@@ -485,7 +489,7 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample_o
         slot: Some(0),
     });
     let mut initial = prepare(120);
-    let observers = initial.observe_effects();
+    let mut observers = initial.observe_effects();
     let (mut control, mut audio) = connect(initial, FIRST);
     control.play();
     control.queue_slot(FIRST, 2, 0).unwrap();
@@ -531,8 +535,12 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample_o
     let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
     let mut next = prepare(150);
     if mapped {
-        // The app observes every graph. The running loops keep their own readers.
-        next.observe_effects();
+        // The app observes every graph, and its readers follow the running loops.
+        let next = next.observe_effects();
+        for (next, old) in next.iter().zip(&observers) {
+            (next.observer.as_ref().unwrap()).follow(old.observer.as_ref().unwrap());
+        }
+        observers = next;
     }
     control
         .publish_strata_tempo(revision(1), next, (FIRST, effects[0]), map)

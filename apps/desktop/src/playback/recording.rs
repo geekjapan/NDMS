@@ -383,7 +383,7 @@ impl Playback {
         let tempo = session
             .playback_tempo()
             .map_err(|error| error.to_string())?;
-        let count = SlotCountIn::new(session, beat, tempo.bpm_at(beat), rate, bars)?;
+        let count = SlotCountIn::new(session, beat, tempo.clock_bpm(beat), rate, bars)?;
         let frames = i64::try_from(count.frames).map_err(|_| "The count-in is too long.")?;
         Ok(ArrangementCountIn {
             rate,

@@ -177,7 +177,7 @@ impl Playback {
         }
         if let Some(tempo) = &self.tempo {
             let bpm =
-                session_clock.map_or_else(|| tempo.bpm_at(position), |clock| clock.session_bpm);
+                session_clock.map_or_else(|| tempo.clock_bpm(position), |clock| clock.session_bpm);
             if self
                 .bpm
                 .replace(bpm)

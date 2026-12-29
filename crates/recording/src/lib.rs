@@ -20,7 +20,9 @@ pub use capture::{
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
 pub use loop_clock::{LoopClock, LoopRegion};
 pub use passes::{ProjectLoop, TakeFrame};
-pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, unroll_midi};
+pub use performance::{
+    EXPRESSION_FIELDS, SessionSpan, SessionWrap, launch_beat, repetitions, unroll_midi,
+};
 pub use preview::{PreviewNote, TakePreview};
 pub use project::{
     MidiReplay, ProjectTempo, RETURNED_NOTE_BEATS, SessionTempoAnchor, midi_recording_target,
