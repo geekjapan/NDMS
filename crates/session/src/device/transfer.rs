@@ -2,7 +2,6 @@
 // Device transfer addresses follow Nota EngineDeviceTransfer.cpp at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_midi_effects::MidiEffectKind;
 use ndms_racks::{RackReadBudget, RackState, grouping::paths, links::LinkOwner};
 use serde_json::{Value, json};
 
@@ -660,62 +659,88 @@ fn clear_self_key(row: &mut Value, source: &str, part: &str, destination: usize)
     usize::from(listens)
 }
 
+/// A CV or Arp CC link, by the devices it connects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModulationLink {
+    pub cc: bool,
+    pub from: (TrackId, LinkEnd),
+    pub to: (TrackId, LinkEnd),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum LinkEnd {
+    /// An audio or MIDI effect. A device in its rack counts as the rack.
+    Effect(DeviceId),
+    Instrument,
+    /// A device in the instrument rack.
+    RackChild,
+    /// Anything else on the track, or a device that does not exist.
+    Other,
+}
+
 impl ProjectSession {
-    /// The direct local audio insert whose Arp CC assignment would be cleared on transfer.
-    pub fn arp_cc_transfer_target(&self, device: DeviceId) -> Option<DeviceId> {
-        let source = self.arp_cc_source(device)?;
-        let slot = arp_cc_transfer_slot(
-            &self.document().manifest()["tracks"][source.track],
-            source.index,
-        )?;
-        self.device_id_at_track_index(source.track, DeviceKind::Audio, slot)
+    pub fn modulation_links(&self) -> impl Iterator<Item = ModulationLink> + '_ {
+        buses(self.document().manifest()).flat_map(move |(owner, bus)| {
+            let cv = items(&bus["cvLinks"]).iter().filter_map(move |row| {
+                let [from, to] = paths::cv_ends(row, owner);
+                self.modulation_link(false, owner, from, to)
+            });
+            let on_track = move |address: Option<_>| address.map(|address| (owner, address));
+            let arps =
+                items(&bus["midiEffects"])
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(slot, row)| {
+                        let to = paths::cc_address(row, false)?;
+                        let from = paths::Address::flat(GroupFamily::Midi, slot);
+                        self.modulation_link(true, owner, on_track(Some(from)), on_track(Some(to)))
+                    });
+            let nested = items(&bus["nestedCcRoutes"]).iter().filter_map(move |row| {
+                let from = on_track(paths::cc_route_host(row));
+                let to = on_track(paths::cc_address(row, true));
+                self.modulation_link(true, owner, from, to)
+            });
+            cv.chain(arps).chain(nested)
+        })
     }
 
-    /// The address a script can track while staging changes to the insert's mode.
-    pub fn arp_cc_transfer_candidate(&self, device: DeviceId) -> Option<(DeviceId, usize)> {
-        let source = self.arp_cc_source(device)?;
-        let track = &self.document().manifest()["tracks"][source.track];
-        let (slot, parameter) = arp_cc_transfer_address(track, source.index)?;
-        if !ndms_effects::builtin_parameter_mappable_in_default_mode(
-            &track["devices"][slot],
-            parameter,
-        ) {
-            return None;
-        }
-        let id = self.device_id_at_track_index(source.track, DeviceKind::Audio, slot)?;
-        Some((id, parameter))
+    fn modulation_link(
+        &self,
+        cc: bool,
+        owner: LinkOwner,
+        from: Option<(LinkOwner, paths::Address)>,
+        to: Option<(LinkOwner, paths::Address)>,
+    ) -> Option<ModulationLink> {
+        let end = |end: Option<(LinkOwner, paths::Address)>| {
+            let (owner, address) =
+                end.map_or((owner, None), |(owner, address)| (owner, Some(address)));
+            let track = match owner {
+                LinkOwner::Master => TrackId::MASTER,
+                LinkOwner::Track(index) => self.track_id(index)?,
+            };
+            let device = |kind, index| self.device_id(track, kind, index).map(LinkEnd::Effect);
+            let end = match address {
+                Some(address) if address.family == GroupFamily::Instrument => {
+                    Some(if address.chain.is_some() {
+                        LinkEnd::RackChild
+                    } else {
+                        LinkEnd::Instrument
+                    })
+                }
+                Some(address) if address.family == GroupFamily::Midi => {
+                    device(DeviceKind::Midi, address.index)
+                }
+                Some(address) => device(DeviceKind::Audio, address.index),
+                None => None,
+            };
+            Some((track, end.unwrap_or(LinkEnd::Other)))
+        };
+        Some(ModulationLink {
+            cc,
+            from: end(from)?,
+            to: end(to)?,
+        })
     }
-
-    fn arp_cc_source(&self, device: DeviceId) -> Option<DevicePosition> {
-        self.current
-            .ids
-            .device_position(device)
-            .filter(|source| source.kind == DeviceKind::Midi)
-    }
-}
-
-fn arp_cc_transfer_slot(track: &Value, slot: usize) -> Option<usize> {
-    let (target, parameter) = arp_cc_transfer_address(track, slot)?;
-    ndms_effects::builtin_parameter_mappable(&track["devices"][target], parameter).then_some(target)
-}
-
-fn arp_cc_transfer_address(track: &Value, slot: usize) -> Option<(usize, usize)> {
-    let arp = &track["midiEffects"][slot];
-    if code(arp, DeviceKind::Midi).ok()? != MidiEffectKind::Arpeggiator as i32
-        || !arp["state"].is_null()
-        || !arp["ccDestChain"].is_null()
-        || !arp["ccDestSlot"].is_null()
-    {
-        return None;
-    }
-    let target_slot = usize::try_from(arp["ccDestDevice"].as_u64()?).ok()?;
-    let parameter = usize::try_from(arp["ccDestParam"].as_u64()?).ok()?;
-    let target = &track["devices"][target_slot];
-    let kind = u32::try_from(code(target, DeviceKind::Audio).ok()?).ok()?;
-    (target["state"].is_null()
-        && ndms_effects::builtin_is_supported(kind)
-        && ndms_effects::builtin_parameters(kind).is_some_and(|params| parameter < params.len()))
-    .then_some((target_slot, parameter))
 }
 
 fn has_cc_destination(row: &Value) -> bool {

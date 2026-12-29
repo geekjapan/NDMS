@@ -16,9 +16,7 @@ use ndms_project::ProjectDocument;
 use ndms_scripts::{
     Cancellation, Fingerprint, ScriptError, ScriptHost, StagedRun, review_session_script,
 };
-use ndms_session::{
-    Command, DeviceKind, ProjectSession, RackEdit, ScriptAsset, ScriptAssetKind, SessionError,
-};
+use ndms_session::{Command, DeviceKind, ProjectSession, RackEdit, ScriptAsset, ScriptAssetKind};
 use serde_json::{Value, json};
 
 fn host() -> ScriptHost {
@@ -253,7 +251,7 @@ fn invalid_optional_insertion_point_rejects_even_if_caught() {
 }
 
 #[test]
-fn cancellation_stale_revision_and_dependent_modulation_prevent_commit() {
+fn cancellation_and_a_stale_revision_prevent_commit() {
     let host = host();
     let mut session = session(json!([
         {"type":0,"name":"source","devices":[{"builtinKind":4}]},{"type":0}
@@ -277,20 +275,156 @@ fn cancellation_stale_revision_and_dependent_modulation_prevent_commit() {
         .unwrap();
     assert!(host.commit(&mut session, result, &cancel).is_err());
     assert_eq!(session.document().manifest()["tracks"], before["tracks"]);
+}
 
-    let mut dependent = self::session(json!([
-        {"type":0,"devices":[{"builtinKind":4}],
-         "cvLinks":[{"sourceKind":0,"targetTrack":-1,"targetKind":0,"device":0}]},
+// EngineDeviceTransfer.cpp 100 to 113 cuts the links of a moved device and reports them, and
+// CatalogBridge.cs 124 to 171 gives a script the same result as the MCP tool.
+#[test]
+fn f0463_a_script_move_cuts_dependent_modulation_and_reports_it() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = session(json!([
+        {"type":0,"devices":[{"builtinKind":4},{"builtinKind":3}],
+         "cvLinks":[{"sourceKind":0,"targetTrack":-1,"targetKind":0,"device":0},
+                    {"sourceKind":0,"targetTrack":-1,"targetKind":0,"device":1}]},
         {"type":0}
     ]));
-    let before = dependent.document().manifest().clone();
-    let result = stage(&host, &dependent, MOVE, &cancel).unwrap();
-    assert!(matches!(
-        host.commit(&mut dependent, result, &cancel),
-        Err(ScriptError::Session(SessionError::InvalidEdit(_)))
-    ));
-    assert_eq!(dependent.document().manifest(), &before);
-    assert!(!dependent.can_undo());
+    let before = session.document().manifest().clone();
+    let result = stage(&host, &session, MOVE, &cancel).unwrap();
+    let result = host.commit(&mut session, result, &cancel).unwrap();
+    assert_eq!(
+        result.result,
+        json!({"index":0,"sidechainCleared":false,"linksDropped":true,"sourceTrackRemoved":false})
+    );
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(
+        tracks[1]["devices"],
+        json!([before["tracks"][0]["devices"][0]])
+    );
+    let links = tracks[0]["cvLinks"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["device"], 0);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn f0463_a_script_reports_each_link_once_and_not_after_its_other_end_is_gone() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for (edit, linked) in [
+        ("", true),
+        ("nota.remove_device({trackId:first,deviceIndex:0});", false),
+        ("nota.remove_track({trackId:first});", false),
+    ] {
+        let mut session = session(json!([
+            {"type":0,"devices":[{"builtinKind":4},{"builtinKind":3}],
+             "cvLinks":[{"sourceKind":0,"targetTrack":-1,"targetKind":0,"device":0}]},
+            {"type":0},
+            {"type":0,"devices":[{"builtinKind":4}],
+             "cvLinks":[{"sourceKind":1,"sourceDevice":0,"targetTrack":0,"targetKind":0,"device":1}]}
+        ]));
+        let before = session.document().manifest().clone();
+        let source = r#"
+            tool({can:'destroy',run() {
+                const [first,second,third] = nota.get_overview().tracks.map(t=>t.id);
+                const move = (trackId,targetTrackId) =>
+                    nota.move_device_to_track({trackId,chain:'audio',index:0,targetTrackId}).linksDropped;
+                const moved = [move(first,second),move(second,third)];
+                EDIT
+                return [...moved,move(third,second)];
+            }});
+        "#
+        .replace("EDIT", edit);
+        let staged = stage(&host, &session, &source, &cancel).unwrap();
+        let result = if edit.is_empty() {
+            host.commit(&mut session, staged, &cancel)
+        } else {
+            host.commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        }
+        .unwrap();
+        assert_eq!(result.result, json!([true, false, linked]), "{edit}");
+        session.undo(result.stamp).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+// EngineDeviceTransfer.cpp 119, 120 and 207 to 246: the lanes of the rack's devices arrive with
+// the rack, and the ones of the replaced rack go with it.
+#[test]
+fn f0463_a_script_moves_a_rack_with_the_lanes_and_keys_of_its_children() {
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut seed = session(json!([
+        {"type":1,"instrument":{"kind":3}},
+        {"type":1,"instrument":{"kind":3}},
+        {"type":0,"name":"Key"},
+        {"type":0,"name":"Old key"}
+    ]));
+    for (track, name) in ["Moving", "Replaced"].into_iter().enumerate() {
+        let track = seed.track_id(track).unwrap();
+        let rack = seed.device_id(track, INSTRUMENT, 0).unwrap();
+        let edits = [
+            RackEdit::AddChain {
+                instrument_kind: Some(6),
+            },
+            RackEdit::SetChainName {
+                chain: 0,
+                name: name.into(),
+            },
+            RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Audio,
+                builtin_kind: 1,
+            },
+        ];
+        let edits = edits.map(|edit| Command::EditRack { rack, edit });
+        seed.apply(seed.stamp(), &edits).unwrap();
+    }
+    let lane = |value: f64| {
+        json!({"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":0,
+            "points":[{"beat":1.0,"value":value}]})
+    };
+    let volume = json!({"target":0,"points":[{"beat":1.0,"value":0.75}]});
+    let mut manifest = seed.document().manifest().clone();
+    for (track, source, lanes) in [(0, 2, vec![lane(0.25)]), (1, 3, vec![lane(0.5), volume])] {
+        manifest["tracks"][track]["automation"] = json!(lanes);
+        manifest["tracks"][track]["nestedSidechains"] =
+            json!([{"host":-1,"chain":0,"slot":0,"source":source}]);
+    }
+    let document = seed.document().clone().with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(document);
+    let before = session.document().manifest().clone();
+    let source = r#"
+        tool({can:'destroy',run() {
+            const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+            const report = nota.move_device_to_track({trackId,chain:'instrument',index:0,targetTrackId});
+            return [report,nota.get_rack({trackId:targetTrackId}).chains.map(c=>c.name)];
+        }});
+    "#;
+    let staged = stage(&host, &session, source, &cancel).unwrap();
+    let result = host
+        .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+        .unwrap();
+    assert_eq!(
+        result.result,
+        json!([
+            {"index":0,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":true},
+            ["Moving"]
+        ])
+    );
+    let track = &session.document().manifest()["tracks"][0];
+    let lanes = track["automation"].as_array().unwrap();
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(lanes[0]["points"][0]["value"], 0.75);
+    assert_eq!(lanes[1]["points"][0]["value"], 0.25);
+    let keys = track["nestedSidechains"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["source"], 1);
+    session.undo(result.stamp).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
 }
 
 const INSTRUMENT: DeviceKind = DeviceKind::Instrument;

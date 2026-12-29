@@ -36,6 +36,7 @@ impl ProjectView {
 
     pub(crate) fn clear_instrument_view(&mut self, id: u32) {
         self.midi_roles.forget_track(id);
+        self.links.remove_instrument(id);
         self.racks.remove(&id);
         self.rack_chains.remove(&id);
         self.rack_layouts.remove(&id);

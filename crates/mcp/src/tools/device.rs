@@ -1907,7 +1907,9 @@ fn arp_transfer_reports_only_actual_cc_detachments() {
             None,
         )
     };
-    assert!(call(&mut session, 1, true).is_err());
+    // EngineDeviceTransfer.cpp 181 to 191 looks only at the target device, not at the parameter.
+    assert_eq!(call(&mut session, 1, true).unwrap()["linksDropped"], true);
+    session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
     for copy in [true, false] {
         assert_eq!(
