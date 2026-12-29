@@ -20,9 +20,23 @@ pub struct PhoneMove {
 
 #[derive(Default)]
 pub struct PhoneControls {
+    /// MIDI Learn is on, with or without a target yet.
+    pub learning: bool,
     pub pending: Option<String>,
     pub writing: bool,
     pub names: BTreeMap<(u8, Option<TrackId>), String>,
+}
+
+/// The name of a phone control, as Nota `PhoneControls.Name` writes it.
+pub(crate) fn control_name(number: u8) -> String {
+    match number {
+        1..=8 => format!("Macro {number}"),
+        20 => "XY ←→".into(),
+        21 => "XY ↑↓".into(),
+        30 => "Tilt ←→".into(),
+        31 => "Tilt ↑↓".into(),
+        _ => format!("Control {number}"),
+    }
 }
 
 impl PhoneControls {
@@ -444,7 +458,7 @@ pub(crate) struct Gesture {
     track: TrackId,
     kind: GestureKind,
     bindings: [Option<ControlBinding>; 2],
-    live_value: f64,
+    live: [f64; 2],
 }
 
 impl Gesture {
@@ -453,14 +467,14 @@ impl Gesture {
         track: TrackId,
         kind: GestureKind,
         bindings: [Option<ControlBinding>; 2],
-        live_value: f64,
+        live: [f64; 2],
     ) -> Self {
         Self {
             stamp,
             track,
             kind,
             bindings,
-            live_value,
+            live,
         }
     }
 
@@ -470,14 +484,22 @@ impl Gesture {
         track: TrackId,
         kind: GestureKind,
         bindings: &[Option<ControlBinding>; 2],
-        value: f64,
+        live: [f64; 2],
     ) -> bool {
         let valid =
             (self.stamp, self.track, self.kind, &self.bindings) == (stamp, track, kind, bindings);
         if valid {
-            self.live_value = value;
+            self.live = live;
         }
         valid
+    }
+
+    /// What the finger holds now, at the project revision it started on.
+    pub(crate) fn moves(&self, stamp: Stamp, phone: &PhoneControls) -> Vec<PhoneMove> {
+        if self.stamp != stamp {
+            return Vec::new();
+        }
+        phone.moves(self.track, self.kind, self.bindings.clone(), self.live)
     }
 
     fn overlay(&self, stamp: Stamp, track: TrackId, page: &ControlPage) -> Option<String> {
@@ -488,13 +510,7 @@ impl Gesture {
         (self.stamp == stamp
             && self.track == track
             && self.bindings[0].as_ref() == Some(&knob.binding))
-        .then(|| {
-            format!(
-                "{} {:.0}%",
-                knob.name,
-                self.live_value.clamp(0.0, 1.0) * 100.0
-            )
-        })
+        .then(|| format!("{} {:.0}%", knob.name, self.live[0].clamp(0.0, 1.0) * 100.0))
     }
 
     pub(crate) fn finish(
@@ -609,20 +625,20 @@ mod tests {
         };
         let stamp = session.stamp();
         let kind = GestureKind::Macro(0);
-        let mut held = Gesture::new(stamp, track, kind, bindings(&controls), 0.5);
+        let mut held = Gesture::new(stamp, track, kind, bindings(&controls), [0.5, 0.0]);
         controls.devices[0].pages.swap(0, 1);
         let current = bindings(&controls);
         assert!(
             held.overlay(stamp, track, &controls.devices[0].pages[0])
                 .is_none()
         );
-        held.update(stamp, track, kind, &current, 0.75);
+        held.update(stamp, track, kind, &current, [0.75, 0.0]);
         let before = session.document().manifest().clone();
         held.finish(&mut session, track, kind, &current, [0.75, 0.0]);
         assert_eq!(*session.document().manifest(), before);
         assert!(!session.can_undo());
 
-        Gesture::new(stamp, track, kind, current.clone(), 0.5).finish(
+        Gesture::new(stamp, track, kind, current.clone(), [0.5, 0.0]).finish(
             &mut session,
             track,
             kind,
@@ -837,7 +853,7 @@ mod tests {
             track,
             GestureKind::Macro(0),
             [Some(binding.clone()), None],
-            0.55,
+            [0.55, 0.0],
         );
         let turning = |gesture: &Gesture| {
             decode(
@@ -854,7 +870,7 @@ mod tests {
             track,
             GestureKind::Macro(0),
             &[Some(binding), None],
-            0.89,
+            [0.89, 0.0],
         );
         assert_ne!(&first[..7 * 128], &turning(&gesture)[..7 * 128]);
         let other_page = Cursor { device: 0, page: 1 }.display(

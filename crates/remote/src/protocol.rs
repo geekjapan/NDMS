@@ -32,6 +32,8 @@ pub(crate) enum Packet {
     Ping {
         #[serde(deserialize_with = "number")]
         c: f64,
+        #[serde(default, deserialize_with = "known_time")]
+        rtt: Option<u32>,
         #[serde(default)]
         h: Option<Vec<u8>>,
     },
@@ -51,6 +53,9 @@ pub(crate) struct ClientSettings {
     pub(crate) macro_pages: u8,
     #[serde(default = "follow_controller", rename = "fc")]
     pub(crate) follow_controller: bool,
+    /// Where the track stood in the catalog, for its neighbour once it is deleted.
+    #[serde(skip)]
+    pub(crate) place: usize,
 }
 
 fn follow_controller() -> bool {
@@ -285,6 +290,12 @@ fn velocity() -> f64 {
 }
 fn finish() -> u8 {
     2
+}
+
+/// A round trip in milliseconds. The phone sends -1 until it has measured one.
+fn known_time<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    let time = number(deserializer)?;
+    Ok((time >= 0.0).then_some(time.round() as u32))
 }
 
 fn number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {

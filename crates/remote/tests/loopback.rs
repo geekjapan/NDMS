@@ -194,6 +194,66 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
     assert!(hub.address().is_none());
 }
 
+/// F0772, Nota RemoteHub.State.cs 309-337. A new phone starts on the desktop's instrument, and a
+/// deleted track hands over to its neighbour. Neither turns Follow on.
+#[test]
+fn f0772_a_new_phone_starts_on_the_desktops_track_and_keeps_its_place() {
+    let bundle = Bundle::new();
+    fs::write(
+        bundle.0.join("project.json"),
+        json!({"formatVersion":39,"transport":{"bpm":120},"tracks":[
+            {"type":1,"name":"One"},{"type":1,"name":"Two"},{"type":0,"name":"Three"},{"type":1,"name":"Four"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let ids = [0, 1, 2, 3].map(|index| session.track_id(index).unwrap());
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut join = |selected: usize, session: &mut ProjectSession, hub: &mut RemoteHub| {
+        hub.set_selected_track(Some(ids[selected]));
+        let mut phone = Socket::open(addr);
+        phone.pair(hub);
+        hub.tick(session, &mut transport, |_| {});
+        let project = phone.until(|packet| packet["t"] == "proj" && packet["you"] != 0);
+        assert_eq!(project["follow"], false);
+        (phone, project["you"].clone())
+    };
+    let (_first, you) = join(1, &mut session, &mut hub);
+    assert_eq!(you, json!(ids[1]), "the desktop's instrument");
+    let (_second, you) = join(2, &mut session, &mut hub);
+    assert_eq!(
+        you,
+        json!(ids[0]),
+        "an audio track gives the first instrument"
+    );
+    let (mut last, _) = join(3, &mut session, &mut hub);
+
+    let tracks = |hub: &RemoteHub| {
+        hub.active_clients()
+            .iter()
+            .map(|client| client.track.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tracks(&hub), [ids[1], ids[0], ids[3]]);
+    for (deleted, expected) in [
+        (ids[1], [ids[2], ids[0], ids[3]]),
+        (ids[3], [ids[2], ids[0], ids[2]]),
+    ] {
+        session
+            .apply(
+                session.stamp(),
+                &[ndms_session::Command::DeleteTrack { track: deleted }],
+            )
+            .unwrap();
+        hub.tick(&mut session, &mut transport, |_| {});
+        assert_eq!(tracks(&hub), expected);
+    }
+    last.close();
+}
+
 /// F0772, Nota RemoteHub.PlayersOf: the names a track header shows while phones play it.
 #[test]
 fn f0772_the_host_can_name_who_plays_each_track() {
@@ -2064,7 +2124,6 @@ fn f0772_two_controllers_stream_all_phases_only_while_permitted() {
     assert!(hub.set_access(&id, Access::Control));
     hub.set_phone_controls(PhoneControls {
         writing: true,
-        pending: None,
         names: [
             ((8, None), "Master".into()),
             ((20, None), "Legacy".into()),
@@ -2072,6 +2131,7 @@ fn f0772_two_controllers_stream_all_phases_only_while_permitted() {
             ((31, None), "Gain".into()),
         ]
         .into(),
+        ..Default::default()
     });
     a.send(json!({"t":"sub","s":"XY"}));
     b.send(json!({"t":"sub","s":"Macros","i":0}));
@@ -2140,4 +2200,156 @@ fn f0772_two_controllers_stream_all_phases_only_while_permitted() {
     assert!(hub.set_access(&id, Access::PlayNotes));
     hub.tick(&mut session, &mut transport, |e| panic!("{e:?}"));
     assert!(!session.can_undo());
+}
+
+#[test]
+fn f0772_the_host_hears_held_controls_before_their_release() {
+    use ndms_remote::PhoneControls;
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    present_controls(&hub, &session);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        xy: true,
+        ..Default::default()
+    });
+    let mut phone = Socket::open(addr);
+    let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
+    assert!(hub.set_access(&id, Access::Control));
+    let phone_controls = |hub: &RemoteHub, writing, pending: Option<&str>| {
+        hub.set_phone_controls(PhoneControls {
+            writing,
+            pending: pending.map(str::to_owned),
+            names: [((21, Some(track)), "Pan".into())].into(),
+            ..Default::default()
+        });
+    };
+    phone_controls(&hub, false, None);
+    phone.send(json!({"t":"sub","s":"XY"}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let before = session.stamp();
+    let held = |hub: &RemoteHub, session: &ProjectSession| {
+        hub.held_moves(session.stamp())
+            .iter()
+            .map(|m| (m.default.is_some(), m.value))
+            .collect::<Vec<_>>()
+    };
+    assert!(held(&hub, &session).is_empty());
+
+    for (phase, x) in [(1, 0.1), (0, 0.3)] {
+        phone.send(json!({"t":"xy","v":x,"v2":0.9,"ph":phase}));
+        phone.received();
+        hub.tick(&mut session, &mut transport, |event| panic!("{event:?}"));
+        // Nota RemoteHub.Apply.cs 369 drives the default X and the mapping of Y at every phase.
+        assert_eq!(held(&hub, &session), [(true, x), (false, 0.9)]);
+    }
+    assert_eq!(session.stamp(), before);
+
+    phone.send(json!({"t":"xy","v":0.4,"v2":0.8,"ph":2}));
+    phone.received();
+    let mut moved = 0;
+    hub.tick(&mut session, &mut transport, |event| {
+        let HostAction::PhoneControls { moves, .. } = event.action else {
+            panic!("{event:?}")
+        };
+        moved += moves.len();
+    });
+    assert_eq!(moved, 2);
+    assert!(held(&hub, &session).is_empty());
+
+    // Automation already hears every phase, and Learn must not move anything.
+    for (writing, pending) in [(true, None), (false, Some("Cutoff"))] {
+        phone_controls(&hub, writing, pending);
+        phone.send(json!({"t":"xy","v":0.5,"v2":0.5,"ph":1}));
+        phone.received();
+        hub.tick(&mut session, &mut transport, |_| {});
+        assert!(held(&hub, &session).is_empty());
+    }
+    phone_controls(&hub, false, None);
+
+    phone.send(json!({"t":"xy","v":0.5,"v2":0.5,"ph":1}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(held(&hub, &session).len(), 2);
+    phone.close();
+    await_client_count(&hub, 0);
+    assert!(held(&hub, &session).is_empty());
+}
+
+#[test]
+fn f0772_phones_hear_that_learn_is_on_and_what_it_mapped() {
+    use ndms_remote::PhoneControls;
+    let (mut session, mut transport) = presentation_session();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phones = [Socket::open(addr), Socket::open(addr)];
+    for phone in &mut phones {
+        let id = phone.pair(&hub)["id"].as_str().unwrap().to_owned();
+        assert!(hub.set_access(&id, Access::Control));
+    }
+    let mut learn = |learning, pending: Option<&str>| {
+        hub.set_phone_controls(PhoneControls {
+            learning,
+            pending: pending.map(str::to_owned),
+            ..Default::default()
+        });
+        hub.tick(&mut session, &mut transport, |_| {});
+    };
+    // Nota RemoteHub.State.cs 83 sends the mode and the control it waits for.
+    for (learning, pending) in [(true, None), (true, Some("Cutoff")), (false, None)] {
+        learn(learning, pending);
+        phones[0]
+            .until(|p| p["t"] == "learn" && p["on"] == learning && p["pend"] == json!(pending));
+    }
+    let mover = hub.active_clients()[1].connection;
+    for (control, name) in [(3, "Macro 3"), (20, "XY ←→"), (31, "Tilt ↑↓")] {
+        hub.learned(mover, control, "Cutoff");
+        let told = phones[1].until(|p| p["t"] == "learned");
+        assert_eq!(
+            (&told["src"], &told["dst"]),
+            (&json!(name), &json!("Cutoff"))
+        );
+    }
+    phones[0].send(json!({"t":"ping","c":3.5}));
+    let next = phones[0].until(|p| matches!(p["t"].as_str(), Some("learned" | "pong")));
+    assert_eq!(next["t"], "pong", "only the phone that moved is told");
+}
+
+#[test]
+fn f0772_the_host_sees_each_phones_delay_and_screen() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    phone.pair(&hub);
+    let row = |hub: &RemoteHub| {
+        let client = hub.active_clients().remove(0);
+        (client.screen, client.rtt, client.usb)
+    };
+    assert_eq!(row(&hub), ("Keys".into(), None, false));
+    // Nota RemoteHub.cs 114 keeps what the phone measured, and -1 before its first reply.
+    for (sent, kept) in [
+        (json!(-1), None),
+        (json!(12), Some(12)),
+        (json!(71.6), Some(72)),
+    ] {
+        phone.send(json!({"t":"ping","c":11.5,"rtt":sent}));
+        phone.until(|packet| packet["t"] == "pong");
+        assert_eq!(row(&hub).1, kept);
+    }
+    phone.received();
+    assert_eq!(
+        row(&hub).1,
+        Some(72),
+        "a ping without a time keeps the last one"
+    );
+    phone.send(json!({"t":"sub","s":"Mixer"}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(row(&hub).0, "Mixer");
 }

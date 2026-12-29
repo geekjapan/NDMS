@@ -13,7 +13,7 @@ use ndms_session::{
 use ndms_transport::{PlaybackState, Transport};
 use serde_json::{Value, json};
 
-use crate::{Access, Core, Fader};
+use crate::{Access, Core, Fader, protocol::ClientSettings};
 
 #[derive(Default, PartialEq)]
 pub(crate) struct Wire {
@@ -207,34 +207,39 @@ impl Catalog {
         })
     }
 
+    /// Keep the phone on a real track, as Nota's RemoteHub.State.cs 309-337. A new phone starts on
+    /// the desktop's instrument, and a deleted track hands over to its neighbour.
     pub(crate) fn choose_track(
         &self,
-        current: Option<TrackId>,
-        follow: Option<TrackId>,
-        macros: bool,
+        wanted: &mut ClientSettings,
+        desktop: Option<TrackId>,
     ) -> Option<TrackId> {
-        let selectable = |&id: &TrackId| {
-            if macros {
-                self.macro_track(id)
-            } else {
-                self.playable(id)
-            }
+        let find = |id: Option<TrackId>, test: &dyn Fn(&Track) -> bool| {
+            self.tracks
+                .iter()
+                .position(|track| Some(track.id) == id && test(track))
         };
-        follow
-            .filter(selectable)
-            .or_else(|| current.filter(selectable))
+        let notes = |track: &Track| matches!(track.kind, "inst" | "drum");
+        let selectable = |track: &Track| {
+            Self::plays(track) || (wanted.screen == "Macros" && track.kind != "return")
+        };
+        let followed = desktop.filter(|_| wanted.follow);
+        let place = find(followed, &selectable)
+            .or_else(|| find(wanted.track, &selectable))
             .or_else(|| {
-                self.tracks
-                    .iter()
-                    .find(|track| matches!(track.kind, "inst" | "drum"))
-                    .map(|track| track.id)
-            })
-            .or_else(|| {
-                self.tracks
-                    .iter()
-                    .find(|track| Self::plays(track))
-                    .map(|track| track.id)
-            })
+                // Zero is a phone that has not played yet.
+                if wanted.track.is_some_and(|id| u64::from(id) > 0) {
+                    (wanted.place..self.tracks.len())
+                        .find(|&place| Self::plays(&self.tracks[place]))
+                        .or_else(|| self.tracks.iter().rposition(Self::plays))
+                } else {
+                    find(desktop, &notes)
+                        .or_else(|| self.tracks.iter().position(notes))
+                        .or_else(|| self.tracks.iter().position(Self::plays))
+                }
+            })?;
+        wanted.place = place;
+        Some(self.tracks[place].id)
     }
 
     fn plays(track: &Track) -> bool {
@@ -666,7 +671,8 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
             .filter(|_| device.access == Access::Control);
         if core.phone.is_some() {
             let pending = phone.and_then(|p| p.pending.as_ref());
-            packets.push(json!({"t":"learn","on":pending.is_some(),"pend":pending}));
+            let on = pending.is_some() || phone.is_some_and(|p| p.learning);
+            packets.push(json!({"t":"learn","on":on,"pend":pending}));
         }
         if core.controls.stamp == Some(stamp) {
             match peer.selection.screen.as_str() {
@@ -753,6 +759,7 @@ mod tests {
                 1,
                 Peer {
                     via: "wifi",
+                    rtt: None,
                     device: Some(device.id),
                     selection: Default::default(),
                     held: Default::default(),
