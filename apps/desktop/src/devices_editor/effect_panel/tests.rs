@@ -1305,3 +1305,55 @@ fn f2014_reset_uses_the_selected_handle_even_when_values_overlap() {
     song.redo(song.stamp()).unwrap();
     assert_eq!(song.document().manifest(), &edited);
 }
+
+#[test]
+fn reentering_a_dial_after_enter_replaces_the_text_and_tab_preserves_other_values() {
+    use egui::Key;
+    let ctx = editor::test_context();
+    let mut song = session(12);
+    let draw = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let open = |song: &ProjectSession| {
+        let output = draw(song, vec![]).0;
+        let title = editor::text_position(&output.shapes, "Bits");
+        let at = title + egui::vec2(0., 24.);
+        assert!(
+            draw(song, click(at, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+    };
+    let type_text = |song: &ProjectSession, text: &str, end| {
+        draw(song, vec![]);
+        assert!(ctx.wants_keyboard_input());
+        assert!(draw(song, vec![Event::Text(text.into())]).1.is_empty());
+        draw(song, key(end, Modifiers::NONE)).1
+    };
+    for (bits, end) in [(8, Key::Enter), (6, Key::Tab)] {
+        open(&song);
+        let edits = type_text(&song, &format!("{bits} bit"), end);
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter {index: 0, value, ..}]
+            if (value - f64::from(bits - 1) / 23.).abs() < 1e-6),
+            "{bits}: {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    let saved = song.document().manifest().clone();
+    assert!(type_text(&song, "2 kHz", Key::Escape).is_empty());
+    assert!(draw(&song, vec![]).1.is_empty());
+    assert!(!ctx.wants_keyboard_input());
+    open(&song);
+    assert!(type_text(&song, "13 bit", Key::Escape).is_empty());
+    assert!(draw(&song, vec![]).1.is_empty());
+    assert_eq!(*song.document().manifest(), saved);
+    open(&song);
+    let edit = type_text(&song, "5 bit", Key::Tab);
+    song.apply(song.stamp(), &edit).unwrap();
+    let edit = type_text(&song, "2 kHz", Key::Enter);
+    assert!(
+        matches!(&edit[..],[Command::SetDeviceParameter {index: 1, value, ..}] if (value-4f64.ln()/42.336f64.ln()).abs()<1e-6)
+    );
+    song.apply(song.stamp(), &edit).unwrap();
+    let params = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+    assert!((params[0].as_f64().unwrap() - 4. / 23.).abs() < 1e-6);
+}
