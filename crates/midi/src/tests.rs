@@ -1400,6 +1400,38 @@ fn session_loop_seam_starts_waiting_slot_and_keeps_its_note_through_next_wrap() 
 }
 
 #[test]
+fn f2228_slot_note_with_an_unknown_articulation_uses_the_default_entry() {
+    // ArticulationTable.cpp:71-74, which a slot copied to another track relies on.
+    use crate::ArticulationAction::KeyOn;
+    for (default, expected) in [(Some(1), Some(24)), (None, None)] {
+        let mut map = json!({
+            "format":"nota-articulation-map","version":1,"articulations":[
+                {"id":1,"actions":[{"kind":"keyswitch","data1":24,"data2":100}]}
+            ]
+        });
+        if let Some(default) = default {
+            map["defaultArticulationId"] = json!(default);
+        }
+        let midi = timeline(
+            json!([{"type":1,"articulationMap":map,"sessionSlots":[{"scene":0,"lengthBeats":4,
+                "notes":[{"pitch":67,"start":0,"length":1,"articulation":9}]}]}]),
+            json!({"launchQuant":0}),
+        );
+        let mut player = midi.new_player();
+        player.queue_slot(&midi, 0, 0).unwrap();
+        let mut keyswitch = None;
+        player
+            .process(&midi, 10, |event| {
+                if let MidiEventKind::ArticulationAction(KeyOn { pitch, .. }) = event.kind {
+                    keyswitch = Some(pitch);
+                }
+            })
+            .unwrap();
+        assert_eq!(keyswitch, expected);
+    }
+}
+
+#[test]
 fn short_wraps_release_and_replay_only_arrangement_switches_without_allocating() {
     use crate::ArticulationAction::{KeyOff, KeyOn};
     let map = json!({

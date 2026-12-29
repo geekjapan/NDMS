@@ -399,25 +399,18 @@ fn copy_slot(
         return Ok(());
     }
 
-    let clip = &edit.manifest["tracks"][source.track][SLOTS][from];
-    if source.track != target.track {
-        let tracks = &edit.manifest["tracks"];
-        if items(&clip[NOTES])
-            .iter()
-            .any(|note| note["articulation"].as_u64().is_some_and(|id| id != 0))
-            && tracks[source.track]["articulationMap"] != tracks[target.track]["articulationMap"]
-        {
-            return Err(SessionError::InvalidEdit(
-                "destination track has a different articulation map",
-            ));
-        }
-        if !clip["audio"]["takeId"].is_null() && clip["audio"]["takeId"].as_u64() != Some(0) {
-            return Err(SessionError::InvalidEdit(
-                "session audio take cannot change tracks",
-            ));
-        }
+    // EngineSessionSlots.cpp:673-691: the content replaces a filled destination
+    // and keeps its articulation ids, which the destination's own map resolves.
+    let mut clip = edit.manifest["tracks"][source.track][SLOTS][from].clone();
+    if source.track != target.track
+        && let Some(audio) = clip.get_mut("audio").and_then(Value::as_object_mut)
+    {
+        // A take number only names a take of its own track.
+        audio.remove("takeId");
     }
-    let clip = clip.clone();
+    if target.index(edit)?.is_some() {
+        target.remove(edit)?;
+    }
     target.insert(edit, clip)?;
     if moving {
         source.remove(edit)?;

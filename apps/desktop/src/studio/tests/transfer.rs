@@ -365,13 +365,13 @@ fn audio_transfer_to_a_vacant_slot_keeps_trim_gain_and_project_sample_after_reop
 }
 
 #[test]
-fn rejected_take_move_does_not_clear_destination_or_select_it() {
+fn f2228_take_slot_moves_onto_a_filled_slot_of_another_track() {
     let document = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion":39, "sceneCount":2,
             "tracks":[
                 {"type":0,"name":"Source","sessionSlots":[
-                    {"scene":0,"name":"Take","audio":{"sample":"recording.wav","takeId":3}}
+                    {"scene":0,"name":"Take","audio":{"sample":"recording.wav","active":true,"takeId":3}}
                 ]},
                 {"type":0,"name":"Destination","sessionSlots":[
                     {"scene":0,"name":"Existing","audio":{"sample":"existing.wav"}}
@@ -380,21 +380,27 @@ fn rejected_take_move_does_not_clear_destination_or_select_it() {
         }))
         .unwrap();
     let mut grid = Grid::with_document(document);
-    let stamp = grid.session().stamp();
     let before = grid.session().document().manifest().clone();
     grid.drag(
         "Take · Source · Scene 1",
         "Existing · Destination · Scene 1",
         Modifiers::NONE,
     );
+    // EngineSessionSlots.cpp:673-691 has no take or articulation refusal.
     let session = grid.session();
-    assert_eq!(session.stamp(), stamp);
-    assert_eq!(session.document().manifest(), &before);
-    assert!(!session.can_undo());
+    let after = &session.document().manifest()["tracks"];
+    assert_eq!(after[0]["sessionSlots"], json!([]));
+    assert_eq!(
+        after[1]["sessionSlots"],
+        json!([{"scene":0,"name":"Take","audio":{"sample":"recording.wav","active":true}}])
+    );
     assert_eq!(
         grid.app.studio.selected_clip_slot(session),
-        Some((session.track_id(0).unwrap(), 0))
+        Some((session.track_id(1).unwrap(), 0))
     );
+    grid.app.dispatch(Action::Undo, &grid.ctx);
+    assert_eq!(grid.session().document().manifest(), &before);
+    assert!(!grid.session().can_undo());
 }
 
 #[test]

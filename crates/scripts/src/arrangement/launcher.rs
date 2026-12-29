@@ -368,9 +368,7 @@ impl Arrangement {
         if src.instrument != dst.instrument {
             return Err("session clip kind does not match the track");
         }
-        if slot_at(dst.launcher.as_ref().ok_or(UNAVAILABLE)?, dst_scene).is_some() {
-            return Err("destination session slot is occupied");
-        }
+        let replaces = slot_at(dst.launcher.as_ref().ok_or(UNAVAILABLE)?, dst_scene).is_some();
         let metadata = src_row["sessionSlots"][src_index].clone();
         let clip = src.slots.as_ref().and_then(|slots| slots.get(&src_scene));
         let clip = if self.slots_need_refresh {
@@ -388,6 +386,9 @@ impl Arrangement {
                 // The copied row is present, but its content could not be captured.
                 dst.slots = None;
             }
+        }
+        if replaces {
+            dst.remove_launcher_slot(dst_scene)?;
         }
         dst.insert_launcher_slot(dst_scene, metadata)?;
         if move_slot {
