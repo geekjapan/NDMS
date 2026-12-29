@@ -751,15 +751,10 @@ fn strata_observer_rejects_active_takes_and_aligns_wrapped_partial_overdubs() {
     );
 }
 
-// Portable RealFft reference generated with Nota ea4778c2, Fusion default
-// (Spectral, 2048). A sustained input exposes drift in the phase accumulator.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-#[test]
-fn fusion_spectral_pcm_and_peaks_match_native_after_48_hops() {
-    let mut fx = Effect::prepare(&json!({"builtinKind":29}), 48000, 128).unwrap();
-    let observer = fx.enable_observation().unwrap();
+fn render_portable_fusion(fx: &mut Effect, blocks: usize) -> Vec<[f32; 2]> {
     let mut frames = Vec::new();
-    for block in 0..192 {
+    for block in 0..blocks {
         let mut a = [[0.; 2]; 128];
         let mut b = a;
         for j in 0..128 {
@@ -788,6 +783,17 @@ fn fusion_spectral_pcm_and_peaks_match_native_after_48_hops() {
         );
         frames.extend(a);
     }
+    frames
+}
+
+// Portable RealFft reference generated with Nota ea4778c2, Fusion default
+// (Spectral, 2048). A sustained input exposes drift in the phase accumulator.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn fusion_spectral_pcm_and_peaks_match_native_after_48_hops() {
+    let mut fx = Effect::prepare(&json!({"builtinKind":29}), 48000, 128).unwrap();
+    let observer = fx.enable_observation().unwrap();
+    let frames = render_portable_fusion(&mut fx, 192);
     for (frame, reference) in [
         (2047, [-0.0023008517, -0.0791016]),
         (4096, [0.18819283, -0.032896023]),
@@ -801,4 +807,27 @@ fn fusion_spectral_pcm_and_peaks_match_native_after_48_hops() {
     let mut scope = [0.; 128];
     assert_eq!(observer.read_desktop_scope(&mut scope), 11);
     assert_eq!(&scope[4..6], &[0.495_794_53, 0.251_786_65]);
+}
+
+// Cyber fracture preset switched to Spectral / 512, with Morph at 52%.
+// The slight offset from centre exercises the directional bias.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn fusion_directional_bias_matches_native_off_centre() {
+    let mut fx = Effect::prepare(&json!({"builtinKind":29}), 48_000, 128).unwrap();
+    for (index, value) in [
+        (4, 10. / 14.),
+        (6, 0.68),
+        (7, 0.25),
+        (2, 0.52),
+        (12, 1.),
+        (4, 0.),
+        (5, 0.),
+    ] {
+        fx.set_parameter(index, value);
+    }
+    assert_eq!(
+        render_portable_fusion(&mut fx, 64)[5995],
+        [0.145_529_6, -0.125_192_1]
+    );
 }
