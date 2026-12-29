@@ -7,6 +7,7 @@ mod grain;
 mod mapping;
 pub(crate) mod midi_learn;
 mod sampler;
+pub(crate) use sampler::install_pad_sampler;
 
 use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};

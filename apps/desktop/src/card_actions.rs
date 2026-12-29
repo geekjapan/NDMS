@@ -20,6 +20,7 @@ use crate::{
     files,
 };
 
+pub(crate) mod rack_sample;
 pub(crate) mod rhythm;
 mod strata;
 pub(super) use strata::Capture;
@@ -484,6 +485,11 @@ impl Desktop {
     pub(super) fn tick_card_job(&mut self, ctx: &Context) {
         if let Err(error) = self.begin_rhythm_sample(ctx, rhythm::choose) {
             self.error("Could not load the Rhythm sample", error);
+        }
+        if let Some(drop) = rack_sample::RackSample::take(ctx)
+            && let Err(error) = self.begin_rack_sample(ctx, drop)
+        {
+            self.error("Could not load the rack sample", error);
         }
         if let Some(drop) = crate::browser::ClipSampleDrop::take(ctx)
             && let Err(error) = self.begin_sample_drop(

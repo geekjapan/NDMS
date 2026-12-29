@@ -532,18 +532,18 @@ impl AudioRack {
         if self.mode == Mode::Series {
             sum.copy_from_slice(input);
             for (index, chain) in self.chains.iter_mut().enumerate() {
+                let mut peak = 0.0_f32;
                 if chain.active {
                     chain.render(index, sum, ctx, offset, sidechain);
                     for sample in sum.iter_mut().flatten() {
                         *sample *= chain.gain;
+                        if self.readback.is_some() {
+                            peak = peak.max(sample.abs());
+                        }
                     }
                 }
                 if let Some(readback) = &self.readback {
-                    if chain.active {
-                        readback.peak(index, sum, [1.0; 2]);
-                    } else {
-                        readback.set(index, 0.0);
-                    }
+                    readback.set(index, peak);
                 }
             }
         } else {
@@ -564,12 +564,18 @@ impl AudioRack {
                 chain.delay.process(scratch);
                 let left = chain.gain * (1. - chain.pan.max(0.));
                 let right = chain.gain * (1. + chain.pan.min(0.));
+                let mut peak = 0.0_f32;
                 for (sum, source) in sum.iter_mut().zip(scratch.iter()) {
-                    sum[0] += source[0] * left;
-                    sum[1] += source[1] * right;
+                    let l = source[0] * left;
+                    let r = source[1] * right;
+                    sum[0] += l;
+                    sum[1] += r;
+                    if self.readback.is_some() {
+                        peak = peak.max(l.abs()).max(r.abs());
+                    }
                 }
                 if let Some(readback) = &self.readback {
-                    readback.peak(index, scratch, [left, right]);
+                    readback.set(index, peak);
                 }
             }
         }

@@ -419,7 +419,7 @@ impl DeviceMeters {
             .into_iter()
             .filter_map(|effect| Some((effect.id, effect.observer?)))
             .collect();
-        let racks = renderer.observe_instrument_racks();
+        let racks = renderer.observe_racks();
         let midi_effects: HashMap<_, _> = renderer
             .observe_midi_effects()
             .into_iter()

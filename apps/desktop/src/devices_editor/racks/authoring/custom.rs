@@ -22,7 +22,7 @@ impl RackEditor<'_> {
             owner: RackOwner::Track(Device {
                 track: self.track,
                 id: self.rack,
-                stage: if self.host >= 0 {
+                stage: if matches!(self.address, ndms_engine::RackAddress::Audio(_)) {
                     DeviceKind::Audio
                 } else {
                     DeviceKind::Instrument
@@ -136,7 +136,7 @@ impl RackEditor<'_> {
                 slot,
                 parameter: parameter.slot,
             };
-            let key = custom_devices::rack_key(self.host.into(), control);
+            let key = custom_devices::rack_key(self.host_index().into(), control);
             let live = readback.as_ref().and_then(|(telemetry, playing)| {
                 if !playing || bypassed {
                     return None;

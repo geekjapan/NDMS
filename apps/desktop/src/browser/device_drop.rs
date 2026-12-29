@@ -658,16 +658,59 @@ impl Request {
             return Err("The drop target no longer contains the same kind of rack.".into());
         }
 
-        if let (Source::Plugin(DeviceKind::Audio, plugin_id, _), RackPlacement::Chain(chain)) =
-            (&self.source, target.placement)
-        {
-            if rack.chains.get(chain).is_none() {
+        let mut push = |edit| commands.push(target.command(edit));
+        let free_pad = |pad: Option<u8>| {
+            let free = |note: &u8| {
+                rack.chains
+                    .iter()
+                    .all(|chain| chain.trigger != i32::from(*note))
+            };
+            match pad {
+                Some(note) => (36..100).contains(&note).then_some(note).filter(free),
+                None => (36..100).find(free),
+            }
+            .ok_or("No free drum pad is available at the drop position.")
+        };
+        if let Source::Plugin(stage, plugin_id, _) = self.source {
+            if let RackPlacement::Chain(index) = target.placement
+                && index >= rack.chains.len()
+            {
                 return Err("The rack chain no longer exists.".into());
             }
-            commands.push(target.command(RackEdit::AddHostedEffect {
-                chain,
-                plugin_id: *plugin_id,
-            }));
+            let next = rack.chains.len();
+            if stage == DeviceKind::Audio {
+                let chain = match target.placement {
+                    RackPlacement::Chain(index) => index,
+                    RackPlacement::NewChain { .. } => {
+                        push(RackEdit::AddChain {
+                            instrument_kind: None,
+                        });
+                        next
+                    }
+                };
+                push(RackEdit::AddHostedEffect { chain, plugin_id });
+                return Ok(());
+            }
+            // A plug-in adds a layer even on an occupied Instrument Rack row.
+            // On a drum pad it replaces the chain at the same trigger note.
+            let (chain, note) = match (target.kind, target.placement) {
+                (RackKind::Drum, RackPlacement::NewChain { pad }) => (next, Some(free_pad(pad)?)),
+                (RackKind::Drum, RackPlacement::Chain(index)) => {
+                    let trigger = rack.chains[index].trigger;
+                    if !(36..100).contains(&trigger) {
+                        return Err("Drop onto a pad in banks C1 to C4.".into());
+                    }
+                    *confirmation =
+                        Some("Replace this drum pad, including its effects and mappings?");
+                    push(RackEdit::RemoveChain { chain: index });
+                    (next - 1, Some(trigger as u8))
+                }
+                _ => (next, None),
+            };
+            push(RackEdit::AddHostedInstrumentChain { plugin_id });
+            if let Some(note) = note {
+                push(RackEdit::SetChainTrigger { chain, note });
+            }
             return Ok(());
         }
 
@@ -677,7 +720,6 @@ impl Request {
             .builtin()
             .expect("accepted built-in rack device");
         let instrument = stage == DeviceKind::Instrument;
-        let mut push = |edit| commands.push(target.command(edit));
         let (chain, slot) = match target.placement {
             RackPlacement::NewChain { pad } => {
                 let chain = rack.chains.len();
@@ -685,16 +727,7 @@ impl Request {
                     instrument_kind: instrument.then_some(builtin),
                 });
                 if target.kind == RackKind::Drum {
-                    let free = |note| {
-                        rack.chains
-                            .iter()
-                            .all(|chain| chain.trigger != i32::from(note))
-                    };
-                    let note = match pad {
-                        Some(note) => free(note).then_some(note),
-                        None => (36..100).find(|note| free(*note)),
-                    }
-                    .ok_or("No free drum pad is available at the drop position.")?;
+                    let note = free_pad(pad)?;
                     push(RackEdit::SetChainTrigger { chain, note });
                 }
                 (chain, 0)
@@ -792,10 +825,15 @@ impl Request {
 impl RackTarget {
     fn accepts(self, source: &Source) -> bool {
         let Some(kind) = source.builtin() else {
-            return matches!(source, Source::Plugin(DeviceKind::Audio, ..))
-                && self.kind == RackKind::Audio
-                && self.outer_chain.is_none()
-                && matches!(self.placement, RackPlacement::Chain(_));
+            return match source {
+                Source::Plugin(DeviceKind::Instrument, ..) => {
+                    matches!(self.kind, RackKind::Instrument | RackKind::Drum)
+                }
+                Source::Plugin(DeviceKind::Audio, ..) => {
+                    self.kind == RackKind::Audio && self.outer_chain.is_none()
+                }
+                _ => false,
+            };
         };
         match (self.kind, source.stage()) {
             (RackKind::Instrument | RackKind::Drum, DeviceKind::Instrument) => {
@@ -972,6 +1010,44 @@ mod tests {
     use ndms_project::ProjectDocument;
 
     use super::*;
+
+    #[test]
+    fn f1647_effect_on_empty_rack_creates_one_bypassed_chain_in_one_edit() {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion":39,"tracks":[{"type":0,"devices":[{"builtinKind":5}]}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let plugin = PluginId::Vst2(42);
+        let request = Request {
+            stamp: session.stamp(),
+            source: Source::Plugin(DeviceKind::Audio, plugin, "Fixture".into()),
+            target: Target::Rack {
+                track,
+                rack: RackTarget {
+                    device,
+                    outer_chain: None,
+                    kind: RackKind::Audio,
+                    placement: RackPlacement::NewChain { pad: None },
+                },
+            },
+        };
+        let plan = request.plan(&session).unwrap();
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let inserted = session.rack_state(device).unwrap();
+        assert_eq!(inserted.chains.len(), 1);
+        let effect = &inserted.chains[0].effects[0];
+        assert_eq!(effect.plugin_id, plugin.to_string());
+        assert!(effect.bypassed);
+        session.undo(session.stamp()).unwrap();
+        assert!(session.rack_state(device).unwrap().chains.is_empty());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(device).unwrap(), inserted);
+    }
 
     #[test]
     fn f1814_delayed_rhythm_preparation_cannot_edit_a_newer_revision() {
