@@ -529,3 +529,142 @@ fn f0383_reveals_the_picked_strip_without_chasing_manual_scrolling() {
         true
     );
 }
+
+#[test]
+fn f0383_sections_yield_in_order_and_can_be_pinned_without_an_edit() {
+    let session = ProjectSession::new(scattered());
+    let song = Song::read(&session, &crate::song::Assets::empty(false));
+    let ctx = egui::Context::default();
+    install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let frame = |height, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1780., height))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let input = show(ui, &song, &session, None, (&[], None), false);
+                        assert!(input.commands.is_empty());
+                    });
+            },
+        )
+    };
+    let sections = |out: &egui::FullOutput| {
+        ["Add device to Lead", "MIDI from for Lead", "Sends for Lead"]
+            .map(|label| named(out, label))
+    };
+    let full = frame(430., vec![]);
+    assert_eq!(sections(&full), [true, true, true]);
+    assert!(named(&full, "Group in → Outer"));
+    assert!(named(&full, "Return in → Master"));
+    assert_eq!(sections(&frame(280., vec![])), [false, true, true]);
+    let short = frame(225., vec![]);
+    assert_eq!(sections(&short), [false, false, true]);
+    let tiny = frame(204., vec![]);
+    assert_eq!(sections(&tiny), [false, false, false]);
+    for label in ["Mixer Sends", "Mixer I/O", "Mixer Devices"] {
+        let out = frame(204., vec![]);
+        frame(204., vec![click(&out, label)]);
+    }
+    let pinned = frame(204., vec![]);
+    assert_eq!(sections(&pinned), [true, true, true]);
+    for label in ["Mixer Sends", "Mixer I/O", "Mixer Devices"] {
+        let out = frame(430., vec![]);
+        frame(430., vec![click(&out, label)]);
+    }
+    let hidden = frame(430., vec![]);
+    assert_eq!(sections(&hidden), [false, false, false]);
+    assert!(named(&hidden, "Arm Lead"));
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn f0383_inline_sends_follow_bus_order_after_folding() {
+    let mut dock = Dock::new(scattered(), vec2(1680., 1080.));
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![click(&frame, "Collapse Outer")]);
+    for (compact, label, bus, level) in [
+        (false, "Dry send A to Room", 0, 0.25),
+        (true, "Dry send B to Echo", 1, 0.75),
+    ] {
+        let frame = dock.frame(vec![]);
+        if compact {
+            dock.frame(vec![click(&frame, "Compact")]);
+        }
+        let frame = dock.frame(vec![]);
+        let slider = control(&frame, label).0;
+        dock.frame(vec![action(
+            slider,
+            Action::SetValue,
+            Some(ActionData::NumericValue(level)),
+        )]);
+        assert_eq!(
+            dock.session().document().manifest()["tracks"][3]["sends"][bus],
+            level
+        );
+        assert!(named(&dock.frame(vec![]), "Expand Outer"));
+    }
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][3]["sends"],
+        json!([0.25, 0.75])
+    );
+    assert!(!dock.session().can_undo());
+}
+
+#[test]
+fn f0383_group_folds_leave_rendered_audio_and_return_meters_intact() {
+    use ndms_engine::{Renderer, StreamingPolicy};
+    use ndms_media::Audio;
+    use std::sync::Arc;
+
+    let document = scattered();
+    let mut data = document.manifest().clone();
+    data["tracks"][6]["sends"] = json!([0., 0.5]);
+    let mut dock = Dock::new(document.with_manifest(data).unwrap(), vec2(1720., 1040.));
+    let render = |dock: &Dock| {
+        let signal = Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.25]; 1024],
+        });
+        let mut renderer = Renderer::prepare_with_sources(
+            dock.session().document(),
+            48_000,
+            [(6, signal, 0)],
+            &Default::default(),
+            StreamingPolicy::Memory,
+            &Default::default(),
+        )
+        .unwrap();
+        let mut reader = renderer.observe_mixer_levels().unwrap();
+        reader.set_visible(true);
+        let mut tracks = Vec::new();
+        reader.poll(&mut tracks);
+        let mut frames = [[0.; 2]; 512];
+        renderer.process(&mut frames);
+        let master = reader.poll(&mut tracks).unwrap();
+        (frames, tracks, master)
+    };
+    let before = render(&dock);
+    assert!(before.0.iter().any(|f| f[0] > 0.1 && f[1] < -0.05));
+    let source = [0.5, 0.25].map(|level| level * std::f32::consts::FRAC_1_SQRT_2);
+    assert_eq!(before.1[6].unwrap().peak, source);
+    assert_eq!(
+        before.1[1].unwrap().peak,
+        source.map(|level| level * 0.5 * std::f32::consts::FRAC_1_SQRT_2)
+    );
+    assert_eq!(before.1[5].unwrap().peak, [0., 0.]);
+    let frame = dock.frame(vec![]);
+    let folded = pointer_click(&mut dock, point(&frame, "Collapse Outer"));
+    assert!(named(&folded, "Group · Outer +3"));
+    assert!(!named(&folded, "Mixer · Perc"));
+    let after = render(&dock);
+    assert!(before.0 == after.0);
+    assert_eq!(before.1, after.1);
+    assert_eq!(before.2, after.2);
+    assert!(!dock.session().can_undo());
+}
