@@ -10,6 +10,9 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
+#[path = "runtime/budget.rs"]
+mod budget;
+
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 const FRAMES: usize = 4096;
@@ -752,7 +755,7 @@ fn verified_pcm_duration_and_budget_apply_across_slots() {
 }
 
 #[test]
-fn rejects_corrupt_bytecode_and_aggregate_cost_without_panicking() {
+fn rejects_corrupt_bytecode_and_excessive_entry_cost_without_panicking() {
     use ndms_custom::validate_bytes;
     let original = include_bytes!("fixtures/gain.ncdp");
     for end in 0..original.len() {
@@ -787,20 +790,13 @@ fn rejects_corrupt_bytecode_and_aggregate_cost_without_panicking() {
         vec![
             opcode(44, 0, 0, 0, 0x2_0100),
             opcode(44, 0, 0, 0, 0x1_0100),
-            opcode(0, 0, 0, 0, 0),
+            opcode(1, 0, 0, 0, 0),
         ],
         vec![opcode(46, 0, 0, 0, 0)],
     ];
     for code in invalid {
         assert!(validate_bytes(&program(Kind::Audio, 0, 2, 1, &[1.0], &code)).is_err());
     }
-
-    let looped = [opcode(44, 0, 0, 0, 0x1_0100), opcode(0, 0, 0, 0, 0)];
-    let expensive = load(&program(Kind::Instrument, 64, 9, 1, &[], &looped));
-    assert!(matches!(
-        expensive.prepare(RATE, BLOCK),
-        Err(Error::Limit(_))
-    ));
 
     let exploding = load(&program(
         Kind::Audio,
