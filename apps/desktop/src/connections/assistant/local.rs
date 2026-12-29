@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    AssistantError, Cancellation, ChatModel, Conversation, Grounding, ModelAddress, ModelInfo,
-    ModelProtocol, ModelReply, ModelServer, Patience, ToolSupport, act_prompt, manual_query_prefix,
-    search_manual_in_language,
+    AssistantError, Cancellation, ChatModel, Compaction, Conversation, Grounding, ModelAddress,
+    ModelInfo, ModelProtocol, ModelReply, ModelServer, Patience, SkillNote, ToolDescriptor,
+    ToolSupport, act_prompt, manual_query_prefix, search_manual_in_language, skill_text,
 };
 use ndms_session::{ProjectSession, Stamp, TrackId};
 use serde_json::Value;
@@ -23,8 +23,10 @@ use crate::theme;
 
 mod link;
 mod settings;
+mod skills;
 use link::Link;
 use settings::Step;
+pub(super) use skills::Skills;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Target {
@@ -71,6 +73,9 @@ pub(super) struct LocalPanel {
     pub(super) pinned: Vec<String>,
     model: Option<ChatModel>,
     grounding: Grounded,
+    pub(super) skills: Skills,
+    /// The skills of the request just sent, for the chat.
+    attached: Vec<Turn>,
     pending: Option<Pending>,
     pub(super) continuation: Option<Run>,
     finished: Option<Turn>,
@@ -109,17 +114,41 @@ impl Grounded {
 pub(super) enum Reply {
     Message(Turn),
     Act(Target, String),
-    Tool(Box<Call>),
+    /// What the model wrote beside its calls, and the first of them.
+    Tool(Option<Turn>, Box<Call>),
+    /// A summary for the chat and the turn it goes before. The request goes on.
+    Summary(usize, String),
 }
 
 /// One request as previewed.
 enum Outgoing {
     /// A short JSON edit of the selected track.
     Edit(Target, String),
-    Chat(Conversation, Grounding),
+    Chat(Box<Draft>),
+}
+
+/// A chat ready to send.
+struct Draft {
+    /// What goes out, or what goes out if a summary cannot be had.
+    chat: Conversation,
+    compaction: Option<Compact>,
+    /// The instructions for a model that turns out to take no tools.
+    without_tools: Option<String>,
+    grounding: Grounding,
+    skills: Vec<Turn>,
+}
+
+struct Compact {
+    plan: Compaction,
+    /// The turn the summary goes before.
+    before: usize,
 }
 
 enum Update {
+    /// The chat with its summary, or nothing when the model gave none.
+    Summary(Option<(String, Conversation)>),
+    /// The server refused the tools, so the same request went out without them.
+    WithoutTools,
     Text(String),
     Done(Result<ModelReply, AssistantError>),
 }
@@ -134,6 +163,8 @@ struct Pending {
     updates: Receiver<Update>,
     partial: String,
     started: Instant,
+    /// Where the summary goes, while the model writes it.
+    summary: Option<usize>,
 }
 
 impl Pending {
@@ -148,11 +179,21 @@ impl Pending {
     fn partial(&self) -> Option<Turn> {
         let text = self.partial.trim();
         (!text.is_empty()).then_some(())?;
-        Some(Turn::message(
-            self.question()?.to_owned(),
-            self.grounding.cite(text),
-        ))
+        Some(self.message(self.question()?, text))
     }
+
+    /// The reply for the chat. After a tool call it is about the project, so it offers only the
+    /// steps of sections it cites (ModelResponder.cs:169).
+    fn message(&self, question: &str, text: &str) -> Turn {
+        let after_tools = self.run.as_ref().is_some_and(|run| run.steps() > 0);
+        message(&self.grounding, question, text, after_tools)
+    }
+}
+
+fn message(grounding: &Grounding, question: &str, text: &str, only_cited: bool) -> Turn {
+    let answer = grounding.cite(text);
+    let guides = grounding.guides(&answer, only_cited);
+    Turn::message(question.to_owned(), answer).with_guides(guides)
 }
 
 impl Drop for Pending {
@@ -198,6 +239,11 @@ impl LocalPanel {
         self.enabled
     }
 
+    /// The skill steps of a request that just went out.
+    pub fn take_attached(&mut self) -> Vec<Turn> {
+        std::mem::take(&mut self.attached)
+    }
+
     pub fn take_manual_query(&mut self) -> Option<String> {
         self.manual_query.take()
     }
@@ -224,10 +270,14 @@ impl LocalPanel {
 
     /// Where a request goes, for the previews.
     pub fn destination(&self) -> String {
-        self.model
-            .as_ref()
-            .map(|model| model.server().address().to_string())
-            .unwrap_or_default()
+        let Some(model) = &self.model else {
+            return String::new();
+        };
+        let address = model.server().address();
+        match model.server().proxy() {
+            Some(proxy) => format!("{address} through the proxy {proxy}"),
+            None => address.to_string(),
+        }
     }
 
     pub fn show(
@@ -340,7 +390,12 @@ impl LocalPanel {
         let stop = ui
             .horizontal_wrapped(|ui| {
                 ui.spinner();
-                ui.label(if partial.is_empty() {
+                ui.label(if pending.summary.is_some() {
+                    format!(
+                        "{} is summarizing the earlier messages · {waited} s",
+                        self.name
+                    )
+                } else if partial.is_empty() {
                     format!("Waiting for {} · {waited} s", self.name)
                 } else {
                     format!("{} is writing", self.name)
@@ -367,7 +422,14 @@ impl LocalPanel {
     /// Send the reviewed result and what the preview showed with it.
     fn resume(&mut self, target: Option<Target>) {
         if let Some(run) = self.continuation.take() {
-            self.send_chat(target, None, run.chat, run.grounding, Some(run.offer), None);
+            let draft = Draft {
+                chat: run.chat,
+                compaction: None,
+                without_tools: None,
+                grounding: run.grounding,
+                skills: Vec::new(),
+            };
+            self.send_chat(target, None, draft, Some(run.offer), None);
         }
     }
 
@@ -377,19 +439,20 @@ impl LocalPanel {
             return;
         };
         run.progress(ui);
-        ui.label(format!(
-            "Review the result before sending it to {destination}."
-        ));
+        ui.label(if run.unsent_results().count() == 1 {
+            format!("Review the result before sending it to {destination}.")
+        } else {
+            format!("Review the results before sending them to {destination}.")
+        });
         egui::ScrollArea::vertical()
             .id_salt(("continue-preview", run.chat.steps()))
             .max_height(160.)
             .show(ui, |ui| {
-                let messages = run.chat.messages();
-                if let Some(result) = messages.last().and_then(|m| m["content"].as_str()) {
+                for result in run.unsent_results() {
                     ui.monospace(result);
                 }
                 ui.collapsing("All messages and tools to send", |ui| {
-                    for message in messages {
+                    for message in run.chat.messages() {
                         ui.monospace(serde_json::to_string_pretty(message).unwrap());
                     }
                     run.offer.definitions(ui);
@@ -444,6 +507,11 @@ impl LocalPanel {
         let Some(model) = self.model.clone() else {
             return;
         };
+        let skills = if mode == Mode::Ask || offer.is_some() {
+            self.choose_skills(ui, &request, access.history)
+        } else {
+            Vec::new()
+        };
         let outgoing = if request.is_empty() {
             None
         } else {
@@ -454,6 +522,7 @@ impl LocalPanel {
                 &access,
                 &request,
                 offer.as_ref(),
+                &skills,
                 &info,
             )
         };
@@ -461,8 +530,13 @@ impl LocalPanel {
             Some(outgoing) => {
                 ui.label(theme::secondary(format!(
                     "Send shares this message with {}",
-                    model.server().address()
+                    self.destination()
                 )));
+                if matches!(outgoing, Outgoing::Chat(draft) if draft.compaction.is_some()) {
+                    ui.label(theme::secondary(
+                        "Send makes two requests there: a summary of the oldest messages, then this one.",
+                    ));
+                }
                 preview(ui, outgoing, offer.as_ref());
                 true
             }
@@ -497,9 +571,9 @@ impl LocalPanel {
                 Outgoing::Edit(target, prompt) => {
                     self.send_edit(model, target, prompt, script_context)
                 }
-                Outgoing::Chat(chat, grounding) => {
+                Outgoing::Chat(draft) => {
                     let ask = (mode == Mode::Ask).then_some(request);
-                    self.send_chat(target, ask, chat, grounding, offer, script_context);
+                    self.send_chat(target, ask, *draft, offer, script_context);
                 }
             }
             ui.ctx().request_repaint();
@@ -559,6 +633,7 @@ impl LocalPanel {
         access: &Access<'_>,
         request: &str,
         offer: Option<&Offer>,
+        skills: &[SkillNote],
         info: &ModelInfo,
     ) -> Option<Outgoing> {
         let focused = |prompt: String| match access.script_context {
@@ -592,26 +667,45 @@ impl LocalPanel {
                     None => "No track is selected. Work on tracks you create.".into(),
                 };
                 format!(
-                    "Propose one tool call at a time. Use apply_edits for related mix changes. Answer in text when done. {selected} Request: {request}"
+                    "Use apply_edits for related mix changes. Answer in text when done. {selected} Request: {request}"
                 )
             }
         };
-        let grounding = self.grounding.for_request(request, access.language).clone();
-        let earlier = access
-            .history
-            .filter(|_| self.include_earlier)
-            .map(|history| history.for_model())
-            .unwrap_or_default();
+        let prompt = focused(prompt);
+        let context = info.context_tokens;
+        let offered = offer.map(|_| mode);
+        let tools: &[ToolDescriptor] = offer.map_or(&[], |offer| &offer.tools);
+        let mut grounding = self.grounding.for_request(request, access.language).clone();
+        let room =
+            ChatModel::skill_chars(&grounding.instructions(offered), &prompt, tools, context);
+        grounding.attach(skill_text(skills, room));
+        let history = access.history.filter(|_| self.include_earlier);
+        let earlier = history.map(|history| history.for_model());
         let mut chat = model
             .conversation(
-                &grounding.instructions(offer.map(|_| mode)),
-                earlier,
-                &focused(prompt),
-                info.context_tokens,
+                &grounding.instructions(offered),
+                earlier.unwrap_or_default(),
+                &prompt,
+                context,
             )
             .ok()?;
-        chat.fit(offer.map_or(&[], |offer| &offer.tools));
-        Some(Outgoing::Chat(chat, grounding))
+        let compaction = chat.compaction(tools).zip(history).map(|(plan, history)| {
+            let before = history.turn_of(plan.covers());
+            Compact { plan, before }
+        });
+        chat.fit(tools);
+        Some(Outgoing::Chat(Box::new(Draft {
+            chat,
+            compaction,
+            // Act without tools is another request, a short edit of the selected track.
+            without_tools: (offered == Some(Mode::Ask)).then(|| grounding.instructions(None)),
+            grounding,
+            skills: skills
+                .iter()
+                .filter(|skill| access.history.is_none_or(|chat| !chat.has_skill(&skill.id)))
+                .map(|skill| Turn::skill(request.to_owned(), skill))
+                .collect(),
+        })))
     }
 
     fn send_edit(
@@ -631,6 +725,7 @@ impl LocalPanel {
                 grounding: Grounding::default(),
                 partial: String::new(),
                 started: Instant::now(),
+                summary: None,
                 updates,
                 cancellation,
             },
@@ -642,19 +737,22 @@ impl LocalPanel {
         &mut self,
         target: Option<Target>,
         ask: Option<String>,
-        chat: Conversation,
-        grounding: Grounding,
+        draft: Draft,
         offer: Option<Offer>,
         script_context: Option<&str>,
     ) {
+        let Draft {
+            chat,
+            compaction,
+            without_tools,
+            grounding,
+            skills,
+        } = draft;
         self.pinned.clear();
+        self.attached = skills;
+        let summary = compaction.as_ref().map(|compact| compact.before);
         let tools = offer.as_ref().map(|o| o.tools.clone()).unwrap_or_default();
-        let run = offer.map(|offer| Run {
-            offer,
-            chat: chat.clone(),
-            grounding: grounding.clone(),
-            send: false,
-        });
+        let run = offer.map(|offer| Run::new(offer, chat.clone(), grounding.clone()));
         self.start(
             |updates, cancellation| Pending {
                 target,
@@ -664,13 +762,32 @@ impl LocalPanel {
                 grounding,
                 partial: String::new(),
                 started: Instant::now(),
+                summary,
                 updates,
                 cancellation,
             },
             move |cancel, send| {
-                chat.reply(&tools, cancel, &mut |text| {
+                let mut chat = chat;
+                if let Some(Compact { plan, .. }) = compaction {
+                    let summary = plan.summarise(cancel)?;
+                    let summary = summary.map(|text| {
+                        chat = plan.with_summary(&text, &tools);
+                        (text, chat.clone())
+                    });
+                    let _ = send.send(Update::Summary(summary));
+                }
+                let mut on_text = |text: &str| {
                     let _ = send.send(Update::Text(text.to_owned()));
-                })
+                };
+                let reply = chat.reply(&tools, cancel, &mut on_text);
+                if matches!(reply, Err(AssistantError::ToolsUnsupported))
+                    && let Some(instructions) = without_tools
+                {
+                    let _ = send.send(Update::WithoutTools);
+                    chat.set_instructions(&instructions);
+                    return chat.reply(&[], cancel, &mut on_text);
+                }
+                reply
             },
         );
     }
@@ -719,6 +836,7 @@ impl LocalPanel {
             grounding: Grounding::default(),
             partial: String::new(),
             started: Instant::now(),
+            summary: None,
             cancellation: cancellation.clone(),
             updates,
         });
@@ -729,6 +847,28 @@ impl LocalPanel {
         let pending = self.pending.as_mut()?;
         let result = loop {
             match pending.updates.try_recv() {
+                Ok(Update::Summary(summary)) => {
+                    let before = pending.summary.take()?;
+                    pending.started = Instant::now();
+                    let Some((text, chat)) = summary else {
+                        self.status = Some(
+                            "The earlier messages could not be summarized. The oldest were left out.",
+                        );
+                        continue;
+                    };
+                    if let Some(run) = &mut pending.run {
+                        run.chat = chat;
+                    }
+                    return Some(Reply::Summary(before, text));
+                }
+                Ok(Update::WithoutTools) => {
+                    let run = pending.run.take()?;
+                    pending.plain_script_context = run.offer.script_context;
+                    self.status =
+                        Some("This model cannot use tools, so the request went out without them.");
+                    self.learn_tools(ToolSupport::No);
+                    return None;
+                }
                 Ok(Update::Text(text)) => pending.partial.push_str(&text),
                 Ok(Update::Done(result)) => break result,
                 Err(TryRecvError::Empty) => return None,
@@ -742,26 +882,27 @@ impl LocalPanel {
             model.set_patience(Patience::WARM);
         }
         match result {
-            Ok(ModelReply::ToolCall {
-                id,
-                name,
-                arguments,
-            }) => {
+            Ok(ModelReply::Tools { text, calls }) => {
                 self.learn_tools(ToolSupport::Yes);
                 let mut run = pending.run.take()?;
                 run.chat.answered();
-                let call = run.proposal(id, &name, arguments);
-                if call.is_none() {
-                    self.status = Some("The model asked for a tool that is no longer shared.");
+                let question = run.offer.question.clone();
+                let words = (!text.trim().is_empty())
+                    .then(|| message(&pending.grounding, &question, &text, true));
+                run.take(text, calls);
+                match run.next_call() {
+                    Ok(call) => Some(Reply::Tool(words.map(Turn::before_tools), Box::new(call))),
+                    Err(reason) => {
+                        self.status = Some(reason);
+                        words.map(Reply::Message)
+                    }
                 }
-                call.map(|call| Reply::Tool(Box::new(call)))
             }
             Ok(ModelReply::Text(answer)) => match pending.target {
                 Some(target) if pending.run.is_none() => Some(Reply::Act(target, answer)),
-                _ => Some(Reply::Message(Turn::message(
-                    pending.question()?.to_owned(),
-                    pending.grounding.cite(&answer),
-                ))),
+                _ => Some(Reply::Message(
+                    pending.message(pending.question()?, &answer),
+                )),
             },
             Err(AssistantError::Cancelled) => None,
             Err(error) => {
@@ -788,10 +929,20 @@ fn preview(ui: &mut Ui, outgoing: &Outgoing, offer: Option<&Offer>) {
             Outgoing::Edit(_, prompt) => {
                 ui.monospace(prompt);
             }
-            Outgoing::Chat(chat, _) => {
-                let messages = chat.messages();
+            Outgoing::Chat(draft) => {
+                let messages = draft.chat.messages();
                 let text =
                     |message: &Value| message["content"].as_str().unwrap_or_default().to_owned();
+                let list = |ui: &mut Ui, messages: &[Value]| {
+                    for message in messages {
+                        let who = match message["role"].as_str() {
+                            Some("user") => "You",
+                            Some("system") => "Summary",
+                            _ => "Assistant",
+                        };
+                        ui.monospace(format!("{who}: {}", text(message)));
+                    }
+                };
                 if let Some(request) = messages.last() {
                     ui.monospace(text(request));
                 }
@@ -799,19 +950,30 @@ fn preview(ui: &mut Ui, outgoing: &Outgoing, offer: Option<&Offer>) {
                 if let Some(instructions) = messages.first() {
                     ui.monospace(text(instructions));
                 }
-                if messages.len() > 2 {
-                    ui.label(theme::secondary("Earlier messages in this chat"));
-                    for message in &messages[1..messages.len() - 1] {
-                        let who = if message["role"] == "user" {
-                            "You"
-                        } else {
-                            "Assistant"
-                        };
-                        ui.monospace(format!("{who}: {}", text(message)));
+                if let Some(Compact { plan, .. }) = &draft.compaction {
+                    ui.label(theme::secondary(
+                        "This chat is too long to send whole. The model first summarizes these messages",
+                    ));
+                    if let Some((wish, earlier)) = plan.messages().split_last() {
+                        list(ui, earlier);
+                        ui.monospace(text(wish));
                     }
+                    ui.label(theme::secondary(
+                        "The request then goes out with that summary and the messages below. Without a summary, the newest messages that fit go along.",
+                    ));
+                    list(ui, plan.kept());
+                } else if messages.len() > 2 {
+                    ui.label(theme::secondary("Earlier messages in this chat"));
+                    list(ui, &messages[1..messages.len() - 1]);
                 }
                 if let Some(offer) = offer {
                     offer.definitions(ui);
+                }
+                if let Some(instructions) = &draft.without_tools {
+                    ui.label(theme::secondary(
+                        "If the server refuses the tools, the request goes out without them and with these instructions",
+                    ));
+                    ui.monospace(instructions);
                 }
             }
         });

@@ -2,8 +2,11 @@
 // Adapted from Nota ModelAddress and RemoteHost, Copyright (c) 2026 Nota DAW Team and contributors.
 // See AUTHORS.
 
+use std::borrow::Cow;
+use std::fmt::Write;
 use std::net::IpAddr;
 
+use idna::{AsciiDenyList, domain_to_ascii_cow};
 use ureq::http::Uri;
 
 use super::ModelProtocol;
@@ -24,7 +27,7 @@ impl ModelAddress {
     /// Read an address as typed. A bare `host:port` uses HTTP. A trailing slash, a query and the
     /// `/v1` of an OpenAI-compatible address are left out.
     pub fn parse(text: &str, protocol: ModelProtocol) -> Result<Self, AssistantError> {
-        let text = text.trim();
+        let text = &ascii(text.trim())?;
         if text.len() > MAX_ADDRESS_BYTES {
             return Err(AssistantError::InvalidAddress);
         }
@@ -80,6 +83,14 @@ impl ModelAddress {
                 .is_ok_and(|ip| ip.is_loopback())
     }
 
+    pub(super) fn secure(&self) -> bool {
+        self.secure
+    }
+
+    pub(super) fn host(&self) -> &str {
+        &self.host
+    }
+
     /// Plain HTTP to another computer. Others on the network can read the key and the messages.
     pub fn unencrypted_remote(&self) -> bool {
         !self.secure && !self.on_this_computer()
@@ -99,6 +110,39 @@ impl ModelAddress {
     pub(super) fn url(&self, path: &str) -> String {
         format!("{}{}{path}", self.origin(), self.path)
     }
+}
+
+/// Write a name such as `モデル.example` as the `xn--` name that name servers know. The address is
+/// shown and allowed in that form, so a look-alike letter cannot pass for a plain one.
+fn ascii(text: &str) -> Result<Cow<'_, str>, AssistantError> {
+    if text.is_ascii() {
+        return Ok(text.into());
+    }
+    let (scheme, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("http", text),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => (host, Some(port)),
+        _ => (authority, None),
+    };
+    let host = domain_to_ascii_cow(host.as_bytes(), AsciiDenyList::URL)
+        .map_err(|_| AssistantError::InvalidAddress)?;
+    let mut text = format!("{scheme}://{host}");
+    if let Some(port) = port {
+        text.push(':');
+        text.push_str(port);
+    }
+    for byte in path.bytes() {
+        if byte.is_ascii() {
+            text.push(byte.into());
+        } else {
+            let _ = write!(text, "%{byte:02X}");
+        }
+    }
+    Ok(text.into())
 }
 
 impl std::fmt::Display for ModelAddress {
@@ -154,6 +198,36 @@ mod tests {
             );
         }
         assert!(parse(&"a".repeat(600)).is_err());
+    }
+
+    #[test]
+    fn f2032_names_in_any_script_become_the_name_a_server_is_looked_up_by() {
+        // The names follow RFC 3492, as in the IdnHost Nota uses (RemoteHost.cs:20,42).
+        for (typed, base) in [
+            ("モデル.example:1234/v1", "http://xn--edktc2a.example:1234"),
+            (
+                "https://Bücher.example",
+                "https://xn--bcher-kva.example:443",
+            ),
+            (
+                "http://studio.lan/モデル",
+                "http://studio.lan:80/%E3%83%A2%E3%83%87%E3%83%AB",
+            ),
+        ] {
+            assert_eq!(parse(typed).unwrap().to_string(), base, "{typed}");
+        }
+        // The Cyrillic letter is seen for what it is.
+        let lookalike = parse("https://\u{0430}pple.example").unwrap();
+        assert_eq!(lookalike.authority(), "xn--pple-43d.example:443");
+        assert!(parse("１２７.0.0.1:1").unwrap().on_this_computer());
+        for invalid in [
+            "モデル@host",
+            "host:１",
+            "a\u{2100}b.example",
+            "モ デ.example",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
