@@ -65,6 +65,24 @@ struct Address {
     parameter: u32,
 }
 
+impl TrackSource {
+    pub(super) fn rack_cv_output(
+        &self,
+        outer: Option<usize>,
+        chain: usize,
+        slot: usize,
+        parameter: u32,
+    ) -> Option<f32> {
+        let Self::Instrument(source) = self else {
+            return None;
+        };
+        source
+            .instrument
+            .rack(outer)?
+            .chain_cv_output(chain, slot, parameter)
+    }
+}
+
 impl Address {
     fn output(self, effects: &Effects, tracks: &[TrackSource]) -> Option<f32> {
         match self.endpoint {
@@ -74,15 +92,9 @@ impl Address {
                 outer,
                 chain,
                 slot,
-            } => {
-                let TrackSource::Instrument(source) = tracks.get(track)? else {
-                    return None;
-                };
-                source
-                    .instrument
-                    .rack(outer)?
-                    .chain_cv_output(chain, slot, self.parameter)
-            }
+            } => tracks
+                .get(track)?
+                .rack_cv_output(outer, chain, slot, self.parameter),
             _ => None,
         }
     }

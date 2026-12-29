@@ -983,6 +983,24 @@ fn shutter_map() -> Value {
 }
 
 #[test]
+fn unpatched_pattern_out_reports_the_last_sample_even_without_cv_links() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "bpm":120,
+            "tracks":[{"type":0,"devices":[shutter_map()]}]}))
+        .unwrap();
+    let mut engine = Renderer::prepare(&doc, RATE).unwrap();
+    let insert = ndms_engine::EffectId {
+        node: ndms_engine::NodeId::Track(0),
+        slot: Some(0),
+    };
+    assert_eq!(engine.cv_audio_parameter(insert, None, 27), Some(1.0));
+    engine.process(&mut [[0.0; 2]; 64]);
+    let value = engine.cv_audio_parameter(insert, None, 27).unwrap();
+    assert!((value - 0.44769758).abs() < 1e-6);
+    assert_eq!(engine.cv_audio_parameter(insert, None, 28), None);
+}
+
+#[test]
 fn shutter_pattern_out_pans_an_earlier_insert_at_control_boundaries() {
     let frames = [[0.25; 2]; 4096];
     let (_dir, doc) = bundle(
@@ -1103,9 +1121,15 @@ fn shutter_output_reads_audio_and_instrument_rack_children() {
         let mut block = [[0.0; 2]; 64];
         HEAP_OPS.set(Some(0));
         engine.process(&mut block);
+        let insert = ndms_engine::EffectId {
+            node: ndms_engine::NodeId::Track(0),
+            slot: audio.then_some(0),
+        };
+        let output = engine.cv_audio_parameter(insert, Some((0, 0)), 27).unwrap();
         engine.process(&mut block);
         assert_eq!(HEAP_OPS.replace(None), Some(0));
         let value = observer.get().unwrap();
+        assert_eq!(value, output);
         assert!((value - 0.44769758).abs() < 1e-6, "{kind:?}: {value}");
     }
 }
