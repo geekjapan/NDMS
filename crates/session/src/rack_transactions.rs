@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 mod chain;
+mod grain;
 mod mapping;
 pub(crate) mod midi_learn;
 mod sampler;
@@ -192,6 +193,11 @@ pub enum RackEdit {
         root: Option<u8>,
         program: Option<ndms_instruments::SamplerProgram>,
         values: Vec<(usize, f32)>,
+    },
+    #[serde(skip)]
+    LoadGrainSource {
+        chain: usize,
+        source: crate::preset::GrainSource,
     },
     #[serde(skip)]
     LoadMosaicPreset {
@@ -532,6 +538,9 @@ pub(crate) fn apply(
             }
             sampler::apply(rack, *chain, *root, program.as_ref(), values)?
         }
+        RackEdit::LoadGrainSource { chain, source } => {
+            return grain::load(batch, position, rack, outer_chain, *chain, *source);
+        }
         RackEdit::LoadMosaicPreset { chain, preset } => {
             reset_slots = preset.install_in_rack(batch, position, rack, *chain)?;
             true
@@ -553,6 +562,7 @@ pub(crate) fn apply(
         | RackEdit::RemoveMapping { .. }
         | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
     };
+    grain::remap(batch, position, host, edit, chain_remap.as_deref())?;
     if changed {
         if let Some(slots) = reset_slots {
             crate::mosaic_authoring::prune_reset_slots(batch, position, &mut root, slots)?;

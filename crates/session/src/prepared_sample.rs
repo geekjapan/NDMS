@@ -629,6 +629,22 @@ fn import_audio(
     }
 }
 
+pub(crate) fn grain_sample(
+    asset: &PreparedAudio,
+    root: u8,
+    source: Option<crate::preset::GrainSource>,
+) -> Result<Value, SessionError> {
+    let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
+        "prepared sample has non-UTF-8 reference",
+    ))?;
+    let receipt = Receipt::new("Sample 1", asset.info(), None);
+    let mut row = json!({"sample":path, "rootNote":root, (SAMPLE_METADATA):receipt});
+    if let Some(id) = source {
+        row["ndmsGrainSource"] = json!({"id":id, "sampleId":receipt.sample_id});
+    }
+    Ok(row)
+}
+
 fn assign_top(
     candidate: &mut Candidate<'_>,
     track: usize,

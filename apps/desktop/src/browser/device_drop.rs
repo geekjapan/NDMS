@@ -560,7 +560,11 @@ impl Request {
                 builtin_kind: builtin,
             });
         }
-        if let Some((patch, _)) = self.source.patch()? {
+        if let Some((mut patch, _)) = self.source.patch()? {
+            let grain = patch.grain_source.take();
+            if grain.is_some() && !(instrument && builtin == 10) {
+                return Err("This preset needs a Grain instrument.".into());
+            }
             let values = patch
                 .rack_parameters()
                 .ok_or("This preset needs instrument state that rack chains cannot load.")?;
@@ -570,6 +574,9 @@ impl Request {
                 slot,
                 values,
             });
+            if let Some(source) = grain {
+                push(RackEdit::LoadGrainSource { chain, source });
+            }
         }
         Ok(())
     }
@@ -740,6 +747,60 @@ mod tests {
     use ndms_project::ProjectDocument;
 
     use super::*;
+
+    #[test]
+    fn applying_a_grain_preset_to_a_new_drum_pad_is_one_edit() {
+        use ndms_session::preset::{GrainSource, factory_catalog};
+
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 4 }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let before = session.document().manifest().clone();
+        let chain = session.rack_state(device).unwrap().chains.len();
+        let preset = factory_catalog()
+            .iter()
+            .find(|p| p.id == "grain/Glitch Spray")
+            .unwrap();
+        let plan = Request {
+            stamp: session.stamp(),
+            source: Source::Factory(preset),
+            target: Target::Rack {
+                track,
+                rack: RackTarget {
+                    device,
+                    outer_chain: None,
+                    kind: RackKind::Drum,
+                    placement: RackPlacement::NewChain { pad: None },
+                },
+            },
+        }
+        .plan(&session)
+        .unwrap();
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let rack = session.rack_state(device).unwrap();
+        let child = &rack.chains[chain].instrument;
+        assert_eq!(child.kind, 10);
+        let params = ndms_instruments::parameter_values(10, child.payload.bytes()).unwrap();
+        for (value, expected) in params.iter().zip(preset.patch(false).unwrap().values) {
+            if let Some(expected) = expected {
+                assert_eq!(*value, expected);
+            }
+        }
+        let source =
+            &session.document().manifest()["tracks"][0]["instrument"]["rackGrainSamples"][0];
+        assert_eq!(source["chain"], chain);
+        assert_eq!(GrainSource::from_sampler(source), Some(GrainSource::Bits));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(device).unwrap(), rack);
+    }
 
     #[test]
     fn f1799_rack_chain_preset_is_applied_once_without_replacing_the_rack() {
