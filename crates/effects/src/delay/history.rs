@@ -361,6 +361,37 @@ mod tests {
     }
 
     #[test]
+    fn idle_time_advances_empty_columns_without_consuming_a_pending_peak() {
+        // LevelHistory.h at ea4778c2, 48 kHz. A half-column, an 80 ms gap,
+        // then a half-column of sleep before the processor actually runs again.
+        let mut meter = EchoMeter::new(48_000.0);
+        let history = meter.readback();
+        meter.clock.simulated.store(1, Ordering::Relaxed);
+        meter.begin(96, 48_000.0);
+        for _ in 0..96 {
+            meter.push([1.0; 2], [0.5; 2], [0.0; 2], 0.25, 1.0);
+        }
+        meter.end();
+        meter.clock.simulated.store(80_000_001, Ordering::Relaxed);
+        meter.silence(96, 48_000.0);
+        let mut trace = [0.0; 22];
+        for channel in [0, 1] {
+            assert_eq!(history.read(channel, &mut trace), 22);
+            assert_eq!(trace, [-120.0; 22]);
+        }
+        meter.begin(192, 48_000.0);
+        for _ in 0..192 {
+            meter.push([0.25; 2], [0.125; 2], [0.0; 2], 0.125, 1.0);
+        }
+        meter.end();
+        for (channel, peak) in [(0, 0.0), (1, -6.0206)] {
+            assert_eq!(history.read(channel, &mut trace), 22);
+            assert_eq!(trace[..21], [-120.0; 21]);
+            assert!((trace[21] - peak).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn silent_history_keeps_partial_columns_and_resumes_at_the_same_position() {
         let rate = 1000.0;
         let mut samplewise = EchoMeter::new(rate);
