@@ -529,7 +529,9 @@ fn f0317_cables_inside_racks_follow_the_device_they_leave() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut peak = silent;
-    while ui.app.playback.beat < 2. {
+    let lit = |peak: &[u8; 7]| peak.iter().zip(silent).all(|(a, b)| *a > b);
+    // The notes sound from beat 1 to 5. A slow window draws few frames of them.
+    while ui.app.playback.beat < 2. || ui.app.playback.beat < 4. && !lit(&peak) {
         wide_frame(&mut ui);
         assert_eq!(ui.app.playback.error, None);
         for (max, value) in peak.iter_mut().zip(follows(&ui)) {
@@ -540,10 +542,7 @@ fn f0317_cables_inside_racks_follow_the_device_they_leave() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        peak.iter().zip(silent).all(|(a, b)| *a > b),
-        "{silent:?} -> {peak:?}"
-    );
+    assert!(lit(&peak), "{silent:?} -> {peak:?}");
 }
 
 fn track_diagram() -> DesktopWindows {

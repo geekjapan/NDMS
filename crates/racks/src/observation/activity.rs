@@ -11,9 +11,10 @@ use ndms_effects::Frame;
 
 use super::RackReadback;
 
-/// The loudest sample of one audio callback. Another callback's stamp reads as silence.
+/// The loudest sample of an audio callback. A stamp that was not measured reads as silence.
+/// The callback before stays readable, so a reader finds it while the next one still renders.
 #[derive(Default)]
-pub struct BlockPeak(AtomicU64);
+pub struct BlockPeak([AtomicU64; 2]);
 
 impl BlockPeak {
     pub fn observe(&self, block: u32, frames: &[Frame]) {
@@ -22,16 +23,20 @@ impl BlockPeak {
             .iter()
             .fold(previous, |peak, f| peak.max(f[0].abs()).max(f[1].abs()));
         let stamp = (u64::from(block) << 32) | u64::from(peak.to_bits());
-        self.0.store(stamp, Release);
+        self.slot(block).store(stamp, Release);
     }
 
     pub fn read(&self, block: u32) -> f32 {
-        let stamp = self.0.load(Acquire);
+        let stamp = self.slot(block).load(Acquire);
         if block != 0 && (stamp >> 32) as u32 == block {
             f32::from_bits(stamp as u32)
         } else {
             0.0
         }
+    }
+
+    fn slot(&self, block: u32) -> &AtomicU64 {
+        &self.0[block as usize % 2]
     }
 }
 
@@ -167,5 +172,26 @@ impl RackReadback {
         {
             meter.key_notes.fetch_add(1, Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlockPeak;
+
+    #[test]
+    fn the_last_finished_callback_stays_readable_while_the_next_one_measures() {
+        let peak = BlockPeak::default();
+        for block in 1..=4_u32 {
+            let level = block as f32 / 8.;
+            peak.observe(block, &[[level, 0.], [0., -level]]);
+            peak.observe(block, &[[level / 2.; 2]]);
+            assert_eq!(peak.read(block), level);
+            assert_eq!(peak.read(block - 1), (level - 0.125).max(0.));
+            assert_eq!(peak.read(block + 1), 0.);
+        }
+        assert_eq!(peak.read(2), 0.);
+        peak.observe(9, &[[0.; 2]]);
+        assert_eq!((peak.read(8), peak.read(9)), (0., 0.));
     }
 }
