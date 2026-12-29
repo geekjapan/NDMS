@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::settings::Language;
 use crate::studio::{StudioInput, StudioState};
 
+mod cables;
 mod cv;
 mod racks;
 mod scope;

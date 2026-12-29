@@ -703,3 +703,89 @@ fn f0157_rebound_keys_change_automation_once_and_never_steal_viewport_focus() {
         assert!(!mode(&ui));
     }
 }
+
+#[test]
+fn f0317_delete_on_a_clicked_cable_keeps_the_selected_clip() {
+    let mut ui = DesktopWindows::new();
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"bpm":120,"tracks":[
+                {"type":0,"name":"Source","mainOutput":1},
+                {"type":3,"name":"Bus"},
+                {"type":1,"name":"Keys","midiClips":[
+                    {"name":"Riff","startBeat":0.0,"lengthBeats":4.0,"notes":[]}
+                ]}
+            ]
+        }))
+        .unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    ui.app.view = View::Arrangement;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Riff");
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Routing graph");
+    let tracks = |ui: &DesktopWindows| {
+        let session = &ui.app.workspace.as_ref().unwrap().session;
+        session.document().manifest()["tracks"].clone()
+    };
+    let before = tracks(&ui);
+    let check = |ui: &mut DesktopWindows, id: ViewportId, scale: egui::emath::TSTransform| {
+        ui.idle(id);
+        let (from, to) = ui.inspect(id, |out| {
+            (
+                center(out, "Source · Output · Main out"),
+                center(out, "Bus · Input · Audio in"),
+            )
+        });
+        let at = scale * from.lerp(to, 0.5);
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![primary(at, true)],
+            vec![primary(at, false)],
+        ] {
+            ui.frame(raw(id, true, events));
+        }
+        ui.idle(id);
+        ui.inspect(id, |out| {
+            control(out, "Disconnect");
+        });
+        assert_eq!(tracks(ui), before);
+        ui.shortcut(id, Key::Delete, Modifiers::NONE);
+        let mut expected = before.clone();
+        expected[0]["mainOutput"] = serde_json::json!(-1);
+        assert_eq!(tracks(ui), expected, "{id:?}");
+        ui.shortcut(id, Key::Z, Modifiers::COMMAND);
+        assert_eq!(tracks(ui), before, "{id:?}");
+    };
+    check(&mut ui, ROOT, egui::emath::TSTransform::IDENTITY);
+    ui.click(ROOT, "Fit");
+    ui.idle(ROOT);
+    let layers: Vec<_> = ui.ctx.memory(|m| m.layer_ids().collect());
+    let fitted = layers
+        .into_iter()
+        .filter_map(|id| ui.ctx.layer_transform_to_global(id))
+        .find(|t| t.scaling != 1.)
+        .expect("the fitted canvas scales its layer");
+    check(&mut ui, ROOT, fitted);
+    ui.click(ROOT, "Fit");
+    ui.click(ROOT, "Open Modular window");
+    let modular = ui
+        .root
+        .viewport_output
+        .iter()
+        .find_map(|(id, out)| {
+            (out.builder.title.as_deref() == Some("Modular · NDMS")).then_some(*id)
+        })
+        .unwrap();
+    check(&mut ui, modular, egui::emath::TSTransform::IDENTITY);
+}
+
+fn primary(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
