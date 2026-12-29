@@ -78,7 +78,7 @@ fn batch_limit(operation: &str) -> Option<BatchLimit> {
 pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
     let input = read_bounded(input, MAX_REQUEST)?;
     let request: Request = serde_json::from_slice(&input).map_err(io::Error::other)?;
-    let outcome = evaluate(request);
+    let outcome = evaluate(request, Instant::now);
     let mut response = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
     if response.len() > MAX_RESPONSE {
         response = serde_json::to_vec(&Outcome::<Failure>::Err(
@@ -88,7 +88,7 @@ pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
     output.write_all(&response)
 }
 
-fn evaluate(mut request: Request) -> Outcome<Failure> {
+fn evaluate(mut request: Request, clock: fn() -> Instant) -> Outcome<Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if request.project.host_replies.len() > crate::MAX_HOST_REQUESTS
         || !request.arguments.is_object()
@@ -169,18 +169,17 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     }
     let listener = matches!(request.mode, RunMode::Event { .. });
     let budget = Rc::new(ExecutionBudget {
-        started: Instant::now(),
+        clock,
+        running: Cell::new(None),
+        spent: Cell::new(Duration::ZERO),
         timeout: request.mode.execution_limit(),
         max_polls: if listener { 50 } else { 1000 },
         polls: Cell::new(0),
         exceeded: Cell::new(None),
         heap: LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024),
     });
-    let user_tools = user_tools::Catalog::from_request(
-        std::mem::take(&mut request.user_tools),
-        &request.mode,
-        budget.clone(),
-    )?;
+    let user_tools =
+        user_tools::Catalog::from_request(std::mem::take(&mut request.user_tools), &request.mode)?;
     let runtime = budget.runtime().map_err(|error| error.to_string())?;
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     if matches!(request.mode, RunMode::CheckSyntax) {
@@ -188,6 +187,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         return Ok(Output::default());
     }
     let state = Rc::new(RefCell::new(Staging {
+        budget: Some(budget.clone()),
         allow_edits: matches!(request.mode, RunMode::Run),
         local_run: matches!(request.mode, RunMode::Run),
         accepting_declarations: true,
@@ -198,7 +198,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     let max_line = syntax::source_line_limit(&request.source);
     let result = context.with(|ctx| {
         let reader = syntax::error_reader(&ctx).map_err(|error| error.to_string())?;
-        execute(&ctx, request, state.clone()).map_err(|error| {
+        execute(&ctx, request, state.clone(), &budget).map_err(|error| {
             syntax::diagnostic(&ctx, &reader, error, max_line, 512, "JavaScript exception")
         })
     });
@@ -211,7 +211,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if let Some(reason) = budget.exceeded.get() {
         return Err(reason.into());
     }
-    if budget.started.elapsed() >= budget.timeout {
+    if budget.elapsed() >= budget.timeout {
         return Err("time limit reached".into());
     }
     let mut state = state.borrow_mut();
@@ -311,7 +311,10 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
 }
 
 struct ExecutionBudget {
-    started: Instant,
+    clock: fn() -> Instant,
+    /// Since when the script has been running, and its time before that.
+    running: Cell<Option<Instant>>,
+    spent: Cell<Duration>,
     timeout: Duration,
     max_polls: usize,
     polls: Cell<usize>,
@@ -320,10 +323,38 @@ struct ExecutionBudget {
 }
 
 impl ExecutionBudget {
+    fn elapsed(&self) -> Duration {
+        let running = self.running.get();
+        self.spent.get() + running.map_or(Duration::ZERO, |since| (self.clock)() - since)
+    }
+
+    /// Start to charge the script. Nota does so once its interpreter is ready, ScriptHost.cs
+    /// line 150, and again for each event, ScriptClock.cs line 26.
+    fn restart(&self) {
+        self.spent.set(Duration::ZERO);
+        self.running.set(Some((self.clock)()));
+    }
+
+    /// Charge the script only for its own work until the guard is dropped, ScriptClock.cs lines 28
+    /// to 41.
+    fn pause(self: Rc<Self>) -> Paused {
+        self.spent.set(self.elapsed());
+        let running = self.running.take().is_some();
+        Paused {
+            budget: self,
+            running,
+        }
+    }
+
+    fn uncharged<T>(self: &Rc<Self>, work: impl FnOnce() -> T) -> T {
+        let _paused = self.clone().pause();
+        work()
+    }
+
     fn charge_poll(&self) -> bool {
         let polls = self.polls.get() + 1;
         self.polls.set(polls);
-        if self.started.elapsed() >= self.timeout {
+        if self.elapsed() >= self.timeout {
             self.exceeded.set(Some("time limit reached"));
         } else if polls >= self.max_polls {
             self.exceeded.set(Some("interpreter work limit reached"));
@@ -340,8 +371,22 @@ impl ExecutionBudget {
     }
 }
 
+struct Paused {
+    budget: Rc<ExecutionBudget>,
+    running: bool,
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        self.budget
+            .running
+            .set(self.running.then(self.budget.clock));
+    }
+}
+
 #[derive(Default)]
 struct Staging {
+    budget: Option<Rc<ExecutionBudget>>,
     edits: Vec<Edit>,
     edit_argument_bytes: usize,
     version_request: Option<crate::VersionRequest>,
@@ -375,6 +420,12 @@ struct Staging {
 }
 
 impl Staging {
+    /// Leave a catalogue operation out of the time limit, CatalogBridge.cs line 115. Its arguments
+    /// can run a getter of the script, so call this once they are encoded.
+    fn operation(&self) -> Option<Paused> {
+        self.budget.clone().map(ExecutionBudget::pause)
+    }
+
     fn reject<'js>(&mut self, ctx: &Ctx<'js>, reason: &'static str) -> Error {
         self.rejected = Some(reason);
         Exception::throw_type(ctx, reason)
@@ -1436,6 +1487,7 @@ fn install_bridge<'js>(
                     "expected plain edit arguments"
                 });
             })?;
+            let _paused = state.borrow().operation();
             // Argument getters can stage edits before this bridge call finishes serialization.
             let mut state = state.borrow_mut();
             if host_request {
@@ -1994,6 +2046,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, args: Value<'js>| {
             let encoded = encoded_json(&ctx, args)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2010,6 +2063,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>, mappings: bool| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2028,6 +2082,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2046,6 +2101,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2061,6 +2117,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2074,11 +2131,15 @@ fn install_bridge<'js>(
     })?;
     let get_tracks = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.tracks)?)
+        move |ctx: Ctx<'js>| {
+            let _paused = state.borrow().operation();
+            ctx.json_parse(serialize(&state.borrow().project.tracks)?)
+        }
     })?;
     let get_overview_tracks = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>| {
+            let _paused = state.borrow().operation();
             let state = state.borrow();
             let tracks = state
                 .project
@@ -2093,6 +2154,7 @@ fn install_bridge<'js>(
     let get_transport = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, overview: bool| {
+            let _paused = state.borrow().operation();
             let state = state.borrow();
             let transport = &state.project.transport;
             let value = if overview {
@@ -2113,6 +2175,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2127,6 +2190,7 @@ fn install_bridge<'js>(
     let get_sections = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>| {
+            let _paused = state.borrow().operation();
             let sections = state
                 .borrow()
                 .arrangement
@@ -2138,12 +2202,16 @@ fn install_bridge<'js>(
     })?;
     let get_project_key = Function::new(ctx.clone(), {
         let state = state.clone();
-        move |ctx: Ctx<'js>| ctx.json_parse(serialize(&state.borrow().project.key)?)
+        move |ctx: Ctx<'js>| {
+            let _paused = state.borrow().operation();
+            ctx.json_parse(serialize(&state.borrow().project.key)?)
+        }
     })?;
     let get_track_flag = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>, group: bool| -> rquickjs::Result<bool> {
             let id = track_argument(&ctx, value)?;
+            let _paused = state.borrow().operation();
             let state = state.borrow();
             let track = state
                 .project
@@ -2162,6 +2230,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
             let id = track_argument(&ctx, value)?;
+            let _paused = state.borrow().operation();
             let view = track_inputs::query(&state.borrow().project, id, &operation)
                 .map_err(|reason| Exception::throw_range(&ctx, reason))?;
             ctx.json_parse(serialize(&view)?)
@@ -2171,6 +2240,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2197,6 +2267,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2219,6 +2290,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2302,6 +2374,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>, midi: bool| {
             let track_id = track_argument(&ctx, value)?;
+            let _paused = state.borrow().operation();
             let devices = state
                 .borrow()
                 .project
@@ -2314,6 +2387,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>, controllers: bool| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             let (invalid, too_large) = if controllers {
                 (
                     "invalid get_clip_controllers arguments",
@@ -2357,6 +2431,7 @@ fn install_bridge<'js>(
     let get_session = Function::new(ctx.clone(), {
         let state = state.clone();
         move |ctx: Ctx<'js>| {
+            let _paused = state.borrow().operation();
             let state = state.borrow();
             let view = state
                 .arrangement
@@ -2369,6 +2444,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2390,6 +2466,7 @@ fn install_bridge<'js>(
         move |ctx: Ctx<'js>, value: Value<'js>, points: bool| {
             let (id, index) = if points {
                 let encoded = encoded_json(&ctx, value)?;
+                let _paused = state.borrow().operation();
                 if encoded.len() > MAX_OPERATION_BYTES {
                     return Err(Exception::throw_range(
                         &ctx,
@@ -2403,6 +2480,7 @@ fn install_bridge<'js>(
             } else {
                 (track_argument(&ctx, value)?, None)
             };
+            let _paused = state.borrow().operation();
             let state = state.borrow();
             let value = state
                 .project
@@ -2416,6 +2494,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2437,6 +2516,7 @@ fn install_bridge<'js>(
         .is_some_and(|s| s.shares_instrument());
     let tool_state = state.clone();
     let definition = Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
+        let _paused = tool_state.borrow().operation();
         if let Some(tool) = catalog.get(&name) {
             tool_state.borrow_mut().user_tools.record_use(tool);
             return ctx.json_parse(serialize(&serde_json::json!({
@@ -2514,6 +2594,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if let Some(catalog) = &sample_catalog
                 && (project_samples::description(&name).is_some()
                     || (samples_shared && name == project_samples::SIMILAR.0))
@@ -2650,6 +2731,7 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let _paused = state.borrow().operation();
             if encoded.len() > MAX_OPERATION_BYTES {
                 return Err(Exception::throw_range(
                     &ctx,
@@ -2978,6 +3060,7 @@ fn execute<'js>(
     ctx: &Ctx<'js>,
     request: Request,
     state: Rc<RefCell<Staging>>,
+    budget: &Rc<ExecutionBudget>,
 ) -> rquickjs::Result<serde_json::Value> {
     {
         let mut state = state.borrow_mut();
@@ -2989,6 +3072,7 @@ fn execute<'js>(
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
     }
     let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect), None)?;
+    budget.restart();
     let mut options = EvalOptions::default();
     options.filename = Some(syntax::SOURCE_FILE.into());
     let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
@@ -3072,6 +3156,9 @@ fn execute<'js>(
         arguments.extend(given.clone());
         serialize(&arguments)?
     };
+    if handlers.is_some() {
+        budget.restart();
+    }
     let value: Value = finish.call((ctx.json_parse(arguments)?, handlers))?;
     result_json(ctx, value)
 }
@@ -3238,4 +3325,92 @@ fn registered_argument_names_match_their_published_contracts() {
         );
     }
     assert!(blocks.is_empty(), "unregistered blocks: {blocks:?}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local!(static NOW: Cell<Option<Instant>> = const { Cell::new(None) });
+
+    fn now() -> Instant {
+        NOW.get().unwrap()
+    }
+
+    /// The worker builds an interpreter for each run, and one more for each user tool.
+    #[test]
+    fn a_script_is_charged_only_for_its_own_work() {
+        let wait = |ms| NOW.set(Some(now() + Duration::from_millis(ms)));
+        NOW.set(Some(Instant::now()));
+        let budget = Rc::new(ExecutionBudget {
+            clock: now,
+            running: Cell::new(None),
+            spent: Cell::new(Duration::ZERO),
+            timeout: Duration::from_millis(50),
+            max_polls: 50,
+            polls: Cell::new(0),
+            exceeded: Cell::new(None),
+            heap: LimitedHeap::new(1024),
+        });
+        wait(60);
+        assert!(!budget.charge_poll());
+        budget.restart();
+        wait(30);
+        budget.uncharged(|| budget.uncharged(|| wait(60)));
+        assert_eq!(budget.elapsed(), Duration::from_millis(30));
+        assert!(!budget.charge_poll());
+        wait(20);
+        assert!(budget.charge_poll());
+        assert_eq!(budget.exceeded.get(), Some("time limit reached"));
+    }
+
+    /// Processor time of this thread, so that a busy machine does not use up the limit.
+    #[cfg(unix)]
+    fn processor_time() -> Instant {
+        use rustix::time::{ClockId, clock_gettime};
+        thread_local!(static BASE: Instant = Instant::now());
+        let spent = clock_gettime(ClockId::ThreadCPUTime);
+        BASE.with(|base| *base)
+            + Duration::new(spent.tv_sec as u64, spent.tv_nsec.try_into().unwrap())
+    }
+
+    /// Nota does not charge a script for the operations it calls, CatalogBridge.cs line 115.
+    #[cfg(unix)]
+    #[test]
+    fn a_listener_is_not_charged_for_the_catalogue_operations_it_calls() {
+        let run = |source: &str| {
+            evaluate(
+                Request {
+                    mode: RunMode::Event {
+                        event: "beat".into(),
+                        target: None,
+                    },
+                    source: source.into(),
+                    arguments: serde_json::json!({"beat":1}),
+                    project: ProjectView::default(),
+                    new_track_ids: None,
+                    user_tools: Vec::new(),
+                    arrangement: Arrangement::default(),
+                },
+                processor_time,
+            )
+        };
+        let from = processor_time();
+        let read = "on('beat', () => { for (let i = 0; i < 12; i++) nota.list(); log('read'); });";
+        let ran = run(read).map(|output| output.log);
+        assert_eq!(ran.ok(), Some(vec!["read".to_owned()]));
+        let total = processor_time() - from;
+        assert!(total > Duration::from_millis(50), "{total:?}");
+        // The arguments are the script's own work.
+        for slow in [
+            "for (;;);",
+            "nota.get_send({get trackId() { for (;;); }, bus:0});",
+        ] {
+            let ran = run(&format!("on('beat', () => {{ {slow} }});"));
+            assert!(
+                matches!(&ran, Err(Failure::Rejected(reason)) if reason.ends_with("limit reached")),
+                "{slow}"
+            );
+        }
+    }
 }

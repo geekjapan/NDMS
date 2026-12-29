@@ -1163,19 +1163,20 @@ fn takes_rename(ui: &Ui, row: egui::Id) -> bool {
     })
 }
 
+/// `start` opens the field for typing, with the whole name selected.
 fn edit_name(
     ui: &mut Ui,
     label: &str,
     original: &str,
     stamp: Stamp,
-    rename: bool,
+    start: bool,
 ) -> Option<String> {
     ui.push_id(label, |ui| {
         let key = ui.id().with("name-draft");
         let base = (stamp.generation, stamp.revision);
         let mut value = ui
             .data(|data| data.get_temp::<((u64, u64), String)>(key))
-            .filter(|(saved, _)| *saved == base)
+            .filter(|(saved, _)| *saved == base && !start)
             .map_or_else(|| original.to_owned(), |(_, value)| value);
         let mut commit = false;
         ui.horizontal_wrapped(|ui| {
@@ -1187,9 +1188,12 @@ fn edit_name(
                         .char_limit(1024),
                 )
                 .labelled_by(heading.id);
-            if rename {
+            if start {
                 entry.request_focus();
                 mixer::select_all(ui, entry.id, &value);
+            }
+            if entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                value = original.to_owned();
             }
             commit = (entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                 || ui
@@ -1200,9 +1204,13 @@ fn edit_name(
             ui.data_mut(|data| data.remove::<((u64, u64), String)>(key));
             return Some(value);
         }
-        if value != original {
-            ui.data_mut(|data| data.insert_temp(key, (base, value)));
-        }
+        ui.data_mut(|data| {
+            if value == original {
+                data.remove::<((u64, u64), String)>(key);
+            } else {
+                data.insert_temp(key, (base, value));
+            }
+        });
         None
     })
     .inner

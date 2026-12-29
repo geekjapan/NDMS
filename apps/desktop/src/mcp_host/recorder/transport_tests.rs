@@ -2,7 +2,11 @@
 
 use crate::mcp_host::appearance::http_tests::{assert_declined, call, result};
 use crate::midi_monitor::{hardware_for_test, poll_hardware_for_test};
-use crate::{Action, Desktop, Workspace, record::RecordingAction};
+use crate::record::{
+    RecordingAction,
+    stepped::{self, SteppedClock},
+};
+use crate::{Action, Desktop, Workspace};
 use eframe::egui::{self, Context};
 use ndms_io::InputWriter;
 use ndms_mcp::HostRequestError;
@@ -457,8 +461,9 @@ fn f2195_stop_reports_a_take_that_could_not_be_added() {
     assert!(!ndms_recording::recover(&take).unwrap().takes().is_empty());
 }
 
-/// Advance the software output, its input and the recorder by one desktop frame.
-fn frame(app: &mut Desktop, ctx: &Context) {
+/// Play one block, then advance the input and the recorder by one desktop frame.
+fn frame(app: &mut Desktop, ctx: &Context, clock: &mut SteppedClock) {
+    clock.step();
     let ws = app.workspace.as_mut().unwrap();
     let end = ws.end_beat();
     app.playback.tick(
@@ -473,20 +478,27 @@ fn frame(app: &mut Desktop, ctx: &Context) {
         |_| {},
     );
     app.recording
-        .record_gamepad_notes(ndms_io::midi_host_time(), vec![], false);
+        .record_gamepad_notes(stepped::host_time(), vec![], false);
     app.recording_tick(ctx);
 }
 
-fn frames_until(app: &mut Desktop, ctx: &Context, ready: impl Fn(&mut Desktop) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !ready(app) {
-        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
-        frame(app, ctx);
+fn frames_until(
+    app: &mut Desktop,
+    ctx: &Context,
+    clock: &mut SteppedClock,
+    ready: impl Fn(&mut Desktop) -> bool,
+) {
+    for _ in 0..2_500 {
+        if ready(app) {
+            return;
+        }
+        frame(app, ctx, clock);
         std::thread::sleep(Duration::from_millis(2));
     }
+    panic!("still waiting: {:?}", app.playback.error);
 }
 
-fn play_note(app: &mut Desktop, ctx: &Context, pitch: u8) {
+fn play_note(app: &mut Desktop, ctx: &Context, clock: &mut SteppedClock, pitch: u8) {
     use ndms_midi::MidiEventKind;
     for kind in [
         MidiEventKind::NoteOn {
@@ -500,11 +512,10 @@ fn play_note(app: &mut Desktop, ctx: &Context, pitch: u8) {
             note_id: 17,
         },
     ] {
-        let now = ndms_io::midi_host_time();
+        let now = stepped::host_time();
         app.recording
             .record_gamepad_notes(now, vec![(now, kind)], false);
-        std::thread::sleep(Duration::from_millis(8));
-        frame(app, ctx);
+        frame(app, ctx, clock);
     }
 }
 
@@ -519,21 +530,21 @@ fn midi_project() -> ProjectDocument {
 }
 
 /// Record one note into a slot on each of three tracks.
-fn roll_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3]) {
-    let (mut app, tracks) = roll_silent_slots(ctx, root);
-    play_note(&mut app, ctx, 61);
-    (app, tracks)
+fn roll_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3], SteppedClock) {
+    let (mut app, tracks, mut clock) = roll_silent_slots(ctx, root);
+    play_note(&mut app, ctx, &mut clock, 61);
+    (app, tracks, clock)
 }
 
-/// Record a slot on each of three tracks against the software output.
-fn roll_silent_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3]) {
+/// Record a slot on each of three tracks against a transport that moves with the frames.
+fn roll_silent_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3], SteppedClock) {
     let mut app = start(ctx, root, midi_project());
     app.mcp.host.allow_recorder = true;
     let session = &app.workspace.as_ref().unwrap().session;
     let tracks = [0, 1, 2].map(|index| session.track_id(index).unwrap());
-    app.playback.connect_recording_test_clock(session);
+    let mut clock = SteppedClock::connect(&mut app);
     app.playback.play_recording_test_clock();
-    frames_until(&mut app, ctx, |app| {
+    frames_until(&mut app, ctx, &mut clock, |app| {
         app.playback
             .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
             .is_some()
@@ -542,12 +553,12 @@ fn roll_silent_slots(ctx: &Context, root: &Path) -> (Desktop, [TrackId; 3]) {
         app.recording_action(RecordingAction::RecordSlot { track, scene }, ctx);
     }
     assert_eq!(app.recording.active_take_journals().count(), 3);
-    frames_until(&mut app, ctx, |app| {
+    frames_until(&mut app, ctx, &mut clock, |app| {
         app.recording
             .slot_indicators()
             .all(|(_, _, pending)| !pending)
     });
-    (app, tracks)
+    (app, tracks, clock)
 }
 
 /// The pitch recorded into each track's only slot, or `None` for a track without one.
@@ -579,17 +590,17 @@ fn f2195_stop_halts_playback_and_lands_every_session_slot_like_the_button() {
     let ctx = Context::default();
     for surface in ["screen", "mcp"] {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut app, _) = roll_slots(&ctx, tmp.path());
+        let (mut app, _, mut clock) = roll_slots(&ctx, tmp.path());
         if surface == "screen" {
             app.dispatch(Action::Stop, &ctx);
-            settle(&mut app, |app| frame(app, &ctx));
+            settle(&mut app, |app| frame(app, &ctx, &mut clock));
         } else {
             let reply = reviewed_with(
                 &mut app,
                 &ctx,
                 "stop",
                 |app| choose(app, &ctx, "Approve stop"),
-                |app| frame(app, &ctx),
+                |app| frame(app, &ctx, &mut clock),
             );
             assert!(result(&reply).is_null());
             assert_eq!(*reply_stamp(&reply), stamp(&app));
@@ -611,7 +622,7 @@ fn f2195_recording_stops_answer_once_every_take_they_end_is_in_the_project() {
     let ctx = Context::default();
     for tool in ["stop_session_record", "stop_session_record_slot"] {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut app, tracks) = roll_slots(&ctx, tmp.path());
+        let (mut app, tracks, mut clock) = roll_slots(&ctx, tmp.path());
         let one = tool == "stop_session_record_slot";
         let args = if one {
             json!({"trackId":tracks[1]})
@@ -623,7 +634,7 @@ fn f2195_recording_stops_answer_once_every_take_they_end_is_in_the_project() {
             &ctx,
             (tool, args),
             |app| choose(app, &ctx, "Approve stop"),
-            |app| frame(app, &ctx),
+            |app| frame(app, &ctx, &mut clock),
         );
         assert!(result(&reply).is_null());
         assert_eq!(*reply_stamp(&reply), stamp(&app), "{tool}");
@@ -636,7 +647,7 @@ fn f2195_recording_stops_answer_once_every_take_they_end_is_in_the_project() {
         };
         assert_eq!(slot_pitches(&app), expected, "{tool}");
         app.dispatch(Action::Stop, &ctx);
-        settle(&mut app, |app| frame(app, &ctx));
+        settle(&mut app, |app| frame(app, &ctx, &mut clock));
         assert_eq!(slot_pitches(&app), [Some(61); 3], "{tool}");
     }
 }
@@ -722,31 +733,28 @@ fn f2195_closing_the_server_drops_a_review_but_never_a_take() {
     }
 }
 
-/// Connect the software output and record MIDI from the stopped transport.
-fn roll_midi(ctx: &Context, root: &Path) -> Desktop {
+/// Record MIDI from the stopped transport.
+fn roll_midi(ctx: &Context, root: &Path) -> (Desktop, SteppedClock) {
     let mut app = start(ctx, root, midi_project());
     app.mcp.host.allow_recorder = true;
     let workspace = app.workspace.as_mut().unwrap();
     workspace.assets.validation = Some(Ok(48_000 * 60));
-    app.playback
-        .prepare_test_output(ctx, &workspace.session, None)
-        .unwrap();
-    frames_until(&mut app, ctx, |app| !app.playback.preparing);
+    let mut clock = SteppedClock::connect(&mut app);
     app.dispatch(Action::Recording(RecordingAction::Start), ctx);
-    frames_until(&mut app, ctx, |app| {
+    frames_until(&mut app, ctx, &mut clock, |app| {
         app.recording.can_retry_take() && app.playback.beat > 0.1
     });
-    app
+    (app, clock)
 }
 
-fn stop_loses_nothing(app: &mut Desktop, ctx: &Context) {
+fn stop_loses_nothing(app: &mut Desktop, ctx: &Context, tick: impl FnMut(&mut Desktop)) {
     let before = stamp(app);
     let reply = reviewed_with(
         app,
         ctx,
         "stop",
         |app| choose(app, ctx, "Approve stop"),
-        |app| frame(app, ctx),
+        tick,
     );
     assert!(result(&reply).is_null());
     assert_eq!(*reply_stamp(&reply), before);
@@ -761,39 +769,41 @@ fn f2195_stopping_an_audio_take_without_input_is_no_loss() {
     let mut app = start(&ctx, tmp.path(), hardware_project());
     app.mcp.host.allow_recorder = true;
     let _input = roll_input(&mut app, &ctx);
-    stop_loses_nothing(&mut app, &ctx);
+    stop_loses_nothing(&mut app, &ctx, |app| app.recording_tick(&ctx));
 }
 
 #[test]
 fn f2195_stopping_slots_without_notes_is_no_loss() {
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
-    let (mut app, _) = roll_silent_slots(&ctx, tmp.path());
-    stop_loses_nothing(&mut app, &ctx);
+    let (mut app, _, mut clock) = roll_silent_slots(&ctx, tmp.path());
+    stop_loses_nothing(&mut app, &ctx, |app| frame(app, &ctx, &mut clock));
 }
 
 #[test]
 fn f2195_stopping_a_midi_take_without_notes_is_no_loss() {
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = roll_midi(&ctx, tmp.path());
-    stop_loses_nothing(&mut app, &ctx);
+    let (mut app, mut clock) = roll_midi(&ctx, tmp.path());
+    stop_loses_nothing(&mut app, &ctx, |app| frame(app, &ctx, &mut clock));
 }
 
 #[test]
 fn f2195_stop_reports_a_lost_midi_take_after_its_count_in() {
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = roll_midi(&ctx, tmp.path());
-    play_note(&mut app, &ctx, 64);
+    let (mut app, mut clock) = roll_midi(&ctx, tmp.path());
+    play_note(&mut app, &ctx, &mut clock, 64);
     let before = stamp(&app);
-    std::fs::remove_dir_all(journal(&app).unwrap()).unwrap();
     let reply = reviewed_with(
         &mut app,
         &ctx,
         "stop",
-        |app| choose(app, &ctx, "Approve stop"),
-        |app| frame(app, &ctx),
+        |app| {
+            std::fs::remove_dir_all(journal(app).unwrap()).unwrap();
+            choose(app, &ctx, "Approve stop");
+        },
+        |app| frame(app, &ctx, &mut clock),
     );
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(text(&reply), HostRequestError::TakeNotAdded.message());
@@ -804,7 +814,7 @@ fn f2195_stop_reports_a_lost_midi_take_after_its_count_in() {
 fn f2228_a_session_stop_gives_the_owner_time_to_read_the_review() {
     let ctx = Context::default();
     let tmp = tempfile::tempdir().unwrap();
-    let (mut app, _) = roll_slots(&ctx, tmp.path());
+    let (mut app, _, mut clock) = roll_slots(&ctx, tmp.path());
     app.mcp.host.launch = true;
     let mut shown = None;
     let reply = call(&mut app, &ctx, "stop_all_session", json!({}), |app| {
@@ -814,11 +824,11 @@ fn f2228_a_session_stop_gives_the_owner_time_to_read_the_review() {
         {
             choose(app, &ctx, "Approve stop");
         }
-        frame(app, &ctx);
+        frame(app, &ctx, &mut clock);
     });
     assert!(shown.is_some());
     assert!(result(&reply).is_null());
-    settle(&mut app, |app| frame(app, &ctx));
+    settle(&mut app, |app| frame(app, &ctx, &mut clock));
     assert_eq!(slot_pitches(&app), [Some(61); 3]);
 }
 
@@ -828,15 +838,22 @@ fn f2195_stop_reports_a_slot_that_was_lost_beside_one_that_landed() {
     for tool in ["stop", "stop_session_record"] {
         for lost in 0..3 {
             let tmp = tempfile::tempdir().unwrap();
-            let (mut app, _) = roll_slots(&ctx, tmp.path());
-            let journal = app.recording.active_take_journals().nth(lost).unwrap();
-            std::fs::remove_dir_all(journal).unwrap();
+            let (mut app, _, mut clock) = roll_slots(&ctx, tmp.path());
+            // A take that notices the loss before the stop has already ended, and the stop
+            // answers for the others alone. Lose the journal while the approval is given.
             let reply = reviewed_with(
                 &mut app,
                 &ctx,
                 tool,
-                |app| choose(app, &ctx, "Approve stop"),
-                |app| frame(app, &ctx),
+                |app| {
+                    let journal = app.recording.active_take_journals().nth(lost).unwrap();
+                    // The take can still add a file while the others go.
+                    while let Err(error) = std::fs::remove_dir_all(journal) {
+                        assert_eq!(error.kind(), std::io::ErrorKind::DirectoryNotEmpty);
+                    }
+                    choose(app, &ctx, "Approve stop");
+                },
+                |app| frame(app, &ctx, &mut clock),
             );
             assert_eq!(reply["result"]["isError"], true, "{tool} {lost}: {reply}");
             assert_eq!(text(&reply), HostRequestError::TakeNotAdded.message());
@@ -902,14 +919,11 @@ fn f2195_client_starts_playback_and_ends_the_take_recorded_over_it() {
     app.mcp.host.allow_recorder = true;
     let workspace = app.workspace.as_mut().unwrap();
     workspace.assets.validation = Some(Ok(48_000 * 60));
-    app.playback
-        .prepare_test_output(&ctx, &workspace.session, None)
-        .unwrap();
-    frames_until(&mut app, &ctx, |app| !app.playback.preparing);
-    let transport = |app: &mut Desktop, name, args| {
+    let mut clock = SteppedClock::connect(&mut app);
+    let mut transport = |app: &mut Desktop, name, args| {
         result(&call(app, &ctx, name, args, |app| {
             assert!(!under_review(app));
-            frame(app, &ctx);
+            frame(app, &ctx, &mut clock);
         }))
     };
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
@@ -921,24 +935,26 @@ fn f2195_client_starts_playback_and_ends_the_take_recorded_over_it() {
     assert_eq!(state["playing"], true);
     assert!(state["positionBeats"].as_f64().unwrap() >= 4.0);
     transport(&mut app, "seek", json!({"beat":16}));
-    frames_until(&mut app, &ctx, |app| app.playback.beat >= 16.0);
+    frames_until(&mut app, &ctx, &mut clock, |app| app.playback.beat >= 16.0);
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
 
     app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
-    frames_until(&mut app, &ctx, |app| {
+    frames_until(&mut app, &ctx, &mut clock, |app| {
         journal(app).is_some() && app.recording.can_retry_take()
     });
     let from = app.playback.beat;
-    frames_until(&mut app, &ctx, |app| app.playback.beat > from + 0.25);
-    play_note(&mut app, &ctx, 64);
+    frames_until(&mut app, &ctx, &mut clock, |app| {
+        app.playback.beat > from + 0.25
+    });
+    play_note(&mut app, &ctx, &mut clock, 64);
     let reply = reviewed_with(
         &mut app,
         &ctx,
         "stop",
         |app| choose(app, &ctx, "Approve stop"),
-        |app| frame(app, &ctx),
+        |app| frame(app, &ctx, &mut clock),
     );
     assert!(result(&reply).is_null());
     assert!(!app.playback.playing);

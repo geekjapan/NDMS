@@ -161,7 +161,7 @@ fn stopping_does_not_roll_back_approved_steps_or_join_the_next_request() {
             let (stream, _) = read_model_request(&listener);
             if event == "cancel" {
                 f.click("Cancel request");
-                suggest(stream, "late", "set_tempo", json!({"bpm":180}));
+                suggest_late(stream, 180);
                 f.wait_for_model_idle();
             } else {
                 f.preview_tempo(stream, 180);

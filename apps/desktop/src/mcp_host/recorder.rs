@@ -14,10 +14,11 @@ pub(super) fn allows_playback(
     session: &ProjectSession,
     action: SessionAction,
 ) -> bool {
-    if !recording.busy() || recording.session_capture() {
+    // Nota launches at any time, SessionTools.cs lines 307 to 321.
+    if !recording.busy() || recording.session_capture() || recording.only_writing_slot_takes() {
         return true;
     }
-    // Keep authorization, count-in, take finalization and non-Session recordings isolated.
+    // Keep authorization, count-in and non-Session recordings isolated.
     let mut takes = recording.slot_indicators().peekable();
     if takes.peek().is_none() || takes.any(|(_, _, pending)| pending) {
         return false;
@@ -103,7 +104,13 @@ impl Desktop {
         match recording_stop(action) {
             Some(RecorderAction::StopSlot { track }) => self.stop_slot_capture(Some(track)),
             Some(RecorderAction::Stop) => self.stop_slot_capture(None),
-            _ => (),
+            _ => match action {
+                SessionAction::LaunchSlot { track, .. } => {
+                    self.recording.supersede_landings(Some(track));
+                }
+                SessionAction::LaunchScene { .. } => self.recording.supersede_landings(None),
+                _ => (),
+            },
         }
     }
 
@@ -281,9 +288,14 @@ mod tests {
     ))]
     #[test]
     fn f0152_retry_take_reviews_the_whole_group_and_spares_already_landed_slots() {
-        use crate::{Desktop, record::RecordingAction};
+        use crate::{
+            Desktop,
+            record::{
+                RecordingAction,
+                stepped::{SteppedClock, host_time},
+            },
+        };
         use ndms_midi::MidiEventKind;
-        use std::time::{Duration, Instant};
 
         let fixture = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -296,7 +308,7 @@ mod tests {
         app.recording.use_test_recording_input(fixture.path());
         let session = &app.workspace.as_ref().unwrap().session;
         let tracks = [0, 1, 2].map(|index| session.track_id(index).unwrap());
-        app.playback.connect_recording_test_clock(session);
+        let mut clock = SteppedClock::connect(&mut app);
         app.playback.play_recording_test_clock();
         let tick = |app: &mut Desktop| {
             let ws = app.workspace.as_mut().unwrap();
@@ -313,23 +325,24 @@ mod tests {
                 |_| {},
             );
             app.recording
-                .record_gamepad_notes(ndms_io::midi_host_time(), vec![], false);
+                .record_gamepad_notes(host_time(), vec![], false);
             app.recording_tick(&ctx);
         };
-        let wait = |app: &mut Desktop, ready: fn(&mut Desktop) -> bool| {
-            let until = Instant::now() + Duration::from_secs(5);
-            while !ready(app) {
-                assert!(Instant::now() < until);
+        let wait = |clock: &mut SteppedClock,
+                    app: &mut Desktop,
+                    expected: &str,
+                    ready: fn(&mut Desktop) -> bool| {
+            clock.run_until(app, expected, |app| {
                 tick(app);
-                std::thread::sleep(Duration::from_millis(2));
-            }
+                ready(app)
+            });
         };
         let rolling = |app: &mut Desktop| {
             app.playback
                 .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
                 .is_some()
         };
-        wait(&mut app, rolling);
+        wait(&mut clock, &mut app, "playback", rolling);
         let add = |app: &mut Desktop, index: usize| {
             app.recording_action(
                 RecordingAction::RecordSlot {
@@ -365,8 +378,16 @@ mod tests {
         });
         assert_eq!(stale["result"]["isError"], true);
         assert!(journals(&app).starts_with(&first));
-        let play = |app: &mut Desktop, pitch| {
-            let now = ndms_io::midi_host_time();
+        let play = |clock: &mut SteppedClock, app: &mut Desktop, pitch| {
+            wait(clock, app, "the start of every take", |app| {
+                app.recording
+                    .slot_indicators()
+                    .all(|(_, _, pending)| !pending)
+            });
+            // The takes can have started within the block that has just been rendered.
+            clock.step();
+            tick(app);
+            let now = host_time();
             app.recording.record_gamepad_notes(
                 now,
                 vec![(
@@ -379,10 +400,10 @@ mod tests {
                 )],
                 false,
             );
-            std::thread::sleep(Duration::from_millis(4));
+            clock.step();
             tick(app);
         };
-        let retry = |app: &mut Desktop, count| {
+        let retry = |clock: &mut SteppedClock, app: &mut Desktop, count| {
             let old = journals(app);
             assert_eq!(old.len(), count);
             let reply = http_tests::call(app, &ctx, "retry_take", json!({}), |app| {
@@ -390,20 +411,26 @@ mod tests {
                     assert!(pending.take == Some(TakeGuard::Retry(old.clone())));
                     app.approve_mcp_recording(&ctx, pending.request);
                 }
+                clock.step();
                 tick(app);
             });
             assert_eq!(http_tests::result(&reply), json!({"result":"session"}));
             assert_eq!(journals(app).len(), count);
             assert!(journals(app).iter().all(|path| !old.contains(path)));
         };
-        play(&mut app, 48);
-        retry(&mut app, 3);
-        play(&mut app, 57);
+        play(&mut clock, &mut app, 48);
+        retry(&mut clock, &mut app, 3);
+        play(&mut clock, &mut app, 57);
         app.recording_action(RecordingAction::StopSlot(tracks[0]), &ctx);
-        wait(&mut app, |app| {
-            app.recording.can_retry_take() && app.workspace.as_ref().unwrap().session.can_undo()
-        });
-        wait(&mut app, rolling);
+        wait(
+            &mut clock,
+            &mut app,
+            "the landing of the stopped take",
+            |app| {
+                app.recording.can_retry_take() && app.workspace.as_ref().unwrap().session.can_undo()
+            },
+        );
+        wait(&mut clock, &mut app, "playback", rolling);
         let kept = app
             .workspace
             .as_ref()
@@ -416,10 +443,12 @@ mod tests {
             kept["tracks"][0]["sessionSlots"][0]["notes"][0]["pitch"],
             57
         );
-        retry(&mut app, 2);
-        play(&mut app, 65);
+        retry(&mut clock, &mut app, 2);
+        play(&mut clock, &mut app, 65);
         app.recording_action(RecordingAction::Stop, &ctx);
-        wait(&mut app, |app| !app.recording.capturing());
+        wait(&mut clock, &mut app, "the end of recording", |app| {
+            !app.recording.capturing()
+        });
         let session = &mut app.workspace.as_mut().unwrap().session;
         let recorded = session.document().manifest().clone();
         for (index, pitch) in [57, 65, 65].into_iter().enumerate() {

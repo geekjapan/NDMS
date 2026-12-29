@@ -29,7 +29,6 @@ open	Add block
 open	Add controller lane
 open	Add samples and include files…
 open	Add unmapped rows
-open	Added
 open	After approval, new Mosaic presets are written outside project undo. Existing presets are kept.
 open	All MIDI channels
 open	All messages and tools to send
@@ -772,6 +771,7 @@ open	The script runs again on its original snapshot with each confirmed result. 
 open	The script used earlier results. Cancelling stops here and keeps completed operations.
 open	The selected address changed or is unavailable. Check it and confirm again.
 open	The server may still be loading the model. This can take a few minutes.
+open	The version history or a copy beside this project keeps its previous files.
 open	The voice will play through the active audio output.
 open	Theme preview
 open	This MIDI address is already assigned to another function.
@@ -807,7 +807,6 @@ open	Turn off Remote
 open	Turn on monitoring for an available audio input on a track.
 open	Unbind
 open	Undo will also revert earlier changes in this request.
-open	Updating this project keeps its previous files in a backup beside it.
 open	Use Up and Down to select a take, or Enter to open the list.
 open	Use a sample workspace by default. Requests may use the current Appearance look.
 open	Use control
@@ -879,10 +878,13 @@ raw	ASIO declined the sample rate. Using {}.
 raw	AUX source
 raw	Above / below threshold ratios
 raw	Above {:.1} dB
+raw	Accent
 raw	Active ASIO inputs · {channels}
 raw	Adaptive fit
 raw	Add
 raw	Add a Volt track with the detected notes.
+raw	Add an audio effect
+raw	Add an audio effect: search the browser
 raw	Add box
 raw	Add chain
 raw	Add control
@@ -1132,7 +1134,7 @@ raw	Cue left
 raw	Cue needs at least 3 outputs. This device has {channels}.
 raw	Cue right
 raw	Current program: {current}
-raw	Current: {current:.3}
+raw	Current: {}
 raw	Curve
 raw	Curves
 raw	Custom
@@ -1191,6 +1193,7 @@ raw	Draft validated. Save it to the project, then review it for playback.
 raw	Drag X/Y, hold for Z. Double-click or Home to center.
 raw	Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.
 raw	Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.
+raw	Drag across for decay, up for tune · Shift for fine · Alt-click to type
 raw	Drag across steps to paint · Alt erases
 raw	Drag an operator onto another operator or out
 raw	Drag horizontally for symmetry and vertically for distance
@@ -1198,7 +1201,6 @@ raw	Drag or scroll to pan · Ctrl/Command + scroll to zoom
 raw	Drag sideways to pan or vertically to zoom. Double-click to fit.
 raw	Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.
 raw	Drag to change. Double-click to reset.
-raw	Drag to edit hit decay and tune · Alt-click to type
 raw	Drag to move Position · double-click to reset
 raw	Drag to move Position · double-click to reset · drop a sample to load it
 raw	Drag to paint · Shift-drag for velocity
@@ -1300,7 +1302,6 @@ raw	Folder
 raw	Follow
 raw	Follow A
 raw	Follow B
-raw	Follow Scale
 raw	Follow after (beats)
 raw	Follow paused
 raw	Follow selector
@@ -1492,6 +1493,7 @@ raw	Locate SF2…
 raw	Lock as a read-only reference
 raw	Lock clip
 raw	Lookahead · {} buffered / {} live tracks · {} hits / {} misses · {} invalidations · {} drops
+raw	Loop
 raw	Loop recording needs Strata on a track or in a rack
 raw	Loop section
 raw	Loop · {}
@@ -1695,6 +1697,7 @@ raw	Out +
 raw	Out {}
 raw	Output
 raw	Output stage
+raw	Output {label} on this device. Main plays on its first pair.
 raw	Output {port}
 raw	Output {}
 raw	Output · {output}
@@ -1782,7 +1785,6 @@ raw	Preparing Rhythm preview…
 raw	Preparing recording…
 raw	Preparing the armed track…
 raw	Preparing the reviewed replacement for playback…
-raw	Preserve formants
 raw	Preset bank:program or name (optional)
 raw	Preset · {name}
 raw	Preset · {preset}
@@ -1874,6 +1876,7 @@ raw	Remove chain instrument
 raw	Remove command
 raw	Remove control
 raw	Remove cut {}
+raw	Remove device
 raw	Remove effect
 raw	Remove from approval
 raw	Remove mapping
@@ -1883,11 +1886,13 @@ raw	Remove row ({} notes)
 raw	Remove song mapping to {title}
 raw	Remove star
 raw	Remove this parameter, its wires and its controls
+raw	Remove this receiver
 raw	Remove this saved chat and discard its unsaved messages?
 raw	Remove this saved chat?
 raw	Remove warp marker {}
 raw	Remove {endpoint} {title}
 raw	Remove {label}
+raw	Remove {name}
 raw	Remove {title} and its wires
 raw	Remove {} · {}
 raw	Remove {} → {}
@@ -1985,13 +1990,11 @@ raw	Running in sandbox…
 raw	SHA-256
 raw	SHA-256  {}
 raw	SHA-256 {}
-raw	Sample
 raw	Sample PCM unavailable. Check the bound WAV files.
 raw	Sample PCM · {:.2} / {} MiB
 raw	Sample is too short for range editing
 raw	Sample region
 raw	Sample slots
-raw	Sample unavailable
 raw	Sample {} will be cleared.
 raw	Sample {}: {}
 raw	Sample · Embedded sample
@@ -2076,7 +2079,6 @@ raw	Sidechain source
 raw	Signal
 raw	Signal history window
 raw	Skip
-raw	Skip sibilants
 raw	Skipped {} armed tracks unavailable on this device.
 raw	Skipped {} armed tracks with switched-off inputs.
 raw	Skipped {} invalid or duplicate entries.
@@ -2127,6 +2129,7 @@ raw	Strength %
 raw	Structure
 raw	Sub
 raw	Suggested file · {}.{}
+raw	Sum bus {label}
 raw	Sum {db:.1} dB
 raw	Sum −∞ dB
 raw	Sustain pedal
@@ -2167,7 +2170,6 @@ raw	Tilt
 raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
-raw	Toggle accent
 raw	Toggle repeat
 raw	Track {} · Send {} · {value:.2}
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
@@ -2290,6 +2292,7 @@ raw	dBFS
 raw	dBTP
 raw	env → freq off
 raw	env → freq {octaves:+.1} oct
+raw	fx
 raw	gain
 raw	held
 raw	http://{address}/
@@ -2376,7 +2379,6 @@ raw	{label} · Drag vertically · Option-click to type · Double-click to reset
 raw	{label} · {:.0}%\nDrag or use the arrow keys.
 raw	{label} · {note} · MIDI {pitch}
 raw	{label} · {state}\nClick to toggle, Shift for accent, Alt for quiet. Drag across to paint.
-raw	{label} · {} · Drop audio or right-click to load
 raw	{label}, unpatched
 raw	{left} · {}. Press the right button for {right}.
 raw	{length:.2} s · {:.1} kHz
@@ -2491,6 +2493,7 @@ raw	{} · {:.2} beats out · {:.0} sounding
 raw	{} · {seconds:.1} s · ≈ {megabytes:.2} MB · {file_label}
 raw	{} · {} MIDI actions
 raw	{} · {} bytes
+raw	{} · {} of {STEPS} · bank {}
 raw	{} · {} · {:.0}% velocity
 raw	{} · −{reduction:.1} / +{boost:.1} dB
 raw	{} → {count} points

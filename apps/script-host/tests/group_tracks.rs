@@ -10,6 +10,8 @@
     )
 ))]
 
+mod common;
+
 use std::{fs, path::Path};
 
 use ndms_project::ProjectDocument;
@@ -323,11 +325,14 @@ fn grouping_is_a_published_patch_run_action_and_cannot_run_from_a_listener() {
     let watch = host
         .start_listeners(&session, &review, &inspection)
         .unwrap();
-    let run = watch
-        .prepare_event(&host, &session, "beat", json!({"beat":1}))
-        .unwrap()
-        .unwrap();
-    let result = host.execute(run, watch.cancellation()).map(|_| ());
+    let result = common::in_time(|| {
+        let run = watch
+            .prepare_event(&host, &session, "beat", json!({"beat":1}))
+            .unwrap()
+            .unwrap();
+        host.execute(run, watch.cancellation())
+    })
+    .map(|_| ());
     assert!(
         matches!(result, Err(ScriptError::Rejected(_))),
         "{result:?}"

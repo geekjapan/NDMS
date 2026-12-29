@@ -77,6 +77,9 @@ fn scope_cursor_drag_reads_real_capture_commits_once_and_rejects_stale_release()
     set(&mut song, 25, 1.0);
     let original = song.document().manifest().clone();
     let mut lens = effect();
+    // Every late read searches for a trigger again and skips the last one during the holdoff.
+    // Without a holdoff, the same capture gives the card and this test the same trace.
+    lens.set_parameter(20, 0.0);
     let observer = lens.enable_observation().unwrap();
     for block in 0..4 {
         let mut frames: [[f32; 2]; 256] = std::array::from_fn(|index| {
@@ -224,6 +227,8 @@ fn lens_requests_export_only_on_explicit_click_with_exact_mono_capture() {
 
 #[test]
 fn synced_scope_names_its_span_and_keeps_the_cursor_tools() {
+    // A later refresh of the same input can pick an earlier trigger (Lens.cpp:460,655).
+    let _clock = ndms_effects::HeldMeterClock::hold();
     let ctx = editor::test_context();
     let mut song = session(22);
     set(&mut song, 0, 0.5);
