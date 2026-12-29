@@ -16,11 +16,14 @@ pub(super) struct Plan {
     pub mpe: MpeInputPreferences,
     pub ports: Vec<(i32, Vec<(usize, u16)>)>,
     pub gamepad_tracks: Vec<(usize, u16)>,
+    pub virtual_tracks: Vec<(usize, u16)>,
 }
 
 pub(super) struct Source {
     sink: RecordingMidiInput,
     hardware: Vec<(Subscription, Routes)>,
+    virtual_routes: BTreeMap<usize, Routes>,
+    virtual_events: VecDeque<(u64, MidiEvent)>,
     gamepad: Routes,
     gamepad_events: VecDeque<(u64, MidiEventKind)>,
     gamepad_through: Option<u64>,
@@ -164,25 +167,28 @@ impl PhysicalNotes {
 
 struct StartGate {
     frame: u64,
-    held: BTreeMap<(u8, u8), MidiEventKind>,
+    held: BTreeMap<(u8, u8, u64), MidiEventKind>,
 }
 
 impl StartGate {
     fn observe(&mut self, channel: u8, event: MidiEventKind) {
         match event {
             MidiEventKind::NoteOn {
-                pitch, velocity, ..
+                pitch,
+                velocity,
+                note_id,
             } if velocity > 0.0 => {
-                self.held.insert((channel, pitch), event);
+                self.held.insert((channel, pitch, note_id), event);
             }
-            MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => {
-                self.held.remove(&(channel, pitch));
+            MidiEventKind::NoteOff { pitch, note_id, .. }
+            | MidiEventKind::NoteOn { pitch, note_id, .. } => {
+                self.held.remove(&(channel, pitch, note_id));
             }
             MidiEventKind::AllNotesOff
             | MidiEventKind::ControlChange {
                 controller: 120, ..
             } => {
-                self.held.retain(|(ch, _), _| *ch != channel);
+                self.held.retain(|(ch, _, _), _| *ch != channel);
             }
             _ => (),
         }
@@ -244,6 +250,17 @@ impl Source {
         Ok(Self {
             sink,
             hardware,
+            virtual_routes: plan
+                .virtual_tracks
+                .into_iter()
+                .map(|(track, channels)| {
+                    (
+                        track,
+                        Routes::new(vec![(track, channels)], quantized_start, None),
+                    )
+                })
+                .collect(),
+            virtual_events: VecDeque::new(),
             gamepad: Routes::new(plan.gamepad_tracks, quantized_start, None),
             gamepad_events: VecDeque::new(),
             gamepad_through: None,
@@ -253,6 +270,20 @@ impl Source {
             output_clock,
             arrangement_lead_in,
         })
+    }
+
+    pub(super) fn virtual_midi(&mut self, host_time: u64, event: MidiEvent) -> Result<(), String> {
+        let Some(routes) = self.virtual_routes.get(&event.track) else {
+            return Ok(());
+        };
+        if event.channel >= 16 || routes.tracks[0].1 & (1 << event.channel) == 0 {
+            return Ok(());
+        }
+        if self.virtual_events.len() >= ndms_engine::LIVE_MIDI_CAPACITY {
+            return Err("Virtual MIDI input overflowed. Recorded notes may be incomplete.".into());
+        }
+        self.virtual_events.push_back((host_time, event));
+        Ok(())
     }
 
     pub(super) fn gamepad_start(&self) -> Option<u64> {
@@ -379,6 +410,18 @@ impl Source {
         let now = status
             .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
             .map_err(|error| error.to_string())?;
+        while let Some((host_time, event)) = self.virtual_events.pop_front() {
+            if let Some(routes) = self.virtual_routes.get_mut(&event.track) {
+                capture.event(&mut self.sink, routes, host_time, event.channel, event.kind)?;
+            }
+        }
+        for routes in self
+            .virtual_routes
+            .values_mut()
+            .filter(|routes| routes.gate.is_some())
+        {
+            capture.forward(&mut self.sink, routes, now, None);
+        }
         let per_port_limit = 4096 / self.hardware.len().max(1);
         for (input, routes) in &mut self.hardware {
             for _ in 0..per_port_limit {
@@ -588,7 +631,7 @@ fn forward(
         }
         let waiting = gate.take().expect("checked MIDI gate");
         if stop.is_none_or(|end| end > waiting.frame) {
-            for ((channel, _), kind) in waiting.held {
+            for ((channel, _, _), kind) in waiting.held {
                 push(waiting.frame, channel, kind);
             }
         }
@@ -698,6 +741,7 @@ mod tests {
                 mpe: MpeInputPreferences::default(),
                 ports: vec![(-35, vec![(0, u16::MAX)]), (71, vec![(0, u16::MAX)])],
                 gamepad_tracks: vec![],
+                virtual_tracks: vec![],
             },
             stream.midi,
             0,

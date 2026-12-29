@@ -206,21 +206,31 @@ impl RecordingState {
             })
     }
 
+    fn captures_mut(&mut self) -> impl Iterator<Item = &mut Capture> {
+        let primary = match &mut self.phase {
+            Phase::Capturing(capture) => Some(capture.as_mut()),
+            _ => None,
+        };
+        primary.into_iter().chain(
+            self.joined_slots
+                .iter_mut()
+                .filter_map(slot::Joined::capture_mut),
+        )
+    }
+
+    pub(crate) fn record_virtual_midi(&mut self, host_time: u64, event: ndms_midi::MidiEvent) {
+        for capture in self.captures_mut() {
+            capture.virtual_midi(host_time, event);
+        }
+    }
+
     pub(crate) fn record_gamepad_notes(
         &mut self,
         sampled_at: u64,
         notes: Vec<(u64, ndms_midi::MidiEventKind)>,
         overrun: bool,
     ) {
-        let primary = match &mut self.phase {
-            Phase::Capturing(capture) => Some(capture.as_mut()),
-            _ => None,
-        };
-        for capture in primary.into_iter().chain(
-            self.joined_slots
-                .iter_mut()
-                .filter_map(slot::Joined::capture_mut),
-        ) {
+        for capture in self.captures_mut() {
             capture.gamepad_notes(sampled_at, &notes, overrun);
         }
     }

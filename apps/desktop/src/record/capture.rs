@@ -645,6 +645,7 @@ impl Capture {
         let mut midi_routes = Vec::new();
         let mut midi_masks = std::collections::BTreeMap::<i32, Vec<(usize, u16)>>::new();
         let mut pad_masks = Vec::new();
+        let mut virtual_masks = Vec::new();
         let mut armed_midi = false;
         for (index, track) in tracks.iter().enumerate() {
             if track["armed"].as_bool() != Some(true)
@@ -682,15 +683,14 @@ impl Capture {
                     for (id, mask) in ports {
                         midi_masks.entry(id).or_default().push((index, mask));
                     }
-                    let gamepad_mask = if settings.gamepad {
-                        capture_midi_channels(&input, None, 1)
-                    } else {
-                        0
-                    };
-                    if gamepad_mask != 0 {
-                        pad_masks.push((index, gamepad_mask));
+                    let channels = input.channels_for(None);
+                    if channels != 0 {
+                        virtual_masks.push((index, channels));
+                        if settings.gamepad && channels & 1 != 0 {
+                            pad_masks.push((index, 1));
+                        }
                     }
-                    if physical || gamepad_mask != 0 {
+                    if physical || channels != 0 {
                         midi_routes.push(MidiRoute {
                             track: index,
                             mode: if settings.midi_replace {
@@ -867,6 +867,7 @@ impl Capture {
                 ports: midi_masks.into_iter().collect(),
                 mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
+                virtual_tracks: virtual_masks,
             })
         };
         let config = RecordingConfig {
@@ -1690,6 +1691,15 @@ impl Capture {
         return self.midi.as_ref().and_then(midi::Source::gamepad_start);
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         None
+    }
+
+    pub(super) fn virtual_midi(&mut self, _host_time: u64, _event: ndms_midi::MidiEvent) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi
+            && let Err(error) = midi.virtual_midi(_host_time, _event)
+        {
+            self.report.problem.get_or_insert(error);
+        }
     }
 
     pub(super) fn gamepad_notes(
@@ -5691,5 +5701,8 @@ mod midi_routing_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod gamepad_tests;
 
-#[cfg(all(test, any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
 mod keyboard_tests;
