@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{mixer, theme};
 
+mod macros;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,24 @@ const VOICES: [&str; 8] = [
     "Open Hat",
     "Tom",
     "Perc",
+];
+const VOICE_CONTROLS: [(&str, &str); 9] = [
+    ("tune", "Tune"),
+    ("decay", "Decay"),
+    ("punch", "Punch"),
+    ("tone", "Tone"),
+    ("drive", "Drive"),
+    ("level", "Level"),
+    ("pan", "Pan"),
+    ("start", "Start"),
+    ("length", "Length"),
+];
+const KIT_CONTROLS: [(&str, &str); 5] = [
+    ("swing", "Swing"),
+    ("humanize", "Humanize"),
+    ("accent", "Accent"),
+    ("volume", "Volume"),
+    ("glue", "Glue"),
 ];
 const NORMAL: f32 = 0.7;
 const QUIET: f32 = 0.3;
@@ -128,17 +147,11 @@ pub(super) fn show(
         ui.push_id(("voice-controls", voice), |ui| match tab {
             Tab::Sound => sound(ui, card, &state, stamp, scope, parameter, &mut edit),
             Tab::Fx => open = voice_fx(ui, chain, voice, &mut edit, dock),
-            Tab::Macros => macros(ui, chain, &mut edit),
+            Tab::Macros => macros::show(ui, chain, &state, registration.parameters, &mut edit),
         });
         ui.collapsing("Perform", |ui| {
             ui.scope(|ui| {
-                for (id, label) in [
-                    ("swing", "Swing"),
-                    ("humanize", "Humanize"),
-                    ("accent", "Accent"),
-                    ("volume", "Volume"),
-                    ("glue", "Glue"),
-                ] {
+                for (id, label) in KIT_CONTROLS {
                     if let Some((index, value)) = parameter(id) {
                         let (changed, response, touch) =
                             normalized_number_with_touch(ui, stamp, label, value);
@@ -324,17 +337,7 @@ fn sound(
         "Edit hit decay and tune"
     });
     ui.collapsing("Voice controls", |ui| {
-        for (id, label) in [
-            ("tune", "Tune"),
-            ("decay", "Decay"),
-            ("punch", "Punch"),
-            ("tone", "Tone"),
-            ("drive", "Drive"),
-            ("level", "Level"),
-            ("pan", "Pan"),
-            ("start", "Start"),
-            ("length", "Length"),
-        ] {
+        for (id, label) in VOICE_CONTROLS {
             if (!sample && matches!(id, "start" | "length"))
                 || (sample && matches!(id, "punch" | "tone"))
             {
@@ -588,32 +591,6 @@ fn voice_fx(
         });
     }
     open
-}
-
-fn macros(ui: &mut Ui, chain: Chain<'_>, edit: &mut impl FnMut(RhythmEdit)) {
-    match chain.session.rhythm_macros(chain.track) {
-        Ok(macros) => {
-            for slot in macros {
-                ui.push_id(slot.index, |ui| {
-                    if let Some(value) = normalized_number(
-                        ui,
-                        chain.session.stamp(),
-                        &slot.name,
-                        f64::from(slot.value),
-                    ) {
-                        edit(RhythmEdit::SetMacro {
-                            index: slot.index,
-                            value: Some(value as f32),
-                            name: None,
-                        });
-                    }
-                });
-            }
-        }
-        Err(error) => {
-            ui.label(theme::secondary(error.to_string()));
-        }
-    }
 }
 
 struct Pointer {
