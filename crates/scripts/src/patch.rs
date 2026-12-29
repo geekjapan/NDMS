@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::wire::{DESTROY_OPERATIONS, MAX_SOURCE, Operation, READ_OPERATIONS, project_operations};
-use crate::{CallableTool, ParameterKind, ScriptError, ToolDeclaration};
+use crate::{CallableTool, ParameterKind, ScriptError, ToolAccess, ToolDeclaration};
 
 pub const MAX_TOOL_PATCH_BLOCKS: usize = 512;
 pub const MAX_TOOL_PATCH_WIRES: usize = 2048;
@@ -349,6 +349,8 @@ struct Graph<'a> {
     flow: BTreeMap<Endpoint<'a>, Vec<&'a str>>,
     values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
     visit_budget: usize,
+    /// The most that a reached block does (Nota.Scripting/Patches/ToolPatchCompiler.cs 118).
+    changes: bool,
     destructive: bool,
     origins: Option<Vec<(usize, &'a str)>>,
 }
@@ -457,6 +459,7 @@ fn lower(
         flow: BTreeMap::new(),
         values: BTreeMap::new(),
         visit_budget: MAX_VISITS,
+        changes: false,
         destructive: false,
         origins: line.map(|_| Vec::new()),
     };
@@ -584,8 +587,10 @@ fn lower(
         graph.follow((run, "fired"), &mut FlowScope::new(run), &mut body)?;
         let access = if graph.destructive {
             "destroy"
-        } else {
+        } else if graph.changes {
             "change"
+        } else {
+            "read"
         };
         writeln!(
             output,
@@ -723,6 +728,7 @@ impl<'a> Graph<'a> {
                     let tool = self
                         .user_tool(kind)
                         .ok_or_else(|| invalid(id, "user tool is unavailable"))?;
+                    let changes = tool.can != ToolAccess::Read;
                     let mut arguments = Vec::new();
                     for (field, parameter) in &tool.params {
                         if block.params.contains_key(field)
@@ -754,6 +760,7 @@ impl<'a> Graph<'a> {
                         arguments.join(",")
                     )
                     .unwrap();
+                    self.changes |= changes;
                     self.follow((id, "done"), scope, out)?;
                 }
                 operation => {
@@ -781,6 +788,7 @@ impl<'a> Graph<'a> {
                             && block.params.get("chain").and_then(Value::as_str)
                                 == Some("instrument"));
                     self.destructive |= destructive;
+                    self.changes |= !READ_OPERATIONS.iter().any(|(name, _)| *name == operation);
                     if self.block(scope.event)?.kind != "event.run" {
                         let issue = match operation {
                             _ if crate::mosaic::is_edit(operation) => {

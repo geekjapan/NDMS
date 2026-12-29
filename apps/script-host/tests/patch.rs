@@ -14,7 +14,8 @@ use std::path::Path;
 
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
-    BundleScript, Cancellation, ScriptError, ScriptHost, review_session_script, validate_tool_patch,
+    BundleScript, Cancellation, ScriptError, ScriptHost, ToolAccess, review_session_script,
+    validate_tool_patch,
 };
 use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind};
 use serde_json::json;
@@ -191,6 +192,53 @@ fn eq3_patch_runs_with_named_raw_and_mixed_edits() {
         assert_eq!(stored[5], f64::from(u8::from(killed)));
         session.undo(result.stamp).unwrap();
         assert_eq!(session.document().manifest(), &before);
+    }
+}
+
+// Nota.Scripting/Patches/ToolPatchCompiler.cs 118: a patch may do what its boxes do.
+#[test]
+fn f2344_a_patch_that_only_reads_is_a_read_tool() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for (last, can) in [
+        (
+            json!({"id":"last","type":"op.get_transport"}),
+            ToolAccess::Read,
+        ),
+        (
+            json!({"id":"last","type":"op.set_tempo","params":{"bpm":90}}),
+            ToolAccess::Change,
+        ),
+        (
+            json!({"id":"last","type":"op.remove_track","params":{"trackId":1}}),
+            ToolAccess::Destroy,
+        ),
+    ] {
+        let patch = json!({
+            "format":"nota.patch","formatVersion":1,"kind":"tool",
+            "blocks":[
+                {"id":"start","type":"event.run"},
+                {"id":"read","type":"op.get_overview"},
+                {"id":"print","type":"logic.print"},
+                last
+            ],
+            "wires":[
+                {"from":"start.fired","to":"read.run"},
+                {"from":"read.done","to":"print.run"},
+                {"from":"read.result","to":"print.value"},
+                {"from":"print.done","to":"last.run"}
+            ]
+        });
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let review = put_patch(&mut session, patch.to_string());
+        host.approve(review.fingerprint());
+        let run = host.prepare_bundle_inspection(&session, &review).unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        let inspection = host.finish_inspection(staged, &cancel).unwrap();
+        assert_eq!(inspection.tool.unwrap().can, can);
+        if can == ToolAccess::Read {
+            assert!(run_patch(patch).unwrap()[0].contains("tracks"));
+        }
     }
 }
 

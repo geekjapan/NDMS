@@ -17,7 +17,8 @@ use crate::{
 };
 use crate::{sample_info::publication, wire::RunMode};
 
-pub(crate) const MAX_LISTENERS: usize = 16;
+/// Nota has no such limit. This one only bounds the memory of a runaway loop.
+pub(crate) const MAX_LISTENERS: usize = 1024;
 
 mod overlay;
 pub use overlay::ListenerOverlay;

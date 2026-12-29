@@ -223,3 +223,22 @@ fn f2344_event_boxes_start_restorable_device_edits_only() {
         assert_eq!(result.is_ok(), accepted, "{operation}: {:?}", result.err());
     }
 }
+
+// Nota.Scripting/Runtime/ScriptHost.Listeners.cs 150-172 registers every on() of a script.
+#[test]
+fn f2337_a_script_may_listen_more_than_16_times() {
+    let host = host();
+    let source = "for (let i = 0; i < 40; i++) on('midiCc', () => log(i));";
+    let (mut session, review) = session(source);
+    let mut listener = listen(&host, &session, &review);
+    let staged = in_time(|| {
+        let payload = json!({"cc":1,"value":1,"channel":1,"track":-1});
+        let run = listener.prepare_event(&host, &session, "midiCc", payload)?;
+        host.execute(run.unwrap(), listener.cancellation())
+    });
+    let result = listener
+        .apply_event(&host, &mut session, staged.unwrap())
+        .unwrap();
+    let expected: Vec<_> = (0..40).map(|index: usize| index.to_string()).collect();
+    assert_eq!(result.log, expected);
+}
