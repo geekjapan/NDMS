@@ -4444,6 +4444,7 @@ pub struct Devices {
     drafts: [OutputRoute; 2],
     active_draft: usize,
     editing_device: Option<(usize, String)>,
+    output_names: Vec<String>,
     inventory: Option<Result<DeviceInventory, String>>,
 }
 
@@ -4454,6 +4455,7 @@ impl Devices {
     }
 
     fn refresh(&mut self) {
+        self.editing_device = None;
         self.inventory = Some(ndms_io::enumerate().map_err(|error| error.to_string()));
     }
 
@@ -4526,18 +4528,29 @@ impl Devices {
                     .map(|device| device.id.clone())
                     .or_else(|| draft.device_id.clone());
                 let editing_device = device_id.clone().map(|id| (self.active_draft, id));
-                let saved = device_id.as_deref()
+                let saved = device_id
+                    .as_deref()
                     .and_then(|id| playback.output_pairs.get(id).copied())
                     .unwrap_or_default();
                 if self.editing_device != editing_device {
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.output_names = device
+                            .map(AudioDeviceInfo::output_channel_names)
+                            .unwrap_or_default();
+                    }
                     saved.write(draft);
                     self.editing_device = editing_device;
                 }
                 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
                 ui.vertical(|ui| wasapi::select_mode(ui, &mut route.mode));
-                let live = playback.output.as_ref()
-                    .filter(|output| output.is_available()
-                        && playback.route.mode.is_exclusive() == route.mode.is_exclusive())
+                let live = playback
+                    .output
+                    .as_ref()
+                    .filter(|output| {
+                        output.is_available()
+                            && playback.route.mode.is_exclusive() == route.mode.is_exclusive()
+                    })
                     .map(Output::config);
                 let channels = output_routing::device_output_channels(
                     device_id.as_deref(),
@@ -4545,21 +4558,42 @@ impl Devices {
                     live,
                 );
                 let before = OutputPairs::from(draft);
-                ui.add_enabled_ui(!playback.preparing && !capture_active && channels >= 2, |ui| {
-                    ui.horizontal(|ui| {
-                        channel(ui, "Left", &mut draft.pair.left, channels);
-                        channel(ui, "Right", &mut draft.pair.right, channels);
-                    });
-                    cue_channels(ui, draft, channels);
-                });
+                ui.add_enabled_ui(
+                    !playback.preparing && !capture_active && channels > 0,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            output_routing::pair_picker(
+                                ui,
+                                "Main",
+                                &mut draft.pair,
+                                draft.cue_pair,
+                                channels,
+                                &self.output_names,
+                            );
+                            channel(ui, "Left", &mut draft.pair.left, channels);
+                            channel(ui, "Right", &mut draft.pair.right, channels);
+                        });
+                        cue_channels(ui, draft, channels, &self.output_names);
+                    },
+                );
                 let after = OutputPairs::from(draft);
-                let edited = after != before && draft.validate_channels(channels).is_ok();
+                let edited = after != before
+                    && draft.validate_channels(u16::MAX).is_ok()
+                    && (after.main == saved.main
+                        || after.main.available(channels) == Some(after.main))
+                    && (after.cue == saved.cue
+                        || after
+                            .cue
+                            .is_none_or(|cue| cue.available(channels) == Some(cue)));
                 if let Some(id) = device_id {
                     let saved = playback.output_click.get(&id).copied().unwrap_or_default();
                     let mut click = saved;
-                    ui.add_enabled_ui(!playback.preparing && !capture_active && channels >= 2, |ui| {
-                        click.picker(ui, draft.cue_pair.is_some());
-                    });
+                    ui.add_enabled_ui(
+                        !playback.preparing && !capture_active && channels > 0,
+                        |ui| {
+                            click.picker(ui, draft.cue_pair.is_some());
+                        },
+                    );
                     if edited {
                         action = Some(crate::Action::SetOutputPairs(id, after));
                     } else if click != saved {
@@ -4567,10 +4601,17 @@ impl Devices {
                     }
                 }
                 let mut candidate = route.clone();
-                if after == saved {
-                    let available = saved.available(channels);
-                    if saved != available && channels >= 2 {
-                        ui.label(secondary("Some saved output channels are unavailable. Main falls back to 1/2 if needed and unavailable Cue stays silent."));
+                if after == saved || edited {
+                    let available = after.available(channels);
+                    if after != available && channels > 0 {
+                        let main = output_routing::pair_label(available.main, &[]);
+                        let cue = available.cue.map_or_else(
+                            || "Off".into(),
+                            |pair| output_routing::pair_label(pair, &[]),
+                        );
+                        ui.label(secondary(format!(
+                            "Some saved channels are unavailable. Main · {main}    Cue · {cue}"
+                        )));
                     }
                     available.write(&mut candidate.settings);
                 }
@@ -4585,7 +4626,7 @@ impl Devices {
                 };
                 if ui
                     .add_enabled(
-                        has_project && !playback.preparing && routing.is_ok(),
+                        has_project && !playback.preparing && !capture_active && routing.is_ok(),
                         primary_button(label),
                     )
                     .clicked()
@@ -4594,9 +4635,7 @@ impl Devices {
                 }
                 if !has_project {
                     ui.label(secondary("Open or create a project to connect an output."));
-                } else if channels == 1 {
-                    ui.label(secondary("Select a device with at least two channels."));
-                } else if channels > 1
+                } else if channels > 0
                     && let Err(error) = routing
                 {
                     ui.label(secondary(error.to_string()));
@@ -4639,7 +4678,13 @@ impl Devices {
                             target_os = "linux",
                             target_os = "windows"
                         ))]
-                        _midi.show(ui, &inventory.midi, session, _selected_track, capture_active);
+                        _midi.show(
+                            ui,
+                            &inventory.midi,
+                            session,
+                            _selected_track,
+                            capture_active,
+                        );
                     }
                 }
             });
@@ -4666,13 +4711,13 @@ fn select_device<'a>(
         .find(|device| id.map_or(device.is_default_output, |id| device.id == id))
 }
 
-fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
+fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16, names: &[String]) {
     let mut free = (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
-    let available = free.next().zip(free.next());
+    let available = free.next().map(|left| (left, free.next().unwrap_or(left)));
     let mut enabled = draft.cue_pair.is_some();
     if ui
         .add_enabled(
-            (channels >= 4 && available.is_some()) || enabled,
+            available.is_some() || enabled,
             egui::Checkbox::new(&mut enabled, "Separate Cue output"),
         )
         .changed()
@@ -4682,7 +4727,8 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
             .map(|(left, right)| ChannelPair { left, right });
     }
     if let Some(cue) = &mut draft.cue_pair {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
             channel(ui, "Cue left", &mut cue.left, channels);
             channel(ui, "Cue right", &mut cue.right, channels);
         });
@@ -4728,7 +4774,8 @@ fn cue_selection_uses_free_outputs_and_can_be_disabled_after_reconnect() {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| cue_channels(ui, draft, channels));
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| cue_channels(ui, draft, channels, &[]));
             },
         );
         output

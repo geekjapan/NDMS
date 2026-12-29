@@ -181,6 +181,22 @@ impl Default for ChannelPair {
 }
 
 impl ChannelPair {
+    /// Keep a surviving side of a saved output as mono when the device shrinks.
+    pub fn available(self, channels: u16) -> Option<Self> {
+        match (self.left < channels, self.right < channels) {
+            (true, true) => Some(self),
+            (true, false) => Some(Self {
+                right: self.left,
+                ..self
+            }),
+            (false, true) => Some(Self {
+                left: self.right,
+                ..self
+            }),
+            (false, false) => None,
+        }
+    }
+
     /// Whether the assigned output channels can carry PCM on this device.
     pub fn supported_by(self, outputs: &[bool]) -> bool {
         [self.left, self.right]

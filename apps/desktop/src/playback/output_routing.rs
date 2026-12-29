@@ -97,19 +97,18 @@ impl OutputPairs {
     }
 
     pub(super) fn available(self, channels: u16) -> Self {
-        let fits = |pair: ChannelPair| {
-            pair.left != pair.right && pair.left < channels && pair.right < channels
-        };
-        let main = if fits(self.main) {
-            self.main
-        } else {
-            ChannelPair::default()
-        };
-        let cue = self.cue.filter(|cue| {
-            fits(*cue)
-                && ![main.left, main.right].contains(&cue.left)
-                && ![main.left, main.right].contains(&cue.right)
-        });
+        let main = self
+            .main
+            .available(channels)
+            .or_else(|| ChannelPair::default().available(channels))
+            .unwrap_or_default();
+        let cue = self
+            .cue
+            .and_then(|cue| cue.available(channels))
+            .filter(|cue| {
+                ![main.left, main.right].contains(&cue.left)
+                    && ![main.left, main.right].contains(&cue.right)
+            });
         Self { main, cue }
     }
 }
@@ -140,9 +139,10 @@ impl Playback {
                 main: config.pair,
                 cue: config.cue_pair,
             };
+            let applied = pairs.available(config.channels);
             output
-                .set_output_pairs(pairs.main, pairs.cue)
-                .then_some(previous)
+                .set_output_pairs(applied.main, applied.cue)
+                .then_some((previous, applied))
         });
         if device.starts_with("asio:") && previous.is_none() {
             return false;
@@ -156,7 +156,7 @@ impl Playback {
         let Some(output) = output else {
             return true;
         };
-        let Some(previous) = previous else {
+        let Some((previous, applied)) = previous else {
             return false;
         };
         self.output_click
@@ -164,7 +164,7 @@ impl Playback {
             .copied()
             .unwrap_or_default()
             .apply(output, pairs.cue.is_some());
-        self.accept_live_output_pairs(&device, previous, pairs);
+        self.accept_live_output_pairs(&device, previous, applied);
         true
     }
 
@@ -201,13 +201,10 @@ impl Playback {
             && let Some(settings) = self.output_click.get(&output.config().device_id)
         {
             let config = output.config();
-            let cue_configured = if config.device_id.starts_with("asio:") {
-                config.cue_pair.is_some()
-            } else {
-                self.output_pairs
-                    .get(&config.device_id)
-                    .map_or(config.cue_pair.is_some(), |pairs| pairs.cue.is_some())
-            };
+            let cue_configured = self
+                .output_pairs
+                .get(&config.device_id)
+                .map_or(config.cue_pair.is_some(), |pairs| pairs.cue.is_some());
             settings.apply(output, cue_configured);
         }
     }
@@ -271,19 +268,73 @@ impl Playback {
     }
 }
 
+fn output_choices(channels: u16) -> impl Iterator<Item = ChannelPair> {
+    (0..channels).step_by(2).map(move |left| ChannelPair {
+        left,
+        right: (left + 1).min(channels - 1),
+    })
+}
+
+pub(super) fn pair_picker(
+    ui: &mut Ui,
+    bus: &str,
+    current: &mut ChannelPair,
+    other: Option<ChannelPair>,
+    channels: u16,
+    names: &[String],
+) {
+    let caption = ui.label(secondary(bus));
+    let mut selected = pair_label(*current, names);
+    if current.available(channels) != Some(*current) {
+        selected.push_str(" (unavailable)");
+    }
+    egui::ComboBox::from_id_salt(("output", bus))
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for pair in output_choices(channels) {
+                let free = other.is_none_or(|other| {
+                    ![other.left, other.right].contains(&pair.left)
+                        && ![other.left, other.right].contains(&pair.right)
+                });
+                ui.add_enabled_ui(free, |ui| {
+                    ui.selectable_value(current, pair, pair_label(pair, names));
+                });
+            }
+        })
+        .response
+        .labelled_by(caption.id);
+}
+
+pub(super) fn pair_label(pair: ChannelPair, names: &[String]) -> String {
+    let first = usize::from(pair.left);
+    let group = if pair.left == pair.right {
+        format!("Output {} (mono)", first + 1)
+    } else {
+        format!("Output {}/{}", first + 1, usize::from(pair.right) + 1)
+    };
+    match names.get(first).map(|name| name.trim()) {
+        Some(name) if !name.is_empty() => format!("{group} · {name}"),
+        _ => group,
+    }
+}
+
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
-fn asio_stereo_choices(
+fn asio_choices(
     supported: &[bool],
     other: Option<ChannelPair>,
 ) -> impl Iterator<Item = ChannelPair> + Clone + '_ {
+    let count = u16::try_from(supported.len()).unwrap_or(0);
+    let other = other.and_then(|pair| pair.available(count));
     let other_available = other.is_none_or(|pair| pair.supported_by(supported));
-    (0..u16::try_from(supported.len())
-        .unwrap_or(0)
-        .saturating_sub(1))
+    (0..count.saturating_sub(1))
         .map(|left| ChannelPair {
             left,
             right: left + 1,
         })
+        .chain((count % 2 == 1).then(|| ChannelPair {
+            left: count - 1,
+            right: count - 1,
+        }))
         .filter(move |pair| {
             other_available
                 && pair.supported_by(supported)
@@ -301,8 +352,9 @@ pub(super) fn asio_pair_fields(
     input_pair: &mut u16,
     output_pair: &mut u16,
 ) -> bool {
-    let live =
-        connected.is_some_and(|(outputs, cue)| asio_stereo_choices(outputs, cue).next().is_some());
+    let live = connected.is_some_and(|(outputs, cue)| {
+        asio_choices(outputs, cue).any(|pair| pair.left != pair.right)
+    });
     let pair = |ui: &mut Ui, label, zero_based: &mut u16| {
         let caption = ui.label(secondary(label));
         let mut one_based = *zero_based + 1;
@@ -330,28 +382,18 @@ pub(super) fn asio_output_pairs(
     supported: &[bool],
     setup: &mut OutputPairs,
 ) {
-    let main_choices = asio_stereo_choices(supported, setup.cue);
-    let has_main_choice = main_choices.clone().next().is_some();
+    let main_choices = asio_choices(supported, setup.cue);
+    let has_stereo = main_choices.clone().any(|pair| pair.left != pair.right);
     let label = |pair: ChannelPair| {
-        let left = usize::from(pair.left);
-        let mono = pair.left == pair.right;
-        let group = if mono {
-            format!("Output {} (mono)", left + 1)
-        } else {
-            format!("Output {}/{}", left + 1, usize::from(pair.right) + 1)
-        };
-        if !(pair.supported_by(supported) || mono && supported.get(left) == Some(&true)) {
-            return format!("{group} (unavailable)");
-        }
-        let name = names.get(left).map_or("", String::as_str);
-        if name.trim().is_empty() {
+        let group = pair_label(pair, names);
+        if pair.supported_by(supported) {
             group
         } else {
-            format!("{group} · {name}")
+            format!("{group} (unavailable)")
         }
     };
     ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(has_main_choice, |ui| {
+        ui.add_enabled_ui(main_choices.clone().next().is_some(), |ui| {
             let main = ui.label(secondary("Main"));
             egui::ComboBox::from_id_salt("asio-main")
                 .selected_text(label(setup.main))
@@ -363,21 +405,21 @@ pub(super) fn asio_output_pairs(
                 .response
                 .labelled_by(main.id);
         });
-        ui.add_enabled_ui(setup.main.left != setup.main.right, |ui| {
+        ui.scope(|ui| {
             let cue = ui.label(secondary("Cue"));
             egui::ComboBox::from_id_salt("asio-cue")
                 .selected_text(setup.cue.map_or_else(|| "No cue output".into(), label))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut setup.cue, None, "No cue output");
-                    for pair in asio_stereo_choices(supported, Some(setup.main)) {
+                    for pair in asio_choices(supported, Some(setup.main)) {
                         ui.selectable_value(&mut setup.cue, Some(pair), label(pair));
                     }
                 })
                 .response
                 .labelled_by(cue.id);
         });
-        if !has_main_choice {
-            let message = if asio_stereo_choices(supported, None).next().is_none() {
+        if !has_stereo {
+            let message = if !asio_choices(supported, None).any(|pair| pair.left != pair.right) {
                 "No supported stereo output pair."
             } else if setup.cue.is_some_and(|cue| !cue.supported_by(supported)) {
                 "The saved Cue pair is unavailable. Reconnect to change Main."
@@ -460,7 +502,64 @@ mod tests {
     }
 
     #[test]
+    fn f2062_odd_last_output_is_named_and_selectable_for_either_bus() {
+        use egui::accesskit::{Action, ActionRequest};
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let names = ["Line", "", " Phones "].map(str::to_owned);
+        for bus in ["Main", "Cue"] {
+            let mut selected = ChannelPair::default();
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            pair_picker(ui, bus, &mut selected, None, 3, &names);
+                        });
+                    },
+                )
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+            };
+            let target = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)],
+                          label: &str| {
+                nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                    .unwrap()
+                    .0
+            };
+            let click = |target| {
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                })]
+            };
+            let picker = target(&frame(vec![]), "Output 1/2 · Line");
+            let last = target(&frame(click(picker)), "Output 3 (mono) · Phones");
+            frame(click(last));
+            assert_eq!(selected, ChannelPair { left: 2, right: 2 });
+        }
+        assert_eq!(
+            asio_choices(&[true; 3], Some(ChannelPair::default())).collect::<Vec<_>>(),
+            [ChannelPair { left: 2, right: 2 }]
+        );
+    }
+
+    #[test]
     fn f2062_cue_edit_saves_for_the_default_device_without_a_connect_action() {
+        for channels in [3, 4] {
+            cue_edit(channels);
+        }
+    }
+
+    fn cue_edit(channels: u16) {
         use egui::accesskit::{Action as AccessAction, ActionRequest};
         let ctx = Context::default();
         crate::theme::install_offscreen(&ctx, false);
@@ -476,7 +575,7 @@ mod tests {
                     is_default_output: true,
                     is_default_input: false,
                     input_channels: None,
-                    output_channels: Some(4),
+                    output_channels: Some(channels),
                     sample_rate: Some(48_000),
                     buffer_frames: Some(128),
                 }],
@@ -526,7 +625,13 @@ mod tests {
         };
         assert_eq!(id, "test:quad");
         assert_eq!(pairs.main, ChannelPair::default());
-        assert_eq!(pairs.cue, Some(ChannelPair { left: 2, right: 3 }));
+        assert_eq!(
+            pairs.cue,
+            Some(ChannelPair {
+                left: 2,
+                right: channels - 1
+            })
+        );
         assert!(playback.set_output_pairs(id, pairs));
         let (action, _, toggled) = frame(&playback, vec![]);
         assert!(action.is_none());
@@ -825,6 +930,27 @@ mod tests {
         let switched = [device("test:A", 6, false), device("test:B", 2, true)];
         assert_eq!(resolve(None, &switched), second);
 
+        assert_eq!(
+            resolve(None, &[device("test:A", 5, true)]),
+            OutputPairs {
+                main: pair(4, 4),
+                cue: first.cue
+            },
+        );
+        assert_eq!(
+            resolve(None, &[device("test:A", 3, true)]),
+            OutputPairs {
+                main: pair(0, 1),
+                cue: Some(pair(2, 2))
+            },
+        );
+        assert_eq!(
+            resolve(None, &[device("test:A", 1, true)]),
+            OutputPairs {
+                main: pair(0, 0),
+                cue: None
+            },
+        );
         let shrunk = [device("test:A", 4, true)];
         assert_eq!(
             resolve(None, &shrunk),

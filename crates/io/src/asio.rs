@@ -84,6 +84,9 @@ impl OutputNegotiation {
         let Device::Asio(driver) = &self.device else {
             return false;
         };
+        let Some(cue) = cue.available(self.config.channels) else {
+            return false;
+        };
         if !cue.supported_by(&driver.config().supported_outputs)
             || (OutputSettings {
                 pair: self.config.pair,
@@ -130,7 +133,13 @@ impl Output {
         } else {
             0
         };
-        let right = if left + 1 < channels { left + 1 } else { left };
+        let right = if left + 1 < channels
+            && !(left == settings.pair.left && left == settings.pair.right)
+        {
+            left + 1
+        } else {
+            left
+        };
         let pair = ChannelPair { left, right };
         if let Some(cue) = settings.cue_pair {
             cue.validate(channels)?;

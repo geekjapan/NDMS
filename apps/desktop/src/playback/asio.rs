@@ -67,6 +67,9 @@ impl Playback {
         let mut settings = selection.settings();
         let id = settings.device_id.as_ref().unwrap().clone();
         let saved = self.output_pairs.entry(id).or_default();
+        if saved.main.left == settings.pair.left && saved.main.left == saved.main.right {
+            settings.pair = saved.main;
+        }
         saved.main = settings.pair;
         settings.cue_pair = saved.available(u16::MAX).cue;
         self.route = settings.clone().into();
@@ -110,7 +113,7 @@ impl Playback {
         if let Some(cue) = cue
             && negotiation.restore_asio_cue(cue)
         {
-            settings.cue_pair = Some(cue);
+            settings.cue_pair = negotiation.config().cue_pair;
         }
         settings.pair = negotiation.config().pair;
         let plan = self.hosted_plan(session)?;
@@ -353,18 +356,13 @@ impl Devices {
                 })
             });
             let mut pairs = saved;
-            if let Some((output, _)) = connected
-                && output.pair.left == output.pair.right
-            {
-                pairs.main = output.pair;
-            }
             let live = output_routing::asio_pair_fields(
                 ui,
                 connected.map(|(_, channels)| (channels.supported_outputs.as_slice(), pairs.cue)),
                 &mut self.input_pair,
                 &mut self.output_pair,
             );
-            if let Some((output, channels)) = connected {
+            if let Some((_, channels)) = connected {
                 if live {
                     self.output_pair = saved.main.left.min(1023);
                 }
@@ -378,7 +376,7 @@ impl Devices {
                         &channels.supported_outputs,
                         &mut pairs,
                     );
-                    click.picker(ui, output.cue_pair.is_some());
+                    click.picker(ui, pairs.cue.is_some());
                 });
                 if pairs != before {
                     action = Some(Action::SetOutputPairs(id, pairs));

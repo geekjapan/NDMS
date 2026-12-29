@@ -57,7 +57,10 @@ fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
 }
 
 unsafe fn property<T: Copy>(device: u32, selector: u32, scope: u32) -> Option<T> {
-    let mut address = address(selector, scope);
+    unsafe { property_at(device, address(selector, scope)) }
+}
+
+unsafe fn property_at<T: Copy>(device: u32, mut address: AudioObjectPropertyAddress) -> Option<T> {
     let mut bytes = size_of::<T>() as u32;
     let mut value = MaybeUninit::<T>::uninit();
     // The caller selects the documented C type for each fixed-size property.
@@ -84,6 +87,33 @@ pub(crate) fn string_property(device: u32, selector: u32) -> Option<String> {
     // CoreAudio transfers a retained CFString for the device name and UID.
     let owned = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
     Some(owned.to_string())
+}
+
+impl AudioDeviceInfo {
+    /// Read physical element names when the output picker changes, off the callback thread.
+    pub fn output_channel_names(&self) -> Vec<String> {
+        let Some(device) = device_ids()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|candidate| id(*candidate).as_ref() == Some(&self.id))
+        else {
+            return Vec::new();
+        };
+        (1..=self.output_channels.unwrap_or(0))
+            .map(|channel| {
+                let mut addr = address(
+                    objc2_core_audio::kAudioObjectPropertyElementName,
+                    kAudioObjectPropertyScopeOutput,
+                );
+                addr.mElement = u32::from(channel);
+                // CoreAudio returns a retained CFString for the one-based output element.
+                let name =
+                    unsafe { property_at::<*mut CFString>(device, addr) }.and_then(NonNull::new);
+                name.map(|ptr| unsafe { CFRetained::from_raw(ptr) }.to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn is_alive(device: u32) -> bool {
