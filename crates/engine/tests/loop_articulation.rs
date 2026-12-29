@@ -99,17 +99,17 @@ fn an_arrangement_keyswitch_preserves_other_tracks_live_input_release_and_arp_ph
     }
 }
 
-struct Output(SyncSender<MidiEventKind>);
+struct Output(SyncSender<(u8, MidiEventKind)>);
 
 impl ExternalMidiOutput for Output {
     fn submit(&mut self, events: &[ExternalMidiEvent], _: f64) {
         for event in events {
-            self.0.try_send(event.kind).unwrap();
+            self.0.try_send((event.channel, event.kind)).unwrap();
         }
     }
 
     fn flush(&mut self) {
-        self.0.try_send(MidiEventKind::AllNotesOff).unwrap();
+        self.0.try_send((0, MidiEventKind::AllNotesOff)).unwrap();
     }
 }
 
@@ -117,34 +117,51 @@ impl ExternalMidiOutput for Output {
 fn wrap_releases_only_crossing_clip_notes_and_switches_before_chasing_the_latch() {
     use MidiEventKind::{AllNotesOff, ArticulationAction as Action, NoteOff};
 
-    let mut renderer = renderer(0.125, false, true);
-    let (send, events) = sync_channel(128);
-    assert!(renderer.connect_external_midi(1, Box::new(Output(send))));
-    renderer.process(&mut [[0.; 2]; SEAM]);
-    for _ in 0..3 {
-        let previous = events.try_iter().collect::<Vec<_>>();
-        assert!(
-            previous
+    for (start, span) in [(0., SEAM), (0.125, SEAM - 3000)] {
+        let mut renderer = renderer(start, false, true);
+        let (send, events) = sync_channel(128);
+        assert!(renderer.connect_external_midi(1, Box::new(Output(send))));
+        renderer.process(&mut [[0.; 2]; SEAM]);
+        for _ in 0..3 {
+            let previous = events.try_iter().collect::<Vec<_>>();
+            assert!(
+                previous.iter().any(|(_, kind)| matches!(
+                    kind,
+                    Action(ArticulationAction::KeyOn { pitch: 30, .. })
+                )),
+                "{previous:?}"
+            );
+            renderer.process(&mut [[0.; 2]; 1]);
+            let landing = events.try_iter().collect::<Vec<_>>();
+            assert!(
+                !landing.iter().any(|(_, kind)| *kind == AllNotesOff),
+                "{landing:?}"
+            );
+            assert!(
+                matches!(landing.first(), Some((_, NoteOff { pitch: 62, .. }))),
+                "{landing:?}"
+            );
+            let edges = landing
                 .iter()
-                .any(|kind| matches!(kind, Action(ArticulationAction::KeyOn { pitch: 30, .. }))),
-            "{previous:?}"
-        );
-        renderer.process(&mut [[0.; 2]; 1]);
-        let landing = events.try_iter().collect::<Vec<_>>();
-        assert!(!landing.contains(&AllNotesOff), "{landing:?}");
-        assert!(
-            matches!(landing.first(), Some(NoteOff { pitch: 62, .. })),
-            "{landing:?}"
-        );
-        let edges = landing
-            .iter()
-            .filter_map(|kind| match kind {
-                Action(ArticulationAction::KeyOn { pitch, .. }) => Some((*pitch, true)),
-                Action(ArticulationAction::KeyOff { pitch, .. }) => Some((*pitch, false)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(edges, [(30, false), (24, true)]);
-        renderer.process(&mut [[0.; 2]; 5999]);
+                .filter_map(|(channel, kind)| match kind {
+                    Action(ArticulationAction::KeyOn { pitch, .. }) => {
+                        Some((*channel, *pitch, true))
+                    }
+                    Action(ArticulationAction::KeyOff { pitch, .. }) => {
+                        Some((*channel, *pitch, false))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(edges, [(1, 30, false), (0, 24, true)]);
+            renderer.process(&mut [[0.; 2]; 959]);
+            assert!(events.try_iter().next().is_none());
+            renderer.process(&mut [[0.; 2]; 1]);
+            assert!(matches!(
+                events.try_iter().collect::<Vec<_>>().as_slice(),
+                [(0, Action(ArticulationAction::KeyOff { pitch: 24, .. }))]
+            ));
+            renderer.process(&mut vec![[0.; 2]; span - 961]);
+        }
     }
 }
