@@ -1835,8 +1835,13 @@ impl Editor {
             key_painter.rect_filled(key, 0.0, key_fill);
             if held
                 || pitches.compact
-                || pitch.is_multiple_of(12)
-                || grid.row_height >= MIN_FULL_LABEL_ROW && (self.label_all_notes || in_scale)
+                || pad.is_some()
+                || if self.scale.enabled {
+                    in_scale && (pitch.is_multiple_of(12) || grid.row_height >= MIN_FULL_LABEL_ROW)
+                } else {
+                    pitch.is_multiple_of(12)
+                        || grid.row_height >= MIN_FULL_LABEL_ROW && self.label_all_notes
+                }
             {
                 let name = pad
                     .filter(|(_, name)| !name.is_empty())
@@ -1849,7 +1854,9 @@ impl Editor {
                     if held { BASE } else { MUTED },
                 );
             }
-            let tone = if in_scale {
+            let tone = if in_scale && usize::from(pitch) % 12 == self.scale.root {
+                mix(PANEL, SELECTED, 0.5)
+            } else if in_scale {
                 PANEL
             } else if black {
                 WELL
@@ -2166,6 +2173,8 @@ impl Editor {
                     offset: 0.,
                     rect,
                 };
+                self.scale
+                    .hatch(&body, shown.rect, shown.note.note.pitch as i32);
                 self.placement.paint_overlap(&body, grid, shown);
                 shown.paint_expression(&body, grid, selected, expression_preview.get(&note.id));
             }
@@ -2758,39 +2767,93 @@ impl Editor {
     }
 
     fn note_properties(&mut self, ui: &mut Ui, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
-        let target = clips.active.target;
-        let Some(note) = self.note else {
+        let members = self.selected_roll_notes(clips, self.note);
+        let Some(primary) = members.first() else {
             ui.add_enabled_ui(!self.dragging_notes() && !self.tools.active(), |ui| {
                 self.pitch_expression
                     .show(ui, clips, &self.selected_notes, out);
             });
             return;
         };
-        let data = &target.data["notes"][self.note_index];
+        let note = primary.id;
+        let target = primary.clip.target;
+        let data = primary.data();
+        let multi = members.len() > 1;
         ui.push_id(note, |ui| {
             ui.horizontal_wrapped(|ui| {
+                if multi {
+                    let mut low = 127;
+                    let mut high = 0;
+                    let mut quiet = 127;
+                    let mut loud = 0;
+                    for member in &members {
+                        let pitch = member.note.pitch as u8;
+                        let v =
+                            (number(&member.data()["velocity"], 1.) * 127.).round_ties_even() as u8;
+                        low = low.min(pitch);
+                        high = high.max(pitch);
+                        quiet = quiet.min(v);
+                        loud = loud.max(v);
+                    }
+                    ui.label(secondary(format!(
+                        "{} notes · Pitch {low}–{high} · Velocity {quiet}–{loud}",
+                        members.len()
+                    )));
+                }
                 let pitch = number(&data["pitch"], 60.0);
                 if let Some(value) = numeric_edit(ui, "Pitch", pitch, 0.0..=127.0, 1.0) {
-                    out.push(Command::SetNotePitch {
-                        note,
-                        pitch: value.round() as u8,
-                    });
+                    let pitch = value.round() as u8;
+                    out.extend(
+                        members
+                            .iter()
+                            .filter(|n| n.note.pitch as u8 != pitch)
+                            .map(|n| Command::SetNotePitch { note: n.id, pitch }),
+                    );
                 }
-                let start = number(&data["start"], 0.0);
-                if let Some(value) = numeric_edit(ui, "Start", start, 0.0..=1e6, 0.125) {
-                    out.push(Command::MoveNote { note, start: value });
-                }
-                if let Some(value) = numeric_edit(
-                    ui,
-                    "Length",
-                    number(&data["length"], 1.0),
-                    MIN_LENGTH..=1e6,
-                    0.125,
-                ) {
-                    out.push(Command::SetNoteLength {
-                        note,
-                        length: value,
-                    });
+                if !multi {
+                    let start = number(&data["start"], 0.0);
+                    let bounds = primary.clip.source_bounds();
+                    let end = bounds.end;
+                    let length = number(&data["length"], MIN_LENGTH);
+                    if let Some(value) = numeric_edit(
+                        ui,
+                        "Start",
+                        start,
+                        bounds.start..=(end - length).max(bounds.start),
+                        0.125,
+                    ) {
+                        out.push(Command::MoveNote { note, start: value });
+                    }
+                    if let Some(value) = numeric_edit(
+                        ui,
+                        "Length",
+                        length,
+                        MIN_LENGTH..=(end - start).max(MIN_LENGTH),
+                        0.125,
+                    ) {
+                        if value < length && data["mpe"].is_object() {
+                            out.push(Command::TransformMidiNotes {
+                                clip: target.id,
+                                changes: vec![(
+                                    note,
+                                    Some(ndms_session::SessionNote {
+                                        pitch: pitch as u8,
+                                        start,
+                                        length: value,
+                                        velocity: number(&data["velocity"], 1.),
+                                        articulation: data["articulation"].as_u64().unwrap_or(0)
+                                            as u32,
+                                    }),
+                                )],
+                                additions: Vec::new(),
+                            });
+                        } else {
+                            out.push(Command::SetNoteLength {
+                                note,
+                                length: value,
+                            });
+                        }
+                    }
                 }
                 let (value, _, readout) = live_numeric_edit(
                     ui,
@@ -2804,10 +2867,15 @@ impl Editor {
                     self.wheel_velocity(ui, clips, None, out);
                 }
                 if let Some(value) = value {
-                    out.push(Command::SetNoteVelocity {
-                        note,
-                        velocity: value,
-                    });
+                    out.extend(
+                        members
+                            .iter()
+                            .filter(|n| number(&n.data()["velocity"], 1.) != value)
+                            .map(|n| Command::SetNoteVelocity {
+                                note: n.id,
+                                velocity: value,
+                            }),
+                    );
                 }
                 let art = data["articulation"].as_u64();
                 let map = &target.track_data["articulationMap"];

@@ -772,3 +772,53 @@ fn velocity_readout_moves_the_group_by_ten_and_stops_at_the_first_limit() {
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.velocities(), original);
 }
+
+#[test]
+fn f0495_typed_pitch_and_velocity_apply_to_the_group_but_leave_unselected_notes_unchanged() {
+    for (label, input) in [("0.6", "0.45"), ("58", "63")] {
+        let mut roll = Roll::new();
+        roll.editor.clip_panel.midi.shown = false;
+        let before = roll.session.document().manifest().clone();
+        let [first, second, _] = roll.notes().map(|r| r.center());
+        roll.click(first, Modifiers::NONE);
+        roll.click(second, Modifiers::SHIFT);
+        let output = roll.frame(vec![]).0;
+        let field = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().parse::<f64>() == label.parse::<f64>() => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        roll.click(field, Modifiers::NONE);
+        roll.frame(vec![]);
+        assert!(roll.frame(vec![Event::Text(input.into())]).1.is_empty());
+        let edits = roll.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(edits.len(), 2);
+        roll.apply(&edits);
+        let mut expected = before.clone();
+        for clip in expected["tracks"][0]["midiClips"].as_array_mut().unwrap() {
+            for n in clip["notes"].as_array_mut().unwrap().iter_mut().take(2) {
+                if label == "58" {
+                    n["pitch"] = json!(63);
+                } else {
+                    n["velocity"] = json!(0.45);
+                }
+            }
+        }
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+    }
+}

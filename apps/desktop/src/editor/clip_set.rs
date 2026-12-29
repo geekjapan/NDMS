@@ -1848,6 +1848,8 @@ impl Editor {
                     tone
                 },
             );
+            self.scale
+                .hatch(painter, shown.rect, note.note.pitch as i32);
             self.placement.paint_overlap(painter, grid, shown);
             shown.paint_expression(
                 painter,
