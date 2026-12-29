@@ -21,6 +21,7 @@ pub(in crate::midi_monitor) enum Target {
     Send(TrackId, u8),
     Master,
     Device { id: DeviceId, index: usize },
+    Macro { rack: DeviceId, index: usize },
     Hosted(hosted::Address),
 }
 
@@ -556,7 +557,7 @@ impl Runtime {
                 position.1 = self.knob_position(input, target, position.1 / 2.0)? * 2.0;
                 return Some(target);
             }
-            Target::Device { .. } | Target::Hosted(_) => return None,
+            Target::Device { .. } | Target::Macro { .. } | Target::Hosted(_) => return None,
             Target::Master => {
                 let held = edits
                     .latched_value(AutomationTarget::MasterVolume)

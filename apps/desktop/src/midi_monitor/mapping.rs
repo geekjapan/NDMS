@@ -1510,6 +1510,7 @@ pub(super) struct Edits {
     pub master: Option<(f64, f64)>,
     pub cue_level: Option<(f64, f64)>,
     pub devices: BTreeMap<(DeviceId, usize), (f64, f64)>,
+    pub macros: BTreeMap<(DeviceId, usize), (f64, f64)>,
     pub sends: BTreeMap<(TrackId, u8), (f64, f64)>,
     pub hosted: BTreeMap<(DeviceId, u32), hosted::Edit>,
     pub launches: Vec<super::session_launch::Edge>,
@@ -1622,6 +1623,19 @@ impl Edits {
                             value,
                         };
                         should_send(&command, old, value).then_some(command)
+                    }),
+            )
+            .chain(
+                self.macros
+                    .into_iter()
+                    .filter(|(_, (old, new))| (old - new).abs() > f64::EPSILON)
+                    .map(|((rack, index), (_, value))| Command::EditRack {
+                        rack,
+                        edit: ndms_session::RackEdit::SetMacro {
+                            index,
+                            value: Some(value),
+                            name: None,
+                        },
                     }),
             )
             .chain(

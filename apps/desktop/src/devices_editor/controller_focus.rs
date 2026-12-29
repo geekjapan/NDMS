@@ -143,6 +143,25 @@ impl DeviceEditor {
                 })
                 .collect();
         }
+        if rack_kind(*card).is_some() {
+            let Ok(state) = session.rack_state(card.id) else {
+                return Vec::new();
+            };
+            let macros = state.macro_values.into_iter().zip(state.macro_names);
+            return macros
+                .enumerate()
+                .map(|(index, (value, name))| DeviceKnob::Macro {
+                    device: card.id,
+                    index,
+                    name: if name.is_empty() {
+                        format!("Macro {}", index + 1)
+                    } else {
+                        name
+                    },
+                    value: value.into(),
+                })
+                .collect();
+        }
         parameters::surface_controls(session.document(), card.stage, card.value)
             .into_iter()
             .map(|parameter| parameter.surface_knob(card.id))

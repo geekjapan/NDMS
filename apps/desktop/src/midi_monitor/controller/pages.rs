@@ -41,6 +41,12 @@ pub(super) struct Edit {
 }
 
 fn type_key(kind: DeviceKind, code: i32) -> Option<String> {
+    match (kind, code) {
+        (DeviceKind::Instrument, 3 | 4) => return Some("rack:inst".into()),
+        (DeviceKind::Audio, 5) => return Some("rack:audio".into()),
+        (DeviceKind::Midi, 6) => return Some("rack:midi".into()),
+        _ => {}
+    }
     let slug = registered_slug(kind, code)?;
     Some(match kind {
         DeviceKind::Instrument => format!("builtin:inst:{slug}"),
@@ -85,6 +91,8 @@ static SHIPPED: LazyLock<Layouts> = LazyLock::new(|| {
 const INSTRUMENT: &str = "builtin:inst:";
 /// An instrument's displayed names can repeat and change with its settings. Its ids do not.
 const ID: &str = "id:";
+/// A rack's macro by its number, whatever the musician calls it.
+const MACRO: &str = "macro:";
 
 fn ids(key: &str) -> &'static [ndms_instruments::Parameter] {
     let slug = key.strip_prefix(INSTRUMENT);
@@ -96,6 +104,9 @@ fn ids(key: &str) -> &'static [ndms_instruments::Parameter] {
 
 /// How a page names the parameter at `index`.
 fn reference(key: &str, index: usize, name: &str) -> String {
+    if key.starts_with("rack:") {
+        return format!("{MACRO}{}", index + 1);
+    }
     ids(key)
         .get(index)
         .map_or_else(|| name.to_owned(), |entry| format!("{ID}{}", entry.id))
@@ -107,8 +118,14 @@ fn find<'a>(
     reference: &str,
     mut params: impl Iterator<Item = (usize, &'a str)>,
 ) -> Option<usize> {
-    if let Some(id) = reference.strip_prefix(ID) {
-        let index = ids(key).iter().position(|entry| entry.id == id)?;
+    let index = if let Some(id) = reference.strip_prefix(ID) {
+        Some(ids(key).iter().position(|entry| entry.id == id)?)
+    } else if let Some(number) = reference.strip_prefix(MACRO) {
+        Some(number.parse::<usize>().ok()?.checked_sub(1)?)
+    } else {
+        None
+    };
+    if let Some(index) = index {
         return params.any(|(known, _)| known == index).then_some(index);
     }
     params
@@ -423,7 +440,51 @@ mod tests {
                 .any(|page| page.params.iter().any(Option::is_some))
         };
         let mut left = SHIPPED.iter().filter(|(key, _)| !checked.contains(*key));
-        assert!(left.all(|(key, pages)| key.starts_with("rack:") || !named(pages)));
+        assert!(left.all(|(_, pages)| !named(pages)));
+    }
+
+    #[test]
+    fn f1055_knobs_turn_a_racks_macros_by_number_with_undo() {
+        use crate::midi_monitor::profiles::Catalog;
+        use ndms_session::{Command, RackEdit};
+        let mut session = device(DeviceKind::Audio, 5);
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let rename = Command::EditRack {
+            rack,
+            edit: RackEdit::SetMacro {
+                index: 1,
+                value: None,
+                name: Some("Air".into()),
+            },
+        };
+        session.apply_manual(session.stamp(), &[rename]).unwrap();
+        let before = session.rack_state(rack).unwrap();
+        let mut c = Controller::default();
+        c.preferences.source = Some(Port {
+            id: 1,
+            name: "MiniLab 3 MIDI".into(),
+        });
+        c.rematch_profile(&Catalog::default());
+        c.set_device_knobs(knobs(&session));
+        c.focus_pages(Some(&session));
+        let page = c.device_knob_page(&c.device_knobs);
+        assert_eq!((page.len(), page[1].name()), (8, "Air"));
+        assert_eq!(c.page_name(&c.device_knobs, 0), "Macros");
+        let mut edits = Edits::default();
+        page[1].move_absolute(0.75, &mut edits);
+        session
+            .apply_manual(session.stamp(), &edits.commands_for(Some(&session)))
+            .unwrap();
+        let after = session.rack_state(rack).unwrap();
+        assert_eq!(
+            (after.macro_values[1], &*after.macro_names[1]),
+            (0.75, "Air")
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), after);
     }
 
     #[test]
