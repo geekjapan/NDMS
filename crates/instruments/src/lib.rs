@@ -222,6 +222,9 @@ pub(crate) trait VoiceEngine: Send {
     fn sampler_mut(&mut self) -> Option<&mut sampler::Sampler> {
         None
     }
+    fn grain_mut(&mut self) -> Option<&mut grain::Grain> {
+        None
+    }
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
@@ -843,6 +846,12 @@ impl Instrument {
                     device.set_live_parameter(index, next);
                 }
             }
+        }
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::grain_mut),
+            (previous.device.as_deref_mut()).and_then(VoiceEngine::grain_mut),
+        ) {
+            old.root = next.root;
         }
         self.swap_voices(previous);
     }

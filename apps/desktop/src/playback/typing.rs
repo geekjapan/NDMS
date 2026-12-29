@@ -642,7 +642,7 @@ impl Desktop {
         } else if !commands.is_empty() && !self.recording.busy() {
             let commands = self.controller_parameter_commands(commands);
             let before = self.workspace.as_ref().map(|w| stamp(&w.session));
-            self.edit_with_routing(ctx, true, |session| {
+            self.edit(ctx, |session| {
                 session.apply_manual(session.stamp(), &commands)
             });
             if let Some(previous) = before

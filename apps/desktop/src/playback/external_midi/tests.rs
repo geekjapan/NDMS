@@ -382,7 +382,7 @@ fn routing_mute_keeps_the_other_port_playing_without_retriggering() {
     session
         .apply_manual(session.stamp(), &[Command::SetMute { track, value: true }])
         .unwrap();
-    playback.update_graph_for_change(&ctx, &session, super::super::GraphChange::Routing);
+    playback.update_graph_for_change(&ctx, &session, super::super::GraphChange::Edit);
     wait_for_graph(&mut playback, &ctx, &mut session);
     until(|| log.lock().unwrap().contains(&(2, 0x2082_3c00)));
     let mut words = log.lock().unwrap().clone();
@@ -432,7 +432,7 @@ fn editing_a_destination_and_undoing_it_leave_the_other_track_sounding() {
             1 => session.undo(session.stamp()).unwrap(),
             _ => session.redo(session.stamp()).unwrap(),
         };
-        let change = crate::Desktop::classify_edit(Some(before), &session, playback.playing, false);
+        let change = crate::Desktop::classify_edit(Some(before), &session);
         playback.update_graph_for_change(&ctx, &session, change);
         wait_for_graph(&mut playback, &ctx, &mut session);
         until(|| log.lock().unwrap().contains(&expected_off));

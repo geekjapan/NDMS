@@ -990,7 +990,7 @@ impl Playback {
             self.hosted_workers.clone(),
             GraphDestination::Publish {
                 beat: self.beat,
-                change: GraphChange::Routing,
+                change: GraphChange::Edit,
             },
         );
         match result {
@@ -1637,7 +1637,7 @@ pub(super) mod tests {
             Vec::new(),
             GraphDestination::Publish {
                 beat: 0.0,
-                change: GraphChange::Replace,
+                change: GraphChange::Edit,
             },
         )
         .unwrap();
@@ -1842,7 +1842,7 @@ pub(super) mod tests {
             )),
             destination: GraphDestination::Publish {
                 beat: 0.0,
-                change: GraphChange::Routing,
+                change: GraphChange::Edit,
             },
             hosted_attach: Some(attach),
             _cancel: CancelPreparation(Arc::default()),
@@ -2141,7 +2141,7 @@ pub(super) mod tests {
                 &[ndms_session::Command::SetMute { track, value: true }],
             )
             .unwrap();
-        playback.update_graph_for_change(&ctx, &session, GraphChange::SessionGates);
+        playback.update_graph_for_change(&ctx, &session, GraphChange::Edit);
         let deadline = Instant::now() + Duration::from_secs(3);
         let target = stamp(&session);
         loop {
@@ -2207,7 +2207,7 @@ pub(super) mod tests {
                 source: Arc::clone(&source),
                 destination: GraphDestination::Publish {
                     beat: 0.0,
-                    change: GraphChange::Routing,
+                    change: GraphChange::Edit,
                 },
                 hosted_attach: Some(request),
                 _cancel: CancelPreparation(Arc::default()),
@@ -2511,7 +2511,7 @@ pub(super) mod tests {
             Vec::new(),
             GraphDestination::Publish {
                 beat: 0.0,
-                change: GraphChange::Replace,
+                change: GraphChange::Edit,
             },
         )
         .unwrap();

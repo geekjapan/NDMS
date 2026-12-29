@@ -1747,7 +1747,7 @@ impl Desktop {
         {
             GraphChange::Presentation
         } else {
-            GraphChange::Replace
+            GraphChange::Edit
         };
         let assistant_previous = workspace.session.document_identity().upgrade();
         let adopted = match previous {
@@ -1837,7 +1837,34 @@ impl Desktop {
             &mut ProjectSession,
         ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
     ) {
-        self.edit_with_routing(ctx, false, edit);
+        if self.strata_busy() {
+            return;
+        }
+        let follows_tempo = self.take_follows_tempo();
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let previous = workspace.session.stamp();
+        let tempo = workspace.session.playback_tempo().ok();
+        let routing = self
+            .playback
+            .has_graph()
+            .then(|| RoutingEdit::before(&workspace.session));
+        match edit(&mut workspace.session) {
+            Ok(stamp) if stamp != previous => {
+                let moved = workspace.session.playback_tempo().ok() != tempo;
+                let mut change = Self::classify_edit(routing, &workspace.session);
+                if follows_tempo
+                    && moved
+                    && let Some(before) = tempo
+                {
+                    change = self.carry_take_tempo(before).unwrap_or(change);
+                }
+                self.revision_changed_for_graph(ctx, change);
+            }
+            Ok(_) => {}
+            Err(error) => self.error("Could not edit project", error),
+        }
     }
 
     /// Undo or redo, then show the devices that the step carried to another track.
@@ -2223,76 +2250,18 @@ impl Desktop {
         }
     }
 
-    fn edit_with_routing(
-        &mut self,
-        ctx: &Context,
-        route_while_stopped: bool,
-        edit: impl FnOnce(
-            &mut ProjectSession,
-        ) -> Result<ndms_session::Stamp, ndms_session::SessionError>,
-    ) {
-        if self.strata_busy() {
-            return;
-        }
-        let follows_tempo = self.take_follows_tempo();
-        let Some(workspace) = &mut self.workspace else {
-            return;
-        };
-        let previous = workspace.session.stamp();
-        let tempo = workspace.session.playback_tempo().ok();
-        let routing = self
-            .playback
-            .has_graph()
-            .then(|| RoutingEdit::before(&workspace.session));
-        match edit(&mut workspace.session) {
-            Ok(stamp) if stamp != previous => {
-                let moved = workspace.session.playback_tempo().ok() != tempo;
-                let mut change = Self::classify_edit(
-                    routing,
-                    &workspace.session,
-                    self.playback.playing,
-                    route_while_stopped,
-                );
-                if follows_tempo
-                    && moved
-                    && let Some(before) = tempo
-                {
-                    change = self.carry_take_tempo(before).unwrap_or(change);
-                }
-                self.revision_changed_for_graph(ctx, change);
-            }
-            Ok(_) => {}
-            Err(error) => self.error("Could not edit project", error),
-        }
-    }
-
-    fn classify_edit(
-        routing: Option<RoutingEdit>,
-        session: &ProjectSession,
-        playing: bool,
-        route_while_stopped: bool,
-    ) -> GraphChange {
+    fn classify_edit(routing: Option<RoutingEdit>, session: &ProjectSession) -> GraphChange {
         if let Some(change) = routing.as_ref().and_then(|r| r.tempo_change(session)) {
             return change;
         }
         match routing {
             Some(before) if before.presentation_only(session) => GraphChange::Presentation,
-            Some(before) if before.instrument_controls(session) => GraphChange::Routing,
-            Some(before) if before.morphing_inserts_only(session) => GraphChange::Routing,
-            Some(before) if (playing || route_while_stopped) && before.matches(session) => {
-                GraphChange::Routing
-            }
-            Some(before) if before.midi_notes_only(session) => GraphChange::MidiNotes,
-            Some(_) if !playing => GraphChange::Replace,
-            Some(before) => before
-                .resized_session_slot(session)
-                .map_or(GraphChange::Replace, GraphChange::SessionSlotLength),
-            None => GraphChange::Replace,
+            _ => GraphChange::Edit,
         }
     }
 
     fn revision_changed(&mut self, ctx: &Context) {
-        self.revision_changed_for_graph(ctx, GraphChange::Replace);
+        self.revision_changed_for_graph(ctx, GraphChange::Edit);
     }
 
     fn revision_changed_for_graph(&mut self, ctx: &Context, change: GraphChange) {
@@ -2716,8 +2685,7 @@ impl Desktop {
                 scripts.finish(&mut workspace.session);
             }
             if workspace.session.stamp() != before {
-                let change =
-                    Self::classify_edit(routing, &workspace.session, self.playback.playing, false);
+                let change = Self::classify_edit(routing, &workspace.session);
                 self.revision_changed_for_graph(ctx, change);
             }
             if let Some((task, error)) = automation_error {
@@ -3510,12 +3478,7 @@ impl Desktop {
                         },
                         meters.as_ref(),
                     ) {
-                        let change = Self::classify_edit(
-                            routing,
-                            &workspace.session,
-                            self.playback.playing,
-                            false,
-                        );
+                        let change = Self::classify_edit(routing, &workspace.session);
                         self.revision_changed_for_graph(ctx, change);
                     }
                 }
@@ -4180,12 +4143,7 @@ impl Desktop {
                             )
                         },
                     ) {
-                        let change = Self::classify_edit(
-                            before,
-                            &workspace.session,
-                            self.playback.playing,
-                            false,
-                        );
+                        let change = Self::classify_edit(before, &workspace.session);
                         self.revision_changed_for_graph(ctx, change);
                     }
                 }
@@ -4961,10 +4919,10 @@ impl Desktop {
         );
         if workspace.session.stamp() != previous {
             let change = if previous != before_script {
-                GraphChange::Replace
+                GraphChange::Edit
             } else {
                 clock
-                    .filter(|_| change == GraphChange::Replace)
+                    .filter(|_| change == GraphChange::Edit)
                     .and_then(|clock| clock.tempo_change(&workspace.session))
                     .unwrap_or(change)
             };

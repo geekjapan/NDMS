@@ -443,20 +443,18 @@ fn grain_browser_drop_commits_real_pcm_and_paints_the_live_cloud_on_it() {
 }
 
 #[test]
-fn grain_legacy_edits_keep_held_notes_but_a_root_change_requires_repreparation() {
-    use crate::playback::RoutingEdit;
+fn grain_legacy_edits_and_a_new_root_keep_held_notes() {
+    use crate::playback::Follower;
 
     let mut manifest = document().manifest().clone();
     manifest["tracks"][0]["instrument"]["sampler"] = json!({"params":[0.125,0.5],"rootNote":60});
     let mut session = ProjectSession::new(document().with_manifest(manifest).unwrap());
     let track = session.track_id(0).unwrap();
     let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
-    let mut playing = Renderer::prepare(session.document(), 48_000).unwrap();
-    let mut out = [[0.; 2]; 2048];
-    playing.process(&mut out);
+    let sounds = |pcm: &[[f32; 2]]| pcm.iter().flatten().any(|s| s.abs() > 0.001);
+    let mut playing = Follower::new(&session);
+    assert!(sounds(&playing.render(2048)));
     for (index, value) in [(0, 0.55), (19, 0.), (19, 0.8)] {
-        let before = RoutingEdit::before(&session);
-        let old = session.document().clone();
         session
             .apply_manual(
                 session.stamp(),
@@ -467,15 +465,10 @@ fn grain_legacy_edits_keep_held_notes_but_a_root_change_requires_repreparation()
                 }],
             )
             .unwrap();
-        assert!(before.instrument_controls(&session));
-        let mut next = Renderer::prepare(session.document(), 48_000).unwrap();
-        let map = ndms_engine::GraphMap::in_place(&old, session.document());
-        assert!(next.continue_from(&mut playing, &map));
-        next.process(&mut out);
-        assert_eq!(out.iter().flatten().any(|s| s.abs() > 0.001), value != 0.);
-        playing = next;
+        playing.follow(&session);
+        assert_eq!(sounds(&playing.render(2048)), value != 0.);
     }
-    let before = RoutingEdit::before(&session);
+    // Nota sets the root on the running device (devices/EngineDevices.cpp 497-504).
     session
         .apply_manual(
             session.stamp(),
@@ -486,7 +479,8 @@ fn grain_legacy_edits_keep_held_notes_but_a_root_change_requires_repreparation()
             }],
         )
         .unwrap();
-    assert!(!before.instrument_controls(&session));
+    playing.follow(&session);
+    assert!(sounds(&playing.render(2048)));
 }
 
 #[test]

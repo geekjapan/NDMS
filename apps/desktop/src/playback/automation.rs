@@ -484,7 +484,7 @@ mod tests {
                 Vec::new(),
                 super::super::GraphDestination::Publish {
                     beat: 0.0,
-                    change: crate::playback::GraphChange::Replace,
+                    change: crate::playback::GraphChange::Edit,
                 },
             )
             .unwrap();

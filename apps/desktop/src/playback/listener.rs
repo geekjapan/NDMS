@@ -146,7 +146,7 @@ impl Playback {
             return;
         }
         let change = if self.listener_graph.transport == desired.transport {
-            GraphChange::Routing
+            GraphChange::Edit
         } else {
             GraphChange::Tempo
         };
