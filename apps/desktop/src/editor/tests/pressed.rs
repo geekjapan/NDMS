@@ -5,7 +5,7 @@ use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent, Renderer};
 use ndms_realtime::{GraphStamp, connect};
 
 #[test]
-fn only_the_open_tracks_live_key_and_matching_row_are_highlighted() {
+fn a_pressed_pitch_highlights_its_key_and_its_row() {
     let (source, ctx) = fixture();
     let mut manifest = source.document().manifest().clone();
     manifest["tracks"][0]["instrument"] = json!({"kind":0});

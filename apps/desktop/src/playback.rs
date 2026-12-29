@@ -4100,6 +4100,12 @@ impl Playback {
             })
     }
 
+    /// The keys held on the computer keyboard, game controllers and phones, whatever track they
+    /// play (EngineRecordingMidi.cpp:66-82, 335-350).
+    pub(crate) fn input_pitches(&self) -> u128 {
+        self.keyboard_pitches() | self.remote_input.pitches()
+    }
+
     pub(crate) fn pressed_pitches(
         &mut self,
         session: &ProjectSession,

@@ -1708,9 +1708,8 @@ impl Desktop {
         };
         let pitches =
             track.and_then(|track| self.playback.pressed_pitches(&workspace.session, track));
-        // The computer keyboard still drives the roll when no audio graph is available.
-        workspace.editor.pressed_pitches =
-            pitches.unwrap_or_else(|| self.playback.keyboard_pitches());
+        // The keys of the player light up regardless of routing and without an audio graph.
+        workspace.editor.pressed_pitches = self.playback.input_pitches() | pitches.unwrap_or(0);
         if pitches.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
         }
