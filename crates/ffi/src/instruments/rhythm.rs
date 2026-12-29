@@ -1699,7 +1699,8 @@ mod tests {
             },
             history::{
                 nota_engine_can_redo, nota_engine_can_undo, nota_engine_clear_undo_history,
-                nota_engine_redo, nota_engine_undo,
+                nota_engine_redo, nota_engine_undo, nota_engine_undo_group_begin,
+                nota_engine_undo_group_end,
             },
         };
 
@@ -1712,10 +1713,11 @@ mod tests {
                 NotaResult::Ok
             )
         };
-        let gesture = |value| {
-            unsafe { nota_track_begin_automation_write(e, t, 3, -1, -1, c"macro1".as_ptr(), 0) };
-            set(85, value);
-            unsafe { nota_track_end_automation_write(e, t, 3, -1, -1, c"macro1".as_ptr()) };
+        let gesture = |index: usize, value| {
+            let id = [c"macro1", c"macro2"][index].as_ptr();
+            unsafe { nota_track_begin_automation_write(e, t, 3, -1, -1, id, 0) };
+            set(85 + index as i32, value);
+            unsafe { nota_track_end_automation_write(e, t, 3, -1, -1, id) };
         };
         let values = || {
             (
@@ -1732,11 +1734,11 @@ mod tests {
             set(5, 0.25);
             nota_rhythm_voice_device_param_set(e, t, 0, 0, 0, -3.);
             nota_engine_clear_undo_history(e);
-            gesture(value);
+            gesture(0, value);
             let recalled = (value, value, -12. * value);
             assert_eq!(values(), recalled);
             assert_eq!(nota_engine_can_undo(e), 1);
-            gesture(value);
+            gesture(0, value);
             set(6, 0.625);
             assert_eq!(nota_engine_undo(e), NotaResult::Ok);
             assert_eq!(values(), (0.75, 0.25, -3.));
@@ -1746,6 +1748,19 @@ mod tests {
             assert_eq!(nota_engine_redo(e), NotaResult::Ok);
             assert_eq!(values(), recalled);
         }
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 1, 0, -1, 5, 0., 1.), 2);
+        assert_eq!(nota_rhythm_add_macro_mapping(e, t, 1, 0, 0, 0, 0., -12.), 3);
+        set(5, 0.25);
+        let manual = values();
+        nota_engine_undo_group_begin(e);
+        gesture(0, 0.625);
+        gesture(1, 0.75);
+        nota_engine_undo_group_end(e);
+        assert_eq!(values(), (0.625, 0.75, -9.));
+        assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+        assert_eq!(values(), manual);
+        assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+        assert_eq!(values(), (0.625, 0.75, -9.));
     }
 
     #[test]
