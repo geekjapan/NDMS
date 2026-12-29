@@ -220,7 +220,13 @@ impl<'a> Pairing<'a> {
             "WavetableDto" => (&["osc"], &[]),
             _ => return None,
         };
-        for keys in [strong, weak] {
+        // Piano-roll auto expansion changes length while the clip stays on its beat.
+        let resize: &[&str] = if record == "MidiClipDto" && original["startBeat"].is_number() {
+            &["startBeat", "clipSourceId"]
+        } else {
+            &[]
+        };
+        for keys in [strong, weak, resize] {
             if !keys
                 .iter()
                 .any(|key| original.get(key).is_some_and(|value| !value.is_null()))
