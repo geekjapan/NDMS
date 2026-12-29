@@ -226,7 +226,7 @@ mod tests {
             let Some(Role::Action(action)) = read(&entry) else {
                 panic!("a profile cannot use {id}")
             };
-            self.dispatch_profile_action(ctx, action);
+            self.dispatch_profile_action(ctx, action, false);
         }
     }
 
@@ -266,7 +266,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        app.dispatch_profile_action(ctx, action);
+                        app.dispatch_profile_action(ctx, action, false);
                     },
                 );
                 assert_eq!(app.view, if focused { expected } else { before });
@@ -327,17 +327,17 @@ mod tests {
         let (mut app, ctx) = keylab_for_test(
             json!({"formatVersion":39,"tracks":[{"type":0},{"type":0},{"type":0}]}),
         );
-        app.dispatch_profile_action(&ctx, turn(125).unwrap());
+        app.dispatch_profile_action(&ctx, turn(125).unwrap(), false);
         let workspace = app.workspace.as_ref().unwrap();
         assert_eq!(workspace.selected_track(), workspace.session.track_id(0));
-        app.dispatch_profile_action(&ctx, turn(127).unwrap());
+        app.dispatch_profile_action(&ctx, turn(127).unwrap(), false);
         let workspace = app.workspace.as_ref().unwrap();
         assert_eq!(workspace.selected_track(), workspace.session.track_id(2));
-        app.dispatch_profile_action(&ctx, Tempo(1));
+        app.dispatch_profile_action(&ctx, Tempo(1), false);
         assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 121.0);
-        app.dispatch_profile_action(&ctx, Undo);
+        app.dispatch_profile_action(&ctx, Undo, false);
         assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 120.0);
-        app.dispatch_profile_action(&ctx, Redo);
+        app.dispatch_profile_action(&ctx, Redo, false);
         assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 121.0);
     }
 }

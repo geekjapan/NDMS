@@ -1027,7 +1027,7 @@ impl crate::Desktop {
         }
         self.midi_monitor.controller.applying_profile_at = Some(timestamp);
         self.midi_monitor.companion.applying_profile_at = Some(timestamp);
-        self.dispatch_profile_action(ctx, action);
+        self.dispatch_profile_action(ctx, action, companion);
         self.midi_monitor.controller.applying_profile_at = None;
         self.midi_monitor.companion.applying_profile_at = None;
     }
@@ -1045,7 +1045,12 @@ impl crate::Desktop {
         }
     }
 
-    fn dispatch_profile_action(&mut self, ctx: &Context, action: profiles::ProfileAction) {
+    fn dispatch_profile_action(
+        &mut self,
+        ctx: &Context,
+        action: profiles::ProfileAction,
+        companion: bool,
+    ) {
         use crate::{
             Action, View,
             record::RecordingAction,
@@ -1056,7 +1061,7 @@ impl crate::Desktop {
         if let Steps(pair, steps) = action {
             if let Some(action) = pair.action(steps) {
                 for _ in 0..steps.unsigned_abs() {
-                    self.dispatch_profile_action(ctx, action);
+                    self.dispatch_profile_action(ctx, action, companion);
                 }
             }
             return;
@@ -1168,7 +1173,13 @@ impl crate::Desktop {
                 return;
             }
             Page(direction) => {
-                self.midi_monitor.controller.step_knob_page(direction);
+                let monitor = &mut self.midi_monitor;
+                let sender = if companion {
+                    &mut monitor.companion
+                } else {
+                    &mut monitor.controller
+                };
+                sender.step_knob_page(direction);
                 ctx.request_repaint();
                 return;
             }
@@ -1533,10 +1544,10 @@ fn f1055_bundled_transport_and_jog_respect_edges_and_simulator_scope() {
         &ctx,
         false,
     ));
-    app.dispatch_profile_action(&ctx, ProfileAction::Track(1));
+    app.dispatch_profile_action(&ctx, ProfileAction::Track(1), false);
     let workspace = app.workspace.as_ref().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(1));
-    app.dispatch_profile_action(&ctx, ProfileAction::Track(-1));
+    app.dispatch_profile_action(&ctx, ProfileAction::Track(-1), false);
     let workspace = app.workspace.as_ref().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(0));
 
@@ -3141,6 +3152,37 @@ fn f1055_touch_overrides_only_a_nonempty_volume_lane_without_project_edits() {
     assert_eq!(session.automation_override_count(), 1);
     assert_eq!(session.document().manifest(), &original);
     assert!(app.hardware_fader_targets().is_empty());
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[test]
+fn f1055_a_page_button_turns_the_page_of_its_own_controller() {
+    let (mut app, ctx) = hardware_for_test(serde_json::json!({
+        "formatVersion": 39,
+        "tracks": [{"type": 1, "instrument": {"kind": 0}}],
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let knobs = |editor: &mut crate::devices_editor::DeviceEditor| {
+        editor.hardware_knobs(session, track, None)
+    };
+    let monitor = &mut app.midi_monitor;
+    let main = knobs(&mut app.device_editor);
+    monitor.controller.set_device_knobs(main);
+    let companion = knobs(&mut app.device_editor);
+    monitor.companion.set_device_knobs(companion);
+    let mut turn = |direction, companion| {
+        let action = profiles::ProfileAction::Page(direction);
+        app.dispatch_ordered_profile_action(&ctx, action, 1, companion);
+        [&app.midi_monitor.controller, &app.midi_monitor.companion]
+            .map(|controller| controller.profile.surface_page)
+    };
+    assert_eq!(turn(1, true), [0, 1]);
+    assert_eq!(turn(1, false), [1, 1]);
+    assert_eq!(turn(-1, true), [1, 0]);
 }
 
 #[cfg(all(
