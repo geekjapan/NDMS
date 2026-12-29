@@ -33,6 +33,8 @@ mod silent;
 mod wasapi;
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
 mod wasapi_format;
+#[cfg(any(target_os = "macos", test))]
+mod workgroup;
 pub use audition::SamplePreview;
 pub use input::{
     Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
