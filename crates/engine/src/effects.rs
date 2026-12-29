@@ -124,7 +124,9 @@ impl Insert {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            Self::Hosted(hosted) => hosted.process(frames, context.start_frame, &[]),
+            Self::Hosted(hosted) => {
+                hosted.process_with_sidechain(frames, context.start_frame, &[], context.sidechain)
+            }
         }
     }
 
@@ -1190,7 +1192,8 @@ impl Effects {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Insert::Hosted(hosted) = effect {
-            hosted.process(frames, start, &[]);
+            let key = effect_sidechain(tracks, key, 0, frames.len());
+            hosted.process_with_sidechain(frames, start, &[], key);
             return false;
         }
         let previews = self
