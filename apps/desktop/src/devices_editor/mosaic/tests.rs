@@ -768,3 +768,92 @@ fn mosaic_waveform_edits_large_stereo_sample_after_reopen() {
         .markers;
     assert_eq!(markers, [0.0, end, -1.0, -1.0]);
 }
+
+impl Harness {
+    fn edit_number(&mut self, label: &str, value: f64) {
+        use eframe::egui::accesskit::{Action, ActionData, ActionRequest};
+        let tree = self.render().platform_output.accesskit_update.unwrap();
+        let (target, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(Action::SetValue))
+            .unwrap_or_else(|| panic!("missing control {label}"));
+        let (_, commands) = self.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            target: *target,
+            action: Action::SetValue,
+            data: Some(ActionData::NumericValue(value)),
+        })]);
+        assert_eq!(commands.len(), 1, "{label}");
+        self.session
+            .apply_manual(self.session.stamp(), &commands)
+            .unwrap();
+    }
+
+    fn click_edit(&mut self, label: &str) {
+        let pos = text_position(&self.render().shapes, label);
+        let (_, commands) = self.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+        assert_eq!(commands.len(), 1, "{label}");
+        self.session
+            .apply_manual(self.session.stamp(), &commands)
+            .unwrap();
+    }
+}
+
+#[test]
+fn mosaic_layers_edit_round_robin_and_group_exclusions_as_single_gestures() {
+    let mut h = Harness::new();
+    let before = h.session.mosaic_layout(h.track).unwrap();
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "Groups"));
+    h.edit_number("Group gain (dB)", -6.5);
+    h.edit_number("Group tune (cents)", 14.);
+    h.edit_number("Seq len", 3.);
+    h.click_edit("No repeat");
+    h.edit_number("Exclusive group", 24.);
+    h.edit_number("Off by", 12.);
+    let layout = h.session.mosaic_layout(h.track).unwrap();
+    let group = &layout.groups[0];
+    assert_eq!(
+        (
+            group.gain_db,
+            group.tune_cents,
+            group.steps,
+            group.round_robin
+        ),
+        (-6.5, 14., 3, 2)
+    );
+    assert_eq!(layout.groups[1], before.groups[1]);
+    for i in [0, 1, 3] {
+        assert_eq!(
+            (layout.zones[i].exclusive_group, layout.zones[i].off_by),
+            (24, 12)
+        );
+    }
+    assert_eq!(layout.zones[2], before.zones[2]);
+    h.click_edit("Clear exclusions");
+    assert_eq!(h.zones(), before.zones);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), layout.zones);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), before.zones);
+    h.click_edit("+ Group");
+    let panel = h.render();
+    text_position(&panel.shapes, "3 · Group 3");
+    h.click(text_position(&panel.shapes, "Zones"));
+    h.edit_number("RR step", 3.);
+    assert_eq!(h.zones()[0].step, 3);
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "1 · Group 1"));
+    h.render();
+    h.click_edit("3 · Group 3");
+    h.click_edit("Release trigger");
+    assert_eq!(h.zones()[0].group, 2);
+    assert!(h.zones()[0].release);
+    assert_eq!(h.zones()[1..], before.zones[1..]);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert!(!h.zones()[0].release);
+}
