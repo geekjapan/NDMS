@@ -14,9 +14,6 @@ use super::*;
 use crate::control_automation::Control;
 use ndms_session::{AutomationLaneKey, AutomationTarget};
 
-mod header;
-pub(crate) use header::{HEIGHT as HEADER_MIX_HEIGHT, HeaderMix};
-
 const TOUCH: &str = "mixer-strip-touch";
 
 pub(super) fn take_touch(ctx: &egui::Context, stamp: Stamp) -> Option<(Fader, f64)> {

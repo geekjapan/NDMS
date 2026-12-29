@@ -55,7 +55,6 @@ pub(crate) use cue::{Output as CueOutput, track_key as cue_key};
 pub(crate) use midi_input::show as midi_source_picker;
 pub(crate) use midi_routes::channels as midi_channels;
 pub(crate) use stereo_map::cancel_gesture as cancel_map_gesture;
-pub(crate) use track_faders::{HEADER_MIX_HEIGHT, HeaderMix};
 
 pub(crate) fn map_mix_previews(
     ctx: &egui::Context,

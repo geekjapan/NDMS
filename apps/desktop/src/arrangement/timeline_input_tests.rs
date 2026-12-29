@@ -419,8 +419,6 @@ mod loop_outline_tests;
 #[path = "sizing_tests.rs"]
 mod sizing_tests;
 
-#[path = "header_mix_tests.rs"]
-mod header_mix_tests;
 #[path = "header_routing_tests.rs"]
 mod header_routing_tests;
 
