@@ -112,6 +112,11 @@ pub enum RhythmEdit {
         minimum: f32,
         maximum: f32,
     },
+    SetMacroRange {
+        mapping: usize,
+        minimum: f32,
+        maximum: f32,
+    },
     UnmapMacro {
         mapping: usize,
     },
@@ -293,6 +298,12 @@ fn voice_samples(instrument: &Value) -> Result<[Option<VoiceSample<'_>>; VOICES]
         .iter()
         .enumerate()
     {
+        let reference = match &row["sample"] {
+            Value::Null => continue,
+            Value::String(path) if path.is_empty() => continue,
+            Value::String(path) => path.as_str(),
+            _ => return Err(SessionError::MalformedField("voiceSamples.sample")),
+        };
         let voice = row["voice"]
             .as_u64()
             .and_then(|voice| usize::try_from(voice).ok())
@@ -301,10 +312,6 @@ fn voice_samples(instrument: &Value) -> Result<[Option<VoiceSample<'_>>; VOICES]
         if voice.is_some() {
             return Err(SessionError::InvalidEdit("duplicate Rhythm voice sample"));
         }
-        let reference = row["sample"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or(SessionError::MalformedField("voiceSamples.sample"))?;
         let synth = row["synth"]
             .is_null()
             .then_some(false)
@@ -336,6 +343,29 @@ pub(crate) fn read_fx(
     let bytes = read_bytes(document, instrument)?;
     let layout = Layout::parse(&bytes)?;
     Ok(Tail::read(&bytes[layout.sources + layout.source_len..])?.voice(voice))
+}
+
+pub struct RhythmMacroEditor {
+    pub macros: Vec<RhythmMacro>,
+    /// Opaque inserts keep their slot but cannot receive parameter edits.
+    pub effects: [Vec<Option<RhythmFx>>; VOICES],
+}
+
+impl crate::ProjectSession {
+    pub fn rhythm_macro_editor(&self, track: TrackId) -> Result<RhythmMacroEditor, SessionError> {
+        let index = self
+            .track_index(track)
+            .ok_or(SessionError::UnknownTrack(track))?;
+        let instrument = crate::rhythm_instrument(self.document(), index)?;
+        check_instrument(instrument)?;
+        let bytes = read_bytes(self.document(), instrument)?;
+        let layout = Layout::parse(&bytes)?;
+        let tail = Tail::read(&bytes[layout.sources + layout.source_len..])?;
+        Ok(RhythmMacroEditor {
+            macros: tail.macros(&params(&bytes, layout))?,
+            effects: tail.macro_effects(),
+        })
+    }
 }
 
 pub(crate) fn read_macros(
@@ -427,6 +457,7 @@ pub(crate) fn assign_sample(
     track: TrackId,
     voice: u8,
     asset: PreparedAudio,
+    name: &str,
 ) -> Result<(), SessionError> {
     let index = edit.track_index(track)?;
     edit.clip_track(index, crate::ClipKind::Midi)?;
@@ -437,7 +468,7 @@ pub(crate) fn assign_sample(
     let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
         "prepared sample has non-UTF-8 reference",
     ))?;
-    let sample = json!({"voice": voice, "sample": path, "synth": false});
+    let sample = json!({"voice": voice, "sample": path, "synth": false, "name": name});
     edit.document = Cow::Owned(edit.document.with_prepared_audio_asset(asset)?);
     let field = &mut edit.manifest["tracks"][index]["instrument"]["voiceSamples"];
     if field.is_null() {
@@ -645,6 +676,16 @@ pub(super) fn apply(
             let index = checked(*index, VOICES)?;
             edit_macro(&mut next, layout, &values, |tail, parameters| {
                 tail.map_macro(index, *target, *minimum, *maximum)?;
+                tail.apply_macro(index, values[MACRO_START + index], parameters)
+            })?;
+        }
+        RhythmEdit::SetMacroRange {
+            mapping,
+            minimum,
+            maximum,
+        } => {
+            edit_macro(&mut next, layout, &values, |tail, parameters| {
+                let index = tail.set_macro_range(*mapping, *minimum, *maximum)?;
                 tail.apply_macro(index, values[MACRO_START + index], parameters)
             })?;
         }

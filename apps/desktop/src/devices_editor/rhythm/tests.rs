@@ -16,6 +16,7 @@ struct Panel {
     session: ProjectSession,
     width: f32,
     scope: Option<[f32; 21]>,
+    waveform: std::cell::RefCell<super::source::Source>,
 }
 
 impl Panel {
@@ -31,6 +32,7 @@ impl Panel {
             session: ProjectSession::new(document),
             width,
             scope: None,
+            waveform: Default::default(),
         }
     }
 
@@ -74,10 +76,18 @@ impl Panel {
                         },
                         &params,
                         &mut commands,
-                        self.scope.as_ref().map(|s| (&s[..], 48_000.0, &[][..])),
+                        super::Live {
+                            waveform: &mut self.waveform.borrow_mut(),
+                            scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
+                            actions: None,
+                        },
                         None,
                     );
-                    assert!(ui.min_rect().right() <= right + 1.0);
+                    assert!(
+                        ui.min_rect().right() <= right + 1.0,
+                        "card expanded to {} past {right}",
+                        ui.min_rect().right()
+                    );
                 });
             },
         );
@@ -424,4 +434,324 @@ fn factory_kits_discard_stale_queued_and_in_flight_requests() {
         assert_eq!(rhythm.current_bank, 1);
         assert_eq!(rhythm.sample_sources, [false; 8]);
     }
+}
+
+#[test]
+fn rhythm_sample_name_and_switch_skip_empty_rows_for_the_same_voice() {
+    let mut panel = Panel::new(340.);
+    let doc = panel.session.document();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["voiceSamples"] = json!([
+        {"voice":0,"sample":"","name":"Unused"},
+        {"voice":0,"sample":"samples/hit.wav","name":"Low hit","synth":true},
+        {"voice":1,"sample":""}
+    ]);
+    panel.session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    let shapes = panel.frame(vec![]).0;
+    tests::text_position(&shapes, "Low hit");
+    assert!(tests::find_text_position(&shapes, "Unused").is_none());
+    panel.apply(panel.click("Snare", Modifiers::NONE));
+    assert!(panel.click("Sample", Modifiers::NONE).is_empty());
+}
+
+#[test]
+fn rhythm_macros_show_and_edit_receivers_on_the_card() {
+    let mut panel = Panel::new(360.);
+    let track = panel.session.track_id(0).unwrap();
+    panel.edit(RhythmEdit::SetMacro {
+        index: 0,
+        name: None,
+        value: Some(0.75),
+    });
+    assert!(panel.click("Macros", Modifiers::NONE).is_empty());
+    assert!(panel.click("Add mapping", Modifiers::NONE).is_empty());
+    panel.apply(panel.click("Decay", Modifiers::NONE));
+    let shapes = panel.frame(vec![]).0;
+    tests::text_position(&shapes, "Kick · Decay");
+    assert_eq!(
+        panel.session.rhythm_state(track).unwrap().parameters[1],
+        0.75
+    );
+    let low = tests::text_position(&shapes, "0.000");
+    let moved = low + egui::vec2(48.0, 0.);
+    assert!(
+        panel
+            .frame(vec![
+                Event::PointerMoved(low),
+                pointer(low, true, Modifiers::NONE)
+            ])
+            .1
+            .is_empty()
+    );
+    assert!(panel.frame(vec![Event::PointerMoved(moved)]).1.is_empty());
+    panel.apply(panel.frame(vec![pointer(moved, false, Modifiers::NONE)]).1);
+    let macros = panel.session.rhythm_macros(track).unwrap();
+    assert!(macros[0].targets[0].minimum > 0.);
+    assert!(panel.session.rhythm_state(track).unwrap().parameters[1] > 0.75);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(
+        panel.session.rhythm_state(track).unwrap().parameters[1],
+        0.75
+    );
+    panel.session.redo(panel.session.stamp()).unwrap();
+    panel.apply(panel.click("Remove", Modifiers::NONE));
+    assert!(
+        panel.session.rhythm_macros(track).unwrap()[0]
+            .targets
+            .is_empty()
+    );
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), macros);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("macros.nota");
+    ndms_storage::save_as(panel.session.document(), &path).unwrap();
+    panel.session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        panel
+            .session
+            .rhythm_macros(panel.session.track_id(0).unwrap())
+            .unwrap(),
+        macros
+    );
+}
+
+#[test]
+fn rhythm_click_auditions_the_selected_pad_only_on_the_current_graph() {
+    let mut panel = Panel::new(248.);
+    let track = panel.session.track_id(0).unwrap();
+    let before = panel.session.stamp();
+    let stamp = ndms_realtime::GraphStamp {
+        generation: before.generation,
+        revision: before.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(panel.session.document(), 48_000).unwrap();
+    let mut editor = crate::devices_editor::DeviceEditor {
+        device_meters: crate::playback::DeviceMeters::observe(&mut renderer, stamp).unwrap(),
+        ..Default::default()
+    };
+    let (_control, mut audio) = ndms_realtime::connect(renderer, stamp);
+    let mut click = |panel: &Panel, label| {
+        let mut frame =
+            |at| tests::frame_at_height(&panel.ctx, &mut editor, &panel.session, track, at, 1050.);
+        let shapes = frame(None).0;
+        let pos = tests::text_position(&shapes, label);
+        frame(Some(pos)).1
+    };
+    assert!(click(&panel, "Rhythm").is_empty());
+    assert!(click(&panel, "Kick").is_empty());
+    assert_eq!(panel.session.stamp(), before);
+    let mut output = [[0.; 2]; 128];
+    for _ in 0..8 {
+        audio.process(&mut output);
+    }
+    assert!(output.iter().flatten().any(|s| s.abs() > 0.001));
+    panel.edit(RhythmEdit::SelectBank { bank: 1 });
+    for _ in 0..800 {
+        audio.process(&mut output);
+    }
+    assert!(click(&panel, "Kick").is_empty());
+    for _ in 0..8 {
+        audio.process(&mut output);
+        assert!(output.iter().flatten().all(|s| s.abs() < 0.001));
+    }
+}
+
+#[test]
+fn rhythm_map_all_replaces_only_matching_receivers_and_keeps_fx_slot_numbers() {
+    let mut panel = Panel::new(248.);
+    let track = panel.session.track_id(0).unwrap();
+    for voice in [0, 0, 3] {
+        panel.edit(RhythmEdit::AddVoiceFx { voice, kind: 4 });
+    }
+    panel.edit(RhythmEdit::SetMacro {
+        index: 0,
+        name: None,
+        value: Some(0.75),
+    });
+    let choose = |panel: &Panel, label| assert!(panel.click(label, Modifiers::NONE).is_empty());
+    let map = |panel: &mut Panel, label| {
+        choose(panel, "Add mapping");
+        if label == "Utility 2 · Gain" {
+            let over = tests::text_position(&panel.frame(vec![]).0, "Decay");
+            panel.frame(vec![
+                Event::PointerMoved(over),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -470.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..20 {
+                panel.frame(vec![]);
+            }
+        }
+        let commands = panel.click(label, Modifiers::NONE);
+        assert!(!commands.is_empty());
+        panel
+            .session
+            .apply_manual(panel.session.stamp(), &commands)
+            .unwrap();
+    };
+    choose(&panel, "Macros");
+    map(&mut panel, "Utility 2 · Gain");
+    choose(&panel, "Voice · Kick");
+    choose(&panel, "All voices");
+    map(&mut panel, "Every Utility (2) · Gain");
+    let fx = panel.session.rhythm_voice_fx(track, 0).unwrap();
+    assert_eq!((fx[0].parameters[0], fx[1].parameters[0]), (12., 12.));
+    assert_eq!(
+        panel.session.rhythm_voice_fx(track, 3).unwrap()[0].parameters[0],
+        12.
+    );
+    let initial = panel.session.rhythm_macros(track).unwrap();
+    assert_eq!(initial[0].targets.len(), 3);
+    map(&mut panel, "Pan");
+    let after = panel.session.rhythm_macros(track).unwrap();
+    assert_eq!(after[0].targets.len(), 11);
+    for v in 0..8 {
+        assert_eq!(
+            panel.session.rhythm_state(track).unwrap().parameters[v * 7 + 6],
+            0.75
+        );
+    }
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), initial);
+    panel.session.redo(panel.session.stamp()).unwrap();
+    map(&mut panel, "Pan");
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), after);
+    choose(&panel, "Macro 2 · 0");
+    choose(&panel, "Voice · Kick");
+    choose(&panel, "Kit");
+    let render = |panel: &Panel| {
+        let doc = panel.session.document();
+        ndms_instruments::render_rhythm_voice(doc, &doc.manifest()["tracks"][0], 0, 0.8)
+            .unwrap()
+            .frames
+    };
+    let before_volume = render(&panel);
+    assert!(before_volume.iter().flatten().any(|v| v.abs() > 0.001));
+    map(&mut panel, "Volume");
+    let macros = panel.session.rhythm_macros(track).unwrap();
+    assert_eq!(macros[1].targets[0].voice, -1);
+    assert_eq!(
+        panel.session.rhythm_state(track).unwrap().parameters[59],
+        0.
+    );
+    assert!(render(&panel).iter().flatten().all(|v| *v == 0.));
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(render(&panel), before_volume);
+    panel.session.redo(panel.session.stamp()).unwrap();
+    assert!(render(&panel).iter().flatten().all(|v| *v == 0.));
+    panel.apply(panel.click("Clear mappings", Modifiers::NONE));
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), after);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_macros(track).unwrap(), macros);
+}
+
+#[test]
+fn rhythm_pad_menu_targets_the_clicked_voice_without_selecting_it() {
+    let mut panel = Panel::new(248.);
+    let doc = panel.session.document();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["voiceSamples"] = json!([
+        {"voice":0,"sample":""},
+        {"voice":0,"sample":"samples/kick.wav"}
+    ]);
+    panel.session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    panel.apply(panel.click("Snare", Modifiers::NONE));
+    let track = panel.session.track_id(0).unwrap();
+    let before = panel.session.rhythm_state(track).unwrap();
+    let menu = |panel: &Panel, label| {
+        let pos = tests::text_position(&panel.frame(vec![]).0, "Kick");
+        let right = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(
+            panel
+                .frame(vec![Event::PointerMoved(pos), right(true), right(false)])
+                .1
+                .is_empty()
+        );
+        panel.click(label, Modifiers::NONE)
+    };
+    panel.apply(menu(&panel, "Play synth"));
+    let synth = panel.session.rhythm_state(track).unwrap();
+    assert_eq!(synth.selected_voice, 1);
+    assert!(!synth.sample_sources[0]);
+    panel.apply(menu(&panel, "Clear steps in A"));
+    let after = panel.session.rhythm_state(track).unwrap();
+    assert_eq!(after.selected_voice, 1);
+    assert!(after.banks[0][0].iter().all(|step| !step.on));
+    assert_eq!(after.banks[0][1..], before.banks[0][1..]);
+    assert_eq!(after.banks[1..], before.banks[1..]);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_state(track).unwrap(), synth);
+    panel.session.undo(panel.session.stamp()).unwrap();
+    assert_eq!(panel.session.rhythm_state(track).unwrap(), before);
+}
+
+#[test]
+fn rhythm_region_shows_pcm_and_discards_it_when_the_next_sample_is_missing() {
+    let mut panel = Panel::new(248.);
+    let doc = panel.session.document();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["voiceSamples"] = json!([
+        {"voice":0,"sample":""},
+        {"voice":1,"sample":"samples/missing.wav"}
+    ]);
+    panel.session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    let track = panel.session.track_id(0).unwrap();
+    let signal = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: (0..12_000)
+            .map(|i| if i % 2 == 0 { [0.5; 2] } else { [-0.5; 2] })
+            .collect(),
+    };
+    panel
+        .session
+        .assign_prepared_sample(
+            panel.session.stamp(),
+            ndms_session::PreparedSampleTarget::RhythmVoice { track, voice: 0 },
+            ndms_project::PreparedAudio::stage(std::sync::Arc::new(signal), 1).unwrap(),
+            60,
+            "Sample 1",
+        )
+        .unwrap();
+    let wait_for = |panel: &Panel, label| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let shapes = panel.frame(vec![]).0;
+            if tests::find_text_position(&shapes, label).is_some() {
+                break shapes;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "missing region display {label}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert!(panel.click("Sample region", Modifiers::NONE).is_empty());
+    let pcm = wait_for(&panel, "0.000 – 0.250 s");
+    let peaks = pcm
+        .iter()
+        .filter(|s| {
+            matches!(s.shape, egui::Shape::LineSegment { points: [a,b], .. }
+        if a.x == b.x && (a.y - b.y).abs() > 20.)
+        })
+        .count();
+    assert!(peaks > 100, "expected visible signal peaks, got {peaks}");
+    panel.edit(RhythmEdit::SetParameters {
+        values: vec![(60, 0.5)],
+    });
+    wait_for(&panel, "0.125 – 0.250 s");
+    panel.session.undo(panel.session.stamp()).unwrap();
+    wait_for(&panel, "0.000 – 0.250 s");
+    panel.apply(panel.click("Snare", Modifiers::NONE));
+    assert!(panel.click("Sample region", Modifiers::NONE).is_empty());
+    let missing = wait_for(&panel, "Waveform unavailable");
+    assert!(tests::find_text_position(&missing, "0.000 – 0.250 s").is_none());
 }

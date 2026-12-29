@@ -641,3 +641,43 @@ fn rhythm_voice_sample_command_matches_authorized_projection_and_redo() {
     assert_eq!(session.rhythm_state(track).unwrap(), after);
     assert!(session.document().prepared_audio(source.path()).is_some());
 }
+
+#[test]
+fn rhythm_drop_selects_the_voice_and_keeps_its_approved_name_after_save() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"instrument":{"kind":12,"voiceSamples":[
+                {"voice":5,"sample":"","extra":6}
+            ]}}]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let before = session.rhythm_state(track).unwrap();
+    session
+        .assign_prepared_sample(
+            session.stamp(),
+            PreparedSampleTarget::RhythmVoice { track, voice: 5 },
+            audio(),
+            60,
+            "Sample 9",
+        )
+        .unwrap();
+    let after = session.rhythm_state(track).unwrap();
+    assert_eq!(after.selected_voice, 5);
+    assert!(after.sample_sources[5]);
+    let dir = tempfile::tempdir().unwrap();
+    let saved = ndms_storage::save_as(session.document(), &dir.path().join("drop.nota")).unwrap();
+    let rows = &saved.manifest()["tracks"][0]["instrument"]["voiceSamples"];
+    assert_eq!(rows[0], json!({"voice":5, "sample":"", "extra":6}));
+    assert_eq!(rows[1]["name"], "Sample 9");
+    let hit = ndms_instruments::render_rhythm_voice(&saved, &saved.manifest()["tracks"][0], 5, 0.8)
+        .unwrap();
+    assert!(hit.frames.iter().flatten().any(|value| value.abs() > 0.001));
+    session.mark_saved_as(saved).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rhythm_state(track).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rhythm_state(track).unwrap(), after);
+}

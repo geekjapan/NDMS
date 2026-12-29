@@ -174,7 +174,10 @@ fn sample_toggle_updates_manifest_with_known_reference_and_roundtrips_bytes() {
     let mut raw = document.manifest().clone();
     raw["tracks"][0]["instrument"]["state"] = json!(reference);
     raw["tracks"][0]["instrument"]["voiceSamples"] = json!([
-        {"voice":2,"sample":"samples/test.wav","synth":true,"extra":17}
+        {"voice":2,"sample":"","future":42},
+        {"voice":3,"sample":null},
+        {"voice":2,"sample":"samples/test.wav","synth":true,"extra":17},
+        {"voice":3}
     ]);
     let mut session = ProjectSession::new(document.with_manifest(raw).unwrap());
     let track = session.track_id(0).unwrap();
@@ -187,13 +190,17 @@ fn sample_toggle_updates_manifest_with_known_reference_and_roundtrips_bytes() {
     assert_eq!(session.stamp(), stamp);
     session.apply(stamp, &[edit(2, true)]).unwrap();
     assert!(session.rhythm_state(track).unwrap().sample_sources[2]);
-    let sample = &session.document().manifest()["tracks"][0]["instrument"]["voiceSamples"][0];
+    let sample = &session.document().manifest()["tracks"][0]["instrument"]["voiceSamples"][2];
     assert_eq!(sample["extra"], 17);
     assert_eq!(sample["synth"], false);
     assert!(bytes(&session).ends_with(&tail));
     let destination = tempfile::tempdir().unwrap();
     let saved =
         ndms_storage::save_as(session.document(), &destination.path().join("saved.nota")).unwrap();
+    let rows = &saved.manifest()["tracks"][0]["instrument"]["voiceSamples"];
+    assert_eq!(rows[0], json!({"voice":2,"sample":"","future":42}));
+    assert_eq!(rows[1], json!({"voice":3,"sample":null}));
+    assert_eq!(rows[3], json!({"voice":3}));
     session.mark_saved_as(saved).unwrap();
     assert!(session.rhythm_state(track).unwrap().sample_sources[2]);
     session.undo(session.stamp()).unwrap();
@@ -270,4 +277,36 @@ fn root_edit_keeps_sample_settings_and_checks_instrument_family() {
     assert!(!session.is_dirty());
     session.redo(session.stamp()).unwrap();
     assert!(session.is_dirty());
+}
+
+#[test]
+fn rhythm_save_keeps_blank_voice_rows_and_refuses_a_missing_asset() {
+    for (sample, can_save) in [
+        (json!(""), true),
+        (json!(null), true),
+        (json!("samples/gone.wav"), false),
+    ] {
+        let base = ProjectDocument::new();
+        let mut raw = base.manifest().clone();
+        raw["tracks"] = json!([{"type":1,"instrument":{"kind":12,
+            "voiceSamples":[{"voice":1,"sample":sample,"future":7}]}}]);
+        let document = base.with_manifest(raw).unwrap();
+        assert_eq!(
+            document.warnings().is_empty(),
+            can_save,
+            "{:?}",
+            document.warnings()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("kit.nota");
+        let result = ndms_storage::save_as(&document, &destination);
+        if can_save {
+            result.unwrap();
+            let saved = ProjectDocument::open(&destination).unwrap();
+            assert_eq!(saved.manifest()["tracks"], document.manifest()["tracks"]);
+        } else {
+            assert!(result.is_err());
+            assert!(!destination.exists());
+        }
+    }
 }

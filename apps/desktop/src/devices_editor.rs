@@ -178,6 +178,7 @@ pub(crate) struct DeviceEditor {
     instrument_values: Option<InstrumentValues>,
     aurora: aurora::Editor,
     sampler: sampler::Editor,
+    rhythm_waveform: sampler::source::Source,
     mosaic: mosaic::Editor,
     pub(crate) device_meters: Option<crate::playback::DeviceMeters>,
     pub(crate) rack_plugin_visibility: crate::settings::plugin_visibility::Visibility,
@@ -1789,7 +1790,7 @@ impl DeviceEditor {
                             sampler::Target::Track {
                                 live,
                                 actions: self.device_meters.as_ref().and_then(|meters| {
-                                    meters.sampler_actions(chain.session, chain.track)
+                                    meters.instrument_actions(chain.session, chain.track)
                                 }),
                             },
                         ),
@@ -1818,6 +1819,13 @@ impl DeviceEditor {
                         Some(2) => physical::show(ui, card, chain, &params, commands, live),
                         Some(9) => operator::show(ui, card, chain, &params, commands, live),
                         Some(rhythm::KIND) => {
+                            let live = rhythm::Live {
+                                waveform: &mut self.rhythm_waveform,
+                                scope: observed,
+                                actions: self.device_meters.as_ref().and_then(|meters| {
+                                    meters.instrument_actions(chain.session, chain.track)
+                                }),
+                            };
                             if let Some(address) =
                                 rhythm::show(ui, card, chain, &params, commands, live, dock)
                             {

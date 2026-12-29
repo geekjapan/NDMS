@@ -12,10 +12,12 @@ use super::{
     Card, Chain, device_name,
     factory_kits::{self, Target},
     parameters::Parameter,
+    sampler::source,
     window::{ChildAddress, DockControls},
 };
 use crate::{mixer, theme};
 
+mod macros;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +33,24 @@ const VOICES: [&str; 8] = [
     "Open Hat",
     "Tom",
     "Perc",
+];
+const VOICE_CONTROLS: [(&str, &str); 9] = [
+    ("tune", "Tune"),
+    ("decay", "Decay"),
+    ("punch", "Punch"),
+    ("tone", "Tone"),
+    ("drive", "Drive"),
+    ("level", "Level"),
+    ("pan", "Pan"),
+    ("start", "Start"),
+    ("length", "Length"),
+];
+const KIT_CONTROLS: [(&str, &str); 5] = [
+    ("swing", "Swing"),
+    ("humanize", "Humanize"),
+    ("accent", "Accent"),
+    ("volume", "Volume"),
+    ("glue", "Glue"),
 ];
 const NORMAL: f32 = 0.7;
 const QUIET: f32 = 0.3;
@@ -48,13 +68,19 @@ enum Tab {
     Macros,
 }
 
+pub(super) struct Live<'a> {
+    pub waveform: &'a mut source::Source,
+    pub scope: &'a [f32],
+    pub actions: Option<&'a ndms_effects::ActionSender>,
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    live: Option<(&[f32], f64, &[f32])>,
+    live: Live<'_>,
     dock: Option<DockControls>,
 ) -> Option<ChildAddress> {
     let state = match chain.session.rhythm_state(chain.track) {
@@ -79,9 +105,10 @@ pub(super) fn show(
             edit,
         })
     };
-    let scope = live
-        .map(|(scope, _, _)| scope)
-        .filter(|scope| scope.len() == 21);
+    let scope = (live.scope.len() == 21).then_some(live.scope);
+    let audition = live
+        .actions
+        .filter(|_| ndms_session::can_audition_rhythm(chain.node));
     let head = scope
         .and_then(|s| scope_index(s[0], STEPS))
         .zip(scope.and_then(|s| scope_index(s[1], BANK_NAMES.len())));
@@ -111,8 +138,33 @@ pub(super) fn show(
                         voice: index as u8,
                     },
                 );
-                if response.clicked() && usize::from(voice) != index {
-                    edit(RhythmEdit::SelectVoice { voice: index as u8 });
+                response.context_menu(|ui| {
+                    let voice = index as u8;
+                    let loaded = voice_sample(card, voice).is_some();
+                    let sample = loaded && state.sample_sources[index];
+                    let action = if sample { "Play synth" } else { "Play sample" };
+                    if ui.add_enabled(loaded, egui::Button::new(action)).clicked() {
+                        edit(RhythmEdit::SetVoiceSource {
+                            voice,
+                            sample: !sample,
+                        });
+                        ui.close();
+                    }
+                    let bank = BANK_NAMES[usize::from(state.current_bank)];
+                    if ui.button(format!("Clear steps in {bank}")).clicked() {
+                        edit(RhythmEdit::ClearVoice { voice });
+                        ui.close();
+                    }
+                });
+                if response.clicked() {
+                    if let Some(actions) = audition
+                        && !actions.enqueue(8, index as i32, 0.8)
+                    {
+                        ui.label("Rhythm preview queue is busy");
+                    }
+                    if usize::from(voice) != index {
+                        edit(RhythmEdit::SelectVoice { voice: index as u8 });
+                    }
                 }
             }
         });
@@ -126,19 +178,13 @@ pub(super) fn show(
         ui.data_mut(|d| d.insert_temp(tab_id, tab));
 
         ui.push_id(("voice-controls", voice), |ui| match tab {
-            Tab::Sound => sound(ui, card, &state, stamp, scope, parameter, &mut edit),
+            Tab::Sound => sound(ui, card, &state, chain, live, parameter, &mut edit),
             Tab::Fx => open = voice_fx(ui, chain, voice, &mut edit, dock),
-            Tab::Macros => macros(ui, chain, &mut edit),
+            Tab::Macros => macros::show(ui, chain, &state, registration.parameters, &mut edit),
         });
         ui.collapsing("Perform", |ui| {
             ui.scope(|ui| {
-                for (id, label) in [
-                    ("swing", "Swing"),
-                    ("humanize", "Humanize"),
-                    ("accent", "Accent"),
-                    ("volume", "Volume"),
-                    ("glue", "Glue"),
-                ] {
+                for (id, label) in KIT_CONTROLS {
                     if let Some((index, value)) = parameter(id) {
                         let (changed, response, touch) =
                             normalized_number_with_touch(ui, stamp, label, value);
@@ -252,26 +298,42 @@ fn normalized_number_with_touch(
     .inner
 }
 
+fn voice_sample(card: Card<'_>, voice: u8) -> Option<(&str, &str)> {
+    super::array(&card.value["voiceSamples"])
+        .iter()
+        .filter(|row| row["voice"].as_u64() == Some(u64::from(voice)))
+        .find_map(|row| {
+            let path = row["sample"].as_str().filter(|path| !path.is_empty())?;
+            let name = row["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    let source = row["source"].as_str()?.rsplit(['/', '\\']).next()?;
+                    std::path::Path::new(source).file_stem()?.to_str()
+                })
+                .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or(path));
+            Some((name, path))
+        })
+}
+
 fn sound(
     ui: &mut Ui,
     card: Card<'_>,
     state: &RhythmState,
-    stamp: Stamp,
-    scope: Option<&[f32]>,
+    chain: Chain<'_>,
+    live: Live<'_>,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
 ) {
+    let stamp = chain.session.stamp();
     let voice = state.selected_voice;
-    let sample = state.sample_sources[usize::from(voice)];
-    let reference = super::array(&card.value["voiceSamples"])
-        .iter()
-        .find(|row| row["voice"].as_u64() == Some(u64::from(voice)))
-        .and_then(|row| row["sample"].as_str());
+    let asset = voice_sample(card, voice);
+    let sample = asset.is_some() && state.sample_sources[usize::from(voice)];
     ui.horizontal_wrapped(|ui| {
         for (label, next) in [("Synth", false), ("Sample", true)] {
             if ui
                 .add_enabled(
-                    !next || reference.is_some(),
+                    !next || asset.is_some(),
                     egui::Button::selectable(sample == next, label),
                 )
                 .clicked()
@@ -283,8 +345,7 @@ fn sound(
                 });
             }
         }
-        if let Some(reference) = reference {
-            let name = reference.rsplit('/').next().unwrap_or(reference);
+        if let Some((name, reference)) = asset {
             ui.add(egui::Label::new(theme::secondary(name)).truncate())
                 .on_hover_text(reference);
         }
@@ -298,10 +359,29 @@ fn sound(
             "Hit contour"
         },
         |ui| {
+            let waveform = asset.filter(|_| sample).and_then(|(_, path)| {
+                match live.waveform.get(
+                    ui.ctx(),
+                    stamp.generation,
+                    source::Input::Project(chain.session.document(), path),
+                ) {
+                    Some(Ok(wave)) => Some(wave),
+                    Some(Err(error)) => {
+                        ui.label(theme::secondary("Waveform unavailable"))
+                            .on_hover_text(error);
+                        None
+                    }
+                    None => {
+                        ui.spinner();
+                        None
+                    }
+                }
+            });
             sound_graph(
                 ui,
                 sample,
-                scope.and_then(|s| s.get(13 + usize::from(voice)).copied()),
+                waveform,
+                live.scope.get(13 + usize::from(voice)).copied(),
                 stamp,
                 lookup,
                 edit,
@@ -314,17 +394,7 @@ fn sound(
         "Edit hit decay and tune"
     });
     ui.collapsing("Voice controls", |ui| {
-        for (id, label) in [
-            ("tune", "Tune"),
-            ("decay", "Decay"),
-            ("punch", "Punch"),
-            ("tone", "Tone"),
-            ("drive", "Drive"),
-            ("level", "Level"),
-            ("pan", "Pan"),
-            ("start", "Start"),
-            ("length", "Length"),
-        ] {
+        for (id, label) in VOICE_CONTROLS {
             if (!sample && matches!(id, "start" | "length"))
                 || (sample && matches!(id, "punch" | "tone"))
             {
@@ -361,6 +431,7 @@ struct GraphGesture {
 fn sound_graph(
     ui: &mut Ui,
     sample: bool,
+    waveform: Option<&source::Sample>,
     position: Option<f32>,
     stamp: Stamp,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
@@ -456,6 +527,23 @@ fn sound_graph(
             2,
             theme::color(theme::SELECTED),
         );
+        if let Some(wave) = waveform {
+            let mid = rect.center().y;
+            let amplitude = rect.height() * 0.45;
+            let columns = rect.width().ceil().max(1.) as usize;
+            let line = Stroke::new(1., theme::color(theme::INK).gamma_multiply(0.72));
+            for i in 0..columns {
+                let [lo, hi] = wave.peaks(
+                    wave.frames() * i / columns,
+                    wave.frames() * (i + 1) / columns,
+                );
+                painter.vline(
+                    rect.left() + i as f32,
+                    mid - amplitude * hi.min(1.)..=mid - amplitude * lo.max(-1.),
+                    line,
+                );
+            }
+        }
         for fraction in [
             Some(values[0]),
             Some(end(values)),
@@ -469,6 +557,14 @@ fn sound_graph(
                 rect.y_range(),
                 Stroke::new(1.0, ink),
             );
+        }
+        if let Some(wave) = waveform {
+            let duration = wave.frames() as f64 / wave.rate();
+            ui.label(theme::secondary(format!(
+                "{:.3} – {:.3} s",
+                f64::from(values[0]) * duration,
+                f64::from(end(values)) * duration
+            )));
         }
     } else {
         let line = (0..=64)
@@ -578,32 +674,6 @@ fn voice_fx(
         });
     }
     open
-}
-
-fn macros(ui: &mut Ui, chain: Chain<'_>, edit: &mut impl FnMut(RhythmEdit)) {
-    match chain.session.rhythm_macros(chain.track) {
-        Ok(macros) => {
-            for slot in macros {
-                ui.push_id(slot.index, |ui| {
-                    if let Some(value) = normalized_number(
-                        ui,
-                        chain.session.stamp(),
-                        &slot.name,
-                        f64::from(slot.value),
-                    ) {
-                        edit(RhythmEdit::SetMacro {
-                            index: slot.index,
-                            value: Some(value as f32),
-                            name: None,
-                        });
-                    }
-                });
-            }
-        }
-        Err(error) => {
-            ui.label(theme::secondary(error.to_string()));
-        }
-    }
 }
 
 struct Pointer {
