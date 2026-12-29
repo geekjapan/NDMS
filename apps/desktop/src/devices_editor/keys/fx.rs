@@ -4,8 +4,7 @@
 
 use super::*;
 use egui::{Align, Layout, RichText, pos2, vec2};
-
-const CABINETS: [&str; 4] = ["Off", "Suitcase", "Combo", "DI"];
+use ndms_instruments::keys_authoring::{CABINETS, DIVISIONS};
 
 impl Panel<'_> {
     pub(super) fn fx(&mut self, ui: &mut Ui, phase: Option<f32>) {
@@ -168,13 +167,7 @@ impl Panel<'_> {
             self.choices(ui, "tremsync", &["Free", "Tempo"]);
         });
         if self.value("tremsync") >= 0.5 {
-            ui.horizontal_wrapped(|ui| {
-                self.choices(
-                    ui,
-                    "tremrate",
-                    &["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"],
-                )
-            });
+            ui.horizontal_wrapped(|ui| self.choices(ui, "tremrate", &DIVISIONS));
         } else {
             self.knob(ui, "tremrate", "Rate", Quantity::Log(0.5, 15., "Hz", 1));
         }

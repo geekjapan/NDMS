@@ -37,6 +37,7 @@ use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
+pub use keys::authoring as keys_authoring;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
     MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout, MosaicLayout,
