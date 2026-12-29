@@ -12,9 +12,6 @@ struct Grid {
 
 impl Grid {
     fn new() -> Self {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        install_offscreen(&ctx, false);
         let document = ProjectDocument::new().with_manifest(json!({
             "formatVersion":39, "sceneCount":3,
             "session":{"scenes":[{"index":0,"name":"Opening"}]},
@@ -28,6 +25,13 @@ impl Grid {
                 {"type":0, "name":"Audio"}
             ]
         })).unwrap();
+        Self::with_document(document)
+    }
+
+    fn with_document(document: ProjectDocument) -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        install_offscreen(&ctx, false);
         let mut app = Desktop::empty(None, Vec::new());
         app.workspace = Some(Workspace::new(document, &ctx, false));
         app.view = View::Session;
@@ -251,6 +255,8 @@ fn slot_and_scene_context_actions_undo_without_losing_clips() {
     for (cell, action) in [
         ("Lead · Keys · Scene 1", "Delete clip"),
         ("Lead · Keys · Scene 1", "Bypass follow actions"),
+        ("Lead · Keys · Scene 1", "Duplicate below"),
+        ("Edit slot on Keys in scene 3", "New MIDI clip"),
         ("Edit scene 1", "Delete scene"),
         ("Edit scene 1", "Insert scene below"),
         ("Edit scene 1", "Duplicate scene"),
@@ -263,6 +269,11 @@ fn slot_and_scene_context_actions_undo_without_losing_clips() {
         match action {
             "Delete clip" => assert_eq!(slots, &json!([])),
             "Bypass follow actions" => assert_eq!(slots[0]["followBypass"], true),
+            "Duplicate below" => {
+                assert_eq!(slots[1]["scene"], 1);
+                assert_eq!(slots[1]["name"], "Lead");
+            }
+            "New MIDI clip" => assert_eq!(slots[1]["scene"], 2),
             "Delete scene" => assert_eq!(after["sceneCount"], 2),
             "Insert scene below" => assert_eq!(after["tracks"][1]["sessionSlots"][0]["scene"], 2),
             "Duplicate scene" => assert_eq!(slots[1]["name"], "Lead"),
@@ -271,4 +282,101 @@ fn slot_and_scene_context_actions_undo_without_losing_clips() {
         grid.app.dispatch(Action::Undo, &grid.ctx);
         assert_eq!(grid.session().document().manifest(), &before);
     }
+}
+
+#[test]
+fn audio_transfer_to_a_vacant_slot_keeps_trim_gain_and_project_sample_after_reopen() {
+    let source = tempfile::tempdir().unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    let root = source.path().canonicalize().unwrap();
+    let sample = root.join("synthetic.wav");
+    let signal = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.25]; 1200],
+    };
+    signal.write_wav(&sample).unwrap();
+    let slot = json!({
+        "scene":0, "name":"Pulse", "lengthBeats":1,
+        "audio":{"sample":sample, "gain":0.5, "sourceOffsetFrames":200,
+                 "lengthFrames":800, "reversed":true}
+    });
+    let document = ProjectDocument::new()
+        .with_sample_file(&root, &sample)
+        .unwrap()
+        .with_manifest(json!({
+            "formatVersion":39, "sceneCount":2,
+            "tracks":[{"type":0,"name":"Source","sessionSlots":[slot]},
+                      {"type":0,"name":"Destination"}]
+        }))
+        .unwrap();
+    let mut grid = Grid::with_document(document);
+    let before = grid.session().document().manifest().clone();
+    grid.drag(
+        "Pulse · Source · Scene 1",
+        "Edit slot on Destination in scene 1",
+        Modifiers::NONE,
+    );
+    let session = grid.session();
+    let after = session.document().manifest().clone();
+    assert_eq!(after["tracks"][0]["sessionSlots"], json!([]));
+    assert_eq!(
+        after["tracks"][1]["sessionSlots"],
+        before["tracks"][0]["sessionSlots"]
+    );
+    assert_eq!(
+        grid.app.studio.selected_clip_slot(session),
+        Some((session.track_id(1).unwrap(), 0))
+    );
+    let path = saved.path().join("moved.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    grid.app.dispatch(Action::Undo, &grid.ctx);
+    assert_eq!(grid.session().document().manifest(), &before);
+    grid.app.dispatch(Action::Redo, &grid.ctx);
+    assert_eq!(grid.session().document().manifest(), &after);
+    drop(source);
+    let reopened = ProjectDocument::open(&path).unwrap();
+    let audio = &reopened.manifest()["tracks"][1]["sessionSlots"][0]["audio"];
+    for key in ["gain", "sourceOffsetFrames", "lengthFrames", "reversed"] {
+        assert_eq!(audio[key], slot["audio"][key]);
+    }
+    let embedded = reopened
+        .resolve_sample(audio["sample"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        ndms_media::Audio::read(&embedded).unwrap().frames,
+        signal.frames
+    );
+}
+
+#[test]
+fn rejected_take_move_does_not_clear_destination_or_select_it() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "sceneCount":2,
+            "tracks":[
+                {"type":0,"name":"Source","sessionSlots":[
+                    {"scene":0,"name":"Take","audio":{"sample":"recording.wav","takeId":3}}
+                ]},
+                {"type":0,"name":"Destination","sessionSlots":[
+                    {"scene":0,"name":"Existing","audio":{"sample":"existing.wav"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+    let mut grid = Grid::with_document(document);
+    let stamp = grid.session().stamp();
+    let before = grid.session().document().manifest().clone();
+    grid.drag(
+        "Take · Source · Scene 1",
+        "Existing · Destination · Scene 1",
+        Modifiers::NONE,
+    );
+    let session = grid.session();
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    assert_eq!(
+        grid.app.studio.selected_clip_slot(session),
+        Some((session.track_id(0).unwrap(), 0))
+    );
 }
