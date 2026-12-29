@@ -311,6 +311,19 @@ fn f1669_master_consent_stays_with_the_approved_device_when_identical_effects_sw
             .unwrap();
         let mut app = Desktop::empty(None, Vec::new());
         app.workspace = Some(Workspace::new(document, ctx, false));
+        let root = std::env::current_dir().unwrap();
+        let journal = root.join("plugin-preparation");
+        fs::create_dir(&journal).unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+        let interrupted = journal.join("pending-interrupted");
+        fs::write(
+            &interrupted,
+            json!({"name":"First","plugin":effect}).to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&interrupted, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(app.playback.recover_hosted_loads(&root).unwrap(), ["First"]);
+        assert!(app.playback.recover_hosted_loads(&root).unwrap().is_empty());
         let session = &app.workspace.as_ref().unwrap().session;
         let device = session.master_audio_device_id(0).unwrap();
         let before = session.stamp();
@@ -318,7 +331,11 @@ fn f1669_master_consent_stays_with_the_approved_device_when_identical_effects_sw
             .set_master_hosted(session, before, 0, effect, Some(Some(binary.clone())), true)
             .unwrap();
         app.playback.hosted_approved(ctx, session);
-        wait_ready(&mut app, ctx, 1);
+        assert!(matches!(
+            app.playback.hosted_loads.master_status(session, 0, effect),
+            Some(Status::Failed(_))
+        ));
+        assert!(events().is_empty());
         app.dispatch(
             DesktopAction::Commands(vec![Command::MoveMasterDeviceCard { device, index: 1 }]),
             ctx,
@@ -336,8 +353,37 @@ fn f1669_master_consent_stays_with_the_approved_device_when_identical_effects_sw
         );
         assert!(matches!(
             app.playback.hosted_loads.master_status(session, 1, effect),
-            Some(Status::Ready)
+            Some(Status::Failed(_))
         ));
+        fs::write("hold", []).unwrap();
+        app.playback.master_hosted_load_action(
+            ctx,
+            session,
+            session.stamp(),
+            1,
+            effect,
+            Action::Retry,
+        );
+        wait_for(&mut app, ctx, |_| events().contains("open "));
+        let pending = fs::read_dir(&journal)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("pending-")
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(pending).unwrap()).unwrap()["name"],
+            "First"
+        );
+        fs::remove_file("hold").unwrap();
+        wait_ready(&mut app, ctx, 1);
+        assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+        let session = &app.workspace.as_ref().unwrap().session;
         assert!(
             app.playback
                 .set_master_hosted(session, before, 0, effect, None, false)

@@ -247,22 +247,33 @@ impl Loads {
                 .any(|worker| worker.binding.same_instance(binding))
         };
         let target = stamp(session);
-        self.entries.retain(|entry| {
-            !matches!(entry.phase, Phase::Submitted(old) if old != target)
-                && (matches!(entry.phase, Phase::Failed(_))
-                    || (entry.rate == rate && entry.frames >= frames))
-                && !installed(&entry.binding)
-                && plan
-                    .inserts
-                    .iter()
-                    .any(|binding| binding.same_instance(&entry.binding))
-        });
-        for entry in &mut self.entries {
+        self.entries.retain_mut(|entry| {
+            if matches!(entry.phase, Phase::Submitted(old) if old != target)
+                || installed(&entry.binding)
+            {
+                return false;
+            }
+            let Some(current) = plan
+                .inserts
+                .iter()
+                .find(|binding| binding.same_instance(&entry.binding))
+            else {
+                return false;
+            };
             if matches!(entry.phase, Phase::Failed(_)) {
                 entry.rate = rate;
                 entry.frames = frames;
+            } else if entry.rate != rate || entry.frames < frames {
+                return false;
             }
-        }
+            if current.track != entry.binding.track
+                || current.slot != entry.binding.slot
+                || current.rack_address() != entry.binding.rack_address()
+            {
+                entry.binding = current.clone();
+            }
+            true
+        });
         for binding in &plan.inserts {
             if !installed(binding)
                 && !self
@@ -333,10 +344,14 @@ impl Loads {
                 _ => None,
             };
             if let Some(phase) = phase {
-                if matches!(phase, Phase::Ready(_)) {
-                    self.journal.loaded(entry.binding.id);
+                if let Phase::Failed(reason) = phase {
+                    entry.retire(reason);
+                } else {
+                    if matches!(phase, Phase::Ready(_)) {
+                        self.journal.loaded(entry.binding.id);
+                    }
+                    entry.phase = phase;
                 }
-                entry.phase = phase;
                 ctx.request_repaint();
             }
             ready |= matches!(entry.phase, Phase::Ready(_));
@@ -434,15 +449,7 @@ impl Loads {
                 entry.deadline = Instant::now() + LOAD_WAIT;
             }
             (Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_), Action::GiveUp) => {
-                if let Phase::Preparing(launch) = &entry.phase {
-                    launch.cancel.0.store(true, Ordering::Release);
-                }
-                let retired = std::mem::replace(
-                    &mut entry.phase,
-                    Phase::Failed("The plug-in load was skipped.".into()),
-                );
-                // PluginControl joins its worker on drop.
-                std::thread::spawn(move || drop(retired));
+                entry.retire("The plug-in load was skipped.".into());
             }
             (Phase::Failed(_), Action::Retry) => {
                 *entry = Entry::start(
@@ -462,20 +469,25 @@ impl Loads {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        if let Phase::Preparing(launch) = &self.phase {
-            launch.cancel.0.store(true, Ordering::Release);
-        }
-        if matches!(
-            self.phase,
-            Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_)
-        ) {
-            let retiring = std::mem::replace(&mut self.phase, Phase::Failed(String::new()));
-            std::thread::spawn(move || drop(retiring));
-        }
+        self.retire(String::new());
     }
 }
 
 impl Entry {
+    fn retire(&mut self, reason: String) {
+        let retired = std::mem::replace(&mut self.phase, Phase::Failed(reason));
+        if let Phase::Preparing(launch) = &retired {
+            launch.cancel.0.store(true, Ordering::Release);
+        }
+        if matches!(
+            retired,
+            Phase::Preparing(_) | Phase::Loading(_) | Phase::Ready(_)
+        ) {
+            // PluginControl joins its worker on drop.
+            std::thread::spawn(move || drop(retired));
+        }
+    }
+
     fn matches(&self, session: &ProjectSession) -> bool {
         let row = match self.binding.owner {
             HostedOwner::Track { track, device } => session
