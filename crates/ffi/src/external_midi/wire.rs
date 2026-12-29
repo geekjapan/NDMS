@@ -47,6 +47,10 @@ impl WireState {
             replayed,
             addressed,
         } = routed;
+        let event = MidiEvent {
+            kind: event.kind.with_wire_controller(),
+            ..event
+        };
         let addressed = addressed || matches!(event.kind, MidiEventKind::AddressedPedal { .. });
         let channel = if addressed || matches!(event.kind, MidiEventKind::ArticulationAction(_)) {
             event.channel

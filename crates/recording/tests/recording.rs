@@ -2186,3 +2186,62 @@ fn same_sample_tap_at_the_take_boundary_survives_save() {
     });
     assert_eq!(edges, [(127, 60, true), (128, 60, false)]);
 }
+
+#[test]
+fn continuous_and_wire_controllers_survive_recording_save_and_history() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut source = session(&[TrackKind::Instrument]);
+    let original = source.document().manifest()["tracks"].clone();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let events = [
+        midi(0, 0, on(1, 60)),
+        midi(5, 0, MidiEventKind::controller(128, -0.50002)),
+        midi(6, 0, MidiEventKind::controller(129, 0.751)),
+        midi(7, 0, MidiEventKind::controller(74, 0.333)),
+        midi(
+            8,
+            0,
+            MidiEventKind::ControlChange {
+                controller: 1,
+                value: 89,
+            },
+        ),
+        midi(100, 0, off(1, 60)),
+    ];
+    assert_eq!(
+        count_heap_operations(|| stream.midi.push(7, 0, &events)),
+        (events.len(), 0)
+    );
+    let path = scratch.path().join("controllers.nota");
+    recorder
+        .finish(128)
+        .unwrap()
+        .commit(&source, source.stamp(), &path)
+        .unwrap();
+    let saved = ProjectDocument::open(&path).unwrap();
+    let tracks = saved.manifest()["tracks"].clone();
+    let lanes = tracks[0]["midiClips"][0]["controllers"].as_array().unwrap();
+    for (ctl, expected) in [
+        (128, -0.50002_f32),
+        (129, 0.751),
+        (74, 0.333),
+        (1, 89.0 / 127.0),
+    ] {
+        let lane = lanes.iter().find(|lane| lane["ctl"] == ctl).unwrap();
+        assert_eq!(lane["channel"], 3);
+        assert_eq!(lane["values"][0].as_f64().unwrap() as f32, expected);
+    }
+    let applied = source
+        .commit_recorded_bundle(source.stamp(), saved)
+        .unwrap();
+    let undone = source.undo(applied).unwrap();
+    assert_eq!(source.document().manifest()["tracks"], original);
+    source.redo(undone).unwrap();
+    assert_eq!(source.document().manifest()["tracks"], tracks);
+}

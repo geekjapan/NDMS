@@ -79,7 +79,7 @@ impl MidiBlock {
         if channel >= 16 || offset >= ndms_plugins::BLOCK_FRAMES {
             return false;
         }
-        let (kind, articulation) = match event.kind {
+        let (kind, articulation) = match event.kind.with_wire_controller() {
             MidiEventKind::ArticulationAction(action) => (action.as_midi(), true),
             MidiEventKind::AddressedPedal { controller, value } => {
                 if !matches!(controller, 64 | 66) {
@@ -192,7 +192,9 @@ impl MidiBlock {
             MidiEventKind::Articulation { .. }
             | MidiEventKind::ArticulationAction(_)
             | MidiEventKind::Expression { .. } => true,
-            MidiEventKind::PitchBend { .. } | MidiEventKind::AddressedPedal { .. } => false,
+            MidiEventKind::Controller { .. }
+            | MidiEventKind::PitchBend { .. }
+            | MidiEventKind::AddressedPedal { .. } => false,
         }
     }
 
@@ -330,5 +332,34 @@ fn message(offset: usize, data: [u8; 3], note_id: Option<i32>) -> Message {
         frame_offset: offset as u32,
         data,
         note_id,
+    }
+}
+
+#[test]
+fn hosted_midi_quantizes_curves_at_the_event_offset_and_forwards_wire_values() {
+    let mut block = MidiBlock::new();
+    for (offset, (kind, data)) in [
+        (MidiEventKind::controller(128, 0.5), [0xe2, 127, 95]),
+        (MidiEventKind::PitchBend { value: 12288 }, [0xe2, 0, 96]),
+        (MidiEventKind::controller(129, 0.75), [0xd2, 95, 0]),
+        (MidiEventKind::controller(64, 0.5), [0xb2, 64, 64]),
+        (MidiEventKind::controller(64, 0.25), [0xb2, 64, 32]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 2,
+            kind,
+        };
+        assert!(block.push(&event, offset));
+        let message = block.messages()[offset];
+        assert_eq!(
+            (message.frame_offset as usize, message.data),
+            (offset, data)
+        );
     }
 }

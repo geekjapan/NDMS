@@ -1142,13 +1142,20 @@ impl ControllerSweep {
 
 fn controller_value(event: MidiEventKind) -> Option<(u8, f64)> {
     match event {
-        MidiEventKind::ControlChange {
+        MidiEventKind::Controller {
+            controller: 6 | 38 | 96..=101 | 120..=127,
+            ..
+        }
+        | MidiEventKind::ControlChange {
             controller: 6 | 38 | 96..=101 | 120..=127,
             ..
         } => None,
         MidiEventKind::ControlChange { controller, value } => {
             Some((controller, f64::from(value) / 127.0))
         }
+        MidiEventKind::Controller {
+            controller, value, ..
+        } => Some((controller, f64::from(value))),
         MidiEventKind::ChannelPressure { value } => Some((129, f64::from(value) / 127.0)),
         MidiEventKind::PitchBend { value } => Some((128, (f64::from(value) - 8192.0) / 8192.0)),
         _ => None,
@@ -1233,7 +1240,7 @@ fn fold_midi(
                     finish(&mut placement.notes, key, note, end, velocity);
                 }
             }
-            MidiEventKind::AllNotesOff | MidiEventKind::ControlChange { controller: 120 | 123, .. } => {
+            MidiEventKind::AllNotesOff | MidiEventKind::ControlChange { controller: 120 | 123, .. } | MidiEventKind::Controller { controller: 120 | 123, .. } => {
                 held.retain(|&key, note| {
                     if key.0 != channel {
                         return true;
@@ -1260,7 +1267,7 @@ fn fold_midi(
                     }
                 }
             }
-            MidiEventKind::ControlChange { .. } | MidiEventKind::ChannelPressure { .. } | MidiEventKind::PitchBend { .. } => {
+            MidiEventKind::Controller { .. } | MidiEventKind::ControlChange { .. } | MidiEventKind::ChannelPressure { .. } | MidiEventKind::PitchBend { .. } => {
                 if let Some((number, value)) = controller_value(event) {
                     placement.controllers.entry((channel, number)).or_default().insert(frame, value);
                 }

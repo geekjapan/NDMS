@@ -329,11 +329,12 @@ pub(super) fn is_replayed_note(event: MidiEvent, pending: &[LiveMidiEvent]) -> b
 }
 
 fn priority(event: MidiEvent, replayed: &[LiveMidiEvent]) -> u8 {
-    match event.kind {
+    match event.kind.with_normalized_controller() {
         // A held pedal chased onto a newly connected wire applies before key-up.
-        MidiEventKind::ControlChange {
+        MidiEventKind::Controller {
             controller: 64 | 66 | 67,
-            value: 64..,
+            value: 0.5..,
+            ..
         } if replayed.iter().any(|queued| queued.replays(event)) => 0,
         MidiEventKind::NoteOff { .. } | MidiEventKind::AllNotesOff => 1,
         MidiEventKind::NoteOn { velocity: 0.0, .. } => 1,
@@ -392,7 +393,7 @@ impl SourceWire {
                     && matches!(held.kind, MidiEventKind::NoteOn { note_id: id, pitch: key, .. }
                         if note_id == id && pitch == key)
             };
-            match event.kind {
+            match event.kind.with_normalized_controller() {
                 MidiEventKind::NoteOn { velocity, .. } if velocity > 0.0 => {
                     self.overflowed |= !push_bounded(&mut self.notes, (event, [None; 3]));
                 }
@@ -420,28 +421,11 @@ impl SourceWire {
                         expression[dimension as usize] = Some(value);
                     }
                 }
-                MidiEventKind::ControlChange { .. }
-                | MidiEventKind::PitchBend { .. }
-                | MidiEventKind::ChannelPressure { .. } => {
-                    if let Some(last) =
-                        self.controls
-                            .iter_mut()
-                            .find(|last| match (event.kind, last.kind) {
-                                (
-                                    MidiEventKind::ControlChange { controller: a, .. },
-                                    MidiEventKind::ControlChange { controller: b, .. },
-                                ) => a == b,
-                                (
-                                    MidiEventKind::PitchBend { .. },
-                                    MidiEventKind::PitchBend { .. },
-                                )
-                                | (
-                                    MidiEventKind::ChannelPressure { .. },
-                                    MidiEventKind::ChannelPressure { .. },
-                                ) => true,
-                                _ => false,
-                            })
-                    {
+                MidiEventKind::Controller { controller, .. } => {
+                    if let Some(last) = self.controls.iter_mut().find(|last| {
+                        matches!(last.kind.with_normalized_controller(),
+                            MidiEventKind::Controller { controller: other, .. } if controller == other)
+                    }) {
                         *last = event;
                     } else {
                         self.overflowed |= !push_bounded(&mut self.controls, event);
@@ -574,7 +558,7 @@ impl NoteOwners {
                 velocity: 0,
             };
         }
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -655,13 +639,14 @@ impl NoteOwners {
                     true
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: controller @ (64 | 66 | 67),
                 value,
+                ..
             } => {
                 let owner = (source, controller);
                 let prior = self.pedals.iter().position(|held| *held == owner);
-                if value >= 64 {
+                if value >= 0.5 {
                     if prior.is_some() {
                         return !self.external || push_bounded(merged, event);
                     }

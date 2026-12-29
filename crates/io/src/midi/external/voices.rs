@@ -45,7 +45,7 @@ impl Voices {
         send: &mut impl FnMut(u32) -> bool,
     ) -> bool {
         use MidiEventKind::*;
-        let kind = match event.kind {
+        let kind = match event.kind.with_wire_controller() {
             ArticulationAction(action) => action.as_midi(),
             kind => kind,
         };

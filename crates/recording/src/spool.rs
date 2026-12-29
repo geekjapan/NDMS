@@ -130,6 +130,7 @@ enum WireKind {
     On(u64, u8, u8),
     Off(u64, u8, u8),
     Cc(u8, u8),
+    Controller(u8, f32),
     PolyPressure(u8, u8),
     Pressure(u8),
     Bend(u16),
@@ -178,6 +179,9 @@ impl TryFrom<Event> for WireEvent {
                         pitch,
                         velocity,
                     } => WireKind::Off(note_id, pitch, velocity),
+                    Controller {
+                        controller, value, ..
+                    } => WireKind::Controller(controller, value),
                     ControlChange { controller, value } | AddressedPedal { controller, value } => {
                         WireKind::Cc(controller, value)
                     }
@@ -280,6 +284,9 @@ impl TryFrom<WireEvent> for Event {
                         pitch,
                         velocity,
                     },
+                    WireKind::Controller(controller, value) => {
+                        MidiEventKind::controller(controller, value)
+                    }
                     WireKind::Cc(controller, value) => {
                         MidiEventKind::ControlChange { controller, value }
                     }
@@ -352,6 +359,9 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
             NoteOff {
                 pitch, velocity, ..
             } => pitch < 128 && velocity < 128,
+            Controller {
+                controller, value, ..
+            } => ndms_midi::valid_controller_value(controller, value),
             ControlChange { controller, value } | AddressedPedal { controller, value } => {
                 controller < 128 && value < 128
             }
