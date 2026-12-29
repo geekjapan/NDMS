@@ -38,6 +38,8 @@ pub(crate) fn call(
     arguments: Value,
     mut review: impl FnMut(&mut Desktop),
 ) -> Value {
+    // Publish edits the test made directly, or the request can carry the revision before them.
+    app.tick_mcp(ctx);
     app.sync_mcp_grants().unwrap();
     let address = app.mcp.server.as_ref().unwrap().local_addr();
     let timeout = Duration::from_secs(10);

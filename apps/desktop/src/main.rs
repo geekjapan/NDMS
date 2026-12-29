@@ -2520,6 +2520,9 @@ impl Desktop {
             let tempo_recording = &mut self.tempo_recording;
             let parameter_recording = &mut self.parameter_recording;
             let before = workspace.session.stamp();
+            let routing = playback
+                .has_graph()
+                .then(|| RoutingEdit::before(&workspace.session));
             let scripts = &mut self.mcp.scripts;
             let mut host_requests = Vec::new();
             let automation_recording =
@@ -2557,9 +2560,10 @@ impl Desktop {
                                 writing.then_some(playback.beat),
                                 |target| parameter_recording.owns(stamp, target),
                                 |session, track| {
-                                    let sender = playback.device_meters(session).and_then(|m| {
-                                        m.instrument_actions(session, track).cloned()
-                                    });
+                                    let sender =
+                                        playback.continuing_meters(session).and_then(|m| {
+                                            m.instrument_actions(session, track).cloned()
+                                        });
                                     let end = writing.then(|| {
                                         let rate = playback
                                             .active_render_sample_rate()
@@ -2626,7 +2630,7 @@ impl Desktop {
                 let change = if tempo_changed {
                     GraphChange::Tempo
                 } else {
-                    GraphChange::Replace
+                    Self::classify_edit(routing, &workspace.session, self.playback.playing, false)
                 };
                 self.revision_changed_for_graph(ctx, change);
             }
@@ -3405,7 +3409,11 @@ impl Desktop {
                     || self.parameter_recording_pending()
                     || (self.tempo_recording.write_armed() && self.playback.playing);
                 if let Some(workspace) = &mut self.workspace {
-                    let meters = self.playback.device_meters(&workspace.session);
+                    let meters = self.playback.continuing_meters(&workspace.session);
+                    let routing = self
+                        .playback
+                        .has_graph()
+                        .then(|| RoutingEdit::before(&workspace.session));
                     if self.assistant.poll_tool(
                         &mut workspace.session,
                         (&self.scripts, self.scripts_visible),
@@ -3418,7 +3426,13 @@ impl Desktop {
                         },
                         meters.as_ref(),
                     ) {
-                        self.revision_changed(ctx);
+                        let change = Self::classify_edit(
+                            routing,
+                            &workspace.session,
+                            self.playback.playing,
+                            false,
+                        );
+                        self.revision_changed_for_graph(ctx, change);
                     }
                 }
             }
