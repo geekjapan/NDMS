@@ -92,6 +92,7 @@ pub(crate) fn prepare(
         call: DeviceCall::default(),
         kernel_changed: true,
         kernel_solo: false,
+        heard: false,
     });
     eq.update_kernel(0);
     Ok(eq)
@@ -408,6 +409,8 @@ struct Eq {
     call: DeviceCall,
     kernel_changed: bool,
     kernel_solo: bool,
+    /// The linear-phase filter has played a call since it was prepared or reset.
+    heard: bool,
 }
 
 impl Eq {
@@ -599,6 +602,7 @@ impl Processor for Eq {
         }
         match &mut self.phase {
             Phase::Linear(linear) => {
+                self.heard = false;
                 linear.reset(settled);
                 if settled {
                     let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
@@ -883,6 +887,14 @@ impl Eq {
             return;
         }
         self.kernel_solo = solo;
+        // The first call starts at the settings that it finds, not at the prepared ones
+        // (`fresh` in EqDsp.cpp 156-162).
+        if remaining > 0 && !std::mem::replace(&mut self.heard, true) && write {
+            linear.reset(false);
+            for state in &mut self.bands {
+                state.controls = None;
+            }
+        }
         let adaptive = self.params[ADAPTIVE_Q] >= 0.5;
         if write {
             for (state, &band) in self.bands.iter_mut().zip(&self.target) {

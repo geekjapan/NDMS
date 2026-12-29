@@ -10,6 +10,8 @@ use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
 
 type Frame = [f32; 2];
+type Expected = &'static [(usize, Frame)];
+type Changed = &'static [(usize, f32)];
 
 const RATE: u32 = 48_000;
 const CALL: usize = 8192;
@@ -18,9 +20,9 @@ const TOLERANCE: f32 = 2e-6;
 struct Pin {
     name: &'static str,
     kind: u32,
-    params: &'static [(usize, f32)],
+    params: Changed,
     lanes: &'static [(usize, &'static [(f64, f64)])],
-    expected: &'static [(usize, Frame)],
+    expected: Expected,
 }
 
 fn clip(frames: usize) -> Vec<Frame> {
@@ -475,7 +477,7 @@ struct Song {
     meter: bool,
     device: Option<(u32, &'static [(usize, f32)])>,
     midi_effect: Option<usize>,
-    expected: &'static [(usize, Frame)],
+    expected: Expected,
 }
 
 /// The clip through a device, or notes through a MIDI effect, while the tempo rises.
@@ -699,4 +701,157 @@ fn devices_follow_the_tempo_map_of_nota() {
             .collect()
     });
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+// EqDsp.cpp 254-307 designs the linear-phase kernel once per call and fades to it.
+#[test]
+fn linear_phase_eq_lanes_match_nota_pcm() {
+    assert_pins(&[
+        Pin {
+            name: "linear EQ frequency",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(
+                17,
+                &[
+                    (0.0, 9e+02),
+                    (0.030958333333333334, 9e+02),
+                    (0.030958333333333334, 3e+03),
+                    (0.4059583333333333, 3e+03),
+                    (0.4059583333333333, 2e+02),
+                ],
+            )],
+            expected: &[
+                (1391, [-0.06906476, -0.06843966]),
+                (4301, [-0.1424149, -0.068439715]),
+                (6017, [-0.090156786, -0.07498482]),
+            ],
+        },
+        Pin {
+            name: "linear EQ moving frequency",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(17, &[(0.0, 2e+02), (3.75, 8e+03)])],
+            expected: &[
+                (1342, [0.044626944, 0.0042836424]),
+                (2864, [0.032881718, 0.0002011916]),
+                (4382, [-0.027210286, -0.07033966]),
+            ],
+        },
+        Pin {
+            name: "linear EQ band switch",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 0.0),
+            ],
+            lanes: &[(
+                15,
+                &[
+                    (0.0, 1.0),
+                    (0.030958333333333334, 1.0),
+                    (0.030958333333333334, 0.0),
+                    (0.4059583333333333, 0.0),
+                    (0.4059583333333333, 1.0),
+                ],
+            )],
+            expected: &[
+                (943, [0.04333249, 0.025643198]),
+                (3451, [-0.04333249, 0.070488594]),
+                (5511, [-0.10315342, 0.07127965]),
+            ],
+        },
+        Pin {
+            name: "linear EQ band channel",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(
+                51,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 3.0),
+                    (0.4059583333333333, 3.0),
+                    (0.4059583333333333, 1.0),
+                ],
+            )],
+            expected: &[
+                (1396, [0.10027656, 0.03793077]),
+                (4403, [-0.015621173, 0.037930783]),
+                (6023, [-0.10394722, 0.07127756]),
+            ],
+        },
+        Pin {
+            name: "linear EQ solo",
+            kind: 0,
+            params: &[
+                (64, 2.0),
+                (15, 1.0),
+                (16, 2.0),
+                (17, 9e+02),
+                (18, 9.0),
+                (30, 1.0),
+                (31, 2.0),
+                (32, 4e+03),
+                (33, -9.0),
+                (65, 1.0),
+            ],
+            lanes: &[(
+                72,
+                &[
+                    (0.0, 0.0),
+                    (0.030958333333333334, 0.0),
+                    (0.030958333333333334, 4.0),
+                    (0.4059583333333333, 4.0),
+                    (0.4059583333333333, 0.0),
+                ],
+            )],
+            expected: &[
+                (2061, [0.013316222, 0.023373973]),
+                (4095, [0.013316218, -0.013891031]),
+                (5903, [0.013316211, 0.02010189]),
+            ],
+        },
+    ]);
 }
