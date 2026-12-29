@@ -138,18 +138,18 @@ extern "C" Stretch* ndms_sampler_stretch_create(int32_t window, int32_t hop) noe
 
 extern "C" bool ndms_sampler_stretch_process(
     Stretch* stretch, SamplerStretchInput input, double* consumed, int64_t* fed,
-    float ratio, float pitch, float formant, bool prime, StereoFrame* output,
+    double ratio, float pitch, float formant, bool prime, StereoFrame* output,
     int32_t frames) noexcept {
     try {
         stretch->setTransposeFactor(pitch);
         stretch->setFormantFactor(formant > 0 ? formant : 1.0f, formant > 0);
-        const int32_t lookahead = stretch->outputSeekLength(ratio);
+        const int32_t lookahead = stretch->outputSeekLength(static_cast<float>(ratio));
         input.offset = *fed;
         if (prime) {
             stretch->outputSeek(input, lookahead);
             input.offset += lookahead;
         }
-        *consumed += static_cast<double>(ratio) * frames;
+        *consumed += ratio * frames;
         const auto target = std::llround(*consumed) + lookahead;
         const auto limit = std::max<int64_t>(frames, static_cast<int64_t>(std::ceil(2.0 * ratio * frames)));
         const auto count = static_cast<int32_t>(std::clamp<int64_t>(target - input.offset, 0, limit));

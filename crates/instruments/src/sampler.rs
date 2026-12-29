@@ -240,6 +240,7 @@ struct Voice {
     start: f64,
     end: f64,
     cursor: f64,
+    warp_beat: Option<f64>,
     stretch_prime: bool,
     note: f64,
     velocity: f32,
@@ -560,8 +561,12 @@ impl Sampler {
 
     pub(super) fn continue_from(&mut self, previous: &mut Self) {
         self.voices = previous.voices;
+        let markers_changed = self.program.warp_markers() != previous.program.warp_markers();
         for voice in &mut self.voices {
             voice.control_frame = 0;
+            if markers_changed {
+                voice.warp_beat = None;
+            }
         }
         std::mem::swap(&mut self.held, &mut previous.held);
         self.pending_audition = previous.pending_audition.take();
@@ -598,17 +603,20 @@ impl Sampler {
         if frames == 0.0 {
             return;
         }
-        let mut region = if self.program.sliced {
+        let mut region = if self.program.sliced || self.stretch.is_some() {
             let start = (f64::from(self.params.start) * frames)
                 .round()
                 .clamp(0.0, frames - 1.0);
             let end = (f64::from(self.params.end) * frames)
                 .round()
                 .clamp(start + 1.0, frames);
-            let Some(region) = self.program.region(key.pitch, start..end, self.reverse) else {
+            if !self.program.sliced {
+                start..end
+            } else if let Some(region) = self.program.region(key.pitch, start..end, self.reverse) {
+                region
+            } else {
                 return;
-            };
-            region
+            }
         } else {
             let start = self.params.start * frames as f32;
             let end = self.params.end * frames as f32;
@@ -976,6 +984,8 @@ impl crate::VoiceEngine for Sampler {
             if voice.envelope.stage == Stage::Off {
                 continue;
             }
+            // Waveform clicks have no matching note-off to end a Gate loop.
+            let looping_slice = looping_slice && !voice.audition;
             let slice_length = (voice.end - voice.start).max(1.0);
             let stretch = self.stretch.as_mut().and_then(|bank| bank.get_mut(index));
             let bounded = stretch.is_some() || self.program.sliced;
@@ -1066,7 +1076,7 @@ impl crate::VoiceEngine for Sampler {
                     && (frame_index == wet_end || voice.stretch_prime)
                 {
                     let chunk = (CONTROL_RATE - voice.control_frame).min(frame_count - frame_index);
-                    let ratio = self.program.stretch_ratio(
+                    let ratio = self.program.next_stretch_ratio(
                         (f64::from(audio.sample_rate), self.sample_rate),
                         self.samples_per_beat,
                         if voice.direction > 0.0 {
@@ -1076,6 +1086,7 @@ impl crate::VoiceEngine for Sampler {
                         },
                         voice.direction,
                         chunk,
+                        &mut voice.warp_beat,
                     );
                     wet_advance = source_ratio * ratio;
                     stretch.render(
@@ -1084,7 +1095,7 @@ impl crate::VoiceEngine for Sampler {
                             region: voice.start..voice.end,
                             source_step: source_ratio,
                             reverse: voice.direction < 0.0,
-                            ratio: ratio as f32,
+                            ratio,
                             pitch: voice.pitch_step.clamp(0.0625, 16.0) as f32,
                             formant: if self.program.warp_mode == 1 {
                                 (self.program.formant / 12.0).exp2()
@@ -1311,4 +1322,70 @@ fn read_slice(frames: &[[f32; 2]], position: f64, end: f64) -> [f32; 2] {
     let b = frames[next];
     let fraction = (position - index as f64) as f32;
     std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * fraction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VoiceEngine;
+
+    #[test]
+    fn sampler_stretch_rounds_both_bounds_before_starting_the_voice() {
+        let mut program = Program::default();
+        program.playback = Playback::Stretch;
+        let audio = Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.25]; 48_004],
+        });
+        for (reverse, expected) in [(0, 6_001. + 16.), (1, 42_004. - 1. - 16.)] {
+            let params = serde_json::json!({"params":[1.,0.5,0.5,0.5,0.125,0.875,reverse]});
+            let mut sampler = Sampler::with_sample(
+                &params,
+                Some(Arc::clone(&audio)),
+                Some(&program.encode()),
+                48_000.,
+            )
+            .unwrap();
+            sampler.note_on(
+                Key {
+                    pitch: 60,
+                    ..Key::default()
+                },
+                1.,
+                false,
+            );
+            sampler.render(&mut [[0.; 2]; 16]);
+            let frame = sampler.sample_playheads().unwrap()[0] * 48_004.;
+            assert!((frame - expected).abs() < 0.01, "{frame}");
+        }
+    }
+
+    #[test]
+    fn sampler_sync_keeps_the_beat_when_the_first_segment_hits_the_speed_limit() {
+        let mut program = Program::default();
+        program.playback = Playback::Sync;
+        program.source_bpm = 120.;
+        program.set_warp_markers(vec![[0., 0.], [240., 0.5], [36_240., 2.]]);
+        let audio = Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.25]; 48_000],
+        });
+        let mut sampler =
+            Sampler::with_sample(&Value::Null, Some(audio), Some(&program.encode()), 48_000.)
+                .unwrap();
+        sampler.note_on(
+            Key {
+                pitch: 60,
+                ..Key::default()
+            },
+            1.,
+            false,
+        );
+        let mut output = vec![[0.; 2]; 24_000];
+        sampler.render(&mut output);
+        assert!(output.iter().flatten().any(|v| v.abs() > 0.01));
+        // The first half beat advances at 0.1x and the next at 1x.
+        let frame = sampler.sample_playheads().unwrap()[0] * 48_000.;
+        assert!((frame - 13_200.).abs() < 0.01, "{frame}");
+    }
 }

@@ -474,6 +474,15 @@ impl DeviceMeters {
         (count >= 2).then_some((&scope[..count], reader.sample_playheads(index)?, self.rate))
     }
 
+    pub(crate) fn sampler_actions(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_effects::ActionSender> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.instrument_actions(index)
+    }
+
     pub(crate) fn pendulum(
         &self,
         session: &ProjectSession,

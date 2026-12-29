@@ -52,6 +52,7 @@ impl RackSample {
 pub(super) enum Target<'a> {
     Track {
         live: Option<(&'a [f32], f64, &'a [f32])>,
+        actions: Option<&'a ndms_effects::ActionSender>,
     },
     Rack {
         sample: &'a RackSample,
@@ -63,14 +64,14 @@ pub(super) enum Target<'a> {
 impl<'a> Target<'a> {
     fn live(self) -> Option<(&'a [f32], f64, &'a [f32])> {
         match self {
-            Self::Track { live } => live,
+            Self::Track { live, .. } => live,
             Self::Rack { .. } => None,
         }
     }
 
     fn position(self) -> Option<f32> {
         match self {
-            Self::Track { live } => live.and_then(|(scope, ..)| scope.get(1).copied()),
+            Self::Track { live, .. } => live.and_then(|(scope, ..)| scope.get(1).copied()),
             Self::Rack { position, .. } => position,
         }
     }
@@ -579,7 +580,7 @@ fn sample_page(
             },
             sliced: program.sliced,
             cuts: if program.sliced { program.cuts() } else { &[] },
-            warps: if warped { program.warp_markers() } else { &[] },
+            warps: warped.then_some(program.warp_markers()),
             playhead: target.position(),
         },
     ) {
@@ -588,6 +589,21 @@ fn sample_page(
             Change::InsertCut(frame) => add_cut(program, bounds, frame),
             Change::Cut { index, frame } => edit_cut(program, bounds, index, frame),
             Change::Warp { index, frame } => move_warp(program, n, index, frame),
+            Change::InsertWarp(frame) => insert_wave_warp(program, frame, sample.rate()),
+            Change::RemoveWarp(index) => remove_warp(program, index),
+            Change::Audition(frame) => {
+                if let Target::Track {
+                    actions: Some(actions),
+                    ..
+                } = target
+                    && let Some((note, _)) = program
+                        .slice_regions(bounds.0[0]..bounds.0[1])
+                        .find(|(_, region)| region.contains(&frame))
+                    && !actions.enqueue(1, i32::from(note), 1.)
+                {
+                    ui.label("Sampler preview queue is busy");
+                }
+            }
         }
     }
     ui.horizontal_wrapped(|ui| {
@@ -708,12 +724,7 @@ fn slice_editor(
     }
     number(ui, "Fade in", &mut program.fade_in, 0.0..=0.5, " s");
     number(ui, "Fade out", &mut program.fade_out, 0.0..=0.5, " s");
-    let active = program
-        .cuts()
-        .iter()
-        .filter(|cut| a < cut.unsigned_abs() as usize && (cut.unsigned_abs() as usize) < b)
-        .count();
-    let max_note = 127 - active;
+    let max_note = 128 - program.slice_regions(a..b).count();
     let mut note = usize::from(program.first_note).min(max_note);
     if integer(ui, "First MIDI note", &mut note, 0..=max_note) {
         program.first_note = note as u8;
@@ -729,23 +740,45 @@ fn slice_editor(
         program.source_bpm = bpm;
     }
     integer(ui, "Regions", &mut regions, 2..=64);
+    let division_id = ui.id().with("sampler-beat-division");
+    let mut division = ui.data(|data| data.get_temp::<usize>(division_id).unwrap_or(16));
+    const DIVISIONS: [usize; 11] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64];
+    ComboBox::from_id_salt(division_id)
+        .selected_text(format!("1/{division}"))
+        .show_ui(ui, |ui| {
+            for value in DIVISIONS {
+                ui.selectable_value(&mut division, value, format!("1/{value}"));
+            }
+        })
+        .response
+        .on_hover_text("Beat division");
+    ui.data_mut(|data| data.insert_temp(division_id, division));
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Transient cuts").clicked() {
-            generate_cuts(program, sample.transient_cuts(a, b));
+        let generate = |ui: &mut Ui, label: &str| {
+            ui.button(label).on_hover_text(
+                "Replaces generated cuts. Older NDMS projects may flag hand-placed cuts as generated. Undo restores them.",
+            ).clicked()
+        };
+        if generate(ui, "Transient cuts") {
+            generate_cuts(program, bounds, sample.transient_cuts(a, b));
         }
-        if ui.button("Equal regions").clicked() {
+        if generate(ui, "Equal regions") {
             let count = regions.min(b - a);
             generate_cuts(
                 program,
-                (1..count).map(|i| (a + (b - a) * i / count) as i64),
+                bounds,
+                (1..count).map(|i| {
+                    a as i64 + (i as f64 * (b - a) as f64 / count as f64).round_ties_even() as i64
+                }),
             );
         }
-        if ui.button("Beat cuts").clicked() {
-            let step = (sample.rate() * 60.0 / bpm).max(1.0);
+        if generate(ui, "Beat cuts") {
+            let step = sample.rate() * (60.0 / bpm) * (4.0 / division as f64);
             generate_cuts(
                 program,
+                bounds,
                 (1..64)
-                    .map(|beat| a + (beat as f64 * step).round() as usize)
+                    .map(|beat| a + (beat as f64 * step).round_ties_even() as usize)
                     .take_while(|&frame| frame < b)
                     .map(|frame| frame as i64),
             );
@@ -756,7 +789,7 @@ fn slice_editor(
     });
     ui.data_mut(|data| data.insert_temp(id, regions));
     ui.small(
-        "Double-click the waveform to cut. Drag a cut to move it. Right-click a cut to remove it.",
+        "Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.",
     );
     ui.collapsing("Slice frames", |ui| {
         let id = ui.id().with("new-slice-frame");
@@ -866,23 +899,36 @@ fn slice_export(
     ui.data_mut(|data| data.insert_temp(id, beat));
 }
 
-fn generate_cuts(program: &mut SamplerProgram, generated: impl IntoIterator<Item = i64>) {
+fn set_cuts(program: &mut SamplerProgram, bounds: Bounds, cuts: Vec<i64>) {
+    program.set_cuts(cuts);
+    let count = program.slice_regions(bounds.0[0]..bounds.0[1]).count();
+    program.first_note = program.first_note.min((128 - count) as u8);
+}
+
+fn generate_cuts(
+    program: &mut SamplerProgram,
+    bounds: Bounds,
+    generated: impl IntoIterator<Item = i64>,
+) {
     let mut cuts: Vec<_> = program
         .cuts()
         .iter()
         .copied()
-        .filter(|cut| *cut < 0)
+        .filter(|cut| *cut > 0)
         .collect();
     for frame in generated {
         if cuts.len() == 63 {
             break;
         }
-        if !cuts.iter().any(|cut| cut.abs() == frame) {
-            cuts.push(frame);
+        if frame > bounds.0[0] as i64
+            && frame < bounds.0[1] as i64
+            && !cuts.iter().any(|cut| cut.abs() == frame)
+        {
+            cuts.push(-frame);
         }
     }
     cuts.sort_unstable_by_key(|cut| cut.abs());
-    program.set_cuts(cuts);
+    set_cuts(program, bounds, cuts);
 }
 
 fn add_cut(program: &mut SamplerProgram, bounds: Bounds, frame: usize) {
@@ -893,8 +939,8 @@ fn add_cut(program: &mut SamplerProgram, bounds: Bounds, frame: usize) {
     let mut cuts = program.cuts().to_vec();
     let frame = frame as i64;
     if let Err(index) = cuts.binary_search_by_key(&frame, |cut| cut.abs()) {
-        cuts.insert(index, -frame);
-        program.set_cuts(cuts);
+        cuts.insert(index, frame);
+        set_cuts(program, bounds, cuts);
     }
 }
 
@@ -911,12 +957,12 @@ fn edit_cut(program: &mut SamplerProgram, bounds: Bounds, index: usize, frame: O
             .map_or(b, |cut| b.min(cut.unsigned_abs() as usize))
             .saturating_sub(1);
         if low <= high {
-            cuts[index] = -(frame.clamp(low, high) as i64);
+            cuts[index] = frame.clamp(low, high) as i64;
         }
     } else {
         cuts.remove(index);
     }
-    program.set_cuts(cuts);
+    set_cuts(program, bounds, cuts);
 }
 
 fn warp_editor(ui: &mut Ui, program: &mut SamplerProgram, frames: usize, rate: f64, tempo: f64) {
@@ -952,16 +998,7 @@ fn warp_editor(ui: &mut Ui, program: &mut SamplerProgram, frames: usize, rate: f
             .add_enabled(markers.len() < 64, egui::Button::new("Add warp marker"))
             .clicked()
         {
-            let at = markers.partition_point(|marker| marker[0] < position as f64);
-            let next = markers.get(at);
-            let previous = at.checked_sub(1).and_then(|i| markers.get(i));
-            if next.is_none_or(|marker| marker[0] > position as f64 && marker[1] > beat)
-                && previous.is_none_or(|marker| marker[1] < beat)
-            {
-                let mut updated = markers.clone();
-                updated.insert(at, [position as f64, beat]);
-                program.set_warp_markers(updated);
-            }
+            insert_warp(program, position, beat);
         }
         ui.data_mut(|data| data.insert_temp(id, (position, beat)));
         egui::ScrollArea::vertical()
@@ -998,15 +1035,58 @@ fn warp_editor(ui: &mut Ui, program: &mut SamplerProgram, frames: usize, rate: f
                                 .on_hover_text(format!("Remove warp marker {}", index + 1))
                                 .clicked()
                             {
-                                let mut updated = program.warp_markers().to_vec();
-                                updated.remove(index);
-                                program.set_warp_markers(updated);
+                                remove_warp(program, index);
                             }
                         })
                     });
                 }
             });
     });
+}
+
+fn insert_wave_warp(program: &mut SamplerProgram, frame: usize, rate: f64) {
+    let markers = program.warp_markers();
+    let beat = if markers.len() >= 2 {
+        let next = markers
+            .partition_point(|m| m[0] < frame as f64)
+            .clamp(1, markers.len() - 1);
+        let [a, start] = markers[next - 1];
+        let [b, end] = markers[next];
+        (start + (frame as f64 - a) / (b - a) * (end - start)).max(0.)
+    } else {
+        let bpm = if program.source_bpm > 0. {
+            program.source_bpm
+        } else {
+            120.
+        };
+        frame as f64 * bpm / (60. * rate)
+    };
+    if markers.is_empty() && frame > 0 {
+        program.set_warp_markers(vec![[0., 0.]]);
+    }
+    insert_warp(program, frame, beat);
+}
+
+fn insert_warp(program: &mut SamplerProgram, frame: usize, beat: f64) {
+    let markers = program.warp_markers();
+    let at = markers.partition_point(|m| m[0] < frame as f64);
+    if markers.len() < 64
+        && beat.is_finite()
+        && markers
+            .get(at)
+            .is_none_or(|m| m[0] > frame as f64 && m[1] > beat)
+        && (at == 0 || markers[at - 1][1] < beat)
+    {
+        let mut updated = markers.to_vec();
+        updated.insert(at, [frame as f64, beat]);
+        program.set_warp_markers(updated);
+    }
+}
+
+fn remove_warp(program: &mut SamplerProgram, index: usize) {
+    let mut markers = program.warp_markers().to_vec();
+    markers.remove(index);
+    program.set_warp_markers(markers);
 }
 
 fn move_warp(program: &mut SamplerProgram, frames: usize, index: usize, frame: usize) {

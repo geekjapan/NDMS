@@ -123,6 +123,23 @@ impl Harness {
         self.session.apply(self.session.stamp(), edits).unwrap();
     }
 
+    fn set_program(&mut self, program: SamplerProgram) {
+        let device = self
+            .session
+            .device_id(self.track, DeviceKind::Instrument, 0)
+            .unwrap();
+        self.apply(&[Command::SetSamplerProgram { device, program }]);
+    }
+
+    fn program(&self) -> SamplerProgram {
+        self.session.sampler_editor_program(self.track).unwrap().0
+    }
+
+    fn double_click(&mut self, at: Pos2) -> Vec<Command> {
+        assert!(self.click(at).is_empty());
+        self.click(at)
+    }
+
     fn controls(&self) -> Vec<f32> {
         self.session.sampler_editor_program(self.track).unwrap().1
     }
@@ -143,6 +160,171 @@ fn button(pos: Pos2, pressed: bool) -> Event {
         pressed,
         modifiers: Modifiers::NONE,
     }
+}
+
+#[test]
+fn sampler_waveform_middle_drag_zooms_and_pans_without_edits() {
+    let mut h = Harness::new();
+    let stamp = h.session.stamp();
+    let (wave, _) = h.waveform();
+    let start = wave.center();
+    let end = start + egui::vec2(wave.width() * 0.20, -std::f32::consts::LN_2 / 0.012);
+    let middle = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Middle,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for events in [
+        vec![Event::PointerMoved(start), middle(start, true)],
+        vec![Event::PointerMoved(end)],
+        vec![middle(end, false)],
+    ] {
+        assert!(h.frame(events).1.is_empty());
+    }
+    let (_, shapes) = h.waveform();
+    card_test::text_position(&shapes, "0.015–0.065 s");
+    assert!(h.double_click(start).is_empty());
+    let (_, shapes) = h.waveform();
+    card_test::text_position(&shapes, "0.000–0.100 s");
+    assert_eq!(h.session.stamp(), stamp);
+}
+
+#[test]
+fn sampler_waveform_auditions_only_the_clicked_slice_on_the_current_graph() {
+    let mut h = Harness::with_audio(
+        (0..4800)
+            .map(|i| if i < 2400 { [0.5, 0.] } else { [0., 0.5] })
+            .collect(),
+    );
+    let mut program = h.program();
+    program.sliced = true;
+    program.policy = SamplerSlicePolicy::Gate;
+    program.loop_mode = SamplerLoopMode::Forward;
+    program.set_cuts(vec![2400]);
+    h.set_program(program);
+    let before = h.session.stamp();
+    let stamp = ndms_realtime::GraphStamp {
+        generation: before.generation,
+        revision: before.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(h.session.document(), 48_000).unwrap();
+    h.editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, stamp).unwrap();
+    let (_control, mut audio) = ndms_realtime::connect(renderer, stamp);
+    let (wave, _) = h.waveform();
+    let click = wave.center() + egui::vec2(wave.width() * 0.25, 0.);
+    assert!(h.click(click).is_empty());
+    let mut output = [[0.; 2]; 128];
+    for _ in 0..8 {
+        audio.process(&mut output);
+    }
+    assert!(output.iter().any(|f| f[1].abs() > 0.01));
+    assert!(output.iter().all(|f| f[0].abs() < 0.001));
+    assert_eq!(h.session.stamp(), before);
+    for _ in 0..32 {
+        audio.process(&mut output);
+    }
+    assert!(output.iter().flatten().all(|v| v.abs() < 0.001));
+    h.apply(&[Command::RenameTrack {
+        track: h.track,
+        name: "Stale".into(),
+    }]);
+    assert!(
+        h.click(wave.center() - egui::vec2(wave.width() * 0.25, 0.))
+            .is_empty()
+    );
+    for _ in 0..8 {
+        audio.process(&mut output);
+        assert!(output.iter().flatten().all(|v| v.abs() < 0.001));
+    }
+}
+
+#[test]
+fn sampler_waveform_inserts_interpolated_warps_and_removes_them_with_history() {
+    let mut h = Harness::new();
+    let mut original = h.program();
+    original.playback = SamplerPlayback::Sync;
+    original.source_bpm = 120.;
+    original.set_warp_markers(vec![[0., 0.], [1200., 0.125], [4800., 0.5]]);
+    h.set_program(original.clone());
+    let (wave, _) = h.waveform();
+    let edits = h.double_click(wave.center());
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    let inserted = h.program();
+    assert_eq!(
+        inserted.warp_markers(),
+        &[[0., 0.], [1200., 0.125], [2400., 0.25], [4800., 0.5]]
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Markers.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let saved = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(
+        saved
+            .sampler_editor_program(saved.track_id(0).unwrap())
+            .unwrap()
+            .0,
+        inserted
+    );
+    let edits = h.double_click(wave.center());
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    assert_eq!(h.program(), original);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), inserted);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), original);
+}
+
+#[test]
+fn sampler_waveform_preserves_manual_cuts_when_regenerating_and_double_click_removes() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.sliced = true;
+    program.first_note = 127;
+    h.set_program(program);
+    let (wave, _) = h.waveform();
+    let at = wave.center() + egui::vec2(wave.width() / 16., 0.);
+    let edits = h.double_click(at);
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    assert_eq!(h.program().cuts(), &[2700]);
+    assert_eq!(h.program().first_note, 126);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Equal regions"));
+    h.apply(&edits);
+    let grid = h.program();
+    assert_eq!(
+        grid.cuts(),
+        &[-600, -1200, -1800, -2400, 2700, -3000, -3600, -4200]
+    );
+    assert_eq!(grid.first_note, 119);
+    let edits = h.double_click(at);
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    assert_eq!(
+        h.program().cuts(),
+        &[-600, -1200, -1800, -2400, -3000, -3600, -4200]
+    );
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), grid);
+}
+
+#[test]
+fn sampler_waveform_beat_grid_uses_sixteenths_and_preserves_original_manual_flags() {
+    let mut h = Harness::with_audio(vec![[0.25, -0.25]; 24_000]);
+    let mut program = h.program();
+    program.sliced = true;
+    program.source_bpm = 120.;
+    program.set_cuts(vec![1200, -3600]);
+    h.set_program(program.clone());
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Beat cuts"));
+    h.apply(&edits);
+    assert_eq!(h.program().cuts(), &[1200, -6000, -12_000, -18_000]);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), program);
 }
 
 #[test]
@@ -236,6 +418,12 @@ fn sampler_waveform_drag_changes_playback_once_and_survives_save_and_undo() {
     let loop_edit = harness.frame(vec![button(to, false)]).1;
     assert_eq!(loop_edit.len(), 1);
     harness.apply(&loop_edit);
+    assert_eq!(harness.controls()[8], 0.65);
+    let reset = harness.double_click(to);
+    assert_eq!(reset.len(), 1);
+    harness.apply(&reset);
+    assert_eq!(harness.controls()[8], 0.5);
+    harness.session.undo(harness.session.stamp()).unwrap();
     assert_eq!(harness.controls()[8], 0.65);
     harness.session.undo(harness.session.stamp()).unwrap();
     assert_eq!(harness.controls()[8], 0.5);
