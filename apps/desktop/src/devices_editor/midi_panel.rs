@@ -79,7 +79,7 @@ pub(super) fn show(
     if !mini && crate::midi_monitor::card_learn::header(ui, chain.track, card.id, card.value) {
         return;
     }
-    let live = live.filter(|_| !card.value["bypassed"].as_bool().unwrap_or(false));
+    let live = live.filter(|_| kind == MidiEffectKind::Chord || card.value["bypassed"] != true);
     let mut scope = [0.0; MIDI_SCOPE_CAPACITY];
     let count = live.map_or(0, |observer| observer.scope(&mut scope));
     let mut panel = Panel {
