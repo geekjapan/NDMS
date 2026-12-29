@@ -53,6 +53,17 @@ pub(crate) fn controller_menu(
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller::controller_menu(_ui, _control);
 }
+
+/// The Controller submenu of a button that has no menu of its own.
+pub(crate) fn button_menu(
+    _response: &eframe::egui::Response,
+    _target: ndms_session::ControllerTarget,
+) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    if controller::has_target_menu(&_response.ctx) {
+        _response.context_menu(|ui| controller::target_menu(ui, _target));
+    }
+}
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

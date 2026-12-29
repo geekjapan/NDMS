@@ -9,13 +9,21 @@ use ndms_session::AutomationTarget;
 const MENU: &str = "control-controller-menu";
 
 #[derive(PartialEq)]
+struct Row {
+    address: Address,
+    target: Option<Target>,
+    pinned: bool,
+    pinnable: bool,
+}
+
+#[derive(PartialEq)]
 struct Menu {
     stamp: Stamp,
     connection: u64,
     revision: u64,
     profile: String,
     name: String,
-    controls: Vec<(Address, Option<Target>, bool)>,
+    controls: Vec<Row>,
     changed: Vec<Target>,
     layout: Option<Arc<pages::Layout>>,
     focus: Option<(ndms_session::DeviceId, usize)>,
@@ -66,14 +74,25 @@ impl Controller {
         let controls = self
             .profile
             .controller_assignments(session, claimed)
-            .map(|(address, default, knob)| {
-                if let Some(target) = self.song.pin(&self.profile, address) {
-                    return (address, Some(target), true);
+            .map(|control| {
+                let row = |target, pinned| Row {
+                    address: control.address,
+                    target,
+                    pinned,
+                    pinnable: control.pinnable,
+                };
+                if let Some(target) = self.song.pin(&self.profile, control.address) {
+                    return row(Some(target), true);
                 }
-                if let Some(slot) = knob.and_then(|k| available.get_mut(k)) {
+                if let Some(slot) = control.knob.and_then(|k| available.get_mut(k)) {
                     *slot = true;
                 }
-                let role = default.filter(|key| {
+                if let Some(action) = control.action {
+                    let transport = TRANSPORT.iter().find(|entry| entry.1 == action);
+                    let target = transport.filter(|_| !self.song.blocks_action(action));
+                    return row(target.map(|entry| entry.0), false);
+                }
+                let role = control.target.filter(|key| {
                     !self.song.blocks_role(*key, |track, parameter| {
                         self.preferences.has_target(
                             port,
@@ -94,7 +113,7 @@ impl Controller {
                     Some(Key::Master) => Some(Target::Master),
                     _ => None,
                 };
-                (address, target, false)
+                row(target, false)
             })
             .collect();
         Some(Menu {
@@ -174,13 +193,23 @@ impl Controller {
 }
 
 fn current_menu(ui: &Ui, session: &ProjectSession) -> Option<Arc<Menu>> {
-    ui.data(|data| data.get_temp::<Option<Arc<Menu>>>(egui::Id::new(MENU)))
+    open_menu(ui.ctx()).filter(|menu| menu.stamp == session.stamp())
+}
+
+fn open_menu(ctx: &Context) -> Option<Arc<Menu>> {
+    ctx.data(|data| data.get_temp::<Option<Arc<Menu>>>(egui::Id::new(MENU)))
         .flatten()
-        .filter(|menu| menu.stamp == session.stamp())
+}
+
+/// Whether a connected controller could drive a control whose menu opens now.
+pub(in crate::midi_monitor) fn has_target_menu(ctx: &Context) -> bool {
+    open_menu(ctx).is_some()
 }
 
 fn submenu(ui: &mut Ui, menu: &Arc<Menu>, contents: impl FnOnce(&mut Ui) -> Option<Action>) {
-    ui.separator();
+    if ui.min_rect().height() > 0. {
+        ui.separator();
+    }
     let selected = ui
         .menu_button("Controller", |ui| {
             ui.weak(&menu.name);
@@ -244,13 +273,24 @@ pub(in crate::midi_monitor) fn controller_menu(
         }
         _ => return,
     };
-    submenu(ui, &menu, |ui| {
+    assignments(ui, &menu, target);
+}
+
+/// The Controller submenu of a button or fader without an automation menu.
+pub(in crate::midi_monitor) fn target_menu(ui: &mut Ui, target: Target) {
+    if let Some(menu) = open_menu(ui.ctx()) {
+        assignments(ui, &menu, target);
+    }
+}
+
+fn assignments(ui: &mut Ui, menu: &Arc<Menu>, target: Target) {
+    submenu(ui, menu, |ui| {
         let mut change = None;
         let mut bound = false;
-        for &(address, current, pinned) in &menu.controls {
-            if current == Some(target) {
-                let label = address.label();
-                ui.label(if pinned {
+        for row in &menu.controls {
+            if row.target == Some(target) {
+                let label = row.address.label();
+                ui.label(if row.pinned {
                     format!("Pinned · {label}")
                 } else {
                     label
@@ -263,17 +303,18 @@ pub(in crate::midi_monitor) fn controller_menu(
         } else if ui.button("Unbind").clicked() {
             change = Some(Change::Unbind);
         }
-        if !menu.controls.is_empty() {
+        if menu.controls.iter().any(|row| row.pinnable) {
             ui.menu_button("Bind to", |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(300.)
                     .show(ui, |ui| {
-                        for &(address, _, _) in &menu.controls {
-                            if ui.button(address.label()).clicked() {
+                        for row in menu.controls.iter().filter(|row| row.pinnable) {
+                            let label = row.address.label();
+                            if ui.button(&label).clicked() {
                                 change = Some(Change::Pin {
                                     profile: menu.profile.clone(),
-                                    control: address.key(),
-                                    label: address.label(),
+                                    control: row.address.key(),
+                                    label,
                                 });
                                 ui.close();
                             }

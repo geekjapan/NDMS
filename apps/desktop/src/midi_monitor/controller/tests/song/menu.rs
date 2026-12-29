@@ -10,6 +10,7 @@ struct Menu {
     c: Controller,
     session: ProjectSession,
     target: AutomationTarget,
+    draw: Option<fn(&mut egui::Ui, &ProjectSession)>,
 }
 
 impl Menu {
@@ -21,6 +22,7 @@ impl Menu {
             c: controller(),
             session,
             target: AutomationTarget::Volume { track },
+            draw: None,
         }
     }
 
@@ -42,6 +44,9 @@ impl Menu {
             |ctx| {
                 self.c.prepare_midi_cards(ctx, Some(&self.session));
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(draw) = self.draw {
+                        return draw(ui, &self.session);
+                    }
                     let response = ui.button("Level");
                     control_automation::Control {
                         session: &self.session,
@@ -63,8 +68,12 @@ impl Menu {
     }
 
     fn open(&mut self, keyboard: bool) -> FullOutput {
+        self.open_on("Level", keyboard)
+    }
+
+    fn open_on(&mut self, label: &str, keyboard: bool) -> FullOutput {
         let initial = self.frame(vec![]);
-        let (id, bounds) = node(&initial, "Level");
+        let (id, bounds) = node(&initial, label);
         if keyboard {
             self.frame(vec![Event::AccessKitActionRequest(ActionRequest {
                 target: id,
@@ -309,8 +318,76 @@ impl Menu {
             c,
             session,
             target: AutomationTarget::Device { device, param: 0 },
+            draw: None,
         }
     }
+}
+
+/// ControllerService.cs:283-291 offers no relative encoder: the KeyLab's jog wheel is CC 116.
+#[test]
+fn f1009_bind_to_leaves_out_the_jog_wheel() {
+    let mut m = Menu::new();
+    let menu = m.assignments(false);
+    let controls = m.choose(&menu, "Bind to");
+    node(&controls, "CC 107 · Ch 1");
+    assert!(!has_label(&controls, "CC 116 · Ch 1"));
+}
+
+/// The controls with a learn binding in MainWindow.axaml.cs:219-221, MixerView.cs:1190-1191,
+/// CueKey.cs:79 and MixerView.Cue.cs:112 have the Controller submenu.
+#[test]
+fn f1009_transport_and_mixer_buttons_show_and_change_their_hardware_control() {
+    use crate::midi_monitor::{controller::tests::cue_learn::mixer, cue_learn};
+    use ndms_session::ControllerTarget as Bound;
+
+    let transport: fn(&mut egui::Ui, &ProjectSession) = |ui, _| {
+        for button in cue_learn::Transport::ALL {
+            cue_learn::transport_menu(&ui.button(button.label()), button);
+        }
+    };
+    let mixer: fn(&mut egui::Ui, &ProjectSession) = |ui, session| mixer(ui, session);
+    type Draw = fn(&mut egui::Ui, &ProjectSession);
+    type Case = (
+        Draw,
+        &'static str,
+        fn(ndms_session::TrackId) -> Bound,
+        &'static str,
+    );
+    let cases: [Case; 7] = [
+        (transport, "Play", |_| Bound::Play, "CC 21 · Ch 1"),
+        (transport, "Stop", |_| Bound::Stop, "CC 20 · Ch 1"),
+        (transport, "Record", |_| Bound::Record, "CC 22 · Ch 1"),
+        (mixer, "Mute Track 0", Bound::Mute, "Not bound"),
+        (mixer, "Solo Track 0", Bound::Solo, "Not bound"),
+        (mixer, "Cue Track 0", Bound::Cue, "Not bound"),
+        (mixer, "Cue gain", |_| Bound::CueLevel, "Not bound"),
+    ];
+    for (draw, control, target, bound) in cases {
+        let mut m = Menu::new();
+        m.draw = Some(draw);
+        let target = target(m.session.track_id(0).unwrap());
+        let menu = m.open_on(control, false);
+        let menu = m.choose(&menu, "Controller");
+        node(&menu, bound);
+        let controls = m.choose(&menu, "Bind to");
+        m.choose(&controls, "CC 107 · Ch 1");
+        assert!(
+            matches!(&*m.take(true), [Command::SetControllerOverride {
+                target: changed,
+                change: Change::Pin { control, .. },
+            }] if *changed == target && control == "cc:1:107"),
+            "{control}"
+        );
+    }
+}
+
+#[test]
+fn f1009_without_a_controller_a_mixer_button_opens_no_menu() {
+    let mut m = Menu::new();
+    m.draw = Some(crate::midi_monitor::controller::tests::cue_learn::mixer);
+    m.c.input = None;
+    let menu = m.open_on("Mute Track 0", false);
+    assert!(!has_label(&menu, "Controller"));
 }
 
 #[test]

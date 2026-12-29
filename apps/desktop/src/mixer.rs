@@ -10,7 +10,7 @@ use eframe::egui::{
     self, Align, Align2, Id, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 use ndms_engine::MixerLevel;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, ControllerTarget, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::arrangement::state_button;
@@ -812,7 +812,9 @@ fn strip(
                         format!("Mute {}", track.title),
                     )
                 });
-                if project_focus(ui, mute).clicked() {
+                let mute = project_focus(ui, mute);
+                crate::midi_monitor::button_menu(&mute, ControllerTarget::Mute(track.id));
+                if mute.clicked() {
                     input.commands.push(Command::SetMute {
                         track: track.id,
                         value: !track.mute,
@@ -829,7 +831,9 @@ fn strip(
                         format!("Solo {}", track.title),
                     )
                 });
-                if project_focus(ui, solo).clicked() {
+                let solo = project_focus(ui, solo);
+                crate::midi_monitor::button_menu(&solo, ControllerTarget::Solo(track.id));
+                if solo.clicked() {
                     input.commands.push(Command::SetSolo {
                         track: track.id,
                         value: !track.solo,

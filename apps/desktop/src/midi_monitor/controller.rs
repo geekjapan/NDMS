@@ -5,7 +5,7 @@ mod handshake;
 mod pages;
 pub(crate) use pages::editor::menu as page_menu;
 pub(super) mod song;
-pub(super) use song::{controller_menu, has_knob_menu, knob_menu};
+pub(super) use song::{controller_menu, has_knob_menu, has_target_menu, knob_menu, target_menu};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

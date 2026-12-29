@@ -123,6 +123,15 @@ enum Encoder {
 struct Declaration {
     role: Role,
     encoder: Encoder,
+    pad: bool,
+}
+
+impl Declaration {
+    /// Whether a target can be pinned to this control. Pads, relative encoders and controls
+    /// that send more than one message are not offered (ControllerService.cs:283-291).
+    fn pinnable(self, address: Address) -> bool {
+        !self.pad && self.encoder == Encoder::Absolute && matches!(address, Address::Plain(_))
+    }
 }
 
 #[derive(Clone)]
@@ -194,7 +203,9 @@ pub(super) struct Profile {
 impl Profile {
     pub fn pinnable_controls(&self) -> impl Iterator<Item = Address> + '_ {
         self.assignments()
-            .filter(|_| self.protocol.is_none())
+            .filter(|(address, declaration)| {
+                self.protocol.is_none() && declaration.pinnable(*address)
+            })
             .map(|(address, _)| address)
     }
 
@@ -1088,12 +1099,42 @@ fn declaration(entry: &Value, allow_actions: bool) -> Result<(Address, Declarati
     {
         return Err("Two-way controls require an encoder.");
     }
-    Ok((address, Declaration { role, encoder }))
+    let pad = entry["role"] == "pad";
+    Ok((address, Declaration { role, encoder, pad }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ControllerService.cs:283-291
+    #[test]
+    fn f1009_only_absolute_single_message_controls_that_are_no_pads_take_a_pin() {
+        let config = json!({
+            "format": 1, "id": "synthetic.pins", "name": "Synthetic pins",
+            "match": {"portNames": ["^Synthetic Pins$"]},
+            "controls": [
+                {"message": "cc", "role": "knob", "index": 1, "channel": 1, "number": 20},
+                {"message": "cc", "role": "knob", "index": 2, "channel": 1, "number": 21,
+                    "encoder": "relative-twos"},
+                {"message": "note", "role": "button", "index": 1, "channel": 1, "number": 22},
+                {"message": "note", "role": "pad", "index": 1, "channel": 1, "number": 23},
+                {"message": "cc14", "role": "fader", "index": 1, "channel": 1, "number": 7},
+                {"message": "nrpn", "role": "fader", "index": 2, "channel": 1, "number": 300}
+            ]
+        });
+        let profile = parse(
+            config.to_string().as_bytes(),
+            true,
+            "synthetic".into(),
+            false,
+            &mut |warning: &str| panic!("{warning}"),
+        )
+        .unwrap();
+        assert_eq!(profile.assignments().count(), 6);
+        let offered: Vec<_> = profile.pinnable_controls().map(Address::key).collect();
+        assert_eq!(offered, ["cc:1:20", "note:1:22"]);
+    }
 
     #[test]
     fn f1055_profile_learning_loader_reports_overlapping_midi_addresses() {

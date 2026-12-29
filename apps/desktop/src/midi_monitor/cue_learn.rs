@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{Context, Id, Response, Ui};
-use ndms_session::{Stamp, TrackId};
+use ndms_session::{ControllerTarget, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 
 const AVAILABLE: &str = "cue-midi-learn-available";
@@ -25,6 +25,14 @@ impl Transport {
             Self::Play => "Play",
             Self::Stop => "Stop",
             Self::Record => "Record",
+        }
+    }
+
+    fn controller(self) -> ControllerTarget {
+        match self {
+            Self::Play => ControllerTarget::Play,
+            Self::Stop => ControllerTarget::Stop,
+            Self::Record => ControllerTarget::Record,
         }
     }
 }
@@ -55,7 +63,12 @@ pub(super) fn prepare(ctx: &Context, stamp: Option<Stamp>) {
 
 pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
     if let Some(stamp) = available(response) {
-        response.context_menu(|ui| cue_item(ui, track, stamp));
+        response.context_menu(|ui| {
+            cue_item(ui, track, stamp);
+            super::controller::target_menu(ui, cue_target(track));
+        });
+    } else {
+        super::button_menu(response, cue_target(track));
     }
 }
 
@@ -64,7 +77,10 @@ pub(crate) fn transport_menu(response: &Response, button: Transport) {
         response.context_menu(|ui| {
             let label = format!("MIDI Learn {}", button.label());
             learn_item(ui, &label, Target::Transport(button), stamp);
+            super::controller::target_menu(ui, button.controller());
         });
+    } else {
+        super::button_menu(response, button.controller());
     }
 }
 
@@ -82,12 +98,17 @@ pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
         if let Some(stamp) = available(response) {
             cue_item(ui, None, stamp);
         }
+        super::controller::target_menu(ui, cue_target(None));
     });
     reset
 }
 
 fn available(response: &Response) -> Option<Stamp> {
     response.ctx.data(|data| data.get_temp(Id::new(AVAILABLE)))
+}
+
+fn cue_target(track: Option<TrackId>) -> ControllerTarget {
+    track.map_or(ControllerTarget::CueLevel, ControllerTarget::Cue)
 }
 
 fn cue_item(ui: &mut Ui, track: Option<TrackId>, stamp: Stamp) {

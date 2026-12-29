@@ -3,7 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod menu;
-pub(in crate::midi_monitor) use menu::{controller_menu, has_knob_menu, knob_menu};
+pub(in crate::midi_monitor) use menu::{
+    controller_menu, has_knob_menu, has_target_menu, knob_menu, target_menu,
+};
 
 use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
 
