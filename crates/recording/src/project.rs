@@ -14,7 +14,7 @@ use ndms_session::{
     RecordedParameters, RecordedPass, SessionTakeFollow, SessionTakeKind, SessionTakeMaterial,
     SessionTakePlan, Stamp,
 };
-use ndms_transport::TempoMap;
+use ndms_transport::{LoopedTempo, TempoMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -104,7 +104,18 @@ impl Recording {
                     let end = tempo.played_frame(plan.start_beat + length);
                     (selected.frame_count).min(end.saturating_sub(plan.start_frame))
                 };
-                // Automation follows the playhead. The slot's notes keep its own beats.
+                // Automation follows the playhead, also through the song loop. The slot's notes
+                // keep its own beats.
+                let laps = (tempo.opening)
+                    .laps(plan.start_frame..plan.start_frame + frame_count)
+                    .into_iter()
+                    .map(|(frames, position)| Take {
+                        start_frame: position,
+                        frame_count: frames.end - frames.start,
+                        capture_start: selected.capture_start + (frames.start - plan.start_frame),
+                        audio: Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
                 let (playhead, slot) = Timeline::slot(tempo, plan.rate);
                 let span = Take {
                     start_frame: plan.start_frame,
@@ -119,7 +130,7 @@ impl Recording {
                     &mut pass,
                     plan.track_index,
                     automation,
-                    std::slice::from_ref(&span),
+                    &laps,
                     &playhead,
                 )?;
                 let first = span.capture_start;
@@ -1024,6 +1035,8 @@ struct Timeline {
     session_tempo: Option<TempoMap>,
     retimed: Option<Retimed>,
     laps: Option<Laps>,
+    /// The counter of a Session slot, which runs on while the song loops.
+    running: Option<LoopedTempo>,
 }
 
 /// The laps of an edited loop take. Its MIDI frames are unrolled, and `map` is the opening clock.
@@ -1042,6 +1055,7 @@ impl Timeline {
             session_tempo: None,
             retimed: None,
             laps: None,
+            running: None,
         }
     }
 
@@ -1053,17 +1067,20 @@ impl Timeline {
             slot,
             ..
         } = tempo;
-        let clock = |map, anchors| Self {
+        let clock = |anchors| Self {
             anchors,
-            ..Self::new(map, rate)
+            ..Self::new(opening.map().clone(), rate)
         };
-        (clock(opening.clone(), playhead), clock(opening, slot))
+        let running = slot.is_empty().then(|| opening.clone());
+        let slot = clock(slot);
+        (clock(playhead), Self { running, ..slot })
     }
 
     fn beat(&self, frame: u64) -> f64 {
-        match &self.laps {
-            Some(laps) => laps.clock.unrolled_beat(&self.map, frame),
-            None => SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map),
+        match (&self.laps, &self.running) {
+            (Some(laps), _) => laps.clock.unrolled_beat(&self.map, frame),
+            (_, Some(running)) => running.beat(frame),
+            _ => SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map),
         }
     }
 

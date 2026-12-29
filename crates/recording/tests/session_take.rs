@@ -476,6 +476,117 @@ fn overdub(
     Ok(stamp)
 }
 
+/// Beats 4 to 8 loop. Each lap plays two beats at 120 BPM and two at 60, or 144,000 frames.
+fn looped_song(kind: u8, record_length: f64) -> ProjectSession {
+    let mut manifest = project(kind).document().manifest().clone();
+    manifest["transport"] = json!({"bpm":120,"loopOn":true,"loopStart":4.0,"loopEnd":8.0});
+    manifest["session"]["recordLength"] = json!(record_length);
+    manifest["master"]["automation"] = json!([{"target":6,"points":[
+        {"beat":0.0,"value":120.0},{"beat":6.0,"value":120.0},{"beat":6.0,"value":60.0}
+    ]}]);
+    manifest["tracks"][0]["automation"] = json!([{"target":7,"paramIndex":1,"points":[]}]);
+    ProjectSession::new(ProjectDocument::new().with_manifest(manifest).unwrap())
+}
+
+const LAP: u64 = 144_000;
+
+#[test]
+fn f2228_a_take_over_the_song_loop_keeps_the_beats_that_its_slot_played() {
+    let mut session = looped_song(1, 0.0);
+    let plan =
+        SessionTakePlan::new(&session, session.track_id(0).unwrap(), 0, RATE, START).unwrap();
+    assert_eq!((plan.start_frame, plan.start_beat), (START, 4.0));
+    let mut config = configuration(&plan);
+    config.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(directory.path(), config).unwrap();
+    // Half a beat into the second lap, for one beat.
+    let second = (LAP + 12_000) as u32;
+    let mut events = note(60, second, second + 24_000).to_vec();
+    let turn = |controller, value| MidiEventKind::ControlChange { controller, value };
+    events.insert(1, midi(second, turn(11, 127)));
+    // The knob of a lane turns in the last lap that lands, and stays where it is.
+    events.push(midi(second + 2 * LAP as u32, turn(1, 127)));
+    assert_eq!(stream.midi.push(plan.stamp.generation, START, &events), 4);
+    let recording = recorder.finish(START + 4 * LAP + 24_000).unwrap();
+    recording.commit_session_slot(&mut session, &plan).unwrap();
+
+    // RenderSessionAndMonitor.cpp 222-247: 17 beats played, landed on whole bars.
+    let track = &session.document().manifest()["tracks"][0];
+    let slot = &track["sessionSlots"][0];
+    assert_eq!(slot["lengthBeats"], 16.0);
+    let close = |value: &serde_json::Value, expected: f64| {
+        let value = value.as_f64().unwrap();
+        assert!((value - expected).abs() < 1e-9, "{value} != {expected}");
+    };
+    close(&slot["notes"][0]["start"], 4.5);
+    close(&slot["notes"][0]["length"], 1.0);
+    assert_eq!(slot["controllers"][0]["ctl"], 11);
+    close(&slot["controllers"][0]["beats"][0], 4.5);
+    // The controller of a lane follows the playhead, which never leaves the loop.
+    let points = track["automation"][0]["points"].as_array().unwrap();
+    let written = points
+        .iter()
+        .filter(|point| point["value"] == 1.0)
+        .map(|point| point["beat"].as_f64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(!written.is_empty(), "{points:?}");
+    close(&json!(written[0]), 4.5);
+    close(&json!(written[written.len() - 1]), 8.0);
+}
+
+#[test]
+fn f2228_an_audio_take_over_the_song_loop_is_measured_at_the_landing_tempo() {
+    // EngineRecordingAudio.cpp 263-268 divides the frames by the beat of the landing tempo. The
+    // take stops one beat into its fifth lap at 120 BPM, or three beats into it at 60.
+    for (stop, length) in [(4 * LAP + 24_000, 24.0), (4 * LAP + 96_000, 16.0)] {
+        let mut session = looped_song(0, 0.0);
+        let track = session.track_id(0).unwrap();
+        let plan = SessionTakePlan::new(&session, track, 0, RATE, START).unwrap();
+        let mut config = configuration(&plan);
+        config.audio.push(AudioRoute {
+            track: 0,
+            channels: 1,
+            source: Source::Internal,
+        });
+        config.audio_queue_frames = 1 << 20;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut stream, recorder) = open(directory.path(), config).unwrap();
+        let frames = stop as usize;
+        assert_eq!(
+            stream.audio[0].push_frames(plan.stamp.generation, START, frames, |_| [0.25; 2]),
+            frames
+        );
+        let recording = recorder.finish(START + stop).unwrap();
+        recording.commit_session_slot(&mut session, &plan).unwrap();
+        let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+        assert_eq!(slot["lengthBeats"], length);
+    }
+}
+
+#[test]
+fn f2228_a_fixed_length_over_the_song_loop_ends_at_the_tempo_of_each_lap() {
+    for kind in [0, 1] {
+        let session = looped_song(kind, 8.0);
+        let track = session.track_id(0).unwrap();
+        for (from, start_beat, stop) in [
+            (START, 4.0, START + 2 * LAP),
+            // From the seam, where the song returns to 120 BPM.
+            (START + LAP - 100, 8.0, START + 3 * LAP),
+        ] {
+            let plan = SessionTakePlan::new(&session, track, 0, RATE, from).unwrap();
+            assert_eq!(
+                (plan.start_beat, plan.stop_frame),
+                (start_beat, Some(stop)),
+                "{kind}"
+            );
+        }
+    }
+}
+
 fn filled(kind: u8, clip: serde_json::Value) -> ProjectSession {
     let mut manifest = project(kind).document().manifest().clone();
     manifest["session"] = json!({"launchQuant": 4});

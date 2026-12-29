@@ -358,7 +358,7 @@ fn f0140_a_tap_during_a_midi_slot_take_keeps_the_notes_on_the_beats_that_the_slo
         position_beats: 0.0,
         active_slots: vec![],
     };
-    take.app.recording.share_slot_capture(&mut view);
+    (take.app.recording).share_slot_capture(session(&take.app), &mut view);
     close(view.active_slots[0].position_beats, played);
     take.stop(MIDI);
     let landed = slot(&take.app, MIDI);

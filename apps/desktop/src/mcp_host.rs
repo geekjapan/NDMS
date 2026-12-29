@@ -302,7 +302,7 @@ impl Grants {
     ) -> io::Result<()> {
         server.set_session_runtime(if self.session {
             playback.session_view(session).map(|mut view| {
-                recording.share_slot_capture(&mut view);
+                recording.share_slot_capture(session, &mut view);
                 view
             })
         } else {

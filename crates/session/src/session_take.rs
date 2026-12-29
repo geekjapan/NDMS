@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, path::Path};
 
-use ndms_transport::TempoMap;
+use ndms_transport::{LoopedTempo, TempoMap};
 use serde_json::{Value, json};
 
 use crate::{
@@ -38,6 +38,8 @@ pub struct SessionTakePlan {
     /// Frames that song loop wraps had already taken off the transport at `capture_frame`.
     /// Every frame of the plan runs on from there without wrapping.
     pub looped_frames: u64,
+    /// The beats of the song loop. The plan's frames run on through it, and its beats with them.
+    song_loop: Option<[f64; 2]>,
     pub follow: Option<SessionTakeFollow>,
     /// The length of the clip that the slot already holds. Audio replaces it and MIDI adds to it.
     recorded_over: Option<f64>,
@@ -134,6 +136,7 @@ impl SessionTakePlan {
             .playback_tempo()
             .map_err(|_| SessionError::InvalidEdit("invalid recording tempo"))?;
         let beat = tempo.frame_to_beat(capture_frame, rate);
+        let song_loop = song_loop(&project["transport"]);
         let transport = &project["session"];
         let song_quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
         // The clip that a take adds to is launched, on its own quantum when it has one. Slots that
@@ -153,7 +156,8 @@ impl SessionTakePlan {
                 (beat / quant - 1e-9).ceil() * quant
             };
             // A waiting slot starts at the loop seam when the song wraps before its quantum.
-            song_loop_end(&project["transport"])
+            song_loop
+                .map(|[_, end]| end)
                 .filter(|&end| tempo.beat_to_frame(end, rate) > capture_frame)
                 .map_or(next, |end| next.min(end))
         } else {
@@ -181,7 +185,8 @@ impl SessionTakePlan {
                 .as_f64()
                 .filter(|length| *length > 0.0),
         };
-        let stop_frame = fixed_length.map(|length| tempo.beat_to_frame(start_beat + length, rate));
+        let running = LoopedTempo::new(tempo, rate, song_loop, start_frame);
+        let stop_frame = fixed_length.map(|length| running.frame(start_beat + length));
         if stop_frame.is_some_and(|stop| stop <= start_frame) {
             return Err(SessionError::InvalidEdit(
                 "recording length is below one frame",
@@ -224,6 +229,7 @@ impl SessionTakePlan {
             stop_frame,
             start_beat,
             looped_frames: 0,
+            song_loop,
             recorded_over,
             overdub_start: None,
             fixed_length,
@@ -251,9 +257,25 @@ impl SessionTakePlan {
         self
     }
 
+    /// The song's tempo on the plan's clock, which runs on while the song loops.
+    pub fn running_tempo(&self, tempo: TempoMap) -> LoopedTempo {
+        LoopedTempo::new(tempo, self.rate, self.song_loop, self.start_frame)
+    }
+
     pub fn clip_length(&self, tempo: &TempoMap, stop: u64) -> Option<f64> {
-        let beats = tempo.frame_to_beat(stop, self.rate) - self.start_beat;
+        let beats = self.recorded_beats(&self.running_tempo(tempo.clone()), stop);
         self.recorded_length(beats, stop)
+    }
+
+    /// The beats that the take has recorded at `frame`. MIDI counts those that its slot played,
+    /// and audio its frames at the tempo of the moment (Nota ea4778c2 EngineRecordingAudio.cpp
+    /// 263-268).
+    pub fn recorded_beats(&self, tempo: &LoopedTempo, frame: u64) -> f64 {
+        if self.kind == SessionTakeKind::Audio && tempo.map().has_tempo_lane() {
+            let frames = frame.saturating_sub(self.start_frame);
+            return frames as f64 * tempo.bpm(frame) / (60.0 * f64::from(self.rate));
+        }
+        (tempo.beat(frame) - self.start_beat).max(0.0)
     }
 
     /// The slot length of a take that had recorded `beats` when it stopped at frame `stop`.
@@ -391,9 +413,10 @@ impl ProjectSession {
     }
 }
 
-fn song_loop_end(transport: &Value) -> Option<f64> {
+fn song_loop(transport: &Value) -> Option<[f64; 2]> {
     let end = transport["loopEnd"].as_f64()?;
-    (transport["loopOn"] == true && end > transport["loopStart"].as_f64()?).then_some(end)
+    let start = transport["loopStart"].as_f64()?;
+    (transport["loopOn"] == true && end > start).then_some([start, end])
 }
 
 fn scene_count(project: &Value) -> usize {

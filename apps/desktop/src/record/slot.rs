@@ -224,9 +224,10 @@ impl RemoteSlotTake<'_> {
     }
 
     /// The slot's own position while the playhead stands on `beat`. A MIDI slot plays on where a
-    /// tempo edit moves the playhead.
-    pub(super) fn position(&self, beat: f64) -> f64 {
-        (self.capture.slot_counter(&self.plan))
+    /// tempo edit or the song loop moves the playhead.
+    pub(super) fn position(&self, tempo: Option<&ndms_transport::TempoMap>, beat: f64) -> f64 {
+        tempo
+            .and_then(|tempo| self.capture.slot_counter(&self.plan, tempo))
             .unwrap_or_else(|| (beat - self.plan.start_beat).max(0.0))
     }
 }
@@ -1625,7 +1626,8 @@ mod tests {
             position_beats: 0.5,
             active_slots: vec![],
         };
-        app.recording.share_slot_capture(&mut view);
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.recording.share_slot_capture(session, &mut view);
         assert_eq!(view.active_slots.len(), 3);
         assert!(
             view.active_slots
@@ -2382,6 +2384,60 @@ mod tests {
         }
     }
 
+    /// Nota ea4778c2 EngineSessionScenes.cpp 342-360: a MIDI slot reports the beats that it played,
+    /// and an audio slot those from its start to the playhead.
+    #[test]
+    fn f2228_a_midi_slot_counts_on_while_the_song_loops() {
+        let ctx = Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "formatVersion": 39,
+            "transport": {"bpm":120,"loopOn":true,"loopStart":0.0,"loopEnd":2.0},
+            "session": {"launchQuant":0},
+            "sceneCount": 1,
+            "master": {"automation": [{"target":6,"points":[
+                {"beat":0.0,"value":120.0},{"beat":1.0,"value":120.0},{"beat":1.0,"value":60.0}
+            ]}]},
+            "tracks": [
+                {"type":1,"armed":true,"instrument":{"kind":0}},
+                {"type":0,"armed":true,"inputFirst":1,"inputWidth":1}
+            ]
+        });
+        let mut app = Desktop::empty(None, Vec::new());
+        let document = ProjectDocument::new().with_manifest(manifest).unwrap();
+        app.workspace = Some(Workspace::new(document, &ctx, false));
+        app.recording.recovery_root = Some(root.path().to_owned());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = [0, 1].map(|index| session.track_id(index).unwrap());
+        let mut clock = SteppedClock::connect(&mut app);
+        app.playback.play_recording_test_clock();
+        clock.step(&mut app);
+
+        for (track, counted) in [(tracks[0], 5.5), (tracks[1], 0.25)] {
+            let (mut plan, _) = app.plan_slot(track, 0).unwrap();
+            // Opened on the first frame, so that the laps can be counted by hand.
+            (plan.capture_frame, plan.start_frame, plan.start_beat) = (0, 0, 0.0);
+            app.start_slot_plan(plan.stamp, plan, None, None, Capture::synthetic_slot)
+                .unwrap();
+            let Phase::Capturing(capture) = &mut app.recording.phase else {
+                unreachable!("a live slot");
+            };
+            // Each lap plays a beat of 24,000 frames and one of 48,000.
+            capture.preview_test_clock(2 * 72_000 + 48_000);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let mut view = ndms_mcp::SessionRuntimeView {
+                stamp: session.stamp(),
+                position_beats: 0.25,
+                active_slots: Vec::new(),
+            };
+            app.recording.share_slot_capture(session, &mut view);
+            let position = view.active_slots[0].position_beats;
+            assert!((position - counted).abs() < 1e-9, "{position}");
+            app.recording.phase = Phase::default();
+            app.recording.active_slot = None;
+        }
+    }
+
     fn verify_take(revoke_midi: bool) {
         let ctx = Context::default();
         let root = tempfile::tempdir().unwrap();
@@ -2453,7 +2509,8 @@ mod tests {
             position_beats: second.start_beat + 1.0,
             active_slots: Vec::new(),
         };
-        app.recording.share_slot_capture(&mut mcp_view);
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.recording.share_slot_capture(session, &mut mcp_view);
         assert_eq!(
             mcp_view
                 .active_slots

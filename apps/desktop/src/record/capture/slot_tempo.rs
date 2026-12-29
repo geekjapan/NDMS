@@ -159,7 +159,7 @@ impl Capture {
         let frame = (sample - i128::from(plan.count_in_frames)).max(plan.start_frame.into());
         match &self.tempo.slot {
             Some(slot) => slot.tempo.beats(plan, frame as u64),
-            None => (project.beat_at_sample(frame as f64, plan.rate) - plan.start_beat).max(0.0),
+            None => plan.recorded_beats(&plan.running_tempo(project.clone()), frame as u64),
         }
     }
 
@@ -177,11 +177,14 @@ impl Capture {
         }
     }
 
-    /// The own counter of a MIDI slot whose playhead a tempo edit moved.
-    pub(in crate::record) fn slot_counter(&self, plan: &SessionTakePlan) -> Option<f64> {
-        let slot = self.tempo.slot.as_ref()?;
-        let now = self.now.saturating_sub(plan.count_in_frames);
+    /// The own counter of a MIDI slot, which runs on where a tempo edit or the song loop moves
+    /// the playhead.
+    pub(in crate::record) fn slot_counter(
+        &self,
+        plan: &SessionTakePlan,
+        project: &TempoMap,
+    ) -> Option<f64> {
         (plan.kind == SessionTakeKind::Midi)
-            .then(|| slot.tempo.beats(plan, now.max(plan.start_frame)))
+            .then(|| self.slot_beats(plan, project, self.now.into()))
     }
 }

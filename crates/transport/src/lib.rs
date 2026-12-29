@@ -3,11 +3,13 @@
 //! Musical positions are quarter-note beats. Transport segments keep the song's
 //! position separate from the uninterrupted frame count of the output stream.
 
+mod looped;
 mod meter;
 mod playback;
 mod tempo;
 mod tempo_mapping;
 
+pub use looped::LoopedTempo;
 pub use meter::{ClickAccent, GridLine, MeterMap, MeterMarker, MeterRegion};
 pub use playback::{BeatEvent, EventSchedule, PlaybackState, RenderSegment, Transport};
 pub use tempo::{TapTempo, TempoMap, TempoPoint};
