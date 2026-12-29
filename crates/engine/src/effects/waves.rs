@@ -69,6 +69,7 @@ pub(crate) struct Mailbox {
     request: Transfer,
     response: Transfer,
     listening: AtomicBool,
+    pub(crate) worker: std::sync::OnceLock<std::thread::Thread>,
 }
 
 impl Mailbox {
@@ -622,6 +623,9 @@ impl Lane {
         }
         job.clock = context;
         self.mail.request.put(job);
+        if let Some(worker) = self.mail.worker.get() {
+            worker.unpark();
+        }
     }
 
     fn restore(&mut self, effects: &mut Effects, id: EffectId, mut job: Box<Job>) {

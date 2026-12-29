@@ -232,6 +232,11 @@ fn start_cache_lanes(
                 run_worker_with_instruments(&state, &tracks, &mut instruments, mailbox.as_deref())
             })
             .map_err(ParallelRenderError::Spawn)?;
+        if let Some(mail) = inserts.get(index) {
+            mail.worker
+                .set(worker.thread().clone())
+                .expect("one worker per insert mailbox");
+        }
         control.workers.push(worker);
     }
     Ok(control)
@@ -720,10 +725,14 @@ fn run_worker_with_instruments(
                 }
             }
             if !worked {
-                if mailbox.is_some_and(Mailbox::listening)
-                    && shared.callback.0.load(Ordering::Relaxed) != CallbackPages::INACTIVE
-                {
-                    thread::sleep(Duration::from_micros(40));
+                if let Some(mail) = mailbox {
+                    let active = mail.listening()
+                        && shared.callback.0.load(Ordering::Relaxed) != CallbackPages::INACTIVE;
+                    thread::park_timeout(if active {
+                        Duration::from_micros(40)
+                    } else {
+                        IDLE
+                    });
                 } else {
                     thread::sleep(IDLE);
                 }
