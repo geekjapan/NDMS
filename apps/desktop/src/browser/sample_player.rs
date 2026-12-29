@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
@@ -209,6 +209,8 @@ pub(super) struct Player {
 }
 
 struct Load {
+    // A prefix can start playback, but only a successful scan publishes the waveform.
+    playable: Arc<OnceLock<Sample>>,
     result: Receiver<Result<Sample, String>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -229,7 +231,16 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    #[cfg(test)]
     fn decode(source: PathBuf, cancelled: &AtomicBool) -> Result<Self, String> {
+        Self::load(source, cancelled, |_| {})
+    }
+
+    fn load(
+        source: PathBuf,
+        cancelled: &AtomicBool,
+        playable: impl FnOnce(Self),
+    ) -> Result<Self, String> {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Audition cancelled.".into());
         }
@@ -249,7 +260,25 @@ impl Sample {
             let preview = ndms_import::Preview::open(&source).map_err(|err| err.to_string())?;
             let channels = preview.metadata().channels;
             let (head, waveform, encoding) = preview
-                .overview(PREVIEW_HEAD_FRAMES, || cancelled.load(Ordering::Relaxed))
+                .overview(
+                    PREVIEW_HEAD_FRAMES,
+                    || cancelled.load(Ordering::Relaxed),
+                    |head, frame_count| {
+                        if !cancelled.load(Ordering::Relaxed) && signature(&source) == Some(before)
+                        {
+                            playable(Self::with_waveform(
+                                head.clone(),
+                                Waveform {
+                                    frame_count,
+                                    levels: Vec::new(),
+                                },
+                                channels,
+                                None,
+                                Some((source.clone(), before)),
+                            ));
+                        }
+                    },
+                )
                 .map_err(|err| err.to_string())?;
             Self::with_waveform(
                 head,
@@ -462,20 +491,29 @@ impl Player {
             let (sender, result) = mpsc::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = cancelled.clone();
+            let playable = Arc::new(OnceLock::new());
+            let worker_playable = playable.clone();
             let source = source.clone();
             let ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("ndms-sample-preview".into())
                 .spawn(move || {
                     if sender
-                        .send(Sample::decode(source, &worker_cancelled))
+                        .send(Sample::load(source, &worker_cancelled, |sample| {
+                            let _ = worker_playable.set(sample);
+                            ctx.request_repaint();
+                        }))
                         .is_ok()
                     {
                         ctx.request_repaint();
                     }
                 })
                 .map_err(|error| error.to_string())?;
-            self.load = Some(Load { result, cancelled });
+            self.load = Some(Load {
+                playable,
+                result,
+                cancelled,
+            });
         }
         if let Some(load) = &self.load {
             match load.result.try_recv() {
@@ -484,19 +522,23 @@ impl Player {
                     self.sample = Some(sample?);
                     ctx.request_repaint();
                 }
-                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.load = None;
                     return Err("Sample preview worker stopped.".into());
                 }
             }
         }
-        if let Some(sample) = &self.sample
+        if let Some(sample) = self
+            .sample
+            .as_ref()
+            .or_else(|| self.load.as_ref()?.playable.get())
             && let Some(fraction) = self.play_from.take()
         {
             self.voice = Some(sample.start(playback, fraction, preferences)?);
         }
         if self.voice.as_ref().is_some_and(SamplePreview::read_failed) {
+            self.load = None;
             self.sample = None;
             return Err("The selected sample changed or could not be read.".into());
         }
@@ -867,12 +909,41 @@ mod tests {
         assert_eq!(read(frames as u64 - 2, 2).unwrap(), [[0.; 2], [-0.5; 2]]);
         assert_eq!(read(0, 1).unwrap(), [[0.25; 2]]);
         assert_eq!(&std::fs::read(&source).unwrap()[44..], pcm);
-        let _ = ctx.run(RawInput::default(), |ctx| {
-            CentralPanel::default().show(ctx, |ui| {
-                player.show(ui, &mut Preferences::default(), Some(&mut false));
-            });
-        });
-        player.play_at(0.99);
+        let mut draw = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 140.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        player.show(ui, &mut Preferences::default(), Some(&mut false));
+                    });
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let plot = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) if rect.fill == theme::WELL => {
+                    Some(rect.rect.shrink2(vec2(4., 3.)))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let pos = pos2(plot.right() - 2., plot.center().y);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(pos), click(true)]);
+        draw(vec![click(false)]);
+        assert!(player.play_from.unwrap() > 0.99);
         assert!(player.playing());
         player.stop();
         assert!(!player.playing());

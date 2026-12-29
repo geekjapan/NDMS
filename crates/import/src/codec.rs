@@ -429,10 +429,13 @@ impl Preview {
     }
 
     /// Scan the entire file for display and keep only a bounded prefix for playback.
+    /// Publish the prefix once when the playable length is known and the file is longer
+    /// than the prefix. A player can then start while the remaining peaks are computed.
     pub fn overview(
         self,
         prefix_frames: usize,
         cancelled: impl Fn() -> bool,
+        prefix_ready: impl FnOnce(&Audio, u64),
     ) -> Result<(Audio, crate::Waveform, Option<WavEncoding>), ImportError> {
         let encoding = match &self.blocks.source {
             BlockSource::Wav(reader) => Some(reader.encoding()),
@@ -442,6 +445,11 @@ impl Preview {
             sample_rate: self.metadata().sample_rate,
             frames: Vec::new(),
         };
+        let mut ready = self
+            .metadata()
+            .frames
+            .filter(|total| *total > prefix_frames as u64 && prefix_frames != 0)
+            .map(|total| (prefix_ready, total));
         let mut peaks = crate::waveform::WaveformBuilder::preview();
         self.blocks.read(|block| {
             if cancelled() {
@@ -453,6 +461,11 @@ impl Preview {
                 .try_reserve(take)
                 .map_err(|_| ImportError::TooLarge)?;
             prefix.frames.extend_from_slice(&block.frames[..take]);
+            if prefix.frames.len() == prefix_frames
+                && let Some((callback, total)) = ready.take()
+            {
+                callback(&prefix, total);
+            }
             peaks.push(&block.frames)
         })?;
         Ok((prefix, peaks.finish(), encoding))

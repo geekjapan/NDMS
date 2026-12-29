@@ -429,7 +429,7 @@ fn f1769_bounded_overview_includes_partial_peaks_and_cancels_between_blocks() {
         drop(file);
         let (head, peaks, _) = Preview::open(&path)
             .unwrap()
-            .overview(1024, || false)
+            .overview(1024, || false, |_, _| {})
             .unwrap();
         assert_eq!(head.frames.len(), 1024);
         assert_eq!(peaks.frame_count, u64::from(total));
@@ -444,10 +444,21 @@ fn f1769_bounded_overview_includes_partial_peaks_and_cancels_between_blocks() {
         }
     }
     let blocks = std::cell::Cell::new(0);
-    let result = Preview::open(&path).unwrap().overview(1024, || {
-        blocks.set(blocks.get() + 1);
-        blocks.get() == 3
-    });
+    let mut started = false;
+    let result = Preview::open(&path).unwrap().overview(
+        1024,
+        || {
+            blocks.set(blocks.get() + 1);
+            blocks.get() == 3
+        },
+        |prefix, total| {
+            assert_eq!(blocks.get(), 1);
+            assert_eq!(prefix.frames.len(), 1024);
+            assert_eq!(total, 16_777_217);
+            started = true;
+        },
+    );
+    assert!(started);
     assert!(
         matches!(result,Err(ImportError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
     );
