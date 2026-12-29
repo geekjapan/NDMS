@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Rect, Vec2};
+use ndms_engine::{LiveMidiEvent, Renderer};
+use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use ndms_session::{DeviceKind, ProjectSession};
 use serde_json::json;
@@ -33,6 +35,18 @@ impl Harness {
         assert!(commands.is_empty());
         assert!(harness.click(&output, "Consort").1.is_empty());
         harness
+    }
+
+    fn renderer(&mut self) -> Renderer {
+        let mut renderer = Renderer::prepare(self.session.document(), 48_000).unwrap();
+        let stamp = self.session.stamp();
+        let graph = ndms_realtime::GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        };
+        self.editor.device_meters =
+            crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+        renderer
     }
 
     fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>) {
@@ -370,17 +384,9 @@ fn consort_keyboard_and_accesskit_can_wire_jacks_and_keep_automation_addressable
 
 #[test]
 fn voice_cells_follow_rendered_oscillators_and_clear_with_stale_meters() {
-    use ndms_engine::{LiveMidiEvent, Renderer};
-    use ndms_midi::{MidiEvent, MidiEventKind};
     let mut h = Harness::new(248.0);
     h.seed(&[("unison", 0.0)]);
-    let mut renderer = Renderer::prepare(h.session.document(), 48_000).unwrap();
-    let stamp = h.session.stamp();
-    let graph = ndms_realtime::GraphStamp {
-        generation: stamp.generation,
-        revision: stamp.revision,
-    };
-    h.editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    let mut renderer = h.renderer();
     let (idle, _) = h.frame(vec![]);
     position(&idle, "Para 0/4");
     let events = [60, 65].map(|pitch| {
@@ -454,4 +460,73 @@ fn step_brush_paints_one_undoable_stroke_and_alt_erases_at_narrow_width() {
     let (_, edits) = h.frame(alt_click(first));
     h.apply(&edits);
     assert_eq!(instrument_values(&h.session)[parameter_index("st1")], 1.0);
+}
+
+#[test]
+fn sequencer_highlight_follows_reverse_playback_and_stops_at_note_off() {
+    let mut h = Harness::new(248.0);
+    h.seed(&[
+        ("seqmode", 0.5),
+        ("seqrate", 1.0),
+        ("seqorder", 0.5),
+        ("seqlen", 0.2),
+        ("seqswing", 0.0),
+        ("seqlatch", 0.0),
+        ("st3", 0.0),
+        ("st4", 0.0),
+    ]);
+    let mut renderer = h.renderer();
+    let event = |kind| {
+        LiveMidiEvent::new(MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind,
+        })
+    };
+    let (idle, _) = h.frame(vec![]);
+    h.click(&idle, "Sequencer");
+    let highlighted = |h: &mut Harness| {
+        let (output, edits) = h.frame(vec![]);
+        assert!(edits.is_empty());
+        // The length input also displays "4". Only accept text inside the live step border.
+        output.shapes.iter().find_map(|s| {
+            let egui::Shape::Rect(r) = &s.shape else {
+                return None;
+            };
+            if r.stroke != Stroke::new(2.0, theme::color(theme::AMBER)) {
+                return None;
+            }
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if r.rect.contains(t.pos + t.galley.size() * 0.5) => {
+                    t.galley.text().parse::<usize>().ok()
+                }
+                _ => None,
+            })
+        })
+    };
+    assert_eq!(highlighted(&mut h), None);
+    renderer
+        .queue_live_midi(&[event(MidiEventKind::NoteOn {
+            note_id: 1,
+            pitch: 61,
+            velocity: 0.8,
+        })])
+        .unwrap();
+    renderer.process_live_preview(&mut [[0.0; 2]; 1024], None);
+    assert_eq!(highlighted(&mut h), Some(4));
+    for _ in 0..2 {
+        renderer.process_live_preview(&mut [[0.0; 2]; 1024], None);
+    }
+    assert_eq!(highlighted(&mut h), Some(3));
+    renderer
+        .queue_live_midi(&[event(MidiEventKind::NoteOff {
+            note_id: 1,
+            pitch: 61,
+            velocity: 0,
+        })])
+        .unwrap();
+    renderer.process_live_preview(&mut [[0.0; 2]; 128], None);
+    assert_eq!(highlighted(&mut h), None);
 }
