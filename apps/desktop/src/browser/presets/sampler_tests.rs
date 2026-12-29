@@ -451,3 +451,78 @@ fn f1136_sampler_browser_drop_restores_a_rack_chain_or_nested_pad_in_one_edit() 
         assert!(play(&reopened) == updated_pcm);
     }
 }
+
+#[test]
+fn f1136_sampler_capture_requires_authorized_unchanged_audio_and_never_serializes_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("Original.wav");
+    let settings = dir.path().join("settings.json");
+    let mut audio = Audio {
+        sample_rate: 32_000,
+        frames: vec![[0.25; 2]; 4096],
+    };
+    audio.write_wav_with_channels(&path, 1).unwrap();
+    let mut manifest = session().document().manifest().clone();
+    manifest["tracks"][0]["instrument"]["sampler"] = json!({"sample":path,"rootNote":43});
+    let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut unapproved = ProjectSession::new(doc.clone());
+    assert!(capture(&mut unapproved, &settings).is_err());
+    assert!(!settings.exists());
+    let mut granted = ProjectSession::new(doc.with_sample_file(dir.path(), &path).unwrap());
+    let expected = play(&granted);
+    let saved = capture(&mut granted, &settings).unwrap();
+    let bytes = std::fs::read(&settings).unwrap();
+    assert!(
+        !std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("Original.wav")
+    );
+    let mut forged = serde_json::to_value(&saved).unwrap();
+    forged["sampler"]["source"]["path"] = json!(path);
+    assert!(serde_json::from_value::<Preset>(forged).is_err());
+    std::fs::remove_file(path).unwrap();
+    assert!(capture(&mut granted, &settings).is_err());
+    drop(granted);
+    let mut fresh = session();
+    apply(&mut fresh, &saved);
+    assert!(play(&fresh) == expected);
+    let bundle = dir.path().join("test.nota");
+    ndms_storage::save_as(fresh.document(), &bundle).unwrap();
+    let mut reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let doc = reopened.document();
+    let reference = doc.manifest()["tracks"][0]["instrument"]["sampler"]["sample"]
+        .as_str()
+        .unwrap();
+    let replacement = std::fs::File::create(doc.resolve_sample(reference).unwrap()).unwrap();
+    audio.frames[42] = [-0.3; 2];
+    audio.write_wav_to(replacement, 1).unwrap();
+    assert!(capture(&mut reopened, &settings).is_err());
+    assert_eq!(std::fs::read(&settings).unwrap(), bytes);
+}
+
+#[test]
+fn f1136_sampler_old_controls_only_preset_keeps_the_loaded_program_and_source() {
+    let mut dest = session();
+    let track = dest.track_id(0).unwrap();
+    source(&mut dest, 1., 43);
+    program(&mut dest, true);
+    let (before, mut controls) = dest.sampler_editor_program(track).unwrap();
+    let approved = dest
+        .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+        .unwrap();
+    controls[0] = 0.875;
+    let old = serde_json::from_value::<Preset>(json!({
+        "family":"Sampler","kind":1,"name":"Legacy","params":controls
+    }))
+    .unwrap();
+    apply(&mut dest, &old);
+    assert_eq!(
+        dest.sampler_editor_program(track).unwrap(),
+        (before, controls)
+    );
+    assert_eq!(
+        dest.sample_instrument_info(track, SampleInstrumentKind::Sampler)
+            .unwrap(),
+        approved
+    );
+}
