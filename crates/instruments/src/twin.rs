@@ -887,7 +887,10 @@ impl Twin {
             let slice = self.slice(part);
             let held = self.parts[part].held.remove(key);
             let ctl = self.parts[part].controls;
-            if ctl.mode == 0 {
+            // A note that waited for its stolen voice outlives a change of the voice mode, which
+            // forgets the held keys. The original leaves it ringing (TwinVoices.cpp:425). Here
+            // its key still ends it.
+            if ctl.mode == 0 || !held {
                 // A changed share may have moved the slice away from a voice it still plays.
                 for voice in &mut self.voices {
                     if voice.gate && voice.part == part && !voice.sequence && voice.note == key {
@@ -900,7 +903,7 @@ impl Twin {
                         voice.pending = None;
                     }
                 }
-            } else if held {
+            } else {
                 let fallback = self.parts[part].held.last();
                 for voice in &mut self.voices[slice] {
                     if let Some(note) = &mut voice.pending
