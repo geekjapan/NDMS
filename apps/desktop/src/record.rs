@@ -6,6 +6,7 @@ mod capture;
 mod edits;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
+mod lost_input;
 mod mcp;
 mod monitor;
 pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
@@ -211,6 +212,20 @@ impl Origin {
     fn place_tracks(&self, recording: &mut Recording) {
         if let Some(landing) = &self.landing {
             recording.follow_tracks(landing.clone());
+        }
+    }
+
+    /// What the project calls one of the take's tracks now.
+    fn track_title(&self, track: usize) -> String {
+        let index = match &self.landing {
+            Some(landing) => landing[track],
+            None => Some(track),
+        };
+        match index {
+            Some(index) => {
+                crate::song::track_title(&self.document.manifest()["tracks"][index], index)
+            }
+            None => "a deleted track".into(),
         }
     }
 
@@ -985,7 +1000,13 @@ impl Desktop {
             self.playback.clear_mix_previews();
         }
         self.scripts.stop_event_watch();
-        let receive = if hardware {
+        // `Capture::start` says why the input is missing, and records the armed MIDI tracks.
+        let without_input = hardware
+            && self.midi_goes_on(intent)
+            && (self.recording.input_settings(&self.settings.current))
+                .input_device()
+                .is_err();
+        let receive = if hardware && !without_input {
             self.request_recording_permission(ctx)?
         } else if self.playback.listener_restore_pending() {
             // No input permission is required. Wait only for the original playback clock.
@@ -998,6 +1019,16 @@ impl Desktop {
         };
         self.recording.phase = Phase::Authorizing(receive, stamp, intent);
         Ok(())
+    }
+
+    /// Whether an Arrangement take has MIDI tracks to record without the audio input.
+    fn midi_goes_on(&self, intent: Intent) -> bool {
+        matches!(intent, Intent::Existing | Intent::Rolling)
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                crate::song::array(&workspace.session.document().manifest()["tracks"])
+                    .iter()
+                    .any(|track| track["armed"] == true && track["type"] == 1)
+            })
     }
 
     fn request_recording_permission(
@@ -1164,6 +1195,9 @@ impl Desktop {
         if capture.takes_parameters() {
             self.midi_monitor.end_automation_pass();
         }
+        if let Some(note) = &capture.report().input_note {
+            self.status(note.clone());
+        }
         self.recording.phase = Phase::Capturing(Box::new(capture));
         if let Some(workspace) = &self.workspace {
             self.playback.follow_take(&workspace.session, source);
@@ -1318,9 +1352,15 @@ impl Desktop {
             match receiver.try_recv() {
                 Ok(result) => {
                     self.recording.phase = Phase::Idle;
-                    let result = result
-                        .map_err(|error| error.to_string())
-                        .and_then(|()| self.start_intent(expected, intent));
+                    let result = match result {
+                        Err(error) if self.midi_goes_on(intent) => {
+                            self.recording.settings.input_denied = Some(error.to_string());
+                            Ok(())
+                        }
+                        result => result.map_err(|error| error.to_string()),
+                    };
+                    let result = result.and_then(|()| self.start_intent(expected, intent));
+                    self.recording.settings.input_denied = None;
                     self.finish_mcp_authorization(
                         result
                             .as_ref()
@@ -1635,7 +1675,11 @@ impl Desktop {
         self.recording.message = Some(match result {
             Ok(stamp) => {
                 review.applied = Some(stamp);
-                "Recording added to this project. Undo removes the take.".into()
+                let added = "Recording added to this project. Undo removes the take.";
+                match lost_input::describe(&review.origin, &review.recording) {
+                    Some(lost) => format!("{added} {lost}"),
+                    None => added.into(),
+                }
             }
             Err(error) => format!(
                 "Recording could not be applied. {error} Recovery journal: {}",
@@ -2023,7 +2067,7 @@ impl RecordingState {
             } else {
                 "Arm an audio or MIDI track."
             })
-        } else if physical_armed && !has_input_device {
+        } else if physical_armed && !has_input_device && !midi_armed {
             Some("Select an audio input device.")
         } else if midi_armed
             && !cfg!(any(
@@ -2180,13 +2224,8 @@ impl RecordingState {
         } else {
             ui.label(strong("Recorded takes", 16.0).color(GREEN));
         }
-        if recording.stats().dropped_session_events > 0 {
-            ui.label(
-                RichText::new(
-                    "Session transitions were lost. This take contains the recorded inputs.",
-                )
-                .color(WARNING),
-            );
+        if let Some(lost) = lost_input::describe(&review.origin, recording) {
+            ui.label(RichText::new(lost).color(WARNING));
         }
         if review.report.device_lost > 0 {
             ui.label(
@@ -2283,6 +2322,9 @@ impl RecordingState {
 }
 
 fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
+    if let Some(note) = &report.input_note {
+        ui.label(RichText::new(note).color(WARNING));
+    }
     if report.disabled_tracks != 0 {
         ui.label(
             RichText::new(format!(

@@ -118,6 +118,53 @@ fn f0691_keyboard_alone_records_only_armed_all_inputs_channel_one() {
 }
 
 #[test]
+fn f0872_midi_records_when_the_audio_input_is_missing_or_cannot_open() {
+    // Nota ea4778c2 goes on with its MIDI lanes (recording/EngineRecording.cpp 100 and 163).
+    for device in [None, Some("cpal:gone")] {
+        let (ctx, mut app, _root) = fixture(json!([
+            {"type":0,"armed":true,"inputFirst":1,"inputWidth":1,"audioClips":[]},
+            {"type":1,"armed":true}
+        ]));
+        app.recording.settings.audio_device = device.map(str::to_owned);
+        app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+        assert!(app.recording.can_stop(), "{:?}", app.recording.message);
+        let notice = app.notice.as_ref().unwrap().message.clone();
+        assert!(notice.starts_with("Audio tracks are not recorded."));
+        frame(&mut app, &ctx, vec![key(Key::A, true)]);
+        std::thread::sleep(Duration::from_millis(10));
+        frame(&mut app, &ctx, vec![key(Key::A, false)]);
+        let saved = finish(app, &ctx);
+        assert_eq!(saved["tracks"][0]["audioClips"], json!([]));
+        let notes = saved["tracks"][1]["midiClips"][0]["notes"].clone();
+        assert_eq!(notes.as_array().unwrap().len(), 1);
+        assert_eq!(notes[0]["pitch"], 60);
+    }
+}
+
+#[test]
+fn f0872_a_refused_input_leaves_the_midi_tracks_recording() {
+    let (ctx, mut app, _root) = fixture(json!([
+        {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+        {"type":1,"armed":true}
+    ]));
+    let (send, receive) = std::sync::mpsc::channel();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.recording.settings.audio_device = Some("cpal:test".into());
+    app.recording.phase = Phase::Authorizing(receive, stamp, crate::record::Intent::Existing);
+    send.send(Err(ndms_io::IoError::InputPermissionDenied))
+        .unwrap();
+    app.recording_tick(&ctx);
+    assert!(app.recording.can_stop(), "{:?}", app.recording.message);
+    assert!(app.recording.settings.input_denied.is_none());
+    frame(&mut app, &ctx, vec![key(Key::A, true)]);
+    std::thread::sleep(Duration::from_millis(10));
+    frame(&mut app, &ctx, vec![key(Key::A, false)]);
+    let saved = finish(app, &ctx);
+    assert!(saved["tracks"][0]["audioClips"].is_null());
+    assert_eq!(saved["tracks"][1]["midiClips"][0]["notes"][0]["pitch"], 60);
+}
+
+#[test]
 fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() {
     use ndms_midi::{MidiEvent, MidiEventKind};
     let (ctx, mut app, _root) = fixture(json!([

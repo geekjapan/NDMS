@@ -80,6 +80,8 @@ pub(super) struct Settings {
     pub(super) input_port: Option<ndms_io::InputPort>,
     #[cfg(test)]
     pub(super) test_device: Option<ndms_io::InputPort>,
+    /// Why the system keeps the input from this take.
+    pub(super) input_denied: Option<String>,
     pub(super) disabled_inputs: std::collections::BTreeSet<u16>,
     pub(super) midi_ports: Vec<i32>,
     pub(super) midi_mpe: crate::settings::MpeInputPreferences,
@@ -105,6 +107,7 @@ impl Default for Settings {
             input_port: None,
             #[cfg(test)]
             test_device: None,
+            input_denied: None,
             disabled_inputs: Default::default(),
             midi_ports: Vec::new(),
             midi_mpe: Default::default(),
@@ -127,6 +130,9 @@ impl Default for Settings {
 
 impl Settings {
     pub(super) fn input_device(&self) -> Result<InputDevice, String> {
+        if let Some(error) = &self.input_denied {
+            return Err(error.clone());
+        }
         let id = self
             .audio_device
             .as_deref()
@@ -427,6 +433,8 @@ pub(super) struct CaptureReport {
     pub(super) problem: Option<String>,
     pub(super) parameter_recovery_note: Option<String>,
     pub(super) monitor_note: Option<String>,
+    /// Why the take goes on without the input device, or which tracks it never reached.
+    pub(super) input_note: Option<String>,
     pub(super) disabled_tracks: usize,
     pub(super) unavailable_tracks: usize,
     pub(super) skipped_audio_tracks: usize,
@@ -436,13 +444,21 @@ pub(super) struct CaptureReport {
 }
 
 impl CaptureReport {
-    // Incomplete takes are still available to review and save separately. In particular,
-    // silence inserted for lost frames must never punch out existing audio automatically.
+    /// Whether the take lands by itself. Input that was lost on the way plays as silence, as in
+    /// Nota ea4778c2 (recording/EngineRecording.cpp 351-358), and the journal is kept. A take
+    /// that no input reached would only punch a hole into the song.
     fn can_apply(&self, take: &ndms_recording::Recording) -> bool {
-        self.lossless(take)
+        let takes = take.takes();
+        self.problem.is_none()
+            && self.parameter_recovery_note.is_none()
+            && take.parameter_recovery_issue().is_none()
             && !self.count_in_cancelled
             && !self.rolling_cancelled
-            && !take.takes().is_empty()
+            && !takes.is_empty()
+            && (takes[0].audio.is_empty()
+                || takes.iter().any(|take| {
+                    (take.audio.iter()).any(|lane| lane.missing_frames < take.frame_count)
+                }))
     }
 
     pub(super) fn lossless(&self, take: &ndms_recording::Recording) -> bool {
@@ -689,6 +705,13 @@ impl Session {
     }
 }
 
+fn without_input(error: &str) -> String {
+    format!(
+        "Audio tracks are not recorded. {}. MIDI is.",
+        error.trim_end_matches('.')
+    )
+}
+
 fn use_output_clock(input: u32, output: u32, frames: i64, bus: bool) -> Result<bool, String> {
     if input == output {
         Ok(true)
@@ -819,10 +842,21 @@ impl Capture {
                 "Arm at least one audio or MIDI track.".into()
             });
         }
+        // Nota ea4778c2 records its MIDI lanes when the audio input cannot start
+        // (recording/EngineRecording.cpp 100 and 163).
+        let goes_on_without_input = !midi_routes.is_empty();
+        let mut input_note = None;
         let device = if selected_audio.is_empty() {
             None
         } else {
-            Some(settings.input_device()?)
+            match settings.input_device() {
+                Err(error) if goes_on_without_input => {
+                    input_note = Some(without_input(&error));
+                    selected_audio.clear();
+                    None
+                }
+                device => Some(device?),
+            }
         };
         let mut mappings = Vec::with_capacity(selected_audio.len());
         let requested = selected_audio.len();
@@ -1087,13 +1121,20 @@ impl Capture {
                     device.start_recording(generation, span.start, routes, None, audio_clock)
                 }
             })
-            .transpose()
-            .map_err(|error| {
+            .transpose();
+        let input = match input {
+            Err(error) if goes_on_without_input => {
+                input_note = Some(without_input(&error.to_string()));
+                output_monitor = None;
+                None
+            }
+            input => input.map_err(|error| {
                 format!(
                     "{error}. Recovery journal: {}",
                     recorder.directory().display()
                 )
-            })?;
+            })?,
+        };
         let session = slot.is_none().then(|| {
             let mut take = Session::new(stream.session, origin.stamp, span.start);
             take.armed_audio = armed_audio;
@@ -1122,6 +1163,7 @@ impl Capture {
                 stop: None,
                 report: CaptureReport {
                     monitor_note,
+                    input_note,
                     disabled_tracks,
                     unavailable_tracks,
                     skipped_audio_tracks,
@@ -2496,7 +2538,10 @@ impl Capture {
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let gamepad_pending = false;
         // A sealed bus can finish before the last latency-corrected input samples arrive.
-        if self.now >= end && self.recorder.audio_frames_ready(end) && !gamepad_pending {
+        // Without the input device, nothing more arrives for its tracks.
+        let audio_ready = self.input.is_none() && self.report.input_note.is_some()
+            || self.recorder.audio_frames_ready(end);
+        if self.now >= end && audio_ready && !gamepad_pending {
             true
         } else if Instant::now() >= timeout {
             self.report.problem.get_or_insert_with(|| {
@@ -2616,6 +2661,13 @@ impl Finalize {
                 take.end_internal_audio(end);
             }
             self.origin.place_tracks(take);
+            let unheard = take.leave_out_unheard_audio();
+            if !unheard.is_empty() && self.report.input_note.is_none() {
+                let tracks: Vec<_> = (unheard.iter())
+                    .map(|&track| self.origin.track_title(track))
+                    .collect();
+                self.report.input_note = Some(format!("No input reached {}.", tracks.join(", ")));
+            }
         }
         let prepared = recording
             .as_ref()
@@ -3886,15 +3938,15 @@ mod tests {
         let finished = capture.stop_streams().finish();
         assert!(finished.report.problem.is_none());
         assert_eq!(finished.report.bus_dropped, 128);
-        assert!(
-            finished.prepared.is_none(),
-            "a dropout must be reviewed before replacing audio"
-        );
+        // Nota ea4778c2 appends the dropped frames as silence and lands the take
+        // (recording/EngineRecording.cpp 351-358).
+        assert!(matches!(finished.prepared, Some(Ok(_))));
         let recording = finished.recording.unwrap();
         let [take] = recording.takes() else {
             panic!("expected one take");
         };
         assert_eq!((take.start_frame, take.frame_count), (0, 384));
+        assert_eq!(take.audio[0].gaps, [128..256]);
         let (audio, channels) =
             Audio::read_wav_file(&std::fs::File::open(&take.audio[0].path).unwrap()).unwrap();
         assert_eq!((audio.sample_rate, channels), (rate, 2));

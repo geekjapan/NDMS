@@ -172,6 +172,7 @@ fn queue_overrun_and_callback_gap_preserve_frame_clock() {
     let take = &received.takes()[0];
     assert_eq!(take.frame_count, 132);
     assert_eq!(take.audio[0].missing_frames, 130);
+    assert_eq!(take.audio[0].gaps, vec![2..132]);
     let frames = Audio::read(&take.audio[0].path).unwrap().frames;
     assert_eq!(&frames[..2], &[[0.5, -0.5]; 2]);
     assert!(frames[2..].iter().all(|frame| *frame == [0.; 2]));
@@ -712,6 +713,29 @@ fn session_launches_materialize_distinct_arrangement_intervals() {
 }
 
 #[test]
+fn audio_that_no_input_reached_leaves_its_track_alone() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.audio.push(AudioRoute {
+        track: 2,
+        ..plan.audio[0].clone()
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan.clone()).unwrap();
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.25; 2]; 480]), 480);
+    let mut take = recorder.finish(480).unwrap();
+    assert_eq!(take.leave_out_unheard_audio(), [2]);
+    assert_eq!(take.takes()[0].audio.len(), 1);
+    assert_eq!(take.takes()[0].audio[0].track, plan.audio[0].track);
+    assert!(take.leave_out_unheard_audio().is_empty());
+
+    // Nothing else was recorded, so the take is left as it is.
+    let (_stream, recorder) = open(scratch.path(), plan).unwrap();
+    let mut silent = recorder.finish(480).unwrap();
+    assert!(silent.leave_out_unheard_audio().is_empty());
+    assert_eq!(silent.takes()[0].audio.len(), 2);
+}
+
+#[test]
 fn lost_session_transition_keeps_the_inputs_and_excludes_unreliable_overwrites() {
     let scratch = tempfile::tempdir().unwrap();
     let source = ProjectSession::new(
@@ -1020,7 +1044,9 @@ fn interrupted_stereo_frame_does_not_leak_into_a_recovered_gap() {
         let restored = recover(&directory).unwrap();
         let take = &restored.takes()[0];
         assert_eq!(take.audio[0].missing_frames, 2);
+        assert_eq!(take.audio[0].gaps, vec![2..4]);
         assert_eq!(take.audio[1].missing_frames, 0);
+        assert!(take.audio[1].gaps.is_empty());
         let frames = Audio::read(&take.audio[0].path).unwrap().frames;
         assert_eq!(frames[..2], [[0.125, -0.25]; 2]);
         assert_eq!(frames[2..], [[0.; 2]; 2]);
@@ -1046,6 +1072,7 @@ fn legacy_raw_journal_remains_recoverable() {
     std::fs::write(scratch.path().join("audio-0.raw"), raw).unwrap();
     let take = recover(scratch.path()).unwrap();
     assert_eq!(take.takes()[0].audio[0].missing_frames, 2);
+    assert_eq!(take.takes()[0].audio[0].gaps, vec![1..3]);
     assert_eq!(
         Audio::read(&take.takes()[0].audio[0].path).unwrap().frames,
         vec![[0.25, -0.25], [0.; 2], [0.; 2], [0.25, -0.25]]

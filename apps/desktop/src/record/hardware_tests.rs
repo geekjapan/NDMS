@@ -104,6 +104,72 @@ fn f0872_device_changes_skip_only_missing_lanes_and_keep_one_undo() {
 }
 
 #[test]
+fn f0872_input_lost_during_a_take_is_silent_in_the_song_and_named_on_the_screen() {
+    // Nota ea4778c2 fills what it lost with silence and lands the take
+    // (recording/EngineRecording.cpp 351-358).
+    let ctx = Context::default();
+    let root = tempfile::tempdir().unwrap();
+    let mut app = Desktop::empty(None, Vec::new());
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"type":0,"name":"Voice","armed":true,"inputFirst":1,"inputWidth":1},
+                {"type":0,"armed":true,"inputFirst":2,"inputWidth":1}
+            ]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    app.recording.recovery_root = Some(root.path().join("capture"));
+    app.recording
+        .set_test_audio_inputs(Some("two"), &[("two", 2)]);
+    let (mut writer, source) = port("two", &[true, true]);
+    app.recording.settings.test_device = Some(source);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    app.start_recording(session.stamp(), 0.0, false).unwrap();
+    let frames = |count: usize| [0.5, -0.25].repeat(count);
+    writer.push(42, 1_000_000, &frames(480));
+    writer.push(42 + 480 + 240, 1_000_000, &frames(960));
+    app.recording_tick(&ctx);
+    app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while app.recording.capturing() {
+        app.recording_tick(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Phase::Review(review) = &app.recording.phase else {
+        panic!("{:?}", app.recording.message)
+    };
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(review.applied, Some(session.stamp()));
+    assert_eq!(review.report.device_lost, 240);
+    let journal = review.recording.directory().to_owned();
+    let message = app.recording.message.clone().unwrap();
+    assert!(
+        message.contains("Lost input is silent in the take: 5.0 ms at 0:00.010 (Voice, Audio 2)."),
+        "{message}"
+    );
+    assert!(message.contains(journal.to_str().unwrap()));
+    for (track, level) in [(0, 0.5), (1, -0.25)] {
+        let clip = &session.document().manifest()["tracks"][track]["audioClips"][0];
+        assert_eq!(clip["startBeat"], 0.0);
+        let sample = (session.document())
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .unwrap();
+        let mut expected = vec![[level; 2]; 1_680];
+        expected[480..720].fill([0.0; 2]);
+        assert!(Audio::read(&sample).unwrap().frames == expected);
+    }
+    app.dispatch(Action::Undo, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), &before);
+    let recovered = ndms_recording::recover(&journal).unwrap();
+    assert_eq!(recovered.takes()[0].audio[0].gaps, [480..720]);
+}
+
+#[test]
 fn f0872_all_unavailable_pair_arms_leave_no_empty_take_or_history() {
     let ctx = Context::default();
     let root = tempfile::tempdir().unwrap();

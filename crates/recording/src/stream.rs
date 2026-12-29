@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::spool::{AudioFrame, MAX_TAKES, at, ensure_regular_file, existing_file, new_file};
@@ -159,7 +160,7 @@ pub(crate) fn seal(
     frames: u64,
     config: &RecordingConfig,
     partial: bool,
-) -> Result<(PathBuf, u64), RecordingError> {
+) -> Result<(PathBuf, Vec<Range<u64>>), RecordingError> {
     let wave = wave_path(path, pass, lane);
     let width = u64::from(config.audio[lane].channels) * 4;
     let mut file = match fs::symlink_metadata(&wave) {
@@ -192,7 +193,7 @@ pub(crate) fn seal(
         }
         at(&gaps, write_gap(&mut log, present, frames))?;
         at(&gaps, log.sync_data())?;
-        missing += frames - present;
+        push_gap(&mut missing, present..frames);
     }
     let byte_count = frames.checked_mul(width).ok_or(RecordingError::TakeSize)?;
     let size = u32::try_from(byte_count).map_err(|_| RecordingError::TakeSize)?;
@@ -228,9 +229,14 @@ fn wave_frame_count(metadata: fs::Metadata, width: u64) -> Result<u64, Recording
     Ok(metadata.len().saturating_sub(HEADER_BYTES) / width)
 }
 
-fn read_missing(path: &Path, frames: u64, partial: bool) -> Result<u64, RecordingError> {
+/// The frames without input, in order.
+fn read_missing(
+    path: &Path,
+    frames: u64,
+    partial: bool,
+) -> Result<Vec<Range<u64>>, RecordingError> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => {
             return Err(RecordingError::Io {
                 path: path.to_owned(),
@@ -246,7 +252,7 @@ fn read_missing(path: &Path, frames: u64, partial: bool) -> Result<u64, Recordin
     }
     let mut reader = BufReader::new(file);
     let mut bytes = [0; GAP_BYTES];
-    let mut missing = 0;
+    let mut missing = Vec::new();
     let mut previous = 0;
     for _ in 0..size / GAP_BYTES as u64 {
         at(path, reader.read_exact(&mut bytes))?;
@@ -257,10 +263,19 @@ fn read_missing(path: &Path, frames: u64, partial: bool) -> Result<u64, Recordin
         }
         let lower = start.max(previous).min(frames);
         let upper = end.min(frames);
-        missing += upper.saturating_sub(lower);
+        push_gap(&mut missing, lower..upper);
         previous = previous.max(end);
     }
     Ok(missing)
+}
+
+/// Add a gap behind the others, or lengthen the last one.
+pub(crate) fn push_gap(gaps: &mut Vec<Range<u64>>, gap: Range<u64>) {
+    match gaps.last_mut() {
+        _ if gap.is_empty() => {}
+        Some(last) if last.end == gap.start => last.end = gap.end,
+        _ => gaps.push(gap),
+    }
 }
 
 fn write_gap(out: &mut impl Write, start: u64, end: u64) -> io::Result<()> {

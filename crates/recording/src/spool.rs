@@ -458,6 +458,8 @@ pub struct AudioTake {
     pub track: usize,
     pub path: PathBuf,
     pub missing_frames: u64,
+    /// Where the missing frames are in the take. The file holds silence there.
+    pub gaps: Vec<Range<u64>>,
 }
 
 impl Recording {
@@ -466,6 +468,9 @@ impl Recording {
     }
     pub fn takes(&self) -> &[Take] {
         &self.takes
+    }
+    pub fn sample_rate(&self) -> u32 {
+        self.config.sample_rate
     }
     pub fn selected_take(&self) -> Option<usize> {
         self.explicit_take
@@ -566,6 +571,30 @@ impl Recording {
             tracks: None,
             internal_end: self.internal_end,
         })
+    }
+
+    /// Leave out the audio routes that no input ever reached, so that their tracks keep what they
+    /// hold. Returns the tracks. A recording that would be left with nothing stays as it is.
+    pub fn leave_out_unheard_audio(&mut self) -> Vec<usize> {
+        let heard: Vec<bool> = (0..self.config.audio.len())
+            .map(|lane| {
+                (self.takes.iter()).any(|take| take.audio[lane].missing_frames < take.frame_count)
+            })
+            .collect();
+        if self.takes.is_empty() || self.config.midi.is_empty() && !heard.contains(&true) {
+            return Vec::new();
+        }
+        let tracks = (self.config.audio.iter().zip(&heard))
+            .filter_map(|(route, heard)| (!heard).then_some(route.track))
+            .collect();
+        for take in &mut self.takes {
+            let mut lanes = heard.iter();
+            take.audio
+                .retain(|_| *lanes.next().expect("one lane per route"));
+        }
+        let mut lanes = heard.iter();
+        (self.config.audio).retain(|_| *lanes.next().expect("one lane per route"));
+        tracks
     }
 
     /// Discards the most recent pass from this candidate, retaining recovery files.
@@ -1014,22 +1043,23 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         let frame_count = range.end - range.start;
         let mut takes_audio = Vec::with_capacity(config.audio.len());
         for (route_index, route) in config.audio.iter().enumerate() {
-            let (path, missing_frames) = if streaming {
+            let (path, gaps) = if streaming {
                 stream::seal(&assets, index, route_index, frame_count, &config, partial)?
             } else {
                 let path = assets.join(format!("{index}-{route_index}.wav"));
-                let missing = legacy[route_index].render(
+                let gaps = legacy[route_index].render(
                     &path,
                     config.sample_rate,
                     route.channels,
                     range.clone(),
                 )?;
-                (path, missing)
+                (path, gaps)
             };
             takes_audio.push(AudioTake {
                 track: route.track,
                 path,
-                missing_frames,
+                missing_frames: gaps.iter().map(|gap| gap.end - gap.start).sum(),
+                gaps,
             });
         }
         takes.push(Take {
@@ -1173,14 +1203,14 @@ impl AudioReader {
         rate: u32,
         channels: u16,
         range: Range<u64>,
-    ) -> Result<u64, RecordingError> {
+    ) -> Result<Vec<Range<u64>>, RecordingError> {
         let mut out = BufWriter::with_capacity(64 * 1024, new_file(path)?);
         let width = usize::from(channels) * 4;
         let bytes = ((range.end - range.start) * width as u64) as u32;
         at(path, out.write_all(&wav_header(rate, channels, bytes)))?;
 
         let mut cursor = range.start;
-        let mut missing = 0;
+        let mut missing = Vec::new();
         while let Some(packet) = &self.next {
             if packet.frame >= range.end {
                 break;
@@ -1188,7 +1218,8 @@ impl AudioReader {
             if packet.frame >= cursor {
                 let gap = packet.frame - cursor;
                 at(path, write_silence(&mut out, gap * width as u64))?;
-                missing += gap;
+                let from = cursor - range.start;
+                stream::push_gap(&mut missing, from..from + gap);
                 let mut samples = [0; 8];
                 samples[..4].copy_from_slice(&packet.samples[0].to_le_bytes());
                 samples[4..].copy_from_slice(&packet.samples[1].to_le_bytes());
@@ -1201,7 +1232,9 @@ impl AudioReader {
         at(path, write_silence(&mut out, gap * width as u64))?;
         at(path, out.flush())?;
         at(path, out.get_ref().sync_all())?;
-        Ok(missing + gap)
+        let from = cursor - range.start;
+        stream::push_gap(&mut missing, from..from + gap);
+        Ok(missing)
     }
 }
 
