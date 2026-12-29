@@ -677,6 +677,20 @@ impl RecordingState {
     }
 }
 
+/// Whether a launch could change what the song plays, or a physical input waits for the Session's
+/// first sample. The empty slots of an audio track accept a take of their own, but they must not
+/// defer control recording until the first Session snapshot.
+fn session_can_play(manifest: &serde_json::Value) -> bool {
+    use crate::song::array;
+    array(&manifest["tracks"]).iter().any(|track| {
+        track["type"].as_u64().unwrap_or(0) != 0
+            || !array(&track["sessionSlots"]).is_empty()
+            || track["armed"] == true && track["recordInput"].as_i64().unwrap_or(0) == 0
+    }) || array(&manifest["session"]["scenes"])
+        .iter()
+        .any(|scene| !scene["tempo"].is_null() || !scene["sigNum"].is_null())
+}
+
 impl Desktop {
     pub(crate) fn record_button_active(&self) -> bool {
         self.tempo_recording.transport_armed || self.recording.can_stop()
@@ -1005,7 +1019,8 @@ impl Desktop {
             });
         // A performance take opens a Session pass even while no slot can sound yet.
         // EngineRecording.cpp starts one without asking for a Session clock.
-        let follow_session = performance_only || session_clock.is_some();
+        let follow_session = performance_only
+            || session_clock.is_some() && session_can_play(workspace.session.document().manifest());
         if performance_only {
             if !self.playback.playing {
                 return Err("Start playback before recording Session launches.".into());
