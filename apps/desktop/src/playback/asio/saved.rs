@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The driver the user chose, and the record that keeps a broken one from ending every launch.
+//! Limits that keep a broken driver from ending every launch or reopening without end.
 
 use std::{
     fs::{File, OpenOptions, TryLockError},
@@ -9,91 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ndms_io::{AsioDriver, ChannelPair, IoError, OutputSettings};
-use serde::{Deserialize, Serialize};
+use ndms_io::IoError;
 
-use super::{Selection, start_error};
-
-const OUTPUT_KEY: &str = "audio_output_device";
-
-/// The output the user last asked for. A fallback to another device does not change it.
-#[derive(Clone, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default)]
-pub(in crate::playback) struct Preference {
-    pub(in crate::playback) asio: Option<Driver>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(in crate::playback) struct Driver {
-    pub(in crate::playback) id: String,
-    /// Registration name. It finds the driver after an update changes its class ID.
-    #[serde(default)]
-    pub(in crate::playback) name: String,
-    pub(in crate::playback) input_pair: u16,
-    pub(in crate::playback) output_pair: u16,
-}
-
-impl Preference {
-    pub(in crate::playback) fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        let mut saved: Self = storage
-            .and_then(|storage| eframe::get_value(storage, OUTPUT_KEY))
-            .unwrap_or_default();
-        saved.asio = saved.asio.filter(|driver| !driver.id.is_empty());
-        if let Some(driver) = &mut saved.asio {
-            driver.input_pair = driver.input_pair.min(1023);
-            driver.output_pair = driver.output_pair.min(1023);
-        }
-        saved
-    }
-
-    pub(in crate::playback) fn save(&self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, OUTPUT_KEY, self);
-    }
-}
-
-impl From<&Selection> for Driver {
-    fn from(selection: &Selection) -> Self {
-        Self {
-            id: selection.driver.id.clone(),
-            name: selection.driver.key.clone(),
-            input_pair: selection.input_pair,
-            output_pair: selection.output_pair,
-        }
-    }
-}
-
-impl Driver {
-    pub(in crate::playback) fn device_id(&self) -> String {
-        format!("asio:{}", self.id)
-    }
-
-    pub(super) fn label(&self) -> &str {
-        if self.name.is_empty() {
-            &self.id
-        } else {
-            &self.name
-        }
-    }
-
-    pub(super) fn select(&self, driver: AsioDriver) -> Selection {
-        Selection {
-            driver,
-            input_pair: self.input_pair,
-            output_pair: self.output_pair,
-        }
-    }
-
-    pub(in crate::playback) fn settings(&self) -> OutputSettings {
-        OutputSettings {
-            device_id: Some(self.device_id()),
-            pair: ChannelPair {
-                left: self.output_pair,
-                right: self.output_pair + 1,
-            },
-            ..Default::default()
-        }
-    }
-}
+use super::start_error;
 
 /// Records which driver is starting. A driver runs inside this process and can end it.
 /// The record is emptied once audio runs or the start fails, so text survives only an interruption.

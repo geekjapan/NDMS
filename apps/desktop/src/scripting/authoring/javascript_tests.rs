@@ -130,3 +130,82 @@ fn javascript_draft_enters_editor_and_saves_only_on_owner_action() {
     assert_eq!(session.stamp(), revision);
     assert_eq!(review_session_script(&session, 1).unwrap().source(), patch);
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2352_only_new_authored_bytes_can_be_saved_and_remembered_together() {
+    use ndms_history::WorkingCopy;
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().canonicalize().unwrap().join("state");
+    let path = root.path().join("Authored.nota");
+    let doc = ndms_storage::save_as(&ProjectDocument::new(), &path).unwrap();
+    let owner = WorkingCopy::from_saved(&doc).unwrap();
+    let mut session = ProjectSession::new(doc);
+    let mut panel = ScriptPanel::with_state_root(Some(&state));
+    let ctx = Context::default();
+    let wait = |panel: &mut ScriptPanel, session: &mut ProjectSession| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            panel.poll(session, &ctx);
+            if !panel.busy() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(Err(error)) = &panel.feedback {
+            panic!("{error}")
+        }
+    };
+    let send = |panel: &mut ScriptPanel, session: &mut ProjectSession, intent| {
+        panel.handle(intent, session, &ctx, ScriptTransport::default())
+    };
+    wait(&mut panel, &mut session);
+    send(&mut panel, &mut session, Intent::New).unwrap();
+    let asset = &mut panel.draft.as_mut().unwrap().asset;
+    asset.name = "First local tool".into();
+    asset.source = ORIGINAL.into();
+    let choice = Intent::SaveAndRemember(Box::new(asset.clone()));
+    asset.source = "// changed after click".into();
+    assert!(send(&mut panel, &mut session, choice).is_err());
+    assert!(!session.can_undo());
+    let asset = &mut panel.draft.as_mut().unwrap().asset;
+    asset.source = ORIGINAL.into();
+    let choice = Intent::SaveAndRemember(Box::new(asset.clone()));
+    send(&mut panel, &mut session, choice).unwrap();
+    wait(&mut panel, &mut session);
+    assert_eq!(panel.palette_tools(&session).len(), 1);
+    assert!(panel.mcp_publications().next().is_none());
+    session.undo(session.stamp()).unwrap();
+    assert!(entries(session.document()).is_empty());
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    let (saved, _) = owner.save(session.document()).unwrap();
+    let expected = saved.manifest().clone();
+    let mut session = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let mut panel = ScriptPanel::with_state_root(Some(&state));
+    wait(&mut panel, &mut session);
+    assert_eq!(panel.palette_tools(&session).len(), 1);
+    assert_eq!(session.document().manifest(), &expected);
+    assert_eq!(
+        review_session_script(&session, 0).unwrap().source(),
+        ORIGINAL
+    );
+
+    send(&mut panel, &mut session, Intent::Edit(0)).unwrap();
+    let asset = &mut panel.draft.as_mut().unwrap().asset;
+    asset.source = REPLACEMENT.into();
+    let choice = Intent::SaveAndRemember(Box::new(asset.clone()));
+    assert!(send(&mut panel, &mut session, choice).is_err());
+    send(&mut panel, &mut session, Intent::SaveDraft).unwrap();
+    send(&mut panel, &mut session, Intent::Review(0)).unwrap();
+    assert!(send(&mut panel, &mut session, Intent::Run).is_err());
+    assert!(panel.palette_tools(&session).is_empty());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        review_session_script(&session, 0).unwrap().source(),
+        ORIGINAL
+    );
+    assert!(!session.can_undo());
+}

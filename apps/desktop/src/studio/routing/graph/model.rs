@@ -14,7 +14,9 @@ use crate::theme;
 
 mod cv;
 mod device;
+mod racks;
 pub(super) use cv::CvLink;
+pub(super) use racks::{RackHost, RackPart};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum NodeId {
@@ -22,6 +24,7 @@ pub(super) enum NodeId {
     MissingMidi(TrackId, usize),
     Output(TrackId),
     Device(DeviceId),
+    Rack(RackHost, Option<usize>, RackPart),
     MasterDevice(usize),
     Modulator(Option<TrackId>, i32),
     Master,
@@ -34,6 +37,10 @@ pub(super) enum Jack {
     Send,
     Midi,
     Sidechain,
+    Dry,
+    Thru,
+    BypassAudio,
+    BypassMidi,
     Cv,
     CvA,
     CvB,
@@ -47,6 +54,9 @@ impl Jack {
             Self::Send => "Send",
             Self::Midi => "MIDI",
             Self::Sidechain => "Sidechain",
+            Self::Dry => "Dry",
+            Self::Thru => "Thru",
+            Self::BypassAudio | Self::BypassMidi => "Bypass",
             Self::Cv => "CV",
             Self::CvA => "CV A",
             Self::CvB => "CV B",
@@ -55,10 +65,10 @@ impl Jack {
 
     pub(super) fn color(self) -> Color32 {
         match self {
-            Self::Audio => theme::MUTED,
+            Self::Audio | Self::Dry | Self::BypassAudio => theme::MUTED,
             Self::Main => theme::GREEN,
             Self::Send => theme::AMBER,
-            Self::Midi => theme::SOLO,
+            Self::Midi | Self::Thru | Self::BypassMidi => theme::SOLO,
             Self::Sidechain => theme::DANGER,
             Self::Cv | Self::CvA | Self::CvB => Color32::from_rgb(201, 168, 255),
         }
@@ -84,8 +94,13 @@ impl Default for Signals {
 impl Signals {
     pub(super) fn shows(&self, jack: Jack) -> bool {
         match jack {
-            Jack::Audio | Jack::Main | Jack::Send | Jack::Sidechain => self.audio,
-            Jack::Midi => self.midi,
+            Jack::Audio
+            | Jack::Main
+            | Jack::Send
+            | Jack::Sidechain
+            | Jack::Dry
+            | Jack::BypassAudio => self.audio,
+            Jack::Midi | Jack::Thru | Jack::BypassMidi => self.midi,
             Jack::Cv | Jack::CvA | Jack::CvB => self.cv,
         }
     }
@@ -124,22 +139,38 @@ pub(super) struct Wire {
 pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     pub(super) wires: Vec<Wire>,
+    pub(super) rack_details: BTreeMap<NodeId, String>,
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
     pub(super) cv_devices: BTreeMap<NodeId, CvDevice>,
 }
 
 impl Graph {
-    pub(super) fn read(session: &ProjectSession, strips: &[Strip<'_>]) -> Self {
+    pub(super) fn read(
+        session: &ProjectSession,
+        strips: &[Strip<'_>],
+        editor: Option<&crate::devices_editor::DeviceEditor>,
+    ) -> Self {
+        Self::project(session, strips, true, editor)
+    }
+
+    pub(super) fn project(
+        session: &ProjectSession,
+        strips: &[Strip<'_>],
+        global: bool,
+        editor: Option<&crate::devices_editor::DeviceEditor>,
+    ) -> Self {
         use Jack::*;
+        let mut racks = racks::Reader::new(session, global);
         let mut graph = Self::default();
         let mut instruments = Vec::new();
         let mut sidechains = Vec::new();
-        for (row, strip) in strips.iter().enumerate() {
+        for (track_index, strip) in strips.iter().enumerate() {
+            let row = racks.row;
             let is_midi = strip.data["type"].as_u64() == Some(1);
             let input = NodeId::Input(strip.id);
             let output = NodeId::Output(strip.id);
-            let track = |kind| format!("{row}/-1/-1/{kind}/-1");
+            let track = |kind| format!("{track_index}/-1/-1/{kind}/-1");
             graph.nodes.push(Node {
                 id: input,
                 key: track(4),
@@ -178,7 +209,7 @@ impl Graph {
                     let next = NodeId::Device(id);
                     graph.nodes.push(Node {
                         id: next,
-                        key: format!("{row}/-1/-1/2/{slot}"),
+                        key: format!("{track_index}/-1/-1/2/{slot}"),
                         title: midi_effect_title(device),
                         row,
                         column,
@@ -188,8 +219,7 @@ impl Graph {
                         outputs: vec![Midi],
                     });
                     graph.link((midi, Midi), (next, Midi), false);
-                    midi = next;
-                    column += 1;
+                    midi = racks.insert(&mut graph, device, &mut column);
                 }
                 if let Some(id) = session.device_id(strip.id, DeviceKind::Instrument, 0) {
                     graph.devices.insert(
@@ -217,9 +247,8 @@ impl Graph {
                     });
                     graph.link((midi, Midi), (next, Midi), false);
                     instruments.push((strip, next));
-                    audio = next;
+                    audio = racks.insert(&mut graph, &strip.data["instrument"], &mut column);
                     instrument = Some(next);
-                    column += 1;
                 }
                 graph.midi_outputs.insert(strip.id, midi);
             }
@@ -231,8 +260,15 @@ impl Graph {
                 let kind = device["builtinKind"]
                     .as_i64()
                     .and_then(|kind| i32::try_from(kind).ok());
-                let has_key =
-                    device["pluginId"].is_null() && kind.is_some_and(DeviceKind::builtin_sidechain);
+                let has_key = if device["pluginId"].is_null() {
+                    kind.is_some_and(DeviceKind::builtin_sidechain)
+                } else {
+                    editor.is_some_and(|editor| {
+                        editor
+                            .hosted_sidechain_name(session.stamp().generation, device)
+                            .is_some()
+                    })
+                };
                 graph.devices.insert(
                     id,
                     device::Controls::read(
@@ -245,7 +281,7 @@ impl Graph {
                 let next = NodeId::Device(id);
                 graph.nodes.push(Node {
                     id: next,
-                    key: format!("{row}/-1/-1/1/{slot}"),
+                    key: format!("{track_index}/-1/-1/1/{slot}"),
                     title: effect_title(device),
                     row,
                     column,
@@ -268,8 +304,7 @@ impl Graph {
                             .and_then(|i| track_for_index(session, i)),
                     ));
                 }
-                audio = next;
-                column += 1;
+                audio = racks.insert(&mut graph, device, &mut column);
             }
             graph.nodes.push(Node {
                 id: output,
@@ -290,12 +325,13 @@ impl Graph {
                     false,
                 );
             }
+            racks.row += 1;
         }
         graph.nodes.push(Node {
             id: NodeId::Master,
             key: "master/-1/-1/4/-1".into(),
             title: "Master".into(),
-            row: strips.len(),
+            row: racks.row,
             column: 0,
             owner: None,
             scope: None,
@@ -305,21 +341,23 @@ impl Graph {
 
         let master = &session.document().manifest()["master"];
         let mut previous = NodeId::Master;
+        let master_row = racks.row;
+        let mut column = 1;
         for (slot, device) in array(&master["devices"]).iter().enumerate() {
             let id = NodeId::MasterDevice(slot);
             graph.nodes.push(Node {
                 id,
                 key: format!("master/-1/-1/1/{slot}"),
                 title: effect_title(device),
-                row: strips.len(),
-                column: slot + 1,
+                row: master_row,
+                column,
                 owner: None,
                 scope: None,
                 inputs: vec![Audio],
                 outputs: vec![Audio],
             });
             graph.link((previous, Audio), (id, Audio), false);
-            previous = id;
+            previous = racks.insert(&mut graph, device, &mut column);
         }
         if !array(&master["devices"]).is_empty() {
             graph
@@ -394,6 +432,9 @@ impl Graph {
                 graph.link((NodeId::Output(source), Sidechain), (to, Sidechain), true);
             }
         }
+        if global {
+            racks::detectors(&mut graph, session, strips, master);
+        }
         graph.read_cv(session, strips, master);
         graph
     }
@@ -460,9 +501,15 @@ impl Graph {
 
     pub(super) fn can_patch(&self, node: &Node, jack: Jack) -> bool {
         match jack {
-            Jack::Audio | Jack::CvA | Jack::CvB => false,
+            Jack::Audio
+            | Jack::CvA
+            | Jack::CvB
+            | Jack::Dry
+            | Jack::Thru
+            | Jack::BypassAudio
+            | Jack::BypassMidi => false,
             Jack::Cv => matches!(node.id, NodeId::Modulator(..)),
-            Jack::Main | Jack::Send | Jack::Sidechain => true,
+            Jack::Main | Jack::Send | Jack::Sidechain => matches!(node.id, NodeId::Output(_)),
             Jack::Midi => {
                 node.owner
                     .and_then(|track| self.midi_outputs.get(&track))
@@ -569,6 +616,7 @@ fn midi_effect_title(device: &serde_json::Value) -> String {
 
 fn effect_title(device: &serde_json::Value) -> String {
     label(&device["name"])
+        .or_else(|| label(&device["pluginName"]))
         .or_else(|| ndms_effects::builtin_id(u32::try_from(device["builtinKind"].as_u64()?).ok()?))
         .unwrap_or("Audio effect")
         .to_owned()

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Barrier;
+#[path = "support/journal.rs"]
+mod journal;
+
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -175,6 +178,182 @@ fn queue_overrun_and_callback_gap_preserve_frame_clock() {
 }
 
 #[test]
+fn explicit_stop_trims_the_overrun_tail_on_every_reopen() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.audio_queue_frames = 2;
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let (accepted, operations) =
+        count_heap_operations(|| stream.audio[0].push(7, 0, &[[0.25; 2]; 8]));
+    assert_eq!((accepted, operations), (2, 0));
+    let finished = recorder.finish(4).unwrap();
+    let recovered = recover(finished.directory()).unwrap();
+    for recording in [finished, recovered] {
+        assert!(!recording.interrupted());
+        assert_eq!(recording.stats().dropped_audio_frames, 6);
+        let take = &recording.takes()[0];
+        assert_eq!((take.frame_count, take.audio[0].missing_frames), (4, 2));
+        assert_eq!(
+            Audio::read(&take.audio[0].path).unwrap().frames,
+            [[0.25; 2], [0.25; 2], [0.; 2], [0.; 2]]
+        );
+    }
+}
+
+fn volume_checkpoint(
+    source: &ProjectSession,
+    track: usize,
+    beat: f64,
+    value: f64,
+) -> ndms_session::ParameterCheckpoint {
+    let writes = vec![(
+        Command::SetVolume {
+            track: source.track_id(track).unwrap(),
+            value,
+        },
+        vec![ndms_session::AutomationBreakpoint {
+            beat,
+            value,
+            curve: 0.,
+        }],
+    )];
+    source
+        .command_snapshot()
+        .checkpoint_parameters(&[(0, writes)].into())
+        .unwrap()
+}
+
+#[test]
+fn interrupted_stalled_writer_keeps_the_overrun_tail_midi_and_parameters() {
+    use ndms_recording::{RecordingSpan, open_rolling};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let original = scratch.path().join("original.nota");
+    let draft = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let source = ProjectSession::new(ndms_storage::save_as(draft.document(), &original).unwrap());
+    let before = source.document().manifest().clone();
+    let mut plan = config();
+    plan.sample_rate = 100;
+    plan.audio_queue_frames = 2;
+    plan.audio[0].source = Source::Physical {
+        input_frames: 2,
+        output_frames: 1,
+    };
+    plan.midi.push(MidiRoute {
+        track: 1,
+        mode: MidiMode::Overdub,
+    });
+    // Keep the writer at its placement gate until after Drop. No queue can drain yet.
+    let (release, blocked) = mpsc::channel();
+    let (mut stream, recorder) = open_rolling(scratch.path(), plan, None, move || {
+        Some(Ok(blocked.recv_timeout(Duration::from_secs(10)).unwrap()))
+    })
+    .unwrap();
+    let directory = recorder.directory().to_owned();
+    assert_eq!(stream.audio[0].push(7, 13, &[[0.25, -0.5]; 8]), 2);
+    let notes = [midi(0, 1, on(1, 51)), midi(3, 1, off(1, 51))];
+    assert_eq!(stream.midi.push(7, 10, &notes), 2);
+    let checkpoint = volume_checkpoint(&source, 1, 0.3, 0.25);
+    recorder.checkpoint_parameters(&checkpoint).unwrap();
+    drop(recorder);
+    assert_eq!(stream.midi.push(7, 14, &notes), 0);
+    assert_eq!(stream.audio[0].push(7, 21, &[[1.; 2]]), 0);
+    assert!(matches!(
+        recover(&directory),
+        Err(RecordingError::Io { path, source })
+            if path == directory.join("lock") && source.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    release
+        .send(RecordingSpan {
+            start: 10,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+        })
+        .unwrap();
+    let first = journal::recover_after_drop(&directory).unwrap();
+    let second = recover(&directory).unwrap();
+    for recording in [&first, &second] {
+        assert!(recording.interrupted());
+        let take = &recording.takes()[0];
+        assert_eq!((take.start_frame, take.frame_count), (10, 8));
+        assert_eq!(recording.stats().dropped_audio_frames, 6);
+        assert_eq!(take.audio[0].missing_frames, 6);
+        let frames = Audio::read(&take.audio[0].path).unwrap().frames;
+        assert_eq!(frames[..2], [[0.25, -0.5]; 2]);
+        assert_eq!(frames[2..], [[0.; 2]; 6]);
+    }
+    let mut reopened = ProjectSession::new(source.document().clone());
+    let stamp = reopened.stamp();
+    let path = scratch.path().join("after-drop.nota");
+    let (saved, pass) = second.save_for_adoption(&reopened, stamp, &path).unwrap();
+    let document = ProjectDocument::open(&path).unwrap();
+    let tracks = &document.manifest()["tracks"];
+    assert_eq!(tracks[0]["audioClips"][0]["lengthFrames"], 8);
+    assert_eq!(tracks[1]["midiClips"][0]["notes"][0]["pitch"], 51);
+    assert_eq!(
+        tracks[1]["automation"][0]["points"],
+        json!([{"beat": 0.3, "value": 1.0}, {"beat": 0.3, "value": 0.25}])
+    );
+    let applied = reopened.adopt_recorded_pass(stamp, saved, &pass).unwrap();
+    let undone = reopened.undo(applied).unwrap();
+    assert_eq!(reopened.document().manifest(), &before);
+    reopened.redo(undone).unwrap();
+    assert_eq!(reopened.document().manifest(), document.manifest());
+    assert_eq!(
+        ProjectDocument::open(&original).unwrap().manifest(),
+        &before
+    );
+}
+
+#[test]
+fn interrupted_parameter_checkpoint_survives_without_a_media_frame() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut source = session(&[TrackKind::Instrument]);
+    let stamp = source.stamp();
+    let checkpoint = volume_checkpoint(&source, 0, 1., 0.5);
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (_, recorder) = open(scratch.path(), plan.clone()).unwrap();
+    recorder.checkpoint_parameters(&checkpoint).unwrap();
+    let canceled = recorder.finish(0).unwrap();
+    assert!(matches!(
+        canceled.prepare_for_adoption(&source, stamp),
+        Err(RecordingError::Empty)
+    ));
+
+    let (_, recorder) = open(scratch.path(), plan).unwrap();
+    recorder.checkpoint_parameters(&checkpoint).unwrap();
+    let directory = recorder.directory().to_owned();
+    drop(recorder);
+    let interrupted = journal::recover_after_drop(&directory).unwrap();
+    let (saved, pass) = interrupted
+        .save_for_adoption(&source, stamp, &scratch.path().join("volume.nota"))
+        .unwrap();
+    let track = &saved.manifest()["tracks"][0];
+    assert_eq!(track["midiClips"], json!([]));
+    assert_eq!(
+        track["automation"][0]["points"][1],
+        json!({"beat":1., "value":0.5})
+    );
+    let applied = source
+        .adopt_recorded_pass(stamp, saved.clone(), &pass)
+        .unwrap();
+    let undone = source.undo(applied).unwrap();
+    assert_eq!(
+        source.document().manifest()["tracks"][0]["automation"],
+        json!([])
+    );
+    source.redo(undone).unwrap();
+    assert_eq!(source.document().manifest(), saved.manifest());
+}
+
+#[test]
 fn loop_takes_commit_reopen_reselect_and_retry_without_touching_source() {
     let scratch = tempfile::tempdir().unwrap();
     let mut plan = config();
@@ -273,31 +452,28 @@ fn count_in_stop_and_exact_punch_exclude_early_and_late_input() {
 #[test]
 fn finish_drains_admitted_frames_when_input_races_stop() {
     let scratch = tempfile::tempdir().unwrap();
-    let mut plan = config();
-    plan.audio_queue_frames = 131_072;
-    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
     let count = 131_072;
-    let start = Barrier::new(2);
-    thread::scope(|scope| {
-        let producer = scope.spawn(|| {
-            let frames = vec![[0.25, 0.25]; count];
-            start.wait();
-            stream.audio[0].push(7, 0, &frames)
-        });
-        start.wait();
-        let result = recorder.finish(count as u64).unwrap();
-        let accepted = producer.join().unwrap();
-        let frames = Audio::read(&result.takes()[0].audio[0].path)
-            .unwrap()
-            .frames;
-        assert_eq!(frames.len(), count);
-        assert!(frames[..accepted].iter().all(|sample| *sample == [0.25; 2]));
-        assert!(frames[accepted..].iter().all(|sample| *sample == [0.; 2]));
-        assert_eq!(
-            result.takes()[0].audio[0].missing_frames,
-            (count - accepted) as u64
-        );
+    let mut plan = config();
+    plan.audio_queue_frames = count;
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let (admitted, ready) = mpsc::sync_channel(0);
+    let producer = thread::spawn(move || {
+        stream.audio[0].push_frames(7, 0, count, |index| {
+            if index == 0 {
+                admitted.send(()).unwrap();
+            }
+            [0.25; 2]
+        })
     });
+    ready.recv().unwrap();
+    let result = recorder.finish(count as u64).unwrap();
+    assert_eq!(producer.join().unwrap(), count);
+    let audio = &result.takes()[0].audio[0];
+    assert_eq!(audio.missing_frames, 0);
+    assert_eq!(
+        Audio::read(&audio.path).unwrap().frames,
+        vec![[0.25; 2]; count]
+    );
 }
 
 #[test]
@@ -364,16 +540,7 @@ fn interrupted_count_in_recovers_released_pickups_only_after_callback_acknowledg
         }
         let directory = recorder.directory().to_owned();
         drop(recorder);
-        let recovered = (0..100)
-            .find_map(|_| match recover(&directory) {
-                Ok(recording) => Some(recording),
-                Err(RecordingError::Io { .. }) => {
-                    thread::sleep(Duration::from_millis(5));
-                    None
-                }
-                Err(error) => panic!("{error}"),
-            })
-            .expect("writer releases journal");
+        let recovered = journal::recover_after_drop(&directory).unwrap();
         assert!(recovered.interrupted());
         assert_eq!(recovered.takes().len(), usize::from(completed));
         if completed {
@@ -391,18 +558,13 @@ fn interrupted_take_recovers_complete_audio_without_overwriting_a_bundle() {
     let (mut stream, recorder) = open(scratch.path(), config()).unwrap();
     assert_eq!(stream.audio[0].push(7, 0, &[[0.75; 2]; 8]), 8);
     let directory = recorder.directory().to_owned();
-    assert!(recover(&directory).is_err());
+    assert!(matches!(
+        recover(&directory),
+        Err(RecordingError::Io { path, source })
+            if path == directory.join("lock") && source.kind() == std::io::ErrorKind::WouldBlock
+    ));
     drop(recorder);
-    let recording = (0..100)
-        .find_map(|_| match recover(&directory) {
-            Ok(recording) => Some(recording),
-            Err(RecordingError::Io { .. }) => {
-                thread::sleep(Duration::from_millis(5));
-                None
-            }
-            Err(error) => panic!("{error}"),
-        })
-        .expect("writer releases journal");
+    let recording = journal::recover_after_drop(&directory).unwrap();
     assert!(recording.interrupted());
     assert_eq!(recording.takes()[0].frame_count, 8);
     assert_eq!(
@@ -411,6 +573,27 @@ fn interrupted_take_recovers_complete_audio_without_overwriting_a_bundle() {
             .frames,
         vec![[0.75; 2]; 8]
     );
+}
+
+#[test]
+fn failed_recovery_reports_the_missing_file_and_releases_its_lock() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut stream, recorder) = open(scratch.path(), config()).unwrap();
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.5; 2]]), 1);
+    let stopped = recorder.finish(1).unwrap();
+    let directory = stopped.directory();
+    let events = directory.join("events.jsonl");
+    let temporary = scratch.path().join("held-events");
+    std::fs::rename(&events, &temporary).unwrap();
+    assert!(matches!(
+        recover(directory),
+        Err(RecordingError::Io { path, source })
+            if path == events && source.kind() == std::io::ErrorKind::NotFound
+    ));
+    std::fs::rename(temporary, events).unwrap();
+    let recovered = recover(directory).unwrap();
+    let audio = &recovered.takes()[0].audio[0];
+    assert_eq!(Audio::read(&audio.path).unwrap().frames, [[0.5; 2]]);
 }
 
 #[test]
@@ -717,6 +900,7 @@ fn spool_write_limit_preserves_an_already_committed_bundle() {
         stream.audio[0].push_frames(7, 0, 16_384, |_| [0.25, -0.25]),
         16_384
     );
+    assert!(!recorder.flush());
     assert!(matches!(
         recorder.finish(16_384),
         Err(RecordingError::Io { .. })
@@ -789,16 +973,7 @@ fn recovery_retains_streamed_gaps_across_multiple_reopens() {
     assert_eq!(stream.audio[1].push(7, 0, &[[0.5; 2]; 5]), 5);
     let journal = recorder.directory().to_owned();
     drop(recorder);
-    let first = (0..100)
-        .find_map(|_| match recover(&journal) {
-            Ok(take) => Some(take),
-            Err(RecordingError::Io { .. }) => {
-                thread::sleep(Duration::from_millis(5));
-                None
-            }
-            Err(error) => panic!("{error}"),
-        })
-        .unwrap();
+    let first = journal::recover_after_drop(&journal).unwrap();
     let second = recover(&journal).unwrap();
     for recording in [first, second] {
         let take = &recording.takes()[0];
@@ -806,9 +981,49 @@ fn recovery_retains_streamed_gaps_across_multiple_reopens() {
         assert_eq!(take.audio[0].missing_frames, 6);
         assert_eq!(take.audio[1].missing_frames, 6);
         let audio = Audio::read(&take.audio[0].path).unwrap();
-        assert_eq!(audio.frames[2], [0.25; 2]);
-        assert_eq!(&audio.frames[3..9], &[[0.; 2]; 6]);
-        assert_eq!(audio.frames[9], [0.75; 2]);
+        assert_eq!(audio.frames[..3], [[0.25; 2]; 3]);
+        assert_eq!(audio.frames[3..9], [[0.; 2]; 6]);
+        assert_eq!(audio.frames[9..], [[0.75; 2]; 2]);
+        let mono = Audio::read(&take.audio[1].path).unwrap();
+        assert_eq!(mono.frames[..5], [[0.5; 2]; 5]);
+        assert_eq!(mono.frames[5..], [[0.; 2]; 6]);
+    }
+}
+
+#[test]
+fn interrupted_stereo_frame_does_not_leak_into_a_recovered_gap() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.audio.push(AudioRoute {
+        track: 1,
+        channels: 1,
+        source: Source::Internal,
+    });
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    assert_eq!(stream.audio[0].push(7, 0, &[[0.125, -0.25]; 2]), 2);
+    assert_eq!(stream.audio[0].push(7, 2, &[[0.875; 2]]), 1);
+    assert_eq!(stream.audio[1].push(7, 0, &[[0.5; 2]; 4]), 4);
+    let directory = recorder.directory().to_owned();
+    let take = recorder.finish(4).unwrap();
+    let stereo = &take.takes()[0].audio[0].path;
+    // Model an exit after only the left sample reached disk. The second
+    // lane still establishes the full length of the interrupted take.
+    std::fs::remove_file(directory.join("stop.json")).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(stereo)
+        .unwrap()
+        .set_len(44 + 2 * 8 + 4)
+        .unwrap();
+    std::fs::write(stereo.with_extension("gaps"), [0_u8; 7]).unwrap();
+    for _ in 0..2 {
+        let restored = recover(&directory).unwrap();
+        let take = &restored.takes()[0];
+        assert_eq!(take.audio[0].missing_frames, 2);
+        assert_eq!(take.audio[1].missing_frames, 0);
+        let frames = Audio::read(&take.audio[0].path).unwrap().frames;
+        assert_eq!(frames[..2], [[0.125, -0.25]; 2]);
+        assert_eq!(frames[2..], [[0.; 2]; 2]);
     }
 }
 
@@ -835,6 +1050,110 @@ fn legacy_raw_journal_remains_recoverable() {
         Audio::read(&take.takes()[0].audio[0].path).unwrap().frames,
         vec![[0.25, -0.25], [0.; 2], [0.; 2], [0.25, -0.25]]
     );
+}
+
+#[test]
+fn f0700_loop_preview_carries_expression_and_replaces_a_controller_only_lane_with_the_take() {
+    use ndms_midi::{ExpressionDimension, MidiEventKind::*};
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Instrument, TrackKind::Instrument]);
+    let tempo = source.playback_tempo().unwrap();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.loop_frames = Some(24_000);
+    plan.project_loop = Some(ndms_recording::ProjectLoop {
+        start_frame: 0,
+        audio_first_frame: 0,
+    });
+    plan.midi = (0..2)
+        .map(|track| MidiRoute {
+            track,
+            mode: MidiMode::Replace,
+        })
+        .collect();
+    let (mut stream, recorder) =
+        ndms_recording::open_arrangement_with_midi_previews(scratch.path(), plan, None, None)
+            .unwrap();
+    let snapshot = |now, ready: fn(&serde_json::Value) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(replay) = recorder.midi_replay(now) {
+                let candidate = replay.prepare(source.document(), &tempo, 48_000).unwrap();
+                if ready(&candidate.manifest()["tracks"]) {
+                    return candidate;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let cc = midi(
+        3_000,
+        1,
+        ControlChange {
+            controller: 74,
+            value: 127,
+        },
+    );
+    assert_eq!(stream.midi.push(7, 0, &[cc]), 1);
+    let controls = snapshot(12_000, |tracks| {
+        tracks[1]["midiClips"][0]["controllers"][0]["ctl"] == 74
+    });
+    assert!(
+        controls.manifest()["tracks"][1]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let events = [
+        midi(18_000, 0, on(123, 60)),
+        midi(
+            21_000,
+            0,
+            Expression {
+                note_id: 123,
+                pitch: 60,
+                dimension: ExpressionDimension::Pressure,
+                value: 0.75,
+            },
+        ),
+        midi(30_000, 0, off(123, 60)),
+    ];
+    assert_eq!(stream.midi.push(7, 0, &events), 3);
+    let sustained = snapshot(42_000, |tracks| {
+        tracks[0]["midiClips"][0]["notes"][1]["pitch"] == 60
+    });
+    let notes = &sustained.manifest()["tracks"][0]["midiClips"][0]["notes"];
+    assert_eq!(notes[0]["mpe"]["pressure"], json!([0.125, 0.75]));
+    assert_eq!(notes[1]["mpe"]["pressure"], json!([0.0, 0.75]));
+    assert_eq!(notes[1]["channel"], 3);
+    assert_eq!(
+        sustained.manifest()["tracks"][1]["midiClips"][0]["controllers"][0]["ctl"],
+        74
+    );
+    assert_eq!(
+        stream.midi.push(
+            7,
+            48_000,
+            &[midi(6_000, 0, on(125, 62)), midi(12_000, 0, off(125, 62))]
+        ),
+        2
+    );
+    let replaced = snapshot(66_000, |tracks| {
+        tracks[0]["midiClips"][0]["notes"][0]["pitch"] == 62
+    });
+    assert!(replaced.manifest()["tracks"][1]["midiClips"][0].is_null());
+    let recording = recorder.finish(72_000).unwrap();
+    let recovered = recover(recording.directory()).unwrap();
+    let saved = recovered
+        .commit(&source, source.stamp(), &scratch.path().join("loop.nota"))
+        .unwrap();
+    assert_eq!(
+        saved.manifest()["tracks"][0]["midiClips"],
+        replaced.manifest()["tracks"][0]["midiClips"]
+    );
+    assert!(saved.manifest()["tracks"][1]["midiClips"][0].is_null());
+    assert!(source.document().manifest()["tracks"][0]["midiClips"][0].is_null());
 }
 
 #[test]
@@ -996,17 +1315,24 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
                 .unwrap()
                 .starts_with("ndms-exit-")
         );
-        let (mut stream, recorder) = open(&root, config()).unwrap();
+        let mut plan = config();
+        plan.audio_queue_frames = 3;
+        plan.midi.push(MidiRoute {
+            track: 1,
+            mode: MidiMode::Overdub,
+        });
+        let (mut stream, recorder) = open(&root, plan).unwrap();
         assert_eq!(stream.audio[0].push(7, 0, &[[0.125; 2]; 3]), 3);
-        assert_eq!(stream.audio[0].push(7, 9, &[[0.75; 2]; 2]), 2);
-        let wave = recorder.directory().join("audio/0-0.wav");
-        for _ in 0..100 {
-            if std::fs::metadata(&wave).is_ok_and(|info| info.len() == 44 + 11 * 8) {
-                std::process::exit(86);
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("capture writer never flushed synthetic PCM")
+        assert!(recorder.flush());
+        assert_eq!(stream.audio[0].push(7, 9, &[[0.75; 2]; 5]), 3);
+        let notes = [midi(3, 1, on(1, 50)), midi(10, 1, off(1, 50))];
+        assert_eq!(stream.midi.push(7, 0, &notes), 2);
+        let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+        recorder
+            .checkpoint_parameters(&volume_checkpoint(&source, 1, 0., 0.5))
+            .unwrap();
+        assert!(recorder.flush());
+        std::process::exit(86);
     }
     let scratch = tempfile::Builder::new()
         .prefix("ndms-exit-")
@@ -1034,13 +1360,25 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
         .path();
     let recovered = recover(&directory).unwrap();
     assert!(recovered.interrupted());
-    assert_eq!(recovered.takes()[0].audio[0].missing_frames, 6);
+    assert_eq!(recovered.stats().dropped_audio_frames, 2);
+    assert_eq!(recovered.takes()[0].audio[0].missing_frames, 8);
     let samples = Audio::read(&recovered.takes()[0].audio[0].path)
         .unwrap()
         .frames;
     assert_eq!(&samples[..3], &[[0.125; 2]; 3]);
     assert_eq!(&samples[3..9], &[[0.; 2]; 6]);
-    assert_eq!(&samples[9..], &[[0.75; 2]; 2]);
+    assert_eq!(&samples[9..12], &[[0.75; 2]; 3]);
+    assert_eq!(&samples[12..], &[[0.; 2]; 2]);
+    let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let (project, _) = recovered
+        .prepare_for_adoption(&source, source.stamp())
+        .unwrap();
+    let track = &project.manifest()["tracks"][1];
+    assert_eq!(track["midiClips"][0]["notes"][0]["pitch"], 50);
+    assert_eq!(
+        track["automation"][0]["points"],
+        json!([{"beat": 0., "value": 0.5}])
+    );
 }
 
 #[test]
@@ -1295,6 +1633,7 @@ fn rolling_loop_journal_places_audio_and_overdub_from_the_acknowledged_frame() {
         midi(430, 1, off(1, 64)),
     ];
     assert_eq!(stream.midi.push(7, 0, &events), events.len());
+    assert!(!recorder.flush());
     acknowledged.store(true, Ordering::Release);
     let journal = recorder.directory().to_owned();
     recorder.finish(450).unwrap();
@@ -1487,18 +1826,7 @@ fn interrupted_project_loop_recovery_leaves_unrecorded_space_between_partial_pas
         .collect::<Vec<_>>();
     assert_eq!(stream.audio[0].push(7, 300, &samples), 150);
     drop(recorder);
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let recovered = loop {
-        match recover(&journal) {
-            Err(RecordingError::Io { path, .. })
-                if path == journal.join("lock") && std::time::Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(1));
-            }
-            result => break result.unwrap(),
-        }
-    };
+    let recovered = journal::recover_after_drop(&journal).unwrap();
     assert!(recovered.interrupted());
     assert!(!journal.join("stop.json").exists());
     let spans = recovered

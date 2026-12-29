@@ -5,7 +5,7 @@
 use eframe::egui::{self, Align2, Stroke, StrokeKind, Ui};
 
 use super::compact::{Controls, PERCENT, Scale, cell};
-use super::{Panel, frequency, tabs};
+use super::{Panel, frequency, physical::Dial, tabs};
 use crate::theme::{AMBER, GRID, MUTED, SOLO};
 
 pub(super) mod graph;
@@ -43,15 +43,7 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             );
         }
         if linked {
-            let time = if synced {
-                NAMES[division(panel.value(DIV_L))].to_owned()
-            } else {
-                format!("{:.1} ms", panel.value(TIME_L) * 2000.0)
-            };
-            cell(ui, |ui| {
-                ui.label("R time · linked");
-                ui.label(time);
-            });
+            linked_time(ui, panel);
         } else if synced {
             controls.choice(ui, panel, DIV_L + 1, "R time", &NAMES);
         } else {
@@ -64,17 +56,209 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                 1,
             );
         }
-        controls.number(ui, panel, FEEDBACK, ("Feedback %", "%"), PERCENT, 0);
+        if panel.value(FREEZE) >= 0.5 {
+            cell(ui, |ui| {
+                ui.label("Feedback");
+                ui.label("HOLD");
+            });
+        } else {
+            controls.number(ui, panel, FEEDBACK, ("Feedback %", "%"), PERCENT, 0);
+        }
         controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
     });
 }
 
+fn linked_time(ui: &mut Ui, panel: &Panel<'_>) {
+    let time = if panel.value(SYNC) >= 0.5 {
+        NAMES[division(panel.value(DIV_L))].to_owned()
+    } else {
+        format!("{:.1} ms", panel.value(TIME_L) * 2000.0)
+    };
+    cell(ui, |ui| {
+        ui.weak("R time · linked");
+        ui.weak(time);
+    });
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    match tabs(ui, &["Time", "Filter", "Loop · Wow"]) {
-        1 => filter(ui, panel),
-        _ => repeats(ui, panel),
+    let tab = tabs(ui, &["Time", "Filter", "Loop · Wow"]);
+    let controls = Controls::new(panel);
+    panel.columns(
+        ui,
+        |ui, panel| {
+            if tab == 1 {
+                filter(ui, panel);
+                panel.dials(ui, &[Dial::new(16, "Low cut"), Dial::new(17, "High cut")]);
+                return;
+            }
+            repeats(ui, panel);
+            graph::wet_level(ui, panel.scope);
+            if tab == 2 {
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(15, "Diffuse"),
+                        Dial::new(9, "Wow rate"),
+                        Dial::new(10, "Wow depth"),
+                    ],
+                );
+                controls.toggle(ui, panel, 18, "Tape mode");
+                return;
+            }
+            controls.segments(ui, panel, SYNC, "Time mode", &["ms", "Sync"]);
+            ui.horizontal_wrapped(|ui| {
+                controls.toggle(ui, panel, LINK, "Link");
+                controls.toggle(ui, panel, PING, "Ping");
+                controls.toggle(ui, panel, 19, "Fade");
+            });
+            let linked = panel.value(LINK) >= 0.5;
+            let feedback = Dial::new(FEEDBACK, "Feedback").highlight(panel.value(FREEZE) < 0.5);
+            if panel.value(SYNC) >= 0.5 {
+                ui.horizontal_wrapped(|ui| {
+                    controls.choice(ui, panel, DIV_L, "L time", &NAMES);
+                    if linked {
+                        linked_time(ui, panel);
+                    } else {
+                        controls.choice(ui, panel, DIV_L + 1, "R time", &NAMES);
+                    }
+                });
+                panel.dials(ui, &[feedback]);
+            } else if linked {
+                panel.dials(ui, &[Dial::new(TIME_L, "L time"), feedback]);
+                ui.weak(format!(
+                    "R time · linked · {:.1} ms",
+                    panel.value(TIME_L) * 2000.
+                ));
+            } else {
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(TIME_L, "L time"),
+                        Dial::new(TIME_L + 1, "R time"),
+                        feedback,
+                    ],
+                );
+            }
+        },
+        |ui, panel| {
+            let left = if panel.value(SYNC) >= 0.5 {
+                DIVISIONS[division(panel.value(DIV_L))] * beat_seconds(panel)
+            } else {
+                panel.value(TIME_L) * 2.
+            };
+            match tab {
+                1 => {
+                    let feedback = panel.value(FEEDBACK);
+                    let (count, time) = if panel.value(FREEZE) >= 0.5 || feedback >= 0.999 {
+                        ("∞".to_owned(), "∞".to_owned())
+                    } else {
+                        let count = if feedback <= 0.001 {
+                            1
+                        } else {
+                            (FLOOR_DB / (20. * feedback.log10())).ceil() as usize + 1
+                        };
+                        let time = left * count as f64;
+                        (
+                            count.to_string(),
+                            if time >= 1. {
+                                format!("{time:.1} s")
+                            } else {
+                                duration(time)
+                            },
+                        )
+                    };
+                    ui.label(format!("Repeats to −48 dB · {count}"));
+                    ui.label(format!("Ring time · {time}"));
+                }
+                2 => {
+                    controls.toggle(ui, panel, FREEZE, "Freeze");
+                    if panel.value(FREEZE) >= 0.5 {
+                        ui.label("Input muted");
+                    }
+                    ui.label(format!("Loop · {}", duration(left)));
+                    let low = panel.quantity(16).format(panel.value(16));
+                    let high = panel.quantity(17).format(panel.value(17));
+                    ui.label(format!("Repeats {low} — {high}"));
+                }
+                _ => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Stereo");
+                        tap_tempo(ui, panel);
+                    });
+                    panel.dials(
+                        ui,
+                        &[
+                            Dial::new(SPREAD, "Spread"),
+                            Dial::new(20, "Width"),
+                            Dial::new(21, "Bass mono"),
+                        ],
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        controls.toggle(ui, panel, 22, "Wet only");
+                        controls.toggle(ui, panel, 23, "Latency comp");
+                    });
+                }
+            }
+            let dry = panel.value(22) < 0.5;
+            panel.dials(
+                ui,
+                &[
+                    Dial::new(14, "Dry").highlight(dry),
+                    Dial::new(12, "Dry/wet").highlight(dry),
+                    Dial::new(13, "Out"),
+                ],
+            );
+        },
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+struct TapSeries {
+    last: f64,
+    sum: f64,
+    count: u32,
+}
+
+impl TapSeries {
+    fn tap(&mut self, now: f64) -> Option<f64> {
+        let gap = now - self.last;
+        self.last = now;
+        if !(80.0..=2000.0).contains(&gap) {
+            self.sum = 0.;
+            self.count = 0;
+            return None;
+        }
+        self.sum += gap;
+        self.count += 1;
+        Some(self.sum / f64::from(self.count))
     }
-    graph::wet_level(ui, panel.scope);
+}
+
+fn tap_tempo(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let button = ui
+        .button("Tap tempo")
+        .on_hover_text("Average taps 80–2000 ms apart");
+    let id = ui
+        .id()
+        .with(("delay-taps", panel.stamp.generation, panel.card.id));
+    let now = ui.input(|i| (i.time * 1_000_000.).round() / 1000.);
+    let pressed = (button.is_pointer_button_down_on() || button.clicked())
+        && ui.input(|i| i.pointer.primary_pressed())
+        || (button.clicked() && !button.clicked_by(egui::PointerButton::Primary));
+    let time = ui.data_mut(|data| {
+        let taps = data.get_temp_mut_or_insert_with(id, || TapSeries {
+            last: now,
+            ..Default::default()
+        });
+        if pressed { taps.tap(now) } else { None }
+    });
+    if let Some(ms) = time {
+        panel.set(SYNC, 0.);
+        panel.set(TIME_L, ms / 2000.);
+        if panel.value(LINK) < 0.5 {
+            panel.set(TIME_L + 1, ms / 2000.);
+        }
+    }
 }
 
 struct Repeats {
@@ -122,7 +306,7 @@ fn beat_seconds(panel: &Panel<'_>) -> f64 {
         .get(5)
         .copied()
         .filter(|bpm| bpm.is_finite() && *bpm > 1.0)
-        .map_or_else(|| panel.preview_bpm(), f64::from);
+        .map_or(120., f64::from);
     60.0 / bpm
 }
 
@@ -182,12 +366,8 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
         let lane = usize::from(g.start.y >= rect.center().y);
         let target = if linked { 0 } else { lane };
         let mut sec = f64::from((g.at.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * window;
-        if lane == 1 {
-            if repeats.ping && linked {
-                sec *= 0.5;
-            } else {
-                sec -= if repeats.ping { time[0] } else { spread };
-            }
+        if lane == 1 && !linked {
+            sec -= if repeats.ping { time[0] } else { spread };
         }
         let next = if synced {
             nearest_division(sec / beat) as f64 / 7.0

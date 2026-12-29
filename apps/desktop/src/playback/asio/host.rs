@@ -16,7 +16,9 @@ pub(super) fn open(
 ) -> Result<OutputNegotiation, IoError> {
     let cue = settings.cue_pair.take();
     let mut negotiation = Output::negotiate_asio(driver, input_pair, settings)?;
-    settings.cue_pair = cue.filter(|cue| negotiation.restore_asio_cue(*cue));
+    settings.cue_pair = cue
+        .filter(|cue| negotiation.restore_asio_cue(*cue))
+        .and(negotiation.config().cue_pair);
     settings.pair = negotiation.config().pair;
     Ok(negotiation)
 }

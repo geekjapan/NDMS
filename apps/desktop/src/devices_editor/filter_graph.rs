@@ -116,7 +116,7 @@ fn show_inner(
             }
             let typed = matches!(
                 registration.slug,
-                "synth" | "volt" | "aurora" | "bass" | "operator" | "mosaic"
+                "synth" | "volt" | "aurora" | "bass" | "operator" | "mosaic" | "consort"
             );
             let capture = response.id.with("stamp");
             if (response.is_pointer_button_down_on() || response.clicked())
@@ -163,10 +163,10 @@ fn show_inner(
             draw(ui, plot, &filter, hover, spectrum);
             if typed {
                 let cutoff = Quantity::Log(filter.hz(0.), filter.hz(1.), "Hz", 0);
-                let reso = if registration.slug == "synth" {
-                    Quantity::Linear(0., 1., "", 2)
-                } else {
-                    Quantity::Linear(0., 100., "%", 0)
+                let reso = match registration.slug {
+                    "synth" => Quantity::Linear(0., 1., "", 2),
+                    "consort" => Quantity::Linear(0., 10., "", 1),
+                    _ => Quantity::Linear(0., 100., "%", 0),
                 };
                 let changed = graph_entry::instrument_pad(
                     ui,

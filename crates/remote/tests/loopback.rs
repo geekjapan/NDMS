@@ -312,6 +312,129 @@ fn two_phones_see_live_faders_until_release_timeout_or_revocation() {
 }
 
 #[test]
+fn f0772_take_accepts_timestamped_performance_and_never_replays_blocked_edits() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let track = session.track_id(0).unwrap();
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    static CLOCK: AtomicUsize = AtomicUsize::new(1);
+    hub.set_input_clock(|| CLOCK.fetch_add(1, Ordering::Relaxed) as u64);
+    let mut a = Socket::open(addr);
+    let welcome = a.pair(&hub);
+    let device = welcome["id"].as_str().unwrap();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert!(hub.set_access(device, Access::Control));
+    a.send(json!({"t":"vol","id":track,"v":0.3,"ph":1}));
+    a.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(hub.mix_previews().len(), 1);
+    a.send(json!({"t":"vol","id":track,"v":0.2,"ph":2}));
+    a.received();
+    let mut caps = HostCapabilities {
+        notes: true,
+        cc: true,
+        expression: true,
+        performance_only: true,
+        ..Default::default()
+    };
+    hub.set_host_capabilities(caps);
+    a.send(json!({"t":"on","p":60}));
+    a.send(json!({"t":"x","p":60,"d":1,"v":0.5}));
+    a.send(json!({"t":"off","p":60}));
+    a.send(json!({"t":"cc","id":track,"channel":16,"cc":11,"value":88}));
+    a.send(json!({"t":"bpm","v":100}));
+    a.received();
+    let mut events = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert!(hub.mix_previews().is_empty());
+    assert_eq!(events.len(), 4);
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].host_time.unwrap() < w[1].host_time.unwrap())
+    );
+    assert!(matches!(
+        events[1].action,
+        HostAction::Expression { pitch: 60, .. }
+    ));
+    assert!(matches!(
+        events[3].action,
+        HostAction::ControlChange {
+            channel: 16,
+            value: 88,
+            ..
+        }
+    ));
+    a.send(json!({"t":"mute","id":track,"on":true}));
+    a.received();
+    caps.performance_only = false;
+    hub.set_host_capabilities(caps);
+    hub.tick(&mut session, &mut transport, |_| {
+        panic!("unexpected operation")
+    });
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn f0772_closing_between_ticks_keeps_the_last_tap_and_releases_only_that_phone() {
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut first = Socket::open(addr);
+    let mut second = Socket::open(addr);
+    let a = first.pair(&hub);
+    let b = second.pair(&hub);
+    assert!(hub.set_access(a["id"].as_str().unwrap(), Access::Control));
+    hub.tick(&mut session, &mut transport, |_| {});
+    second.send(json!({"t":"on","p":60}));
+    second.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+
+    first.send(json!({"t":"on","p":60}));
+    first.send(json!({"t":"off","p":60}));
+    first.send(json!({"t":"on","p":61}));
+    first.send(json!({"t":"bpm","v":130}));
+    first.received();
+    first.close();
+    await_client_count(&hub, 1);
+    let mut events = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert_eq!(events.len(), 4);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.connection == a["conn"].as_u64().unwrap())
+    );
+    assert!(matches!(
+        events[0].action,
+        HostAction::NoteOn { pitch: 60, .. }
+    ));
+    assert!(matches!(
+        events[1].action,
+        HostAction::NoteOff { pitch: 60, .. }
+    ));
+    assert!(matches!(
+        events[2].action,
+        HostAction::NoteOn { pitch: 61, .. }
+    ));
+    assert!(matches!(
+        events[3].action,
+        HostAction::NoteOff { pitch: 61, .. }
+    ));
+    assert!(!session.can_undo());
+
+    events.clear();
+    second.send(json!({"t":"off","p":60}));
+    second.received();
+    hub.tick(&mut session, &mut transport, |event| events.push(event));
+    assert_off(&events, b["conn"].as_u64().unwrap(), 60);
+}
+
+#[test]
 fn cancel_disconnect_reconnect_and_revoke_release_only_the_owning_peer() {
     let bundle = Bundle::new();
     let mut session = ProjectSession::new(bundle.open());
@@ -935,7 +1058,7 @@ fn remote_transport_uses_project_meter_and_hand_tempo_takeover() {
 }
 
 #[test]
-fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
+fn pinned_drum_pads_and_mpe_follow_native_instruments_and_rack_edits() {
     use ndms_session::{Command, DeviceKind, RackEdit};
 
     let document = ProjectDocument::new()
@@ -944,7 +1067,8 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
             "tracks": [
                 {"type":1,"instrument":{"kind":4}},
                 {"type":1,"instrument":{"kind":12}},
-                {"type":1,"instrument":{"kind":0}}
+                {"type":1,"instrument":{"kind":0}},
+                {"type":1,"instrument":{"kind":3}}
             ]
         }))
         .unwrap();
@@ -977,6 +1101,9 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
     assert_eq!(project["tracks"][2]["kind"], "inst");
     assert!(project["tracks"][2]["pads"].is_null());
 
+    assert_eq!(project["tracks"][2]["mpe"], true);
+    assert!(project["tracks"][3].get("mpe").is_none());
+
     let edits = [
         RackEdit::AddChain {
             instrument_kind: Some(1),
@@ -997,6 +1124,30 @@ fn pinned_drum_pad_rows_follow_native_instruments_and_rack_edits() {
     let updated =
         phone.until(|packet| packet["t"] == "proj" && packet["rev"] == session.stamp().revision);
     assert_eq!(updated["tracks"][0]["pads"], json!([[61, "Brush"]]));
+    assert!(updated["tracks"][0].get("mpe").is_none());
+
+    let rack = session
+        .device_id(session.track_id(3).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    for kind in [7, 0] {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::AddChain {
+                        instrument_kind: Some(kind),
+                    },
+                }],
+            )
+            .unwrap();
+        hub.tick(&mut session, &mut transport, |_| {});
+        let project = phone.until(|p| p["t"] == "proj" && p["rev"] == session.stamp().revision);
+        assert_eq!(
+            project["tracks"][3].get("mpe").and_then(Value::as_bool),
+            (kind == 0).then_some(true)
+        );
+    }
 }
 
 #[test]
@@ -1372,33 +1523,65 @@ fn group_slot_wire_and_commands_target_only_current_playable_lanes() {
 }
 
 #[test]
-fn group_slot_commands_cannot_reach_descendants_beyond_the_remote_track_limit() {
-    let mut tracks = vec![json!({"type":0}); 129];
+fn f0795_group_commands_and_live_selection_reach_all_tracks_and_scenes() {
+    let mut tracks = vec![json!({"type":0}); 130];
     tracks[0] = json!({"type":3});
     tracks[1] = json!({"type":1,"groupId":0});
-    tracks[128] = json!({"type":1,"groupId":0});
+    let slots: Vec<_> = (0..129)
+        .map(|scene| json!({"scene":scene,"lengthBeats":4}))
+        .collect();
+    tracks[129] = json!({"type":1,"groupId":0,"sessionSlots":slots});
     let document = ProjectDocument::new()
-        .with_manifest(json!({"formatVersion":39,"sceneCount":1,"tracks":tracks}))
+        .with_manifest(json!({"formatVersion":39,"sceneCount":129,"tracks":tracks}))
         .unwrap();
     let mut session = ProjectSession::new(document);
     let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
     let group = session.track_id(0).unwrap();
-    let shown = session.track_id(1).unwrap();
+    let first = session.track_id(1).unwrap();
+    let last = session.track_id(129).unwrap();
     let mut hub = RemoteHub::new();
     let mut client = Socket::open(start(&mut hub, &mut session, &mut transport));
     let welcome = client.pair(&hub);
-    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
     hub.tick(&mut session, &mut transport, |_| {});
-    let fallback = client.until(|p| p["t"] == "ses");
-    assert_eq!(fallback["tr"].as_array().unwrap().len(), 128);
-    assert_eq!(fallback["tr"][0]["k"], json!([shown]));
-    assert_eq!(fallback["tr"][0]["partial"], true);
+    let project = client.until(|p| p["t"] == "proj");
+    assert_eq!(project["tracks"].as_array().unwrap().len(), 130);
+    assert_eq!(project["tracks"][2]["id"], json!(last));
+    assert_eq!(project["scenes"], 129);
+    let mut packet = client.until(|p| p["t"] == "ses");
+    assert_eq!(packet["tr"].as_array().unwrap().len(), 130);
+    assert_eq!(packet["tr"][0]["k"], json!([first, last]));
+    assert_eq!(packet["tr"][2]["c"][128], json!([1, 4.0, 0.0]));
+    let launch = json!({"t":"launch","id":group,"i":128});
+    client.send(launch.clone());
+    client.until(|p| p["t"] == "toast");
+    hub.tick(&mut session, &mut transport, |_| {
+        panic!("no control permission")
+    });
+
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    packet["tr"][2]["c"][128][0] = json!(2);
+    packet["tr"][2]["w"] = json!(128);
+    packet["q"] = json!([128]);
+    packet["ax"] = json!("across");
+    packet["sel"] = json!({"id":last,"i":128});
+    packet["tr"].as_array_mut().unwrap().reverse();
+    assert!(packet.to_string().len() > 64 * 1024);
+    hub.set_presentation(session.stamp().generation, &[packet]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let live = client.until(|p| p["t"] == "ses");
+    assert_eq!(live["ax"], "across");
+    assert_eq!(live["tr"][0]["k"], json!([first, last]));
+    assert_eq!(live["tr"][2]["id"], json!(last));
+    assert_eq!(live["tr"][2]["c"][128], json!([2, 4.0, 0.0]));
+    assert_eq!(live["sel"], json!({"id":last,"i":128}));
+    assert_eq!(live["q"], json!([128]));
 
     for action in [
-        json!({"t":"launch","id":group,"i":0}),
+        launch,
         json!({"t":"stopSlot","id":group}),
-        json!({"t":"cancel","id":group,"i":0}),
-        json!({"t":"launch","id":shown,"i":0}),
+        json!({"t":"cancel","id":group,"i":128}),
+        json!({"t":"launch","id":last,"i":128}),
+        json!({"t":"launch","id":last,"i":129}),
     ] {
         client.send(action);
     }
@@ -1407,9 +1590,12 @@ fn group_slot_commands_cannot_reach_descendants_beyond_the_remote_track_limit() 
     hub.tick(&mut session, &mut transport, |event| {
         actions.push(event.action)
     });
-    assert!(
-        matches!(actions.as_slice(), [HostAction::Launch { track, scene: 0 }] if *track == shown)
-    );
+    assert!(matches!(actions.as_slice(), [
+        HostAction::Launch { track: launched, scene: 128 },
+        HostAction::StopSlot { track: stopped },
+        HostAction::Cancel { track: canceled, scene: 128 },
+        HostAction::Launch { track, scene: 128 },
+    ] if *launched == group && *stopped == group && *canceled == group && *track == last));
 }
 
 #[test]
@@ -1741,5 +1927,105 @@ fn queued_articulation_requires_the_same_live_owner_selection_and_permission() {
     assert_eq!(linked["revision"], "");
     assert_eq!(session.document().manifest()["tracks"], original);
     session.undo(stamp).unwrap();
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn f0772_two_controllers_stream_all_phases_only_while_permitted() {
+    use ndms_remote::PhoneControls;
+    use ndms_session::LaunchSource::Phone;
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    present_controls(&hub, &session);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        xy: true,
+        performance_only: true,
+        ..Default::default()
+    });
+    let mut a = Socket::open(addr);
+    let mut b = Socket::open(addr);
+    let id = a.pair(&hub)["id"].as_str().unwrap().to_owned();
+    let other = b.pair(&hub)["id"].as_str().unwrap().to_owned();
+    assert!(hub.set_access(&id, Access::Control));
+    hub.set_phone_controls(PhoneControls {
+        writing: true,
+        pending: None,
+        names: [
+            ((8, None), "Master".into()),
+            ((20, None), "Legacy".into()),
+            ((20, Some(track)), "Pan".into()),
+            ((31, None), "Gain".into()),
+        ]
+        .into(),
+    });
+    a.send(json!({"t":"sub","s":"XY"}));
+    b.send(json!({"t":"sub","s":"Macros","i":0}));
+    a.received();
+    b.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let xy = a.until(|v| v["t"] == "xy");
+    assert_eq!(xy["x"]["map"], "Pan");
+    assert_eq!(xy["y"]["tilt"], "Gain");
+    assert_eq!(xy["auto"], true);
+    b.send(json!({"t":"mac","i":7,"ph":1,"v":0.25}));
+    b.until(|v| v["t"] == "toast");
+    assert!(hub.set_access(&other, Access::Control));
+    hub.tick(&mut session, &mut transport, |_| {});
+    b.until(|v| v["t"] == "mac" && v["k"][7]["map"] == "Master" && v["auto"] == true);
+    b.send(json!({"t":"mac","i":7,"pg":1,"ph":1,"v":0.1}));
+    b.send(json!({"t":"mac","i":7,"ph":0,"v":0.1}));
+    for (ph, v) in [(1, 0.25), (0, 0.75), (2, 0.5)] {
+        a.send(json!({"t":"xy","ph":ph,"s":"tilt","v":v,"v2":0.8}));
+        b.send(json!({"t":"mac","i":7,"pg":0,"ph":ph,"v":v}));
+    }
+    a.received();
+    b.received();
+    let mut xy = Vec::new();
+    let mut knobs = Vec::new();
+    hub.tick(&mut session, &mut transport, |event| {
+        let HostAction::PhoneControls {
+            moves,
+            learning: false,
+        } = event.action
+        else {
+            panic!("{event:?}")
+        };
+        assert!(moves.iter().all(|m| m.default.is_none()));
+        if moves.len() == 2 {
+            assert_eq!(
+                moves[0].source,
+                Phone {
+                    number: 20,
+                    scope: Some(track)
+                }
+            );
+            assert_eq!(
+                moves[1].source,
+                Phone {
+                    number: 31,
+                    scope: None
+                }
+            );
+            xy.push(moves[0].value);
+        } else {
+            assert_eq!(
+                moves[0].source,
+                Phone {
+                    number: 8,
+                    scope: None
+                }
+            );
+            knobs.push(moves[0].value);
+        }
+    });
+    assert_eq!(xy, [0.25, 0.75, 0.5]);
+    assert_eq!(knobs, xy);
+    a.send(json!({"t":"xy","ph":1,"v":0.6,"v2":0.2}));
+    a.received();
+    assert!(hub.set_access(&id, Access::PlayNotes));
+    hub.tick(&mut session, &mut transport, |e| panic!("{e:?}"));
     assert!(!session.can_undo());
 }

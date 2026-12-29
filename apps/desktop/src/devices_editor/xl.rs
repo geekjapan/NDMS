@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Auto Filter XL follows Nota DeviceChainView.Xl at ea4778c2.
+// EQ, Auto Filter and Lens XL follow Nota DeviceChainView.Xl at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Rect, Ui};
@@ -10,7 +10,6 @@ use super::{Card, Chain, effect_panel, kind, stage_values, window::controls};
 use crate::settings::Language;
 
 pub(super) const DOCK_HEIGHT: f32 = 765.0;
-const KIND: i32 = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Size {
@@ -27,7 +26,7 @@ pub(super) enum Placement {
 }
 
 pub(super) fn view(card: Card<'_>) -> Option<(usize, Size)> {
-    if kind(card) != Some(KIND) {
+    if !matches!(kind(card), Some(0 | 7 | 13 | 22)) {
         return None;
     }
     let (index, small) = effect_panel::compact_view(card)?;

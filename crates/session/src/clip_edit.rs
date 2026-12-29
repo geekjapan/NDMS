@@ -34,7 +34,6 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let clip = edit.clip_mut(pos)?;
             if clip["reversed"].as_bool().unwrap_or(false) != *reversed {
-                ensure_simple(clip, &["retainedTiming", "takeId"])?;
                 object(clip, "audio clip")?.insert("reversed".into(), json!(reversed));
             }
         }
@@ -223,7 +222,7 @@ pub(crate) fn trim_arrangement(
 // The command carries only the three editable numbers. Keep the original
 // row when editing levels or bends in place, including either side of a jump.
 // For a move, unchanged neighbours may fall between the moved points.
-fn saved_envelope(
+pub(crate) fn saved_envelope(
     previous: Option<&Value>,
     points: &[ClipEnvelopePoint],
 ) -> Result<Vec<Value>, SessionError> {

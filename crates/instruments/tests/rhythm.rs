@@ -530,3 +530,6 @@ fn observed_rhythm_pad_insert_requires_routing_fallback() {
     assert!(rhythm.rhythm_effect_observer(0, 0).is_some());
     allocator::assert_no_heap(|| assert!(!rhythm.can_continue_midi_routing()));
 }
+
+#[path = "rhythm/automation.rs"]
+mod automation;

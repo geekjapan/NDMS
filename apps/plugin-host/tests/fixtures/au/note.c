@@ -7,6 +7,7 @@
 typedef struct {
     AudioComponentPlugInInterface interface;
     AudioComponentDescription description;
+    AURenderCallbackStruct input;
     float gain;
     float depth;
     float level;
@@ -17,6 +18,12 @@ typedef struct {
 static OSStatus open_note(void *self, AudioComponentInstance instance) { return noErr; }
 static OSStatus close_note(void *self) { free(self); return noErr; }
 static OSStatus ready(void *self) { return noErr; }
+static OSStatus reset(void *self, AudioUnitScope scope, AudioUnitElement element) {
+    Note *note = self;
+    note->level = 0;
+    memset(note->changed, 0, sizeof(note->changed));
+    return noErr;
+}
 
 static CFDictionaryRef state(const Note *note) {
     int type = note->description.componentType;
@@ -106,7 +113,15 @@ static OSStatus set_property(void *self, AudioUnitPropertyID property, AudioUnit
     case kAudioUnitProperty_MaximumFramesPerSlice:
         return *(const UInt32 *)data == 64 ? noErr : kAudioUnitErr_InvalidPropertyValue;
     case kAudioUnitProperty_StreamFormat:
-        return scope == kAudioUnitScope_Output ? noErr : kAudioUnitErr_InvalidScope;
+        if (scope == kAudioUnitScope_Output) return noErr;
+        return scope == kAudioUnitScope_Input && note->description.componentType != kAudioUnitType_MusicDevice
+            ? noErr : kAudioUnitErr_InvalidScope;
+    case kAudioUnitProperty_SetRenderCallback:
+        if (scope != kAudioUnitScope_Input || element != 0 || size != sizeof(note->input)
+            || note->description.componentType == kAudioUnitType_MusicDevice)
+            return kAudioUnitErr_InvalidPropertyValue;
+        note->input = *(const AURenderCallbackStruct *)data;
+        return noErr;
     case kAudioUnitProperty_ClassInfo: {
         CFDictionaryRef preset = *(const CFDictionaryRef *)data;
         CFNumberRef gain = CFDictionaryGetValue(preset, CFSTR("gain"));
@@ -148,6 +163,16 @@ static OSStatus render(void *self, AudioUnitRenderActionFlags *flags, const Audi
                        UInt32 bus, UInt32 frames, AudioBufferList *data) {
     Note *note = self;
     if (frames != 64 || data->mNumberBuffers != 2) return kAudioUnitErr_InvalidParameter;
+    if (note->description.componentType != kAudioUnitType_MusicDevice) {
+        if (!note->input.inputProc) return kAudioUnitErr_NoConnection;
+        OSStatus status = note->input.inputProc(note->input.inputProcRefCon, flags, time, bus, frames, data);
+        if (status != noErr) return status;
+        for (UInt32 channel = 0; channel < 2; ++channel) {
+            float *samples = data->mBuffers[channel].mData;
+            for (UInt32 i = 0; i < frames; ++i) samples[i] *= note->gain;
+        }
+        return noErr;
+    }
     for (UInt32 i = 0; i < frames; ++i) {
         if (note->changed[i]) note->level = note->notes[i];
         ((float *)data->mBuffers[0].mData)[i] = note->level * note->gain;
@@ -161,6 +186,7 @@ static AudioComponentMethod lookup(SInt16 selector) {
     switch (selector) {
     case kAudioUnitInitializeSelect:
     case kAudioUnitUninitializeSelect: return (AudioComponentMethod)ready;
+    case kAudioUnitResetSelect: return (AudioComponentMethod)reset;
     case kAudioUnitGetPropertyInfoSelect: return (AudioComponentMethod)property_info;
     case kAudioUnitGetPropertySelect: return (AudioComponentMethod)get_property;
     case kAudioUnitSetPropertySelect: return (AudioComponentMethod)set_property;

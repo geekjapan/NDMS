@@ -15,7 +15,7 @@ use ndms_transport::{MeterMap, TempoMap};
 use crate::browser::device_drop;
 use crate::browser::{
     ArrangementAudioImports, AudioDrop, ClipSample, ClipSampleDrop, PendingAudioTrack, kit_samples,
-    take_audio_drop,
+    take_arrangement_audio_drop,
 };
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
@@ -39,9 +39,13 @@ mod copy_drag;
 mod move_drag;
 mod resize_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
+mod labels;
+pub(crate) use labels::ClipNames;
 mod loop_brace;
 mod loop_outline;
 mod meter_track;
+mod modular;
+pub(crate) use modular::ModularHeaders;
 mod sections;
 mod selection;
 pub(crate) use sections::ArrangementCommand;
@@ -114,7 +118,10 @@ struct ClipBody<'a> {
     start_beat: f64,
     selected: bool,
     response: Option<&'a egui::Response>,
-    adsr_edit: Option<audio_view::AdsrInteraction>,
+    adsr_edit: Option<(
+        audio_view::AdsrInteraction,
+        Option<audio_tools::RetainedTime>,
+    )>,
 }
 
 pub struct Arrangement {
@@ -148,10 +155,12 @@ pub struct Arrangement {
     drag: Option<ClipDrag>,
     sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
+    waveform_details: std::collections::HashMap<(ClipId, bool), (u64, audio_tools::Detail)>,
     drag_edges: Vec<f64>,
     picked_alone: bool,
     additional: Vec<(ClipId, bool)>,
     time_range: Option<TimeRange>,
+    pub(crate) bounce_source: Option<crate::freeze::BounceSource>,
     pending_range_copy: Option<TimeRange>,
     range_drag: Option<selection::SelectionDrag>,
     pub(crate) folded_groups: std::collections::HashSet<TrackId>,
@@ -165,6 +174,9 @@ pub struct Arrangement {
     pub(crate) grid_settings: GridSettings,
     pub(crate) phrase_bars: PhraseBars,
     pub(crate) show_time: bool,
+    pub(crate) show_overview: bool,
+    pub(crate) clip_names: ClipNames,
+    labels: labels::Labels,
     pub(crate) track_headers: TrackHeadersSide,
     pub(crate) freeze_availability: crate::freeze::Availability,
     pub(crate) can_transcribe: bool,
@@ -182,6 +194,9 @@ impl Default for Arrangement {
     fn default() -> Self {
         Self {
             first_beat: 0.0,
+            show_overview: true,
+            clip_names: ClipNames::default(),
+            labels: labels::Labels::default(),
             pixels_per_beat: 28.0,
             follow: false,
             follow_suspended: false,
@@ -211,10 +226,12 @@ impl Default for Arrangement {
             drag: None,
             sample_hover: None,
             adsr_drag: None,
+            waveform_details: Default::default(),
             drag_edges: Vec::new(),
             picked_alone: false,
             additional: Vec::new(),
             time_range: None,
+            bounce_source: None,
             pending_range_copy: None,
             range_drag: None,
             folded_groups: Default::default(),
@@ -295,6 +312,7 @@ pub struct ArrangementInput {
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
     pub consolidate: bool,
+    pub(crate) paste_bounced: Option<(TrackId, f64)>,
     pub(crate) clip_location: Option<crate::file_reveal::ClipLocation>,
     pub(crate) clip_analysis: Option<(TrackId, usize, crate::analysis::ClipAnalysis)>,
     pub(crate) setup_transcription: bool,
@@ -1141,6 +1159,7 @@ impl Arrangement {
         } = transport.into();
         let ArrangementAudioImports {
             placeholder,
+            queued,
             processing_tracks,
         } = pending_audio_track.unwrap_or_default();
         let links = GroupLinks::read(session);
@@ -1180,6 +1199,10 @@ impl Arrangement {
         }
         let bounds = ui.available_rect_before_wrap();
         let width = bounds.width();
+        if self.clip_names == ClipNames::RunStart {
+            self.labels.refresh(session.stamp(), song);
+        }
+        let overview_height = if self.show_overview { OVERVIEW } else { 0.0 };
         let columns = self.columns(bounds);
         let (_, timeline) = columns.split(bounds);
         let origin = timeline.left();
@@ -1212,7 +1235,7 @@ impl Arrangement {
                     }
                 } else {
                     let over_strip =
-                        pointer.y < bounds.top() + OVERVIEW + self.sections.height() + RULER;
+                        pointer.y < bounds.top() + overview_height + self.sections.height() + RULER;
                     let distance = if scroll.x.abs() > scroll.y.abs() {
                         scroll.x
                     } else if shifted || over_strip {
@@ -1229,9 +1252,9 @@ impl Arrangement {
             }
         }
         ui.spacing_mut().item_spacing.y = 0.0;
-        let (overview, _) = ui.allocate_exact_size(vec2(width, OVERVIEW), Sense::hover());
+        let (overview, _) = ui.allocate_exact_size(vec2(width, overview_height), Sense::hover());
         let overview_canvas = columns.split(overview).1.shrink2(vec2(8.0, 5.0));
-        if !tempo_mapping.active() {
+        if self.show_overview && !tempo_mapping.active() {
             self.navigate_overview(ui, overview_canvas, song, timeline_width);
         }
         let gesturing = tempo_mapping.active()
@@ -1262,8 +1285,11 @@ impl Arrangement {
             .beat(-timeline_width)
             .max(0.0);
         self.first_beat = self.first_beat.clamp(0.0, max_start);
-        let body_height =
-            bounds.height() - OVERVIEW - self.sections.height() - RULER - self.meter_track.height();
+        let body_height = bounds.height()
+            - overview_height
+            - self.sections.height()
+            - RULER
+            - self.meter_track.height();
         let master_height = self.sizing.master_height(body_height);
         let footer = Rect::from_min_max(
             pos2(bounds.left(), bounds.bottom() - master_height),
@@ -1289,7 +1315,9 @@ impl Arrangement {
         );
         let preview = tempo_mapping.scale(initial);
         let right = preview.beat(timeline.right());
-        self.overview(ui, overview, columns, song, right, position);
+        if self.show_overview {
+            self.overview(ui, overview, columns, song, right, position);
+        }
         if self.sections.height() > 0. {
             let (row, _) = ui.allocate_exact_size(vec2(width, sections::HEIGHT), Sense::hover());
             let (header, lane) = columns.split(row);
@@ -1310,9 +1338,11 @@ impl Arrangement {
                 &mut result,
             );
         }
-        let header = columns.split(overview).0;
-        self.sections.toggle(ui, header, &mut result);
-        self.lock_envelopes(ui, header, session, &mut result.commands);
+        if self.show_overview {
+            let header = columns.split(overview).0;
+            self.sections.toggle(ui, header, &mut result);
+            self.lock_envelopes(ui, header, session, &mut result.commands);
+        }
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let (ruler_header, ruler_canvas) = columns.split(ruler);
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -1475,9 +1505,10 @@ impl Arrangement {
         let pending_audio_track = placeholder
             .as_ref()
             .filter(|pending| pending.track.is_none());
-        let pending_height = pending_audio_track.map_or(0.0, |_| ROW);
-        let reveal_pending = pending_audio_track.is_some() && !self.revealing_pending_audio;
-        self.revealing_pending_audio = pending_audio_track.is_some();
+        let pending_height =
+            (usize::from(pending_audio_track.is_some()) + queued.len()) as f32 * ROW;
+        let reveal_pending = pending_height > 0. && !self.revealing_pending_audio;
+        self.revealing_pending_audio = pending_height > 0.;
         let ghost_height = if self.drag.is_some_and(ClipDrag::moving) {
             let sources = selection
                 .iter()
@@ -1613,7 +1644,6 @@ impl Arrangement {
                             themed(SOLO).linear_multiply(0.22),
                         );
                     }
-
                     empty.widget_info(|| {
                         WidgetInfo::labeled(
                             WidgetType::Button,
@@ -1640,6 +1670,13 @@ impl Arrangement {
                     self.clip_keys(ui, &empty, session, song, &mut result.commands);
                     empty.context_menu(|ui| {
                         self.consolidation_menu(ui, &mut result.consolidate);
+                        self.bounce_menu(
+                            ui,
+                            session,
+                            track.id,
+                            track_menu.language,
+                            &mut result.paste_bounced,
+                        );
                         self.clip_menu_edits(
                             ui,
                             session,
@@ -1664,7 +1701,8 @@ impl Arrangement {
                     }
                     if (track.kind == "Audio"
                         || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
-                        && let Some((drop, pointer)) = take_audio_drop(ui, lane)
+                        && let Some((drop, pointer)) =
+                            take_arrangement_audio_drop(ui, lane, clips_row)
                     {
                         result.audio_drop = Some((
                             drop,
@@ -1701,6 +1739,7 @@ impl Arrangement {
                             &mut drag_preview,
                             &selected_partners,
                             over_new_rows,
+                            track_menu.language,
                         );
                     }
                     if let Some(take) = recording
@@ -1710,7 +1749,7 @@ impl Arrangement {
                         let left = scale.x(take.start);
                         let rect = clip_rect(
                             left,
-                            scale.x(take.now).max(left + 2.0),
+                            scale.x(take.end).max(left + 2.0),
                             lane.top(),
                             lane.height(),
                         );
@@ -1804,11 +1843,14 @@ impl Arrangement {
                         &mut result.commands,
                     );
                 }
-                if let Some(pending) = pending_audio_track {
-                    let top = top + rows.bottom();
+                for (index, pending) in pending_audio_track.into_iter().chain(&queued).enumerate() {
+                    let top = top + rows.bottom() + index as f32 * ROW;
                     let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW);
-                    if reveal_pending {
+                    if reveal_pending && index == 0 {
                         ui.scroll_to_rect(row, None);
+                    }
+                    if !ui.is_rect_visible(row) {
+                        continue;
                     }
                     paint_pending_audio_track(
                         ui,
@@ -1933,7 +1975,9 @@ impl Arrangement {
                     self.snap_beat(song, scale.beat(timeline.x_range().clamp(pointer.x))),
                 ));
             }
-            if let Some((drop, pointer)) = take_audio_drop(ui, columns.split(below_tracks).1) {
+            if let Some((drop, pointer)) =
+                take_arrangement_audio_drop(ui, columns.split(below_tracks).1, below_tracks)
+            {
                 result.audio_drop = Some((
                     drop,
                     None,
@@ -2002,7 +2046,19 @@ impl Arrangement {
                 }
                 if area.is_positive() {
                     painter.rect_filled(area, 0.0, mix(themed(CANVAS), border, 0.22));
-                    audio.paint(&painter, area, border, scale, &song.tempo);
+                    audio.paint(
+                        &painter,
+                        area,
+                        border,
+                        ClipScene {
+                            session,
+                            song,
+                            assets,
+                            scale,
+                        },
+                        self.waveform_detail(ui, audio.id, true),
+                        None,
+                    );
                 }
             }
             painter.rect_stroke(
@@ -2041,6 +2097,8 @@ impl Arrangement {
         tempo_mapping.finish_frame();
         self.tempo_mapping = tempo_mapping;
         self.lanes.end();
+        let frame = ui.ctx().cumulative_frame_nr();
+        self.waveform_details.retain(|_, (seen, _)| *seen == frame);
         ui.painter().vline(
             columns.seam,
             egui::Rangef::new(overview.top(), body.bottom()),
@@ -2065,6 +2123,35 @@ impl Arrangement {
             });
         }
         result
+    }
+
+    pub(crate) fn can_paste_bounced(&self, session: &ProjectSession, target: TrackId) -> bool {
+        self.bounce_source
+            .as_ref()
+            .is_some_and(|source| source.resolve(session, target).is_ok())
+    }
+
+    fn bounce_menu(
+        &self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        track: TrackId,
+        language: crate::settings::Language,
+        paste: &mut Option<(TrackId, f64)>,
+    ) {
+        if self.can_paste_bounced(session, track)
+            && ui
+                .add_enabled(
+                    self.freeze_availability
+                        .blocked(crate::freeze::Edit::Freeze)
+                        .is_none(),
+                    Button::new(language.text("Paste bounced audio")),
+                )
+                .clicked()
+        {
+            *paste = Some((track, self.paste_cursor));
+            ui.close();
+        }
     }
 
     fn consolidation_menu(&self, ui: &mut Ui, consolidate: &mut bool) {
@@ -2516,31 +2603,55 @@ impl Arrangement {
         let key = Some(track.id);
         let show_key = self.automation_mode
             || self.automation.shows(false, key)
-            || !crate::song::array(&tracks[track.number - 1]["automation"]).is_empty();
-        if show_key && !compact {
-            let rect = Rect::from_min_size(rect.left_top() + vec2(7.0, 36.0), vec2(23.0, 20.0));
-            self.lane_switch(ui, key, rect, session, &track.title);
-        }
-        let title_y = if compact {
-            if frozen {
-                6.0
-            } else {
-                (content_bottom - rect.top()) / 2.0
-            }
-        } else {
-            23.0
-        };
+            || crate::song::array(&route["automation"])
+                .iter()
+                .any(|lane| !crate::song::array(&lane["points"]).is_empty());
         let picker = Rect::from_min_max(
-            rect.min + vec2(33., 35.),
+            rect.min
+                + if compact {
+                    vec2(6., 24.)
+                } else {
+                    vec2(33., 35.)
+                },
             pos2(target.right() - 3., content_bottom),
         );
-        let show_picker = !compact
-            && !frozen
+        let title_center = if picker.height() >= 20. || frozen {
+            12.
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
+        if show_key {
+            let offset = if compact {
+                // The fold mark leads a group's title row, so its key sits after the mark.
+                vec2(
+                    if track.kind == "Group" { 28. } else { 6. },
+                    title_center - 10.,
+                )
+            } else {
+                vec2(7., 36.)
+            };
+            let size = vec2(if compact { 20. } else { 23. }, 20.);
+            let button = Rect::from_min_size(rect.min + offset, size);
+            self.lane_switch(ui, key, button, session, &track.title);
+        }
+        let show_picker = !frozen
             && picker.width() >= 44.
+            && picker.height() >= 20.
             && self.automation.shows(self.automation_mode, key);
+        let title_y = if !compact {
+            23.
+        } else if frozen {
+            6.
+        } else if show_picker {
+            title_center
+        } else {
+            (content_bottom - rect.top()) / 2.
+        };
         let link_on_title = group_link.is_some() && (compact || show_picker);
-        let short_title =
-            processing_audio || compact && frozen || link_on_title || target.width() < 66.0;
+        let short_title = processing_audio
+            || compact && (frozen || show_key)
+            || link_on_title
+            || target.width() < 66.0;
         if track.kind == "Group" {
             let area = Rect::from_center_size(
                 pos2(rect.left() + 17., rect.top() + title_y),
@@ -2572,7 +2683,9 @@ impl Arrangement {
                 themed(SUBTLE),
             );
         }
-        let title_x = if track.kind == "Group" {
+        let title_x = if track.kind == "Group" && compact && show_key {
+            51.0
+        } else if track.kind == "Group" || compact && show_key {
             29.0
         } else if short_title {
             6.0
@@ -2663,6 +2776,8 @@ impl Arrangement {
                     .max_rect(picker)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            picker_ui.spacing_mut().interact_size.y =
+                ui.spacing().interact_size.y.min(picker.height());
             self.lanes.picker(
                 &mut picker_ui,
                 session,
@@ -2692,7 +2807,7 @@ impl Arrangement {
         }
         if frozen {
             let (x, y, height, size) = if compact {
-                (6.0, 12.0, 12.0, 10.0)
+                (title_x, 12.0, 12.0, 10.0)
             } else {
                 (title_x, 50.0, 16.0, 11.0)
             };
@@ -2712,7 +2827,7 @@ impl Arrangement {
             );
         }
         let link_rect = if let Some(linked) = group_link {
-            let (y, height) = if show_picker {
+            let (y, height) = if show_picker && !compact {
                 let height = ui.spacing().interact_size.y.max(20.0);
                 (picker.top() - height - 2.0, height)
             } else if compact {
@@ -2856,7 +2971,7 @@ impl Arrangement {
         index: usize,
         track: &Track,
         clip: &Clip,
-        song: &Song,
+        song: &'a Song,
         outline: &Outline,
         rows: &Rows,
         assets: &'a Assets,
@@ -2865,6 +2980,7 @@ impl Arrangement {
         drag_preview: &mut Vec<DragPreview<'a>>,
         selected_partners: &std::collections::HashSet<ClipId>,
         over_new_rows: bool,
+        language: crate::settings::Language,
     ) {
         let commands = &mut input.commands;
         let Some(id) = clip_id(session, track, index) else {
@@ -2894,7 +3010,11 @@ impl Arrangement {
             )
         });
         let authored = clip_document(session, track, index);
-        let adsr_frame = clip_adsr_frame(rect, clip.end - clip.start);
+        let retained = audio_tools::RetainedTime::read(authored);
+        let shape_length = retained.as_ref().map_or(clip.end - clip.start, |time| {
+            time.local(&song.tempo, clip.end)
+        });
+        let adsr_frame = clip_adsr_frame(rect, shape_length);
         let adsr_edit = matches!(clip.content, ClipContent::Audio { .. }).then(|| {
             audio_view::adsr_interaction(
                 &response,
@@ -3136,60 +3256,84 @@ impl Arrangement {
                 }
             }
             self.consolidation_menu(ui, &mut input.consolidate);
+            self.bounce_menu(ui, session, track.id, language, &mut input.paste_bounced);
             if ui.button("Loop selection").clicked() {
                 commands.push(self.clip_loop(session, song, clip));
                 ui.close();
             }
-            if matches!(clip.content, ClipContent::Audio { .. })
-                && ui.button("Separate Stems").clicked()
-            {
-                input.clip_analysis = Some((track.id, index, crate::analysis::ClipAnalysis::Stems));
-                ui.close();
-            }
-            if self.time_range.is_some() {
-                self.clip_menu_edits(ui, session, song, track.id, true, commands);
-                return;
-            }
             if matches!(clip.content, ClipContent::Audio { .. }) {
                 use crate::analysis::{ClipAnalysis, DrumMidiMode, MidiMode};
 
-                ui.menu_button("Convert", |ui| {
-                    ui.strong(if self.can_transcribe {
-                        "Melody and harmony · Basic Pitch"
-                    } else {
-                        "Local conversion · lower accuracy"
-                    });
-                    for (label, analysis) in [
-                        (
-                            "Melody to new MIDI track",
-                            ClipAnalysis::Midi(MidiMode::Melody),
-                        ),
-                        (
-                            "Harmony to new MIDI track",
-                            ClipAnalysis::Midi(MidiMode::Harmony),
-                        ),
-                    ] {
-                        if ui.button(label).clicked() {
-                            input.clip_analysis = Some((track.id, index, analysis));
-                            ui.close();
-                        }
-                    }
-                    if !self.can_transcribe && ui.button("Set up Basic Pitch…").clicked() {
-                        input.setup_transcription = true;
+                let mut action = |ui: &mut Ui, label: &str, kind| {
+                    if ui.button(label).clicked() {
+                        input.clip_analysis = Some((track.id, index, kind));
                         ui.close();
                     }
-                    ui.separator();
-                    for (label, mode) in [
-                        ("Convert Drums", DrumMidiMode::Drums),
-                        ("Slice to New MIDI Track", DrumMidiMode::Slice),
-                    ] {
-                        if ui.button(label).clicked() {
-                            input.clip_analysis =
-                                Some((track.id, index, ClipAnalysis::DrumMidi(mode)));
+                };
+                action(ui, "Separate Stems", ClipAnalysis::Stems);
+                ui.menu_button("Convert", |ui| {
+                    if self.can_transcribe {
+                        ui.strong("Melody and harmony · Basic Pitch");
+                        action(
+                            ui,
+                            "Melody to new MIDI track",
+                            ClipAnalysis::BasicPitch(MidiMode::Melody),
+                        );
+                        action(
+                            ui,
+                            "Harmony to new MIDI track",
+                            ClipAnalysis::BasicPitch(MidiMode::Harmony),
+                        );
+                        ui.separator();
+                    }
+                    action(
+                        ui,
+                        "Convert Drums",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::Drums),
+                    );
+                    action(
+                        ui,
+                        "Slice to New MIDI Track",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::Slice),
+                    );
+                    if !self.can_transcribe {
+                        ui.separator();
+                        ui.label("Melody and harmony require Basic Pitch.");
+                        if ui.button("Set up Basic Pitch…").clicked() {
+                            input.setup_transcription = true;
                             ui.close();
                         }
                     }
                 });
+                ui.menu_button("Estimate MIDI (local DSP)", |ui| {
+                    ui.label("Playback timing · Up to 30 seconds");
+                    ui.label("Lower accuracy · No model required");
+                    action(
+                        ui,
+                        "Estimate melody (YIN)",
+                        ClipAnalysis::LocalMidi(MidiMode::Melody),
+                    );
+                    action(
+                        ui,
+                        "Estimate harmony (spectral)",
+                        ClipAnalysis::LocalMidi(MidiMode::Harmony),
+                    );
+                    ui.separator();
+                    action(
+                        ui,
+                        "Drums at playback timing",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::PlaybackDrums),
+                    );
+                    action(
+                        ui,
+                        "Slice at playback timing",
+                        ClipAnalysis::DrumMidi(DrumMidiMode::PlaybackSlice),
+                    );
+                });
+            }
+            if self.time_range.is_some() {
+                self.clip_menu_edits(ui, session, song, track.id, true, commands);
+                return;
             }
             if matches!(clip.content, ClipContent::Midi(_)) {
                 if !self.additional_midi_selections(session, song).is_empty()
@@ -3429,13 +3573,24 @@ impl Arrangement {
                 start_beat: clip.start,
                 selected,
                 response: Some(&response),
-                adsr_edit,
+                adsr_edit: adsr_edit.map(|edit| (edit, retained)),
             },
         );
     }
 
+    fn waveform_detail(
+        &mut self,
+        ui: &Ui,
+        clip: ClipId,
+        preview: bool,
+    ) -> &mut audio_tools::Detail {
+        let (seen, detail) = self.waveform_details.entry((clip, preview)).or_default();
+        *seen = ui.ctx().cumulative_frame_nr();
+        detail
+    }
+
     fn paint_clip(
-        &self,
+        &mut self,
         ui: &Ui,
         painter: &Painter,
         lane: Rect,
@@ -3469,7 +3624,6 @@ impl Arrangement {
             return;
         }
         let authored = clip_document(session, track, index);
-        let adsr_frame = clip_adsr_frame(rect, length);
         let canvas = themed(CANVAS);
         let mut tone = track_color(track.color);
         if !clip.active || track.mute {
@@ -3531,7 +3685,7 @@ impl Arrangement {
             painter
         };
         let compact_loop = joints.is_some() && rect.height() <= 30.;
-        if !compact_loop {
+        if !compact_loop && self.labels.visible(self.clip_names, track, index, authored) {
             let y = if joints.is_some() {
                 rect.top() + 11.
             } else {
@@ -3592,12 +3746,7 @@ impl Arrangement {
                     }
                 }
             }
-            ClipContent::Audio {
-                reference,
-                gain,
-                reverse,
-                source_start,
-            } => {
+            ClipContent::Audio { reference, .. } => {
                 let Some(waveform) = assets.waveforms.get(reference) else {
                     if length <= 0. {
                         painter.text(
@@ -3623,31 +3772,34 @@ impl Arrangement {
                 if length <= 0. {
                     return;
                 }
-                let mut audio = AudioWaveform::read(
-                    waveform,
-                    authored,
-                    start_beat,
-                    length,
-                    *gain,
-                    *reverse,
-                    *source_start,
-                );
-                let mut edit = adsr_edit.unwrap_or_else(|| {
-                    audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored))
+                let mut audio = AudioWaveform::read(item, waveform, authored, start_beat, length);
+                let (mut edit, retained) = adsr_edit.unwrap_or_else(|| {
+                    (
+                        audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored)),
+                        audio_tools::RetainedTime::read(authored),
+                    )
                 });
+                let shape_length = retained
+                    .as_ref()
+                    .map_or(length, |time| time.local(&song.tempo, clip.end));
+                let adsr_frame = clip_adsr_frame(rect, shape_length);
                 if selected
                     && !edit.owns_pointer
                     && let Some(preview) = audio_view::editor_preview(ui.ctx(), id, session.stamp())
                 {
-                    edit.preview = preview;
+                    match preview {
+                        audio_view::EditorShape::Adsr(adsr) => edit.preview = adsr,
+                        audio_view::EditorShape::Volume(points) => audio.volume = points.to_vec(),
+                    }
                 }
                 audio.adsr = edit.preview;
                 audio.paint(
                     &painter.with_clip_rect(inner),
                     waveform_area,
                     detail,
-                    scale,
-                    &song.tempo,
+                    scene,
+                    self.waveform_detail(ui, id, response.is_none()),
+                    retained.as_ref(),
                 );
                 adsr_frame.paint(
                     &painter,
@@ -4214,7 +4366,7 @@ struct TrimEdit<'a> {
 }
 
 fn trim_clip<'a>(
-    item: ClipTarget<'_>,
+    item: ClipTarget<'a>,
     target: f64,
     edge: TrimEdge,
     song: &Song,
@@ -4272,22 +4424,12 @@ fn trim_clip<'a>(
             })
         }
         ClipContent::Audio {
-            reference,
-            reverse,
-            gain,
-            source_start,
+            reference, reverse, ..
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
             if !audio_trim_supported(authored) {
-                let audio = AudioWaveform::read(
-                    wave,
-                    authored,
-                    clip.start,
-                    clip.end - clip.start,
-                    *gain,
-                    *reverse,
-                    *source_start,
-                );
+                let audio =
+                    AudioWaveform::read(item, wave, authored, clip.start, clip.end - clip.start);
                 return audio.trim_playback(item, edge, target, authored);
             }
             let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
@@ -4349,15 +4491,7 @@ fn trim_clip<'a>(
                 start = clip.start;
                 end = song.tempo.beat_at_seconds(anchor + length / rate);
             }
-            let mut audio = AudioWaveform::read(
-                wave,
-                authored,
-                start,
-                end - start,
-                *gain,
-                *reverse,
-                *source_start,
-            );
+            let mut audio = AudioWaveform::read(item, wave, authored, start, end - start);
             audio.set_linear(new_offset, length, rate);
             Some(TrimEdit {
                 start,

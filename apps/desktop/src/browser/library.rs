@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{self, Path, PathBuf};
+use std::sync::Arc;
 
 use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,9 @@ use super::{AUDIO_EXTENSIONS, is_midi, presets::Preset};
 #[serde(default)]
 pub(super) struct Preferences {
     pub(super) roots: Vec<PathBuf>,
+    pub(super) browse_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) browse_folder: Option<PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) folder_labels: BTreeMap<PathBuf, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,6 +29,8 @@ pub(super) struct Preferences {
     pub(super) favorites: Vec<PathBuf>,
     pub(super) tags: BTreeMap<PathBuf, Vec<String>>,
     pub(super) recent: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) older_sources: Arc<BTreeSet<String>>,
     pub(super) favorites_only: bool,
     pub(super) show_waveform: Option<bool>,
     pub(super) sample_player: super::sample_player::Preferences,
@@ -148,6 +154,22 @@ impl SettingsLocation {
 }
 
 impl Preferences {
+    pub(super) fn remember_import(&mut self, path: &str, state: Option<&Path>) {
+        const RECENT_LIMIT: usize = 20;
+        self.recent.retain(|file| file != Path::new(path));
+        self.recent.insert(0, path.into());
+        let older = Arc::make_mut(&mut self.older_sources);
+        older.remove(path);
+        if self.recent.len() > RECENT_LIMIT {
+            older.extend(
+                self.recent
+                    .drain(RECENT_LIMIT..)
+                    .filter(|file| super::is_original_source(file, None, state))
+                    .filter_map(|file| file.into_os_string().into_string().ok()),
+            );
+        }
+    }
+
     pub(super) fn load(path: &Path) -> Result<Self, String> {
         let mut location = SettingsLocation::resolve(path)?;
         let directory = match LibraryDirectory::open(location.folder(), false) {
@@ -179,11 +201,20 @@ impl Preferences {
             Self::default()
         };
         location.check(&SettingsLocation::resolve(path)?)?;
+        super::presets::files::number_presets(&settings, None).map_err(settings_access)?;
         settings.location.replace(Some(location));
         Ok(settings)
     }
 
     pub(super) fn save(&self, path: &Path) -> Result<(), String> {
+        self.save_with_move(path, None)
+    }
+
+    pub(super) fn save_with_move(
+        &self,
+        path: &Path,
+        movement: Option<(&Preset, &Preset, bool)>,
+    ) -> Result<(), String> {
         let location = self.resolve_location(path)?;
         let expected = self.revision.get();
         let directory = LibraryDirectory::open(location.folder(), expected.is_none())
@@ -192,6 +223,9 @@ impl Preferences {
         let location = location.pin_folder(&directory);
         let name = location.name();
         let _lock = directory.update_lock().map_err(settings_access)?;
+        self.check_revision(&directory, name)?;
+        super::presets::files::number_presets(self, Some(directory.path()))
+            .map_err(settings_access)?;
 
         let mut contents = None;
         let stage = directory
@@ -207,12 +241,22 @@ impl Preferences {
         let file = stage.file_identity().map_err(settings_access)?;
         self.check_revision(&directory, name)?;
         location.check(&self.resolve_location(path)?)?;
-        if let Some(expected) = expected {
+        if let Some((before, after, restore)) = movement {
+            super::presets::files::transfer(directory.path(), before, after, restore)
+                .map_err(settings_access)?;
+        }
+        let published = if let Some(expected) = expected {
             stage.replace_checked(name, expected.file)
         } else {
             stage.publish_new(name)
+        };
+        if let Err(error) = published {
+            if let Some((before, after, restore)) = movement {
+                super::presets::files::transfer(directory.path(), after, before, !restore)
+                    .map_err(settings_access)?;
+            }
+            return Err(settings_access(error));
         }
-        .map_err(settings_access)?;
 
         self.revision.set(Some(SettingsRevision {
             directory: directory.identity(),
@@ -316,7 +360,7 @@ impl Entry {
     }
 
     pub(super) fn playable(&self) -> bool {
-        supported(&self.path) || is_midi(&self.path)
+        supported(&self.path) || is_midi(&self.path) || super::mosaic::supported(&self.path)
     }
 
     pub(super) fn matches(&self, terms: &[&str], tags: &[String]) -> bool {
@@ -364,6 +408,14 @@ pub(super) struct Scan {
 }
 
 pub(super) fn scan(root: &Path) -> io::Result<Scan> {
+    read_directory(root, true)
+}
+
+pub(super) fn list_folder(root: &Path) -> io::Result<Scan> {
+    read_directory(root, false)
+}
+
+fn read_directory(root: &Path, recursive: bool) -> io::Result<Scan> {
     if fs::canonicalize(root)? != root {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -389,7 +441,9 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
                 continue;
             }
         };
-        directories.push(folder.clone());
+        if recursive {
+            directories.push(folder.clone());
+        }
         let mut others = Vec::new();
         for item in items {
             let Ok(item) = item else {
@@ -422,7 +476,11 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             };
             let path = item.path();
             if kind.is_dir() {
-                folders.push(path);
+                if recursive {
+                    folders.push(path);
+                } else {
+                    directories.push(path);
+                }
                 continue;
             }
             if !kind.is_file() {
@@ -433,7 +491,7 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
             let bytes = metadata
                 .filter(fs::Metadata::is_file)
                 .map(|info| info.len());
-            if supported(&path) || is_midi(&path) {
+            if supported(&path) || is_midi(&path) || super::mosaic::supported(&path) {
                 let detail = folder.strip_prefix(&root).unwrap_or(&folder);
                 let detail = if detail.as_os_str().is_empty() {
                     root.file_name()
@@ -457,6 +515,9 @@ pub(super) fn scan(root: &Path) -> io::Result<Scan> {
         if !others.is_empty() {
             other_files.insert(folder, others);
         }
+    }
+    if !recursive {
+        directories.sort_by_cached_key(|p| normalize(super::navigation::name(p)));
     }
     files.sort_by(|a, b| {
         a.query_text

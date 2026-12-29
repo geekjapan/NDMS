@@ -10,9 +10,6 @@ use serde::{Deserialize, Serialize};
 use super::library::normalize;
 use crate::{theme, workspace_ui::project_focus};
 
-const MAX_TAGS_PER_ROW: usize = 16;
-const MAX_NAME_CHARS: usize = 24;
-
 const PALETTE: [(&str, [u8; 3]); 10] = [
     ("Gold", [0xC8, 0xA2, 0x4B]),
     ("Red", [0xE0, 0x55, 0x4E]),
@@ -112,12 +109,6 @@ impl Library {
         if normalized.trim().is_empty() {
             return Err("Enter a tag name.");
         }
-        let unchanged_title = id
-            .and_then(|id| self.tag_definitions.get(id))
-            .is_some_and(|tag| tag.title == title);
-        if !unchanged_title && title.chars().count() > MAX_NAME_CHARS {
-            return Err("Use at most 24 characters for a tag name.");
-        }
         if self.tag_definitions.iter().any(|(key, other)| {
             Some(key.as_str()) != id && normalize(&other.title).trim() == normalized.trim()
         }) {
@@ -148,10 +139,6 @@ impl Library {
     }
 
     pub(super) fn assignment_menu(&mut self, ui: &mut Ui, key: &str, editor: &mut Editor) -> bool {
-        let can_assign = self
-            .tags
-            .get(key)
-            .is_none_or(|tags| tags.len() < MAX_TAGS_PER_ROW);
         let mut change = None;
         let menu = ui.menu_button("Tags", |ui| {
             egui::ScrollArea::vertical()
@@ -159,20 +146,13 @@ impl Library {
                 .show(ui, |ui| {
                     for (id, tag) in self.choices() {
                         let assigned = self.assigned(key, id);
-                        let button = ui.add_enabled_ui(can_assign || assigned, |ui| {
-                            tag_button(ui, &tag.title, Some(tag.color), assigned)
-                        });
-                        if button.inner.clicked() {
+                        if tag_button(ui, &tag.title, Some(tag.color), assigned).clicked() {
                             change = Some(id.to_owned());
                             ui.close();
                         }
                     }
                 });
-            if ui
-                .add_enabled(can_assign, Button::new("New tag…"))
-                .on_disabled_hover_text("This row already has 16 tags.")
-                .clicked()
-            {
+            if ui.button("New tag…").clicked() {
                 editor.open_for(key);
                 ui.close();
             }
@@ -400,9 +380,7 @@ impl Editor {
                 let label = ui.label("Name");
                 let name = theme::text_edit(
                     ui,
-                    egui::TextEdit::singleline(&mut draft.title)
-                        .char_limit(MAX_NAME_CHARS)
-                        .desired_width(300.0),
+                    egui::TextEdit::singleline(&mut draft.title).desired_width(300.0),
                 )
                 .labelled_by(label.id);
                 let submit =

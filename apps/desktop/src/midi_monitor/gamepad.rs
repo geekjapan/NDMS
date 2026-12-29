@@ -3,12 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ndms_io::{
-    gamepad::{
-        AXES, BUTTON_IDS, ButtonEdge, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, DPAD_UP, Event, PadId,
-        Poll, STICK_AXES,
-    },
-    midi_host_delta_frames,
+use ndms_io::gamepad::{
+    AXES, BUTTON_IDS, ButtonEdge, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT, DPAD_UP, Event, PadId, Poll,
+    STICK_AXES,
 };
 use ndms_session::{LaunchMapping, LaunchSource, ProjectSession, TrackId};
 use serde::{Deserialize, Serialize};
@@ -22,8 +19,6 @@ use super::{
 };
 
 const AXIS_LEARN_THRESHOLD: i32 = 24;
-const AXIS_REST_TOLERANCE: i32 = 4;
-const AXIS_SETTLE_MS: i64 = 40;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) enum PadControl {
@@ -68,77 +63,44 @@ impl PadControl {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Settle {
-    Moving,
-    Settling(u64),
-    Ready,
-}
-
-struct AxisState {
-    value: i32,
-    settle: Settle,
-}
-
-impl AxisState {
-    fn new(value: i32) -> Self {
-        Self {
-            value,
-            settle: Settle::Moving,
-        }
-    }
-
-    fn rest(axis: usize) -> i32 {
-        if axis < STICK_AXES { 64 } else { 0 }
-    }
-
-    fn observe(&mut self, pad: PadId, axis: usize, value: i32, time: u64) -> Option<AxisMove> {
-        let rest = Self::rest(axis);
-        let distance = (value - rest).abs();
-        let deliberate = distance >= AXIS_LEARN_THRESHOLD && matches!(self.settle, Settle::Ready);
-        self.settle = match self.settle {
-            _ if distance >= AXIS_LEARN_THRESHOLD => Settle::Moving,
-            Settle::Moving if distance <= AXIS_REST_TOLERANCE => Settle::Settling(time),
-            Settle::Settling(_) if distance > AXIS_REST_TOLERANCE => Settle::Moving,
-            Settle::Settling(since)
-                if midi_host_delta_frames(since, time, 1_000)
-                    .is_ok_and(|elapsed| elapsed >= AXIS_SETTLE_MS) =>
-            {
-                Settle::Ready
-            }
-            phase => phase,
-        };
-        let before = std::mem::replace(&mut self.value, value);
-        // A centred stick rounds up to 64; that is its released position.
-        let pressed = |value| value >= if axis < STICK_AXES { 65 } else { 64 };
-        (before != value).then_some(AxisMove {
-            pad,
-            control: PadControl::Axis(axis as u8),
-            from_rest: (before - rest).abs() <= AXIS_REST_TOLERANCE
-                && distance > AXIS_REST_TOLERANCE,
-            distance,
-            deliberate,
-            change: ValueChange {
-                normalized: f64::from(value) / 127.0,
-                source: Some(PadControl::Axis(axis as u8).launch_source()),
-                edges: Some((pressed(before), pressed(value))),
-                write_continuous: true,
-            },
-        })
-    }
-}
-
 struct AxisMove {
     pad: PadId,
     control: PadControl,
     from_rest: bool,
-    distance: i32,
     deliberate: bool,
     change: ValueChange,
 }
 
+impl AxisMove {
+    fn new(pad: PadId, axis: usize, before: i32, value: i32) -> Self {
+        let stick = axis < STICK_AXES;
+        let rest = if stick { 64 } else { 0 };
+        let pressed = |value| value >= if stick { 65 } else { 64 };
+        let control = PadControl::Axis(axis as u8);
+        Self {
+            pad,
+            control,
+            from_rest: before == rest,
+            deliberate: (value - rest).abs() >= AXIS_LEARN_THRESHOLD,
+            change: ValueChange {
+                normalized: f64::from(value) / 127.0,
+                source: Some(control.launch_source()),
+                edges: Some((pressed(before), pressed(value))),
+                write_continuous: true,
+            },
+        }
+    }
+}
+
 pub(super) fn source_label(source: LaunchSource) -> String {
     match source {
+        LaunchSource::Phone { number, .. } => match number {
+            20 => "Remote · XY X".into(),
+            21 => "Remote · XY Y".into(),
+            30 => "Remote · Tilt X".into(),
+            31 => "Remote · Tilt Y".into(),
+            _ => format!("Remote · Macro {number}"),
+        },
         LaunchSource::Gamepad(id @ -2005..=-2000) => {
             format!("Gamepad · {}", PadControl::Axis((-2000 - id) as u8).label())
         }
@@ -157,7 +119,7 @@ struct Hold {
 
 #[derive(Default)]
 pub(super) struct State {
-    axes: BTreeMap<PadId, [AxisState; AXES]>,
+    axes: BTreeMap<PadId, [i32; AXES]>,
     holds: BTreeMap<PadControl, Hold>,
     generation: Option<u64>,
     receiving: bool,
@@ -176,16 +138,6 @@ impl State {
 
     pub fn launch_active(&self, id: PadId) -> bool {
         self.launch_receiving && self.axes.contains_key(&id)
-    }
-
-    pub fn start_learning(&mut self) {
-        for axes in self.axes.values_mut() {
-            for (axis, state) in axes.iter_mut().enumerate() {
-                if (state.value - AxisState::rest(axis)).abs() > AXIS_REST_TOLERANCE {
-                    state.settle = Settle::Moving;
-                }
-            }
-        }
     }
 
     pub fn frame(
@@ -221,16 +173,14 @@ impl State {
         self.axes.retain(|pad, _| attached(*pad));
         let mut axes = Vec::new();
         for pad in &poll.devices {
-            let latest = self
-                .axes
-                .entry(pad.id)
-                .or_insert_with(|| pad.axes.map(AxisState::new));
-            if let Some(time) = poll.sampled_at {
-                axes.extend(
-                    latest.iter_mut().zip(pad.axes).enumerate().filter_map(
-                        |(axis, (state, value))| state.observe(pad.id, axis, value, time),
-                    ),
-                );
+            let latest = self.axes.entry(pad.id).or_insert(pad.axes);
+            if poll.sampled_at.is_some() {
+                let previous = std::mem::replace(latest, pad.axes);
+                for (axis, (before, value)) in previous.into_iter().zip(pad.axes).enumerate() {
+                    if before != value {
+                        axes.push(AxisMove::new(pad.id, axis, before, value));
+                    }
+                }
             }
         }
 
@@ -356,11 +306,7 @@ impl State {
         let learned_axis = poll
             .sampled_at
             .filter(|&time| receiving && routing.editing && time >= learner.since)
-            .and_then(|_| {
-                axes.iter()
-                    .filter(|axis| axis.deliberate)
-                    .max_by_key(|axis| axis.distance)
-            })
+            .and_then(|_| axes.iter().find(|axis| axis.deliberate))
             .filter(|axis| learner.bind(axis.control, session, routing.surface, &mut edits));
         for axis in &axes {
             let captured = learned_axis

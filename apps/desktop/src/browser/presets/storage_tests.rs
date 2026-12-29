@@ -4,6 +4,10 @@ use super::*;
 use std::fs;
 
 fn fixture() -> (tempfile::TempDir, std::path::PathBuf, Preferences) {
+    named_fixture("Twin")
+}
+
+fn named_fixture(name: &str) -> (tempfile::TempDir, std::path::PathBuf, Preferences) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp
         .path()
@@ -12,8 +16,8 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, Preferences) {
         .join("browser/settings.json");
     let mut preferences = Preferences::default();
     preferences.presets = serde_json::from_value(serde_json::json!([
-        {"name": "Twin", "family": "Audio", "kind": 4, "params": [0.25]},
-        {"name": "Twin", "family": "Audio", "kind": 4, "params": [0.75]},
+        {"name": name, "family": "Audio", "kind": 4, "params": [0.25]},
+        {"name": name, "family": "Audio", "kind": 4, "params": [0.75]},
     ]))
     .unwrap();
     preferences.save(&path).unwrap();
@@ -70,12 +74,9 @@ fn f1839_trash_selects_exact_duplicate_and_restores_both_without_overwrite() {
 
 #[test]
 fn f1839_restored_name_keeps_local_only_and_long_unicode_presets_in_their_name_domains() {
-    let (_temp, path, mut preferences) = fixture();
     let names = [" ", "./Local only", &"龍".repeat(40)];
     for name in names {
-        for preset in &mut preferences.presets {
-            preset.name = name.into();
-        }
+        let (_temp, path, mut preferences) = named_fixture(name);
         let first = preferences.presets[0].identity.clone();
         StorageAction::Trash(first)
             .move_preset(&mut preferences, &path)
@@ -246,7 +247,12 @@ fn f1839_relative_settings_paths_can_save_restore_and_reveal() {
     let target = StorageAction::RevealPreset(identity.clone())
         .reveal_target(&settings, &path)
         .unwrap();
-    assert_eq!(target, Some((absolute.clone(), false)));
+    let (selected, folder) = target.unwrap();
+    assert!(!folder && selected.is_file());
+    assert_eq!(
+        selected.parent().unwrap(),
+        absolute.parent().unwrap().join("presets")
+    );
     StorageAction::Trash(identity)
         .move_preset(&mut settings, &path)
         .unwrap();
@@ -310,4 +316,149 @@ fn f1839_parent_aliases_are_allowed_and_cannot_redirect_a_bound_settings_store()
     );
     assert_eq!(fs::read(&expected).unwrap(), original);
     assert_eq!(fs::read(other_path).unwrap(), original);
+}
+
+#[test]
+fn f1839_saved_files_exist_before_reveal_and_preserve_independent_changes() {
+    let (_temp, path, mut preferences) = fixture();
+    let folder = path.parent().unwrap().join("presets");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+    let [first, second] = [0, 1].map(|i| {
+        StorageAction::RevealPreset(preferences.presets[i].identity.clone())
+            .reveal_target(&preferences, &path)
+            .unwrap()
+            .unwrap()
+            .0
+    });
+    assert_ne!(first, second);
+    let settings = fs::read(&path).unwrap();
+    let original = fs::read(&first).unwrap();
+    fs::write(&second, "outside edit").unwrap();
+    let entry = preferences.presets[1].identity.clone();
+    assert!(
+        StorageAction::Trash(entry)
+            .move_preset(&mut preferences, &path)
+            .is_err()
+    );
+    assert_eq!(fs::read(&first).unwrap(), original);
+    assert_eq!(fs::read(&path).unwrap(), settings);
+    assert_eq!(fs::read(&second).unwrap(), b"outside edit");
+    assert_eq!(preferences.presets.len(), 2);
+    assert!(preferences.preset_trash.is_empty());
+}
+
+#[test]
+fn f1839_existing_settings_can_reveal_just_the_selected_preset() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let legacy = serde_json::json!({"roots":["private"],"presets":[
+        {"name":"./Local only","family":"Audio","kind":4,"params":[0.01234567890123456]},
+        {"name":"More","family":"Audio","kind":4,"params":[0.5]}
+    ]});
+    fs::write(&path, legacy.to_string()).unwrap();
+    let settings = Preferences::load(&path).unwrap();
+    let reveal = StorageAction::RevealPreset(settings.presets[0].identity.clone());
+    let (file, folder) = reveal.reveal_target(&settings, &path).unwrap().unwrap();
+    assert!(!folder && file.is_file());
+    assert_eq!(
+        file.parent().unwrap(),
+        temp.path().canonicalize().unwrap().join("presets")
+    );
+    let data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(data["name"], "./Local only");
+    assert!(data.get("roots").is_none());
+    let (folder, _) = StorageAction::RevealFolder
+        .reveal_target(&settings, &path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy.to_string());
+}
+
+#[test]
+#[cfg(unix)]
+fn f1839_linked_files_and_conflicting_trash_entries_are_not_moved() {
+    use std::os::unix::fs::symlink;
+    let (temp, path, mut preferences) = fixture();
+    let id = preferences.presets[0].identity.clone();
+    let reveal = StorageAction::RevealPreset(id.clone());
+    let (file, _) = reveal.reveal_target(&preferences, &path).unwrap().unwrap();
+    let outside = temp.path().join("outside");
+    let snapshot = fs::read(&path).unwrap();
+    fs::rename(&file, &outside).unwrap();
+    symlink(&outside, &file).unwrap();
+    assert!(reveal.reveal_target(&preferences, &path).is_err());
+    assert!(
+        StorageAction::Trash(id.clone())
+            .move_preset(&mut preferences, &path)
+            .is_err()
+    );
+    assert!(file.is_symlink() && outside.is_file());
+    fs::remove_file(&file).unwrap();
+    fs::rename(&outside, &file).unwrap();
+    let trash = path.parent().unwrap().join("preset-trash");
+    fs::create_dir_all(&trash).unwrap();
+    let conflict = trash.join(file.file_name().unwrap());
+    fs::write(&conflict, b"keep").unwrap();
+    assert!(
+        StorageAction::Trash(id.clone())
+            .move_preset(&mut preferences, &path)
+            .is_err()
+    );
+    assert_eq!(fs::read(&conflict).unwrap(), b"keep");
+    fs::rename(&trash, &outside).unwrap();
+    symlink(&outside, &trash).unwrap();
+    assert!(
+        StorageAction::Trash(id)
+            .move_preset(&mut preferences, &path)
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), snapshot);
+    assert!(file.is_file());
+    assert_eq!(preferences.presets.len(), 2);
+    assert!(preferences.preset_trash.is_empty());
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn f1839_failed_system_handoff_keeps_a_restorable_preset_file() {
+    let (temp, path, _) = fixture();
+    let mut browser = super::super::BrowserState::default();
+    browser.configure(Some(temp.path().canonicalize().unwrap()));
+    let first = browser.preferences.presets[0].identity.clone();
+    let (file, _) = StorageAction::RevealPreset(first.clone())
+        .reveal_target(&browser.preferences, &path)
+        .unwrap()
+        .unwrap();
+    let bytes = fs::read(&file).unwrap();
+    browser
+        .pump_preset_storage(StorageAction::SystemTrash(first))
+        .unwrap();
+    let ctx = egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let result = loop {
+        if let Some((result, project)) = browser.system_trash.poll(&ctx) {
+            assert!(!project);
+            break result;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert!(result.unwrap_err().contains("Restore from Preset Trash"));
+    let trash = path
+        .parent()
+        .unwrap()
+        .join("preset-trash")
+        .join(file.file_name().unwrap());
+    assert_eq!(fs::read(&trash).unwrap(), bytes);
+    assert!(!file.exists());
+    let mut reopened = Preferences::load(&path).unwrap();
+    let identity = reopened.preset_trash[0].identity.clone();
+    StorageAction::Restore(identity)
+        .move_preset(&mut reopened, &path)
+        .unwrap();
+    assert!(!trash.exists());
+    assert_eq!(reopened.presets[0].name(), "Twin (restored)");
+    assert_eq!(reopened.presets[0].params, [0.25]);
+    assert!(file.is_file());
 }

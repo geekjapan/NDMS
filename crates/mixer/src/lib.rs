@@ -27,6 +27,57 @@ pub enum NodeId {
     Master,
 }
 
+/// Latency already present in the source PCM, in frames at the mixer rate.
+#[derive(Clone, Copy, Debug)]
+pub enum SourceLatency {
+    Live(usize),
+    /// Older prints have no routing footer. A recorded zero is significant.
+    Frozen(Option<usize>),
+}
+
+/// A legacy print can retain an insert delay without having a recorded FRT1 latency.
+/// Both count toward the maximum, but only a recorded value can request Main alignment.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceTiming {
+    source: SourceLatency,
+    legacy_latency: usize,
+}
+
+impl SourceTiming {
+    pub fn legacy_print(frames: usize) -> Self {
+        Self {
+            source: SourceLatency::Frozen(None),
+            legacy_latency: frames,
+        }
+    }
+
+    pub fn frames(self) -> usize {
+        match self.source {
+            SourceLatency::Live(frames) => frames,
+            SourceLatency::Frozen(frames) => frames.unwrap_or(self.legacy_latency),
+        }
+    }
+
+    fn frozen(self) -> bool {
+        matches!(self.source, SourceLatency::Frozen(_))
+    }
+}
+
+impl<S: Into<SourceLatency>> From<S> for SourceTiming {
+    fn from(source: S) -> Self {
+        Self {
+            source: source.into(),
+            legacy_latency: 0,
+        }
+    }
+}
+
+impl From<usize> for SourceLatency {
+    fn from(frames: usize) -> Self {
+        Self::Live(frames)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct EffectId {
     pub node: NodeId,
@@ -167,7 +218,7 @@ impl Mixer {
             sample_rate,
             max_block,
             false,
-            |_| 0,
+            |_| SourceLatency::Live(0).into(),
             |id| effect_latency(id.node),
         )
     }
@@ -191,13 +242,14 @@ impl Mixer {
         )
     }
 
-    /// Source latency is the intrinsic delay already incurred by each dry producer.
-    pub fn prepare_inserts_with_source_latency(
+    /// A frame count describes a live producer. Pass `SourceLatency::Frozen`
+    /// when the source already includes its routed inputs.
+    pub fn prepare_inserts_with_source_latency<S: Into<SourceTiming>>(
         doc: &ProjectDocument,
         tempo: &TempoMap,
         sample_rate: impl Into<f64>,
         max_block: usize,
-        source_latency: impl FnMut(usize) -> usize,
+        mut source_latency: impl FnMut(usize) -> S,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         Self::build(
@@ -206,7 +258,7 @@ impl Mixer {
             sample_rate,
             max_block,
             true,
-            source_latency,
+            |index| source_latency(index).into(),
             effect_latency,
         )
     }
@@ -217,7 +269,7 @@ impl Mixer {
         sample_rate: impl Into<f64>,
         max_block: usize,
         inserts: bool,
-        source_latency: impl FnMut(usize) -> usize,
+        source_latency: impl FnMut(usize) -> SourceTiming,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let sample_rate = sample_rate.into();
@@ -271,7 +323,7 @@ impl Mixer {
         );
     }
 
-    /// Overwrite outputs and deliver compensated detector audio and automation
+    /// Overwrite outputs and deliver detector audio and automation
     /// to each insert. The caller applies detector gain and dry/wet as defined
     /// by its DSP. Cue is the same length as Main when supplied.
     pub fn process_inserts(
@@ -613,6 +665,7 @@ impl Mixer {
                 }
                 match operation {
                     graph::Operation::Source(_, node) => boundary(*node, buffer),
+                    graph::Operation::Compensation => {} // The input delay produced this buffer.
                     graph::Operation::Effect { .. } => {
                         if let Some(key) = key {
                             key.render(ready, block.len(), history_offset);
@@ -845,7 +898,15 @@ impl Mixer {
         self.graph.track_latency(track)
     }
 
+    /// Direct-path compensation plus master inserts, excluding extra ordinary bus delays.
     pub fn main_latency(&self) -> usize {
+        self.graph
+            .flat_main_latency
+            .unwrap_or_else(|| self.output_latency())
+    }
+
+    /// The latest path can trail the direct signal through ordinary groups and returns.
+    pub fn output_latency(&self) -> usize {
         self.graph.stages[self.graph.main].arrival
     }
 

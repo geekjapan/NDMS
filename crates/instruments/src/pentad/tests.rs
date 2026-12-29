@@ -28,6 +28,49 @@ fn off(pitch: u8) -> MidiEvent {
     })
 }
 
+#[test]
+fn same_pitch_from_another_note_or_channel_is_a_new_key() {
+    let mut another_channel = on(67);
+    another_channel.channel = 1;
+    let another_note = event(MidiEventKind::NoteOn {
+        note_id: 987,
+        pitch: 67,
+        velocity: ndms_midi::normalized_velocity(91),
+    });
+    for replacement in [another_channel, another_note] {
+        let mut synth =
+            Pentad::prepare(&ProjectDocument::new(), &Value::Null, None, 48_000.).unwrap();
+        for input in [on(67), on(59), off(67), replacement] {
+            synth.event(&input);
+        }
+        let mut pitches = [0; 2];
+        assert_eq!(synth.held_notes(&mut pitches), 2);
+        assert_eq!(pitches, [59, 67]);
+    }
+}
+
+#[test]
+fn retrigger_preserves_key_order_until_a_real_release() {
+    let mut synth = Pentad::prepare(&ProjectDocument::new(), &Value::Null, None, 48_000.).unwrap();
+    let mut pitches = [0; 2];
+    for event in [on(67), on(59)] {
+        synth.event(&event);
+    }
+    synth.render(&mut [[0.; 2]; 32]);
+    synth.event(&off(67));
+    synth.event(&on(67));
+    synth.render(&mut [[0.; 2]; 32]);
+    assert_eq!(synth.held_notes(&mut pitches), 2);
+    assert_eq!(pitches, [67, 59]);
+    synth.event(&off(67));
+    assert_eq!(synth.held_notes(&mut pitches), 1);
+    assert_eq!(pitches[0], 59);
+    synth.render(&mut [[0.; 2]; 1]);
+    synth.event(&on(67));
+    assert_eq!(synth.held_notes(&mut pitches), 2);
+    assert_eq!(pitches, [59, 67]);
+}
+
 fn capture(synth: &mut Pentad, block: usize) -> [[f32; 2]; 1024] {
     let mut frames = [[0.0; 2]; 1024];
     synth.render(&mut frames[..17]);

@@ -5,31 +5,30 @@ use ndms_effects::EqAnnotations;
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use super::{code, get, get_mut, read_native_state_with_limit};
+use super::{Location, code, read_native_state_with_limit};
 use crate::{
     DeviceKind, SessionError,
     edit::{Candidate, object},
-    identity::DevicePosition,
 };
 
 pub(crate) fn labels(
     document: &ProjectDocument,
-    pos: DevicePosition,
+    pos: Location,
 ) -> Result<[String; 8], SessionError> {
-    let node = super::node(document.manifest(), pos);
+    let node = pos.node(document.manifest());
     let bytes = state(document, pos, node)?;
     Ok(parse(bytes.as_deref())?.labels().map(str::to_owned))
 }
 
 pub(super) fn set_text(
     edit: &mut Candidate<'_>,
-    pos: DevicePosition,
+    pos: Location,
     band: usize,
     expected: Option<&str>,
     label: Option<&str>,
     note: Option<&str>,
 ) -> Result<(), SessionError> {
-    let node = get(edit, pos);
+    let node = pos.node(&edit.manifest);
     let bytes = state(&edit.document, pos, node)?;
     let annotations = parse(bytes.as_deref())?;
     let labels = annotations.labels();
@@ -59,7 +58,7 @@ pub(super) fn set_text(
     } else {
         Some(edit.stage_tracked_state(&new)?)
     };
-    let node = object(get_mut(edit, pos)?, "EQ device")?;
+    let node = object(pos.get_mut(edit)?, "EQ device")?;
     if let Some(reference) = reference {
         node.insert("state".into(), Value::String(reference));
     } else {
@@ -70,10 +69,10 @@ pub(super) fn set_text(
 
 fn state(
     document: &ProjectDocument,
-    pos: DevicePosition,
+    pos: Location,
     node: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    if pos.kind != DeviceKind::Audio {
+    if pos.kind() != DeviceKind::Audio {
         return Err(SessionError::InvalidEdit(
             "EQ labels require an EQ-8 or Dynamic EQ-8",
         ));

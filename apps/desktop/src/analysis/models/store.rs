@@ -10,11 +10,13 @@ use std::{
 };
 
 use ndms_analysis::{
-    AssetStatus, E5_MODEL, E5_TOKENIZER, Job, Model, Pin, RUNTIME_NOTICES, availability,
-    lilt::DecoderPair, runtime_pin, verified_asset,
+    AssetStatus, E5_MODEL, E5_TOKENIZER, Job, Model, Pin, Progress, RUNTIME_NOTICES, Stage,
+    availability, lilt::DecoderPair, runtime_pin,
 };
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
+
+use super::download;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(in crate::analysis) enum Package {
@@ -81,6 +83,73 @@ pub(super) struct Store {
 
 const INVALID: &str = "The managed model record is invalid. No files were changed.";
 const CHANGED: &str = "Installed models changed. Recheck before continuing.";
+
+type Fetch<'a> = dyn FnMut(&str) -> Result<Box<dyn Read>, String> + 'a;
+
+enum Source<'a> {
+    Folder(&'a Path),
+    Download(&'a mut Fetch<'a>),
+}
+
+impl Source<'_> {
+    fn stage(
+        &mut self,
+        folder: &Path,
+        pin: Pin<'_>,
+        job: &mut Job<'_>,
+    ) -> Result<TempPath, String> {
+        job.cancellation.check().map_err(|e| e.to_string())?;
+        let mut input: Box<dyn Read> = match self {
+            Self::Folder(source) => {
+                let path = source.join(pin.name);
+                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return Err(format!("{} · select a regular file.", pin.name));
+                }
+                Box::new(File::open(path).map_err(io_error)?)
+            }
+            Self::Download(fetch) => {
+                let url = download::location(pin).ok_or("No download for this file.")?;
+                (job.progress)(Progress {
+                    stage: Stage::Download,
+                    completed: 0,
+                    total: pin.bytes,
+                });
+                job.cancellation.check().map_err(|e| e.to_string())?;
+                fetch(&url).map_err(|e| format!("{} · {e}", pin.name))?
+            }
+        };
+        let path = folder.join(pin.name);
+        let mut output = File::create_new(&path).map_err(io_error)?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut copied = 0;
+        loop {
+            job.cancellation.check().map_err(|e| e.to_string())?;
+            let limit = (pin.bytes - copied + 1).min(buffer.len() as u64) as usize;
+            let n = input
+                .read(&mut buffer[..limit])
+                .map_err(|_| format!("{} · could not read the complete file.", pin.name))?;
+            if n == 0 {
+                break;
+            }
+            copied += n as u64;
+            if copied > pin.bytes {
+                return Err(format!("{} · file exceeds the expected size.", pin.name));
+            }
+            output.write_all(&buffer[..n]).map_err(io_error)?;
+            if matches!(self, Self::Download(_)) {
+                (job.progress)(Progress {
+                    stage: Stage::Download,
+                    completed: copied,
+                    total: pin.bytes,
+                });
+            }
+        }
+        output.sync_all().map_err(io_error)?;
+        drop(output);
+        require_verified(folder, pin, job)?;
+        TempPath::try_from_path(path).map_err(io_error)
+    }
+}
 
 impl Store {
     pub(super) fn new(state: &Path) -> Self {
@@ -204,6 +273,31 @@ impl Store {
         source: &Path,
         job: &mut Job<'_>,
     ) -> Result<Inventory, String> {
+        self.install_from(expected, package, pair, Source::Folder(source), job)
+    }
+
+    pub(super) fn download(
+        &self,
+        expected: &Inventory,
+        package: Package,
+        mut fetch: impl FnMut(&str) -> Result<Box<dyn Read>, String>,
+        job: &mut Job<'_>,
+    ) -> Result<Inventory, String> {
+        if !matches!(package, Package::Pitch | Package::Stems | Package::Manual) {
+            return Err("Select a downloadable model.".into());
+        }
+        self.install_from(expected, package, None, Source::Download(&mut fetch), job)
+    }
+
+    fn install_from(
+        &self,
+        expected: &Inventory,
+        package: Package,
+        pair: Option<DecoderPair>,
+        mut source: Source<'_>,
+        job: &mut Job<'_>,
+    ) -> Result<Inventory, String> {
+        job.cancellation.check().map_err(|e| e.to_string())?;
         let _lock = self.lock()?;
         if self.record()?.receipt != expected.receipt {
             return Err(CHANGED.into());
@@ -211,9 +305,10 @@ impl Store {
         if package == Package::Runtime || expected.receipt.contains_key(&package) {
             return Err("Select a model that is not installed.".into());
         }
-        if !source.symlink_metadata().is_ok_and(|m| m.is_dir())
-            || source.canonicalize().map_err(io_error)?
-                == self.folder.canonicalize().map_err(io_error)?
+        if let Source::Folder(path) = &source
+            && (!path.symlink_metadata().is_ok_and(|m| m.is_dir())
+                || path.canonicalize().map_err(io_error)?
+                    == self.folder.canonicalize().map_err(io_error)?)
         {
             return Err("Select a separate folder containing the provider files.".into());
         }
@@ -221,6 +316,7 @@ impl Store {
         if package == Package::Lilt {
             next.pair = pair;
         }
+        let staging = tempfile::tempdir_in(&self.folder).map_err(io_error)?;
         let mut staged = Vec::new();
         for id in [package, Package::Runtime] {
             let files = self.files(id, next.pair.as_ref())?;
@@ -229,11 +325,7 @@ impl Store {
                     require_verified(&self.folder, pin, job)?;
                     continue;
                 }
-                let bytes = verified_asset(&source.join(pin.name), pin, job)
-                    .map_err(|e| format!("{} · {e}", pin.name))?;
-                let mut file = NamedTempFile::new_in(&self.folder).map_err(io_error)?;
-                file.write_all(&bytes).map_err(io_error)?;
-                file.as_file().sync_all().map_err(io_error)?;
+                let file = source.stage(staging.path(), pin, job)?;
                 staged.push((file, self.folder.join(pin.name)));
             }
             next.receipt.insert(id, identities(&files));

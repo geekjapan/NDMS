@@ -631,3 +631,5 @@ fn breakpoint_wins_over_segment_and_drag_stays_between_neighbours() {
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(points(&ui).len(), 2);
 }
+
+mod rack;

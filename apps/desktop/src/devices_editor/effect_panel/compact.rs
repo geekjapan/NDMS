@@ -6,7 +6,8 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, auto_shift, beat_repeat, chamber, color, compressor, crush, delay, eq3,
+    forge, levels, modulation, orbit, prism, reverb, strata, utility, valve, vintage,
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
@@ -26,7 +27,21 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         7 => auto_filter::small,
         8 => vintage::small,
         9 => orbit::small,
+        10 => auto_shift::small,
         11 => beat_repeat::small,
+        14 => levels::small_ceiling,
+        15 => strata::small,
+        18 => levels::small_level,
+        12 => crush::small,
+        27 => color::small,
+        23..=25 => modulation::small,
+        16 => eq3::small,
+        20 => chamber::small,
+        22 => super::lens::small,
+        26 => super::vocoder::small,
+        29 => super::fusion::small,
+        17 => forge::small,
+        21 => prism::small,
         _ => return None,
     })
 }
@@ -35,8 +50,8 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
     if card.stage != ndms_session::DeviceKind::Audio || is_plugin(card) {
         return None;
     }
-    let kind = u32::try_from(kind(card)?).ok()?;
-    layout(kind)?;
+    let kind = kind(card).filter(|&kind| super::supports_compact(kind))?;
+    let kind = u32::try_from(kind).ok()?;
     let info = ndms_effects::builtin_parameters(kind)?;
     let index = info.iter().position(|parameter| {
         parameter.name == "View" && parameter.flags & ndms_effects::ParameterInfo::EDITOR_VIEW != 0
@@ -48,9 +63,32 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
     Some((index, value.round_ties_even() == 1.0))
 }
 
-pub(super) struct Controls {
-    track: Option<TrackId>,
+impl Panel<'_> {
+    pub(super) fn sections(
+        &mut self,
+        ui: &mut Ui,
+        center: impl FnOnce(&mut Ui, &mut Self),
+        right: impl FnOnce(&mut Ui, &mut Self),
+    ) {
+        if ui.available_width() >= 560.0 {
+            ui.columns(2, |columns| {
+                center(&mut columns[0], self);
+                right(&mut columns[1], self);
+            });
+        } else {
+            center(ui, self);
+            ui.separator();
+            right(ui, self);
+        }
+    }
 }
+
+pub(super) struct Controls {
+    pub(super) track: Option<TrackId>,
+}
+
+pub(super) const LFO_DIVISIONS: [&str; 8] =
+    ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
 
 #[derive(Clone, Copy)]
 pub(super) enum Scale {
@@ -58,6 +96,11 @@ pub(super) enum Scale {
     Linear(f64, f64),
     Log(f64, f64),
     ChamberDry,
+    ReverbOut,
+    LowOff(f64, f64),
+    HighOff(f64, f64),
+    Square(f64),
+    FusionLevel,
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -66,19 +109,30 @@ impl Scale {
     fn display(self, raw: f64) -> f64 {
         match self {
             Self::Native => raw,
+            Self::Square(max) => max * raw * raw,
+            Self::ReverbOut if raw <= 0.0005 => -100.,
+            Self::ReverbOut => 20. * (raw * 2.).log10(),
+            Self::FusionLevel => raw * 72. - 60.,
             Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
             Self::Linear(factor, offset) => raw * factor + offset,
-            Self::Log(min, max) => min * (max / min).powf(raw),
+            Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
+                min * (max / min).powf(raw)
+            }
         }
     }
 
     fn raw(self, value: f64) -> f64 {
         match self {
             Self::Native => value,
-            Self::ChamberDry if value <= -100.0 => 0.0,
+            Self::FusionLevel => (value + 60.) / 72.,
+            Self::Square(max) => (value / max).sqrt(),
+            Self::ChamberDry | Self::ReverbOut if value <= -100.0 => 0.0,
+            Self::ReverbOut => 0.5 * 10_f64.powf(value / 20.0),
             Self::ChamberDry => (0.5 * 10_f64.powf(value / 20.0)).sqrt(),
             Self::Linear(factor, offset) => (value - offset) / factor,
-            Self::Log(min, max) => (value / min).ln() / (max / min).ln(),
+            Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
+                (value / min).ln() / (max / min).ln()
+            }
         }
     }
 }
@@ -140,66 +194,116 @@ impl Controls {
         scale: Scale,
         decimals: usize,
     ) -> egui::Response {
+        cell(ui, |ui| {
+            self.field(
+                ui,
+                panel,
+                (index, panel.value(index)),
+                (label, unit),
+                scale,
+                decimals,
+            )
+        })
+    }
+
+    pub(super) fn field(
+        &self,
+        ui: &mut Ui,
+        panel: &mut Panel<'_>,
+        (index, raw): (usize, f64),
+        (label, unit): (&str, &str),
+        scale: Scale,
+        decimals: usize,
+    ) -> egui::Response {
         let info = &panel.info[index];
         let min = scale.display(info.minimum.into());
         let max = scale.display(info.maximum.into());
-        let original = scale.display(panel.value(index));
+        let (min, max) = (min.min(max), min.max(max));
+        let original = scale.display(raw);
         let display = |value: f64| if decimals == 0 { value.round() } else { value };
-        cell(ui, |ui| {
-            let scope = Scope::new(ui, panel.card.id, panel.stamp);
-            let nav = scope.before_number(ui, ui.id().with(("compact-number", index)));
-            ui.push_id((index, panel.stamp.revision), |ui| {
-                if matches!(scale, Scale::ChamberDry) {
-                    ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
-                        if db <= -99.0 {
+        let scope = Scope::new(ui, panel.card.id, panel.stamp);
+        let nav = scope.before_number(ui, ui.id().with(("compact-number", index)));
+        ui.push_id((index, panel.stamp.revision), |ui| {
+            if matches!(scale, Scale::LowOff(..) | Scale::HighOff(..)) {
+                ui.style_mut().number_formatter = egui::style::NumberFormatter::new(move |v, _| {
+                    let off = match scale {
+                        Scale::LowOff(..) => scale.raw(v) <= 0.001,
+                        _ => scale.raw(v) >= 0.999,
+                    };
+                    if off { "off".into() } else { format!("{v:.0}") }
+                });
+            } else if matches!(
+                scale,
+                Scale::ChamberDry | Scale::ReverbOut | Scale::FusionLevel
+            ) {
+                let floor = if matches!(scale, Scale::FusionLevel) {
+                    -60. + 0.001 * 72.
+                } else {
+                    -99.
+                };
+                ui.style_mut().number_formatter =
+                    egui::style::NumberFormatter::new(move |db, _| {
+                        if db <= floor {
                             "−∞".into()
                         } else {
                             format!("{db:.1}")
                         }
                     });
+            }
+            let (commit, response, touch) = mixer::number_response_with_unit(
+                ui,
+                original,
+                min..=max,
+                if decimals == 0 {
+                    ((max - min) / 150.0).max(1.0)
+                } else {
+                    (max - min) / 150.0
+                },
+                decimals,
+                label,
+                Some(unit),
+            );
+            let text = ui.add(egui::Label::new(label).wrap());
+            let response = response.labelled_by(text.id);
+            cv_control(ui, &text, index);
+            self.automation(ui, panel, index, &response, Some(response.id));
+            if let Some((value, released)) = touch {
+                let value = scale.raw(display(value));
+                if !released {
+                    panel.preview(index, value);
                 }
-                let (commit, response, touch) = mixer::number_response_with_unit(
-                    ui,
-                    original,
-                    min..=max,
-                    if decimals == 0 {
-                        ((max - min) / 150.0).max(1.0)
-                    } else {
-                        (max - min) / 150.0
+                crate::record::parameters::touch(
+                    ui.ctx(),
+                    panel.stamp,
+                    Command::SetDeviceParameter {
+                        device: panel.card.id,
+                        index,
+                        value,
                     },
-                    decimals,
-                    label,
-                    Some(unit),
+                    released,
                 );
-                let text = ui.add(egui::Label::new(label).wrap());
-                let response = response.labelled_by(text.id);
-                cv_control(ui, &text, index);
-                self.automation(ui, panel, index, &response, Some(response.id));
-                if let Some((value, released)) = touch {
-                    crate::record::parameters::touch(
-                        ui.ctx(),
-                        panel.stamp,
-                        Command::SetDeviceParameter {
-                            device: panel.card.id,
-                            index,
-                            value: scale.raw(display(value)),
-                        },
-                        released,
-                    );
-                }
-                let before = panel.commands.len();
-                if let Some(value) = commit {
-                    panel.set(index, scale.raw(display(value)));
-                }
-                scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
-                    ui.style()
-                        .number_formatter
-                        .format(original, decimals..=decimals)
-                });
-                response
-            })
-            .inner
+            }
+            let before = panel.commands.len();
+            if let Some(value) = commit {
+                panel.set(index, scale.raw(display(value)));
+            }
+            scope.after_number(ui, nav, &response, panel.commands.len() != before, || {
+                ui.style()
+                    .number_formatter
+                    .format(original, decimals..=decimals)
+            });
+            response
         })
+        .inner
+    }
+
+    pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+        let on = panel.value(index) >= 0.5;
+        let response = ui.selectable_label(on, label);
+        self.automation(ui, panel, index, &response, None);
+        if response.clicked() {
+            panel.set(index, f64::from(!on));
+        }
     }
 
     pub(super) fn segments(
@@ -258,6 +362,15 @@ impl Controls {
         }
         response
     }
+}
+
+/// Keep the inputs aligned even when their labels wrap to different heights.
+pub(super) fn number_row(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.),
+        egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
+        show,
+    );
 }
 
 pub(super) fn cell<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {

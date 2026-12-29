@@ -588,6 +588,12 @@ fn modular_cv_drop_links_the_chamber_damping_handle_and_undoes() {
     graph.ctx.style_mut(|style| style.animation_time = 0.0);
     graph.click(&session, "Track diagram");
     graph.frame(&session, vec![]);
+    assert_eq!(
+        graph.node("Chamber · S").1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    graph.click(&session, "Chamber · L");
+    graph.frame(&session, vec![]);
     graph.click(&session, "Algorithm");
     graph.frame(&session, vec![]);
     let decay = graph.bounds("Decay time by frequency · Drag a band or the damping line");
@@ -955,4 +961,92 @@ fn modular_cv_picker_reconnects_between_instrument_and_midi_effect() {
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &expected);
     }
+}
+
+#[test]
+fn shutter_map_offers_pattern_out_only_as_a_source_and_changes_the_synth_audio() {
+    let mut params: Vec<_> = ndms_effects::builtin_parameters(19)
+        .unwrap()
+        .iter()
+        .map(|p| p.default)
+        .collect();
+    params[6] = 0.0;
+    params[16] = 1.0;
+    params[17] = 0.0;
+    params[22] = 0.0;
+    params[28] = 0.0;
+    params[29] = 1.0;
+    let mut session = ProjectSession::new(project(json!([
+        {"type":0,"name":"Source","devices":[{"name":"Shutter","builtinKind":19,"params":params}]},
+        {"type":1,"name":"Target","instrument":{"kind":6},"devices":[
+            {"name":"Utility","builtinKind":4,"params":[0.0,-1.0]}],
+            "midiClips":[{"startBeat":0,"lengthBeats":1,
+             "notes":[{"pitch":60,"start":0,"length":0.5,"velocity":0.8}]}]}
+    ])));
+    let render = |session: &ProjectSession| {
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48000).unwrap();
+        let mut audio = [[0.0; 2]; 4800];
+        renderer.process(&mut audio);
+        audio
+    };
+    let dry = render(&session);
+    let original = session.document().manifest().clone();
+    let mut graph = Surface::new(&session);
+    assert!(
+        graph
+            .patch(&session, "Shutter · CV out", "Utility · CV parameter input")
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    graph.frame(&session, vec![egui::Event::Text("Pattern Out".into())]);
+    assert!(graph.click(&session, "Pattern Out").commands.is_empty());
+    graph.frame(&session, vec![]);
+    let add = graph.click(&session, "Balance");
+    assert_eq!(add.commands.len(), 1);
+    session.apply(session.stamp(), &add.commands).unwrap();
+    let linked = session.document().manifest().clone();
+    assert_eq!(
+        linked["tracks"][0]["cvLinks"],
+        json!([
+            {"sourceKind":1,"sourceDevice":0,"sourceParam":27,"targetTrack":1,"device":0,"param":1,"base":-1.0}
+        ])
+    );
+    let wet = render(&session);
+    let peak =
+        |frames: &[[f32; 2]], side: usize| frames.iter().map(|f| f[side].abs()).fold(0.0, f32::max);
+    assert_eq!(peak(&dry, 1), 0.0);
+    assert!(peak(&wet[1900..2500], 0) > 0.001);
+    assert!(peak(&wet[4000..], 1) > 0.001);
+    assert!(peak(&wet[4000..], 0) < peak(&wet[4000..], 1) * 0.05);
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Utility · CV in");
+    graph.frame(&session, vec![]);
+    let remove = graph.click(&session, "Remove CV");
+    session.apply(session.stamp(), &remove.commands).unwrap();
+    assert_eq!(render(&session), dry);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &linked);
+    assert_eq!(render(&session), wet);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(render(&session), wet);
+    let mut graph = Surface::new(&session);
+    assert!(
+        graph
+            .patch(&session, "Utility · CV out", "Shutter · CV parameter input")
+            .is_empty()
+    );
+    graph.frame(&session, vec![]);
+    graph.click(&session, "Gain");
+    graph.frame(&session, vec![]);
+    graph.node("CV target parameter");
+    graph.frame(&session, vec![egui::Event::Text("Pattern Out".into())]);
+    assert!(
+        !graph
+            .tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Pattern Out"))
+    );
 }

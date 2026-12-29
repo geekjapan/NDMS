@@ -111,6 +111,7 @@ impl PaletteFixture {
         let deadline = Instant::now() + Duration::from_secs(6);
         while self.desktop.scripts.pending.is_some()
             || self.desktop.scripts.pending_approval.is_some()
+            || self.desktop.scripts.project_trust.is_verifying()
         {
             assert!(Instant::now() < deadline, "script operation did not finish");
             self.desktop.poll_panels(&self.ctx);
@@ -458,37 +459,9 @@ fn tool_keyboard_shortcuts_run_defaults_and_revalidate_approval() {
         .settings
         .current
         .set_test_tool_shortcut(tool.stable_id.unwrap(), chord);
-    let fire = |app: &PaletteFixture, focused_text: bool| {
-        let mut actions = Vec::new();
-        let _ = app.ctx.run(
-            egui::RawInput {
-                events: [true, false]
-                    .map(|pressed| egui::Event::Key {
-                        key: chord.logical_key,
-                        physical_key: Some(chord.logical_key),
-                        pressed,
-                        repeat: false,
-                        modifiers: chord.modifiers,
-                    })
-                    .to_vec(),
-                ..Default::default()
-            },
-            |ctx| {
-                if focused_text {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.text_edit_singleline(&mut String::new()).request_focus();
-                    });
-                } else if let Some(id) = crate::focused_text(ctx) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(id));
-                }
-                app.desktop.tool_keyboard_shortcuts(ctx, &mut actions);
-            },
-        );
-        actions
-    };
-    assert!(fire(&app, true).is_empty());
+    assert!(shortcut_actions(&app, chord, true).is_empty());
 
-    let actions = fire(&app, false);
+    let actions = shortcut_actions(&app, chord, false);
     app.apply(actions);
     assert_eq!(
         app.session().document().manifest()["tracks"][0]["name"],
@@ -499,9 +472,9 @@ fn tool_keyboard_shortcuts_run_defaults_and_revalidate_approval() {
     session.undo(session.stamp()).unwrap();
     assert!(!session.can_undo());
 
-    let stale = fire(&app, false).pop().unwrap();
+    let stale = shortcut_actions(&app, chord, false).pop().unwrap();
     std::fs::write(&app.paths[1], "// source changed before dispatch").unwrap();
-    assert!(fire(&app, false).is_empty());
+    assert!(shortcut_actions(&app, chord, false).is_empty());
     app.desktop.dispatch(stale, &app.ctx);
     assert!(matches!(&app.desktop.scripts.feedback, Some(Err(_))));
     assert_eq!(
@@ -526,4 +499,325 @@ fn tool_keyboard_shortcuts_require_one_stable_bundle_id() {
     let reviewed = review_session_script(&ambiguous, 1).unwrap();
     assert_eq!(reviewed.stable_id(), Some(id));
     assert_eq!(reviewed.unambiguous_id(&ambiguous), None);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2320_form_and_midi_use_the_same_declaration_order() {
+    let mut app = PaletteFixture::new();
+    fs::write(
+        &app.paths[1],
+        r#"tool({name:'Ordered', can:'change',
+        params:{toggle:yesNo(true), z_first:int(80,160,121), a_last:number(80,160,99)},
+        run({toggle,z_first,a_last}){
+            if (!toggle || a_last !== 99) throw Error("wrong input");
+            nota.set_tempo({bpm:z_first});
+        }
+    });"#,
+    )
+    .unwrap();
+    app.inspect(1);
+    let session = &app.desktop.workspace.as_ref().unwrap().session;
+    let tool = app.desktop.scripts.palette_tools(session).pop().unwrap();
+    assert_eq!(
+        tool.declaration.first_numeric_parameter().unwrap().0,
+        "z_first"
+    );
+    assert!(has(&app.search("user_ordered"), EDIT));
+    assert!(app.enter().is_empty());
+    let (nodes, _) = app.frame(vec![]);
+    let y = |name| {
+        nodes
+            .iter()
+            .find(|node| node.value() == Some(name))
+            .unwrap()
+            .bounds()
+            .unwrap()
+            .y0
+    };
+    assert!(y("toggle") < y("z_first") && y("z_first") < y("a_last"));
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.session().playback_tempo().unwrap().bpm_at(0.0), 121.);
+}
+
+impl PaletteFixture {
+    fn reopen_with_state(&mut self) {
+        let root = self.session().document().root().to_owned();
+        let state = self._directory.path().canonicalize().unwrap().join("state");
+        self.desktop = Desktop::empty(Some(&state), Vec::new());
+        self.desktop.workspace = Some(Workspace::new(
+            ProjectDocument::open(&root).unwrap(),
+            &self.ctx,
+            false,
+        ));
+        self.desktop.show_welcome = false;
+        self.desktop.poll_panels(&self.ctx);
+        self.settle();
+        self.assert_no_error();
+    }
+
+    fn remember(&mut self, index: usize) {
+        self.intent(Intent::Review(index));
+        self.intent(Intent::ApproveAndRemember);
+        self.settle();
+        self.assert_no_error();
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2320_reopen_reinspects_multiple_local_tools_without_publishing_or_running() {
+    let mut app = PaletteFixture::new();
+    app.reopen_with_state();
+    app.remember(0);
+    app.remember(1);
+    app.remember(2);
+    let before = app.session().document().manifest().clone();
+    app.reopen_with_state();
+    assert!(!app.desktop.scripts_visible);
+    assert!(app.desktop.scripts.review.is_none());
+    assert!(app.desktop.scripts.mcp_publications().next().is_none());
+    assert!(app.desktop.scripts.script_calls.is_empty());
+    assert!(app.desktop.mcp.server.is_none());
+    assert_eq!(app.session().document().manifest(), &before);
+    assert!(!app.session().can_undo());
+
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, READ) && has(&nodes, EDIT));
+    assert!(!has(&nodes, DESTROY));
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.result().as_f64(), Some(120.));
+    assert!(has(&app.search("user_renameretime"), EDIT));
+    assert!(app.enter().is_empty());
+    app.frame(vec![]);
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.result(), &json!({"versions":"undefined"}));
+    let session = app.session();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 146.);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Renamed"
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 146.);
+    session.undo(session.stamp()).unwrap();
+
+    let stale = app.palette_action(EDIT, Map::new());
+    app.intent(Intent::Review(1));
+    app.intent(Intent::Revoke);
+    app.desktop.dispatch(stale, &app.ctx);
+    assert!(matches!(app.desktop.scripts.feedback, Some(Err(_))));
+    assert!(!app.session().can_undo());
+    app.reopen_with_state();
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, READ) && !has(&nodes, EDIT));
+}
+
+fn shortcut_actions(
+    app: &PaletteFixture,
+    chord: egui::KeyboardShortcut,
+    focused_text: bool,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let _ = app.ctx.run(
+        egui::RawInput {
+            events: [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: chord.logical_key,
+                    physical_key: Some(chord.logical_key),
+                    pressed,
+                    repeat: false,
+                    modifiers: chord.modifiers,
+                })
+                .to_vec(),
+            ..Default::default()
+        },
+        |ctx| {
+            if focused_text {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                });
+            } else if let Some(id) = crate::focused_text(ctx) {
+                ctx.memory_mut(|memory| memory.surrender_focus(id));
+            }
+            app.desktop.tool_keyboard_shortcuts(ctx, &mut actions);
+        },
+    );
+    actions
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2327_saved_key_finds_the_rechecked_id_and_stops_on_edit_and_revocation() {
+    #[derive(Default)]
+    struct Storage(BTreeMap<String, String>);
+    impl eframe::Storage for Storage {
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn flush(&mut self) {}
+    }
+    let mut app = PaletteFixture::new();
+    app.reopen_with_state();
+    app.remember(1);
+    let id = review_session_script(app.session(), 1)
+        .unwrap()
+        .stable_id()
+        .unwrap();
+    let chord = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+    app.desktop
+        .settings
+        .current
+        .set_test_tool_shortcut(id, chord);
+    let mut storage = Storage::default();
+    eframe::set_value(&mut storage, "preferences", &app.desktop.settings.current);
+
+    let restart = |app: &mut PaletteFixture| {
+        app.reopen_with_state();
+        app.desktop.settings.current = crate::settings::Preferences::load(Some(&storage));
+    };
+    restart(&mut app);
+    assert!(shortcut_actions(&app, chord, true).is_empty());
+    let run = shortcut_actions(&app, chord, false);
+    app.apply(run);
+    let session = app.session();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 146.);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    let stale = shortcut_actions(&app, chord, false).pop().unwrap();
+    let file = &app.paths[1];
+    let edited = fs::read_to_string(file).unwrap().replace("146", "173");
+    fs::write(file, edited).unwrap();
+    app.desktop.dispatch(stale, &app.ctx);
+    assert!(matches!(app.desktop.scripts.feedback, Some(Err(_))));
+    assert!(shortcut_actions(&app, chord, false).is_empty());
+    let root = app.session().document().root().to_owned();
+    let manifest = root.join("project.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, text.replace(EDIT, "Changed title")).unwrap();
+    restart(&mut app);
+    assert!(shortcut_actions(&app, chord, false).is_empty());
+    app.remember(1);
+    restart(&mut app);
+    let run = shortcut_actions(&app, chord, false);
+    app.apply(run);
+    let session = app.session();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 173.);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    app.intent(Intent::Review(1));
+    app.intent(Intent::Revoke);
+    assert!(shortcut_actions(&app, chord, false).is_empty());
+    restart(&mut app);
+    assert!(shortcut_actions(&app, chord, false).is_empty());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2327_midi_runs_another_rechecked_tool_and_coalesces_the_first_control() {
+    use crate::midi_monitor::tool_learn::Trigger;
+    use ndms_session::LaunchSource;
+
+    let mut app = PaletteFixture::new();
+    fs::write(
+        &app.paths[1],
+        r#"tool({name:'Ordered', can:'change',
+        params:{toggle:yesNo(true), z_first:int(80,160,121), a_last:number(80,160,99)},
+        run({toggle,z_first,a_last}){
+            if (!toggle || a_last !== 99) throw Error("wrong input");
+            nota.set_tempo({bpm:z_first});
+        }
+    });"#,
+    )
+    .unwrap();
+    let id = entries(app.session().document())[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queue = |app: &mut PaletteFixture, values: &[Option<f64>]| {
+        let session = &app.desktop.workspace.as_ref().unwrap().session;
+        let inputs = values
+            .iter()
+            .map(|&value| Trigger {
+                stamp: session.stamp(),
+                id: id.clone(),
+                source: if value.is_some() {
+                    LaunchSource::Cc {
+                        channel: 0,
+                        number: 7,
+                    }
+                } else {
+                    LaunchSource::Note {
+                        channel: 0,
+                        number: 64,
+                    }
+                },
+                value,
+            })
+            .collect();
+        app.desktop
+            .scripts
+            .queue_midi_tools(session, &app.ctx, inputs);
+    };
+    let run = |app: &mut PaletteFixture, values: &[Option<f64>]| {
+        queue(app, values);
+        app.desktop.poll_panels(&app.ctx);
+        app.settle();
+        app.assert_no_error();
+    };
+    let tempo = |app: &mut PaletteFixture| app.session().playback_tempo().unwrap().bpm_at(0.);
+    app.reopen_with_state();
+    run(&mut app, &[None]);
+    assert!(!app.session().can_undo());
+    app.remember(1);
+    app.reopen_with_state();
+    run(&mut app, &[None]);
+    assert_eq!(tempo(&mut app), 121.);
+    let session = app.session();
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    app.intent(Intent::Review(0));
+    run(&mut app, &[Some(0.1), Some(0.25)]);
+    assert_eq!(tempo(&mut app), 100.);
+    run(&mut app, &[Some(0.75)]);
+    assert_eq!(tempo(&mut app), 140.);
+    assert_eq!(
+        app.desktop
+            .scripts
+            .review
+            .as_ref()
+            .unwrap()
+            .bundle
+            .project_index(),
+        Some(0)
+    );
+    let session = app.session();
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 140.);
+    session.undo(session.stamp()).unwrap();
+    app.intent(Intent::Review(1));
+    let session = &app.desktop.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        app.desktop.scripts.midi_learn_target(session).unwrap().id,
+        id
+    );
+    queue(&mut app, &[Some(1.)]);
+    app.intent(Intent::Revoke);
+    run(&mut app, &[None]);
+    assert!(!app.session().can_undo());
+    app.reopen_with_state();
+    run(&mut app, &[Some(0.75)]);
+    assert!(!app.session().can_undo());
+    assert!(app.desktop.scripts.mcp_publications().next().is_none());
 }

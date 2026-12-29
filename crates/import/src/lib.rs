@@ -20,7 +20,7 @@ pub use measure::{
 };
 pub use stage::{
     ImportJob, ImportProgress, StagedImport, stage_import, stage_import_with_peaks,
-    stage_import_with_progress,
+    stage_import_with_progress, stage_library_sample,
 };
 pub use tempo::{detect_tempo, detect_warp};
 pub use waveform::{PEAK_BLOCK_FRAMES, Peak, PeakLevel, Waveform};

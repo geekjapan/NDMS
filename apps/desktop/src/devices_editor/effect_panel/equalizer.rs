@@ -7,7 +7,9 @@ use ndms_session::Stamp;
 
 use super::{Gesture, Panel, fraction, frequency, kind};
 
+mod actions;
 mod controls;
+mod dock;
 mod graph;
 mod labels;
 mod matching;
@@ -166,7 +168,14 @@ impl Band {
     }
 
     fn node(self, axis: Axis) -> Pos2 {
-        axis.point(self.hz, if self.has_gain() { self.gain } else { 0.0 })
+        axis.point(
+            self.hz,
+            if self.has_gain() {
+                self.gain * axis.scale
+            } else {
+                0.0
+            },
+        )
     }
 
     fn range_handle(self, axis: Axis) -> Pos2 {
@@ -178,6 +187,7 @@ impl Band {
 struct Axis {
     rect: Rect,
     range: f64,
+    scale: f64,
 }
 
 impl Axis {
@@ -198,6 +208,15 @@ impl Axis {
 
     fn frequency_at(self, x: f32) -> f64 {
         frequency(f64::from((x - self.rect.left()) / self.rect.width()))
+    }
+
+    // Nodes and the transfer curve show scaled gain. Edits store the pre-scale value.
+    fn authored_gain(self, y: f32) -> f64 {
+        if self.scale > 0.01 {
+            (self.gain_at(y) / self.scale).clamp(-30., 30.)
+        } else {
+            0.
+        }
     }
 
     fn gain_at(self, y: f32) -> f64 {
@@ -282,10 +301,27 @@ fn note_hz(note: f64) -> f64 {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    show_as(ui, panel, None);
+}
+
+pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&super::View>) {
     let layout = if kind(panel.card) == Some(13) {
         DYNAMIC
     } else {
         EQ
+    };
+    // The dock owns size changes. A detached editor stays expanded without mutating View.
+    let view = match placement {
+        Some(super::View::Xl(_)) => VIEW_XL,
+        Some(super::View::Compact(true)) => VIEW_SMALL,
+        Some(super::View::Compact(false)) => VIEW_LARGE,
+        Some(super::View::RackChamber(..)) | None => choice(panel, layout.view),
+    };
+    let height = match placement {
+        Some(super::View::Xl(height)) => *height,
+        _ if view == VIEW_SMALL => 122.,
+        _ if view == VIEW_XL => 254.,
+        _ => 174.,
     };
     ui.push_id((panel.stamp.generation, panel.card.id), |ui| {
         let mut bands = std::array::from_fn(|b| Band::read(panel, layout, b));
@@ -296,27 +332,35 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 band: bands.iter().position(|b| b.on && b.has_gain()).unwrap_or(0),
                 group: 0,
             });
-        let view = choice(panel, layout.view);
         let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
-        controls::header(ui, panel, layout, view);
-        let mut render = |ui: &mut Ui| {
+        let mut plot = |ui: &mut Ui, panel: &mut Panel<'_>| {
+            controls::header(ui, panel, layout, placement.is_none().then_some(view));
             let reference = (has_track_device && !layout.is_dynamic())
                 .then(|| matching::reference(ui, panel.stamp.generation))
                 .flatten();
-            graph::show(
+            let rename = graph::show(
                 ui,
                 panel,
                 layout,
                 &mut bands,
                 &mut selected,
                 reference.as_ref(),
+                height,
             );
-            controls::bands(ui, panel, layout, &bands, &mut selected);
-            controls::band(ui, panel, layout, view, selected.band, bands[selected.band]);
-            if has_track_device {
-                let labels = labels::read(ui, panel);
-                labels::show(ui, panel, selected.band, &labels);
+            dock::bands(ui, panel, layout, &bands, &mut selected);
+            let labels = has_track_device.then(|| labels::read(ui, panel));
+            if view != VIEW_SMALL {
+                controls::routing(ui, panel, layout, selected.band, labels.as_ref(), rename);
+            } else if let Some(labels) = labels {
+                labels::show(ui, panel, selected.band, &labels, rename);
             }
+            (selected.band, bands[selected.band])
+        };
+        let inspector = |ui: &mut Ui, panel: &mut Panel<'_>, (index, band)| {
+            if matches!(placement, Some(super::View::Xl(_))) {
+                controls::sidechain(ui, panel);
+            }
+            controls::band(ui, panel, layout, view, index, band);
             if view != VIEW_SMALL {
                 controls::engine(ui, panel, layout, view);
                 if has_track_device && !layout.is_dynamic() {
@@ -324,13 +368,27 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 }
             }
         };
-        if view == VIEW_SMALL {
-            ui.scope(|ui| {
-                ui.set_width(ui.available_width().min(260.0));
-                render(ui);
+        let right = if view == VIEW_XL { 228. } else { 198. };
+        let left = ui.available_width() - right - ui.spacing().item_spacing.x;
+        if view != VIEW_SMALL && left >= 260. {
+            ui.horizontal_top(|ui| {
+                let state = ui
+                    .vertical(|ui| {
+                        ui.set_width(left);
+                        plot(ui, panel)
+                    })
+                    .inner;
+                ui.vertical(|ui| {
+                    ui.set_width(right);
+                    inspector(ui, panel, state);
+                });
             });
         } else {
-            render(ui);
+            if view == VIEW_SMALL {
+                ui.set_max_width(ui.available_width().min(260.));
+            }
+            let state = plot(ui, panel);
+            inspector(ui, panel, state);
         }
         ui.data_mut(|d| d.insert_temp(selection_id, selected));
     });
@@ -344,17 +402,30 @@ fn nearest(pos: Pos2, points: impl Iterator<Item = (usize, Pos2)>) -> Option<usi
         .map(|(b, _)| b)
 }
 
-fn target(pos: Pos2, axis: Axis, bands: &[Band; 8], alt: bool, piano: bool) -> Target {
+// Split pairs initially share a point. On a tie, rotate away from the
+// selected band as in Eq8Views.Hit and DynamicEqCurve.Hit.
+fn hit_node(pos: Pos2, axis: Axis, bands: &[Band; 8], selected: usize) -> Option<usize> {
+    nearest(
+        pos,
+        (0..8).rev().map(|offset| {
+            let b = (selected + offset) % 8;
+            (b, bands[b].node(axis))
+        }),
+    )
+}
+
+fn target(
+    pos: Pos2,
+    axis: Axis,
+    bands: &[Band; 8],
+    selected: usize,
+    alt: bool,
+    piano: bool,
+) -> Target {
     if piano && pos.y > axis.rect.bottom() + 2.0 {
         return Target::Piano;
     }
-    if let Some(b) = nearest(
-        pos,
-        bands
-            .iter()
-            .enumerate()
-            .map(|(b, band)| (b, band.node(axis))),
-    ) {
+    if let Some(b) = hit_node(pos, axis, bands, selected) {
         return if alt && bands[b].has_gain() {
             Target::Range(b)
         } else {
@@ -387,7 +458,7 @@ fn add_band(
     if panel.value(layout.piano) >= 0.5 {
         hz = note_hz(piano_note(hz));
     }
-    let gain = axis.gain_at(pos.y);
+    let gain = axis.authored_gain(pos.y);
     let shape = match (fraction(hz), gain) {
         (x, db) if x < 0.14 && db < -6.0 => 0,
         (x, _) if x < 0.22 => 1,
@@ -404,7 +475,7 @@ fn add_band(
             shape,
             hz,
             gain: if matches!(shape, 0 | 5) { 0.0 } else { gain },
-            q: 0.71,
+            q: if layout.is_dynamic() { 1. } else { 0.71 },
             slope: 0,
             channel: 0,
             mode: 0,
@@ -453,7 +524,7 @@ fn edit_bands(
         hz = note_hz(piano_note(hz));
     }
     let dx = fraction(hz) - origin;
-    let gain_delta = -2.0 * axis.range * f64::from(delta.y / axis.rect.height()) * sense;
+    let gain_delta = (axis.authored_gain(g.at.y) - axis.authored_gain(g.start.y)) * sense;
     for (b, band) in bands
         .iter_mut()
         .enumerate()
@@ -470,7 +541,7 @@ fn edit_bands(
             }
         } else {
             band.hz = panel.edit(g, base + 2, frequency(fraction(band.hz) + dx));
-            if band.has_gain() {
+            if band.has_gain() && axis.scale > 0.01 {
                 band.gain = panel.edit(g, base + 3, band.gain + gain_delta);
             }
         }

@@ -921,6 +921,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
 
         let forged = Preset {
             identity: Arc::new(()),
+            file_id: Default::default(),
             trash_position: None,
             name: "Untrusted fixture".into(),
             family: if kind == RackKind::Audio {
@@ -931,7 +932,10 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
             kind: builtin_kind,
             params: Vec::new(),
             aurora: None,
+            twin: None,
             grain: None,
+            sampler: None,
+            plugin: None,
             rack: Some(PortableRack(Arc::new(RackPreset {
                 state: rack.encode().unwrap(),
                 samples: Vec::new(),
@@ -1240,13 +1244,17 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
     incoming.chains[0].effects[2].bypassed = false;
     let reviewed = Preset {
         identity: Arc::new(()),
+        file_id: Default::default(),
         trash_position: None,
         name: "Reviewed rack".into(),
         family: Family::Audio,
         kind: 5,
         params: vec![],
         aurora: None,
+        twin: None,
         grain: None,
+        sampler: None,
+        plugin: None,
         rack: Some(PortableRack(Arc::new(RackPreset {
             state: incoming.encode().unwrap(),
             samples: vec![],
@@ -1301,7 +1309,16 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let mut rows = crate::browser::audition::rows::Rows::new(None);
-                    browser.show(ui, session, Some(selected), prefs, false, &mut rows);
+                    let stored = (&prefs.presets[..], &prefs.preset_trash[..]);
+                    let target = crate::browser::BrowserTarget {
+                        session,
+                        selected_track: Some(selected),
+                        plugins: &[],
+                        plugin_visibility: &Default::default(),
+                        master_selected: false,
+                        blocked: false,
+                    };
+                    browser.show(ui, &target, stored, false, &mut rows, |_| {});
                 });
             },
         )
@@ -1404,8 +1421,9 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
                 .is_some_and(|card| card.id == restored)
         })
         .unwrap();
-    assert!(target.location.approvable().is_none());
-    assert_eq!(target.location.saved_source(&reopened).unwrap(), SOURCE);
+    let saved = crate::custom_devices::Review::read(&reopened, target.location).unwrap();
+    assert_eq!(saved.source, SOURCE);
+    assert!(saved.validation.is_ok());
     let render = |state: &RackState| {
         use ndms_effects::{PrepareSpec, ProcessContext, Processor};
         let mut rack = ndms_racks::AudioRack::prepare(

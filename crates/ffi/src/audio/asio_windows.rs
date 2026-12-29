@@ -217,9 +217,6 @@ impl crate::state::Engine {
         mut settings: OutputSettings,
     ) -> Result<(), NotaResult> {
         use ndms_io::{ChannelPair, Output};
-        if self.recording.active() || self.runtime.asio().is_some_and(asio::Active::panel_open) {
-            return Err(NotaResult::AudioDevice);
-        }
         let exclusive = self.audio.exclusive && !self.audio.asio.selected;
         // An exclusive open cannot succeed while our previous session holds the endpoint.
         if self.runtime.owns_windows_endpoint() || (exclusive && self.runtime.has_output()) {

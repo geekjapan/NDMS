@@ -40,13 +40,13 @@ pub(super) fn transport(
     });
 }
 
-pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) -> bool {
+pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Vec<Action>) {
     let id = ime_id(ctx.viewport_id());
     let ime = ctx.data(|data| data.get_temp::<(bool, bool)>(id));
     let Some(prefs) =
         prefs.filter(|_| !ime.is_some_and(|(_, blocked)| blocked) && accepts_shortcuts(ctx))
     else {
-        return false;
+        return;
     };
     ctx.input_mut(|input| {
         for (id, action) in WINDOW_SHORTCUTS {
@@ -61,8 +61,11 @@ pub(super) fn edits(ctx: &Context, prefs: Option<&Preferences>, actions: &mut Ve
             actions.push(Action::ToggleMetronome);
         }
     });
+    // Nota's MixerWindow only forwards transport keys. The other owners use HandleFloatingKeyDown.
+    if ctx.viewport_id() != egui::ViewportId::from_hash_of(super::MIXER_WINDOW_ID) {
+        crate::edit_grid::shortcuts(ctx, prefs, actions);
+    }
     TypingInput::collect_detached(ctx);
-    true
 }
 
 fn accepts_shortcuts(ctx: &Context) -> bool {
@@ -83,8 +86,29 @@ fn ime_id(viewport: egui::ViewportId) -> Id {
     Id::new(("ndms.detached-ime", viewport))
 }
 
-pub(crate) fn palette_shortcut(ctx: &Context) -> bool {
-    !ime_for_frame(ctx) && crate::palette::shortcut(ctx)
+pub(crate) struct ModularKeys<'a> {
+    pub(crate) shortcuts: Option<&'a Preferences>,
+    pub(crate) editable: bool,
+    pub(crate) actions: Vec<Action>,
+}
+
+impl ModularKeys<'_> {
+    pub(crate) fn show(&mut self, ctx: &Context, content: impl FnOnce()) -> bool {
+        let ime = ime_for_frame(ctx);
+        let palette = !ime
+            && self.shortcuts.is_some_and(|prefs| {
+                crate::palette::shortcut(ctx, prefs.bindings(Shortcut::CommandPalette))
+            });
+        let prefs = self
+            .shortcuts
+            .filter(|_| !ime && !palette && accepts_shortcuts(ctx));
+        transport(ctx, prefs, false, &mut self.actions);
+        content();
+        if self.editable {
+            edits(ctx, prefs, &mut self.actions);
+        }
+        palette
+    }
 }
 
 pub(super) fn ime_for_frame(ctx: &Context) -> bool {

@@ -83,7 +83,18 @@ impl HostedInstrument for TraceRackInstrument {
         events: &[ndms_midi::MidiEvent],
         context: ndms_effects::ProcessContext<'_>,
     ) {
-        self.processor.process(output, context.start_frame, events);
+        self.process_with_routes(output, events, context, None);
+    }
+
+    fn process_with_routes(
+        &mut self,
+        output: &mut [[f32; 2]],
+        events: &[ndms_midi::MidiEvent],
+        context: ndms_effects::ProcessContext<'_>,
+        timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        self.processor
+            .process_instrument(output, context.start_frame, events, timeline);
     }
 
     fn latency_frames(&self) -> usize {
@@ -189,6 +200,7 @@ mod tests {
         let project = ProjectDocument::open(temp.path()).unwrap();
         let info = Arc::new(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id,
                 name: "Synthetic effect".into(),
                 vendor: None,
@@ -446,6 +458,7 @@ mod tests {
         };
         let info = Arc::new(PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 id,
                 name: "Synthetic effect".into(),
                 vendor: None,
@@ -616,6 +629,7 @@ mod tests {
             },
             info: Arc::new(PluginInfo {
                 descriptor: PluginDescriptor {
+                    sidechain: None,
                     instrument: true,
                     id,
                     name: "Synthetic instrument".into(),
@@ -740,6 +754,7 @@ mod tests {
                 },
                 info: Arc::new(PluginInfo {
                     descriptor: PluginDescriptor {
+                        sidechain: None,
                         instrument: true,
                         id,
                         name: "Synthetic instrument".into(),
@@ -904,6 +919,7 @@ mod tests {
         let clock = Arc::new(HostedClock::prepare(&doc, f64::from(RATE)).unwrap());
         let info = |instrument| PluginInfo {
             descriptor: PluginDescriptor {
+                sidechain: None,
                 instrument,
                 id,
                 name: "Synthetic worker".into(),

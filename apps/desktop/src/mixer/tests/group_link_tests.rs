@@ -303,3 +303,46 @@ fn f0377_auto_arm_follows_instrument_selection_and_respects_manual_arms() {
     dock.frame(vec![click(&arrangement, "Spare")]);
     assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Other"]);
 }
+
+#[test]
+fn f0377_arm_during_a_take_keeps_the_other_tracks_armed() {
+    let mut dock = Dock::new(project(), vec2(1700., 1050.));
+    let root = tempfile::tempdir().unwrap();
+    dock.app.recording = crate::record::RecordingState::with_recovery_root(Some(root.path()));
+    dock.app.show_mixer = false;
+    dock.app.dispatch(
+        crate::Action::Recording(crate::record::RecordingAction::Toggle),
+        &dock.ctx,
+    );
+    assert!(dock.app.recording.accepts_live_input());
+    dock.app.settings.current.arm_on_select = true;
+    let start = dock.frame(vec![]);
+    dock.frame(vec![click(&start, "Lead")]);
+    let selected = dock.frame(vec![]);
+    assert!(!checked(&selected, "Arrangement arm Lead"));
+    assert!(checked(&selected, "Arrangement arm Other"));
+    dock.frame(vec![click(&selected, "Arrangement arm Lead")]);
+    let armed = dock.frame(vec![]);
+    for name in ["Lead", "Double", "Other"] {
+        assert!(
+            checked(&armed, &format!("Arrangement arm {name}")),
+            "{name} was not armed"
+        );
+    }
+    assert!(dock.app.recording.accepts_live_input());
+    dock.app.dispatch(
+        crate::Action::Recording(crate::record::RecordingAction::Stop),
+        &dock.ctx,
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while dock.app.recording.capturing() {
+        dock.app.recording_tick(&dock.ctx);
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Other"]);
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(armed_tracks(&dock), ["Other"]);
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    assert_eq!(armed_tracks(&dock), ["Lead", "Double", "Other"]);
+}

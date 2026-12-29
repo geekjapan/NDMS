@@ -11,7 +11,8 @@ use eframe::egui::{self, Color32, Context, Id, Ui};
 use ndms_catalog::{
     Cancellation, Catalog, Error, Installed, Key, Kind, Package, Plan, Progress, Source, Store,
 };
-use ndms_mcp::{BundledSkill, bundled_skills};
+use ndms_mcp::{BundledSkill, SkillDocument, bundled_skills};
+use semver::Version;
 
 use crate::settings::Language;
 
@@ -657,21 +658,27 @@ impl Downloads {
                             if let Some(label) = preview_label
                                 && ui.button(language.text(label)).clicked()
                             {
-                                preview = Some((item.key.clone(), item.name.clone()));
+                                preview = Some(item.clone());
                             }
                         });
                     });
                 }
             });
-        if let Some((key, title)) = preview {
+        if let Some(item) = preview {
             let store = store.clone();
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                let preview = match key.kind {
-                    Kind::Skill => load_skill_preview(&store, &key.id, title)?,
-                    Kind::Theme => {
-                        Preview::theme(title, store.theme_text(&key.id)?.ok_or(Error::Unavailable)?)
+                let preview = match item.key.kind {
+                    Kind::Skill
+                        if item.catalog_source == Source::nota(Kind::Skill).description() =>
+                    {
+                        official_skill_preview(&store, &item.key.id, item.name)?
                     }
+                    Kind::Skill => load_skill_preview(&store, &item.key.id, item.name)?,
+                    Kind::Theme => Preview::theme(
+                        item.name,
+                        store.theme_text(&item.key.id)?.ok_or(Error::Unavailable)?,
+                    ),
                     _ => return Err(Error::Unavailable),
                 };
                 Ok(Outcome::Preview(preview))
@@ -1054,6 +1061,46 @@ fn matching_bundled_skills(query: &str) -> impl Iterator<Item = BundledSkill> {
                 .any(|field| field.to_lowercase().contains(term))
         })
     })
+}
+
+fn official_skills(store: &Store) -> Vec<SkillDocument> {
+    store
+        .official_skill_snapshot()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(item, text)| {
+            let installed = Version::parse(&item.version).ok()?;
+            if let Some(own) = bundled_skills().find(|skill| skill.id == item.key.id)
+                && installed
+                    .cmp_precedence(&Version::parse(own.version).ok()?)
+                    .is_lt()
+            {
+                return None;
+            }
+            Some(SkillDocument {
+                id: item.key.id,
+                version: item.version,
+                license: item.license,
+                text,
+            })
+        })
+        .collect()
+}
+
+fn official_skill_preview(store: &Store, id: &str, title: String) -> Result<Preview, Error> {
+    if let Some(document) = official_skills(store)
+        .into_iter()
+        .find(|doc| doc.id == id && doc.compatible())
+    {
+        return Ok(Preview::InstalledSkill {
+            title,
+            data: document.text,
+        });
+    }
+    bundled_skills()
+        .find(|skill| skill.id == id)
+        .map(Preview::BundledSkill)
+        .ok_or(Error::Unavailable)
 }
 
 fn load_skill_preview(store: &Store, id: &str, title: String) -> Result<Preview, Error> {
@@ -1462,7 +1509,7 @@ mod tests {
             vec![[1. / 32768.; 2]; 48]
         );
         app.downloads_visible = false;
-        wait(&mut app, "0 files");
+        wait(&mut app, "2 items");
         assert!(app.browser.in_approved_folder(&samples));
         assert!(app.browser.locate_clip_file(audio).is_err());
     }

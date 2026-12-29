@@ -40,7 +40,7 @@ pub(super) fn slip(id: ClipId, authored: &Value, delta: f64) -> Option<Command> 
 }
 
 pub(super) fn resize<'a>(
-    item: ClipTarget<'_>,
+    item: ClipTarget<'a>,
     authored: &Value,
     placement: Placement,
     target: f64,

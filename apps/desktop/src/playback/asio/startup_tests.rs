@@ -4,17 +4,17 @@ use super::*;
 use crate::{Desktop, settings::Preferences, startup};
 
 /// Scripted drivers and default output. No test reaches a registry, driver or sound card.
-pub(super) mod host {
+pub(in crate::playback) mod host {
     use super::*;
     use std::cell::RefCell;
 
     #[derive(Default)]
-    pub(super) struct Script {
-        pub(super) installed: Vec<AsioDriver>,
+    pub(in crate::playback) struct Script {
+        pub(in crate::playback) installed: Vec<AsioDriver>,
         pub(super) start_failure: Option<&'static str>,
         pub(super) default_missing: bool,
-        /// Driver ID, input pair, Main pair, and Cue pair of every attempt.
-        pub(super) opened: Vec<(String, u16, ChannelPair, Option<ChannelPair>)>,
+        /// Driver ID, input pair and requested settings of every attempt.
+        pub(in crate::playback) opened: Vec<(String, u16, OutputSettings)>,
         pub(super) defaults_opened: usize,
     }
 
@@ -22,7 +22,7 @@ pub(super) mod host {
         static SCRIPT: RefCell<Script> = RefCell::default();
     }
 
-    pub(super) fn script<T>(edit: impl FnOnce(&mut Script) -> T) -> T {
+    pub(in crate::playback) fn script<T>(edit: impl FnOnce(&mut Script) -> T) -> T {
         SCRIPT.with_borrow_mut(edit)
     }
 
@@ -38,7 +38,7 @@ pub(super) mod host {
         script(|script| {
             script
                 .opened
-                .push((driver.into(), input_pair, settings.pair, settings.cue_pair));
+                .push((driver.into(), input_pair, settings.clone()));
             match script.start_failure {
                 Some(detail) => Err(start_error(detail)),
                 None => Ok(Output::negotiate_silent()),
@@ -97,6 +97,7 @@ fn synthetic() -> AsioDriver {
 fn selection() -> Selection {
     Selection {
         driver: synthetic(),
+        sample_rate: None,
         input_pair: 2,
         output_pair: 4,
     }
@@ -248,10 +249,13 @@ fn f0035_launch_reopens_the_saved_driver_with_its_pairs() {
 
     let app = launches.start();
     script(|script| {
-        assert_eq!(
-            script.opened,
-            [(ID.into(), 2, ChannelPair { left: 8, right: 9 }, Some(cue))]
-        );
+        let settings = OutputSettings {
+            device_id: Some(DEVICE.into()),
+            pair: ChannelPair { left: 8, right: 9 },
+            cue_pair: Some(cue),
+            ..Default::default()
+        };
+        assert_eq!(script.opened, [(ID.into(), 2, settings)]);
         assert_eq!(script.defaults_opened, 0);
     });
     assert_eq!(route(&app), Some(DEVICE));
@@ -280,6 +284,7 @@ fn f0035_profile_without_a_driver_opens_nothing_at_launch() {
     let app = launches.start();
     assert!(app.playback.output.is_none());
 
+    // A saved request without an ID would open whichever driver is listed first.
     let empty = r#"(asio:Some((id:"",name:"",input_pair:0,output_pair:0)))"#;
     launches
         .storage
@@ -515,7 +520,7 @@ fn f0035_failure_during_a_take_waits_for_the_next_play() {
 
 #[test]
 fn f0035_saved_choice_follows_explicit_connections_only() {
-    let saved = |storage: &Profile| Preference::load(Some(storage)).asio;
+    let saved = |storage: &Profile| device_settings::Preference::load(Some(storage)).asio;
     let mut launches = Launches::with_saved_driver();
     assert_eq!(saved(&launches.storage), Some(Driver::from(&selection())));
 
@@ -525,12 +530,12 @@ fn f0035_saved_choice_follows_explicit_connections_only() {
     assert_eq!(saved(&launches.storage), Some(Driver::from(&selection())));
 
     let mut playback = Playback::default();
-    playback.load_output_pairs(Some(&launches.storage));
-    playback.preferred.asio = None;
-    playback.save_output_pairs(&mut launches.storage);
+    playback.load_audio_settings(Some(&launches.storage), &mut Default::default());
+    playback.preferred = device_settings::Preference::native(&OutputRoute::default());
+    playback.save_audio_settings(&mut launches.storage);
     assert_eq!(saved(&launches.storage), None);
 
-    // Other builds save more fields under this key, and no registration name.
+    // Earlier builds saved no registration name.
     let wide = r#"(device_id:None,sample_rate:Some(48000),buffer_frames:None,exclusive:false,asio:Some((id:"x",input_pair:65535,output_pair:65535)))"#;
     launches
         .storage
@@ -538,7 +543,7 @@ fn f0035_saved_choice_follows_explicit_connections_only() {
         .insert("audio_output_device".into(), wide.into());
     let wide = saved(&launches.storage).unwrap();
     assert_eq!((wide.input_pair, wide.output_pair), (1023, 1023));
-    assert_eq!(wide.settings().pair.right, 1024);
+    assert_eq!(wide.main().right, 1024);
 }
 
 #[test]

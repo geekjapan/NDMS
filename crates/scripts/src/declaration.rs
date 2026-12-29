@@ -28,6 +28,8 @@ pub struct ToolDeclaration {
     pub params: BTreeMap<String, ToolParameter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) first_numeric: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parameter_order: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -57,6 +59,18 @@ pub enum ParameterKind {
 }
 
 impl ToolDeclaration {
+    pub fn ordered_params(&self) -> impl Iterator<Item = (&String, &ToolParameter)> {
+        let mut params: Vec<_> = self.params.iter().collect();
+        params.sort_by_key(|(name, _)| {
+            self.parameter_order
+                .iter()
+                .chain(&self.first_numeric)
+                .position(|key| key == *name)
+                .unwrap_or(usize::MAX)
+        });
+        params.into_iter()
+    }
+
     pub fn first_numeric_parameter(&self) -> Option<(&str, &ToolParameter)> {
         let name = self.first_numeric.as_deref()?;
         let parameter = self.params.get(name)?;
@@ -101,6 +115,12 @@ impl ToolDeclaration {
             || self.name.chars().count() > 48
             || self.description.chars().count() > 400
             || self.params.len() > 16
+            || (!self.parameter_order.is_empty()
+                && (self.parameter_order.len() != self.params.len()
+                    || self
+                        .params
+                        .keys()
+                        .any(|key| !self.parameter_order.contains(key))))
         {
             return Err("invalid tool name, description or parameter count");
         }
@@ -210,5 +230,32 @@ impl ToolParameter {
                     .is_some_and(|options| options.iter().any(|option| option == value))
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_declarations_keep_the_first_numeric_binding_and_all_form_fields() {
+        let declaration: ToolDeclaration = serde_json::from_value(json!({
+            "name":"Legacy", "first_numeric":"z",
+            "params":{"z":{"type":"int"},"a":{"type":"number"}}
+        }))
+        .unwrap();
+        declaration.validate(true).unwrap();
+        assert_eq!(declaration.first_numeric_parameter().unwrap().0, "z");
+        let keys: Vec<_> = declaration
+            .ordered_params()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(keys, ["z", "a"]);
+        assert!(
+            serde_json::to_value(declaration)
+                .unwrap()
+                .get("parameter_order")
+                .is_none()
+        );
     }
 }

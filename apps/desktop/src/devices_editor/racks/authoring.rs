@@ -3,6 +3,7 @@
 use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Ui};
+use ndms_engine::RackAddress;
 use ndms_racks::{Chain, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 
@@ -13,8 +14,10 @@ use crate::{mixer, theme};
 use super::super::{Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
+mod custom;
 pub(super) mod drum;
 mod macros;
+mod rows;
 mod zones;
 use macros::Macros;
 
@@ -82,7 +85,7 @@ impl ConfirmRackEdit {
 pub(super) struct RackEditor<'a> {
     rack: DeviceId,
     session: &'a ProjectSession,
-    host: i32,
+    address: RackAddress,
     outer_chain: Option<usize>,
     pub(super) mapping: Option<usize>,
     drum_audition: bool,
@@ -101,6 +104,7 @@ pub(super) struct RackEditor<'a> {
     track: TrackId,
     commands: &'a mut Vec<Command>,
     confirmation: &'a mut Option<ConfirmRackEdit>,
+    custom_action: &'a mut Option<crate::custom_devices::Action>,
 }
 
 impl<'a> RackEditor<'a> {
@@ -120,6 +124,11 @@ impl<'a> RackEditor<'a> {
             )
         ))]
         if let Some(hosted) = self.hosted.as_deref_mut() {
+            let key_slot = slot.filter(|_| {
+                hosted
+                    .sidechain_name(self.stamp.generation, plugin)
+                    .is_some()
+            });
             hosted.show_rack_effect(
                 ui,
                 self.session,
@@ -127,7 +136,10 @@ impl<'a> RackEditor<'a> {
                     stamp: self.stamp,
                     track: self.track,
                     rack: self.rack,
-                    rack_slot: usize::try_from(self.host).ok(),
+                    rack_slot: match self.address {
+                        RackAddress::Audio(slot) => Some(slot),
+                        _ => None,
+                    },
                     address: ndms_session::RackHostedAddress {
                         drum: self.outer_chain,
                         chain,
@@ -138,6 +150,9 @@ impl<'a> RackEditor<'a> {
                 },
                 bypassed,
             );
+            if let Some(slot) = key_slot {
+                self.sidechain(ui, chain, slot, -1);
+            }
         }
         #[cfg(not(any(
             target_os = "macos",
@@ -190,15 +205,16 @@ impl<'a> RackEditor<'a> {
         track: TrackId,
         commands: &'a mut Vec<Command>,
         confirmation: &'a mut Option<ConfirmRackEdit>,
+        custom_action: &'a mut Option<crate::custom_devices::Action>,
         surface: &super::RackSurface<'a>,
     ) -> Self {
         Self {
             rack: card.id,
             session,
-            host: match card.stage {
-                DeviceKind::Instrument => -1,
-                DeviceKind::Audio => card.slot as i32,
-                DeviceKind::Midi => -1000 - card.slot as i32,
+            address: match card.stage {
+                DeviceKind::Instrument => RackAddress::Instrument,
+                DeviceKind::Audio => RackAddress::Audio(card.slot),
+                DeviceKind::Midi => RackAddress::Midi(card.slot),
             },
             outer_chain: None,
             mapping: None,
@@ -218,6 +234,7 @@ impl<'a> RackEditor<'a> {
             track,
             commands,
             confirmation,
+            custom_action,
         }
     }
 
@@ -225,7 +242,7 @@ impl<'a> RackEditor<'a> {
         RackEditor {
             rack: self.rack,
             session: self.session,
-            host: ndms_racks::grouping::DRUM_BASE - outer_chain as i32,
+            address: RackAddress::Drum(outer_chain),
             outer_chain: Some(outer_chain),
             mapping: None,
             drum_audition: false,
@@ -244,6 +261,23 @@ impl<'a> RackEditor<'a> {
             track: self.track,
             commands: self.commands,
             confirmation: self.confirmation,
+            custom_action: self.custom_action,
+        }
+    }
+
+    pub(super) fn readback(&self, ui: &Ui) -> Option<&'a ndms_racks::RackReadback> {
+        let data = self.meters?.rack(self.session, self.track, self.address)?;
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+        Some(data)
+    }
+
+    fn host_index(&self) -> i32 {
+        match self.address {
+            RackAddress::Instrument => -1,
+            RackAddress::Audio(slot) => slot as i32,
+            RackAddress::Midi(slot) => ndms_racks::grouping::MIDI_BASE - slot as i32,
+            RackAddress::Drum(outer) => ndms_racks::grouping::DRUM_BASE - outer as i32,
         }
     }
 
@@ -252,8 +286,9 @@ impl<'a> RackEditor<'a> {
             return;
         };
         let bus = &self.session.document().manifest()["tracks"][index];
+        let host = self.host_index();
         let row = array(&bus["nestedSidechains"]).iter().find(|row| {
-            row["host"].as_i64().unwrap_or(0) == i64::from(self.host)
+            row["host"].as_i64().unwrap_or(0) == i64::from(host)
                 && row["chain"].as_u64().unwrap_or(0) == chain as u64
                 && row["slot"].as_u64().unwrap_or(0) == slot as u64
         });
@@ -384,6 +419,7 @@ pub(super) struct RackControls {
     swing: f32,
     humanize: f32,
     macros: Macros,
+    status: Option<String>,
 }
 
 impl RackControls {
@@ -403,6 +439,7 @@ impl RackControls {
             swing: state.swing,
             humanize: state.humanize,
             macros: Macros::from_state(state, chains),
+            status: rows::effect_status(state),
         }
     }
 
@@ -557,6 +594,7 @@ fn chain_limit(kind: RackKind) -> usize {
 }
 
 pub(super) struct ChainControls {
+    summary: String,
     name: String,
     gain: f32,
     pan: f32,
@@ -578,8 +616,9 @@ pub(super) struct ChainControls {
 }
 
 impl ChainControls {
-    pub(super) fn from_state(chain: &Chain) -> Self {
+    pub(super) fn from_state(rack: &RackState, chain: &Chain) -> Self {
         Self {
+            summary: rows::summary(rack, chain),
             name: chain.name.clone(),
             gain: chain.gain,
             pan: chain.pan,
@@ -612,10 +651,10 @@ impl ChainControls {
     ) {
         self.insertion(ui, kind, display, chain, edit);
         ui.collapsing("Chain settings", |ui| {
+            self.mix(ui, kind, chain, edit);
             if let Some(name) = edit_name(ui, "Chain name", &self.name, edit.stamp) {
                 edit.apply(RackEdit::SetChainName { chain, name });
             }
-            self.mix(ui, kind, chain, edit);
             self.zones(ui, kind, chain, edit);
         });
         self.actions(ui, kind, display, chain, chains, edit);
@@ -913,7 +952,7 @@ fn add_effect(
         kind,
         count < CHILD_LIMIT,
         |code| match kind {
-            DeviceKind::Audio => !matches!(code, 5 | 28),
+            DeviceKind::Audio => code != 5,
             DeviceKind::Midi => !matches!(code, 6 | 7),
             DeviceKind::Instrument => false,
         },

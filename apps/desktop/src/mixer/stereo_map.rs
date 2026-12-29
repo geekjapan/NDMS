@@ -8,9 +8,12 @@ use eframe::egui::{
 };
 use ndms_engine::{NodeId, StereoMeasure, StereoReadback};
 use ndms_remote::Fader;
-use ndms_session::{Command, ProjectSession, Stamp, TrackId};
+use ndms_session::{AutomationLaneKey, Command, ProjectSession, Stamp, TrackId};
 
-use super::{MixerInput, MixerSelection, Song, Track, numeric, track_faders::Values};
+use super::{
+    MixerInput, MixerSelection, Song, Track, numeric,
+    track_faders::{self, Values},
+};
 use crate::{theme::*, workspace_ui::project_focus};
 
 const MAX_GAIN: f64 = 1.5;
@@ -47,16 +50,20 @@ impl Position {
     }
 
     fn commit(self, to: Self, track: TrackId, input: &mut MixerInput) {
-        if self.pan != to.pan {
+        to.write([self.pan != to.pan, self.volume != to.volume], track, input);
+    }
+
+    fn write(self, [pan, volume]: [bool; 2], track: TrackId, input: &mut MixerInput) {
+        if pan {
             input.commands.push(Command::SetPan {
                 track,
-                value: to.pan,
+                value: self.pan,
             });
         }
-        if self.volume != to.volume {
+        if volume {
             input.commands.push(Command::SetVolume {
                 track,
-                value: to.volume,
+                value: self.volume,
             });
         }
     }
@@ -69,6 +76,18 @@ struct Gesture {
     origin: Pos2,
     from: Position,
     current: Position,
+    /// Pan and volume lanes that a hand on the dot takes over, moved or not.
+    automated: [bool; 2],
+}
+
+impl Gesture {
+    fn held(self) -> [bool; 2] {
+        let [pan, volume] = self.automated;
+        [
+            pan || self.from.pan != self.current.pan,
+            volume || self.from.volume != self.current.volume,
+        ]
+    }
 }
 
 struct Item<'a> {
@@ -147,11 +166,10 @@ pub(crate) fn mix_previews(ctx: &Context, stamp: Stamp) -> impl Iterator<Item = 
         .filter(move |drag| drag.stamp == stamp)
         .into_iter()
         .flat_map(|drag| {
+            let [pan, volume] = drag.held();
             [
-                (drag.from.pan != drag.current.pan)
-                    .then_some((Fader::Pan(drag.track), drag.current.pan)),
-                (drag.from.volume != drag.current.volume)
-                    .then_some((Fader::Volume(drag.track), drag.current.volume)),
+                pan.then_some((Fader::Pan(drag.track), drag.current.pan)),
+                volume.then_some((Fader::Volume(drag.track), drag.current.volume)),
             ]
             .into_iter()
             .flatten()
@@ -350,6 +368,10 @@ pub(super) fn show(
                     origin,
                     from: item.position,
                     current: item.position,
+                    automated: [1, 0].map(|target| {
+                        let key = AutomationLaneKey(target, -1, -1);
+                        track_faders::automated(session, Some(track), key)
+                    }),
                 });
             }
             if (response.dragged_by(PointerButton::Primary)
@@ -369,7 +391,7 @@ pub(super) fn show(
                 }
                 position = drag.current;
                 if response.drag_stopped_by(PointerButton::Primary) {
-                    drag.from.commit(drag.current, track, input);
+                    drag.current.write(drag.held(), track, input);
                     gesture = None;
                 }
             }

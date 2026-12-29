@@ -176,3 +176,145 @@ fn relearning_onto_an_occupied_source_preserves_its_first_feedback_target() {
     song.redo(song.stamp()).unwrap();
     assert_eq!(order(&song), [gain, pan]);
 }
+
+#[test]
+fn f0772_restore_skips_invalid_phone_controls_without_promoting_missing_scopes() {
+    let mut doc = project().document().clone();
+    let row = |number, scope| {
+        json!({
+            "Kind":3, "TrackIndex":1, "Channel":0, "SourceKind":3,
+            "Number":number, "ScopeTrackIndex":scope, "DisplayName":"Gain"
+        })
+    };
+    doc.edit_midi_map().unwrap().extend([
+        row(1, -1),
+        row(20, 0),
+        row(21, -1),
+        row(30, 1),
+        row(9, -1),
+        row(21, 4),
+        row(31, -2),
+        row(8, 0),
+    ]);
+    let song = ProjectSession::new(doc);
+    assert_eq!(
+        song.song_midi_mappings()
+            .filter(|m| m.name == "Gain")
+            .count(),
+        4
+    );
+    assert_eq!(song.launch_mappings().count(), 0);
+}
+
+// Nota phone sources share the song MIDI map. Only XY and tilt use a source track.
+#[test]
+fn f0772_scoped_axes_follow_the_phone_track_after_reorder_save_and_undo() {
+    let mut song = project();
+    let first = song.track_id(0).unwrap();
+    let second = song.track_id(1).unwrap();
+    let original = song.document().midi_map_rows().to_vec();
+    let phone = |number, scope, target| Command::SetSongMidiMapping {
+        target: SongMidiTarget::Mixer(target),
+        mapping: Some(LaunchMapping {
+            source: LaunchSource::Phone { number, scope },
+            min: 0.25,
+            max: 0.75,
+            invert: true,
+        }),
+        name: "Level".into(),
+    };
+    song.apply_manual(
+        song.stamp(),
+        &[
+            phone(20, Some(first), ControllerTarget::Gain(second)),
+            phone(31, Some(first), ControllerTarget::Pan(second)),
+            phone(8, None, ControllerTarget::Master),
+            Command::MoveTrack {
+                track: first,
+                index: 1,
+            },
+        ],
+    )
+    .unwrap();
+    let saved = song.document().midi_map_rows().to_vec();
+    for (row, n) in saved[4..].iter().zip([20, 31, 8]) {
+        assert_eq!(row["SourceKind"], 3);
+        assert_eq!(row["Number"], n);
+        assert_eq!(row["ScopeTrackIndex"], if n == 8 { -1 } else { 1 });
+        assert_eq!(row["Channel"], 0);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("axes.nota");
+    save_as(song.document(), &path).unwrap();
+    let mut opened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let scope = opened.track_id(1).unwrap();
+    let rows = opened.song_midi_mappings().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows[1].mapping.source,
+        LaunchSource::Phone {
+            number: 20,
+            scope: Some(scope)
+        }
+    );
+    assert_eq!(
+        rows[1].target,
+        SongMidiTarget::Mixer(ControllerTarget::Gain(opened.track_id(0).unwrap()))
+    );
+    assert_eq!(rows[2].mapping.min, 0.25);
+    assert_eq!(rows[2].mapping.max, 0.75);
+    assert!(rows[2].mapping.invert);
+    assert_eq!(
+        rows[3].mapping.source,
+        LaunchSource::Phone {
+            number: 8,
+            scope: None
+        }
+    );
+    opened
+        .apply_manual(opened.stamp(), &[Command::DeleteTrack { track: scope }])
+        .unwrap();
+    let remaining = opened.song_midi_mappings().collect::<Vec<_>>();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].target,
+        SongMidiTarget::Mixer(ControllerTarget::Master)
+    );
+    opened.undo(opened.stamp()).unwrap();
+    assert_eq!(opened.document().midi_map_rows(), saved);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().midi_map_rows(), original);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().midi_map_rows(), saved);
+}
+
+#[test]
+fn f0772_only_valid_phone_rows_can_replace_a_binding_and_midi_can_reclaim_it() {
+    let mut song = project();
+    let first = song.track_id(0).unwrap();
+    let pan = SongMidiTarget::Mixer(ControllerTarget::Pan(first));
+    let original = song.document().midi_map_rows().to_vec();
+    let phone = |number, scope| Command::SetSongMidiMapping {
+        target: pan,
+        name: "Balance".into(),
+        mapping: Some(LaunchMapping::new(LaunchSource::Phone { number, scope })),
+    };
+    for edit in [
+        phone(1, Some(first)),
+        phone(22, None),
+        phone(31, Some(ndms_session::TrackId::MASTER)),
+    ] {
+        assert!(song.apply_manual(song.stamp(), &[edit]).is_err());
+        assert_eq!(song.document().midi_map_rows(), original);
+    }
+    song.apply_manual(song.stamp(), &[phone(20, Some(first))])
+        .unwrap();
+    assert_eq!(song.document().midi_map_rows()[0]["ScopeTrackIndex"], 0);
+    song.apply_manual(song.stamp(), &[mapping(pan, 17)])
+        .unwrap();
+    let rows = song.document().midi_map_rows();
+    assert_eq!(rows[0]["SourceKind"], 0);
+    assert!(rows[0].get("ScopeTrackIndex").is_none());
+    assert_eq!(rows[0]["Future"], original[0]["Future"]);
+    assert_eq!(&rows[1..], &original[1..]);
+}

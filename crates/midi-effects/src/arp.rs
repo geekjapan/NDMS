@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 
 use crate::{Block, Note, Output, Settings};
 
+const DIVISIONS: [f64; 8] = [4.0, 2.0, 1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125];
 const MAX_HELD: usize = 32;
 const MAX_SEQUENCE: usize = 256;
 const MAX_REPEATS: usize = MAX_SEQUENCE * 8;
@@ -24,13 +25,52 @@ struct Release {
     beat: f64,
 }
 
+/// A MIDI pass can finish several steps before the matching audio pass begins.
+/// Save the previous value at each step to reconstruct the last block in order.
+pub struct StepCc {
+    value: f32,
+    changes: VecDeque<(u64, f32)>,
+}
+
+impl StepCc {
+    pub const HISTORY_FRAMES: usize = 256;
+
+    fn set(&mut self, frame: u64, value: f32) {
+        if value == self.value {
+            return;
+        }
+        if self.changes.back().is_none_or(|&(last, _)| last != frame) {
+            if self.changes.len() == Self::HISTORY_FRAMES {
+                self.changes.pop_front();
+            }
+            self.changes.push_back((frame, self.value));
+        }
+        self.value = value;
+    }
+
+    pub fn latest(&self) -> f32 {
+        self.value
+    }
+
+    /// Return the value at this frame and stop the audio span at the next step.
+    pub fn at(&self, frame: u64, span: &mut usize) -> f32 {
+        let next = self.changes.partition_point(|&(at, _)| at <= frame);
+        if let Some(&(at, previous)) = self.changes.get(next) {
+            *span = (*span).min((at - frame) as usize);
+            previous
+        } else {
+            self.value
+        }
+    }
+}
+
 pub(crate) struct Arp {
     held: Vec<Note>,
     physical: u8,
     repeats: VecDeque<Pulse>,
     releases: Vec<Release>,
     phase: f64,
-    cc_value: f32,
+    pub(crate) cc: StepCc,
     step: i32,
     pattern: i32,
     chord: [u8; MAX_HELD],
@@ -45,7 +85,10 @@ impl Default for Arp {
             repeats: VecDeque::with_capacity(MAX_REPEATS),
             releases: Vec::with_capacity(MAX_RELEASES),
             phase: 0.0,
-            cc_value: 0.0,
+            cc: StepCc {
+                value: 0.,
+                changes: VecDeque::with_capacity(StepCc::HISTORY_FRAMES),
+            },
             step: -1,
             pattern: -1,
             chord: [0; MAX_HELD],
@@ -55,10 +98,6 @@ impl Default for Arp {
 }
 
 impl Arp {
-    pub(crate) fn cc_value(&self) -> f32 {
-        self.cc_value
-    }
-
     pub(crate) fn restart(&mut self, beat: f64) {
         self.phase = beat;
         self.repeats.clear();
@@ -79,6 +118,7 @@ impl Arp {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.cc.changes.clear();
         self.held.clear();
         self.physical = 0;
         self.repeats.clear();
@@ -89,6 +129,7 @@ impl Arp {
     }
 
     pub(crate) fn time_jump(&mut self, delta: f64) {
+        self.cc.changes.clear();
         self.phase += delta;
         for pulse in &mut self.repeats {
             pulse.on_beat += delta;
@@ -167,33 +208,59 @@ impl Arp {
         }
         let slice = Block {
             beat: block.beat_at(start),
+            frame: block.frame.saturating_add(u64::from(start)),
             frames: end - start,
             ..block
         };
         let until = block.beat_at(end);
-        let step = step_length(p, slice.sample_rate, slice.spb);
-        let phase = if retrigger == 2 { 0.0 } else { self.phase };
+        // Free steps are equally spaced in seconds, sync steps in beats.
+        let free = p[1] <= 0.5;
+        let time = |beat| {
+            if free {
+                block.tempo.seconds_at(beat)
+            } else {
+                beat
+            }
+        };
+        let song = |at| {
+            if free {
+                block.tempo.beat_at_seconds(at)
+            } else {
+                at
+            }
+        };
+        let step = if free {
+            1. / f64::from(p[2].max(0.1))
+        } else {
+            DIVISIONS[p[0].round().clamp(0., 7.) as usize]
+        };
+        let phase = if retrigger == 2 {
+            0.0
+        } else {
+            time(self.phase)
+        };
         if step > 1e-6 && !self.held.is_empty() {
-            let k_lo = (((slice.beat - phase) / step).floor() as i64 - 1).max(0);
-            let k_hi = ((until - phase) / step).ceil() as i64 + 1;
+            let k_lo = (((time(slice.beat) - phase) / step).floor() as i64 - 1).max(0);
+            let k_hi = ((time(until) - phase) / step).ceil() as i64 + 1;
             let swing = f64::from(p[7].clamp(0.0, 1.0));
             for k in k_lo..=k_hi {
-                let mut beat = phase + k as f64 * step;
+                let mut position = phase + k as f64 * step;
                 if k % 2 == 1 {
-                    beat += swing * step * 0.5;
+                    position += swing * step * 0.5;
                 }
-                let at = sample(beat, slice.spb);
-                if at < sample(slice.beat, slice.spb) || at >= sample(until, slice.spb) {
+                let beat = song(position);
+                let at = slice.sample(beat);
+                if at < slice.sample(slice.beat) || at >= slice.sample(until) {
                     continue;
                 }
                 let pattern = if retrigger == 2 {
-                    let bar = (k as f64 * step / 4.0 + 1e-9).floor() * 4.0;
-                    (k - (bar / step - 1e-9).ceil() as i64).max(0)
+                    let bar = (song(k as f64 * step) / 4.0 + 1e-9).floor() * 4.0;
+                    (k - (time(bar) / step - 1e-9).ceil() as i64).max(0)
                 } else {
                     k
                 };
                 self.fire_pending(slice, start, beat, true, out);
-                self.emit_step(p, slice, start, k, pattern, beat, step, out);
+                self.emit_step(p, slice, start, k, pattern, position, step, song, out);
             }
         } else if self.held.is_empty() && self.repeats.is_empty() && self.releases.is_empty() {
             self.step = -1;
@@ -209,19 +276,19 @@ impl Arp {
         inclusive_off: bool,
         out: &mut Output<'_>,
     ) {
-        let start = sample(block.beat, block.spb);
-        let end = sample(until, block.spb);
+        let start = block.sample(block.beat);
+        let end = block.sample(until);
         loop {
             let on = self
                 .repeats
                 .front()
-                .map(|pulse| sample(pulse.on_beat, block.spb))
+                .map(|pulse| block.sample(pulse.on_beat))
                 .filter(|&at| at < end);
             let off = self
                 .releases
                 .iter()
                 .enumerate()
-                .map(|(i, release)| (sample(release.beat, block.spb), i))
+                .map(|(i, release)| (block.sample(release.beat), i))
                 .filter(|&(at, _)| at < end || (inclusive_off && at == end))
                 .min();
             if let Some((at, index)) = off.filter(|&(at, _)| on.is_none_or(|on| at <= on)) {
@@ -276,15 +343,17 @@ impl Arp {
         origin: u32,
         absolute: i64,
         pattern: i64,
-        beat: f64,
+        position: f64,
         step: f64,
+        song: impl Fn(f64) -> f64,
         out: &mut Output<'_>,
     ) {
         let lane = loop_slot(pattern, p);
         self.step = lane as i32;
         self.pattern = pattern.min(1 << 30) as i32;
         let value = |number: usize| p[13 + number * 16 + lane];
-        self.cc_value = value(6) / 127.0;
+        self.cc
+            .set(block.sample(song(position)).max(0) as u64, value(6) / 127.0);
         if value(5) < 0.5 || rnd(absolute, 11) >= f64::from(value(2).clamp(0.0, 1.0)) {
             return;
         }
@@ -328,10 +397,17 @@ impl Arp {
             index..index + 1
         };
         let sub = step / f64::from(ratchet);
-        let start = sample(block.beat, block.spb);
+        let start = block.sample(block.beat);
         for r in 0..ratchet {
-            let on_beat = beat + f64::from(r) * sub;
-            let off_beat = on_beat + len * sub * f64::from(p[3].clamp(0.0, 2.0));
+            let on = position + f64::from(r) * sub;
+            let on_beat = song(on);
+            let mut off_beat = song(on + len * sub * f64::from(p[3].clamp(0.0, 2.0)));
+            // At ties the host delivers releases first. Keep a zero gate paired.
+            if block.sample(off_beat) == block.sample(on_beat) {
+                off_beat = block
+                    .tempo
+                    .beat_at_sample(block.sample(on_beat) as f64 + 1., block.sample_rate);
+            }
             for i in selected.clone() {
                 let i = sequence_index(i, range, order);
                 let octave = i / held_len;
@@ -355,7 +431,7 @@ impl Arp {
                         off_beat,
                     };
                     if r == 0 {
-                        let at = sample(on_beat, block.spb);
+                        let at = block.sample(on_beat);
                         out.push(Note {
                             offset: offset(at, start, block.frames) + origin,
                             ..note
@@ -393,33 +469,38 @@ fn sequence_index(i: usize, range: usize, order: i32) -> usize {
     }
 }
 
-fn step_length(p: &[f32], sample_rate: f64, spb: f64) -> f64 {
-    const DIVISIONS: [f64; 8] = [4.0, 2.0, 1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125];
-    if p[1] > 0.5 {
-        DIVISIONS[(p[0].round() as i32).clamp(0, 7) as usize]
-    } else {
-        (sample_rate / f64::from(p[2].max(0.1))) / spb.max(1.0)
+pub(crate) fn tail_beats(
+    range: impl Fn(usize) -> [f32; 2],
+    sample_rate: f64,
+    spb: f64,
+) -> Option<(f64, f64)> {
+    let [sync_min, sync_max] = range(1);
+    let mut step: f64 = 0.0;
+    if sync_max > 0.5 {
+        step = DIVISIONS[range(0)[0].round().clamp(0., 7.) as usize];
     }
-}
-
-pub(crate) fn tail_beats(p: &[f32], sample_rate: f64, spb: f64) -> Option<(f64, f64)> {
-    let step = step_length(p, sample_rate, spb);
-    let gate = f64::from(p[3].clamp(0.0, 2.0));
+    if sync_min <= 0.5 {
+        step = step.max(sample_rate / f64::from(range(2)[0].max(0.1)) / spb.max(1.0));
+    }
+    let gate = f64::from(range(3)[1].clamp(0.0, 2.0));
     let mut tail: f64 = 0.0;
     let mut length: f64 = 0.0;
-    let loop_len = (p[11].round() as usize).clamp(1, 16);
+    let loop_len = (range(11)[1].round() as usize).clamp(1, 16);
     for i in 0..loop_len {
-        if p[13 + 5 * 16 + i] < 0.5 || p[13 + 2 * 16 + i] <= 0.0 {
+        if range(93 + i)[1] < 0.5 || range(45 + i)[1] <= 0.0 {
             continue;
         }
-        if p[8] > 0.5 {
+        if range(8)[1] > 0.5 {
             return None;
         }
-        let ratchets = f64::from(p[13 + 3 * 16 + i].round().clamp(1.0, 8.0));
-        let substep = step / ratchets;
-        let duration = f64::from(p[13 + 16 + i].clamp(0.0, 2.0)).max(0.05) * gate * substep;
-        tail = tail.max(step - substep + duration);
-        length = length.max(duration);
+        let len = f64::from(range(29 + i)[1].clamp(0.05, 2.0));
+        // Longer gates favour fewer repeats. Short gates can end later with more repeats.
+        for ratchets in range(61 + i) {
+            let substep = step / f64::from(ratchets.round().clamp(1.0, 8.0));
+            let duration = (len * gate * substep).max(1. / spb);
+            tail = tail.max(step - substep + duration);
+            length = length.max(duration);
+        }
     }
     Some((tail, length))
 }
@@ -440,10 +521,6 @@ fn loop_slot(pattern: i64, p: &[f32]) -> usize {
         3 => (rnd(pattern, 3) * len as f64) as usize,
         _ => (pattern % len) as usize,
     }
-}
-
-fn sample(beat: f64, spb: f64) -> i64 {
-    (beat * spb + 0.5).floor() as i64
 }
 
 fn offset(at: i64, start: i64, frames: u32) -> u32 {

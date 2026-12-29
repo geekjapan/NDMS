@@ -110,6 +110,12 @@ pub enum PreparedSampleTarget {
     Chamber {
         device: DeviceId,
     },
+    RackChamber {
+        rack: DeviceId,
+        outer_chain: Option<usize>,
+        chain: usize,
+        slot: usize,
+    },
     SessionAudioSlot {
         track: TrackId,
         scene: usize,
@@ -138,6 +144,11 @@ pub enum PreparedSampleTarget {
     RackInsert {
         rack: DeviceId,
         drum_pad: Option<u8>,
+    },
+    NestedDrumPad {
+        rack: DeviceId,
+        outer_chain: usize,
+        note: u8,
     },
     RackSamplerPopup {
         rack: DeviceId,
@@ -329,7 +340,10 @@ pub(crate) fn assign(
         ));
     }
     if asset.chamber_right_input().is_some()
-        && !matches!(target, PreparedSampleTarget::Chamber { .. })
+        && !matches!(
+            target,
+            PreparedSampleTarget::Chamber { .. } | PreparedSampleTarget::RackChamber { .. }
+        )
     {
         return Err(SessionError::InvalidEdit(
             "four-channel audio requires a Chamber device",
@@ -340,6 +354,51 @@ pub(crate) fn assign(
             import_audio(candidate, target, asset, &name)
         }
         PreparedSampleTarget::Chamber { device } => load_chamber(candidate, device, &asset, name),
+        PreparedSampleTarget::RackChamber {
+            rack,
+            outer_chain,
+            chain,
+            slot,
+        } => {
+            let pos = device::position(candidate, rack)?;
+            let row = device::get(candidate, pos);
+            let mut state = rack_edit::read_at(&candidate.document, row, pos)?;
+            if state.kind == RackKind::Midi
+                || row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+                || device::read_native_state_from(&candidate.document, row)?
+                    .is_some_and(|bytes| state.encode().ok().as_ref() != Some(&bytes))
+            {
+                return Err(SessionError::InvalidEdit(
+                    "existing rack state cannot be safely rewritten",
+                ));
+            }
+            let destination = match outer_chain {
+                Some(outer) => crate::rack_transactions::nested_drum(&mut state, outer)?,
+                None => &mut state,
+            };
+            let child = destination
+                .chains
+                .get_mut(chain)
+                .and_then(|chain| chain.effects.get_mut(slot))
+                .filter(|fx| {
+                    fx.kind == 20 && fx.plugin_id.is_empty() && fx.payload.bytes().is_some()
+                })
+                .ok_or(SessionError::InvalidEdit(
+                    "target is not a built-in Chamber effect",
+                ))?;
+            let defaults = ndms_effects::builtin_parameters(20).expect("Chamber parameters");
+            child
+                .params
+                .extend(defaults.iter().skip(child.params.len()).map(|p| p.default));
+            child.params[USER_IR_MODE] = 1.0;
+            let effect = json!({"builtinKind": child.kind, "params": child.params});
+            child.payload = Payload::Bytes(chamber_state(&asset, name, &effect)?);
+            if let Some(previous) = row["state"].as_str() {
+                candidate.state_prune_candidates.insert(previous.to_owned());
+            }
+            rack_edit::stage_with_hosted(candidate, pos, rack, &state, None)?;
+            Ok(candidate.ids.0[pos.track].id)
+        }
         PreparedSampleTarget::SessionAudioSlot { track, scene, beat } => {
             crate::session_slots::add_prepared_audio(candidate, track, scene, asset, beat)?;
             Ok(track)
@@ -383,6 +442,7 @@ pub(crate) fn assign(
         }
         PreparedSampleTarget::RackChain { rack, .. }
         | PreparedSampleTarget::RackInsert { rack, .. }
+        | PreparedSampleTarget::NestedDrumPad { rack, .. }
         | PreparedSampleTarget::RackSamplerPopup { rack, .. } => {
             let pos = device::position(candidate, rack)?;
             if pos.kind != DeviceKind::Instrument {
@@ -405,13 +465,25 @@ pub(crate) fn assign(
                     "existing rack state cannot be safely rewritten",
                 ));
             }
-            let destination = match target {
-                PreparedSampleTarget::RackSamplerPopup {
-                    outer_chain: Some(outer),
-                    ..
-                } => crate::rack_transactions::nested_drum(&mut state, outer)?,
-                _ => &mut state,
+            let (outer, target) = match target {
+                PreparedSampleTarget::NestedDrumPad {
+                    outer_chain, note, ..
+                } => (
+                    Some(outer_chain),
+                    PreparedSampleTarget::RackInsert {
+                        rack,
+                        drum_pad: Some(note),
+                    },
+                ),
+                PreparedSampleTarget::RackSamplerPopup { outer_chain, .. } => (outer_chain, target),
+                _ => (None, target),
             };
+            let destination = match outer {
+                Some(index) => crate::rack_transactions::nested_drum(&mut state, index)?,
+                None => &mut state,
+            };
+            let pad_drop = destination.kind == RackKind::Drum
+                && matches!(target, PreparedSampleTarget::RackInsert { .. });
             let (chain, root) = match target {
                 PreparedSampleTarget::RackChain { chain, .. }
                 | PreparedSampleTarget::RackSamplerPopup { chain, .. } => (chain, root),
@@ -439,20 +511,31 @@ pub(crate) fn assign(
                         .iter()
                         .position(|chain| trigger >= 0 && chain.trigger == trigger)
                     {
+                        crate::rack_transactions::install_pad_sampler(
+                            candidate,
+                            pos,
+                            destination,
+                            outer,
+                            index,
+                        )?;
+                        destination.chains[index].name = name.to_owned();
                         index
                     } else {
                         let index = destination.chains.len();
-                        destination.chains.push(ndms_racks::Chain {
+                        if destination.kind == RackKind::Drum && index >= 64 {
+                            return Err(SessionError::InvalidEdit("drum rack is full"));
+                        }
+                        destination.chains.push(Chain {
                             name: name.to_owned(),
                             trigger,
+                            instrument: Child {
+                                kind: 1,
+                                ..Default::default()
+                            },
                             ..Default::default()
                         });
                         index
                     };
-                    let child = &mut destination.chains[chain].instrument;
-                    if child.kind == -1 && child.plugin_id.is_empty() {
-                        child.kind = 1;
-                    }
                     (chain, root)
                 }
                 _ => unreachable!(),
@@ -474,6 +557,18 @@ pub(crate) fn assign(
             let channels = asset.channels();
             if !program.is_empty() {
                 edit_sampler_program(program, true);
+                if pad_drop {
+                    // A pad keeps its envelope, filter and tuning. The sample owns its window.
+                    let defaults = sampler_controls(&Value::Null, None)?;
+                    for index in [4, 5, 6, 8, 9, 18] {
+                        *program = ndms_instruments::sampler_control_state(
+                            &Value::Null,
+                            program,
+                            index,
+                            defaults[index],
+                        )?;
+                    }
+                }
             }
             ndms_instruments::Instrument::prepare_embedded_sampler(
                 audio.as_ref().clone(),
@@ -501,6 +596,32 @@ pub(crate) fn assign(
     }
 }
 
+const USER_IR_MODE: usize = 6;
+
+fn chamber_state(
+    asset: &PreparedAudio,
+    name: &str,
+    effect: &Value,
+) -> Result<Vec<u8>, SessionError> {
+    asset.verify()?;
+    let audio = asset.audio();
+    let state = if let Some(right) = asset.chamber_right_input() {
+        let quad = audio
+            .frames
+            .iter()
+            .zip(&right.frames)
+            .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
+            .collect::<Vec<_>>();
+        ndms_effects::encode_chamber_ir(name, &quad, audio.sample_rate, 4)
+    } else {
+        ndms_effects::encode_chamber_ir(name, &audio.frames, audio.sample_rate, asset.channels())
+    }
+    .map_err(|_| SessionError::InvalidEdit("sample is not a valid Chamber impulse response"))?;
+    ndms_effects::Effect::prepare_with_state(effect, Some(&state), 48_000, 128)
+        .map_err(|_| SessionError::InvalidEdit("Chamber could not prepare the impulse response"))?;
+    Ok(state)
+}
+
 fn load_chamber(
     candidate: &mut Candidate<'_>,
     id: DeviceId,
@@ -508,7 +629,6 @@ fn load_chamber(
     name: &str,
 ) -> Result<TrackId, SessionError> {
     const CHAMBER: u32 = 20;
-    const USER_IR_MODE: usize = 6;
     let (track, index) = if let Some(index) = candidate.ids.master_audio_device_index(id) {
         (None, index)
     } else {
@@ -532,20 +652,6 @@ fn load_chamber(
             "target is not a built-in Chamber effect",
         ));
     }
-    asset.verify()?;
-    let audio = asset.audio();
-    let state = if let Some(right) = asset.chamber_right_input() {
-        let quad = audio
-            .frames
-            .iter()
-            .zip(&right.frames)
-            .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
-            .collect::<Vec<_>>();
-        ndms_effects::encode_chamber_ir(name, &quad, audio.sample_rate, 4)
-    } else {
-        ndms_effects::encode_chamber_ir(name, &audio.frames, audio.sample_rate, asset.channels())
-    }
-    .map_err(|_| SessionError::InvalidEdit("sample is not a valid Chamber impulse response"))?;
     let mut staged = row.clone();
     let defaults = ndms_effects::builtin_parameters(CHAMBER).expect("Chamber parameters");
     let authored = crate::identity::items(&row["params"]);
@@ -563,8 +669,7 @@ fn load_chamber(
     staged["params"] = json!(params);
     let bypassed = staged["bypassed"].take();
     staged["bypassed"] = json!(false);
-    ndms_effects::Effect::prepare_with_state(&staged, Some(&state), 48_000, 128)
-        .map_err(|_| SessionError::InvalidEdit("Chamber could not prepare the impulse response"))?;
+    let state = chamber_state(asset, name, &staged)?;
     if bypassed.is_null() {
         staged
             .as_object_mut()

@@ -35,11 +35,13 @@ mod wasapi;
 mod wasapi_format;
 #[cfg(any(target_os = "macos", test))]
 mod workgroup;
-pub use audition::SamplePreview;
+pub use audition::{PreviewStream, SamplePreview};
 pub use input::{
     Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
     InputProblem, InputRoute, InputStatus, RecordingClock,
 };
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub use input::{InputPort, InputWriter, input_port};
 pub use monitor::OutputMonitor;
 use monitor::{MonitorControl, MonitorEndpoint};
 #[cfg(target_os = "macos")]
@@ -198,29 +200,30 @@ impl ChannelPair {
             .any(|&ch| ch == other.left || ch == other.right)
     }
 
-    /// Whether both distinct channels can carry PCM on this device.
-    pub fn supported_by(self, outputs: &[bool]) -> bool {
-        self.left != self.right
-            && [self.left, self.right]
-                .into_iter()
-                .all(|index| outputs.get(usize::from(index)) == Some(&true))
+    /// Keep a surviving side of a saved output as mono when the device shrinks.
+    pub fn available(self, channels: u16) -> Option<Self> {
+        match (self.left < channels, self.right < channels) {
+            (true, true) => Some(self),
+            (true, false) => Some(Self::mono(self.left)),
+            (false, true) => Some(Self::mono(self.right)),
+            (false, false) => None,
+        }
     }
 
-    /// A saved 1/2, 3/4, … pair can lose its second channel on a narrower device.
+    /// A 1/2, 3/4, … pair can lose its second channel. Other pairs stay as they are.
     pub fn at_width(self, channels: u16) -> Self {
-        if self.left.is_multiple_of(2)
-            && self.left.checked_add(1) == Some(channels)
-            && self.right == channels
-        {
-            Self::mono(self.left)
+        if self.left.is_multiple_of(2) && self.right == self.left + 1 {
+            self.available(channels).unwrap_or(self)
         } else {
             self
         }
     }
 
-    pub fn available_output(self, channels: u16) -> Option<Self> {
-        let pair = self.at_width(channels);
-        pair.validate(channels).ok().map(|_| pair)
+    /// Whether the assigned output channels can carry PCM on this device.
+    pub fn supported_by(self, outputs: &[bool]) -> bool {
+        [self.left, self.right]
+            .into_iter()
+            .all(|index| outputs.get(usize::from(index)) == Some(&true))
     }
 
     fn validate(self, channels: u16) -> Result<(), IoError> {
@@ -599,14 +602,13 @@ impl Output {
         Ok(OutputNegotiation { device, config })
     }
 
-    /// Negotiate project playback, allowing a software clock if Linux has no default output.
+    /// Negotiate project playback, allowing a software clock if Linux has no usable default PCM output.
     /// Explicit device selections still require the selected native output.
     pub fn negotiate_playback(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
-        let negotiated = Self::negotiate(settings);
         #[cfg(target_os = "linux")]
-        return audio::fallback(settings, negotiated);
+        return audio::playback(settings, Self::negotiate);
         #[cfg(not(target_os = "linux"))]
-        negotiated
+        Self::negotiate(settings)
     }
 
     /// Prepare an explicit buffer change without writing device properties until stream start.
@@ -697,6 +699,16 @@ impl Output {
         }
     }
 
+    /// A reopened device needs fresh permission, even when its name and sample rate match.
+    pub fn monitor_connection(&self) -> u64 {
+        self.monitor.connection
+    }
+
+    /// The control thread may defer rapid route edits until the next audio block.
+    pub fn monitor_ready(&self) -> bool {
+        self.monitor.ready()
+    }
+
     /// Attach a monitor only after explicit user opt-in. Detaching takes effect at the next callback.
     pub fn set_monitor(&mut self, monitor: Option<OutputMonitor>) -> Result<(), IoError> {
         if self.stream.is_none() {
@@ -705,6 +717,16 @@ impl Output {
             ));
         }
         self.monitor.set(monitor)
+    }
+
+    /// Replace the entire set of authorized inputs on one callback boundary.
+    pub fn set_monitors(&mut self, monitors: Vec<OutputMonitor>) -> Result<(), IoError> {
+        if self.stream.is_none() {
+            return Err(IoError::AudioDeviceUnavailable(
+                self.config.device_id.clone(),
+            ));
+        }
+        self.monitor.replace(monitors)
     }
 
     /// Mix owner-approved stereo frames through this already-open output, starting at frame zero.
@@ -728,6 +750,22 @@ impl Output {
         }
         self.audition
             .start_player(samples, rate, start, repeat, gain)
+    }
+
+    /// Start bounded file playback on the same channel pair as in-memory previews.
+    pub fn start_stream_preview(
+        &mut self,
+        stream: PreviewStream,
+        rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Option<SamplePreview> {
+        if self.status().needs_reconnect || !self.is_available() || self.config.is_silent() {
+            return None;
+        }
+        self.audition
+            .start_stream(stream, rate, start, repeat, gain)
     }
 
     /// Stop a preview started by play_sample_preview without changing the transport or monitor.
@@ -981,26 +1019,7 @@ fn write_output<T: Copy>(
     monitor: &mut MonitorEndpoint,
     convert: impl Fn(f32) -> T,
 ) {
-    write_routed_output(
-        endpoint,
-        output,
-        config,
-        counters,
-        monitor,
-        counters.output_pairs(config),
-        convert,
-    );
-}
-
-fn write_routed_output<T: Copy>(
-    endpoint: &mut AudioEndpoint,
-    output: &mut [T],
-    config: &OutputConfig,
-    counters: &Counters,
-    monitor: &mut MonitorEndpoint,
-    (main, cue): (ChannelPair, Option<ChannelPair>),
-    convert: impl Fn(f32) -> T,
-) {
+    let (main, cue) = counters.output_pairs(config);
     let channels = usize::from(config.channels);
     counters.record_callback((output.len() / channels) as u32);
     if counters.problem.load(Relaxed) != 0 {
@@ -1045,25 +1064,29 @@ fn render_output<T: Copy>(
         || monitor.mix.is_some()
         || stereo.is_some()
     {
-        let (mut track_input, mut main_input) = match monitor.active.as_mut() {
-            Some(active) if active.track.is_some() => (Some(active), None),
-            active => (None, active),
+        let (tracks, mut main_input) = match monitor.active.as_mut() {
+            Some(group) => (group.tracks.as_mut_slice(), group.main.as_mut()),
+            None => (&mut [][..], None),
         };
-        let target = track_input
-            .as_ref()
-            .and_then(|active| active.track.map(|route| (active.generation, route)));
-        let mut used = false;
-        let mut read = |frames: &mut [[f32; 2]]| {
-            used = track_input
-                .as_mut()
-                .is_some_and(|active| active.sink.mix_live(active.generation, frames, active.gain));
-            used
+        let mut live = false;
+        for track in &mut *tracks {
+            track.index = track
+                .input
+                .track
+                .and_then(|route| callback.monitor_track(track.input.generation, route));
+            live |= track.index.is_some();
+            track.used = false;
+        }
+        tracks.sort_unstable_by_key(|track| track.index);
+        let mut read = |index, _, frames: &mut [[f32; 2]]| {
+            let Ok(slot) = tracks.binary_search_by_key(&Some(index), |track| track.index) else {
+                return false;
+            };
+            let track = &mut tracks[slot];
+            let input = &mut track.input;
+            track.used = input.sink.mix_live(input.generation, frames, input.gain);
+            track.used
         };
-        let track_monitor = target.map(|(generation, route)| ndms_realtime::DeviceTrackMonitor {
-            generation,
-            route,
-            read: &mut read,
-        });
         let mut mix_main = |_, _, _, frames: &mut [[f32; 2]]| {
             if let Some(active) = main_input.as_mut() {
                 active.sink.mix(active.generation, frames, active.gain);
@@ -1078,9 +1101,11 @@ fn render_output<T: Copy>(
                 stereo.observe(frames, config.sample_rate);
             }
         };
-        callback.render(convert, Some(&mut mix_main), track_monitor);
-        if !used && let Some(active) = track_input {
-            active.sink.discard();
+        callback.render_with_sources(convert, Some(&mut mix_main), live.then_some(&mut read));
+        for track in tracks {
+            if !track.used {
+                track.input.sink.discard();
+            }
         }
     } else {
         callback.render(convert, None, None);
@@ -1189,6 +1214,69 @@ mod tests {
         assert_eq!(&output[6 * 641..], &[0.0, 0.0]);
         assert_eq!(control.snapshot().position, 641);
         assert_eq!(control.snapshot().peak, [0.0; 2]);
+    }
+
+    #[test]
+    fn f2062_saved_main_and_cue_survive_four_to_three_to_four_outputs() {
+        let saved = ChannelPair { left: 2, right: 3 };
+        for channels in [4, 3, 4] {
+            let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+            let (mut control, mut endpoint) = ndms_realtime::connect(
+                renderer,
+                GraphStamp {
+                    generation: 1,
+                    revision: 0,
+                },
+            );
+            let (_, _, mut monitor) = monitor::connect();
+            let counters = Counters::default();
+            let pair = saved.available(channels).unwrap();
+            let config = OutputConfig {
+                device_id: "test:ports".into(),
+                device_name: "Synthetic".into(),
+                sample_rate: 48_000,
+                channels,
+                pair,
+                cue_pair: None,
+                buffer_frames: Some(1),
+                latency_frames: None,
+                sample_format: "f32".into(),
+            };
+            control
+                .play_after_count_in(
+                    2,
+                    Box::new(|main, cue| {
+                        main.fill([0.75, -0.25]);
+                        if let Some(cue) = cue {
+                            cue.fill([0.125, -0.5]);
+                        }
+                    }),
+                )
+                .unwrap();
+            let mut render = || {
+                let mut frame = vec![f32::NAN; usize::from(channels)];
+                write_output(
+                    &mut endpoint,
+                    &mut frame,
+                    &config,
+                    &counters,
+                    &mut monitor,
+                    std::convert::identity,
+                );
+                frame
+            };
+            if channels == 3 {
+                assert_eq!(render(), [0.0, 0.0, 0.25]);
+            } else {
+                assert_eq!(render(), [0.0, 0.0, 0.75, -0.25]);
+            }
+            counters.set_output_pairs(ChannelPair::default(), Some(pair));
+            if channels == 3 {
+                assert_eq!(render(), [0.75, -0.25, -0.1875]);
+            } else {
+                assert_eq!(render(), [0.75, -0.25, 0.125, -0.5]);
+            }
+        }
     }
 
     #[test]
@@ -1367,8 +1455,13 @@ mod tests {
 
         counters.set_output_pairs(main, None);
         assert_eq!(render(), [0.0, -0.5, 0.0, 0.0, 0.25, 0.0]);
-        render();
-        render();
+        counters.set_output_pairs(ChannelPair { left: 2, right: 2 }, None);
+        assert_eq!(render(), [0.0, 0.0, -0.125, 0.0, 0.0, 0.0]);
+        counters.set_output_pairs(
+            ChannelPair { left: 2, right: 2 },
+            Some(ChannelPair { left: 5, right: 5 }),
+        );
+        assert_eq!(render(), [0.0, 0.0, -0.125, 0.0, 0.0, -0.0625]);
         assert_eq!(render(), [0.0; 6]);
         assert_eq!(control.snapshot().position, 1);
         assert_eq!(counters.callback_count.load(Relaxed), 6);
@@ -1455,7 +1548,7 @@ mod tests {
         assert!(ChannelPair { left: 3, right: 0 }.supported_by(&supported));
         assert!(!ChannelPair { left: 2, right: 3 }.supported_by(&supported));
         assert!(!ChannelPair { left: 5, right: 6 }.supported_by(&supported));
-        assert!(!ChannelPair { left: 4, right: 4 }.supported_by(&supported));
+        assert!(ChannelPair { left: 4, right: 4 }.supported_by(&supported));
     }
 
     #[test]
@@ -1549,6 +1642,25 @@ mod tests {
         assert_eq!(data, [0.0, 0.0, -0.5, 0.25, 0.0, 0.0, 1.0, -0.75]);
         render(&mut data, [0, 3]);
         assert_eq!(data, [0.25, 0.0, 0.0, -0.5, -0.75, 0.0, 0.0, 1.0]);
+
+        for (main, expected) in [
+            ([0, 3], [32772, 32768, 32768, 32766]),
+            ([3, 3], [32768, 32768, 32768, 32769]),
+        ] {
+            let mut unsigned = [0u16; 4];
+            endpoint
+                .begin_routed_device_callback(
+                    &mut unsigned,
+                    4,
+                    ndms_realtime::DeviceOutputs { main, cue: None },
+                )
+                .render(
+                    |sample| (32768.0 + sample * 8.0) as u16,
+                    Some(&mut |_, _, _, frames| frames.fill([0.5, -0.25])),
+                    None,
+                );
+            assert_eq!(unsigned, expected);
+        }
     }
 
     #[test]
@@ -1719,6 +1831,7 @@ mod tests {
                 setting: "sample rate"
             })
         ));
+        assert!(ChannelPair { left: 0, right: 0 }.validate(1).is_ok());
         assert!(matches!(
             ChannelPair { left: 2, right: 3 }.validate(2),
             Err(IoError::ChannelOutOfRange { .. })

@@ -331,3 +331,23 @@ test('Scenes displays the pending take, grows its recording preview and removes 
   assert.equal(slot.children[1].textContent, '');
   assert.equal(slot.disabled, true);
 });
+
+test('Scenes restores every expanded group and previews the last playable track', () => {
+  const ids = Array.from({ length: 129 }, (_, index) => index + 1);
+  const app = client(new Map([['ndms-remote-open-groups', JSON.stringify(ids)]]));
+  const tracks = ids.map(id => ({ id: id + 200, kind: 'inst', name: 'Track ' + id, grp: 129 }));
+  const group = { id: 129, kind: 'group', name: 'Last group' };
+  app.receive({ t: 'proj', g: 4, rev: 2, you: 201, scenes: 1, access: 'control', tracks: [group, ...tracks] });
+  app.receive({ t: 'ses', g: 4, n: 1, tr: [
+    { id: 129, k: tracks.map(track => track.id), c: [] },
+    ...tracks.map(({ id }) => ({ id, c: [[1, 4, 0]] })),
+  ] });
+  const last = app.sceneSlots.get('329:0');
+  assert.ok(last);
+  app.receive({ t: 'clips', all: true, g: 4, s: [
+    { id: 329, i: 0, nm: 'Last clip', col: '#87D5A6', k: 'n', n: [[8, 12, 60]] },
+  ] });
+  assert.equal(last.firstElementChild.textContent, 'Last clip');
+  last.emit('click');
+  assert.deepEqual(app.sent, [{ t: 'launch', id: 329, i: 0, g: 4 }]);
+});

@@ -24,6 +24,7 @@ pub enum LaunchSource {
     Cc { channel: u8, number: u8 },
     Note { channel: u8, number: u8 },
     Gamepad(i32),
+    Phone { number: u8, scope: Option<TrackId> },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -45,7 +46,16 @@ impl LaunchMapping {
     }
 
     pub(crate) fn valid(self) -> bool {
+        !matches!(self.source, LaunchSource::Phone { .. }) && self.valid_control()
+    }
+
+    pub(crate) fn valid_control(self) -> bool {
         let valid_source = match self.source {
+            LaunchSource::Phone { number, scope } => match number {
+                1..=8 => scope.is_none(),
+                20 | 21 | 30 | 31 => true,
+                _ => false,
+            },
             LaunchSource::Cc { channel, number } => channel < 16 && number < 120,
             LaunchSource::Note { channel, number } => channel < 16 && number < 128,
             LaunchSource::Gamepad(number) => {
@@ -60,6 +70,7 @@ impl LaunchMapping {
             LaunchSource::Cc { channel, number } => (0, channel, i32::from(number)),
             LaunchSource::Note { channel, number } => (1, channel, i32::from(number)),
             LaunchSource::Gamepad(number) => (2, 0, number),
+            LaunchSource::Phone { number, .. } => (3, 0, i32::from(number)),
         }
     }
 
@@ -78,13 +89,17 @@ impl LaunchMapping {
             2 => LaunchSource::Gamepad(i32::try_from(number).ok()?),
             _ => return None,
         };
+        Self::read_range(row, source)
+    }
+
+    pub(crate) fn read_range(row: &Value, source: LaunchSource) -> Option<Self> {
         let mapping = Self {
             source,
             min: row.get("RangeMin").map_or(Some(0.0), Value::as_f64)?,
             max: row.get("RangeMax").map_or(Some(1.0), Value::as_f64)?,
             invert: row.get("Invert").map_or(Some(false), Value::as_bool)?,
         };
-        mapping.valid().then_some(mapping)
+        mapping.valid_control().then_some(mapping)
     }
 }
 

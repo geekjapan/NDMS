@@ -8,12 +8,13 @@ use ndms_io::OutputStatus;
 use ndms_io::{AsioDriver, IoError, OutputProblem};
 
 mod saved;
-pub(super) use saved::{Driver, Preference, Resets, StartGuard};
+pub(super) use device_settings::Driver;
+pub(super) use saved::{Resets, StartGuard};
 
 #[cfg(not(test))]
 mod host;
 #[cfg(test)]
-mod startup_tests;
+pub(super) mod startup_tests;
 #[cfg(test)]
 use startup_tests::host;
 
@@ -22,12 +23,24 @@ const RECONNECT: &str = "Connect the ASIO driver again in Audio and MIDI devices
 #[derive(Clone)]
 pub(crate) struct Selection {
     driver: AsioDriver,
+    sample_rate: Option<u32>,
     input_pair: u16,
     output_pair: u16,
 }
 
+impl From<&Selection> for Driver {
+    fn from(selection: &Selection) -> Self {
+        Self {
+            id: selection.driver.id.clone(),
+            name: selection.driver.key.clone(),
+            input_pair: selection.input_pair,
+            output_pair: selection.output_pair,
+        }
+    }
+}
+
 pub(super) struct Fallback {
-    reason: String,
+    pub(super) reason: String,
     pub(super) silent: bool,
     reported: bool,
 }
@@ -65,12 +78,18 @@ impl Playback {
         session: &ProjectSession,
         selection: Selection,
     ) -> Result<(), String> {
+        let resume = self.playing.then_some(self.beat);
         let saved = Driver::from(&selection);
-        self.output_pairs.entry(saved.device_id()).or_default().main = saved.settings().pair;
+        let pairs = self.output_pairs.entry(saved.device_id()).or_default();
+        // The field names a stereo pair. A mono output saved on the same channel stays mono.
+        if pairs.main != ChannelPair::mono(saved.output_pair) {
+            pairs.main = saved.main();
+        }
         self.preferred.asio = Some(saved.clone());
+        self.preferred.sample_rate = selection.sample_rate;
         // The user chose this driver, so an unwritable record does not refuse it.
         let _ = self.asio_start.begin(&saved.id);
-        self.start_asio(ctx, session, &saved, selection, None)
+        self.start_asio(ctx, session, &saved, selection, resume)
     }
 
     /// Open the saved driver for a new launch, a new project or Play. A driver that cannot
@@ -89,10 +108,19 @@ impl Playback {
             Ok(driver.clone())
         });
         match driver {
-            Ok(driver) => self.start_asio(ctx, session, &saved, saved.select(driver), start_at),
+            Ok(driver) => {
+                let selection = Selection {
+                    driver,
+                    sample_rate: self.preferred.sample_rate,
+                    input_pair: saved.input_pair,
+                    output_pair: saved.output_pair,
+                };
+                self.start_asio(ctx, session, &saved, selection, start_at)
+            }
             Err(error) => {
-                self.release_output();
+                self.release_output_to_reopen();
                 self.fallback_from_asio(ctx, session, saved.label(), error, start_at)
+                    .inspect_err(|_| self.retire_unconnected_loads())
             }
         }
     }
@@ -108,13 +136,20 @@ impl Playback {
         self.asio_fallback = None;
         self.asio_recovery = None;
         self.asio_resets = Resets::default();
-        self.release_output();
-        let mut settings = saved.settings();
-        if let Some(pairs) = self.output_pairs.get(&saved.device_id()) {
+        self.release_output_to_reopen();
+        let id = saved.device_id();
+        let mut settings = OutputSettings {
+            sample_rate: selection.sample_rate,
+            pair: saved.main(),
+            ..Default::default()
+        };
+        if let Some(pairs) = self.output_pairs.get(&id) {
             pairs.available(u16::MAX).write(&mut settings);
         }
+        settings.device_id = Some(id);
         self.route = settings.clone().into();
-        self.open_asio(ctx, session, &selection, settings, start_at)?;
+        self.open_asio(ctx, session, &selection, settings, start_at)
+            .inspect_err(|_| self.retire_unconnected_loads())?;
         if self.asio_fallback.is_none() {
             self.asio_recovery = Some(selection);
         }
@@ -150,6 +185,13 @@ impl Playback {
                 }
                 Err(error) => return Err(error.to_string()),
             };
+        if settings
+            .sample_rate
+            .is_some_and(|rate| rate != negotiation.config().sample_rate)
+        {
+            self.preferred.sample_rate = None;
+            settings.sample_rate = None;
+        }
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, settings.into(), start_at)
     }
@@ -194,9 +236,10 @@ impl Playback {
         } else {
             None
         };
-        self.release_output();
+        self.release_output_to_reopen();
         if failure.rate_changed {
             self.route.settings.sample_rate = None;
+            self.preferred.sample_rate = None;
         }
         if let Some(pending) = pending_open {
             self.pending = Some(pending);
@@ -331,7 +374,11 @@ impl Playback {
 
     /// Record driver starts in the profile, and follow a saved driver that an update registered
     /// under a new class ID. Returns the old and new device IDs so other settings can move too.
-    pub(crate) fn restore_asio(&mut self, state_root: &std::path::Path) -> Option<[String; 2]> {
+    pub(crate) fn restore_asio(
+        &mut self,
+        state_root: &std::path::Path,
+        _devices: &mut super::Devices,
+    ) -> Option<[String; 2]> {
         self.asio_start = StartGuard::new(state_root);
         let saved = self.preferred.asio.as_mut()?;
         let installed = host::drivers().ok()?;
@@ -342,6 +389,8 @@ impl Playback {
         let old = saved.device_id();
         saved.id.clone_from(&driver.id);
         let new = saved.device_id();
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        _devices.asio.restore(saved, self.route.settings.pair.left);
         if let Some(pairs) = self.output_pairs.remove(&old) {
             self.output_pairs.entry(new.clone()).or_insert(pairs);
         }
@@ -422,6 +471,12 @@ pub(super) struct Devices {
 
 #[cfg(all(windows, target_pointer_width = "64"))]
 impl Devices {
+    pub(super) fn restore(&mut self, driver: &device_settings::Driver, first: u16) {
+        self.driver_id = Some(driver.id.clone());
+        self.input_pair = driver.input_pair;
+        self.output_pair = first;
+    }
+
     pub(super) fn refresh(&mut self) {
         self.inventory = Some(host::drivers().map_err(|error| error.to_string()));
     }
@@ -432,18 +487,9 @@ impl Devices {
         playback: &Playback,
         has_project: bool,
         capture_active: bool,
+        requested_rate: Option<u32>,
     ) -> Option<Action> {
         ui.label(strong("ASIO", 16.0));
-        if self.driver_id.is_none()
-            && let Some(saved) = &playback.preferred.asio
-        {
-            self.input_pair = saved.input_pair;
-            self.output_pair = playback
-                .output_pairs
-                .get(&saved.device_id())
-                .map_or(saved.output_pair, |pairs| pairs.main.left.min(1023));
-            self.driver_id = Some(saved.id.clone());
-        }
         let drivers = self
             .inventory
             .as_ref()
@@ -510,18 +556,13 @@ impl Devices {
                 })
             });
             let mut pairs = saved;
-            if let Some((output, _)) = connected
-                && output.pair.left == output.pair.right
-            {
-                pairs.main = output.pair;
-            }
             let live = output_routing::asio_pair_fields(
                 ui,
                 connected.map(|(_, channels)| (channels.supported_outputs.as_slice(), pairs.cue)),
                 &mut self.input_pair,
                 &mut self.output_pair,
             );
-            if let Some((output, channels)) = connected {
+            if let Some((_, channels)) = connected {
                 if live {
                     self.output_pair = saved.main.left.min(1023);
                 }
@@ -535,7 +576,7 @@ impl Devices {
                         &channels.supported_outputs,
                         &mut pairs,
                     );
-                    click.picker(ui, output.cue_pair.is_some());
+                    click.picker(ui, pairs.cue.is_some());
                 });
                 if pairs != before {
                     action = Some(Action::SetOutputPairs(id, pairs));
@@ -547,28 +588,59 @@ impl Devices {
                 "Pairs use adjacent channels. Drivers may buffer all available inputs.",
             ));
         }
+        // A saved driver that is currently missing can be retried by its exact id.
+        // Never let a blank id make negotiation select the first installed driver.
+        let saved = playback
+            .preferred
+            .asio
+            .as_ref()
+            .filter(|d| !d.id.is_empty() && self.driver_id.as_ref() == Some(&d.id));
+        let retry = saved.is_some() && (playback.asio_fallback.is_some() || driver.is_none());
+        let selected = driver.cloned().or_else(|| {
+            saved.map(|d| AsioDriver {
+                id: d.id.clone(),
+                key: d.name.clone(),
+                name: d.label().into(),
+            })
+        });
         if ui
             .add_enabled(
-                driver.is_some() && has_project && !playback.preparing,
-                primary_button("Connect ASIO"),
+                selected.is_some() && has_project && !playback.preparing && !capture_active,
+                primary_button(if retry { "Try again" } else { "Connect ASIO" }),
             )
             .clicked()
-            && let Some(driver) = driver
+            && let Some(driver) = selected
         {
             action = Some(Action::ConnectAsio(Selection {
-                driver: driver.clone(),
+                driver,
+                sample_rate: requested_rate,
                 input_pair: self.input_pair,
                 output_pair: self.output_pair,
             }));
         }
         if let Some(active) = playback.active_asio() {
             if ui
-                .add_enabled(!active.panel_open(), quiet_button("ASIO control panel"))
+                .add_enabled(
+                    !active.panel_open() && !capture_active,
+                    quiet_button("ASIO control panel"),
+                )
                 .clicked()
             {
                 action = Some(Action::AsioControlPanel);
             }
             let info = active.config();
+            if info.rate_refused {
+                ui.label(
+                    RichText::new(format!(
+                        "ASIO declined the sample rate. Using {}.",
+                        sample_rate(info.sample_rate)
+                    ))
+                    .color(WARNING),
+                );
+            }
+            ui.label(secondary(
+                "Set the ASIO buffer size in the driver control panel.",
+            ));
             let channels = info
                 .input_channels
                 .iter()
@@ -670,6 +742,7 @@ fn driver_rate_change_during_a_take_leaves_explicit_reconnect() {
     let mut playback = Playback {
         route: settings.into(),
         asio_recovery: Some(Selection {
+            sample_rate: Some(48_000),
             driver: AsioDriver {
                 id: "synthetic".into(),
                 key: "Synthetic".into(),
@@ -705,4 +778,56 @@ fn driver_rate_change_during_a_take_leaves_explicit_reconnect() {
             .play(&ctx, &session, &session.playback_tempo().unwrap(), 0.0)
             .is_err()
     );
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+impl super::Devices {
+    pub(crate) fn driver_inputs(
+        &mut self,
+        ui: &mut Ui,
+        playback: &Playback,
+        busy: bool,
+    ) -> Option<Action> {
+        let active = playback.active_asio()?.config();
+        let selection = playback.asio_recovery.as_ref()?;
+        if self.asio.driver_id.as_ref() != Some(&selection.driver.id) {
+            return None;
+        }
+        ui.label(secondary(&active.driver_name));
+        if active.input_channels.is_empty() {
+            ui.label(secondary("No inputs on this driver."));
+            return None;
+        }
+        let mut first = self.asio.input_pair;
+        let reconnect = ui
+            .add_enabled_ui(
+                !busy && !playback.preparing && !playback.active_asio()?.panel_open(),
+                |ui| {
+                    device_settings::asio_input_picker(
+                        ui,
+                        &active.input_channels,
+                        &active.supported_inputs,
+                        &mut first,
+                    );
+                    ui.add_enabled(
+                        first != selection.input_pair,
+                        primary_button("Apply ASIO input pair"),
+                    )
+                    .clicked()
+                },
+            )
+            .inner;
+        self.asio.input_pair = first;
+        if !reconnect {
+            return None;
+        }
+        let mut request = selection.clone();
+        request.sample_rate = playback.preferred.sample_rate;
+        request.input_pair = first;
+        request.output_pair = playback
+            .output_pairs
+            .get(&format!("asio:{}", request.driver.id))
+            .map_or(request.output_pair, |pairs| pairs.main.left);
+        Some(Action::ConnectAsio(request))
+    }
 }

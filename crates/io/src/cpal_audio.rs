@@ -157,7 +157,7 @@ pub(crate) struct Device {
 }
 
 // Allocate once at startup so retries and the callback handoff only move a pointer.
-type Render = Box<(AudioEndpoint, MonitorEndpoint)>;
+pub(super) type Render = Box<(AudioEndpoint, MonitorEndpoint)>;
 
 impl Device {
     pub(crate) fn prepare(settings: &OutputSettings) -> Result<(Self, OutputConfig), IoError> {
@@ -270,7 +270,7 @@ impl Device {
         endpoint: AudioEndpoint,
         counters: &mut Arc<Counters>,
         monitor: MonitorEndpoint,
-    ) -> Result<(Stream, OutputConfig), IoError> {
+    ) -> Result<(Stream, OutputConfig), (IoError, Option<Render>)> {
         let start = |format, counters, renderer| {
             let (mut stream, config) = match self.open(&config, format, counters) {
                 Ok(result) => result,

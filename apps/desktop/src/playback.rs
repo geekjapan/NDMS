@@ -3,16 +3,21 @@
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod asio;
 mod automation;
+pub(crate) use automation::HostedAutomation;
 mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
+mod device_settings;
+mod diagnostics;
 mod dsp_monitor;
-mod external_midi;
+pub(crate) mod external_midi;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
+mod listener;
+pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
@@ -24,7 +29,11 @@ pub(crate) use mapped_session::Source as MappedSource;
 mod recording;
 pub(crate) use recording::{ArrangementCountIn, ArrangementRolling, SlotCountIn};
 mod remote;
+#[cfg(test)]
+pub(crate) use remote::preview_mix;
 mod routing_edit;
+#[cfg(all(test, target_os = "linux"))]
+mod sample_rate_tests;
 mod scene_capture;
 mod status_audio;
 pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
@@ -158,7 +167,7 @@ struct GraphBindings {
     workers: Vec<HostedWorker>,
     disk_observer: Option<StreamingObserver>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
-    track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    track_peaks: Option<(GraphStamp, crate::studio::RoutingMeters)>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
@@ -183,6 +192,11 @@ impl Drop for CancelPreparation {
 }
 
 enum GraphDestination {
+    Listener {
+        beat: f64,
+        change: GraphChange,
+        preview: ListenerGraph,
+    },
     Publish {
         beat: f64,
         change: GraphChange,
@@ -205,6 +219,7 @@ pub(crate) enum GraphChange {
     Replace,
     MidiNotes,
     Tempo,
+    ListenerTempo,
     StrataTempo {
         source: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -218,13 +233,22 @@ pub(crate) enum GraphChange {
     CustomReplacement,
 }
 
+impl GraphChange {
+    fn changes_tempo(self) -> bool {
+        matches!(
+            self,
+            Self::Tempo | Self::ListenerTempo | Self::StrataTempo { .. }
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostedOwner {
     Track {
         track: TrackId,
         device: DeviceId,
     },
-    Master(usize),
+    Master(DeviceId),
     Rack {
         track: TrackId,
         rack: DeviceId,
@@ -279,11 +303,6 @@ struct LiveHostedPlan {
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
-    unavailable: Vec<HostedBinding>,
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
     attach: bool,
 }
 
@@ -300,30 +319,8 @@ impl From<HostedPlan> for LiveHostedPlan {
                 unix,
                 all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
             ))]
-            unavailable: Vec::new(),
-            #[cfg(any(
-                unix,
-                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-            ))]
             attach: false,
         }
-    }
-}
-
-impl LiveHostedPlan {
-    fn project(&self, document: ProjectDocument) -> Result<ProjectDocument, String> {
-        #[cfg(any(
-            unix,
-            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-        ))]
-        if !self.unavailable.is_empty() {
-            let mut manifest = document.manifest().clone();
-            for binding in &self.unavailable {
-                binding.bypass_pending(&mut manifest);
-            }
-            return document.with_manifest(manifest).map_err(|e| e.to_string());
-        }
-        Ok(document)
     }
 }
 
@@ -334,7 +331,8 @@ impl LiveHostedPlan {
 #[derive(Clone)]
 struct HostedWorker {
     binding: HostedBinding,
-    automation: Option<ndms_mcp::ApprovedHostedAutomation>,
+    facts: hosted_loading::CardFacts,
+    automation: Option<HostedAutomation>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }
@@ -363,6 +361,13 @@ impl From<OutputSettings> for OutputRoute {
             ..Self::default()
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeConnection {
+    Select,
+    Resume,
+    ChangeBuffer,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -418,7 +423,7 @@ impl DeviceMeters {
             .into_iter()
             .filter_map(|effect| Some((effect.id, effect.observer?)))
             .collect();
-        let racks = renderer.observe_instrument_racks();
+        let racks = renderer.observe_racks();
         let midi_effects: HashMap<_, _> = renderer
             .observe_midi_effects()
             .into_iter()
@@ -448,7 +453,11 @@ impl DeviceMeters {
             return None;
         }
         let id = ndms_engine::EffectId {
-            node: ndms_engine::NodeId::Track(session.track_index(track)?),
+            node: if track == TrackId::MASTER {
+                ndms_engine::NodeId::Master
+            } else {
+                ndms_engine::NodeId::Track(session.track_index(track)?)
+            },
             slot: Some(slot),
         };
         Some((self.rate, self.effects.get(&id)?))
@@ -464,6 +473,15 @@ impl DeviceMeters {
             return None;
         }
         self.midi_effects.get(&(session.track_index(track)?, slot))
+    }
+
+    pub(crate) fn instrument_scope(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::InstrumentScope> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.instrument_scope(index)
     }
 
     pub(crate) fn grain<'a>(
@@ -515,7 +533,7 @@ impl DeviceMeters {
         (snapshot, actions)
     }
 
-    fn instrument_reader(
+    pub(crate) fn instrument_reader(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -539,6 +557,26 @@ impl DeviceMeters {
         chain: usize,
     ) -> Option<u32> {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
+    }
+
+    pub(crate) fn rack_utility(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        address: ndms_engine::RackAddress,
+        chain: usize,
+        slot: usize,
+    ) -> Option<(
+        f64,
+        &ndms_engine::EffectObserver,
+        &ndms_effects::ActionSender,
+    )> {
+        let rack = self.rack(session, track, address)?;
+        Some((
+            self.rate,
+            rack.effect(chain, slot)?,
+            rack.effect_actions(chain, slot)?,
+        ))
     }
 
     pub(crate) fn rack(
@@ -822,6 +860,7 @@ pub struct Playback {
     remote_input: remote::Input,
     output: Option<Output>,
     dropouts: status_audio::DropoutCounter,
+    diagnostics: diagnostics::Diagnostics,
     dsp_monitor: dsp_monitor::Monitor,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
@@ -833,7 +872,7 @@ pub struct Playback {
     lookahead: Option<HybridCounters>,
     render_workers: Option<usize>,
     hybrid_observer: Option<(GraphStamp, HybridObserver)>,
-    track_peaks: Option<(GraphStamp, Arc<ndms_engine::MixerPeaks>)>,
+    track_peaks: Option<(GraphStamp, crate::studio::RoutingMeters)>,
     remote_levels: Vec<[f32; 2]>,
     device_meters: Option<DeviceMeters>,
     cv_monitors: Option<cv_monitors::CvMonitors>,
@@ -848,10 +887,9 @@ pub struct Playback {
     unpublished_non_routing_edit: Option<GraphChange>,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
+    preferred: device_settings::Preference,
     output_pairs: BTreeMap<String, OutputPairs>,
     output_click: BTreeMap<String, ClickOutput>,
-    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-    preferred: asio::Preference,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_start: asio::StartGuard,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -863,6 +901,7 @@ pub struct Playback {
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_recovery: Option<AsioSelection>,
     pending: Option<GraphRequest>,
+    listener_graph: ListenerGraph,
     hosted_install: Option<(ndms_realtime::HostedAttachReceipt, GraphBindings)>,
     mapped_session: Option<mapped_session::Pending>,
     mapped_output: Option<mapped_session::ApprovedOutput>,
@@ -928,10 +967,9 @@ impl HostedPlan {
         let needs_approval = |slot, device: &serde_json::Value| {
             device["bypassed"] != true
                 && !device["pluginId"].is_null()
-                && !self
-                    .inserts
-                    .iter()
-                    .any(|binding| binding.track == Some(track) && binding.slot == slot)
+                && !self.inserts.iter().any(|binding| {
+                    binding.track == Some(track) && binding.slot == slot && binding.rack.is_none()
+                })
         };
         if needs_approval(None, &row["instrument"])
             || crate::song::array(&row["devices"])
@@ -939,22 +977,21 @@ impl HostedPlan {
                 .enumerate()
                 .any(|(slot, device)| needs_approval(Some(slot), device))
         {
-            return Err("Approve active hosted plug-ins before freezing this track.");
+            return Err("Approve active hosted plug-ins before rendering this track.");
         }
-        crate::freeze::validate_racks(document, track, |rack, chain, slot, plugin| {
+        crate::freeze::validate_racks(document, track, |rack, address, plugin| {
             self.inserts.iter().any(|binding| {
                 binding.track == Some(track)
-                    && binding.slot == Some(rack)
+                    && binding.slot == rack
                     && binding.id == plugin
-                    && binding.rack.as_ref().is_some_and(|leaf| {
-                        leaf.address.drum.is_none()
-                            && leaf.address.chain == chain
-                            && leaf.address.slot == Some(slot)
-                    })
+                    && binding
+                        .rack
+                        .as_ref()
+                        .is_some_and(|leaf| leaf.address == address)
             })
         })?;
         if self.custom.has_unapproved_track_device(track, row) {
-            return Err("Approve active Custom DSP before freezing this track.");
+            return Err("Approve active Custom DSP before rendering this track.");
         }
         Ok(())
     }
@@ -1041,7 +1078,10 @@ impl HostedPlan {
         (cancelled, mosaic): (&AtomicBool, Option<&ndms_instruments::MosaicLoader>),
         (mut ready, attach): (Vec<hosted_loading::Ready>, bool),
     ) -> Result<PreparedGraph, String> {
-        let document = &self.custom.prepare_document(document)?;
+        let document = &hosted_loading::playback_document(
+            self.custom.prepare_document(document)?,
+            &self.inserts,
+        )?;
         if !self.is_active() {
             return Renderer::prepare_with_mosaic_loading(
                 document,
@@ -1152,6 +1192,7 @@ impl HostedPlan {
             let insert = insert.map_err(|error| error.to_string())?;
             workers.push(HostedWorker {
                 binding,
+                facts: hosted_loading::CardFacts::from(&info),
                 automation,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
@@ -1166,7 +1207,17 @@ impl HostedPlan {
             self.policy,
             mosaic,
         )
-        .map(|renderer| PreparedGraph { renderer, workers })
+        .map(|renderer| {
+            // Continuations also need the new strip's latency after a sibling attaches.
+            for worker in &mut workers {
+                if let Some(track) = worker.binding.track
+                    && let Some(frames) = renderer.strip_latency(ndms_engine::NodeId::Track(track))
+                {
+                    worker.facts.latency_ms = 1000.0 * frames as f64 / renderer.sample_rate();
+                }
+            }
+            PreparedGraph { renderer, workers }
+        })
         .map_err(|error| error.to_string())
     }
 
@@ -1199,19 +1250,39 @@ impl HostedPlan {
         })
         .map_err(|error| error.to_string())
     }
+}
 
-    #[cfg(any(
-        unix,
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
-    ))]
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+impl HostedPlan {
     pub fn prepare_offline(
         &self,
         document: &ProjectDocument,
         rate: u32,
         cancelled: &AtomicBool,
     ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
+        self.prepare_hosted_offline(document, rate, cancelled, false)
+    }
+
+    pub(crate) fn prepare_capture(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
+        self.prepare_hosted_offline(document, rate, cancelled, true)
+    }
+
+    fn prepare_hosted_offline(
+        &self,
+        document: &ProjectDocument,
+        rate: u32,
+        cancelled: &AtomicBool,
+        capture: bool,
+    ) -> Result<HostedOfflineRenderer, ndms_export::ExportError> {
         let make_error = ndms_export::ExportError::Encoding;
-        let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
         let mut inserts = Vec::with_capacity(self.inserts.len());
         let mut rack_effects = Vec::new();
         let mut rack_instruments = Vec::new();
@@ -1219,6 +1290,7 @@ impl HostedPlan {
             if cancelled.load(Ordering::Acquire) {
                 return Err(ndms_export::ExportError::Cancelled);
             }
+            let worker = installed_worker("ndms-plugin-host").map_err(make_error)?;
             let mut host = match &binding.binary {
                 Some(binary) => {
                     PluginHost::open_binary(&worker, binding.id, binary, rate, HOST_WAIT)
@@ -1229,6 +1301,26 @@ impl HostedPlan {
             if let Some(state) = initial_state(document, binding).map_err(make_error)? {
                 host.restore_state(&state)
                     .map_err(|error| make_error(error.to_string()))?;
+            }
+            if capture {
+                // The general renderer treats the AU offline property as optional.
+                // A printed clip must not silently use a realtime-only Audio Unit.
+                if matches!(
+                    binding.id,
+                    PluginId::AppleLowPass | PluginId::AuInstrument { .. }
+                ) {
+                    host.set_offline(true)
+                        .map_err(|error| make_error(error.to_string()))?;
+                }
+                if let Some(address) = binding.rack_address()
+                    && address.slot.is_none() != host.info().instrument
+                {
+                    return Err(make_error(if address.slot.is_none() {
+                        "The selected rack plug-in cannot be used as an instrument.".into()
+                    } else {
+                        "The selected rack plug-in cannot be used as an effect.".into()
+                    }));
+                }
             }
             if let Some(address) = binding.rack_address() {
                 match address.slot {
@@ -1413,6 +1505,11 @@ enum HostedTarget<'a> {
     Rack(ndms_session::RackHostedPosition),
 }
 
+fn master_slot(session: &ProjectSession, device: DeviceId) -> Option<usize> {
+    (0..array(&session.document().manifest()["master"]["devices"]).len())
+        .find(|&index| session.master_audio_device_id(index) == Some(device))
+}
+
 fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option<HostedTarget<'a>> {
     if session.stamp().generation != consent.generation {
         return None;
@@ -1426,7 +1523,8 @@ fn resolve_consent<'a>(session: &'a ProjectSession, consent: &Consent) -> Option
                 effect,
             })
         }
-        HostedOwner::Master(index) => {
+        HostedOwner::Master(device) => {
+            let index = master_slot(session, device)?;
             let (_, _, effect) = session.hosted_effect(HostedEffect::Master(index), consent.id)?;
             Some(HostedTarget::Insert {
                 track: None,
@@ -1808,11 +1906,11 @@ impl Playback {
         })
     }
 
-    pub(crate) fn allow_external_midi(&mut self, permission: Option<(u64, i32)>) {
+    pub(crate) fn allow_external_midi(&mut self, permission: impl IntoIterator<Item = (u64, i32)>) {
         self.external_midi.allow(permission);
     }
 
-    pub(crate) fn external_midi_failed(&self) -> bool {
+    pub(crate) fn external_midi_failed(&self) -> impl Iterator<Item = i32> + '_ {
         self.external_midi.failed()
     }
 
@@ -1822,6 +1920,8 @@ impl Playback {
         session: &ProjectSession,
         route: OutputRoute,
     ) -> Result<(), String> {
+        let preference = device_settings::Preference::native(&route);
+        let resume = self.playing.then_some(self.beat);
         self.cancel_mapped_session();
         self.mapped_output = None;
         self.selecting_mapped_output = false;
@@ -1834,22 +1934,26 @@ impl Playback {
         {
             // Exclusive negotiation reserves the endpoint before building the graph.
             if route.mode.is_exclusive() || self.route.mode.is_exclusive() {
-                self.release_output();
+                self.release_output_to_reopen();
             }
             if route.mode.is_exclusive() {
-                self.connect_wasapi_exclusive(ctx, session, route)?;
-                self.preferred.asio = None;
+                self.connect_wasapi_exclusive(ctx, session, route, resume)
+                    .inspect_err(|_| self.retire_unconnected_loads())?;
+                self.preferred = preference;
                 return Ok(());
             }
         }
         self.selecting_mapped_output = true;
-        let result = self.connect_at(ctx, session, route, None, false);
+        let result = self.connect_at(ctx, session, route, resume, NativeConnection::Select);
         if result.is_err() {
             self.selecting_mapped_output = false;
+            self.retire_unconnected_loads();
         } else {
-            #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+            self.preferred = preference;
+            if let Some(beat) = resume.filter(|_| !self.preparing)
+                && let Ok(tempo) = session.playback_tempo()
             {
-                self.preferred.asio = None;
+                self.start_playing(&tempo, beat);
             }
         }
         result
@@ -1861,24 +1965,33 @@ impl Playback {
         session: &ProjectSession,
         mut route: OutputRoute,
         start_at: Option<f64>,
-        change_buffer: bool,
+        reason: NativeConnection,
     ) -> Result<(), String> {
-        let pairs_device = self.restore_output_pairs(&mut route);
-        let settings = &route.settings;
-        if asio_id(settings).is_some() {
+        if asio_id(&route.settings).is_some() {
             return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
         }
+        let pairs_device = self.restore_output_pairs(&mut route);
+        let settings = &route.settings;
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        let negotiation = if change_buffer {
-            Output::negotiate_buffer_change(settings)
-        } else {
-            Output::negotiate_playback(settings)
+        let negotiation = match reason {
+            NativeConnection::ChangeBuffer => Output::negotiate_buffer_change(settings),
+            #[cfg(target_os = "macos")]
+            NativeConnection::Select if settings.buffer_frames.is_some() => {
+                Output::negotiate_buffer_change(settings)
+            }
+            #[cfg(target_os = "linux")]
+            NativeConnection::Resume => Output::negotiate_resume(settings),
+            // An explicit rate must not replace a working route with a fallback clock.
+            NativeConnection::Select if settings.sample_rate.is_some() => {
+                Output::negotiate(settings)
+            }
+            _ => Output::negotiate_playback(settings),
         };
         if let Ok(next) = &negotiation {
             Self::verify_pairs_device(pairs_device.as_deref(), next)?;
         }
-        if change_buffer
+        if reason == NativeConnection::ChangeBuffer
             && let (Some(output), Ok(next)) = (&self.output, &negotiation)
             && output.config().device_id != next.config().device_id
         {
@@ -1929,7 +2042,7 @@ impl Playback {
             let observer =
                 renderer.enable_device_workers(document.as_ref(), 0, None, plan.render_workers)?;
             let device_meters = DeviceMeters::observe(&mut renderer, target)?;
-            let peaks = renderer.observe_track_peaks();
+            let peaks = crate::studio::RoutingMeters::observe(&mut renderer, session);
             let meters = renderer.observe_mixer_levels()?;
             let stereo = renderer
                 .observe_stereo_with_gate(Some(master.clone()), Some(self.stereo_gate.clone()))?;
@@ -2141,6 +2254,7 @@ impl Playback {
         }
         self.transport_changed();
         self.dropouts = Default::default();
+        self.stop_audio_tests();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2286,7 +2400,13 @@ impl Playback {
             if asio_id(&self.route.settings).is_some() {
                 return self.resume_asio(ctx, session, Some(self.beat));
             }
-            self.connect_at(ctx, session, self.route.clone(), Some(self.beat), false)?;
+            self.connect_at(
+                ctx,
+                session,
+                self.route.clone(),
+                Some(self.beat),
+                NativeConnection::Resume,
+            )?;
             if self.preparing {
                 return Ok(());
             }
@@ -2304,8 +2424,13 @@ impl Playback {
         let Some(output) = &mut self.output else {
             return;
         };
-        let frame = tempo.beat_to_frame(beat, output.sample_rate());
-        output.control().seek(frame);
+        if self.listener_graph.transport.is_empty() {
+            let frame = tempo.beat_to_frame(beat, output.sample_rate());
+            output.control().seek(frame);
+        } else {
+            // A stop handler's clock can still be active on the first block.
+            output.control().seek_beat(beat);
+        }
         self.external_midi.playing(true);
         output.control().play();
         self.error = None;
@@ -2321,7 +2446,8 @@ impl Playback {
         if let Some(snapshot) = self.output.as_ref().map(Output::snapshot)
             && snapshot.playing
         {
-            self.beat = if self.session_transport_active(&snapshot)
+            self.beat = if !self.listener_graph.transport.is_empty()
+                || self.session_transport_active(&snapshot)
                 || self.graph_target != Some(snapshot.stamp)
             {
                 snapshot.session_beat
@@ -2335,6 +2461,14 @@ impl Playback {
         self.arrangement_play_anchor = self.beat;
         self.playing = false;
         self.peak = [0.0; 2];
+        // The old stream still plays while its replacement is prepared.
+        if let Some(GraphRequest {
+            destination: GraphDestination::Open { start_at, .. },
+            ..
+        }) = &mut self.pending
+        {
+            *start_at = None;
+        }
     }
 
     pub(crate) fn browser_preview_output_available(&self) -> bool {
@@ -2359,6 +2493,23 @@ impl Playback {
         self.output
             .as_mut()
             .and_then(|output| output.start_sample_preview(samples, rate, start, repeat, gain))
+            .ok_or_else(|| "The audio output could not start the sample preview.".into())
+    }
+
+    pub(crate) fn start_stream_preview(
+        &mut self,
+        stream: ndms_io::PreviewStream,
+        rate: u32,
+        start: u64,
+        repeat: bool,
+        gain: f32,
+    ) -> Result<ndms_io::SamplePreview, String> {
+        if !self.browser_preview_output_available() {
+            return Err("Connect an audio output to hear sample previews.".into());
+        }
+        self.output
+            .as_mut()
+            .and_then(|output| output.start_stream_preview(stream, rate, start, repeat, gain))
             .ok_or_else(|| "The audio output could not start the sample preview.".into())
     }
 
@@ -2435,7 +2586,23 @@ impl Playback {
         self.release_output();
     }
 
+    /// Close a device that cannot stay open beside its replacement. Healthy plug-ins keep
+    /// running until the next graph takes over their live settings.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    fn release_output_to_reopen(&mut self) {
+        let healthy = self
+            .output
+            .as_ref()
+            .is_none_or(|output| output.snapshot().hosted_unavailable == 0);
+        let workers = std::mem::take(&mut self.hosted_workers);
+        self.release_output();
+        if healthy {
+            self.hosted_workers = workers;
+        }
+    }
+
     fn release_output(&mut self) {
+        self.stop_audio_tests();
         self.transport_changed();
         self.cancel_mapped_session();
         self.mapped_output = None;
@@ -2449,7 +2616,9 @@ impl Playback {
         }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
-        self.route.mode = OutputMode::Default;
+        if !self.route.mode.is_exclusive() {
+            self.route.mode = OutputMode::Default;
+        }
         self.playing = false;
         self.peak = [0.0; 2];
         self.disk_observer = None;
@@ -2478,6 +2647,7 @@ impl Playback {
         self.hosted_loads.disconnect();
         self.snapshot = None;
         self.graph_target = None;
+        self.listener_graph = ListenerGraph::default();
         self.render_extent = None;
         self.slots.clear();
         self.studio_requests.clear();
@@ -2494,7 +2664,13 @@ impl Playback {
         ) {
             self.update_graph(ctx, session);
         }
-        // A live approval does not edit the project. poll_hosted_loads connects the new worker.
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if self.output.is_none() && self.pending.is_none() {
+            self.prepare_disconnected_hosted(ctx, session);
+        }
         ctx.request_repaint();
     }
 
@@ -2600,6 +2776,15 @@ impl Playback {
             // An outstanding or rejected edit must be prepared from the latest document.
             change = GraphChange::Routing;
         }
+        if !self.listener_graph.transport.is_empty() {
+            change = match change {
+                GraphChange::Routing | GraphChange::SessionGates => GraphChange::ListenerTempo,
+                GraphChange::Replace
+                | GraphChange::MidiNotes
+                | GraphChange::SessionSlotLength(_) => GraphChange::Tempo,
+                other => other,
+            };
+        }
         if !self.connecting_output()
             && let Some((receipt, bindings)) = &self.hosted_install
             && bindings.change == GraphChange::CustomAudioApproval
@@ -2608,10 +2793,8 @@ impl Playback {
                 self.hosted_install = None;
                 self.custom_audio_attach.clear();
             } else {
-                let changes_tempo =
-                    |edit| matches!(edit, GraphChange::Tempo | GraphChange::StrataTempo { .. });
                 let change = match self.edit_after_custom_audio_attach {
-                    Some((_, prior)) if changes_tempo(prior) || changes_tempo(change) => {
+                    Some((_, prior)) if prior.changes_tempo() || change.changes_tempo() => {
                         GraphChange::Tempo
                     }
                     Some(_) => GraphChange::Replace,
@@ -2623,7 +2806,6 @@ impl Playback {
         }
         let previous_release = self.routing_release.take();
         self.withdraw_device_action();
-        self.external_midi.playing(false);
         // Unpublished revisions are folded into this graph even when their preparation failed.
         let routing_pending = self.pending.as_ref().is_some_and(|job| {
             job.hosted_attach.is_none()
@@ -2645,9 +2827,13 @@ impl Playback {
                     }
                 )
             });
-        let notes_only = change == GraphChange::MidiNotes
-            && self.unpublished_non_routing_edit == Some(GraphChange::MidiNotes);
-        if self.unpublished_non_routing_edit.is_some() && !only_session_gates_pending && !notes_only
+        let same_schedule = matches!(
+            change,
+            GraphChange::MidiNotes | GraphChange::SessionSlotLength(_)
+        ) && self.unpublished_non_routing_edit == Some(change);
+        if self.unpublished_non_routing_edit.is_some()
+            && !only_session_gates_pending
+            && !same_schedule
             || routing_pending
                 && matches!(
                     change,
@@ -2657,15 +2843,22 @@ impl Playback {
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
-            let changes_tempo =
-                |edit| matches!(edit, GraphChange::Tempo | GraphChange::StrataTempo { .. });
-            change = if changes_tempo(change)
-                || self.unpublished_non_routing_edit.is_some_and(changes_tempo)
+            change = if self.unpublished_non_routing_edit == Some(GraphChange::ListenerTempo)
+                && matches!(change, GraphChange::ListenerTempo | GraphChange::Routing)
+            {
+                GraphChange::ListenerTempo
+            } else if change.changes_tempo()
+                || self
+                    .unpublished_non_routing_edit
+                    .is_some_and(GraphChange::changes_tempo)
             {
                 GraphChange::Tempo
             } else {
                 GraphChange::Replace
             };
+        }
+        if !change.continues_midi_routes() {
+            self.external_midi.playing(false);
         }
         self.unpublished_non_routing_edit = (change != GraphChange::Routing).then_some(change);
         self.hosted_permissions
@@ -2688,34 +2881,22 @@ impl Playback {
             }
             return false;
         }
-        let Some(output) = &self.output else {
+        if self.output.is_none() {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            self.prepare_disconnected_hosted(ctx, session);
             return false;
-        };
-        let rate = output.sample_rate();
-        let frames = output
-            .config()
-            .buffer_frames
-            .into_iter()
-            .chain(output.status().callback_frames)
-            .max();
-        let previous = self.hosted_workers.clone();
-        let attempt = self.live_hosted_plan(session).and_then(|plan| {
-            // A revision can publish while another take holds the checked attach path.
-            let plan =
-                self.stage_live_hosted(ctx, session, plan, &previous, (rate, frames), false)?;
-            prepare_graph(
-                ctx,
-                session,
-                plan,
-                rate,
-                frames,
-                previous,
-                GraphDestination::Publish {
-                    beat: self.beat,
-                    change,
-                },
-            )
-        });
+        }
+        let attempt = self.prepare_live_change(
+            ctx,
+            session,
+            GraphDestination::Publish {
+                beat: self.beat,
+                change,
+            },
+        );
         match attempt {
             Ok(job) => {
                 self.pending = Some(job);
@@ -2723,7 +2904,9 @@ impl Playback {
                 self.graph_target = Some(target);
                 let hold_continues = matches!(
                     change,
-                    GraphChange::Routing | GraphChange::SessionSlotLength(_)
+                    GraphChange::Routing
+                        | GraphChange::ListenerTempo
+                        | GraphChange::SessionSlotLength(_)
                 );
                 if hold_continues {
                     let slot = previous_release
@@ -2747,12 +2930,33 @@ impl Playback {
         }
     }
 
+    fn prepare_live_change(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        destination: GraphDestination,
+    ) -> Result<GraphRequest, String> {
+        let output = self.output.as_ref().ok_or("No audio output.")?;
+        let rate = output.sample_rate();
+        let frames = output
+            .config()
+            .buffer_frames
+            .into_iter()
+            .chain(output.status().callback_frames)
+            .max();
+        let previous = self.hosted_workers.clone();
+        let plan = self.live_hosted_plan(session)?;
+        let plan = self.stage_live_hosted(ctx, session, plan, &previous, (rate, frames), false)?;
+        prepare_graph(ctx, session, plan, rate, frames, previous, destination)
+    }
+
     fn retire_unconnected_loads(&mut self) {
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if self.output.is_none() {
+            self.hosted_workers.clear();
             self.hosted_loads.disconnect();
         }
     }
@@ -2929,14 +3133,23 @@ impl Playback {
             workers,
         } = graph;
         // A hosted attach inherits the live MIDI route at the callback boundary.
-        if hosted_attach.is_none()
-            && let Err(error) = self.external_midi.attach(session, &mut renderer)
-        {
-            self.setup_failed(format!("External MIDI output could not start: {error}"));
-            return;
+        if hosted_attach.is_some() {
+            self.external_midi.inherit_clock(&mut renderer);
+        } else {
+            let continuing = matches!(destination, GraphDestination::Publish { change, .. } if change.continues_midi_routes());
+            if let Err(error) = self
+                .external_midi
+                .attach(session, &mut renderer, continuing)
+            {
+                self.setup_failed(format!("External MIDI output could not start: {error}"));
+                return;
+            }
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
-        let track_peaks = Some((target, renderer.observe_track_peaks()));
+        let track_peaks = Some((
+            target,
+            crate::studio::RoutingMeters::observe(&mut renderer, session),
+        ));
         let mut device_meters = match DeviceMeters::observe(&mut renderer, target) {
             Ok(meters) => meters,
             Err(error) => {
@@ -2970,7 +3183,8 @@ impl Playback {
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
-            GraphDestination::Publish { change, .. } => {
+            GraphDestination::Listener { change, .. }
+            | GraphDestination::Publish { change, .. } => {
                 if let Some(output) = &mut self.output {
                     let control = output.control();
                     control.reclaim();
@@ -3014,7 +3228,15 @@ impl Playback {
                         cv_monitors,
                         stereo,
                     };
-                    let result = if let Some(request) = hosted_attach {
+                    let result = if let GraphDestination::Listener { .. } = destination {
+                        control
+                            .publish_listener_preview(
+                                target,
+                                renderer,
+                                change == GraphChange::Tempo,
+                            )
+                            .map(|()| None)
+                    } else if let Some(request) = hosted_attach {
                         // A presentation advance invalidates the previous one-use request.
                         let request = if prepared == target {
                             Ok(request)
@@ -3043,6 +3265,9 @@ impl Playback {
                             GraphChange::MidiNotes => control.publish_midi_notes(target, renderer),
                             GraphChange::Replace => control.publish(target, renderer),
                             GraphChange::Tempo => control.publish_preserving_beat(target, renderer),
+                            GraphChange::ListenerTempo => {
+                                control.publish_listener_tempo(target, renderer)
+                            }
                             GraphChange::StrataTempo { source, effect } => {
                                 control
                                     .publish_strata_tempo(prepared, renderer, source, effect)
@@ -3061,7 +3286,13 @@ impl Playback {
                         .map(|()| None)
                     };
                     match result {
-                        Ok(None) => self.install_bindings(bindings),
+                        Ok(None) => {
+                            self.listener_graph = match destination {
+                                GraphDestination::Listener { preview, .. } => preview,
+                                _ => ListenerGraph::default(),
+                            };
+                            self.install_bindings(bindings);
+                        }
                         Ok(Some(receipt)) => {
                             self.hosted_install = Some((receipt, bindings));
                             ctx.request_repaint();
@@ -3104,6 +3335,7 @@ impl Playback {
                     Ok(()) => {
                         let start_at =
                             start_at.map(|beat| if self.playing { self.beat } else { beat });
+                        self.listener_graph = ListenerGraph::default();
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
                         self.disk_observer = disk_observer;
@@ -3131,7 +3363,7 @@ impl Playback {
                         #[cfg(all(windows, target_pointer_width = "64"))]
                         if let Some(fallback) = route.wasapi_fallback(&error) {
                             if let Err(error) =
-                                self.open_wasapi_shared_fallback(ctx, session, fallback)
+                                self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
                             {
                                 self.setup_failed(error);
                             }
@@ -3184,7 +3416,10 @@ impl Playback {
         mut on_launch: impl FnMut(StudioPlayback),
     ) {
         self.custom_permissions.release_unused_samples();
+        let hold_hosted_attach =
+            recording.transport || recording.strata || self.arrangement_bus_recording;
         if self.external_midi.graph_dirty
+            && !hold_hosted_attach
             && self.output.is_some()
             && self.pending.is_none()
             && self.hosted_install.is_none()
@@ -3192,10 +3427,14 @@ impl Playback {
             self.external_midi.graph_dirty = false;
             self.update_graph(ctx, session);
         }
-        let hold_hosted_attach =
-            recording.transport || recording.strata || self.arrangement_bus_recording;
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
-        self.poll_graph(ctx, session, tempo, hold_hosted_attach);
+        // The panel rechecks the listener's grants and transport before publishing its result.
+        if !matches!(
+            self.pending.as_ref().map(|job| &job.destination),
+            Some(GraphDestination::Listener { .. })
+        ) {
+            self.poll_graph(ctx, session, tempo, hold_hosted_attach);
+        }
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         self.poll_asio_start(ctx, session);
         if self.hosted_install.is_none()
@@ -3267,7 +3506,7 @@ impl Playback {
             .track_peaks
             .as_ref()
             .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
-            .map_or_else(Vec::new, |(_, peaks)| peaks.take());
+            .map_or_else(Vec::new, |(_, meters)| meters.peaks.take());
         self.mixer_master_level = None;
         if let Some((graph, meters)) = &mut self.mixer_reader {
             let current = *graph == snapshot.stamp
@@ -3377,9 +3616,14 @@ impl Playback {
             self.external_midi.playing(false);
             self.playing = false;
             self.peak = [0.0; 2];
+        } else if !self.playing && !playing && !self.preparing && snapshot.stamp == stamp(session) {
+            self.external_midi.monitor_stopped();
         } else if self.playing && playing {
             let session_active = self.session_transport_active(&snapshot);
-            self.beat = if session_active || self.graph_target != Some(snapshot.stamp) {
+            self.beat = if session_active
+                || !self.listener_graph.transport.is_empty()
+                || self.graph_target != Some(snapshot.stamp)
+            {
                 snapshot.session_beat
             } else {
                 tempo.frame_to_beat(position, sample_rate)
@@ -3420,7 +3664,8 @@ impl Playback {
     }
 
     pub(crate) fn parameter_write_available(&self, session: &ProjectSession) -> bool {
-        session.document().manifest()["transport"]["loopOn"] != true
+        (session.document().manifest()["transport"]["loopOn"] != true
+            || crate::record::automation_loop::bounds(session).is_some())
             && !self.connecting_output()
             && self
                 .output
@@ -3552,6 +3797,28 @@ impl Playback {
             .map(|snapshot| snapshot.master_controls)
     }
 
+    pub(crate) fn routing_activity(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<crate::studio::Activity<'_>> {
+        let (graph, meters) = self.track_peaks.as_ref()?;
+        let snapshot = self.snapshot?;
+        (*graph == stamp(session)
+            && *graph == snapshot.stamp
+            && !snapshot.closed
+            && !snapshot.render_faulted
+            && !snapshot.faulted
+            && !self.output.as_ref()?.status().needs_reconnect
+            && (!snapshot.playing || self.playing)
+            && (snapshot.playing
+                || snapshot.session_slots_active
+                || snapshot.peak.iter().any(|v| *v > 0.)))
+        .then_some(crate::studio::Activity {
+            meters,
+            peaks: &self.remote_levels,
+        })
+    }
+
     pub(crate) fn cv_readback(
         &self,
         session: &ProjectSession,
@@ -3599,6 +3866,12 @@ impl Playback {
     }
 
     pub fn status_error(&self) -> Option<&str> {
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        if let Some(fallback) = &self.asio_fallback
+            && self.error.is_none()
+        {
+            return Some(&fallback.reason);
+        }
         self.error.as_deref().or_else(|| {
             self.custom_audio_attach_error
                 .as_deref()
@@ -3678,6 +3951,19 @@ impl Playback {
                     && !snapshot.faulted
                     && !snapshot.render_faulted
             })
+    }
+
+    pub(crate) fn pattern_slot_position(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+        scene: usize,
+    ) -> Option<f64> {
+        if !self.playing || !self.snapshot?.playing || !self.studio_ready(session) {
+            return None;
+        }
+        let slot = self.slots.get(&session.track_index(track)?)?;
+        (slot.active == Some(scene)).then_some(slot.position_millibeats? as f64 / 1000.)
     }
 
     pub fn studio_action(
@@ -3846,12 +4132,12 @@ impl Playback {
 
     pub fn set_record_monitor(
         &mut self,
-        monitor: Option<ndms_io::OutputMonitor>,
+        monitor: Option<Vec<ndms_io::OutputMonitor>>,
     ) -> Result<(), String> {
         self.output
             .as_mut()
             .ok_or("Connect an audio output before enabling monitoring.")?
-            .set_monitor(monitor)
+            .set_monitors(monitor.unwrap_or_default())
             .map_err(|error| error.to_string())
     }
 
@@ -3859,15 +4145,13 @@ impl Playback {
     pub(crate) fn probe_startup_output(&mut self, ctx: &Context) {
         let missing = Arc::new(AtomicBool::new(false));
         self.startup_output_missing = Some(missing.clone());
+        let settings = self.route.settings.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
             .name("ndms-output-discovery".into())
             .spawn(move || {
                 // ALSA advertises virtual plugins even when there is no default PCM.
-                if matches!(
-                    Output::negotiate(&OutputSettings::default()),
-                    Err(ndms_io::IoError::NoDefaultOutput)
-                ) {
+                if Output::negotiate_resume(&settings).is_ok_and(|plan| plan.config().is_silent()) {
                     missing.store(true, Ordering::Relaxed);
                     ctx.request_repaint();
                 }
@@ -4079,12 +4363,13 @@ fn prepare_graph(
     previous: Vec<HostedWorker>,
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
+    let mut document = Playback::live_recording_document(session)?.into_owned();
+    if let GraphDestination::Listener { preview, .. } = &destination {
+        document = preview.apply(document)?;
+    }
     prepare_graph_document(
         ctx,
-        (
-            session,
-            Playback::live_recording_document(session)?.into_owned(),
-        ),
+        (session, document),
         plan,
         rate,
         callback_frames,
@@ -4103,13 +4388,12 @@ fn prepare_graph_document(
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
     let plan = plan.into();
-    let document = plan.project(document)?;
     let silent_inputs = Playback::master_monitor_inputs(session);
     let hardware_routes = Playback::hardware_monitor_routes(session);
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
-        GraphDestination::Publish { beat, .. } => *beat,
+        GraphDestination::Listener { beat, .. } | GraphDestination::Publish { beat, .. } => *beat,
     };
     let ctx = ctx.clone();
     let (sender, incoming) = mpsc::channel();
@@ -4461,7 +4745,9 @@ pub struct Devices {
     drafts: [OutputRoute; 2],
     active_draft: usize,
     editing_device: Option<(usize, String)>,
+    output_names: Vec<String>,
     inventory: Option<Result<DeviceInventory, String>>,
+    settings_audio: Option<Result<Vec<AudioDeviceInfo>, String>>,
 }
 
 impl Devices {
@@ -4473,7 +4759,11 @@ impl Devices {
     }
 
     fn refresh(&mut self) {
+        self.editing_device = None;
+        self.settings_audio = None;
         self.inventory = Some(ndms_io::enumerate().map_err(|error| error.to_string()));
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        self.asio.refresh();
     }
 
     pub fn show(
@@ -4491,187 +4781,24 @@ impl Devices {
         let has_project = session.is_some();
         let mut visible = self.visible;
         let mut action = None;
-        let mut refresh = false;
         egui::Window::new("Audio and MIDI devices")
             .open(&mut visible)
             .default_width(500.0)
             .resizable(true)
             .vscroll(true)
             .show(ctx, |ui| {
-                ui.label(strong("Audio output", 16.0));
-                ui.horizontal(|ui| {
-                    ui.label(secondary("Device"));
-                    if ui.add(quiet_button("Refresh devices")).clicked() {
-                        refresh = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.active_draft, 0, "Primary route");
-                    ui.selectable_value(&mut self.active_draft, 1, "Backup route");
-                });
-                let route = &mut self.drafts[self.active_draft];
-                let draft = &mut route.settings;
-                let active_id = draft.device_id.as_deref();
+                action = self.audio_panel(
+                    ui,
+                    playback,
+                    has_project,
+                    capture_active,
+                    None,
+                    crate::settings::Language::English,
+                );
                 let inventory = self
                     .inventory
                     .as_ref()
                     .and_then(|value| value.as_ref().ok());
-                let audio = inventory.map_or(&[][..], |inventory| inventory.audio.as_slice());
-                let device = select_device(audio, active_id);
-                let label = match (device, active_id) {
-                    (Some(device), None) => format!("System default ({})", device.name),
-                    (Some(device), Some(_)) => device.name.clone(),
-                    (None, None) => "System default".into(),
-                    (None, Some(_)) => "Selected device unavailable".into(),
-                };
-                egui::ComboBox::from_id_salt("output-device")
-                    .selected_text(label)
-                    .width(370.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.device_id, None, "System default");
-                        for device in audio
-                            .iter()
-                            .filter(|device| device.output_channels.is_some_and(|count| count > 0))
-                        {
-                            ui.selectable_value(
-                                &mut draft.device_id,
-                                Some(device.id.clone()),
-                                &device.name,
-                            );
-                        }
-                    });
-                let device = select_device(audio, draft.device_id.as_deref());
-                let device_id = device
-                    .map(|device| device.id.clone())
-                    .or_else(|| draft.device_id.clone());
-                let editing_device = device_id.clone().map(|id| (self.active_draft, id));
-                let saved = device_id
-                    .as_deref()
-                    .and_then(|id| playback.output_pairs.get(id).copied())
-                    .unwrap_or_default();
-                if self.editing_device != editing_device {
-                    saved.write(draft);
-                    self.editing_device = editing_device;
-                }
-                #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-                ui.vertical(|ui| wasapi::select_mode(ui, &mut route.mode));
-                let live = playback
-                    .output
-                    .as_ref()
-                    .filter(|output| {
-                        output.is_available()
-                            && playback.route.mode.is_exclusive() == route.mode.is_exclusive()
-                    })
-                    .map(Output::config);
-                let channels = output_routing::device_output_channels(
-                    device_id.as_deref(),
-                    device.and_then(|device| device.output_channels),
-                    live,
-                );
-                let before = OutputPairs::from(draft);
-                let editable = !playback.preparing && !capture_active && channels > 0;
-                ui.add_enabled_ui(editable, |ui| {
-                    output_routing::pair_picker(
-                        ui,
-                        "Main",
-                        &mut draft.pair,
-                        draft.cue_pair,
-                        channels,
-                    );
-                    cue_channels(ui, draft, channels);
-                    if channels > 1 {
-                        ui.collapsing("Individual channels", |ui| {
-                            ui.horizontal(|ui| {
-                                channel(ui, "Left", &mut draft.pair.left, channels);
-                                channel(ui, "Right", &mut draft.pair.right, channels);
-                            });
-                            if let Some(cue) = &mut draft.cue_pair {
-                                ui.horizontal(|ui| {
-                                    channel(ui, "Cue left", &mut cue.left, channels);
-                                    channel(ui, "Cue right", &mut cue.right, channels);
-                                });
-                            }
-                        });
-                    }
-                });
-                let after = OutputPairs::from(draft);
-                let edited = after != before && draft.validate_channels(channels).is_ok();
-                if let Some(id) = device_id {
-                    let saved = playback.output_click.get(&id).copied().unwrap_or_default();
-                    let mut click = saved;
-                    ui.add_enabled_ui(editable, |ui| {
-                        click.picker(ui, draft.cue_pair.is_some());
-                    });
-                    if edited {
-                        action = Some(crate::Action::SetOutputPairs(id, after));
-                    } else if click != saved {
-                        action = Some(crate::Action::SetClickOutput(id, click));
-                    }
-                }
-                let mut candidate = route.clone();
-                if after == saved {
-                    let available = saved.available(channels);
-                    if channels > 0 && saved.main.at_width(channels) != available.main {
-                        ui.label(secondary(format!(
-                            "Saved Main output unavailable. Using {}.",
-                            channel_label(available.main)
-                        )));
-                    }
-                    if saved.cue.is_some() && available.cue.is_none() {
-                        ui.label(secondary("Saved Cue output unavailable. Cue stays silent."));
-                    }
-                    available.write(&mut candidate.settings);
-                }
-                let routing = candidate.settings.validate_channels(channels);
-                let changed = candidate != playback.route;
-                let label = if playback.output.is_none() {
-                    "Connect output"
-                } else if changed {
-                    "Apply output"
-                } else {
-                    "Reconnect output"
-                };
-                if ui
-                    .add_enabled(
-                        has_project && !playback.preparing && routing.is_ok(),
-                        primary_button(label),
-                    )
-                    .clicked()
-                {
-                    action = Some(crate::Action::Connect(candidate));
-                }
-                if !has_project {
-                    ui.label(secondary("Open or create a project to connect an output."));
-                } else if channels > 0
-                    && let Err(error) = routing
-                {
-                    ui.label(secondary(error.to_string()));
-                }
-                if let Some(Err(error)) = &self.inventory {
-                    ui.label(RichText::new(error).color(DANGER));
-                }
-                if let Some(error) = &playback.error {
-                    ui.label(RichText::new(error).color(DANGER));
-                }
-                #[cfg(all(windows, target_pointer_width = "64"))]
-                if let Some(GraphRequest {
-                    destination: GraphDestination::Open { route, .. },
-                    ..
-                }) = &playback.pending
-                    && let OutputMode::WasapiSharedFallback(reason) = &route.mode
-                {
-                    ui.label(RichText::new(reason).color(WARNING));
-                    ui.label(secondary("Connecting WASAPI shared output."));
-                }
-                #[cfg(all(windows, target_pointer_width = "64"))]
-                {
-                    ui.separator();
-                    if let Some(next) = self.asio.show(ui, playback, has_project, capture_active) {
-                        action = Some(next);
-                    }
-                }
-                ui.separator();
-                playback.device_details(ui);
                 ui.separator();
                 ui.label(strong("MIDI ports", 16.0));
                 if let Some(inventory) = inventory {
@@ -4695,11 +4822,6 @@ impl Devices {
                     }
                 }
             });
-        if refresh {
-            self.refresh();
-            #[cfg(all(windows, target_pointer_width = "64"))]
-            self.asio.refresh();
-        }
         self.visible = visible;
         action
     }
@@ -4718,15 +4840,16 @@ fn select_device<'a>(
         .find(|device| id.map_or(device.is_default_output, |id| device.id == id))
 }
 
-fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
+fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16, names: &[String]) {
     let available = output_routing::choices(channels)
         .find(|pair| !pair.overlaps(draft.pair))
         .or_else(|| {
             let mut free =
                 (0..channels).filter(|ch| *ch != draft.pair.left && *ch != draft.pair.right);
+            let left = free.next()?;
             Some(ChannelPair {
-                left: free.next()?,
-                right: free.next()?,
+                left,
+                right: free.next().unwrap_or(left),
             })
         });
     let mut enabled = draft.cue_pair.is_some();
@@ -4740,7 +4863,7 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
         draft.cue_pair = available.filter(|_| enabled);
     }
     if let Some(cue) = &mut draft.cue_pair {
-        output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels);
+        output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
     }
 }
 
@@ -4783,7 +4906,8 @@ fn cue_selection_uses_free_outputs_and_can_be_disabled_after_reconnect() {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| cue_channels(ui, draft, channels));
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| cue_channels(ui, draft, channels, &[]));
             },
         );
         output
@@ -5659,18 +5783,51 @@ mod hosted_tests {
     #[ignore = "requires self-built NDMS VST2/VST3 fixtures and sibling ndms-plugin-host"]
     fn selected_binary_uses_the_same_approval_and_state_for_live_and_offline_rendering()
     -> Result<(), Box<dyn std::error::Error>> {
+        exercise_selected_binary(false)
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    #[ignore = "requires self-built VST2/VST3 sidechain fixtures and sibling ndms-plugin-host"]
+    fn f0442_selected_binary_receives_the_key_in_live_playback_and_wav_export()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_selected_binary(true)
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn exercise_selected_binary(keyed: bool) -> Result<(), Box<dyn std::error::Error>> {
         use ndms_plugins::{BinaryFormat, StagedBinary};
         use serde_json::json;
 
         for (format, variable, id) in [
             (
                 BinaryFormat::Vst2,
-                "NDMS_TEST_VST2_FIXTURE",
+                if keyed {
+                    "NDMS_TEST_VST2_KEY"
+                } else {
+                    "NDMS_TEST_VST2_FIXTURE"
+                },
                 "vst2:4e444732",
             ),
             (
                 BinaryFormat::Vst3,
-                "NDMS_TEST_VST3_FIXTURE",
+                if keyed {
+                    "NDMS_TEST_VST3_KEY"
+                } else {
+                    "NDMS_TEST_VST3_FIXTURE"
+                },
                 "vst3:4e444d53544553544741494e56335431",
             ),
         ] {
@@ -5701,6 +5858,15 @@ mod hosted_tests {
             )?;
             let document = ProjectDocument::open(&bundle)?;
             let reference = Renderer::prepare(&document, 48_000)?.render(1024, 128)?;
+            let document = if keyed {
+                let mut manifest = document.manifest().clone();
+                let mut key = manifest["tracks"][0].clone();
+                key["mainOutput"] = json!(-1);
+                manifest["tracks"].as_array_mut().unwrap().push(key);
+                document.with_manifest(manifest)?
+            } else {
+                document
+            };
             let mut session = ProjectSession::new(document);
             let track = session.track_id(0).unwrap();
             session.apply(
@@ -5712,6 +5878,19 @@ mod hosted_tests {
                 }],
             )?;
             let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            if keyed {
+                session.apply(
+                    session.stamp(),
+                    &[Command::SetTrackSidechain {
+                        track,
+                        device_index: Some(0),
+                        source: session.track_id(1),
+                        part: None,
+                        tap_pre: Some(true),
+                        gain_db: None,
+                    }],
+                )?;
+            }
             let mut plugin = PluginHost::open_binary(
                 &installed_worker("ndms-plugin-host")?,
                 plugin_id,
@@ -5771,8 +5950,14 @@ mod hosted_tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let wet = ndms_media::Audio::read(&destination)?;
+            let live_gain = if keyed { 1.25 } else { 0.25 };
+            let offline_gain = if keyed && format == BinaryFormat::Vst3 {
+                -live_gain
+            } else {
+                live_gain
+            };
             for (sample, dry) in wet.frames[512].iter().zip(reference.frames[512]) {
-                assert!((sample - dry * 0.25).abs() < 1.0e-6);
+                assert!((sample - dry * offline_gain).abs() < 1.0e-6);
             }
             let mut graph = plan.clone().prepare_live(
                 session.document(),
@@ -5786,13 +5971,22 @@ mod hosted_tests {
                 graph.renderer.hosted_telemetry().minimum_pipeline_frames,
                 128
             );
+            let strip = graph
+                .renderer
+                .strip_latency(ndms_engine::NodeId::Track(0))
+                .unwrap();
+            assert_eq!(strip, ndms_plugins::BLOCK_FRAMES);
+            assert_eq!(
+                graph.workers[0].facts.latency_ms,
+                1000.0 * strip as f64 / 48_000.0
+            );
             let mut output = [[0.0; 2]; 128];
             for _ in 0..4 {
                 graph.renderer.process(&mut output);
                 std::thread::sleep(Duration::from_millis(15));
             }
             for (sample, dry) in output[32].iter().zip(reference.frames[512]) {
-                assert!((sample - dry * 0.25).abs() < 1.0e-6);
+                assert!((sample - dry * live_gain).abs() < 1.0e-6);
             }
 
             drop(graph);
@@ -5805,6 +5999,12 @@ mod hosted_tests {
                 Vec::new(),
                 &cancel,
             )?;
+            let expected_ms = 1000.0
+                * graph
+                    .renderer
+                    .strip_latency(ndms_engine::NodeId::Track(0))
+                    .unwrap() as f64
+                / graph.renderer.sample_rate();
             let target = stamp(&session);
             playback.hosted_workers = graph.workers;
             playback.graph_target = Some(target);
@@ -5816,12 +6016,17 @@ mod hosted_tests {
                 std::thread::yield_now();
             }
             assert_eq!(playback.mcp_hosted_automation(&session).len(), 1);
+            let facts = playback.track_hosted_facts(&session);
+            let facts = facts.get(&device).unwrap();
+            assert_eq!(facts.parameters, 1);
+            assert_eq!(facts.latency_ms, expected_ms);
             playback
                 .snapshot
                 .as_mut()
                 .unwrap()
                 .hosted_callback_exceeds_pipeline = true;
             assert!(playback.mcp_hosted_automation(&session).is_empty());
+            assert!(playback.track_hosted_facts(&session).is_empty());
             playback
                 .snapshot
                 .as_mut()
@@ -5841,6 +6046,19 @@ mod hosted_tests {
 
             let reopened = ProjectSession::new(session.document().clone());
             assert!(!playback.hosted_plan(&reopened)?.is_active());
+            assert!(playback.track_hosted_facts(&reopened).is_empty());
+            session.apply(
+                session.stamp(),
+                &[
+                    Command::RemoveDevice { device },
+                    Command::InsertHostedPlugin {
+                        track,
+                        index: 0,
+                        plugin_id,
+                    },
+                ],
+            )?;
+            assert!(playback.track_hosted_facts(&session).is_empty());
         }
         Ok(())
     }

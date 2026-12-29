@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::playback::cv_monitors::CvReadback;
+use crate::playback::{GraphChange, ListenerGraph, cv_monitors::CvReadback};
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
@@ -30,6 +30,7 @@ pub(super) struct EventWatch {
     selection: Option<Value>,
     status: Vec<ListenerStatus>,
     mix: Vec<(Fader, f64)>,
+    graph: ListenerGraph,
 }
 
 #[derive(Clone, Default)]
@@ -207,12 +208,16 @@ impl EventWatch {
             self.active = None;
             self.stamp = session.stamp();
         }
-        self.mix = self
-            .listener
-            .preview(session)
-            .map(|preview| mix_changes(session, preview))
-            .unwrap_or_default();
+        self.update_controls(session);
         Ok(())
+    }
+
+    fn update_controls(&mut self, session: &ProjectSession) {
+        if let Some(preview) = self.listener.preview(session) {
+            self.mix = mix_changes(session, preview);
+            self.graph =
+                ListenerGraph::changes(session, preview, self.listener.preview_tempo(session));
+        }
     }
 
     pub(super) fn observe(
@@ -360,14 +365,39 @@ impl EventWatch {
         show_listeners(ui, self.listener.listeners(), Some(self));
         if let Some(preview) = self.listener.preview(session) {
             ui.label("Temporary project preview");
-            if !self.mix.is_empty() {
-                ui.label("Track volume and pan changes are live until playback stops.");
-            }
-            let tempo = &preview.manifest()["transport"]["bpm"];
-            if tempo != &session.document().manifest()["transport"]["bpm"]
-                && let Some(bpm) = tempo.as_f64()
-            {
+            ui.label("Temporary changes clear on playback start, stop or watch exit.");
+            let before = session.document().manifest();
+            let after = preview.manifest();
+            let transport = &after["transport"];
+            if let Some(bpm) = self.listener.preview_tempo(session) {
                 ui.label(format!("Preview tempo {bpm} BPM"));
+            }
+            if ["loopOn", "loopStart", "loopEnd"]
+                .iter()
+                .any(|&key| transport[key] != before["transport"][key])
+            {
+                if transport["loopOn"] == true {
+                    ui.label(format!(
+                        "Preview loop {} – {} beats",
+                        transport["loopStart"], transport["loopEnd"]
+                    ));
+                } else {
+                    ui.label("Preview loop off");
+                }
+            }
+            for (index, track) in crate::song::array(&after["tracks"]).iter().enumerate() {
+                let previous = &before["tracks"][index]["sends"];
+                for (bus, level) in crate::song::array(&track["sends"]).iter().enumerate() {
+                    if *level != previous[bus]
+                        && let Some(value) = level.as_f64()
+                    {
+                        ui.label(format!(
+                            "Track {} · Send {} · {value:.2}",
+                            index + 1,
+                            bus + 1
+                        ));
+                    }
+                }
             }
         }
         stop.then_some(Intent::StopWatch)
@@ -451,6 +481,46 @@ fn mix_changes(session: &ProjectSession, preview: &ProjectDocument) -> Vec<(Fade
 }
 
 impl ScriptPanel {
+    pub(crate) fn manual_controls(
+        &mut self,
+        session: &ProjectSession,
+        commands: &[ndms_session::Command],
+    ) {
+        if let Some(watch) = &mut self.watch
+            && watch.listener.release_manual_controls(session, commands)
+        {
+            watch.update_controls(session);
+        }
+    }
+
+    // Use the same read-only view as playback. The project, history, clip data
+    // and transport used for editing and saving stay on the original revision.
+    pub(crate) fn show_listener_controls(
+        &self,
+        workspace: &mut crate::Workspace,
+        was_visible: bool,
+    ) -> bool {
+        use crate::song::{array, track_palette_index, track_title};
+        let preview = self
+            .watch
+            .as_ref()
+            .and_then(|watch| watch.listener.preview(&workspace.session));
+        if preview.is_none() && !was_visible {
+            return false;
+        }
+        let document = preview.unwrap_or_else(|| workspace.session.document());
+        let rows = array(&document.manifest()["tracks"]);
+        for (index, (track, row)) in workspace.song.tracks.iter_mut().zip(rows).enumerate() {
+            track.title = track_title(row, index);
+            track.color = track_palette_index(rows, index);
+            track.mute = row["mute"].as_bool().unwrap_or(false);
+            track.solo = row["solo"].as_bool().unwrap_or(false);
+            track.volume = row["volume"].as_f64().unwrap_or(1.);
+            track.pan = row["pan"].as_f64().unwrap_or(0.);
+        }
+        preview.is_some()
+    }
+
     pub(crate) fn midi_event(
         &mut self,
         ctx: &Context,
@@ -505,6 +575,12 @@ impl ScriptPanel {
         }
     }
 
+    pub(crate) fn listener_graph(&self, session: &ProjectSession) -> Option<&ListenerGraph> {
+        let watch = self.watch.as_ref()?;
+        watch.listener.preview(session)?;
+        Some(&watch.graph)
+    }
+
     pub(crate) fn mix_previews(&self, session: &ProjectSession) -> &[(Fader, f64)] {
         self.watch
             .as_ref()
@@ -548,6 +624,7 @@ impl ScriptPanel {
             listener,
             stamp: session.stamp(),
             mix: Vec::new(),
+            graph: ListenerGraph::default(),
         });
         Ok(())
     }
@@ -567,11 +644,26 @@ impl ScriptPanel {
         playback: Option<ListenerPlayback<'_>>,
         server: Option<&ndms_mcp::McpServer>,
         devices: &mut crate::devices_editor::DeviceEditor,
-    ) {
+    ) -> GraphChange {
         let cv = playback.as_ref().and_then(|p| p.cv);
         if let Some(watch) = &mut self.watch {
             watch.update_stream(cv);
         }
+        let clock = |session: &ProjectSession| {
+            let transport = &session.document().manifest()["transport"];
+            (
+                session.tempo_overridden(),
+                transport["bpm"].as_f64(),
+                transport["loopOn"].as_bool(),
+                transport["loopStart"].as_f64(),
+                transport["loopEnd"].as_f64(),
+            )
+        };
+        let before = self
+            .pending
+            .as_ref()
+            .filter(|run| matches!(run.purpose, Purpose::Event))
+            .map(|_| clock(session));
         self.poll_run(
             session,
             ctx,
@@ -596,6 +688,11 @@ impl ScriptPanel {
             self.revoke_review();
             self.feedback = Some(Err(error));
             ctx.request_repaint();
+        }
+        match before {
+            Some(before) if before != clock(session) => GraphChange::ListenerTempo,
+            Some(_) => GraphChange::Routing,
+            None => GraphChange::Replace,
         }
     }
 

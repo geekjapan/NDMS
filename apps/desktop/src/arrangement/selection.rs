@@ -138,6 +138,15 @@ impl Arrangement {
                     stamp: drag.stamp,
                 });
                 self.paste_cursor = end;
+                if released
+                    && let Some(range) = &self.time_range
+                    && let Ok(tracks) = self.range_tracks(session, song, range)
+                {
+                    self.bounce_source = Some(crate::freeze::BounceSource {
+                        tracks: clip_tracks(&tracks),
+                        beats: range.beats,
+                    });
+                }
             }
         }
         if released {
