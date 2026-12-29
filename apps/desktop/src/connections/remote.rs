@@ -416,7 +416,7 @@ impl RemotePanel {
                     ui.label(theme::secondary("Loopback only"));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(theme::GREEN, "Listening");
+                    ui.colored_label(theme::GREEN, format!("Listening · {}", self.hub.host_name()));
                     ui.hyperlink_to(
                         format!("Open client at {address}"),
                         format!("http://{address}/"),

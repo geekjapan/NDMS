@@ -6,6 +6,7 @@
 mod articulations;
 mod controls;
 mod focus;
+mod host;
 mod listener_policy;
 mod local_address;
 mod network;
@@ -235,6 +236,7 @@ struct TransportFlags {
 }
 
 struct Peer {
+    via: &'static str,
     device: Option<String>,
     selection: ClientSettings,
     held: BTreeMap<u8, HeldNote>,
@@ -391,6 +393,7 @@ impl RemoteHub {
             ));
         }
         self.stopping = None;
+        self.name = host::computer_name();
         // The listener cannot authorize a WebSocket until the previous grants are cleared.
         let mut core = lock(&self.core);
         let private = policy.is_private();
@@ -442,6 +445,10 @@ impl RemoteHub {
 
     pub fn address(&self) -> Option<SocketAddr> {
         self.server.as_ref().map(|server| server.address)
+    }
+
+    pub fn host_name(&self) -> &str {
+        &self.name
     }
 
     pub fn is_private(&self) -> bool {
@@ -1069,7 +1076,7 @@ impl Core {
         peer.device = Some(device.id.clone());
         peer.selection = client;
         peer.selection.screen = clean_screen(&peer.selection.screen);
-        let mut welcome = json!({"t":"welcome","v":VERSION,"id":device.id,"name":device.name,"host":host,"conn":connection,"via":"wifi"});
+        let mut welcome = json!({"t":"welcome","v":VERSION,"id":device.id,"name":device.name,"host":host,"conn":connection,"via":peer.via});
         if let Some(token) = token {
             welcome["token"] = json!(token);
         }

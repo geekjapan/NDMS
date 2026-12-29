@@ -769,6 +769,7 @@ mod tests {
             core.connections.insert(
                 1,
                 Peer {
+                    via: "wifi",
                     device: Some(device.id),
                     selection: Default::default(),
                     held: Default::default(),

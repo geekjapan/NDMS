@@ -147,6 +147,10 @@ fn pinned_envelopes_permissions_and_mixer_gestures_use_shared_undo() {
     let device = welcome["id"].as_str().unwrap();
     hub.tick(&mut session, &mut transport, |_| {});
     let project = first.until(|packet| packet["t"] == "proj");
+    assert!(!hub.host_name().is_empty());
+    assert_eq!(welcome["host"], hub.host_name());
+    assert_eq!(project["host"], welcome["host"]);
+    assert_eq!(welcome["via"], "wifi");
     assert_eq!(project["tracks"][0]["name"], "Synthetic");
     assert_eq!(project["you"], json!(track));
     assert_eq!(project["access"], "play");

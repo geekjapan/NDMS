@@ -50,6 +50,7 @@ const MAX_MESSAGE: usize = 8 * 1024;
 struct Service {
     core: Arc<Mutex<Core>>,
     name: String,
+    via: &'static str,
     address: SocketAddr,
     policy: ListenerPolicy,
     shutdown: watch::Receiver<bool>,
@@ -83,7 +84,7 @@ impl Running {
         approved: Option<ApprovedBinding>,
     ) -> io::Result<Self> {
         let bind_ip = policy.bind_address()?;
-        let address_watch = if policy.is_private() {
+        let (address_watch, kind) = if policy.is_private() {
             let approved = match approved {
                 Some(approved) if approved.binding.address == bind_ip => approved,
                 Some(_) => return Err(io::ErrorKind::InvalidInput.into()),
@@ -94,9 +95,9 @@ impl Running {
                     automatic: false,
                 },
             };
-            Some(AddressWatch::start(approved)?)
+            (Some(AddressWatch::start(approved)?), approved.binding.kind)
         } else {
-            None
+            (None, None)
         };
         let listener = TcpListener::bind((bind_ip, port))?;
         listener.set_nonblocking(true)?;
@@ -114,6 +115,7 @@ impl Running {
         let state = Service {
             core: Arc::clone(&core),
             name,
+            via: crate::host::link_badge(kind),
             address,
             policy,
             shutdown: exit.clone(),
@@ -300,6 +302,7 @@ async fn connect(service: Service, mut socket: WebSocket) {
         core.connections.insert(
             id,
             Peer {
+                via: service.via,
                 device: None,
                 selection: Default::default(),
                 held: BTreeMap::new(),
