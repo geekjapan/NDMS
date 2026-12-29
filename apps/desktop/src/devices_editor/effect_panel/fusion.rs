@@ -12,6 +12,25 @@ use crate::{
 
 const MORPH: usize = 2;
 const DIRECTION: usize = 3;
+const ALGORITHM: usize = 4;
+const RESOLUTION: usize = 5;
+const ALGORITHMS: [&str; 15] = [
+    "Spectral",
+    "Weave",
+    "Braid",
+    "Pulse",
+    "Shape Smooth",
+    "Shape Crisp",
+    "Harmonic",
+    "Resonate",
+    "Clear",
+    "Lattice",
+    "Fracture",
+    "Voice",
+    "Convolve",
+    "Mosaic",
+    "Transplant",
+];
 const CHANNELS: [(&str, usize); 3] = [("Morph", 23), ("Input A", 28), ("AUX", 33)];
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -20,6 +39,32 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         2 => filters(ui, panel),
         _ => pad(ui, panel),
     }
+    ui.horizontal_wrapped(|ui| {
+        let last = (ALGORITHMS.len() - 1) as f64;
+        let current = (panel.value(ALGORITHM) * last).round() as usize;
+        let mut selected = current;
+        egui::ComboBox::from_id_salt("fusion-algorithm")
+            .width(ui.available_width().min(118.0))
+            .truncate()
+            .show_index(ui, &mut selected, ALGORITHMS.len(), |i| ALGORITHMS[i])
+            .on_hover_text("Algorithm");
+        if selected != current {
+            panel.set(ALGORITHM, selected as f64 / last);
+        }
+        let resolution = (panel.value(RESOLUTION) * 2.0).round() as usize;
+        for (i, name) in ["Fast", "Balanced", "Fine"].into_iter().enumerate() {
+            if ui
+                .add_enabled(
+                    !matches!(selected, 6 | 7 | 13),
+                    egui::Button::selectable(resolution == i, name),
+                )
+                .on_hover_text("Resolution")
+                .clicked()
+            {
+                panel.set(RESOLUTION, i as f64 / 2.0);
+            }
+        }
+    });
 }
 
 fn pad(ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -256,6 +301,54 @@ mod tests {
         tests::{button, drag, frame, plot, session},
     };
     use crate::devices_editor::tests::test_context;
+
+    #[test]
+    fn fusion_mode_controls_route_undo_redo_and_reopen_at_the_selected_latency() {
+        use crate::playback::RoutingEdit;
+        use ndms_project::ProjectDocument;
+        let ctx = test_context();
+        let mut song = session(29);
+        let latency = |doc: &ProjectDocument| {
+            let row = &doc.manifest()["tracks"][0]["devices"][0];
+            Effect::prepare(row, 48_000, 128).unwrap().latency_frames()
+        };
+        let first = frame(&ctx, &song, vec![]).0;
+        frame(&ctx, &song, click(painted_text(&first, "Spectral")));
+        let menu = frame(&ctx, &song, vec![]).0;
+        let (_, edits) = frame(&ctx, &song, click(painted_text(&menu, "Pulse")));
+        assert!(
+            matches!(edits[..], [Command::SetDeviceParameter { index: ALGORITHM, value, .. }] if value == 3.0 / 14.0)
+        );
+        let before = RoutingEdit::before(&song);
+        song.apply(song.stamp(), &edits).unwrap();
+        assert!(before.morphing_inserts_only(&song));
+        assert_eq!(latency(song.document()), 512);
+        let panel = frame(&ctx, &song, vec![]).0;
+        let (_, edits) = frame(&ctx, &song, click(painted_text(&panel, "Fine")));
+        assert!(matches!(
+            edits[..],
+            [Command::SetDeviceParameter {
+                index: RESOLUTION,
+                value: 1.0,
+                ..
+            }]
+        ));
+        song.apply(song.stamp(), &edits).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fusion.nota");
+        ndms_storage::save_as(song.document(), &path).unwrap();
+        assert_eq!(latency(&ProjectDocument::open(&path).unwrap()), 1024);
+        for (undo, frames) in [(true, 512), (true, 2048), (false, 512), (false, 1024)] {
+            let before = RoutingEdit::before(&song);
+            if undo {
+                song.undo(song.stamp()).unwrap();
+            } else {
+                song.redo(song.stamp()).unwrap();
+            }
+            assert!(before.morphing_inserts_only(&song));
+            assert_eq!(latency(song.document()), frames);
+        }
+    }
 
     #[test]
     fn pad_drag_updates_both_axes_in_one_undo_and_rejects_stale_release() {
