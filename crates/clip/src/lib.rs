@@ -27,6 +27,7 @@ use serde_json::Value;
 use warp::{WarpPlayback, WarpSource};
 
 pub use pages::{ClipPages, PAGE_FRAMES, PageObserver, PageRequest, PageStats, PageWindow};
+pub use retained::on_project_clock;
 pub use tempo::ClipTempo;
 pub use warp::{
     WarpActivation, WarpCache, WarpPcm, WarpRequest, WarpWork, warp_play_window,
@@ -268,17 +269,7 @@ impl Clip {
         if !matches!(channels, 1 | 2) {
             return Err(invalid("expected mono or stereo clip audio"));
         }
-        let source_offset = finite(clip, "sourceOffsetFrames", 0.0)?;
-        if source_offset < 0.0 {
-            return Err(invalid("has an invalid source offset"));
-        }
-        let available = audio.frames().saturating_sub(source_offset as usize);
-        let length_frames = setting::<i64>(clip, "lengthFrames", 0)?;
-        let source_length = if length_frames > 0 {
-            available.min(usize::try_from(length_frames).unwrap_or(usize::MAX))
-        } else {
-            available
-        };
+        let (source_offset, source_length) = source_region(clip, audio.frames())?;
         let gain = sample_value(clip, "gain", 1.0)?;
         let start_beat = finite(clip, "startBeat", 0.0)?;
         let retained = if active {
@@ -883,6 +874,22 @@ fn settle(frame: f64) -> f64 {
     } else {
         frame
     }
+}
+
+/// The source offset and the frames that play from it (Track.cpp:73).
+fn source_region(clip: &Value, source_frames: usize) -> Result<(f64, usize), ClipError> {
+    let offset = finite(clip, "sourceOffsetFrames", 0.0)?;
+    if offset < 0.0 {
+        return Err(invalid("has an invalid source offset"));
+    }
+    let available = source_frames.saturating_sub(offset as usize);
+    let length = setting::<i64>(clip, "lengthFrames", 0)?;
+    let length = if length > 0 {
+        available.min(usize::try_from(length).unwrap_or(usize::MAX))
+    } else {
+        available
+    };
+    Ok((offset, length))
 }
 
 fn validate_frame(frame: f64) -> Result<(), ClipError> {

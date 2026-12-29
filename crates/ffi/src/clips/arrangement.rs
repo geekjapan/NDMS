@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::borrow::Cow;
+
 use ndms_session::{AudioRegion, AudioSource, end_moved_timing, whole_frames};
 use serde_json::{Value, json};
 
@@ -41,6 +43,23 @@ pub(crate) fn clip_end(engine: &Engine, kind: &str, clip: &Value) -> Option<f64>
 /// Source frames that one second of an unwarped clip plays, with its pitch.
 pub(super) fn source_rate(clip: &Value, sample_rate: f64) -> f64 {
     sample_rate * (field(clip, "pitchSemitones", 0.0) / 12.0).exp2()
+}
+
+/// A clip that keeps its own timing, as the ordinary clip that sounds the same. A range copy cuts
+/// its pieces from this one (deliberately unlike audioSlice, ClipHelpers.h, which reads another
+/// position than the one heard).
+pub(super) fn heard_clip<'a>(
+    engine: &Engine,
+    kind: &str,
+    clip: &'a Value,
+) -> Result<Cow<'a, Value>, NotaResult> {
+    if kind != AUDIO || clip["retainedTiming"].is_null() {
+        return Ok(Cow::Borrowed(clip));
+    }
+    let frames = source_sample(engine, clip).ok_or(INVALID)?.frame_count();
+    ndms_session::on_project_clock(clip, frames, engine.tempo())
+        .map(Cow::Owned)
+        .map_err(|_| INVALID)
 }
 
 fn shaped_value(a: &Value, b: &Value, t: f64) -> f64 {

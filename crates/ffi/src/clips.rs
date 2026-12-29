@@ -8,6 +8,8 @@ mod consolidate;
 mod levels;
 mod media;
 mod occurrence;
+#[cfg(test)]
+mod range_copy_tests;
 mod ranges;
 mod takes;
 #[cfg(test)]

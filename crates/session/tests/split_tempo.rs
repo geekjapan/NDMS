@@ -441,6 +441,41 @@ fn time_inserted_before_or_inside_a_kept_clip_puts_it_on_the_project_clock() {
     };
     near(&moved["startBeat"], 0.75);
     assert!(moved["retainedTiming"].is_null());
+
+    // A cut moves only the edge it makes, so the last piece ends with the material and not where
+    // the kept seconds stopped it (audioCarveRightInto, ClipHelpers.h:210).
+    for reversed in [false, true] {
+        let held = with(retained(0.25, [1. / 6., 2.5]), json!({"reversed":reversed}));
+        let (_root, mut session) = project(with(warped(), held), &remapped());
+        insert(&mut session, 1.7, 1.);
+        let [left, right] = &clips(&session)[..] else {
+            panic!("expected two clips");
+        };
+        let window = |clip: &Value| ["warpPlayStart", "warpPlayEnd"].map(|key| clip[key].clone());
+        let total = warped()["warpBeats"].as_f64().unwrap();
+        let ([a, b], [c, d]) = (window(left), window(right));
+        let edges = if reversed {
+            [total - 1.45, total, 0., total - 1.45]
+        } else {
+            [0., 1.45, 1.45, total]
+        };
+        for (edge, expected) in [a, b, c, d].iter().zip(edges) {
+            near(edge, expected);
+        }
+        assert!(left["retainedTiming"].is_null() && right["retainedTiming"].is_null());
+    }
+
+    // The length of a loop is no part of what kept timing depends on (Track.h:142).
+    let looped = json!({"loop":{"begin":0.25, "end":1.75, "offset":0.5, "duration":5.}});
+    let held = with(retained(0.25, [1. / 6., 2.5]), looped);
+    let (_root, mut session) = project(with(json!({"startBeat":0.25}), held), &remapped());
+    insert(&mut session, 1.7, 1.);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    near(&left["loop"]["duration"], 1.45);
+    near(&right["loop"]["duration"], 3.55);
+    assert!(!left["retainedTiming"].is_null() && right["retainedTiming"].is_null());
 }
 
 #[test]
