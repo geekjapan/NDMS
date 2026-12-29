@@ -266,7 +266,7 @@ fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
 #[test]
 fn auto_shift_shows_controls_for_the_selected_view() {
     let ctx = editor::test_context();
-    let mut song = session(10);
+    let song = session(10);
     let labels = |song: &ProjectSession, expected: &[&str], next: &str| {
         let output = frame(&ctx, song, vec![]).0;
         for label in expected {
@@ -288,9 +288,10 @@ fn auto_shift_shows_controls_for_the_selected_view() {
         )
         .is_empty()
     );
-    let compact = labels(&song, &["Fine", "Range", "Dry/Wet"], "Compact");
-    song.apply(song.stamp(), &compact).unwrap();
-    labels(&song, &["Amount", "Speed", "Human", "Dry/Wet"], "Compact");
+    assert!(labels(&song, &["Fine", "Range", "Dry/Wet"], "MIDI").is_empty());
+    assert!(labels(&song, &["Note target", "Glide", "Bend"], "Trace").is_empty());
+    let (wide, _) = frame_with_live(&ctx, &song, vec![], 700., None);
+    assert!(editor::text_position(&wide.shapes, "Low").x > plot(&wide).right());
 }
 
 #[test]

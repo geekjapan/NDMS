@@ -554,3 +554,44 @@ fn f2014_compact_filter_tabs_between_the_graph_and_readouts() {
         song.apply(song.stamp(), &edits).unwrap();
     }
 }
+
+#[test]
+fn auto_shift_header_sets_the_saved_size_and_modular_size_stays_local() {
+    let ctx = editor::test_context();
+    ctx.enable_accesskit();
+    let mut song = panel::session(10);
+    let track = song.track_id(0).unwrap();
+    let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let original = song.document().manifest().clone();
+    let mut editor = DeviceEditor::default();
+    editor.select_one(Some(device));
+    let mut draw = |song: &ProjectSession, events| {
+        editor::frame_with_events_at_height(&ctx, &mut editor, song, track, events, 1000.)
+    };
+    for (button, value) in [("Small device view", 1.), ("Large device view", 0.)] {
+        let current = draw(&song, vec![]).0;
+        let target = node(&current, button, Action::Click);
+        let (_, commands) = draw(&song, vec![act(target, Action::Click, None)]);
+        assert!(
+            matches!(&commands[..],[Command::SetDeviceParameter{device:d,index:36,value:v}] if *d==device && *v==value)
+        );
+        song.apply(song.stamp(), &commands).unwrap();
+        let (size, trace) = if value == 1. {
+            (ModularCardSize::Large, true)
+        } else {
+            (ModularCardSize::Small, false)
+        };
+        let rendered = modular(&ctx, &song, size, 248.);
+        assert_eq!(
+            editor::find_text_position(&rendered.shapes, "Trace").is_some(),
+            trace
+        );
+        assert_eq!(
+            song.document().manifest()["tracks"][0]["devices"][0]["params"][36],
+            value
+        );
+    }
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &original);
+}
