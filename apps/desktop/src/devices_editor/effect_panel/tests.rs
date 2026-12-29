@@ -1236,7 +1236,13 @@ fn f2014_prism_crossovers_and_ratios() {
     type_graph(
         21,
         None,
-        |r| r.left_center() + egui::vec2(r.width() * 0.318, 0.),
+        |r| {
+            r.left_center()
+                + egui::vec2(
+                    r.width() * ndms_effects::builtin_parameters(21).unwrap()[3].default,
+                    0.,
+                )
+        },
         &[("200 Hz", 3, 1. / 3.), ("2 kHz", 4, 2. / 3.)],
     );
     type_graph(
@@ -1248,4 +1254,54 @@ fn f2014_prism_crossovers_and_ratios() {
         },
         &[("-55 dB", 32, 0.3125), ("↑ 2:1", 33, 0.25)],
     );
+}
+
+#[test]
+fn f2014_reset_uses_the_selected_handle_even_when_values_overlap() {
+    // The two sidechain edges coincide here. Both use Q but have distinct frequencies.
+    let ctx = editor::test_context();
+    let mut song = session(1);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let setup =
+        [(13, 1000.), (14, 1000.), (18, 2.)].map(|(index, value)| Command::SetDeviceParameter {
+            device,
+            index,
+            value,
+        });
+    song.apply(song.stamp(), &setup).unwrap();
+    let before = song.document().manifest().clone();
+    let draw = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let sc = editor::text_position(&draw(&song, vec![]).0.shapes, "Sidechain");
+    draw(&song, click(sc, PointerButton::Primary, Modifiers::NONE));
+    let graph = plot(&draw(&song, vec![]).0);
+    let at = egui::pos2(
+        egui::lerp(graph.x_range(), fraction(1000.) as f32),
+        graph.center().y,
+    );
+    draw(&song, click(at, PointerButton::Secondary, Modifiers::NONE));
+    let menu = draw(&song, vec![]).0;
+    let reset = editor::text_position(&menu.shapes, "Reset to default");
+    let edits = draw(&song, click(reset, PointerButton::Primary, Modifiers::NONE)).1;
+    assert!(
+        matches!(
+            &edits[..],
+            [
+                Command::SetDeviceParameter { index: 13, .. },
+                Command::SetDeviceParameter { index: 18, .. }
+            ]
+        ),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    let edited = song.document().manifest().clone();
+    assert_eq!(
+        edited["tracks"][0]["devices"][0]["params"][14].as_f64(),
+        Some(1000.)
+    );
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &edited);
 }

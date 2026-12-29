@@ -258,11 +258,12 @@ fn key(ui: &mut Ui, panel: &mut Panel<'_>) {
             0
         }
     });
-    panel.graph_fields(
+    panel.handle_fields(
         ui,
         &plot,
         [(13, low), (18, low), (14, high), (18, high)],
         hit,
+        2,
     );
 }
 

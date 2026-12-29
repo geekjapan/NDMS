@@ -27,11 +27,12 @@ impl Panel<'_> {
         plot: &Plot,
         indices: [usize; N],
     ) {
-        self.graph_fields(
+        self.handle_fields(
             ui,
             plot,
             indices.map(|index| (index, plot.rect.center())),
             Some(0),
+            N,
         );
     }
 
@@ -76,6 +77,19 @@ impl Panel<'_> {
         fields: [(usize, Pos2); N],
         hit: Option<usize>,
     ) {
+        self.handle_fields(ui, plot, fields, hit, 1);
+    }
+
+    // A single handle can have several axes. Separate handles can occupy the
+    // same pixel, so use the declared grouping when resetting via the menu.
+    pub(super) fn handle_fields<const N: usize>(
+        &mut self,
+        ui: &mut Ui,
+        plot: &Plot,
+        fields: [(usize, Pos2); N],
+        hit: Option<usize>,
+        axes: usize,
+    ) {
         let descriptions = fields.map(|(index, center)| Field {
             label: self.info[index].name,
             center,
@@ -95,11 +109,9 @@ impl Panel<'_> {
                 let value = match edit {
                     Edit::Type(text) => self.quantity(index).parse(text),
                     Edit::Reset => {
-                        // All axes attached to a single handle reset in one edit.
-                        for (other, center) in fields {
-                            if center == fields[slot].1 {
-                                self.set(other, f64::from(self.info[other].default));
-                            }
+                        let start = slot - slot % axes;
+                        for &(other, _) in &fields[start..start + axes] {
+                            self.set(other, f64::from(self.info[other].default));
                         }
                         None
                     }

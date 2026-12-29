@@ -617,7 +617,7 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
         .response
         .interact_pointer_pos()
         .map(|at| nearest(at, &nodes) * 2);
-    panel.graph_fields(
+    panel.handle_fields(
         ui,
         &plot,
         [
@@ -627,6 +627,7 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
             (EQ[1][1], nodes[1]),
         ],
         hit,
+        2,
     );
 }
 

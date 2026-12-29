@@ -251,7 +251,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
                 );
             }
         }
-        panel.graph_fields(ui, &plot, [(0, handle), (1, handle)], Some(0));
+        panel.handle_fields(ui, &plot, [(0, handle), (1, handle)], Some(0), 2);
         ui.label(format!(
             "Cutoff {:.0} Hz · Resonance {:.0}%",
             hz(base.cutoff),
@@ -491,12 +491,7 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     } else {
         ui.label("LFO off");
     }
-    panel.graph_fields(
-        ui,
-        &plot,
-        [(LFO_AMOUNT, rect.center()), (LFO_OFFSET, rect.center())],
-        Some(0),
-    );
+    panel.pad_fields(ui, &plot, [LFO_AMOUNT, LFO_OFFSET]);
     ui.label(format!(
         "{:.2} Hz · {:.2} s · ±{:.0}% · Phase {:.0}°",
         hz,

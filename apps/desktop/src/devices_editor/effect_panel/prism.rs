@@ -381,7 +381,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
         }
     });
     let [above, below] = [0, 1].map(|i| curve.handle(rect, i));
-    panel.graph_fields(
+    panel.handle_fields(
         ui,
         &plot,
         [
@@ -391,6 +391,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
             (base + 7, below),
         ],
         hot.map(|i| i * 2),
+        2,
     );
 }
 

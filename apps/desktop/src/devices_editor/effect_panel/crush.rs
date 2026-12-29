@@ -128,7 +128,7 @@ fn quantiser(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     } as f32;
     wave(ui, plot.rect.shrink(4.0), &settings, 100.0, 0.8, levels);
     let center = plot.rect.center();
-    panel.graph_fields(ui, &plot, [(BITS, center), (RATE, center)], Some(0));
+    panel.handle_fields(ui, &plot, [(BITS, center), (RATE, center)], Some(0), 2);
     ui.label(format!(
         "{:.1} bit · {:.0} Hz · {:.1} samples/hold",
         settings.bits,
