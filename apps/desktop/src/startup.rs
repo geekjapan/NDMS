@@ -104,13 +104,15 @@ pub(crate) fn restart_command(
 ) -> Command {
     let mut command = Command::new(exe);
     match settings {
-        crate::settings::Restart::Language if cli_safe_graphics => {
-            command.arg("--safe-graphics");
+        crate::settings::Restart::Language => {
+            command.env_remove("NOTA_UI_LANGUAGE");
+            if cli_safe_graphics {
+                command.arg("--safe-graphics");
+            }
         }
         crate::settings::Restart::Graphics => {
             command.env_remove("NDMS_SAFE_GRAPHICS");
         }
-        crate::settings::Restart::Language => {}
     }
     if let Some(project) = project {
         command.arg("--").arg(project);

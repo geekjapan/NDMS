@@ -665,6 +665,12 @@ impl Language {
             "Could not start the translation request." => "翻訳の取得を開始できませんでした。",
             "Undo language changes" => "言語の変更を取り消す",
             "Apply and restart" => "適用して再起動",
+            "Restart NDMS to apply the language everywhere." => {
+                "再起動すると、画面全体に言語の変更が反映されます。"
+            }
+            "Language not installed. Using English." => {
+                "未導入の言語のため、英語で表示しています。"
+            }
             "Could not load translation." => "翻訳を読み込めませんでした。",
             "Missing translations appear in English." => "未翻訳の項目は英語で表示されます。",
             "Unused translations" => "未使用の翻訳",
@@ -1616,9 +1622,11 @@ impl Preferences {
     }
 
     pub(crate) fn ui_language(&self) -> Language {
-        self.startup_language_override
-            .as_ref()
-            .map_or(self.language, Translation::builtin_language)
+        self.translation().builtin_language()
+    }
+
+    fn language_restart_pending(&self, startup: &Translation) -> bool {
+        self.translations.missing_code().is_none() && *startup != self.saved_translation()
     }
 
     fn saved_translation(&self) -> Translation {
@@ -2920,6 +2928,9 @@ impl Settings {
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);
                             } else if self.page == Page::Language {
+                                if draft.language_restart_pending(&self.startup_translation) {
+                                    ui.small(tr("Restart NDMS to apply the language everywhere."));
+                                }
                                 draft.translations.show(
                                     ui,
                                     &mut draft.language,
@@ -2991,7 +3002,7 @@ impl Settings {
                     )
                     .clicked();
                 let restart_kind = match self.page {
-                    Page::Language if self.startup_translation != draft.saved_translation() => {
+                    Page::Language if draft.language_restart_pending(&self.startup_translation) => {
                         Some(Restart::Language)
                     }
                     Page::Graphics if self.graphics.can_restart(draft.graphics_options) => {

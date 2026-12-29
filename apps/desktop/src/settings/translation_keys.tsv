@@ -160,6 +160,7 @@ modular.tracks	Tracks
 monitor.pause	Pause
 monitor.rate	Sample rate
 ndms.could_not_load_translation	Could not load translation.
+ndms.language_not_installed_using_english	Language not installed. Using English.
 ndms.load_translation_file	Load translation file
 ndms.missing_translations_appear_in_english	Missing translations appear in English.
 ndms.translated_labels	translated labels
@@ -199,6 +200,7 @@ preferences.interface_scale	Interface scale
 preferences.keyboard_shortcuts_subtitle	Customize keyboard shortcuts
 preferences.label_every_note_in_the	Label every note in the piano roll
 preferences.language	Language
+preferences.language.applies_after_restart	Restart NDMS to apply the language everywhere.
 preferences.language.load_file	Load file…
 preferences.language.remove	Remove translation
 preferences.language.restart	Apply and restart

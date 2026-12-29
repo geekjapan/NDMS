@@ -231,7 +231,10 @@ fn settings_restart_only_reopens_named_projects_and_leaves_safe_mode_on_graphics
                 [(std::ffi::OsStr::new("NDMS_SAFE_GRAPHICS"), None)]
             );
         } else {
-            assert!(environment.is_empty());
+            assert_eq!(
+                environment,
+                [(std::ffi::OsStr::new("NOTA_UI_LANGUAGE"), None)]
+            );
         }
     }
 }
