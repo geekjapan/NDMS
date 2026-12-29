@@ -24,6 +24,7 @@ pub struct MidiPreview {
 
 enum PreviewEdit {
     Midi(Box<MidiSchedule>),
+    Controllers(Box<MidiSchedule>),
     Slot(ndms_midi::SlotNotes),
     Clip {
         target: WarpClipId,
@@ -63,7 +64,6 @@ pub(crate) struct MidiSchedule {
     pub(crate) loop_releases: Option<Vec<MidiEvent>>,
     pub(crate) input_events: usize,
     pub(crate) preview: bool,
-    pub(crate) chase_controllers: bool,
 }
 
 impl MidiPreview {
@@ -148,7 +148,6 @@ impl MidiPreview {
                 loop_releases,
                 input_events,
                 preview: true,
-                chase_controllers: false,
             })),
             sample_rate,
             tracks: manifest["tracks"].as_array().map_or(0, Vec::len),
@@ -170,7 +169,8 @@ impl MidiPreview {
         })
     }
 
-    /// Re-send controller values at the playhead both when applying and undoing a CC preview.
+    /// Stage edited controller lanes. Applying and undoing them sends the values that change at
+    /// the playhead and leaves every note sounding.
     pub fn prepare_controller_automation(
         document: &ProjectDocument,
         sample_rate: f64,
@@ -181,8 +181,8 @@ impl MidiPreview {
             None => TempoMap::from_manifest(document.manifest())?,
         };
         let mut prepared = Self::prepare_at_tempo(document, sample_rate, &tempo)?;
-        if let PreviewEdit::Midi(schedule) = &mut prepared.edit {
-            schedule.chase_controllers = true;
+        if let PreviewEdit::Midi(schedule) = prepared.edit {
+            prepared.edit = PreviewEdit::Controllers(schedule);
         }
         Ok(prepared)
     }
@@ -392,9 +392,8 @@ impl MidiPreview {
     pub fn replaces(&self, previous: &Self) -> bool {
         match (&self.edit, &previous.edit) {
             (PreviewEdit::Slot(next), PreviewEdit::Slot(old)) => next.target() == old.target(),
-            (PreviewEdit::Midi(next), PreviewEdit::Midi(old)) => {
-                next.chase_controllers == old.chase_controllers
-            }
+            (PreviewEdit::Midi(_), PreviewEdit::Midi(_))
+            | (PreviewEdit::Controllers(_), PreviewEdit::Controllers(_)) => true,
             (PreviewEdit::Clip { target, .. }, PreviewEdit::Clip { target: old, .. }) => {
                 target == old
             }
@@ -515,6 +514,18 @@ impl Renderer {
                     return false;
                 }
 
+                swap(&mut self.midi_preview, &mut prepared.preview);
+                true
+            }
+            PreviewEdit::Controllers(prepared) => {
+                let Some(midi) = &mut self.midi else {
+                    return false;
+                };
+                if !midi.can_swap_preview(prepared) {
+                    return false;
+                }
+                let beat = self.tempo.frame_to_beat(self.position, self.sample_rate);
+                midi.swap_controllers(&mut prepared.timeline, beat);
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
             }

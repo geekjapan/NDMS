@@ -218,9 +218,9 @@ impl PianoPreview {
             }
             match request.edit.automation() {
                 // Nota sends lane controllers only while the transport rolls.
-                Some(AutomationSource::Controller) if !audio.playing => return false,
-                Some(AutomationSource::Controller) | None => {}
+                Some(AutomationSource::Controller) => return audio.playing,
                 Some(_) => return true,
+                None => {}
             }
             let session_clip = matches!(
                 request.edit,

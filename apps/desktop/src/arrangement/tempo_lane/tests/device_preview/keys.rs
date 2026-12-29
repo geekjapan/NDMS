@@ -226,3 +226,97 @@ fn f0993_live_keys_follow_a_dragged_lane_whether_stopped_or_rolling() {
         }
     }
 }
+
+/// Nota adds the changed lane value to the wire of a rolling track and leaves its notes alone,
+/// from the Arrangement, a Session slot or the keys (`RenderMidiAndSynth.cpp:711-722`).
+#[test]
+fn f0996_a_wheel_lane_drag_bends_held_notes_from_the_arrangement_session_and_keys() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Notes {
+        Arrangement,
+        Session,
+        Keys,
+    }
+    fn pitch(player: &mut Player, notes: Notes) -> usize {
+        let mut pcm = [[0.; 2]; 4_800];
+        for block in pcm.chunks_mut(128) {
+            player.audio.process(block);
+        }
+        let level = pcm
+            .iter()
+            .fold(0., |peak: f32, frame| peak.max(frame[0].abs()));
+        assert!(level > 0.01, "{notes:?} fell to {level}");
+        pcm.windows(2)
+            .filter(|pair| (pair[0][0] < 0.) != (pair[1][0] < 0.))
+            .count()
+    }
+    for notes in [Notes::Arrangement, Notes::Session, Notes::Keys] {
+        let clip = json!([{"pitch":84,"start":0,"length":400,"velocity":0.8}]);
+        let mut manifest = keys(|track| {
+            track["automation"] =
+                json!([{"target":7,"paramIndex":128,"points":[{"beat":4.,"value":0.}]}]);
+            match notes {
+                Notes::Arrangement => {
+                    track["midiClips"] = json!([{"startBeat":5,"lengthBeats":400,"notes":clip}]);
+                }
+                Notes::Session => {
+                    track["sessionSlots"] = json!([{"scene":0,"lengthBeats":400,"notes":clip}]);
+                }
+                Notes::Keys => {}
+            }
+        });
+        manifest["session"]["launchQuant"] = json!(0.01);
+        let (_dir, mut ui, canvas) = show(manifest, "Keys automation · Pitch wheel");
+        let original = ui.session().document().manifest().clone();
+        let mut player = Player::new(ui.session(), 5.);
+        match notes {
+            Notes::Arrangement => {}
+            Notes::Session => {
+                let stamp = player.control.snapshot().stamp;
+                player.control.queue_slot(stamp, 0, 0).unwrap();
+            }
+            Notes::Keys => player.key(1, true),
+        }
+        for _ in 0..40 {
+            player.audio.process(&mut [[0.; 2]; 128]);
+        }
+        let before = pitch(&mut player, notes);
+        for cancel in [true, false] {
+            press(&mut ui, at(canvas, 4., 0.5), Modifiers::NONE);
+            ui.frame(
+                vec![Event::PointerMoved(at(canvas, 4., 1.))],
+                Modifiers::NONE,
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(player.update(&ui), "{notes:?} asked for no preview");
+                let now = pitch(&mut player, notes);
+                if now * 100 > before * 109 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{notes:?} stayed at {now}, before {before}"
+                );
+            }
+            assert_eq!(
+                player.control.snapshot().session_slots_active,
+                notes == Notes::Session
+            );
+            assert_eq!(ui.session().document().manifest(), &original);
+            if cancel {
+                ui.frame(
+                    vec![key(egui::Key::Escape, Modifiers::NONE)],
+                    Modifiers::NONE,
+                );
+                assert!(!player.update(&ui));
+                player.audio.process(&mut [[0.; 2]; 128]);
+                assert!(pitch(&mut player, notes).abs_diff(before) <= 1, "{notes:?}");
+            }
+            release(&mut ui, at(canvas, 4., 1.), Modifiers::NONE);
+            assert_eq!(ui.session().can_undo(), !cancel, "{notes:?}");
+        }
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(ui.session().document().manifest(), &original);
+    }
+}

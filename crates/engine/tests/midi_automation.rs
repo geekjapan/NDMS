@@ -5,7 +5,7 @@ use std::{
     cell::Cell,
 };
 
-use ndms_engine::Renderer;
+use ndms_engine::{MidiPreview, Renderer};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
 use serde_json::{Value, json};
@@ -916,5 +916,68 @@ fn automated_arp_rate_and_gate_match_nota_0641_note_edges() {
     assert!(reference[6100..6500].iter().any(|f| f[0].abs() > 0.01));
     for block in [23, 128, 257] {
         match_pcm(&render(&automated, block), &reference);
+    }
+}
+
+/// Nota sends a controller lane at the playhead only when its value changes, whoever plays the
+/// notes, and leaves the notes alone (`RenderMidiAndSynth.cpp:711-722`).
+#[test]
+fn controller_lane_previews_bend_held_notes_in_the_arrangement_and_in_session() {
+    const BLOCK: usize = 128;
+    let beat = |block: usize| (block * BLOCK) as f64 / 24_000.0;
+    let (drag, back) = (40, 90);
+    let run = |session: bool, points: Value, preview: Option<Value>| {
+        let doc = |points: &Value| {
+            let notes = json!([{"pitch":57,"start":0,"length":4,"velocity":0.8}]);
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "transport":{"bpm":120},
+                    "session":{"launchQuantBeats":0,"scenes":[{"name":"Synthetic"}]},
+                    "tracks":[{"type":1,"instrument":{"kind":0},
+                        "automation":[{"target":7,"paramIndex":128,"points":points}],
+                        "midiClips": if session { json!([]) } else {
+                            json!([{"startBeat":0,"lengthBeats":4,"notes":notes}]) },
+                        "sessionSlots": if session {
+                            json!([{"scene":0,"lengthBeats":4,"notes":notes}])
+                        } else { json!([]) }}]
+                }))
+                .unwrap()
+        };
+        let mut renderer = Renderer::prepare(&doc(&points), 48_000).unwrap();
+        if session {
+            renderer.queue_slot(0, 0).unwrap();
+        }
+        let mut edit = preview.map(|points| {
+            MidiPreview::prepare_controller_automation(&doc(&points), 48_000., None).unwrap()
+        });
+        let mut pcm = vec![[0.0; 2]; 140 * BLOCK];
+        HEAP_OPS.set(Some(0));
+        for (index, block) in pcm.chunks_mut(BLOCK).enumerate() {
+            if let Some(edit) = &mut edit
+                && (index == drag || index == back)
+            {
+                assert!(renderer.swap_midi_preview(edit), "session {session}");
+            }
+            renderer.process(block);
+        }
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert!(!renderer.faulted());
+        assert_eq!(renderer.active_slot(0), session.then_some(0));
+        pcm
+    };
+    let bent = json!([{"beat":0,"value":-0.75}]);
+    // The first point of an empty lane gives the wheel back when the drag is cancelled.
+    for (rest, before) in [(0.25, json!([{"beat":0,"value":0.25}])), (0.0, json!([]))] {
+        let steps = json!([
+            {"beat":0,"value":rest}, {"beat":beat(drag),"value":rest},
+            {"beat":beat(drag),"value":-0.75}, {"beat":beat(back),"value":-0.75},
+            {"beat":beat(back),"value":rest}
+        ]);
+        for session in [false, true] {
+            let still = run(session, before.clone(), None);
+            let expected = run(session, steps.clone(), None);
+            assert!(still[drag * BLOCK..] != expected[drag * BLOCK..]);
+            match_pcm(&run(session, before.clone(), Some(bent.clone())), &expected);
+        }
     }
 }

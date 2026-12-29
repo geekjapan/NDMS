@@ -262,11 +262,21 @@ impl Controller {
         (64..=69).contains(&self.number)
     }
 
-    fn end_reset(&self, dest: Destination, length: f64) -> Option<MidiEvent> {
-        (matches!(self.number, 64..=69 | 128)
-            && self.points[0].beat <= length
-            && value_at(&self.points, length, self.switch()) != 0.0)
+    pub fn timeline_event(&self, dest: Destination, beat: f64) -> MidiEvent {
+        let value = value_at(&self.points, beat, self.switch());
+        dest.event(self.channel, self.kind(value))
+    }
+
+    /// Release a pedal or wheel that is still off its rest position at `beat`.
+    pub fn reset(&self, dest: Destination, beat: f64) -> Option<MidiEvent> {
+        (matches!(self.number, 64..=69 | 128) && value_at(&self.points, beat, self.switch()) != 0.0)
             .then(|| dest.event(self.channel, self.kind(0.0)))
+    }
+
+    fn end_reset(&self, dest: Destination, length: f64) -> Option<MidiEvent> {
+        (self.points[0].beat <= length)
+            .then(|| self.reset(dest, length))
+            .flatten()
     }
 
     fn kind(&self, value: f32) -> MidiEventKind {

@@ -23,7 +23,8 @@ use crate::{
 };
 
 const PLAYER_EVENTS: usize = 16_384;
-const PREVIEW_RELEASE_EVENTS_PER_TRACK: usize = 32;
+// Two releases for each channel. One callback can also roll back a controller lane and stage three.
+const PREVIEW_RELEASE_EVENTS_PER_TRACK: usize = 2 * 16 + 4;
 pub(crate) const MAX_MIDI_SOURCES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -530,9 +531,7 @@ impl MidiRender {
     }
 
     pub(crate) fn can_swap_preview(&self, prepared: &crate::midi_preview::MidiSchedule) -> bool {
-        self.mode != Schedule::Session
-            && (!prepared.preview
-                || self.preview_capacity && prepared.input_events <= self.input.capacity())
+        !prepared.preview || self.preview_capacity && prepared.input_events <= self.input.capacity()
     }
 
     pub(crate) fn reconcile_arrangement(
@@ -582,13 +581,11 @@ impl MidiRender {
         phase: f64,
     ) -> bool {
         use std::mem::swap;
-        let keep_voices = !prepared.chase_controllers
-            && self.reconcile_arrangement(
-                &mut prepared.timeline,
-                &mut prepared.player,
-                frame,
-                phase,
-            );
+        if self.mode == Schedule::Session {
+            return false;
+        }
+        let keep_voices =
+            self.reconcile_arrangement(&mut prepared.timeline, &mut prepared.player, frame, phase);
         if !keep_voices && prepared.preview && self.live.has_pressed_keys() {
             return false;
         }
@@ -620,6 +617,25 @@ impl MidiRender {
         self.dispatched_stops = false;
         self.seam = Seam::None;
         true
+    }
+
+    /// Exchange the controller lanes under the running notes, wherever they are played from.
+    pub(crate) fn swap_controllers(&mut self, timeline: &mut MidiTimeline, song_beat: f64) {
+        let beat = if self.uses_player() {
+            self.player.beat()
+        } else {
+            song_beat
+        };
+        let releases = &mut self.preview_releases;
+        self.timeline.swap_controllers(timeline, beat, |event| {
+            let start = releases.partition_point(|sent| sent.track < event.track);
+            let end = releases.partition_point(|sent| sent.track <= event.track);
+            if end - start < PREVIEW_RELEASE_EVENTS_PER_TRACK
+                && releases.len() < releases.capacity()
+            {
+                releases.insert(end, event);
+            }
+        });
     }
 
     pub(crate) fn start_session_only(&mut self, frame: u64) {
