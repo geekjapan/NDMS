@@ -944,7 +944,7 @@ impl DeviceEditor {
             InstrumentMenu::Insert => ("Choose instrument", None, true),
             InstrumentMenu::Choose { custom } => ("Choose instrument", Some(0), custom),
             InstrumentMenu::Replace { current } => ("Replace instrument", Some(current), false),
-            InstrumentMenu::Swap => ("Replace instrument", None, false),
+            InstrumentMenu::Swap { current } => ("Replace instrument", Some(current), false),
         };
         let source = instrument_picker(
             ui,
@@ -952,15 +952,14 @@ impl DeviceEditor {
             [(EXTERNAL_MIDI_KIND, "external-midi")]
                 .into_iter()
                 .chain(available_devices(DeviceKind::Instrument))
-                .filter(|(kind, _)| {
-                    !matches!(menu, InstrumentMenu::Replace { current } if *kind == current)
-                        && (*kind != 20 || custom)
-                }),
+                .filter(|(kind, _)| Some(*kind) != current),
             || self.instrument_plugins(stamp.generation),
         )?;
         let kind = match source {
             device_drop::Source::Builtin(_, kind)
-                if kind != device_drop::RHYTHM && !matches!(menu, InstrumentMenu::Swap) =>
+                if kind != device_drop::RHYTHM
+                    && (kind != 20 || custom)
+                    && !matches!(menu, InstrumentMenu::Swap { .. }) =>
             {
                 kind
             }
@@ -2399,7 +2398,9 @@ enum InstrumentMenu {
         current: i32,
     },
     /// A plug-in or Custom instrument, which is removed before the next one goes in.
-    Swap,
+    Swap {
+        current: i32,
+    },
 }
 
 pub(crate) fn can_insert_custom_instrument(
@@ -2425,7 +2426,12 @@ fn instrument_menu(
         return None;
     }
     if !instrument["pluginId"].is_null() || instrument["kind"].as_i64() == Some(20) {
-        return Some(InstrumentMenu::Swap);
+        let current = if instrument["pluginId"].is_null() {
+            20
+        } else {
+            -1
+        };
+        return Some(InstrumentMenu::Swap { current });
     }
     if instrument.is_null() || instrument["kind"].as_i64() == Some(-2) {
         return Some(InstrumentMenu::Insert);
@@ -2446,7 +2452,8 @@ fn instrument_menu(
             .preview(session.stamp(), &[insert])
             .is_ok_and(|preview| {
                 let after = preview.document().manifest();
-                manifest["master"] == after["master"]
+                session.document().midi_map_rows() == preview.document().midi_map_rows()
+                    && manifest["master"] == after["master"]
                     && array(&manifest["tracks"])
                         .iter()
                         .zip(array(&after["tracks"]))

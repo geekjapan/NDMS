@@ -608,10 +608,7 @@ impl Request {
                     kind: kind as u32,
                 });
             } else {
-                if !empty
-                    && !pristine_instrument(current)
-                    && (activation || special || self.source.builtin().is_none())
-                {
+                if !empty && !pristine_instrument(current) {
                     let device = session
                         .device_id(track, DeviceKind::Instrument, 0)
                         .ok_or("The instrument no longer exists.")?;
@@ -621,10 +618,12 @@ impl Request {
             }
         }
         self.apply_preset(track, 0, commands)?;
-        let removed = commands
+        // Only a built-in instrument keeps what points at the one before it.
+        let clears = !commands
             .iter()
-            .any(|command| matches!(command, Command::RemoveDevice { .. }));
-        if replacement.map_or(activation || special, |ask| ask && removed) && !empty {
+            .any(|command| matches!(command, Command::ReplaceBuiltinInstrument { .. }));
+        let custom = self.source.builtin() == Some(20);
+        if replacement.map_or(activation || special || custom, |ask| ask && clears) && !empty {
             let preview = session
                 .preview(self.stamp, commands)
                 .map_err(|error| error.to_string())?;
@@ -633,7 +632,10 @@ impl Request {
             let before = session.document().manifest();
             let mut tracks = before["tracks"].clone();
             tracks[index]["instrument"] = after["tracks"][index]["instrument"].clone();
-            if tracks != after["tracks"] || before["master"] != after["master"] {
+            if tracks != after["tracks"]
+                || before["master"] != after["master"]
+                || session.document().midi_map_rows() != preview.document().midi_map_rows()
+            {
                 *confirmation = Some(
                     "Replace the current instrument and clear its incompatible routing or automation?",
                 );

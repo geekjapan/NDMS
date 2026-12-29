@@ -1913,3 +1913,105 @@ fn f1659_master_rack_chains_accept_effect_drops_and_keep_master_selected() {
     app.dispatch(Action::Redo, &ctx);
     assert_eq!(session(&app).rack_state(rack).unwrap(), after);
 }
+
+#[test]
+fn f1814_custom_over_a_mapped_instrument_asks_first_and_comes_back_in_one_undo() {
+    use device_drop::{Placement, Request, Source, Target};
+    use ndms_session::{LaunchMapping, LaunchSource, SongMidiTarget};
+
+    let volt = json!({"kind":6,"params":[0.25]});
+    let lane = json!([{"target":3,"deviceIndex":-1,"paramIndex":0,
+                       "points":[{"beat":1,"value":0.5}]}]);
+    let cable = json!([{"sourceKind":0,"targetTrack":0,"targetKind":1,"device":-1,"param":0}]);
+    for (instrument, automation, cables, mapped) in [
+        (&volt, &lane, &json!([]), false),
+        (&volt, &json!([]), &cable, false),
+        (&volt, &json!([]), &json!([]), true),
+        // An untouched instrument has no settings, but something can still point at it.
+        (&json!({"kind":0}), &lane, &json!([]), false),
+        (&volt, &lane, &cable, true),
+    ] {
+        let label = format!("{instrument} {automation} {cables} {mapped}");
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"Keys","instrument":instrument,"automation":automation},
+                {"type":0,"name":"Source","cvLinks":cables}
+            ]}),
+            Tab::Instruments,
+        );
+        let track = session(&app).track_id(0).unwrap();
+        let device = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        if mapped {
+            let learn = Command::SetSongMidiMapping {
+                target: SongMidiTarget::Device {
+                    device,
+                    parameter: 0,
+                    custom: None,
+                },
+                mapping: Some(LaunchMapping::new(LaunchSource::Cc {
+                    channel: 0,
+                    number: 21,
+                })),
+                name: "Level".into(),
+            };
+            app.dispatch(Action::Commands(vec![learn]), &ctx);
+            assert_eq!(session(&app).document().midi_map_rows().len(), 1, "{label}");
+        }
+        let stamp = session(&app).stamp();
+        let manifest = session(&app).document().manifest().clone();
+        let rows = session(&app).document().midi_map_rows().to_vec();
+        let ask = |app: &mut Desktop, answer| {
+            Source::Builtin(DeviceKind::Instrument, 20).queue(
+                &ctx,
+                session(app).stamp(),
+                Target::Track {
+                    track,
+                    scene: 0,
+                    placement: Placement::ReplaceInstrument { ask: true },
+                },
+            );
+            app.dispatch(
+                Action::BrowserDeviceDrop(Request::take(&ctx).unwrap(), false),
+                &ctx,
+            );
+            assert!(
+                matches!(app.modal, Some(crate::Modal::BrowserDeviceDrop { .. })),
+                "{label}"
+            );
+            let modal = desktop_draw(&ctx, app, Vec::new());
+            desktop_draw(&ctx, app, vec![click(&modal, answer)]);
+            assert!(app.modal.is_none(), "{label}");
+        };
+
+        ask(&mut app, "Cancel");
+        assert_eq!(session(&app).stamp(), stamp, "{label}");
+        assert_eq!(session(&app).document().manifest(), &manifest, "{label}");
+        assert_eq!(session(&app).document().midi_map_rows(), rows, "{label}");
+
+        ask(&mut app, "Replace");
+        let after = &session(&app).document().manifest()["tracks"];
+        assert_eq!(after[0]["instrument"]["kind"], 20, "{label}");
+        assert_eq!(after[0]["automation"], json!([]), "{label}");
+        assert!(
+            after[1]["cvLinks"].as_array().is_none_or(Vec::is_empty),
+            "{label}"
+        );
+        assert!(
+            session(&app).document().midi_map_rows().is_empty(),
+            "{label}"
+        );
+
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &manifest, "{label}");
+        assert_eq!(session(&app).document().midi_map_rows(), rows, "{label}");
+        assert_eq!(
+            session(&app).device_id(track, DeviceKind::Instrument, 0),
+            Some(device),
+            "{label}"
+        );
+    }
+}
