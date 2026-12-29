@@ -80,9 +80,21 @@ fn encrypted(stream: TcpStream, certificate: &str) -> String {
     list(&mut StreamOwned::new(session, stream))
 }
 
+/// A fake server that handles one connection.
+struct Served<T>(SocketAddr, JoinHandle<T>);
+
+impl<T> Served<T> {
+    /// What the server saw, once the client is done. If the client never came, this connection
+    /// takes its place and says nothing, so the server does not wait forever.
+    fn saw(self) -> T {
+        drop(TcpStream::connect(self.0));
+        self.1.join().unwrap()
+    }
+}
+
 fn serve<T: Send + 'static>(
     work: impl FnOnce(TcpStream) -> T + Send + 'static,
-) -> (SocketAddr, JoinHandle<T>) {
+) -> (SocketAddr, Served<T>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
@@ -90,7 +102,7 @@ fn serve<T: Send + 'static>(
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         work(stream)
     });
-    (address, server)
+    (address, Served(address, server))
 }
 
 /// Ask a TLS server on this computer. The second part is what reached the server.
@@ -100,7 +112,7 @@ fn contact(
 ) -> (Result<Vec<String>, AssistantError>, String) {
     let (address, server) = serve(move |stream| encrypted(stream, certificate));
     let found = models(&format!("https://{address}"), network(variables));
-    (found, server.join().unwrap())
+    (found, server.saw())
 }
 
 #[cfg(target_os = "linux")]
@@ -140,10 +152,10 @@ fn f2032_a_server_without_a_valid_certificate_gets_no_request() {
 }
 
 /// A proxy that opens one tunnel and plays the server at its other end.
-fn tunnel(certificate: Option<&'static str>) -> (SocketAddr, JoinHandle<(String, String)>) {
+fn tunnel(certificate: Option<&'static str>) -> (SocketAddr, Served<(String, String)>) {
     serve(move |mut stream| {
         let asked = head(&mut stream);
-        write!(stream, "HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+        let _ = write!(stream, "HTTP/1.1 200 Connection established\r\n\r\n");
         let request = match certificate {
             Some(certificate) => encrypted(stream, certificate),
             None => list(&mut stream),
@@ -162,7 +174,7 @@ fn f2032_a_proxy_opens_the_way_to_a_server_it_alone_can_find() {
         network(vec![("http_proxy", through)]),
     );
     assert_eq!(found.unwrap(), ["small"]);
-    let (asked, request) = proxy.join().unwrap();
+    let (asked, request) = proxy.saw();
     assert!(asked.starts_with("CONNECT models.example:1234 HTTP/1.1\r\n"));
     // The proxy gets its own password and the server its own key.
     assert!(asked.contains("Proxy-Authorization: Basic dXNlcjpzZWNyZXQ="));
@@ -181,7 +193,7 @@ fn f2032_the_certificate_check_covers_the_server_behind_a_proxy() {
             ("SSL_CERT_FILE", material("ca.pem").into()),
         ];
         let found = models("https://models.example", network(variables));
-        let (asked, request) = proxy.join().unwrap();
+        let (asked, request) = proxy.saw();
         assert!(asked.starts_with("CONNECT models.example:443 HTTP/1.1\r\n"));
         assert!(!asked.contains(KEY));
         assert_eq!(found.is_ok(), trusted, "{certificate}");
@@ -207,7 +219,7 @@ fn f2032_a_refusing_proxy_is_never_bypassed() {
     let variables = vec![("all_proxy", address.to_string().into())];
     let found = models(&format!("http://0.0.0.0:{port}"), network(variables));
     assert!(matches!(found, Err(AssistantError::ModelUnavailable)));
-    assert!(proxy.join().unwrap().starts_with("CONNECT 0.0.0.0:"));
+    assert!(proxy.saw().starts_with("CONNECT 0.0.0.0:"));
     assert_eq!(
         direct.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -229,7 +241,7 @@ fn f2032_a_socks_proxy_works_too() {
     let variables = vec![("ALL_PROXY", format!("socks5://{address}").into())];
     let found = models("http://192.0.2.7:1234", network(variables));
     assert_eq!(found.unwrap(), ["small"]);
-    let (wish, request) = proxy.join().unwrap();
+    let (wish, request) = proxy.saw();
     assert_eq!(wish, [5, 1, 0, 1, 192, 0, 2, 7, 4, 210]);
     assert!(request.starts_with("GET /v1/models"));
 }
