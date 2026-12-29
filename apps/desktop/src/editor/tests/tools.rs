@@ -1150,7 +1150,7 @@ fn f0495_double_click_hold_shapes_one_note_with_live_modifier_changes_and_escape
         roll.tick += 1;
         let _ = roll.ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 360.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(roll.tick) / 60.),
                 modifiers,
                 events: vec![Event::PointerMoved(pos)],

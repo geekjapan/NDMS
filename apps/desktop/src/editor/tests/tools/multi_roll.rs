@@ -1208,7 +1208,7 @@ fn sized_roll(roll: &mut Roll, width: f32, height: f32) -> egui::FullOutput {
 }
 
 fn roll_layout(roll: &mut Roll, width: f32) -> (Rect, Rect) {
-    let output = sized_roll(roll, width, 360.);
+    let output = sized_roll(roll, width, EDITOR_SCREEN.y);
     let tree = output.platform_output.accesskit_update.unwrap();
     let rect = |name: &str| {
         let bounds = tree

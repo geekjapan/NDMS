@@ -28,7 +28,7 @@ fn session_with(tracks: serde_json::Value) -> (Context, Desktop) {
     let mut app = Desktop::empty(None, vec![]);
     app.workspace = Some(workspace);
     render(&ctx, &mut app, input(true, vec![]));
-    app.workspace.as_mut().unwrap().editor.scroll_to_key(66);
+    app.workspace.as_mut().unwrap().editor.scroll_to_key(62);
     (ctx, app)
 }
 

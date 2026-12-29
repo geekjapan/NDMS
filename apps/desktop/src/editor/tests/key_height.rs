@@ -33,14 +33,14 @@ fn piano_row_zoom_wheel_and_pinch_keep_the_anchor_and_filter_short_labels() {
     let color = track_color(track.color).gamma_multiply(0.8);
     let mut editor = Editor {
         label_all_notes: true,
-        ..Default::default()
+        ..Editor::folded()
     };
     let mut tick = 0;
     let mut frame = |modifiers, events| {
         tick += 1;
         ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(tick) / 60.0),
                 modifiers,
                 events,

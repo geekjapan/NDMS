@@ -350,7 +350,7 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     assert!(!ui.app.editor_visible);
     click(&mut ui, clip);
     ui.frame(vec![]);
-    ui.app.workspace.as_mut().unwrap().editor.scroll_to_key(66);
+    ui.app.workspace.as_mut().unwrap().editor.scroll_to_key(62);
     let clip_details = ui.frame(vec![]);
     assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
     assert!(paints_text(&clip_details, "C4", SCREEN));

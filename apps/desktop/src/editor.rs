@@ -1575,10 +1575,13 @@ impl Editor {
                 .min((room - velocity).max(least));
             (available - velocity - stack - spacing).clamp(44.0 + strip, 520.0)
         } else {
+            // The folded grip stands right under the notes (LaneGrip.cs:21, 50-53).
+            ui.spacing_mut().item_spacing.y = 0.0;
             let handle = lanes::Lanes::velocity_divider_height(&self.controller_lanes);
-            (available - handle - spacing).clamp(82.0, 520.0)
+            (available - handle).clamp(82.0, 520.0)
         };
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        ui.spacing_mut().item_spacing.y = spacing;
         let response_area = if strip > 0.0 {
             Rect::from_min_max(area.min + vec2(0.0, TIME_HEADER + strip), area.max)
         } else {
@@ -4585,6 +4588,9 @@ mod tests {
         clippy::too_many_arguments,
         reason = "Headless frames use the real editor entry point"
     )]
+    /// Folded lanes keep a row of 12 points under the notes (LaneGrip.cs:21).
+    pub(super) const EDITOR_SCREEN: Vec2 = vec2(940.0, 372.0);
+
     fn edit_frame(
         ctx: &Context,
         frame: u32,
@@ -4598,7 +4604,7 @@ mod tests {
         let mut commands = Vec::new();
         let output = ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                 time: Some(f64::from(frame) / 60.0),
                 events,
                 ..Default::default()
@@ -4641,7 +4647,7 @@ mod tests {
             track: track.id,
             clip: Some(0),
         };
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let capture = |editor: &Editor, selection| {
             editor.remote_articulation_selection(&session, &song, selection)
         };
@@ -4717,7 +4723,7 @@ mod tests {
         let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
         let peer = session.clip_id(track, ClipKind::Midi, 1).unwrap();
         let note = session.note_id(clip, 0).unwrap();
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let mut frame_number = 0;
         let mut frame = |session: &ProjectSession, events| {
             frame_number += 1;
@@ -5001,7 +5007,7 @@ mod tests {
         };
         let mut editor = Editor {
             page: Page::Pattern,
-            ..Editor::default()
+            ..Editor::folded()
         };
         let first = edit_frame(
             &ctx,
@@ -5600,7 +5606,7 @@ mod tests {
             let mut edits = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     events,
                     time: Some(f64::from(tick) / 60.0),
                     ..Default::default()
@@ -5698,7 +5704,7 @@ mod tests {
             let mut commands = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     time: Some(f64::from(tick) / 60.0),
                     events,
                     ..Default::default()
@@ -5968,14 +5974,14 @@ mod tests {
         let track = song.tracks[0].id;
         let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
         let note = session.note_id(clip, 0).unwrap();
-        let mut editor = Editor::default();
+        let mut editor = Editor::folded();
         let mut frame_number = 0;
         let mut frame = |events| {
             frame_number += 1;
             let mut commands = Vec::new();
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EDITOR_SCREEN)),
                     time: Some(f64::from(frame_number) / 60.0),
                     events,
                     ..Default::default()

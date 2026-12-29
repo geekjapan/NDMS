@@ -297,8 +297,16 @@ fn f0915_double_click_and_the_menu_reset_and_type() {
     assert_eq!(view.apply(&commands).attack, 0.5);
     assert!(!view.typing());
 
-    // Option-click types. A bare number keeps the unit on show, or the one that fits.
-    for (typed, attack) in [("300", 0.6), ("0,4 s", 0.8), ("1.25", 2.5), ("9 s", 3.)] {
+    // Option-click types. A bare number keeps the unit on show, or takes the one that fits
+    // (ValueText.cs:124-143).
+    for (typed, attack) in [
+        ("300", 0.6),
+        ("0,4 s", 0.8),
+        ("1.25", 0.0025),
+        ("9 s", 3.),
+        ("1.25", 2.5),
+        ("300", 0.6),
+    ] {
         view.press(
             view.rect("Attack").center(),
             PointerButton::Primary,

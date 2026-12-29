@@ -24,7 +24,7 @@ fn a_pressed_pitch_highlights_its_key_and_its_row() {
         graph,
     );
 
-    let mut editor = Editor::default();
+    let mut editor = Editor::folded();
     let mut tick = 0;
     let mut frame = |index: usize, pitches| {
         tick += 1;

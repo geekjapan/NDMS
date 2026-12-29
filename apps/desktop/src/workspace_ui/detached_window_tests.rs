@@ -209,9 +209,10 @@ fn control<'a>(output: &'a FullOutput, label: &str) -> (NodeId, &'a Node) {
         .unwrap()
         .nodes
         .iter()
-        .find_map(|(id, node)| {
-            (node.label().or(node.value()).map(str::trim_end) == Some(label)).then_some((*id, node))
-        })
+        .filter(|(_, node)| node.label().or(node.value()).map(str::trim_end) == Some(label))
+        // The status line can say what a button is called, such as "Undo".
+        .min_by_key(|(_, node)| node.role() == egui::accesskit::Role::Label)
+        .map(|(id, node)| (*id, node))
         .unwrap_or_else(|| panic!("missing {label:?}"))
 }
 
@@ -383,7 +384,6 @@ fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
         );
     };
     let history = |ui: &DesktopWindows, undo: bool, redo: bool| {
-        eprintln!("history {undo} {redo}");
         assert_eq!(control(&ui.root, "Undo").1.is_disabled(), !undo);
         assert_eq!(control(&ui.root, "Redo").1.is_disabled(), !redo);
     };

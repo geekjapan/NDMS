@@ -124,6 +124,8 @@ fn f1916_appearance_discovers_user_themes_and_keeps_each_choice() {
 
     let mut storage = Store::default();
     eframe::set_value(&mut storage, "preferences", &settings.current);
+    // A second launch. The first one takes its theme off.
+    drop(settings);
     let mut settings = Settings::with_state_root(Some(&root));
     settings.current = Preferences::load(Some(&storage));
     settings.apply_stored_appearance(&ctx);
@@ -157,15 +159,6 @@ fn f1916_appearance_discovers_user_themes_and_keeps_each_choice() {
     fs::remove_file(themes.join("duplicate.json")).unwrap();
     fs::write(themes.join("a.json"), "{ invalid").unwrap();
     let output = click(&mut reopened, &output, "Reload themes");
-    eprintln!(
-        "reload: status {:?} user {:?} mode {:?} fill {:?}",
-        find(&output, &|text| text.contains("unavailable")),
-        reopened
-            .user_theme(false)
-            .map(|theme| theme.id().to_owned()),
-        reopened.preview().appearance.color_mode,
-        ctx.style().visuals.window_fill
-    );
     assert_eq!(ctx.style().visuals.window_fill, builtin);
     assert!(
         find(&output, &|text| text.contains("unavailable")
@@ -583,6 +576,7 @@ fn f2090_accent_swatches_wear_the_theme_and_name_the_choice() {
     let mut settings = Settings::default();
     settings.current.language = super::Language::English;
     settings.apply_stored_appearance(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
     settings.open();
     // The first frame only measures the window.
     appearance_frame(&ctx, &mut settings, vec![]);
@@ -713,7 +707,7 @@ fn f2090_a_user_theme_shows_its_file_and_writes_its_name_in_its_own_font() {
         page.shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                egui::Shape::Text(shape) if shape.galley.text().starts_with(text) => {
                     Some(shape.galley.job.sections[0].format.font_id.family.clone())
                 }
                 _ => None,
@@ -1162,7 +1156,14 @@ fn f2080_catalog_themes_are_copied_only_on_explicit_duplicate_and_survive_remova
         reopened.preview().user_dark_theme.as_deref(),
         Some("catalog-night-copy")
     );
+    // The new card moves the others, so the click waits for the next frame.
+    drop(page);
+    let page = frame(&mut reopened, vec![]);
     let page = click(&mut reopened, &page, "Catalog Night");
+    assert_eq!(
+        reopened.current.user_dark_theme.as_deref(),
+        Some("catalog-night")
+    );
     click(&mut reopened, &page, "Cancel");
     reopened.open();
     store
