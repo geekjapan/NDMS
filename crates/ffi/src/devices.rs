@@ -510,7 +510,9 @@ pub extern "C" fn nota_device_set_param(
         if let (Some(row), Ok(slot), Ok(param)) =
             (row, usize::try_from(index), u32::try_from(parameter))
             && let Some(info) = metadata(row, parameter)
-            && info.flags & ndms_effects::ParameterInfo::CONFIG == 0
+            && (info.flags & ndms_effects::ParameterInfo::CONFIG == 0
+                || (matches!(param, 4 | 5)
+                    && audio_code(row).and_then(ndms_effects::builtin_id) == Some("fusion")))
         {
             let node = match node {
                 Node::Track(index) => ndms_engine::NodeId::Track(index),

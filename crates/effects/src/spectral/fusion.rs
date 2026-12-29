@@ -2,20 +2,23 @@
 // Adapted from Nota FusionProcess and FusionTransientOut.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+mod morph;
 mod shape;
 mod stft;
 
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
-use shape::{Pad, ShapeBank, blend};
+use morph::{Delay, Mode, Morph};
+use shape::blend;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
-use stft::{Algorithm, Controls, Stft};
+use stft::{Algorithm, Controls};
 
 const ALGORITHM: usize = 4;
 const RESOLUTION: usize = 5;
+const MAX_WINDOW: usize = 16_384;
 
 const DEFAULTS: [f32; 39] = [
     0.5,
@@ -114,30 +117,20 @@ pub(super) fn prepare(
     let p = state
         .parameters(DEFAULTS)?
         .map(|value| value.clamp(0.0, 1.0));
-    let algorithm = Algorithm::of(p[ALGORITHM]);
-    let resolution = (p[RESOLUTION] * 2.0).round() as usize;
     let rate = if spec.sample_rate > 8_000.0 {
         spec.sample_rate
     } else {
         44_100.0
     };
-    let latency = algorithm.window(resolution, rate);
-    let bank = if latency == 0 {
-        Morph::Shape(ShapeBank::new(
-            [16, 32, 48][resolution],
-            rate,
-            algorithm == Algorithm::ShapeSmooth,
-        ))
-    } else {
-        Morph::Stft(Box::new(Stft::new(algorithm, rate, latency)))
-    };
+    let mode = Mode::new(&p, rate);
     Ok(Box::new(Fusion {
         p,
         rate,
         transport_rate: spec.sample_rate,
-        bank,
-        algorithm,
-        alignment: vec![Aligned::default(); latency],
+        bank: Morph::new(rate, mode),
+        mode,
+        inputs: stft::Inputs::new(rate),
+        alignment: Delay::new(),
         sample: 0,
         detect: std::array::from_fn(|_| Onset::new(rate)),
         formants: std::array::from_fn(|_| Formant::new(rate)),
@@ -411,19 +404,6 @@ impl MixChannel {
     }
 }
 
-enum Morph {
-    Shape(ShapeBank),
-    Stft(Box<Stft>),
-}
-
-#[derive(Clone, Copy, Default)]
-struct Aligned {
-    raw: Frame,
-    a: Frame,
-    b: Frame,
-    transients: [Frame; 2],
-}
-
 struct Contour([AtomicU32; 64]);
 
 impl Default for Contour {
@@ -454,8 +434,9 @@ struct Fusion {
     rate: f64,
     transport_rate: f64,
     bank: Morph,
-    algorithm: Algorithm,
-    alignment: Vec<Aligned>,
+    mode: Mode,
+    inputs: stft::Inputs,
+    alignment: Delay<5>,
     sample: u64,
     detect: [Onset; 2],
     formants: [Formant; 2],
@@ -499,20 +480,18 @@ impl Fusion {
     }
 
     fn settle_frames(&self) -> usize {
-        (16_384 + self.alignment.len()).max((0.5 * self.rate) as usize)
+        (MAX_WINDOW + self.mode.window).max((0.5 * self.rate) as usize)
     }
 
     fn reset_dsp(&mut self) {
-        match &mut self.bank {
-            Morph::Shape(bank) => bank.reset(),
-            Morph::Stft(stft) => stft.reset(self.sample),
-        }
+        self.inputs.reset(self.sample);
+        self.bank.reset();
         if let Some(contour) = &self.contour {
             for bin in 0..64 {
                 contour.write(bin, 0.0);
             }
         }
-        self.alignment.fill(Aligned::default());
+        self.alignment.reset();
         self.detect = std::array::from_fn(|_| Onset::new(self.rate));
         self.formants = std::array::from_fn(|_| Formant::new(self.rate));
         for mix in &mut self.mix {
@@ -530,7 +509,7 @@ impl Fusion {
 
 impl Processor for Fusion {
     fn is_idle(&self) -> bool {
-        self.quiet >= self.settle_frames()
+        self.quiet >= self.settle_frames() && !self.has_pending_update()
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
@@ -546,7 +525,7 @@ impl Processor for Fusion {
         let param_pole = pole(0.008, rate);
         let pres_attack = pole(0.003, rate);
         let pres_release = pole(
-            if self.algorithm == Algorithm::Resonate {
+            if self.mode.algorithm == Algorithm::Resonate {
                 0.25 + 2.8 * f64::from(p[11] * p[11])
             } else {
                 0.180
@@ -568,7 +547,7 @@ impl Processor for Fusion {
             rate * 0.5
         };
         let mut controls = Controls {
-            algorithm: self.algorithm,
+            algorithm: self.mode.algorithm,
             morph: 0.5,
             direction: 0.0,
             detail: p[6],
@@ -612,7 +591,7 @@ impl Processor for Fusion {
             let side = key.map_or([0.0; 2], |key| {
                 key.frames[index].map(|s| finite(s) * input_trim)
             });
-            if self.quiet >= settle {
+            if self.quiet >= settle && !self.has_pending_update() {
                 if raw
                     .into_iter()
                     .chain(side)
@@ -659,50 +638,28 @@ impl Processor for Fusion {
             controls.morph = m * present;
             controls.direction = direction;
             controls.beat_pos = context.beat + index as f64 / samples_per_beat;
-            let output = match &mut self.bank {
-                Morph::Shape(bank) => bank.process(
-                    split[0],
-                    split[1],
-                    &Pad {
-                        morph: controls.morph,
-                        direction,
-                        crest: controls.crest,
-                        gamma: p[7],
-                        formant: semitones,
-                    },
-                    self.contour.as_deref(),
-                ),
-                Morph::Stft(stft) => {
-                    let [[ul, ur], [vl, vr]] =
-                        stft.process(split[0], split[1], &controls, self.contour.as_deref());
-                    [[ul, vl], [ur, vr]]
-                }
-            };
+            self.inputs.push(self.sample, split);
+            let ([[ul, ur], [vl, vr]], latency) = self.bank.process(
+                self.sample,
+                self.mode,
+                &self.inputs,
+                &controls,
+                self.contour.as_deref(),
+            );
+            let output = [[ul, vl], [ur, vr]];
             let (sin, cos) = (FRAC_PI_2 * direction * present).sin_cos();
             let a_gate = 1.0 - interior * (1.0 - pres_a);
             let mut morph = output.map(|[u, v]| (u * cos + v * sin) * a_gate);
-            let mut aligned = Aligned {
-                raw,
-                a,
-                b,
-                transients,
-            };
-            if !self.alignment.is_empty() {
-                let read = self.sample as usize & (self.alignment.len() - 1);
-                std::mem::swap(&mut aligned, &mut self.alignment[read]);
-            }
+            self.alignment
+                .push([raw, a, b, transients[0], transients[1]]);
+            let [dry, direct_a, direct_b, ta, tb] = self.alignment.read(latency);
             self.sample += 1;
-            if aligned
-                .transients
-                .iter()
-                .flatten()
-                .any(|sample| *sample != 0.0)
-            {
+            if [ta, tb].iter().flatten().any(|sample| *sample != 0.0) {
                 let m = controls.morph;
                 let amount = 1.0 + (transient.amount - 1.0) * 4.0 * m * (1.0 - m);
                 for (ch, sample) in morph.iter_mut().enumerate() {
-                    let ta = aligned.transients[0][ch];
-                    let tb = aligned.transients[1][ch];
+                    let ta = ta[ch];
+                    let tb = tb[ch];
                     let u = (1.0 - m) * ta + m * tb;
                     let v = (1.0 - m) * tb + m * ta;
                     let t = (cos * u + sin * v) * amount;
@@ -717,8 +674,8 @@ impl Processor for Fusion {
             let mut sum = [0.0; 2];
             for ((channel, config), frame) in self.mix.iter_mut().zip(&mix_params).zip([
                 if key.is_some() { morph } else { [0.0; 2] },
-                aligned.a,
-                aligned.b,
+                direct_a,
+                direct_b,
             ]) {
                 let signal =
                     channel.process(frame, config, mix_pole, cut_pole, rate, self.control == 0);
@@ -734,11 +691,9 @@ impl Processor for Fusion {
                 self.limiter = 1.0;
             }
             *frame = if key.is_some() {
-                std::array::from_fn(|ch| {
-                    finite(aligned.raw[ch] * (1.0 - dry_wet) + sum[ch] * dry_wet)
-                })
+                std::array::from_fn(|ch| finite(dry[ch] * (1.0 - dry_wet) + sum[ch] * dry_wet))
             } else {
-                aligned.raw
+                dry
             };
             if let Some(meter) = &mut self.meter {
                 for (peak, sample) in peaks.iter_mut().zip(a.into_iter().chain(b).chain(*frame)) {
@@ -750,11 +705,12 @@ impl Processor for Fusion {
                     meter.transient * 0.999
                 };
             }
-            let silent = raw
-                .into_iter()
-                .chain(b)
-                .chain(*frame)
-                .all(|sample| sample.abs() < 3.0e-5);
+            let silent = !self.bank.pending(self.mode)
+                && raw
+                    .into_iter()
+                    .chain(b)
+                    .chain(*frame)
+                    .all(|sample| sample.abs() < 3.0e-5);
             self.quiet = if silent {
                 self.quiet.saturating_add(1)
             } else {
@@ -819,11 +775,11 @@ impl Processor for Fusion {
     }
 
     fn latency_frames(&self) -> usize {
-        self.alignment.len()
+        self.mode.window
     }
 
     fn tail_frames(&self) -> u64 {
-        let decay = if self.algorithm == Algorithm::Resonate {
+        let decay = if self.mode.algorithm == Algorithm::Resonate {
             let rt60 = 0.020 + 3.18 * f64::from(self.p[11]).powi(3);
             0.5 + 2.0 * rt60
         } else {
@@ -840,17 +796,42 @@ impl Processor for Fusion {
         super::parameter_index(&NAMES, key)
     }
 
-    fn supports_parameter(&self, index: u32) -> bool {
-        index < self.parameter_count() && !matches!(index as usize, ALGORITHM | RESOLUTION)
-    }
-
     fn set_parameter(&mut self, index: u32, value: f32) {
-        if self.supports_parameter(index) {
-            self.p[index as usize] = value.clamp(0.0, 1.0);
+        if self.supports_parameter(index) && value.is_finite() {
+            let index = index as usize;
+            let value = value.clamp(0.0, 1.0);
+            if self.p[index] == value {
+                return;
+            }
             if self.is_idle() {
                 self.reset_dsp();
             }
+            self.p[index] = value;
+            if matches!(index, ALGORITHM | RESOLUTION) {
+                self.mode = Mode::new(&self.p, self.rate);
+            }
         }
+    }
+
+    fn has_pending_update(&self) -> bool {
+        self.bank.pending(self.mode)
+    }
+
+    fn continue_morph_from(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(old) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return false;
+        };
+        // Wake as for a direct edit. Reset stale buffers but retain the
+        // running sample clock even if the preceding input was silent.
+        if old.is_idle() && self.p != old.p {
+            old.reset_dsp();
+        }
+        std::mem::swap(self, old);
+        std::mem::swap(&mut self.p, &mut old.p);
+        std::mem::swap(&mut self.mode, &mut old.mode);
+        std::mem::swap(&mut self.contour, &mut old.contour);
+        std::mem::swap(&mut self.meter, &mut old.meter);
+        true
     }
 }
 

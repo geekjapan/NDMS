@@ -333,31 +333,29 @@ impl Direction {
     }
 }
 
+pub(super) fn mosaic_history(rate: f64) -> usize {
+    44_100.max((rate * 2.5).round() as usize)
+}
+
 pub(super) struct Mosaic {
     rate: f64,
     window: usize,
     hop: usize,
     history: usize,
-    next_write: u64,
     generation: u32,
     valid_from: u64,
-    rings: [Vec<Frame>; 2],
     directions: [Direction; 2],
 }
 
 impl Mosaic {
     pub(super) fn new(rate: f64, window: usize, hop: usize) -> Self {
-        let history = 44_100.max((rate * 2.5).round() as usize);
-        let capacity = history + (rate * 0.25).round() as usize + 1024;
         Self {
             rate,
             window,
             hop,
-            history,
-            next_write: 0,
+            history: mosaic_history(rate),
             generation: 1,
             valid_from: 0,
-            rings: std::array::from_fn(|_| vec![[0.0; 2]; capacity]),
             directions: std::array::from_fn(|_| Direction::default()),
         }
     }
@@ -365,20 +363,12 @@ impl Mosaic {
     pub(super) fn reset(&mut self, sample: u64) {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.valid_from = sample;
-        self.next_write = sample;
         self.directions = std::array::from_fn(|_| Direction::default());
     }
 
-    pub(super) fn push(&mut self, a: Frame, b: Frame) {
-        let index = (self.next_write % self.rings[0].len() as u64) as usize;
-        self.rings[0][index] = a;
-        self.rings[1][index] = b;
-        self.next_write += 1;
-    }
-
-    fn clock(&self) -> MosaicClock {
+    fn clock(&self, now: u64) -> MosaicClock {
         MosaicClock {
-            now: self.next_write.saturating_sub(1),
+            now,
             generation: self.generation,
             valid_from: self.valid_from,
             history: self.history as u64,
@@ -399,8 +389,8 @@ impl Mosaic {
         }
     }
 
-    pub(super) fn record_hop(&mut self, a: &Analysis, b: &Analysis) {
-        let clock = self.clock();
+    pub(super) fn record_hop(&mut self, now: u64, a: &Analysis, b: &Analysis) {
+        let clock = self.clock(now);
         let spacing = self.hop.max(self.history / GRAINS);
         self.directions[0].record(clock, b, self.window, self.hop, spacing);
         self.directions[1].record(clock, a, self.window, self.hop, spacing);
@@ -411,10 +401,9 @@ impl Mosaic {
         ctl: &Controls,
         a: &Analysis,
         b: &Analysis,
-        delayed_a: Frame,
-        delayed_b: Frame,
+        inputs: &super::Inputs,
     ) -> [Frame; 2] {
-        let clock = self.clock();
+        let clock = self.clock(inputs.sample);
         let seconds = 0.020 + 0.160 * ctl.detail.clamp(0.0, 1.0);
         let length =
             ((f64::from(seconds) * self.rate).round() as usize).clamp(256, self.history / 4);
@@ -426,10 +415,10 @@ impl Mosaic {
             inertia: ctl.gamma.clamp(0.0, 1.0),
         };
         let wet = [
-            self.directions[0].render(render, a, self.window, &self.rings[1]),
-            self.directions[1].render(render, b, self.window, &self.rings[0]),
+            self.directions[0].render(render, a, self.window, &inputs.rings[1]),
+            self.directions[1].render(render, b, self.window, &inputs.rings[0]),
         ];
-        let mut dry = [delayed_a, delayed_b];
+        let mut dry = inputs.read(self.window);
         if clock.now < clock.valid_from.saturating_add(self.window.max(1) as u64) {
             dry = [[0.0; 2]; 2];
         }

@@ -20,7 +20,7 @@ use super::{ChamberWaves, EffectError, Frame, build, ir, kernel::Kernel};
 const CROSSFADE: usize = 1536;
 const RAMP: usize = 1024;
 
-// The sample rate and user IR are immutable for the lifetime of this worker.
+// Each prepared graph owns its worker, sample rate and decoded user IR.
 // The other nine fields fit in one atomic snapshot (4 x 12 + 5 + 2 + 3 bits).
 pub(super) fn signature(p: &[f32; 46]) -> u64 {
     let quantize = |index: usize, scale: f32| (p[index] * scale).round() as u64;
@@ -167,6 +167,10 @@ impl Shared {
 
 pub(super) struct Convolution {
     pub current: Box<Prepared>,
+    // A graph edit needs one extra box to move the outgoing kernel without
+    // allocating. The outgoing graph is retired on the control thread.
+    spare: Option<Box<Prepared>>,
+    queued: Option<Box<Prepared>>,
     shared: Arc<Shared>,
     worker: thread::JoinHandle<()>,
     morph: Option<Box<Prepared>>,
@@ -209,6 +213,12 @@ impl Convolution {
             .spawn(move || builder.run(rate, user))
             .map_err(|e| EffectError::Invalid(format!("Chamber IR worker: {e}")))?;
         Ok(Self {
+            spare: Some(Box::new(Prepared {
+                kernel: Kernel::default(),
+                waves: current.waves.clone(),
+                key,
+            })),
+            queued: None,
             current,
             shared,
             worker,
@@ -218,6 +228,38 @@ impl Convolution {
             morph_pos: 0,
             ramp_pos: 0,
         })
+    }
+
+    pub fn can_accept_graph(&self) -> bool {
+        self.spare.is_some() && self.count() == 1 && self.shared.retired.iter().all(Slot::empty)
+    }
+
+    pub fn continue_from(&mut self, old: &mut Self) {
+        self.morph = old.morph.take();
+        self.fade = old.fade.take();
+        self.ramp = old.ramp.take();
+        self.morph_pos = old.morph_pos;
+        self.ramp_pos = old.ramp_pos;
+        let audio = |ir: &Prepared| ir.waves.user_ir.as_ref().map(|source| source.fingerprint);
+        if self.current.key == old.current.key
+            && (self.current.waves.choice < 16 || audio(&self.current) == audio(&old.current))
+        {
+            std::mem::swap(&mut self.current.kernel, &mut old.current.kernel);
+            return;
+        }
+        let running = std::mem::replace(&mut old.current, self.spare.take().unwrap());
+        let next = std::mem::replace(&mut self.current, running);
+        if self.morph.is_some() {
+            // A second edit replaces only the pending destination. Both audible
+            // histories are needed until the current crossfade finishes.
+            self.queued = Some(next);
+        } else {
+            self.transition(next);
+        }
+    }
+
+    pub fn selected(&self) -> &Prepared {
+        self.queued.as_deref().unwrap_or(&self.current)
     }
 
     pub fn layers(&self) -> crate::LayerWaves {
@@ -240,7 +282,7 @@ impl Convolution {
 
     pub fn pending(&self) -> bool {
         let key = self.shared.requested.load(Acquire);
-        key != self.current.key && key != self.shared.failed.load(Acquire)
+        self.queued.is_some() || key != self.current.key && key != self.shared.failed.load(Acquire)
     }
 
     pub fn prepare_offline_span(&mut self, rate: f64, span: &mut usize) {
@@ -263,7 +305,7 @@ impl Convolution {
         {
             return false;
         }
-        let Some(mut next) = self.shared.ready.take() else {
+        let Some(next) = self.shared.ready.take() else {
             return false;
         };
         // A moving lane can advance many times during one build. Use the completed
@@ -276,7 +318,15 @@ impl Convolution {
             self.reset();
             self.shared
                 .retire(std::mem::replace(&mut self.current, next));
-        } else if let Some(warmup) = next.kernel.transplant(&mut self.current.kernel) {
+        } else {
+            self.transition(next);
+        }
+        self.shared.installed.store(self.current.key, Release);
+        true
+    }
+
+    fn transition(&mut self, mut next: Box<Prepared>) {
+        if let Some(warmup) = next.kernel.transplant(&mut self.current.kernel) {
             self.morph_pos = -(warmup as isize);
             self.morph = Some(std::mem::replace(&mut self.current, next));
         } else {
@@ -287,8 +337,6 @@ impl Convolution {
             self.ramp_pos = 0;
             self.fade = Some(std::mem::replace(&mut self.current, next));
         }
-        self.shared.installed.store(self.current.key, Release);
-        true
     }
 
     fn retire_morph(&mut self) {
@@ -300,6 +348,10 @@ impl Convolution {
 
     pub fn reset(&mut self) {
         self.retire_morph();
+        if let Some(next) = self.queued.take() {
+            self.shared
+                .retire(std::mem::replace(&mut self.current, next));
+        }
         self.current.kernel.reset();
         for tail in [&mut self.fade, &mut self.ramp] {
             if let Some(old) = tail.take() {
@@ -312,6 +364,11 @@ impl Convolution {
         // The transport may stop rendering at this bound. A shorter replacement
         // must leave enough time for any still-audible response from the old IR.
         let mut length = self.current.kernel.length + self.current.kernel.latency;
+        if let Some(next) = &self.queued {
+            // A stop before the current crossfade completes takes this budget
+            // once. A longer queued IR will also inherit the preceding input.
+            length = length.max(next.kernel.length + next.kernel.latency);
+        }
         if let Some(old) = &self.fade {
             length = length.max(old.kernel.remaining);
         }
@@ -359,6 +416,11 @@ impl Convolution {
             if self.ramp_pos >= RAMP {
                 self.shared.retire(self.ramp.take().unwrap());
             }
+        }
+        if self.morph.is_none()
+            && let Some(next) = self.queued.take()
+        {
+            self.transition(next);
         }
         out
     }
@@ -409,6 +471,7 @@ mod tests {
         let rate = 48_000.0;
         let mut rng = ir::Rng(317);
         let user = Some(Arc::new(ir::Source {
+            fingerprint: 0,
             name: "test".into(),
             rate,
             channels: (0..4)

@@ -36,6 +36,44 @@ static void pcm_file(const char *path, int impulse) {
     assert(fclose(file) == 0);
 }
 
+static void fusion_switches(const char *signal) {
+    enum { FRAMES = 7168 };
+    float dry[2 * FRAMES], pcm[2 * FRAMES];
+    for (int path = 0; path < 3; ++path) {
+        NotaEngine *engine = nota_engine_create();
+        assert(engine);
+        int track = nota_engine_add_audio_track(engine);
+        assert(track > 0 && nota_track_add_audio_clip(engine, track, signal, 0.0) == 0);
+        int strip = path == 2 ? nota_engine_master_track_id(engine) : track;
+        if (path) {
+            assert(nota_track_add_builtin_device(engine, strip, 29) == 0);
+            const float initial[] = {0.5f, 0.5f, 0.5f, 0.0f, 4.0f / 14.0f, 0.0f};
+            for (int i = 0; i < 6; ++i)
+                assert(nota_device_set_param(engine, strip, 0, i, initial[i]) == NOTA_OK);
+            assert(nota_device_param_flags(engine, strip, 0, 4) & NOTA_PARAM_CONFIG);
+            assert(nota_device_param_flags(engine, strip, 0, 5) & NOTA_PARAM_CONFIG);
+        }
+        assert(nota_transport_play(engine) == NOTA_OK);
+        if (!path) {
+            assert(nota_engine_render_offline_at(engine, dry, FRAMES, 48000) == NOTA_OK);
+        } else {
+            assert(nota_engine_render_offline_at(engine, pcm, 1024, 48000) == NOTA_OK);
+            assert(nota_device_set_param(engine, strip, 0, 4, 3.0f / 14.0f) == NOTA_OK);
+            assert(nota_engine_render_offline_at(engine, pcm + 2 * 1024, 3072, 48000) == NOTA_OK);
+            assert(nota_device_set_param(engine, strip, 0, 5, 1.0f) == NOTA_OK);
+            assert(nota_engine_render_offline_at(engine, pcm + 2 * 4096, 3072, 48000) == NOTA_OK);
+            for (int ch = 0; ch < 2; ++ch) {
+                assert(fabsf(dry[2 * 1049 + ch]) > 0.01f);
+                assert(fabsf(pcm[2 * 1075 + ch] - dry[2 * 1049 + ch]) < 1e-6f);
+                assert(fabsf(pcm[2 * 5121 + ch] - dry[2 * 4352 + ch]) < 1e-6f);
+            }
+            for (int i = 2 * 6200; i < 2 * FRAMES; ++i)
+                assert(fabsf(pcm[i] - dry[i - 2 * 1024]) < 1e-6f);
+        }
+        nota_engine_destroy(engine);
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     char signal[512], ir[512], receipt[512];
@@ -46,6 +84,7 @@ int main(int argc, char **argv) {
     assert(measurements);
     pcm_file(signal, 0);
     pcm_file(ir, 1);
+    fusion_switches(signal);
     NotaEngine *engine = nota_engine_create();
     assert(engine);
     int track = nota_engine_add_audio_track(engine);

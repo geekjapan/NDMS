@@ -31,6 +31,8 @@ mod group_slots;
 
 #[path = "exchange/hybrid.rs"]
 mod hybrid;
+#[path = "exchange/morph.rs"]
+mod morph;
 
 #[cfg(target_os = "macos")]
 #[path = "exchange/hosted_attach.rs"]

@@ -53,6 +53,20 @@ fn splat(output: &mut Spectrum, bins: usize, center: f32, phasors: [Complex; 2])
     }
 }
 
+impl Partial {
+    pub(super) fn track(&mut self, history: &[Self], old: &mut usize, stable: bool) {
+        let distance = |i: usize| (history[i].frequency - self.frequency).abs();
+        while *old + 1 < history.len() && distance(*old + 1) < distance(*old) {
+            *old += 1;
+        }
+        if stable && *old < history.len() && distance(*old) < 1.8 {
+            self.rotation = history[*old].rotation;
+            self.shift = history[*old].shift;
+            *old += 1;
+        }
+    }
+}
+
 impl Path {
     pub(super) fn splat_window_kernel(
         &mut self,
@@ -101,20 +115,7 @@ impl Path {
                 rotation: Complex::new(1.0, 0.0),
             };
             if for_transport {
-                while old + 1 < old_count
-                    && (frame.history[old + 1].frequency - frequency).abs()
-                        < (frame.history[old].frequency - frequency).abs()
-                {
-                    old += 1;
-                }
-                if stable
-                    && old < old_count
-                    && (frame.history[old].frequency - frequency).abs() < 1.8
-                {
-                    peak.rotation = frame.history[old].rotation;
-                    peak.shift = frame.history[old].shift;
-                    old += 1;
-                }
+                peak.track(&frame.history[..old_count], &mut old, stable);
             }
             frame.peaks[frame.peak_count] = peak;
             frame.peak_count += 1;

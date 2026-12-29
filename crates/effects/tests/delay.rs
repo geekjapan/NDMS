@@ -354,6 +354,183 @@ fn chamber_live_ir_preserves_the_tail_and_retires_without_callback_heap_activity
 }
 
 #[test]
+fn chamber_user_replacement_preserves_the_impulse_and_uses_the_new_state_on_rebuild() {
+    let state = user_ir();
+    let mut replacement = state.clone();
+    replacement[28 + 3000 * 4..32 + 3000 * 4].copy_from_slice(&0.8_f32.to_le_bytes());
+    let changes = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
+    let prepare = |bytes: &[u8]| effect_with_state(20, 48_000, &changes, Some(bytes));
+    let mut live = prepare(&state);
+    let mut next = prepare(&replacement);
+    let observer = next.enable_observation().unwrap();
+    live.process(&mut [[1.0, 0.0]], context(0, 120.0));
+    ALLOCATION_EVENTS.set(Some(0));
+    let continued = next.continue_morph_from(&mut live);
+    assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+    assert!(continued);
+    let mut tail = [[0.0; 2]; 4096];
+    for chunk in tail.chunks_mut(128) {
+        chamber_block(&mut next, &observer, chunk);
+    }
+    // Both responses contain a tap at 3000. The new positive tap must see
+    // the pre-edit impulse even though all post-edit samples were silent.
+    assert!(tail[2999][0] > 0.1, "{:?}", tail[2999]);
+    assert_eq!(next.save_state().unwrap(), replacement);
+    assert!(!next.has_pending_update());
+    next.set_parameter(9, 0.125);
+    wait_for_ir(&mut next, &observer);
+    next.reset();
+    assert!(render(&mut next, 4096, 0)[3000][0] > 0.03);
+}
+
+#[test]
+fn chamber_user_edits_during_a_morph_keep_only_the_latest_destination() {
+    let prepare = |tap: f32| {
+        let mut state = user_ir();
+        state[28 + 3000 * 4..32 + 3000 * 4].copy_from_slice(&tap.to_le_bytes());
+        effect_with_state(
+            20,
+            48_000,
+            &[(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)],
+            Some(&state),
+        )
+    };
+    for reset in [true, false] {
+        let mut live = prepare(-0.3);
+        live.process(&mut [[1.0, 0.0]], context(0, 120.0));
+        for tap in [0.8, -0.2, -0.5, 0.8, -0.7] {
+            let mut next = prepare(tap);
+            ALLOCATION_EVENTS.set(Some(0));
+            assert!(next.continue_morph_from(&mut live));
+            next.process(&mut [[0.0; 2]; 37], context(0, 120.0));
+            assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+            live = next;
+        }
+        assert!(live.has_pending_update());
+        if reset {
+            ALLOCATION_EVENTS.set(Some(0));
+            live.reset();
+            assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+        } else {
+            let mut tail = [[0.0; 2]; 8192];
+            let observer = live.enable_observation().unwrap();
+            for chunk in tail.chunks_mut(113) {
+                chamber_block(&mut live, &observer, chunk);
+            }
+            assert!(tail[3000 - 1 - 37 * 5][0] > 0.1);
+        }
+        assert!(!live.has_pending_update());
+        let mut fresh = prepare(-0.7);
+        assert_eq!(live.save_state(), fresh.save_state());
+        if !reset {
+            // Advance the independent mix ramps by the same number of samples.
+            render(&mut fresh, 1 + 37 * 5 + 8192, 0);
+        }
+        let expected = render(&mut fresh, 4096, 0);
+        assert!(expected[3000][0] < -0.03);
+        for (i, (a, b)) in render(&mut live, 4096, 0).iter().zip(expected).enumerate() {
+            // Without a reset the tail can stop at a different FFT phase.
+            let tolerance = if reset { 0.0 } else { 1e-6 };
+            for (left, right) in a.iter().zip(b) {
+                assert!(
+                    (left - right).abs() <= tolerance,
+                    "frame {i}, reset {reset}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chamber_longer_queued_user_ir_keeps_the_stopped_tail_budget() {
+    let prepare = |state: &[u8]| {
+        effect_with_state(
+            20,
+            48_000,
+            &[(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)],
+            Some(state),
+        )
+    };
+    let mut state = user_ir();
+    let mut first = prepare(&state);
+    first.process(&mut [[1.0, 0.0]], context(0, 120.0));
+    state[28 + 3000 * 4..32 + 3000 * 4].copy_from_slice(&0.8_f32.to_le_bytes());
+    let mut second = prepare(&state);
+    assert!(second.continue_morph_from(&mut first));
+    second.process(&mut [[0.0; 2]; 37], context(1, 120.0));
+    state[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
+    state.resize(28 + 16_000 * 4, 0);
+    state[28 + 14_000 * 4..32 + 14_000 * 4].copy_from_slice(&(-0.4_f32).to_le_bytes());
+    let mut third = prepare(&state);
+    let observer = third.enable_observation().unwrap();
+    assert!(third.continue_morph_from(&mut second));
+    assert!(
+        third.tail_frames() >= 14_000 - 38,
+        "tail {}",
+        third.tail_frames()
+    );
+    let mut tail = vec![[0.0; 2]; 17_000];
+    for chunk in tail.chunks_mut(128) {
+        chamber_block(&mut third, &observer, chunk);
+    }
+    assert!(tail[14_000 - 38][0] < -0.03);
+    assert!(!third.has_pending_update());
+}
+
+#[test]
+fn chamber_structural_user_ir_edit_rings_out_old_input_and_feeds_only_the_new_layout() {
+    let params = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0), (14, 1.0)];
+    let mut prior = effect_with_state(20, 48_000, &params, Some(&user_ir()));
+    let mut stereo = b"CHMB".to_vec();
+    for word in [1, 1, 0, 48_000_f32.to_bits(), 2, 4096] {
+        stereo.extend(word.to_le_bytes());
+    }
+    stereo.extend(1.0_f32.to_le_bytes());
+    stereo.extend((-1.0_f32).to_le_bytes());
+    stereo.resize(28 + 4096 * 8, 0);
+    let mut next = effect_with_state(20, 48_000, &params, Some(&stereo));
+    let observer = next.enable_observation().unwrap();
+    // Let the initial dry and wet gain ramps settle before measuring polarity.
+    for i in 0..64 {
+        prior.process(&mut [[0.0; 2]; 128], context(i * 128, 120.0));
+    }
+    prior.process(&mut [[1.0, 0.0]], context(0, 120.0));
+    ALLOCATION_EVENTS.set(Some(0));
+    assert!(next.continue_morph_from(&mut prior));
+    assert_eq!(ALLOCATION_EVENTS.replace(None), Some(0));
+    let mut tail = vec![[0.0; 2]; next.tail_frames() as usize];
+    tail[127] = [0.5, 0.5];
+    for chunk in tail.chunks_mut(128) {
+        chamber_block(&mut next, &observer, chunk);
+    }
+    assert!(tail[127][0] > 0.1 && tail[127][1] < -0.1, "{:?}", tail[127]);
+    assert!(tail[2999][0] < -0.03);
+    assert!(tail[3127].iter().all(|s| s.abs() < 1e-5));
+    assert!(!next.has_pending_update());
+    assert_eq!(next.save_state(), Some(stereo));
+}
+
+#[test]
+fn chamber_renaming_identical_audio_does_not_double_the_response() {
+    let mut state = user_ir();
+    let params = [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)];
+    let prepare = |state: &[u8]| effect_with_state(20, 48_000, &params, Some(state));
+    let mut old = prepare(&state);
+    let mut reference = prepare(&state);
+    for effect in [&mut old, &mut reference] {
+        effect.process(&mut [[1.0, -0.25]], context(0, 120.0));
+    }
+    state[12..16].copy_from_slice(&4_u32.to_le_bytes());
+    state.splice(16..16, *b"Hall");
+    let mut new = prepare(&state);
+    assert!(new.continue_morph_from(&mut old));
+    assert_eq!(new.device_text(0).as_deref(), Some("Hall"));
+    assert_eq!(new.save_state(), Some(state));
+    assert!(!new.has_pending_update());
+    assert_eq!(render(&mut new, 4096, 0), render(&mut reference, 4096, 0));
+}
+
+#[test]
 fn chamber_shorter_ir_does_not_truncate_the_old_tail_budget() {
     let mut state = user_ir();
     state[24..28].copy_from_slice(&16_000_u32.to_le_bytes());

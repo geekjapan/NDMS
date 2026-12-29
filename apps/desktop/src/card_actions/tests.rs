@@ -110,6 +110,7 @@ fn chamber_import_is_one_edit_and_rejects_a_changed_project_and_wrong_device() {
     let choice = || EffectRequest::LoadIr(Some(path.clone()));
     let first = target(&app, choice());
     let stale = target(&app, choice());
+    let before = crate::RoutingEdit::before(&app.workspace.as_ref().unwrap().session);
     app.card_request(&ctx, first).unwrap();
     finish(&mut app, &ctx, false);
     assert!(app.card_request(&ctx, stale).is_err());
@@ -117,9 +118,15 @@ fn chamber_import_is_one_edit_and_rejects_a_changed_project_and_wrong_device() {
     let device = &session.document().manifest()["tracks"][0]["devices"][0];
     assert!(device["state"].is_string());
     assert_eq!(device["params"][6], 1.0);
+    assert!(before.morphing_inserts_only(session));
+    let loaded = crate::RoutingEdit::before(session);
     session.undo(session.stamp()).unwrap();
+    assert!(loaded.morphing_inserts_only(session));
     assert!(!session.can_undo());
     assert!(session.document().manifest()["tracks"][0]["devices"][0]["state"].is_null());
+    session.redo(session.stamp()).unwrap();
+    assert!(before.morphing_inserts_only(session));
+    session.undo(session.stamp()).unwrap();
     let request = target(&app, choice());
     let track = request.track;
     app.card_request(&ctx, request).unwrap();

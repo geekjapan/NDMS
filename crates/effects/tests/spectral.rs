@@ -6,6 +6,9 @@ use serde_json::json;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+#[path = "spectral/fusion_switch.rs"]
+mod fusion_switch;
+
 struct AudioAllocator;
 
 thread_local! {
@@ -528,8 +531,8 @@ fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
     for mode in [4, 5, 19, 20, 34, 35] {
         let mut effect = fusion(mode);
         assert_eq!(effect.latency_frames(), 0);
-        assert!(!effect.supports_parameter(4));
-        assert!(!effect.supports_parameter(5));
+        assert!(effect.supports_parameter(4));
+        assert!(effect.supports_parameter(5));
         let input = signal(1_024);
         let mut a = input.clone();
         let mut b = input.clone();
@@ -543,6 +546,36 @@ fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
         render(&mut effect, &mut b, 64, 48_000);
         assert_eq!(b, input);
     }
+}
+
+#[test]
+fn fusion_switch_aligns_short_pulses_and_cancels_warmup_without_losing_time() {
+    let mut effect = fusion(4);
+    let mut frames = vec![[0.0; 2]; 4096];
+    frames[127] = [0.5, -0.25];
+    frames[1800] = [-0.75, 0.125];
+    frames[2480] = [0.25; 2];
+    HEAP_OPS.set(0);
+    PROCESSING.set(true);
+    effect.process(&mut frames[..64], context());
+    effect.set_parameter(4, 3.0 / 14.0);
+    effect.process(&mut frames[64..164], context());
+    effect.set_parameter(4, 4.0 / 14.0);
+    effect.process(&mut frames[164..1024], context());
+    effect.set_parameter(4, 3.0 / 14.0);
+    effect.set_parameter(5, 1.0);
+    effect.process(&mut frames[1024..], context());
+    PROCESSING.set(false);
+    assert_eq!(HEAP_OPS.get(), 0);
+    // Cancel the first alignment after 100 samples. The 50-frame extra
+    // delay shrinks by 0.65 per sample and straddles the original pulse.
+    assert!((frames[171][0] - 0.10).abs() < 1e-5, "{:?}", frames[171]);
+    assert!((frames[172][0] - 0.075).abs() < 1e-5, "{:?}", frames[172]);
+    // On the second edit the delay grows by 0.5 until it reaches 1024.
+    assert_eq!(frames[2577], [-0.75, 0.125]);
+    assert_eq!(frames[3504], [0.25; 2]);
+    assert_eq!(effect.latency_frames(), 1024);
+    assert!(!effect.has_pending_update());
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

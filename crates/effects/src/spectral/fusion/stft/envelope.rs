@@ -229,7 +229,7 @@ impl Path {
         frame.envelope[bins] = frame.envelope[bins - 1];
     }
 
-    fn compute_atom_features(&self, frame: &mut Analysis, detail: f32) {
+    pub(super) fn compute_atom_features(&self, frame: &mut Analysis, detail: f32) {
         let bins = self.bins;
         let count = (8 + (88.0 * detail.clamp(0.0, 1.0)).round() as usize).min(MAX_ATOMS);
         frame.prev_atom_energy = frame.atom_energy;
