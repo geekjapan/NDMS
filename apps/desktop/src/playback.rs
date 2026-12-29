@@ -800,7 +800,7 @@ pub struct Playback {
     piano_preview: piano_preview::PianoPreview,
     remote_input: remote::Input,
     output: Option<Output>,
-    dropout_baseline: u64,
+    dropouts: status_audio::DropoutCounter,
     dsp_monitor: dsp_monitor::Monitor,
     click_sounds: ndms_engine::ClickSounds,
     click_sounds_dirty: bool,
@@ -2083,7 +2083,7 @@ impl Playback {
             self.startup_output_missing = None;
         }
         self.transport_changed();
-        self.dropout_baseline = 0;
+        self.dropouts = Default::default();
         self.dsp_monitor.stream_changed();
         self.piano_preview = Default::default();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
