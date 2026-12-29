@@ -2,7 +2,7 @@
 // Cue MIDI Learn targets follow Nota CueKey.cs and MixerView.Cue.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{Context, Id, Response, Ui};
+use eframe::egui::{Context, Id, Popup, Response, SetOpenCommand, Ui};
 use ndms_session::{Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 
@@ -59,12 +59,20 @@ pub(crate) fn menu(response: &Response, track: Option<TrackId>) {
     }
 }
 
+/// An empty song disables Play, which stays learnable as in MainWindow.axaml.cs:219.
 pub(crate) fn transport_menu(response: &Response, button: Transport) {
     if let Some(stamp) = available(response) {
-        response.context_menu(|ui| {
-            let label = format!("MIDI Learn {}", button.label());
-            learn_item(ui, &label, Target::Transport(button), stamp);
-        });
+        let clicked = response.contains_pointer()
+            && response
+                .ctx
+                .input(|input| input.pointer.secondary_clicked());
+        Popup::menu(response)
+            .open_memory(clicked.then_some(SetOpenCommand::Bool(true)))
+            .at_pointer_fixed()
+            .show(|ui| {
+                let label = format!("MIDI Learn {}", button.label());
+                learn_item(ui, &label, Target::Transport(button), stamp);
+            });
     }
 }
 

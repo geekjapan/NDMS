@@ -438,6 +438,11 @@ impl Macros {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             if edit.outer_chain.is_none() {
                 crate::midi_monitor::marks::rack_macro(ui, &slot.header_response, edit.rack, index);
+                crate::midi_monitor::card_learn::control(
+                    ui,
+                    &title,
+                    (edit.track, edit.rack, index),
+                );
             }
         }
     }

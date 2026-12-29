@@ -208,12 +208,36 @@ impl Gain {
     }
 }
 
+pub(super) fn macros(id: DeviceId, state: &RackState) -> [Parameter; 8] {
+    std::array::from_fn(|index| Parameter {
+        id,
+        index,
+        name: match state.macro_names[index].as_str() {
+            "" => format!("Macro {}", index + 1),
+            name => format!("Macro {} · {name}", index + 1),
+        },
+        current: state.macro_values[index].into(),
+        min: 0.0,
+        max: 1.0,
+    })
+}
+
 pub(super) fn choices(
     root: &RackState,
     host: Target,
     host_slot: usize,
     choices: &mut Vec<(Target, String)>,
 ) {
+    choices.extend(macros(host.id, root).map(|parameter| {
+        let target = Target {
+            index: parameter.index,
+            ..host
+        };
+        (
+            target,
+            format!("{} Rack · {}", host_slot + 1, parameter.name),
+        )
+    }));
     if root.kind != RackKind::Midi {
         let mut add = |path: Gain| {
             let target = Target {

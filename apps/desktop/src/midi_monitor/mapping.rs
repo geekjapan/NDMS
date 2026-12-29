@@ -1275,7 +1275,7 @@ impl LearnTarget {
                 let param = target.parameter(session)?;
                 let value = param.value(value);
                 target
-                    .child_edit(value)
+                    .state_edit(value)
                     .unwrap_or(Command::SetDeviceParameter {
                         device: param.id,
                         index: param.index,
@@ -1391,7 +1391,7 @@ fn apply(
             };
             if change.write_continuous {
                 let next = parameter.value(value);
-                if let Some(command) = target.child_edit(next) {
+                if let Some(command) = target.state_edit(next) {
                     let entry = edits
                         .rack_parameters
                         .iter_mut()
