@@ -36,6 +36,17 @@ pub(crate) fn pause(step: &str, path: &Path) {
     panic!("save child was not terminated");
 }
 
+#[test]
+fn a_disk_that_cannot_swap_folders_sends_the_owner_to_save_as() {
+    let root = Path::new("/disk/Song.nota");
+    for error in [Errno::INVAL, Errno::NOTSUP] {
+        let message = exchange_error(root, error).to_string();
+        assert!(message.contains("Save to a new destination"), "{message}");
+    }
+    let full = exchange_error(root, Errno::NOSPC);
+    assert!(matches!(full, HistoryError::Io { .. }), "{full}");
+}
+
 fn change(doc: &ProjectDocument, bpm: u32) -> ProjectDocument {
     let mut manifest = doc.manifest().clone();
     manifest["transport"]["bpm"] = json!(bpm);

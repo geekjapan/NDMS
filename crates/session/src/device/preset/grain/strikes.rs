@@ -152,37 +152,48 @@ pub(super) fn bell(frames: &mut [Frame], _: &mut Rng) {
     space(frames, 0.35, 0.85, 0.75, 0.5);
 }
 
-// Independent sound effects. Excite the same resonators at a fixed root with
-// irregular timing and spatial spread. No musical sequence is used.
 pub(super) fn harp_run(frames: &mut [Frame], rng: &mut Rng) {
-    let mut start = 0;
-    while start < frames.len() {
-        let pan = rng.signed() * 0.8;
-        let bright = rng.unit();
-        pluck(&mut frames[start..], rng, 60.0, 0.35, 1.5, pan, bright);
-        start += samples(0.14 + 0.48 * rng.unit());
+    let notes = [60, 62, 64, 67, 69, 72, 74, 76, 79, 81, 84];
+    for (n, midi) in notes.into_iter().enumerate() {
+        let start = samples(0.02 + n as f64 * 0.12);
+        // The top note rings a little longer.
+        let (decay, pan) = if n == 10 {
+            (2.6, 0.6)
+        } else {
+            (2.4, -0.6 + 0.12 * n as f64)
+        };
+        pluck(
+            &mut frames[start..],
+            rng,
+            f64::from(midi),
+            0.32,
+            decay,
+            pan,
+            0.5,
+        );
     }
-    space(frames, 0.3, 0.6, 0.55, 0.5);
-    edges(frames, 0.0, 0.25);
+    space(frames, 0.35, 0.65, 0.55, 0.5);
 }
 
-pub(super) fn music_box(frames: &mut [Frame], rng: &mut Rng) {
+pub(super) fn music_box(frames: &mut [Frame], _: &mut Rng) {
     let modes = [(1.0, 1.0, 1.4), (2.76, 0.18, 0.3), (5.4, 0.08, 0.1)];
-    let mut start = 0;
-    while start < frames.len() {
+    let tune = [
+        72, 76, 79, 84, 83, 79, 76, 74, 72, 74, 76, 79, 77, 74, 71, 72, 76, 72, 67, 72,
+    ];
+    for (k, midi) in tune.into_iter().enumerate() {
+        let start = samples(0.02 + k as f64 * 0.28);
+        let pan = ((k % 3) as f64 - 1.0) * 0.3;
         strike(
             &mut frames[start..],
-            72.0,
-            0.2 + rng.unit() * 0.2,
-            rng.signed() * 0.4,
+            f64::from(midi),
+            0.35,
+            pan,
             &modes,
-            0.7,
-            0.0006,
+            0.6,
+            0.0008,
         );
-        start += samples(0.28 + 0.55 * rng.unit());
     }
-    space(frames, 0.2, 0.4, 0.3, 0.5);
-    edges(frames, 0.0, 0.2);
+    space(frames, 0.3, 0.5, 0.5, 0.5);
 }
 
 pub(super) fn chimes(frames: &mut [Frame], rng: &mut Rng) {
@@ -192,19 +203,25 @@ pub(super) fn chimes(frames: &mut [Frame], rng: &mut Rng) {
         (5.4, 0.18, 0.5),
         (8.93, 0.06, 0.2),
     ];
-    let mut start = 0;
-    while start < frames.len() {
+    let notes = [84.0, 86.0, 88.0, 91.0, 93.0];
+    let end = time(frames.len()) - 0.5;
+    let mut t = 0.01;
+    while t < end {
+        // The seed fixes the tune, so keep the draws in this order: note, level, gap.
+        let k = (rng.unit() * notes.len() as f64) as usize;
+        let gain = 0.12 + 0.12 * rng.unit();
+        let pan = (k as f64 - 2.0) * 0.4;
         strike(
-            &mut frames[start..],
-            84.0 + rng.signed() * 0.12,
-            0.2 + rng.unit() * 0.3,
-            rng.signed(),
+            &mut frames[samples(t)..],
+            notes[k],
+            gain,
+            pan,
             &modes,
-            0.35,
+            0.8,
             0.0015,
         );
-        start += samples(0.06 + 0.65 * rng.unit());
+        t += 0.08 + 0.35 * rng.unit();
     }
-    space(frames, 0.35, 0.8, 0.7, 0.3);
-    edges(frames, 0.0, 0.4);
+    space(frames, 0.35, 0.7, 0.6, 0.4);
+    edges(frames, 0.0, 0.8);
 }
