@@ -141,6 +141,14 @@ impl Down {
         *self = Self::default();
     }
 
+    /// Forget what was played, but not the MPE zones and bend ranges, which stay for as long as
+    /// the port is open (io/MpeInput.cpp:98-118).
+    pub(crate) fn release(&mut self) {
+        self.keys.clear();
+        self.dials
+            .retain(|(_, _, dial, _)| matches!(dial, Dial::Registered(..)));
+    }
+
     /// The same keys and controllers on `device`. A key keeps when it went down only if the
     /// transport has been running since.
     pub(crate) fn played_by(mut self, device: u64, rolling_since: Option<u64>) -> Self {

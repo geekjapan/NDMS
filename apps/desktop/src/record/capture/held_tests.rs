@@ -179,7 +179,16 @@ fn f0694_a_rolling_take_keeps_the_press_time_of_a_hardware_key() {
 
 #[test]
 fn f0694_a_take_decodes_mpe_as_the_port_was_set_up_before_it() {
-    // MpeInput.cpp:98-118 keeps the zones and bend ranges for as long as the port is open.
+    decodes_mpe_as_set_up(false);
+}
+
+#[test]
+fn f0694_a_take_keeps_the_mpe_setup_of_a_port_that_a_surface_gave_back() {
+    decodes_mpe_as_set_up(true);
+}
+
+/// MpeInput.cpp:98-118 keeps the zones and bend ranges for as long as the port is open.
+fn decodes_mpe_as_set_up(claimed: bool) {
     let (ctx, mut app, port, _root) =
         connected(json!([{"type":1,"armed":true,"instrument":{"kind":0}}]));
     app.settings.current.midi_mpe.enabled = true;
@@ -201,6 +210,12 @@ fn f0694_a_take_decodes_mpe_as_the_port_was_set_up_before_it() {
         ],
     );
     frame(&mut app, &ctx);
+    if claimed {
+        // A control surface uses the port for a while.
+        port.set_surface_claim(true);
+        frame(&mut app, &ctx);
+        port.set_surface_claim(false);
+    }
     wait();
     record(&mut app, &ctx);
     wait();
@@ -294,4 +309,52 @@ fn f0694_a_count_in_starts_with_the_controller_that_it_then_moves() {
         "{clip}"
     );
     assert_eq!(moves[2], (4.5, 0.25), "{clip}");
+}
+
+#[test]
+fn f0694_a_slot_starts_with_the_controllers_of_its_wait_only_if_it_listens_to_a_track() {
+    // RenderMidiAndSynth.cpp:845-978 seeds the lane of a track that listens to others when it
+    // begins. RenderLiveMidi.cpp:645-702 seeds the other slots with their keys alone.
+    for listens in [true, false] {
+        let mut track = json!({"type":1,"armed":true,"instrument":{"kind":0}});
+        if listens {
+            track["midiFromTracks"] = json!([0]);
+        }
+        let (ctx, mut app, port, _root) =
+            connected(json!([{"type":1,"instrument":{"kind":0}}, track]));
+        app.recording.settings.count_in_bars = 1;
+        frame(&mut app, &ctx);
+        send(&port, &[0x2090_3c64, 0x20b0_017f, 0x20b0_0b20]);
+        frame(&mut app, &ctx);
+        wait();
+        let track = app.workspace.as_ref().unwrap().session.track_id(1).unwrap();
+        app.dispatch(
+            Action::Recording(RecordingAction::RecordSlot { track, scene: 0 }),
+            &ctx,
+        );
+        let counting = Instant::now() + Duration::from_millis(400);
+        until_audio(&mut app, &ctx, |_| Instant::now() > counting);
+        send(&port, &[0x20b0_0140]);
+        until_audio(
+            &mut app,
+            &ctx,
+            |app| matches!(&app.recording.phase, Phase::Capturing(capture) if capture.elapsed() > 2.3),
+        );
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        until_audio(&mut app, &ctx, |app| !app.recording.capturing());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let slot = &session.document().manifest()["tracks"][1]["sessionSlots"][0];
+        let notes = slot["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "{listens}: {slot}");
+        assert_eq!(
+            (&notes[0]["pitch"], &notes[0]["start"]),
+            (&json!(60), &json!(0.0))
+        );
+        let first = |controller| {
+            let (beat, value) = *points(slot, controller).first()?;
+            Some((beat, (value * 127.0).round()))
+        };
+        assert_eq!(first(1), listens.then_some((0.0, 64.0)), "{slot}");
+        assert_eq!(first(11), listens.then_some((0.0, 32.0)), "{slot}");
+    }
 }

@@ -103,8 +103,8 @@ impl Source {
                         .fold(packet.host_time, true, Input { device: 0, channel }, kind);
                 }
             }
-            Delivery::SurfaceClaimed(_)
-            | Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
+            Delivery::SurfaceClaimed(_) => self.down.release(),
+            Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
                 self.down.clear();
             }
             _ => {}
