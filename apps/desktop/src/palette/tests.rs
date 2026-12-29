@@ -117,6 +117,59 @@ fn open(app: &mut Desktop, ctx: &Context) {
 }
 
 #[test]
+fn f0268_grid_palette_finds_all_ids_and_aliases_and_uses_the_live_binding() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.settings.current = serde_json::from_value(json!({
+        "shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)}
+    }))
+    .unwrap();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let initial_clip = app.settings.current.clip_grid;
+    for (query, title, step, snap) in [
+        ("grid.narrower", "Narrow grid", 0.25, true),
+        ("grid.wider", "Widen grid", 0.5, true),
+        ("grid.triplets", "Toggle triplet grid", 2. / 3., true),
+        ("grid.snap", "Toggle snap to grid", 2. / 3., false),
+        ("grid.adaptive", "Toggle adaptive grid", 2. / 3., false),
+        ("magnet free", "Toggle snap to grid", 2. / 3., true),
+        ("finer smaller", "Narrow grid", 1. / 3., true),
+    ] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(format!(">{query}"))]);
+        let caption = format!("{title}   ·   Grid");
+        let hit = nodes
+            .iter()
+            .find_map(|(_, result)| {
+                result
+                    .label()
+                    .is_some_and(|label| label.starts_with(&caption))
+                    .then_some(result)
+            })
+            .unwrap_or_else(|| panic!("missing {caption} for {query}"));
+        assert!(!hit.is_disabled());
+        if query == "grid.snap" {
+            assert!(hit.label().unwrap().ends_with("F6"));
+        }
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(actions.len(), 1, "{query}");
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        let prefs = &app.settings.current;
+        let grid = crate::edit_grid::EditGrid {
+            meter: &ndms_transport::MeterMap::default(),
+            settings: prefs.arrangement_grid,
+            zoom: 32.,
+        };
+        assert!((grid.step(0.) - step).abs() < 1e-9, "{query}");
+        assert_eq!(grid.settings.snap, snap, "{query}");
+        assert_eq!(prefs.clip_grid, initial_clip);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+}
+
+#[test]
 fn search_opens_existing_randomize_controls_only_for_the_selected_midi_clip() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);

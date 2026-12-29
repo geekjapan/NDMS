@@ -61,6 +61,16 @@ impl GridCommand {
         ),
     ];
 
+    pub(crate) const fn aliases(self) -> &'static str {
+        match self {
+            Self::Narrower => "grid.narrower finer smaller snap",
+            Self::Wider => "grid.wider coarser larger snap",
+            Self::Triplets => "grid.triplets triplet 1/8T swing",
+            Self::Snap => "grid.snap magnet free",
+            Self::Adaptive => "grid.adaptive auto zoom fixed",
+        }
+    }
+
     pub(crate) fn shortcuts(ctx: &egui::Context, prefs: &Preferences, actions: &mut Vec<Action>) {
         let host = ctx.viewport_id();
         ctx.input_mut(|input| {

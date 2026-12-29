@@ -224,7 +224,6 @@ impl Desktop {
         return_focus: Option<egui::Id>,
     ) {
         let ctx = &ui.ctx().clone();
-        let grid_target = self.grid_target(ctx, ctx.viewport_id());
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
         let before = actions.len();
@@ -561,14 +560,18 @@ impl Desktop {
                     );
                 }
                 ui.separator();
-                if let Some(target) = grid_target {
-                    ui.menu_button(tr("Grid"), |ui| {
-                        self.settings
-                            .current
-                            .grid_mut(target)
-                            .menu(ui, target == GridTarget::Clip);
-                    });
-                }
+                ui.menu_button(tr("Grid"), |ui| {
+                    for (command, shortcut, _, name) in crate::edit_grid::GridCommand::ALL {
+                        menu(
+                            ui,
+                            tr(name),
+                            &self.settings.current.label(ctx, shortcut),
+                            true,
+                            Action::StepGrid(command, ctx.viewport_id()),
+                            actions,
+                        );
+                    }
+                });
                 menu(
                     ui,
                     tr("Rename track…"),

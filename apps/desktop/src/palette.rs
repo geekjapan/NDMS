@@ -9,6 +9,7 @@ use ndms_session::{ClipId, DeviceKind, Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::edit_grid::GridCommand;
 use crate::editor::{Editor, EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use crate::record::RecordingAction;
 use crate::scripting::PaletteTool;
@@ -259,6 +260,7 @@ pub(crate) enum SettingsPage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandardCommand {
     Arrangement(crate::arrangement::ArrangementCommand),
+    Grid(GridCommand),
     MoveSession(SessionStep),
     SaveVersionWithNote,
     Undo,
@@ -399,6 +401,7 @@ impl StandardCommand {
             Self::Redo if workspace.session.can_redo() => Action::Redo,
             Self::Redo => return Err("Nothing to redo"),
             Self::Arrangement(command) => Action::ArrangementCommand(command),
+            Self::Grid(command) => Action::StepGrid(command, host),
             Self::MoveSession(step) if desktop.view == View::Session => Action::MoveSession(step),
             Self::MoveSession(_) => return Err("Open the Session view first."),
             Self::Metronome => Action::ToggleMetronome,
@@ -1032,6 +1035,15 @@ impl Desktop {
             }
         };
         let standard_commands = StandardCommand::ALL.map(standard_item);
+        let grid_commands = GridCommand::ALL.map(|(command, shortcut, _, name)| {
+            standard_item((
+                StandardCommand::Grid(command),
+                name,
+                "Grid",
+                command.aliases(),
+                Some(shortcut),
+            ))
+        });
         let session_commands = SessionStep::ALL.map(|(step, shortcut, name, aliases)| {
             standard_item((
                 StandardCommand::MoveSession(step),
@@ -1079,6 +1091,7 @@ impl Desktop {
             commands: commands
                 .into_iter()
                 .chain(standard_commands)
+                .chain(grid_commands)
                 .chain(arrangement_commands)
                 .chain(session_commands)
                 .chain(envelope_commands)
