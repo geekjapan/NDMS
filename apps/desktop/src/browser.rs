@@ -525,8 +525,7 @@ impl BrowserState {
             roots
                 .iter()
                 .filter(|root| !self.pack_roots.contains(root))
-                .cloned()
-                .collect(),
+                .cloned(),
         );
         self.pack_roots = roots;
         self.prune_folders();
@@ -1842,7 +1841,9 @@ impl BrowserState {
                                 folder_action = Some(folders::Action::Reveal(row.path.to_owned()));
                                 ui.close();
                             }
-                            if facts.is_some()
+                            if row.file.is_some()
+                                && supported(row.path)
+                                && self.in_approved_folder(row.path)
                                 && row.path.to_str().is_some()
                                 && ui.button("Show similar sounds").clicked()
                             {
@@ -1941,6 +1942,9 @@ impl BrowserState {
         self.files.scroll_to_cursor = false;
         self.files.scroll_to_top = false;
         if let Some(path) = similar {
+            if self.index.facts(&path).is_none() && !self.index.analysing() {
+                self.index.reset(self.roots().cloned().collect());
+            }
             self.index.find_similar(path);
             self.files.scroll_to_top = true;
             self.query.clear();

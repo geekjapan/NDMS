@@ -109,7 +109,8 @@ enum Update {
 }
 
 fn index(
-    paths: Vec<PathBuf>,
+    mut paths: Vec<PathBuf>,
+    requested: mpsc::Receiver<PathBuf>,
     roots: &[PathBuf],
     cache: Option<&Path>,
     cancel: &Cancellation,
@@ -119,7 +120,15 @@ fn index(
     let mut records = Records::new();
     let mut changed = old.len() != paths.len();
     // Only a fresh folder scan can supply paths to open. Cached names grant no access.
-    for path in paths {
+    paths.reverse();
+    while !paths.is_empty() {
+        if let Some(request) = requested.try_iter().last()
+            && let Some(index) = paths.iter().position(|path| path == &request)
+        {
+            let next = paths.len() - 1;
+            paths.swap(next, index);
+        }
+        let path = paths.pop().expect("pending sample");
         if cancel.is_cancelled() {
             return;
         }
@@ -155,6 +164,7 @@ fn index(
 struct Worker {
     cancel: Arc<Cancellation>,
     receive: mpsc::Receiver<Update>,
+    request: mpsc::Sender<PathBuf>,
 }
 
 impl Drop for Worker {
@@ -188,8 +198,8 @@ impl Index {
         }
     }
 
-    pub(super) fn prioritize(&mut self, added: Vec<PathBuf>) {
-        self.priority = added;
+    pub(super) fn prioritize(&mut self, added: impl IntoIterator<Item = PathBuf>) {
+        self.priority.extend(added);
     }
 
     pub(super) fn reset(&mut self, roots: Vec<PathBuf>) {
@@ -217,29 +227,45 @@ impl Index {
             let (send, receive) = mpsc::sync_channel(128);
             let cancel = Arc::new(Cancellation::default());
             let token = cancel.clone();
+            let (request, requested) = mpsc::channel();
             match std::thread::Builder::new()
                 .name("sample-index".into())
-                .spawn(move || index(paths, &roots, cache.as_deref(), &token, send))
+                .spawn(move || index(paths, requested, &roots, cache.as_deref(), &token, send))
             {
-                Ok(_) => self.worker = Some(Worker { cancel, receive }),
+                Ok(_) => {
+                    self.worker = Some(Worker {
+                        cancel,
+                        receive,
+                        request,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
                 Err(_) => self.error = Some("Could not start sample analysis."),
             }
         }
-        let Some(worker) = &self.worker else { return };
         for _ in 0..256 {
+            let Some(worker) = &self.worker else { return };
             match worker.receive.try_recv() {
                 Ok(Update::File(path, Some(item))) => {
+                    let anchor = self
+                        .similar
+                        .as_ref()
+                        .is_some_and(|(anchor, _)| *anchor == path);
                     self.entries.insert(path, item);
+                    if anchor && let Some((path, _)) = self.similar.take() {
+                        self.find_similar(path);
+                    }
                 }
                 Ok(Update::File(_, None)) => self.skipped += 1,
                 Ok(Update::Finished(saved)) => {
+                    self.worker = None;
                     if let Some((path, _)) = self.similar.take() {
                         self.find_similar(path);
                     }
                     if !saved {
                         self.error = Some("Sample index could not be saved.");
                     }
-                    self.worker = None;
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -256,6 +282,18 @@ impl Index {
     pub(super) fn status(&self, ui: &mut Ui) {
         if let Some(error) = self.error {
             ui.label(theme::secondary(error).color(theme::WARNING));
+        }
+        if let Some((path, rows)) = &self.similar
+            && rows.is_empty()
+        {
+            if self.analysing() {
+                ui.label(theme::secondary(format!(
+                    "Finding sounds similar to {}…",
+                    super::navigation::name(path)
+                )));
+            } else {
+                ui.label(theme::secondary("No similar sounds found."));
+            }
         }
         if self.worker.is_some() {
             ui.label(theme::secondary(format!(
@@ -276,7 +314,7 @@ impl Index {
     }
 
     pub(super) fn analysing(&self) -> bool {
-        self.worker.is_some()
+        self.worker.is_some() || self.refresh.is_some()
     }
 
     pub(super) fn clear_filters(&mut self) {
@@ -308,10 +346,16 @@ impl Index {
 
     pub(super) fn find_similar(&mut self, path: PathBuf) {
         let Some(reference) = self.entries.get(&path) else {
+            if let Some(worker) = &self.worker {
+                let _ = worker.request.send(path.clone());
+            } else if self.refresh.is_some() {
+                self.prioritize([path.clone()]);
+            }
+            self.similar = Some((path, vec![]));
             return;
         };
         let Some(id) = path.to_str() else { return };
-        let kind = match reference.facts.kind {
+        let kind = |kind| match kind {
             SampleKind::Loop => ndms_analysis::SampleKind::Loop,
             SampleKind::OneShot => ndms_analysis::SampleKind::OneShot,
             SampleKind::Unknown => ndms_analysis::SampleKind::Unknown,
@@ -319,11 +363,10 @@ impl Index {
         let candidates = self
             .entries
             .iter()
-            .filter(|(_, item)| item.facts.kind == reference.facts.kind)
             .filter_map(|(p, item)| {
                 Some(Candidate {
                     id: p.to_str()?,
-                    kind,
+                    kind: kind(item.facts.kind),
                     timbre: item.timbre,
                 })
             })
@@ -334,7 +377,7 @@ impl Index {
         };
         let anchor = Candidate {
             id,
-            kind,
+            kind: kind(reference.facts.kind),
             timbre: reference.timbre,
         };
         if let Ok(matches) = ndms_analysis::rank_similar(anchor, &candidates, 50, &mut job) {
@@ -390,8 +433,8 @@ impl Index {
                     && ui.button("Project tempo ±5%").clicked()
                 {
                     let bpm = tempo.bpm_at(beat.max(0.));
-                    filter.min = bpm * 0.95;
-                    filter.max = bpm * 1.05;
+                    filter.min = (bpm * 0.95).floor();
+                    filter.max = (bpm * 1.05).ceil();
                     ui.close();
                 }
                 if ui.button("Any tempo").clicked() {
