@@ -921,7 +921,7 @@ fn f0666_pattern_lights_only_the_playing_slot_at_its_loop_position() {
             .expect("second step")
             .center();
         frame.shapes.iter().any(|s| matches!(&s.shape, eframe::egui::Shape::Rect(r)
-            if r.stroke.color == crate::theme::AMBER && r.stroke.width == 1.5 && r.rect.contains(at)))
+            if r.stroke.color == crate::theme::role("Accent") && r.stroke.width == 1.5 && r.rect.contains(at)))
     };
     wait(&mut app, false);
     assert!(!playing(&app.frame(vec![])));
