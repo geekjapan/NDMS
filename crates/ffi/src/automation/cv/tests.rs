@@ -256,3 +256,77 @@ fn invalid_midi_child_cv_is_rejected_before_the_next_note() {
     assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
     nota_engine_destroy(e);
 }
+
+#[test]
+fn approved_custom_cv_only_exposes_verified_slots_and_keeps_other_devices_running() {
+    use crate::{
+        custom::*,
+        devices::{midi::nota_track_add_midi_effect, nota_track_add_builtin_device},
+        track_instrument::nota_engine_add_custom_instrument_track,
+    };
+    let e = nota_engine_create();
+    let track = nota_engine_add_custom_instrument_track(e);
+    let other = nota_engine_add_volt_synth_track(e);
+    assert_eq!(nota_track_add_builtin_device(e, track, 28), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 7), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    for (kind, chain, slot, source) in [
+        (
+            1,
+            0,
+            -1,
+            r#"kind:"instrument", voices:2, voice:{ process(){return [gain, -gain];} }"#,
+        ),
+        (0, 0, 0, "process(l,r){return [l * gain, r * gain];}"),
+        (
+            2,
+            1,
+            0,
+            r#"kind:"midi", onNote(n){send({...n, pitch: n.pitch + gain * 12});}"#,
+        ),
+    ] {
+        let bytes = ndms_custom::compiler::compile(&format!(
+            "export default device({{ params: {{ gain: percent(50) }}, {source} }});"
+        ))
+        .unwrap();
+        let program = unsafe {
+            nota_engine_custom_program_load(
+                e,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!program.is_null());
+        assert_eq!(
+            nota_engine_custom_set(e, track, chain, slot, program, 1),
+            NotaResult::Ok
+        );
+        let connect =
+            |index| nota_track_add_cv_link_to_target(e, track, lfo, kind, track, slot, index);
+        assert_eq!(connect(0), -1);
+        nota_engine_custom_set_trusted(e, track, chain, slot, 1);
+        assert_eq!(connect(1), -1);
+        assert_eq!(connect(0), 0, "kind={kind}");
+        assert_eq!(nota_track_cv_link_base(e, track, 0), 0.5);
+        assert_eq!(nota_track_note_on(e, other, 60, 0.8), NotaResult::Ok);
+        assert_eq!(
+            nota_track_set_cv_link_base(e, track, 0, 0.25),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);
+        let mut display = 0.0;
+        assert_eq!(
+            unsafe { nota_engine_custom_param_display(e, track, chain, slot, 0, &mut display) },
+            1
+        );
+        assert_eq!(display, 25.0);
+        assert_eq!(connect(0), 0);
+        assert_eq!(nota_track_cv_link_base(e, track, 0), 0.25);
+        nota_engine_custom_set_trusted(e, track, chain, slot, 0);
+        assert_eq!(nota_track_note_on(e, other, 60, 0.8), NotaResult::Ok);
+        assert_eq!(nota_track_cv_link_count(e, track), 1);
+        assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);
+    }
+    nota_engine_destroy(e);
+}

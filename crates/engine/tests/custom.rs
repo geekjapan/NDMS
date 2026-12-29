@@ -701,3 +701,64 @@ fn f2372_native_instruments_cancel_other_channel_echoes_on_panic() {
         }
     }
 }
+
+#[test]
+fn approved_custom_cv_uses_the_bound_audio_and_midi_slots_and_respects_disable() {
+    let audio = ndms_custom::compiler::compile(
+        r#"
+        export default device({
+            params: { gain: percent(50) },
+            process(l, r) { return [gain * l, gain * r]; }
+        });
+    "#,
+    )
+    .unwrap();
+    let midi = ndms_custom::compiler::compile(
+        r#"
+        export default device({
+            kind: "midi", params: { shift: percent(50) },
+            onNote(n) { send({ ...n, pitch: n.pitch + shift * 12 }); }
+        });
+    "#,
+    )
+    .unwrap();
+    let voice = ndms_custom::compiler::compile(MIDI_LIFECYCLE_VOICE).unwrap();
+    let mut programs = CustomPrograms::default();
+    grant(&mut programs, 1, &voice);
+    grant(&mut programs, 2, &audio);
+    grant(&mut programs, 3, &midi);
+    let mut manifest = json!({
+        "formatVersion":39,
+        "tracks":[{
+            "type":1,"volume":1.0,"pan":0.0,
+            "instrument":reference("kind",20,1,&voice),
+            "devices":[reference("builtinKind",28,2,&audio)],
+            "midiEffects":[{"kind":1,"bypassed":true},reference("kind",7,3,&midi)],
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                {"pitch":60,"start":0,"length":0.5,"velocity":1.0}
+            ]}],
+            "modulators":[{"id":0,"kind":4,"depth":0.25}],
+            "cvLinks":[{"source":0,"targetKind":0,"device":0,"param":0},
+                       {"source":0,"targetKind":2,"device":1,"param":0}]
+        }]
+    });
+    let render = |manifest: &Value, pitch: f32, gain: f32| {
+        let doc = ProjectDocument::new()
+            .with_manifest(manifest.clone())
+            .unwrap();
+        let mut renderer = Renderer::prepare_with_custom(&doc, RATE, &programs).unwrap();
+        let mut pcm = [[0.0; 2]; 128];
+        renderer.process(&mut pcm);
+        let expected = gain * (pitch / 127.0) * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (pcm[64][0] - expected).abs() < 1e-6,
+            "{:?}, expected {expected}",
+            pcm[64]
+        );
+    };
+    render(&manifest, 63.0, 0.25);
+    manifest["tracks"][0]["devices"][0]["ndmsCustomDisabled"] = json!(true);
+    render(&manifest, 63.0, 1.0);
+    manifest["tracks"][0]["midiEffects"][1]["ndmsCustomDisabled"] = json!(true);
+    render(&manifest, 60.0, 1.0);
+}

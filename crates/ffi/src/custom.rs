@@ -49,3 +49,9 @@ pub(crate) use program::CustomState;
 pub use program::NotaCustomError;
 
 pub(crate) use program::{empty_row, empty_state, restore_legacy};
+
+#[cfg(test)]
+pub(crate) use program::{
+    nota_engine_custom_param_display, nota_engine_custom_program_load, nota_engine_custom_set,
+    nota_engine_custom_set_trusted,
+};
