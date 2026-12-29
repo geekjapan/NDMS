@@ -568,7 +568,9 @@ impl MidiRender {
             }
             return true;
         }
-        self.mode == Schedule::Indexed
+        // Held switches keep the player in charge for some blocks after a seek.
+        (self.mode == Schedule::Indexed
+            || self.mode == Schedule::Chase && self.player.has_articulation_holds())
             && player.reconcile_arrangement(
                 timeline,
                 &mut self.player,
@@ -598,11 +600,17 @@ impl MidiRender {
     ) -> bool {
         let tracks = map.tracks();
         match previous.mode {
-            Schedule::Session => return self.continue_session_tracks(previous, tracks),
-            Schedule::Chase if previous.player.has_articulation_holds() => return false,
+            Schedule::Session => {
+                return self
+                    .continue_session_tracks(previous, tracks, |scene| map.scene_after(scene));
+            }
             // No block was rendered since the seek, so nothing sounds yet.
-            Schedule::Chase => self.player.seek_with_phase(frame, phase),
-            Schedule::Indexed => {
+            Schedule::Chase if !previous.player.has_articulation_holds() => {
+                self.player.seek_with_phase(frame, phase);
+                self.mode = Schedule::Chase;
+            }
+            Schedule::Chase if previous.seam != Seam::None => return false,
+            Schedule::Chase | Schedule::Indexed => {
                 self.player.sync_arrangement_with_phase(frame, phase);
                 if !previous.reconcile_arrangement(
                     &mut self.timeline,
@@ -618,11 +626,37 @@ impl MidiRender {
                 }
             }
         }
-        self.mode = previous.mode;
         self.seam = previous.seam;
         self.dispatched_stops = previous.dispatched_stops;
         self.take_releases(previous, tracks);
         true
+    }
+
+    /// Start the sounding notes of a running Session track again.
+    pub(crate) fn chase_session_track(&mut self, track: usize) {
+        if self.mode == Schedule::Session {
+            self.player.chase_track(track);
+        }
+    }
+
+    /// Bring the controllers of a track up to date after an edit. Its instrument `kept` them.
+    pub(crate) fn restate_controllers(
+        &mut self,
+        previous: &Self,
+        (track, from): (usize, usize),
+        kept: bool,
+        frame: u64,
+    ) {
+        let before = kept.then_some((&previous.timeline, from));
+        let running = self.uses_player();
+        self.player
+            .restate_controllers(&self.timeline, track, before, (frame, running));
+    }
+
+    pub(crate) fn state_controllers(&mut self, track: usize, frame: u64) {
+        let running = self.uses_player();
+        self.player
+            .restate_controllers(&self.timeline, track, None, (frame, running));
     }
 
     fn take_releases(&mut self, previous: &mut Self, tracks: &crate::TrackMap) {
@@ -690,6 +724,8 @@ impl MidiRender {
                 if self.mode == Schedule::Chase {
                     self.player.wrap_session_with_phase(frame, phase);
                 }
+            } else {
+                self.mode = Schedule::Indexed;
             }
             return true;
         }
@@ -1269,13 +1305,15 @@ impl MidiRender {
         &mut self,
         previous: &mut Self,
         tracks: &crate::TrackMap,
+        scene_after: impl Fn(usize) -> Option<usize>,
     ) -> bool {
         if previous.mode != Schedule::Session
             || !previous.player.rebind_session_tracks(
                 &previous.timeline,
-                &self.timeline,
+                &mut self.timeline,
                 &mut self.player,
                 |track| tracks.previous(track),
+                scene_after,
             )
         {
             return false;
@@ -1536,6 +1574,10 @@ impl MidiRender {
             (&mut self.output, &mut self.intermediate),
         ) {
             return None;
+        }
+        // A note that an effect held through an edit still has the previous index.
+        for event in &mut self.output {
+            event.track = track;
         }
         if let Some(wire) = &mut instrument.wire {
             wire.remember(&self.output, self.live.pending_at(start));

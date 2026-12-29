@@ -236,6 +236,8 @@ pub struct MidiPlayer {
     repeats: Vec<Option<Repetition>>,
     return_tracks: Vec<Option<bool>>,
     chase: Vec<bool>,
+    /// Tracks whose instrument has not received the values of their controller lanes.
+    restate: Vec<bool>,
     edited_channels: Vec<u16>,
     scratch: Vec<Scheduled>,
     held: Vec<reconcile::Held>,
@@ -282,6 +284,7 @@ impl MidiPlayer {
             repeats: vec![None; count],
             return_tracks: vec![None; count],
             chase: vec![false; count],
+            restate: vec![false; count],
             edited_channels: vec![0; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
             held: Vec::with_capacity(MAX_BLOCK_EVENTS),
@@ -643,7 +646,10 @@ impl MidiPlayer {
             (Some(active), Some(previous))
                 if old.follow != next.follow
                     || old.quant != next.quant
-                    || previous.follow != next.scenes[active.scene].follow =>
+                    || previous.follow != next.scenes[active.scene].follow
+                    || self.scene_follow.is_some_and(|follow| {
+                        follow.scene != (active.scene + 1) % next.scenes.len()
+                    }) =>
             {
                 self.scene_follow = active.follow(next, beat);
             }
@@ -655,18 +661,21 @@ impl MidiPlayer {
     }
 
     /// Keep the Session running on a timeline whose tracks were added, deleted or moved, or whose
-    /// slots were edited, at the same tempo and with the same scene rows. Nota ea4778c2 keeps a
-    /// slot player with its track in every graph (EngineLifecycle.cpp:170).
+    /// slots were edited, at the same tempo. Nota ea4778c2 keeps a slot player with its track in
+    /// every graph (EngineLifecycle.cpp:170), and moves it with its scene
+    /// (EngineSessionScenes.cpp 261-326).
     ///
     /// `previous_track` gives the index in `old` for a track of `next`, or `None` for a new track.
-    /// A track releases its voices and starts the current notes again if those notes or their IDs
-    /// changed. All other voices may continue. `chase_track` restarts them where they do not.
+    /// `scene_after` gives the new row of a scene of `old`, or `None` for a deleted one.
+    /// A track releases its voices and starts the current notes again if those notes changed.
+    /// All other voices may continue. `chase_track` restarts them where they do not.
     pub fn rebind_session_tracks(
         &mut self,
         old: &MidiTimeline,
-        next: &MidiTimeline,
+        next: &mut MidiTimeline,
         replacement: &mut Self,
         previous_track: impl Fn(usize) -> Option<usize>,
+        scene_after: impl Fn(usize) -> Option<usize>,
     ) -> bool {
         use std::mem::swap;
 
@@ -686,11 +695,18 @@ impl MidiPlayer {
         for (track, row) in next.tracks.iter().enumerate() {
             let Some(from) = previous_track(track) else {
                 replacement.sources[track] = idle;
-                replacement.chase[track] = true;
+                // It stays silent until its next note, like any added track.
+                replacement.restate[track] = true;
                 continue;
             };
             let before = &old.tracks[from];
-            let slot_after = |slot: usize| slot_index(row, before.slots[slot].scene);
+            let slot_after = |slot: usize| slot_index(row, scene_after(before.slots[slot].scene)?);
+            let edit = &mut next.edit;
+            let mut same_switches = true;
+            let mut continues = |old_notes: crate::Voices, notes: crate::Voices| {
+                same_switches = old_notes.switches == notes.switches;
+                old_notes.same(notes) && edit.renumber(notes, &old.edit, old_notes)
+            };
             let mut same_voices = true;
             replacement.sources[track] = match self.sources[from] {
                 Source::Slot {
@@ -701,7 +717,8 @@ impl MidiPlayer {
                     gain,
                 } => match slot_after(index) {
                     Some(after) => {
-                        same_voices = before.slots[index].voices == row.slots[after].voices;
+                        same_voices =
+                            continues(before.slots[index].voices, row.slots[after].voices);
                         follow.resume(before.slots[index].rules, &row.slots[after], beat);
                         Source::Slot {
                             index: after,
@@ -717,7 +734,7 @@ impl MidiPlayer {
                     }
                 },
                 Source::Arrangement => {
-                    same_voices = before.arrangement_voices == row.arrangement_voices;
+                    same_voices = continues(before.arrangement_voices, row.arrangement_voices);
                     Source::Arrangement
                 }
                 Source::Silence => Source::Silence,
@@ -726,16 +743,27 @@ impl MidiPlayer {
                 if let Some(slot) = launch.slot {
                     launch.slot = Some(slot_after(slot)?);
                 }
+                match scene_after(launch.timing.scene) {
+                    Some(scene) => launch.timing.scene = scene,
+                    None if launch.origin == LaunchOrigin::Recording => return None,
+                    // The stop itself stays queued (EngineSessionScenes.cpp 208-214).
+                    None => {}
+                }
                 Some(launch)
             });
             replacement.repeats[track] = self.repeats[from].and_then(|repeat| {
                 Some(Repetition {
                     slot: slot_after(repeat.slot)?,
+                    scene: scene_after(repeat.scene)?,
                     ..repeat
                 })
             });
             replacement.return_tracks[track] = self.return_tracks[from];
+            if !same_switches {
+                replacement.articulation.flush_track(track);
+            }
             replacement.chase[track] = self.chase[from] || !same_voices;
+            replacement.restate[track] = self.restate[from];
             replacement.edited_channels[track] =
                 self.edited_channels[from] | if same_voices { 0 } else { before.channels };
         }
@@ -744,13 +772,18 @@ impl MidiPlayer {
         swap(&mut self.repeats, &mut replacement.repeats);
         swap(&mut self.return_tracks, &mut replacement.return_tracks);
         swap(&mut self.chase, &mut replacement.chase);
+        swap(&mut self.restate, &mut replacement.restate);
         swap(&mut self.edited_channels, &mut replacement.edited_channels);
         // Its capacity depends on the number of tracks.
         swap(&mut self.changes, &mut replacement.changes);
-        self.articulation
-            .move_tracks(&mut replacement.articulation, self.position, previous_track);
-        let scenes = next.scenes.len();
-        self.rebind_scenes(old, next, beat, |scene| (scene < scenes).then_some(scene));
+        next.edit.finish_renumbering();
+        self.articulation.move_tracks(
+            &mut replacement.articulation,
+            self.position,
+            previous_track,
+            |note| next.edit.source(old.edit.voice(note)),
+        );
+        self.rebind_scenes(old, next, beat, scene_after);
         self.quant = next.quant;
         self.timeline_identity = next.identity;
         true
@@ -1976,8 +2009,9 @@ impl MidiPlayer {
             }
             for (index, track) in timeline.tracks.iter().enumerate() {
                 let chase = std::mem::take(&mut self.chase[index]);
+                let restate = std::mem::take(&mut self.restate[index]) || chase;
                 for lane in &track.controllers {
-                    lane.schedule_timeline(track.destination, &clock, chase, &mut sink)?;
+                    lane.schedule_timeline(track.destination, &clock, restate, &mut sink)?;
                 }
                 match self.sources[index] {
                     Source::Silence => {}

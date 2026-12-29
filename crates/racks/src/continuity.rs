@@ -81,7 +81,7 @@ impl RackSite<'_> {
 
 /// Match rows that have no ID. Equal rows match first, from both ends, so an insertion or a
 /// removal leaves its neighbours alone. The rows of one edit remain, and match in order.
-fn match_rows<T>(old: &[T], next: &[T], equal: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
+pub fn match_rows<T>(old: &[T], next: &[T], equal: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
     let mut links = vec![None; next.len()];
     let mut used = vec![false; old.len()];
     let shared = old.len().min(next.len());

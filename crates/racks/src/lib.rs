@@ -17,7 +17,7 @@ mod observation;
 mod state;
 
 pub use audio::{AudioRack, continue_builtin_effect};
-pub use continuity::{RackMap, RackSite};
+pub use continuity::{RackMap, RackSite, match_rows};
 pub use hosted::{
     CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument,
     HostedInstrumentAddress, HostedInstruments, HostedTelemetry, RackHosts,

@@ -22,7 +22,7 @@ pub enum ClickDestination {
 
 pub type ClickSounds = [Option<Arc<Audio>>; 2];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ClickVoice {
     remaining: u32,
     length: u32,
@@ -115,6 +115,11 @@ impl Metronome {
 
     pub(crate) fn output(&self) -> (ClickDestination, f32) {
         (self.destination, self.gain)
+    }
+
+    /// Let the sounding click ring out in the volume of this graph.
+    pub(crate) fn continue_from(&mut self, previous: &Self) {
+        self.voice = previous.voice.clone();
     }
 
     pub(crate) fn seek(&mut self, beat: f64, session_meter: Option<SessionMeter>) {

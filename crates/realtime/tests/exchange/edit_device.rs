@@ -96,8 +96,23 @@ fn render(audio: &mut ndms_realtime::AudioEndpoint, frames: usize) -> Vec<[f32; 
 
 /// Play the first document, and publish each other document after `EDIT_AT` more frames.
 fn play_through(documents: &[&ProjectDocument]) -> Vec<Vec<[f32; 2]>> {
+    publish_each(documents, |_| {})
+}
+
+/// The same with the second scene launched.
+fn launched(documents: &[&ProjectDocument]) -> Vec<Vec<[f32; 2]>> {
+    publish_each(documents, |control| {
+        super::edit_continuity::launch(control, documents[0]);
+    })
+}
+
+fn publish_each(
+    documents: &[&ProjectDocument],
+    prepare: impl Fn(&mut ndms_realtime::Control),
+) -> Vec<Vec<[f32; 2]>> {
     let first = Renderer::prepare(documents[0], RATE).unwrap();
     let (mut control, mut audio) = connect(first, FIRST);
+    prepare(&mut control);
     control.play();
     let mut spans = vec![render(&mut audio, EDIT_AT)];
     for (index, pair) in documents.windows(2).enumerate() {
@@ -375,4 +390,98 @@ fn deleted_devices_fall_silent_and_added_devices_start_empty() {
     // (devices/EngineDevices.cpp 602 and 654).
     let replaced = track(json!([{"builtinKind":3,"testId":2}]));
     assert_eq!(peak(&play_through(&[&with, &replaced])[1]), 0.0);
+}
+
+#[test]
+fn scene_edits_leave_the_launched_slots_playing() {
+    // session/EngineSessionScenes.cpp 261-326 moves the players to the new rows.
+    let slot = |scene: u64, pitch: u8| json!({"scene":scene,"lengthBeats":4.0,"notes":[{"pitch":pitch,"length":3.0}]});
+    let song = |rows: &[u64], count: usize| {
+        // `rows` gives the new scene of the slots that were stored in scenes 0, 1 and 2.
+        let slots: Vec<_> = (rows.iter().zip([48, 60, 72]))
+            .filter(|(row, _)| **row < 8)
+            .map(|(row, pitch)| slot(*row, pitch))
+            .collect();
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"sceneCount":count,"transport":{"bpm":120},
+                "session":{"launchQuant":0},
+                "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":slots}]
+            }))
+            .unwrap()
+    };
+    let before = song(&[0, 1, 2], 3);
+    let expected = launched(&[&before, &before]);
+    each_case(
+        &[
+            ("insert a scene first", [1, 2, 3], 4),
+            ("insert a scene below", [0, 1, 3], 4),
+            ("delete the scene above", [9, 0, 1], 2),
+            ("delete the scene below", [0, 1, 9], 2),
+            ("move the scene last", [0, 2, 1], 3),
+            ("move the scene first", [1, 0, 2], 3),
+        ],
+        |(name, rows, count)| {
+            let actual = launched(&[&before, &song(rows, *count)]);
+            for (span, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_same(actual, expected, &format!("{name}, span {span}"));
+            }
+        },
+    );
+    // Deleting the scene that plays ends its slot.
+    let deleted = launched(&[&before, &song(&[0, 9, 1], 2)]);
+    assert!(peak(&deleted[2][AFTER - BLOCK..]) < 1e-4);
+}
+
+#[test]
+fn an_edit_that_moves_the_tempo_continues_nothing() {
+    // The beat under the playhead is another one, so the two schedules do not line up.
+    let song = |bpm| {
+        let mut manifest = with_tracks(json!([held(json!({"kind":0}))]))
+            .manifest()
+            .clone();
+        manifest["transport"]["bpm"] = json!(bpm);
+        ProjectDocument::new().with_manifest(manifest).unwrap()
+    };
+    let (old, next) = (song(120), song(90));
+    let actual = play_through(&[&old, &next]);
+    let (mut control, mut audio) = connect(Renderer::prepare(&old, RATE).unwrap(), FIRST);
+    control.play();
+    render(&mut audio, EDIT_AT);
+    (control.publish(revision(1), Renderer::prepare(&next, RATE).unwrap())).unwrap();
+    assert_same(&actual[1], &render(&mut audio, EDIT_AT), "tempo");
+}
+
+#[test]
+fn an_edited_controller_lane_and_a_new_instrument_hear_the_value_at_the_playhead() {
+    // render/RenderMidiAndSynth.cpp 716-727 sends a lane when its value changes, and once to an
+    // instrument that was swapped in. The pedal holds the note that ends after the edit.
+    let song = |kind: i32, pedal: bool, slot: bool| {
+        let notes = json!([{"pitch":60,"start":0.6,"length":0.2}]);
+        let mut track = json!({"type":1,"instrument":{"kind":kind}});
+        if slot {
+            track["sessionSlots"] = json!([{"scene":1,"lengthBeats":16.0,"notes":notes}]);
+        } else {
+            track["midiClips"] = json!([{"startBeat":0.0,"lengthBeats":16.0,"notes":notes}]);
+        }
+        if pedal {
+            track["automation"] =
+                json!([{"target":7,"paramIndex":64,"points":[{"beat":0.0,"value":1.0}]}]);
+        }
+        let song = with_tracks(json!([track]));
+        let mut manifest = song.manifest().clone();
+        manifest["session"] = json!({"launchQuant":0});
+        song.with_manifest(manifest).unwrap()
+    };
+    each_case(&[false, true], |&slot| {
+        for (name, old, next, held) in [
+            ("no lane", (0, false), (0, false), false),
+            ("added lane", (0, false), (0, true), true),
+            ("replaced instrument", (5, true), (0, true), true),
+        ] {
+            let [old, next] = [old, next].map(|(kind, pedal)| song(kind, pedal, slot));
+            let ending = peak(&launched(&[&old, &next]).pop().unwrap()[AFTER - BLOCK..]);
+            assert_eq!(ending > 1e-3, held, "{name}, slot {slot}: {ending}");
+        }
+    });
 }

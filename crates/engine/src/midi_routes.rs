@@ -406,6 +406,16 @@ impl SourceWire {
         self.overflowed = false;
     }
 
+    /// The track has another index in this graph.
+    pub(crate) fn move_to(&mut self, track: usize) {
+        for (event, _) in &mut self.notes {
+            event.track = track;
+        }
+        for event in self.controls.iter_mut().chain(&mut self.local_restores) {
+            event.track = track;
+        }
+    }
+
     pub(super) fn remember(&mut self, events: &[MidiEvent], live: &[LiveMidiEvent]) {
         for &event in events {
             // Channel-addressed Remote CC does not become a default-channel hold.

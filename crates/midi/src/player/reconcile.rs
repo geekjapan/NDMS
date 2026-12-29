@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    BendRoute, ExpressionDimension, MAX_BLOCK_EVENTS, MidiEvent, MidiEventKind, MidiTimeline,
-    Scheduled,
+    ArticulationAction, BendRoute, ExpressionDimension, MAX_BLOCK_EVENTS, MidiEvent, MidiEventKind,
+    MidiTimeline, Scheduled,
     clip::{Clock, snap_sample},
 };
 
@@ -18,15 +18,50 @@ struct Span {
     latest: f64,
 }
 
+/// Notes in a row that sound under the numbers they had when their slot was launched.
+#[derive(Clone, Copy)]
+struct Renumbered {
+    first: u32,
+    count: u32,
+    voice: u32,
+}
+
+impl Renumbered {
+    fn end(&self) -> u32 {
+        self.voice + self.count
+    }
+}
+
+/// A key switch adds the place of its action above the number of its note.
+const NOTE_NUMBER: u32 = (1 << 20) - 1;
+/// Set in the number of a note that would otherwise share it with a renumbered voice.
+const DISPLACED: u32 = 1 << 31;
+const NUMBER: u32 = NOTE_NUMBER | DISPLACED;
+
 #[derive(Default)]
 pub(crate) struct EditIndex {
     spans: Vec<Span>,
     voices: Vec<(u64, u64)>,
     sources: Vec<(u64, u64)>,
+    // At most one row per track, in the order of these notes, and in the order of the voices.
+    renumbered: Vec<Renumbered>,
+    renumbered_voices: Vec<Renumbered>,
+    switches: Vec<Switch>,
 }
 
+/// A held switch key of the graph before, which has to be let go under its own ID.
+struct Switch {
+    track: usize,
+    channel: u8,
+    pitch: u8,
+    id: u64,
+    held: u64,
+}
+
+const HELD_SWITCHES: usize = 256;
+
 impl EditIndex {
-    pub(crate) fn prepare(events: &[Scheduled]) -> Self {
+    pub(crate) fn prepare(events: &[Scheduled], tracks: usize, switches: bool) -> Self {
         let mut pressed = BTreeMap::new();
         let mut spans: Vec<Span> = Vec::new();
         for (index, entry) in events.iter().enumerate() {
@@ -66,15 +101,118 @@ impl EditIndex {
             spans,
             voices: Vec::with_capacity(capacity),
             sources: Vec::with_capacity(capacity),
+            renumbered: Vec::with_capacity(tracks),
+            renumbered_voices: Vec::with_capacity(tracks),
+            switches: Vec::with_capacity(if switches { HELD_SWITCHES } else { 0 }),
         }
     }
 
     pub(crate) fn source(&self, id: u64) -> u64 {
-        lookup(&self.sources, id).unwrap_or(id)
+        if let Some(id) = lookup(&self.sources, id) {
+            return id;
+        }
+        renumber(id, |note| {
+            self.voice_row(note)
+                .map_or(note & !DISPLACED, |row| row.first + (note - row.voice))
+        })
     }
 
-    fn voice(&self, id: u64) -> u64 {
-        lookup(&self.voices, id).unwrap_or(id)
+    pub(crate) fn voice(&self, id: u64) -> u64 {
+        if self.voices.is_empty() && self.renumbered.is_empty() {
+            return id;
+        }
+        if let Some(id) = lookup(&self.voices, id) {
+            return id;
+        }
+        renumber(id, |note| self.voice_number(note))
+    }
+
+    fn voice_number(&self, note: u32) -> u32 {
+        let after = self.renumbered.partition_point(|row| row.first <= note);
+        let row = after.checked_sub(1).map(|index| self.renumbered[index]);
+        if let Some(row) = row.filter(|row| note - row.first < row.count) {
+            row.voice + (note - row.first)
+        } else if self.voice_row(note).is_some() {
+            note | DISPLACED
+        } else {
+            note
+        }
+    }
+
+    fn voice_row(&self, voice: u32) -> Option<Renumbered> {
+        let rows = &self.renumbered_voices;
+        let after = rows.partition_point(|row| row.voice <= voice);
+        Some(rows[after.checked_sub(1)?]).filter(|row| voice < row.end())
+    }
+
+    /// Let `notes` go on as the voices that `before` has in the graph of `old`. Returns false
+    /// when there is no room for that. Call `finish_renumbering` after the last track.
+    pub(crate) fn renumber(
+        &mut self,
+        notes: crate::Voices,
+        old: &Self,
+        before: crate::Voices,
+    ) -> bool {
+        if notes.count == 0 {
+            return true;
+        }
+        let voice = old.voice_number(before.first);
+        let row = Renumbered {
+            first: notes.first,
+            count: notes.count,
+            voice,
+        };
+        let contiguous = old.voice_number(before.first + before.count - 1) == row.end() - 1;
+        // Two edits can bring a displaced voice next to the one it made way for.
+        let meets = |other: &Renumbered| {
+            (row.voice ^ other.voice) & DISPLACED != 0
+                && row.voice & !DISPLACED < other.end() & !DISPLACED
+                && other.voice & !DISPLACED < row.end() & !DISPLACED
+        };
+        if !contiguous
+            || self.renumbered.len() == self.renumbered.capacity()
+            || self.renumbered.iter().any(meets)
+        {
+            return false;
+        }
+        // An earlier edit matched single voices of these notes.
+        let id = |voices: crate::Voices, note: u32| u64::from(voices.first + note) << 32;
+        let from = (old.voices).partition_point(|pair| pair.0 < id(before, 0));
+        let to = (old.voices).partition_point(|pair| pair.0 < id(before, before.count));
+        let matched = &old.voices[from..to];
+        let room = self.voices.capacity().min(self.sources.capacity());
+        if self.voices.len() + matched.len() > room {
+            return false;
+        }
+        let moved = matched.iter().map(|&(source, voice)| {
+            let source = source - id(before, 0) + id(notes, 0);
+            (source, voice)
+        });
+        self.voices.extend(moved);
+        self.renumbered.push(row);
+        true
+    }
+
+    pub(crate) fn finish_renumbering(&mut self) {
+        self.renumbered.sort_unstable_by_key(|row| row.first);
+        self.renumbered_voices.clear();
+        self.renumbered_voices.extend_from_slice(&self.renumbered);
+        (self.renumbered_voices).sort_unstable_by_key(|row| row.voice);
+        self.voices.sort_unstable();
+        self.sources.clear();
+        self.sources
+            .extend(self.voices.iter().map(|&(source, voice)| (voice, source)));
+        self.sources.sort_unstable();
+    }
+
+    /// The ID under which a switch key was pressed.
+    fn switch(&self, event: &MidiEvent, pitch: u8, id: u64) -> u64 {
+        (self.switches.iter())
+            .find(|key| {
+                (key.track, key.channel, key.pitch, key.id)
+                    == (event.track, event.channel, pitch, id)
+            })
+            .map_or(id, |key| key.held)
     }
 
     // Complete the partial matching as a permutation. An inserted, overlapping
@@ -102,6 +240,12 @@ impl EditIndex {
         self.voices.sort_unstable();
         self.sources.sort_unstable();
     }
+}
+
+/// Change the note number in the ID of one of its occurrences.
+fn renumber(id: u64, number: impl Fn(u32) -> u32) -> u64 {
+    let numbers = u64::from(NUMBER) << 32;
+    u64::from(number((id >> 32) as u32 & NUMBER)) << 32 | id & !numbers
 }
 
 fn lookup(pairs: &[(u64, u64)], key: u64) -> Option<u64> {
@@ -243,12 +387,24 @@ impl MidiTimeline {
 
     /// Resolve a prepared note, expression or release before MIDI effects and routing.
     pub fn playback_event(&self, mut event: MidiEvent) -> MidiEvent {
-        if !self.edit.voices.is_empty()
-            && let MidiEventKind::NoteOn { note_id, .. }
-            | MidiEventKind::NoteOff { note_id, .. }
-            | MidiEventKind::Expression { note_id, .. } = &mut event.kind
-        {
-            *note_id = self.edit.voice(*note_id);
+        match event.kind {
+            MidiEventKind::NoteOn {
+                ref mut note_id, ..
+            }
+            | MidiEventKind::NoteOff {
+                ref mut note_id, ..
+            }
+            | MidiEventKind::Expression {
+                ref mut note_id, ..
+            } => *note_id = self.edit.voice(*note_id),
+            MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id })
+                if !self.edit.switches.is_empty() =>
+            {
+                let note_id = self.edit.switch(&event, pitch, note_id);
+                let release = ArticulationAction::KeyOff { pitch, note_id };
+                event.kind = MidiEventKind::ArticulationAction(release);
+            }
+            _ => {}
         }
         event
     }
@@ -274,9 +430,6 @@ impl MidiPlayer {
     ) -> bool {
         let frame = window.start;
         self.clear_note_edit();
-        if old.has_articulations || timeline.has_articulations {
-            return false;
-        }
         if previous.pending_edit != Some(frame) {
             if !old.held_before(frame, phase, &mut previous.held) {
                 return false;
@@ -387,6 +540,12 @@ impl MidiPlayer {
                 }
             }
         }
+        if !self.reconcile_switches(timeline, previous, old, frame, available, &track_after) {
+            timeline.edit.voices.clear();
+            timeline.edit.sources.clear();
+            self.clear_note_edit();
+            return false;
+        }
         timeline.edit.finish_ids();
         for (_, event) in &mut self.changes_at_edit {
             if !matches!(event.kind, MidiEventKind::NoteOff { .. }) {
@@ -398,6 +557,109 @@ impl MidiPlayer {
         std::mem::swap(&mut self.held, &mut previous.held);
         self.pending_edit = Some(frame);
         true
+    }
+
+    /// Nota computes the switches of each block from the clips, so an edit sends none before the
+    /// next note (render/RenderMidiAndSynth.cpp 1229-1248). A held key that the new schedule does
+    /// not let go would sound until the transport stops, so it is let go here.
+    fn reconcile_switches(
+        &mut self,
+        timeline: &mut MidiTimeline,
+        previous: &Self,
+        old: &MidiTimeline,
+        frame: u64,
+        available: usize,
+        track_after: &impl Fn(usize) -> Option<usize>,
+    ) -> bool {
+        let next = &timeline.articulation_chase;
+        let edit = &mut timeline.edit;
+        edit.switches.clear();
+        // The first blocks after a seek hold the keys in the player.
+        let running = previous.articulation.has_holds();
+        let held = previous.articulation.held_keys().filter(|_| running);
+        let scheduled = old.articulation_chase.seam(frame).filter(|_| !running);
+        // An earlier edit at this frame may not have let its keys go yet.
+        let pending = previous.pending_edit == Some(frame);
+        let released = (previous.changes_at_edit.iter())
+            .map(|(_, event)| *event)
+            .filter(|_| pending);
+        for (order, mut event) in held.chain(scheduled).chain(released).enumerate() {
+            event = old.playback_event(event);
+            let MidiEventKind::ArticulationAction(ArticulationAction::KeyOff { pitch, note_id }) =
+                event.kind
+            else {
+                continue;
+            };
+            let Some(track) = track_after(event.track) else {
+                continue;
+            };
+            event.track = track;
+            match next.held_key(&event, pitch, frame) {
+                Some(id) => {
+                    if edit.switches.len() == edit.switches.capacity() {
+                        return false;
+                    }
+                    edit.switches.push(Switch {
+                        track,
+                        channel: event.channel,
+                        pitch,
+                        id,
+                        held: note_id,
+                    });
+                }
+                None => {
+                    if self.changes_at_edit.len() == available {
+                        return false;
+                    }
+                    self.changes_at_edit.push((order, event));
+                }
+            }
+        }
+        true
+    }
+
+    /// Send the controller lanes of a track whose value changed in the edit, and all of them to
+    /// an instrument that has not heard them (render/RenderMidiAndSynth.cpp 716-727).
+    /// `before` is the same track in the graph of the voices that play on. `running` tells
+    /// whether this player makes the schedule. Call `finish_controllers` after the last track.
+    pub fn restate_controllers(
+        &mut self,
+        timeline: &MidiTimeline,
+        track: usize,
+        before: Option<(&MidiTimeline, usize)>,
+        (frame, running): (u64, bool),
+    ) {
+        let beat = if running {
+            self.beat()
+        } else {
+            let clock = Clock::new(&timeline.tempo, timeline.sample_rate);
+            clock.beat(frame as f64 + timeline.tempo.sample_phase())
+        };
+        let row = &timeline.tracks[track];
+        for lane in &row.controllers {
+            let value = lane.value(beat);
+            let heard = before.is_some_and(|(old, from)| {
+                old.tracks[from].controllers.iter().any(|old| {
+                    (old.number, old.channel) == (lane.number, lane.channel)
+                        && old.value(beat) == value
+                })
+            });
+            if heard {
+                continue;
+            }
+            if running {
+                self.restate[track] = true;
+            } else if self.changes_at_edit.len() < self.changes_at_edit.capacity() {
+                let event = lane.track_event(row.destination, value);
+                self.changes_at_edit.push((0, event));
+                self.pending_edit = Some(frame);
+            }
+        }
+    }
+
+    pub fn finish_controllers(&mut self) {
+        self.changes_at_edit
+            .sort_by_key(|(order, e)| (e.track, e.kind.order_priority(), *order));
     }
 
     pub fn note_edit_events(
@@ -433,6 +695,12 @@ impl MidiPlayer {
         }
         swap(&mut timeline.edit.voices, &mut old.edit.voices);
         swap(&mut timeline.edit.sources, &mut old.edit.sources);
+        swap(&mut timeline.edit.renumbered, &mut old.edit.renumbered);
+        swap(
+            &mut timeline.edit.renumbered_voices,
+            &mut old.edit.renumbered_voices,
+        );
+        swap(&mut timeline.edit.switches, &mut old.edit.switches);
         if previous.pending_edit.is_some() {
             self.pending_edit = previous.pending_edit.take();
             swap(&mut self.changes_at_edit, &mut previous.changes_at_edit);

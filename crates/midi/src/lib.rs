@@ -14,7 +14,7 @@ pub use articulation::{articulation_buffer_check, articulation_pending_check};
 pub use bend_route::BendRoute;
 pub use pedal::PedalRoutes;
 
-use std::hash::Hasher;
+use std::hash::{Hash, Hasher};
 
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
@@ -332,7 +332,7 @@ struct Slot {
     scene: usize,
     content: SlotContent,
     rules: player::SlotRules,
-    voices: u64,
+    voices: Voices,
 }
 
 /// A reversible note-only update for one Session slot. Prepare outside the audio callback.
@@ -345,7 +345,7 @@ pub struct SlotNotes {
     notes: Vec<clip::Note>,
     max_shift_ms: f64,
     tail: f64,
-    voices: u64,
+    voices: Voices,
 }
 
 impl SlotNotes {
@@ -388,12 +388,40 @@ impl SlotNotes {
     }
 }
 
-fn voices<'a>(clips: impl IntoIterator<Item = &'a clip::Clip>) -> u64 {
-    let mut hash = std::hash::DefaultHasher::new();
-    for clip in clips {
-        clip.hash_voices(&mut hash);
+/// What the notes of one slot, or of the Arrangement clips of one track, sound like.
+#[derive(Clone, Copy, Default)]
+struct Voices {
+    hash: u64,
+    switches: u64,
+    /// The notes are numbered in a row from here.
+    first: u32,
+    count: u32,
+}
+
+impl Voices {
+    fn new<'a>(dest: Destination, clips: impl IntoIterator<Item = &'a clip::Clip>) -> Self {
+        let mut hash = std::hash::DefaultHasher::new();
+        (dest.role, dest.channel).hash(&mut hash);
+        let mut switches = std::hash::DefaultHasher::new();
+        let (mut first, mut count) = (None, 0);
+        for clip in clips {
+            let base = *first.get_or_insert(clip.notes.first().map_or(0, |note| note.id));
+            clip.hash_voices(base, &mut hash);
+            clip.hash_switches(&mut switches);
+            count += clip.notes.len() as u32;
+        }
+        Self {
+            hash: hash.finish(),
+            switches: switches.finish(),
+            first: first.unwrap_or(0),
+            count,
+        }
     }
-    hash.finish()
+
+    /// Whether the voices of one can play on in the other. The notes may have other numbers.
+    fn same(self, other: Self) -> bool {
+        (self.hash, self.count) == (other.hash, other.count)
+    }
 }
 
 impl Slot {
@@ -428,7 +456,7 @@ struct Track {
     no_stop: Vec<usize>,
     channels: u16,
     controllers: Vec<clip::Controller>,
-    arrangement_voices: u64,
+    arrangement_voices: Voices,
 }
 
 impl Track {
@@ -553,7 +581,11 @@ impl MidiTimeline {
         if let Some(last) = arrangement.last() {
             timeline.duration = timeline.duration.max(last.frame.saturating_add(1));
         }
-        timeline.edit = player::EditIndex::prepare(&arrangement);
+        timeline.edit = player::EditIndex::prepare(
+            &arrangement,
+            timeline.tracks.len(),
+            timeline.articulation_chase.has_keys(),
+        );
         timeline.arrangement = arrangement;
         Ok(timeline)
     }

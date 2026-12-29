@@ -10,7 +10,8 @@
 use ndms_effects::EffectEdit;
 use ndms_mixer::{EffectId, NodeId};
 use ndms_project::ProjectDocument;
-use ndms_racks::{RackKind, RackMap, RackSite};
+use ndms_racks::{RackKind, RackMap, RackSite, match_rows};
+use ndms_transport::TempoMap;
 use serde_json::Value;
 
 use crate::{RackAddress, Renderer, TrackMap, TrackSource, rack::load as load_rack};
@@ -40,6 +41,10 @@ pub struct GraphMap {
     midi: Box<[Option<MidiLink>]>,
     // One list per track, then Master.
     effects: Box<[Box<[Option<InsertLink>]>]>,
+    /// The new row of each Session scene.
+    scenes: Box<[Option<usize>]>,
+    /// The schedules of two tempo maps do not line up at a frame.
+    same_tempo: bool,
 }
 
 /// Where the voices of a track come from.
@@ -177,11 +182,17 @@ impl GraphMap {
             })
             .collect();
         Self {
-            tracks,
             instruments: instruments.into(),
             midi: midi.into(),
             effects,
+            scenes: scene_rows(previous, next, &tracks),
+            same_tempo: same_tempo(previous.document, next.document),
+            tracks,
         }
+    }
+
+    pub(crate) fn scene_after(&self, scene: usize) -> Option<usize> {
+        *self.scenes.get(scene)?
     }
 
     pub fn tracks(&self) -> &TrackMap {
@@ -286,6 +297,60 @@ impl GraphMap {
     pub(crate) fn notes_after(&self, previous: usize) -> Option<usize> {
         (self.tracks.next(previous)).filter(|&track| self.midi[track].is_some())
     }
+}
+
+fn same_tempo(old: &ProjectDocument, next: &ProjectDocument) -> bool {
+    let tempo = |document: &ProjectDocument| TempoMap::from_manifest(document.manifest()).ok();
+    tempo(old).is_some_and(|map| tempo(next) == Some(map))
+}
+
+/// Match the scenes, which have no ID, by what they hold on the tracks that both graphs have.
+/// The players move with their row (session/EngineSessionScenes.cpp 261-326).
+fn scene_rows(
+    previous: GraphIdentity<'_>,
+    next: GraphIdentity<'_>,
+    tracks: &TrackMap,
+) -> Box<[Option<usize>]> {
+    let kept: Vec<_> = (0..next.tracks.len())
+        .filter_map(|track| Some((tracks.previous(track)?, track)))
+        .collect();
+    fn rows<'a>(
+        document: &'a ProjectDocument,
+        tracks: impl Iterator<Item = usize>,
+    ) -> Vec<Vec<(usize, &'a Value)>> {
+        let manifest = document.manifest();
+        let count = manifest["sceneCount"].as_u64().unwrap_or(8) as usize;
+        let mut rows = vec![vec![]; count];
+        let mut add = |list: &'a Value, key: &str, column: usize| {
+            for entry in list.as_array().into_iter().flatten() {
+                let scene = entry[key].as_u64().unwrap_or(0) as usize;
+                if let Some(row) = rows.get_mut(scene) {
+                    row.push((column, entry));
+                }
+            }
+        };
+        add(&manifest["session"]["scenes"], "index", 0);
+        for (column, track) in tracks.enumerate() {
+            let slots = &manifest["tracks"][track]["sessionSlots"];
+            add(slots, "scene", column + 1);
+        }
+        rows
+    }
+    let old = rows(previous.document, kept.iter().map(|pair| pair.0));
+    let new = rows(next.document, kept.iter().map(|pair| pair.1));
+    let links = match_rows(&old, &new, |old, new| {
+        old.len() == new.len()
+            && (old.iter().zip(new)).all(|((column, before), (at, after))| {
+                column == at && same_except(before, after, &["scene", "index", "jumpScene"])
+            })
+    });
+    let mut scenes = vec![None; old.len()];
+    for (row, from) in links.into_iter().enumerate() {
+        if let Some(from) = from {
+            scenes[from] = Some(row);
+        }
+    }
+    scenes.into()
 }
 
 #[derive(Clone, Copy)]
@@ -462,6 +527,7 @@ impl Renderer {
     /// seeks this graph to the playhead.
     pub fn continue_from(&mut self, previous: &mut Self, map: &GraphMap) -> bool {
         if self.sample_rate != previous.sample_rate
+            || !map.same_tempo
             || map.tracks.next_len() != self.tracks.len()
             || map.tracks.previous_len() != previous.tracks.len()
         {
@@ -478,6 +544,9 @@ impl Renderer {
             }
         }
         self.continue_position_from(previous, frame);
+        if let (Some(next), Some(old)) = (&mut self.metronome, &previous.metronome) {
+            next.continue_from(old);
+        }
         self.continue_live_preview_with(previous, |track| map.tracks.next(track));
 
         if let Some(old) = &mut previous.insert_waves {
@@ -530,18 +599,33 @@ impl Renderer {
                 // until the transport stops. Release it, and hold it again.
                 next.release_voices((track, self.sample_rate), frame);
             }
-            let Some(from) = from else { continue };
+            let Some(from) = from else {
+                if let Some(midi) = &mut self.midi {
+                    midi.state_controllers(track, frame);
+                }
+                continue;
+            };
             if let Some(chain) = chain
                 && let TrackSource::Instrument(old) = &mut previous.tracks[from]
             {
                 next.chain.continue_from(&mut old.chain, chain);
                 std::mem::swap(&mut next.wire, &mut old.wire);
+                if let Some(wire) = &mut next.wire {
+                    wire.move_to(track);
+                }
                 std::mem::swap(&mut next.loading_midi, &mut old.loading_midi);
             }
             if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
+                if kept && chain.is_none() {
+                    midi.chase_session_track(track);
+                }
+                midi.restate_controllers(old, (track, from), kept && !moved, frame);
                 let kept = kept && !moved && chain.is_some();
                 midi.continue_notes(old, (track, from), kept, map);
             }
+        }
+        if let Some(midi) = &mut self.midi {
+            midi.player.finish_controllers();
         }
     }
 }

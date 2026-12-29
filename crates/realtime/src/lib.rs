@@ -2689,6 +2689,8 @@ impl AudioEndpoint {
                             });
                             if !continued {
                                 graph.renderer.seek_for_graph_install(position);
+                            } else if self.playing {
+                                graph.renderer.continue_pan_law_from(&current.renderer);
                             }
                         }),
                     )),

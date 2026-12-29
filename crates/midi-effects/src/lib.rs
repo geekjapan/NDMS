@@ -140,7 +140,8 @@ impl Note {
     }
 
     fn destination(self, other: Self) -> bool {
-        self.track == other.track && self.role == other.role && self.channel == other.channel
+        // All notes are on one track. Its index can change while they are held.
+        self.role == other.role && self.channel == other.channel
     }
 
     fn key(self, other: Self) -> bool {

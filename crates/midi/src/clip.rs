@@ -243,6 +243,14 @@ impl Controller {
         curve.emit(self, dest, CurveSource::Track)
     }
 
+    pub fn value(&self, beat: f64) -> f32 {
+        value_at(&self.points, beat, self.switch())
+    }
+
+    pub fn track_event(&self, dest: Destination, value: f32) -> MidiEvent {
+        self.event(dest, CurveSource::Track, value)
+    }
+
     fn switch(&self) -> bool {
         (64..=69).contains(&self.number)
     }
@@ -335,8 +343,9 @@ impl crate::Track {
 
 impl Clip {
     /// Hash what decides when each note ends and which ID ends it. Two graphs with the same value
-    /// can share the voices of this clip.
-    pub fn hash_voices(&self, hash: &mut impl Hasher) {
+    /// can share the voices of this clip. IDs count from `base`, because a note that was added on
+    /// an earlier track moves them all.
+    pub fn hash_voices(&self, base: u32, hash: &mut impl Hasher) {
         for value in [self.start, self.length, self.shift_ms] {
             value.to_bits().hash(hash);
         }
@@ -353,7 +362,28 @@ impl Clip {
                 .map(f64::to_bits)
                 .hash(hash);
             // A silent note has no release.
-            (note.id, note.pitch, note.channel, note.velocity == 0.0).hash(hash);
+            // The ID itself decides whether a note with a chance plays.
+            let id = if note.probability == 1.0 {
+                note.id.wrapping_sub(base)
+            } else {
+                note.id
+            };
+            (id, note.pitch, note.channel, note.velocity == 0.0).hash(hash);
+        }
+    }
+
+    /// Hash the switches that the notes send. A key that is down is let go when these change.
+    pub fn hash_switches(&self, hash: &mut impl Hasher) {
+        for note in &self.notes {
+            let Some(entry) = &note.articulation else {
+                continue;
+            };
+            (note.id.wrapping_sub(self.notes[0].id), entry.momentary).hash(hash);
+            for action in &entry.actions {
+                if action.kind == ActionKind::Keyswitch {
+                    (action.channel, action.data1).hash(hash);
+                }
+            }
         }
     }
 

@@ -20,7 +20,8 @@ fn run(player: &mut MidiPlayer, timeline: &MidiTimeline, frames: u64) -> Events 
         let block = (end - from).min(37) as u32;
         let emit = |mut event: MidiEvent| {
             let frame = from + u64::from(std::mem::take(&mut event.frame_offset));
-            events.push((frame, event));
+            // The engine resolves each event like this before it reaches an instrument.
+            events.push((frame, timeline.playback_event(event)));
         };
         player
             .process_with_audio_segments(timeline, block, emit, |_| {}, |_, _, _| {}, |_| {})
@@ -73,10 +74,10 @@ fn slots_launches_and_the_scene_clock_follow_their_tracks() {
     let expected = run(&mut unedited, &old, 4000);
 
     // Delete the first track, move the last one to the front and add one between.
-    let next = timeline(json!([melody(60), {"type":0}, other]), session());
+    let mut next = timeline(json!([melody(60), {"type":0}, other]), session());
     let previous = |track: usize| [Some(2), None, Some(1)][track];
     let mut prepared = next.new_player();
-    assert!(edited.rebind_session_tracks(&old, &next, &mut prepared, previous));
+    assert!(edited.rebind_session_tracks(&old, &mut next, &mut prepared, previous, Some));
     assert_eq!(edited.active_scene(), Some(0));
     assert_eq!(edited.pending_slot(0), Some(1));
     assert_eq!(edited.scene_bpm_override(), Some(90.0));
@@ -87,16 +88,137 @@ fn slots_launches_and_the_scene_clock_follow_their_tracks() {
         "{melody:?}"
     );
     let moved = edges(&on_track(&actual, 0));
-    // The renumbered note that was sounding starts again at the edit. Nothing else changes.
-    let restarted: Vec<_> = moved.iter().filter(|edge| !melody.contains(edge)).collect();
-    assert_eq!(restarted, [&(777, true, 61)]);
-    assert!(melody.iter().all(|edge| moved.contains(edge)), "{moved:?}");
+    // Nota ends a note by its pitch, so a new number does not restart it
+    // (EngineLifecycle.cpp:170).
+    assert_eq!(moved, melody);
+}
+
+/// The note edges of a track with each ID replaced by the order in which it started.
+fn voices(events: &Events, track: usize) -> Vec<(u64, bool, u8, usize)> {
+    let mut started = vec![];
+    (notes(&on_track(events, track)).into_iter())
+        .map(|(frame, on, pitch, id)| {
+            if on {
+                started.push(id);
+            }
+            let voice = started.iter().rposition(|&start| start == id).unwrap();
+            (frame, on, pitch, voice)
+        })
+        .collect()
+}
+
+#[test]
+fn repeated_edits_end_the_notes_that_started_before_them() {
+    let slot = |pitch: u8| {
+        json!({"type":1, "sessionSlots":[{"scene":0, "lengthBeats":2, "notes":[
+            {"pitch":pitch, "start":0, "length":1.9},
+            {"pitch":pitch + 1, "start":0.1, "length":1.7}
+        ]}]})
+    };
+    let filler = |count: usize| {
+        let notes: Vec<_> = (0..count)
+            .map(|_| json!({"pitch":90, "length":1}))
+            .collect();
+        json!({"type":1, "sessionSlots":[{"scene":1, "lengthBeats":1, "notes":notes}]})
+    };
+    let song = |count: usize| timeline(json!([filler(count), slot(40), slot(60)]), session());
+    let first = song(0);
+    let mut unedited = first.new_player();
+    let mut edited = first.new_player();
+    for player in [&mut unedited, &mut edited] {
+        player.queue_scene(&first, 0).unwrap();
+    }
+    let expected = run(&mut unedited, &first, 777 + 5 * 333);
+    let mut actual = run(&mut edited, &first, 777);
+    // Each count moves the numbers of both slots, first onto each other's and later back.
+    let mut old = first;
+    for count in [2, 1, 4, 0, 3] {
+        let mut next = song(count);
+        let mut prepared = next.new_player();
+        assert!(edited.rebind_session_tracks(&old, &mut next, &mut prepared, Some, Some));
+        old = next;
+        actual.extend(run(&mut edited, &old, 333));
+    }
+    for track in [1, 2] {
+        assert_eq!(voices(&actual, track), voices(&expected, track), "{track}");
+    }
+}
+
+#[test]
+fn a_note_edit_on_another_track_keeps_held_switches_and_notes() {
+    // Nota sends no switch for an edit (RenderMidiAndSynth.cpp 1229-1248).
+    let articulated = |pitch: u8| {
+        json!({"type":1,
+            "articulationMap":{"format":"nota-articulation-map","version":1,"articulations":[
+                {"id":3,"trigger":"momentary","actions":[
+                    {"kind":"keyswitch","data1":pitch,"data2":127},
+                    {"kind":"keyswitch","data1":pitch + 1,"data2":127}]}]},
+            "midiClips":[{"lengthBeats":8,"notes":[{"pitch":60,"length":4,"articulation":3}]}]})
+    };
+    let other = |count: u8| {
+        let notes: Vec<_> = (0..count)
+            .map(|n| json!({"pitch":70 + n,"length":1}))
+            .collect();
+        json!({"type":1,"midiClips":[{"lengthBeats":8,"notes":notes}]})
+    };
+    let song = |count, pitch| timeline(json!([other(count), articulated(pitch)]), session());
+    let arrangement = |timeline: &MidiTimeline, range: std::ops::Range<u64>| -> Events {
+        let mut events = vec![];
+        let frames = (range.end - range.start) as u32;
+        timeline.arrangement_track_events(1, range.start, frames, |event| {
+            let frame = range.start + u64::from(event.frame_offset);
+            let event = timeline.playback_event(event);
+            events.push((
+                frame,
+                MidiEvent {
+                    frame_offset: 0,
+                    ..event
+                },
+            ));
+        });
+        events
+    };
+    let old = song(1, 24);
+    let started = arrangement(&old, 0..1);
+    let ends = arrangement(&old, 100..5000);
+    let mut previous = old.new_player();
+    let mut same = song(3, 24);
+    let mut player = same.new_player();
+    let mut reconcile = |next: &mut MidiTimeline, player: &mut MidiPlayer| {
+        player.reconcile_arrangement(next, &mut previous, &old, 100..612, 0.0, (Some, |_| true))
+    };
+    assert!(reconcile(&mut same, &mut player));
+    assert_eq!(player.note_edit_events(1, 100).count(), 0);
+    assert_eq!(arrangement(&same, 100..5000), ends);
+
+    // A map with other keys never lets the old ones go, so the edit does.
+    let mut moved = song(3, 30);
+    let mut player = moved.new_player();
+    assert!(reconcile(&mut moved, &mut player));
+    let mut let_go: Vec<_> = player
+        .note_edit_events(1, 100)
+        .map(|event| event.kind)
+        .collect();
+    let_go.sort_by_key(|kind| format!("{kind:?}"));
+    let mut pressed: Vec<_> = (started.iter())
+        .filter_map(|(_, event)| match event.kind {
+            MidiEventKind::ArticulationAction(ArticulationAction::KeyOn {
+                pitch, note_id, ..
+            }) => Some(MidiEventKind::ArticulationAction(
+                ArticulationAction::KeyOff { pitch, note_id },
+            )),
+            _ => None,
+        })
+        .collect();
+    pressed.sort_by_key(|kind| format!("{kind:?}"));
+    assert_eq!(pressed.len(), 2);
+    assert_eq!(let_go, pressed);
 }
 
 #[test]
 fn an_edit_behind_a_playing_slot_leaves_its_voices_alone() {
     let old = timeline(json!([melody(60), melody(40)]), session());
-    let next = timeline(json!([melody(60), {"type":0}]), session());
+    let mut next = timeline(json!([melody(60), {"type":0}]), session());
     let mut unedited = old.new_player();
     let mut edited = old.new_player();
     for player in [&mut unedited, &mut edited] {
@@ -104,7 +226,8 @@ fn an_edit_behind_a_playing_slot_leaves_its_voices_alone() {
         run(player, &old, 777);
     }
     let previous = |track: usize| [Some(0), None][track];
-    assert!(edited.rebind_session_tracks(&old, &next, &mut next.new_player(), previous));
+    let mut prepared = next.new_player();
+    assert!(edited.rebind_session_tracks(&old, &mut next, &mut prepared, previous, Some));
     assert_eq!(
         on_track(&run(&mut edited, &next, 3000), 0),
         on_track(&run(&mut unedited, &old, 3000), 0)
@@ -117,7 +240,7 @@ fn a_deleted_slot_returns_its_track_to_the_arrangement() {
     let mut track = melody(60);
     track["midiClips"] = arrangement.clone();
     let old = timeline(json!([track]), session());
-    let next = timeline(
+    let mut next = timeline(
         json!([{"type":1, "midiClips":arrangement}]),
         json!({"launchQuant":0}),
     );
@@ -125,7 +248,8 @@ fn a_deleted_slot_returns_its_track_to_the_arrangement() {
     player.queue_slot(&old, 0, 0).unwrap();
     run(&mut player, &old, 400);
     player.queue_slot(&old, 0, 1).unwrap();
-    assert!(player.rebind_session_tracks(&old, &next, &mut next.new_player(), Some));
+    let mut prepared = next.new_player();
+    assert!(player.rebind_session_tracks(&old, &mut next, &mut prepared, Some, Some));
     assert!(!player.has_active_or_pending_slots());
     let events = run(&mut player, &next, 100);
     let releases = (events.iter()).filter(|(_, event)| event.kind == MidiEventKind::AllNotesOff);
@@ -149,15 +273,15 @@ fn a_new_loop_length_keeps_the_time_since_the_launch() {
     let mut player = old.new_player_with_audio();
     player.queue_slot(&old, 0, 0).unwrap();
     run(&mut player, &old, 1250);
-    let shorter = slot(1.0, true);
+    let mut shorter = slot(1.0, true);
     let mut prepared = shorter.new_player_with_audio();
-    assert!(player.rebind_session_tracks(&old, &shorter, &mut prepared, Some));
+    assert!(player.rebind_session_tracks(&old, &mut shorter, &mut prepared, Some, Some));
     assert_eq!(player.active_slot_position(&shorter, 0), Some(0.5));
     assert_eq!(player.active_audio_slot_frame(&shorter, 0), Some((0, 250)));
     // A single pass that would already be over is silent.
-    let once = slot(1.0, false);
+    let mut once = slot(1.0, false);
     let mut prepared = once.new_player_with_audio();
-    assert!(player.rebind_session_tracks(&shorter, &once, &mut prepared, Some));
+    assert!(player.rebind_session_tracks(&shorter, &mut once, &mut prepared, Some, Some));
     let mut sources = vec![];
     player
         .process_with_audio_segments(
@@ -203,7 +327,7 @@ fn held_articulation_keys_move_with_their_track() {
     };
     let old = timeline(json!([track(true), {"type":0}]), json!({"launchQuant":0}));
     for (articulated, released) in [(true, 2000), (false, 100)] {
-        let next = timeline(
+        let mut next = timeline(
             json!([{"type":0}, track(articulated)]),
             json!({"launchQuant":0}),
         );
@@ -211,7 +335,8 @@ fn held_articulation_keys_move_with_their_track() {
         player.queue_slot(&old, 0, 0).unwrap();
         assert_eq!(keys(&run(&mut player, &old, 100)), [(0, 0, true)]);
         let previous = |track: usize| Some(1 - track);
-        assert!(player.rebind_session_tracks(&old, &next, &mut next.new_player(), previous));
+        let mut prepared = next.new_player();
+        assert!(player.rebind_session_tracks(&old, &mut next, &mut prepared, previous, Some));
         assert_eq!(keys(&run(&mut player, &next, 3000)), [(released, 1, false)]);
     }
 }

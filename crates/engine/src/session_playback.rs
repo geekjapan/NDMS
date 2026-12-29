@@ -828,7 +828,7 @@ impl Renderer {
         let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) else {
             return false;
         };
-        if !midi.continue_session_tracks(old, tracks) {
+        if !midi.continue_session_tracks(old, tracks, Some) {
             return false;
         }
         self.set_sample_phase(previous.tempo.sample_phase());
