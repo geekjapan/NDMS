@@ -183,6 +183,46 @@ fn loop_wrap_does_not_run_the_indexed_controller_reset_pass() {
 }
 
 #[test]
+fn consolidated_controls_use_the_endpoint_value_for_release() {
+    let midi = prepare_fixture(
+        json!([{"type":1, "midiClips":[
+            {"startBeat":1,"lengthBeats":3.5,"controllers":[
+                {"ctl":64,"beats":[1.375,3.5],"values":[1,0]},
+                {"ctl":128,"beats":[1.375,3.5],"values":[0.5,0]}
+            ]},
+            {"startBeat":5,"lengthBeats":1,"controllers":[
+                {"ctl":64,"beats":[0.5],"values":[1]},
+                {"ctl":128,"beats":[0.5],"values":[-0.5]}
+            ]}
+        ]}]),
+        Value::Null,
+        48_000,
+    );
+    let controls: Vec<_> = arrangement(&midi, 128)
+        .into_iter()
+        .filter_map(|(frame, event)| Some((frame, control_value(event.kind)?)))
+        .collect();
+    assert_eq!(
+        &controls[..3],
+        &[
+            (57000, (64, 127)),
+            (57000, (128, 12288)),
+            (57024, (128, 12286))
+        ]
+    );
+    assert_eq!(
+        &controls[controls.len() - 5..],
+        &[
+            (107968, (128, 8195)),
+            (132000, (64, 127)),
+            (132000, (128, 4096)),
+            (144000, (64, 0)),
+            (144000, (128, 8192)),
+        ]
+    );
+}
+
+#[test]
 fn note_expression_is_independent_of_point_density_and_chases_at_seek() {
     let prepare = |segments: u16| {
         let bend: Vec<_> = (0..=segments)
