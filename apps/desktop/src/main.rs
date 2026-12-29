@@ -660,6 +660,8 @@ struct Desktop {
     export: Option<files::ExportJob>,
     freeze: Option<freeze::Job>,
     bounce_key_down: bool,
+    /// A paste, or a press of its key, arrived before the key's release.
+    paste_key_seen: bool,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
     mcp: McpSettings,
@@ -829,6 +831,7 @@ impl Desktop {
             self.replace(project_template::new(), ctx);
             self.show_welcome = true;
         }
+        self.browser.adopt_default_folders(ctx);
         #[cfg(all(target_os = "linux", not(test)))]
         self.playback.probe_startup_output(ctx);
         if let Some(root) = state_root {
@@ -891,6 +894,7 @@ impl Desktop {
             export: None,
             freeze: None,
             bounce_key_down: false,
+            paste_key_seen: false,
             export_form: None,
             after_export: None,
             mcp: McpSettings::default(),
@@ -5916,6 +5920,12 @@ impl Desktop {
                 actions.push(Action::ToggleFullscreen);
             }
             if self.show_welcome {
+                // The start screen's own menus show these keys.
+                for id in [SettingsOpen, Downloads, Documentation, WhatsNew, About] {
+                    if !popup_open && shortcuts.consume(input, id) {
+                        actions.push(Action::WindowCommand(id));
+                    }
+                }
                 return;
             }
             if can_toggle_clip && !popup_open && shortcuts.consume(input, MaximizeClip) {
@@ -6116,6 +6126,32 @@ const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
     (settings::Shortcut::Undo, Action::Undo),
     (settings::Shortcut::Home, Action::Seek(0.0)),
 ];
+
+/// egui-winit swallows the press of a paste key and sends the system clipboard's text, so an
+/// empty clipboard leaves only the key's release. NDMS's own clipboards still paste then.
+fn paste_without_text(events: &mut Vec<Event>, seen: &mut bool) {
+    let mut index = 0;
+    while let Some(event) = events.get(index) {
+        match event {
+            Event::Paste(_)
+            | Event::Key {
+                key: egui::Key::V,
+                pressed: true,
+                ..
+            } => *seen = true,
+            Event::Key {
+                key: egui::Key::V,
+                modifiers,
+                ..
+            } if !std::mem::take(seen) && modifiers.command => {
+                events.insert(index, Event::Paste(String::new()));
+                index += 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
 
 fn filter_ime_events(events: &mut Vec<Event>, focused: bool, composing: &mut bool) -> bool {
     let blocked = *composing || events.iter().any(|event| matches!(event, Event::Ime(_)));
@@ -6440,6 +6476,7 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        paste_without_text(&mut input.events, &mut self.paste_key_seen);
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }

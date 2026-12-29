@@ -212,3 +212,55 @@ fn a_cut_slot_moves_onto_the_timeline_once_in_one_undo_step() {
     app.dispatch(Action::Undo, &ctx);
     assert_eq!(manifest(&app), before);
 }
+
+#[test]
+fn ctrl_v_pastes_clips_while_the_system_clipboard_is_empty() {
+    use eframe::egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
+
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let v = |pressed| Event::Key {
+        key: Key::V,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    let frame = |app: &mut Desktop, events| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1440., 1000.))),
+            modifiers: Modifiers::COMMAND,
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        let _ = ctx.run(input, |ctx| {
+            eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+    };
+    frame(&mut app, vec![]);
+    let at = slot(&app, 0, 1);
+    slot_edit(&mut app, &ctx, at, Shortcut::EditCopy);
+    let bass = slot(&app, 2, 0);
+    app.studio
+        .set_session_selection(&app.workspace.as_ref().unwrap().session, bass);
+    frame(&mut app, vec![]);
+
+    // egui-winit swallows the press: with no text to paste, only the release arrives.
+    frame(&mut app, vec![v(false)]);
+    assert_eq!(slots(&app, 2), named(&[(0., "Old")]));
+
+    // With text it sends the text on the press, and the release must not paste again.
+    let undo = |app: &mut Desktop| {
+        app.dispatch(Action::Undo, &ctx);
+        app.studio
+            .set_session_selection(&app.workspace.as_ref().unwrap().session, bass);
+    };
+    undo(&mut app);
+    frame(&mut app, vec![Event::Paste("text".into())]);
+    assert_eq!(slots(&app, 2), named(&[(0., "Old")]));
+    undo(&mut app);
+    frame(&mut app, vec![v(false)]);
+    assert!(slots(&app, 2).is_empty());
+}

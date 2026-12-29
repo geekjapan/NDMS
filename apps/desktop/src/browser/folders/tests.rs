@@ -615,13 +615,18 @@ impl Library {
         }
     }
 
-    fn open(&self, tab: Tab) -> Browser {
-        let mut browser = Browser::open(&self.root.join("state"), tab);
+    fn locate(&self, browser: &BrowserState) {
         let locations = super::super::user_dirs::Locations {
             projects: Some(self.projects.clone()),
             samples: Some(self.samples.clone()),
         };
-        assert!(browser.state.library_locations.set(locations).is_ok());
+        assert!(browser.library_locations.set(locations).is_ok());
+    }
+
+    fn open(&self, tab: Tab) -> Browser {
+        let mut browser = Browser::open(&self.root.join("state"), tab);
+        self.locate(&browser.state);
+        browser.state.adopt_default_folders(&browser.ctx);
         browser.state.set_known_projects(std::iter::empty(), true);
         browser
     }
@@ -684,6 +689,24 @@ fn f2085_first_start_creates_the_music_and_documents_folders_and_uses_them() {
         "NDMS Samples (Unavailable)"
     ));
     assert!(reopened.state.can_open_project(&project, false));
+}
+
+#[test]
+fn f2085_the_folders_are_ready_while_the_start_screen_still_shows_its_first_dialog() {
+    let library = Library::new();
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    library.locate(&app.browser);
+    let prepared = crate::startup::Prepared::read(Vec::new(), None);
+    app.finish_startup(prepared, Some(library.root.join("state")), &ctx);
+    app.startup_notes_pending = true;
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest());
+    });
+    assert!(app.show_welcome && app.modal.is_some());
+    assert!(library.projects.is_dir() && library.samples.is_dir());
+    assert_eq!(app.browser.sample_pack_folder(), Some(&library.samples));
 }
 
 #[test]
