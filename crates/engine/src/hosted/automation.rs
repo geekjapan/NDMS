@@ -88,6 +88,35 @@ impl AutomationLanes {
         self.lanes.iter().any(|lane| lane.id == id)
     }
 
+    /// Hands a control over to a cable, which is applied after the lanes.
+    pub(super) fn release(&mut self, id: u32) {
+        self.lanes.retain(|lane| lane.id != id);
+    }
+
+    pub(super) fn takes_offsets(&self) -> bool {
+        self.timing == ParameterTiming::SampleOffset
+    }
+
+    /// How many events other sources may add to the tile that starts at `frame`.
+    pub(super) fn room(&self, phase: f64, frame: u64) -> usize {
+        let used: usize = match self.timing {
+            ParameterTiming::BlockStart => self.lanes.len(),
+            ParameterTiming::SampleOffset => self
+                .lanes
+                .iter()
+                .map(|lane| {
+                    let before = |end: u64| {
+                        lane.points
+                            .partition_point(|&point| (point - phase).ceil() < end as f64)
+                    };
+                    // Each lane also sends its value at the tile start and on the frame grid.
+                    2 + before(frame.saturating_add(BLOCK_FRAMES as u64)) - before(frame)
+                })
+                .sum(),
+        };
+        MAX_EVENTS.saturating_sub(used)
+    }
+
     pub(super) fn spare_block_start_events(&self) -> usize {
         match self.timing {
             ParameterTiming::BlockStart => MAX_EVENTS - self.lanes.len(),
