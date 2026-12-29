@@ -2,6 +2,8 @@
 // Section gestures follow Nota ArrangementView.Sections.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+mod rename;
+
 use super::*;
 use ndms_session::Section;
 
@@ -10,6 +12,7 @@ pub(super) const HEIGHT: f32 = 22.;
 #[derive(Default)]
 pub(super) struct Lane {
     hidden: bool,
+    rename: Option<rename::Rename>,
     drag: Option<Drag>,
     pub(super) pending: Option<Stamp>,
     pub(super) end: f64,
@@ -177,6 +180,7 @@ impl Lane {
             .clicked()
         {
             self.hidden = !self.hidden;
+            self.rename = None;
             self.drag = None;
         }
     }
@@ -237,6 +241,13 @@ impl Arrangement {
                 None => egui::CursorIcon::Crosshair,
             });
         }
+        if response.double_clicked()
+            && let Some((index, _)) = hovered
+        {
+            self.sections.rename(stamp, index, &sections[index]);
+        }
+        self.sections
+            .show_rename(&response, stamp, &sections, scale, result);
         if cancelled || self.sections.drag.is_some_and(|drag| drag.stamp != stamp) {
             self.sections.drag = None;
         } else if pressed

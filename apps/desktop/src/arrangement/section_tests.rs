@@ -234,3 +234,101 @@ fn section_alt_drag_moves_only_the_marker_and_draft_snaps_to_bars() {
         span(lane, 4., 8.)
     ));
 }
+
+fn press_key(ui: &mut Harness, key: egui::Key) {
+    ui.frame(
+        [true, false]
+            .into_iter()
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .collect(),
+    );
+}
+
+fn rename(ui: &mut Harness, at: Pos2) -> FullOutput {
+    for _ in 0..2 {
+        clip_press(ui, at, Modifiers::NONE);
+        ui.frame(vec![pointer(at, false)]);
+    }
+    ui.frame(vec![])
+}
+
+#[test]
+fn section_double_click_renames_the_clicked_section_and_enter_restores_automatic_names() {
+    for (name, text, stored) in [
+        ("A", "  New  ", "New"),
+        ("B", "   ", ""),
+        ("", " Test ", "Test"),
+    ] {
+        let (mut ui, lane) = project(json!([{"start":0,"length":4,"name":"Prior"},
+            {"start":4,"length":4,"name":name,"extra":42}]));
+        let before = ui.workspace().session.document().manifest().clone();
+        let popup = rename(&mut ui, beat(lane, 6.));
+        control(&popup, "Reset to default");
+        ui.frame(vec![Event::Text(text.into())]);
+        press_key(&mut ui, egui::Key::Enter);
+        let after = ui.workspace().session.document().manifest().clone();
+        assert_eq!(after["sections"][1]["name"], stored);
+        assert_eq!(after["sections"][1]["extra"], 42);
+        assert_eq!(after["tracks"], before["tracks"]);
+        assert!(paints_text(
+            &ui.frame(vec![]),
+            if stored.is_empty() {
+                "Section 2"
+            } else {
+                stored
+            },
+            span(lane, 4., 8.)
+        ));
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(ui.workspace().session.document().manifest(), &before);
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(ui.workspace().session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn escape_outside_click_unchanged_enter_and_stale_rename_leave_no_edit() {
+    for cancel in 0..4 {
+        let (mut ui, lane) = project(spans());
+        let popup = rename(&mut ui, beat(lane, 2.));
+        control(&popup, "Reset to default");
+        if cancel != 2 {
+            ui.frame(vec![Event::Text("Uncommitted".into())]);
+        }
+        if cancel == 3 {
+            ui.app.dispatch(
+                Action::Commands(vec![Command::SetSections {
+                    sections: Vec::new(),
+                }]),
+                &ui.ctx,
+            );
+        }
+        let stamp = ui.workspace().session.stamp();
+        match cancel {
+            0 => press_key(&mut ui, egui::Key::Escape),
+            1 => {
+                let at = beat(lane, 8.);
+                clip_press(&mut ui, at, Modifiers::NONE);
+                ui.frame(vec![pointer(at, false)]);
+            }
+            _ => press_key(&mut ui, egui::Key::Enter),
+        }
+        assert_eq!(ui.workspace().session.stamp(), stamp);
+        let output = ui.frame(vec![]);
+        assert!(
+            !output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Reset to default"))
+        );
+    }
+}
