@@ -980,6 +980,8 @@ pub struct Playback {
     arrangement_bus_recording: bool,
     /// The project of the last published graph.
     published: Option<Arc<GraphSource>>,
+    /// What a device played that had to close before the next one opens.
+    closed_graph: Option<(GraphStamp, Renderer)>,
     /// The running take continues on every graph published from now on.
     carrying_take: bool,
     /// The track that the running take records inside the app.
@@ -2049,7 +2051,7 @@ impl Playback {
             self.retire_unconnected_loads();
         } else {
             self.preferred = preference;
-            if let Some(beat) = resume.filter(|_| !self.preparing)
+            if let Some(beat) = resume.filter(|_| !self.preparing && !self.playing)
                 && let Ok(tempo) = session.playback_tempo()
             {
                 self.start_playing(&tempo, beat);
@@ -2157,8 +2159,12 @@ impl Playback {
                 observer,
             ))
         });
+        let mut resumes = false;
         let connected = prepared.and_then(
-            |(negotiation, renderer, peaks, meters, stereo, device_meters, cv, observer)| {
+            |(negotiation, mut renderer, peaks, meters, stereo, device_meters, cv, observer)| {
+                resumes = start_at.is_some()
+                    && negotiation.validate_prepared(&renderer).is_ok()
+                    && self.resume_closed(&mut renderer, target);
                 if let Some(output) = &mut self.output {
                     output.reconnect_prepared_with_stereo(
                         negotiation,
@@ -2200,6 +2206,9 @@ impl Playback {
         self.cv_monitors = cv;
         self.stereo_master = Some(master);
         self.stereo = Some((target, stereo));
+        if resumes {
+            self.resume_playing();
+        }
         Ok(())
     }
 
@@ -2471,6 +2480,7 @@ impl Playback {
         if self.preparing {
             return Err("The updated playback graph is still loading.".into());
         }
+        self.closed_graph = None;
         if end_beat > 0.0 && self.beat >= end_beat {
             self.beat = 0.0;
         }
@@ -2545,7 +2555,34 @@ impl Playback {
         self.arrangement_play_anchor = beat;
     }
 
+    /// Let `renderer` go on where the closed output stopped, with its playing slots.
+    fn resume_closed(&mut self, renderer: &mut Renderer, target: GraphStamp) -> bool {
+        let playing = self.playing;
+        let closed = match &mut self.output {
+            Some(output) if playing => output.close(),
+            _ => self.closed_graph.take(),
+        };
+        // An edit since then may have moved the tracks. The Arrangement starts at the beat instead.
+        let Some((_, mut closed)) = closed
+            .filter(|(stamp, _)| *stamp == target && self.listener_graph.transport.is_empty())
+        else {
+            return false;
+        };
+        renderer.resume_from(&mut closed);
+        true
+    }
+
+    fn resume_playing(&mut self) {
+        self.external_midi.playing(true);
+        if let Some(output) = &mut self.output {
+            output.control().play();
+        }
+        self.error = None;
+        self.playing = true;
+    }
+
     pub fn pause(&mut self, tempo: &TempoMap) {
+        self.closed_graph = None;
         self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
@@ -2639,6 +2676,7 @@ impl Playback {
     }
 
     fn stop_at(&mut self, beat: f64) {
+        self.closed_graph = None;
         self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
@@ -2661,6 +2699,7 @@ impl Playback {
         self.cancel_mapped_session();
         self.routing_release = None;
         self.beat = beat.clamp(0.0, 1.0e9);
+        self.closed_graph = None;
         self.arrangement_play_anchor = self.beat;
         let frame = self.arriving_frame(self.beat);
         if let Some(output) = &mut self.output {
@@ -2708,7 +2747,11 @@ impl Playback {
             .as_ref()
             .is_none_or(|output| output.snapshot().hosted_unavailable == 0);
         let workers = std::mem::take(&mut self.hosted_workers);
+        let playing = self.playing;
+        let closed = (self.output.as_mut()).filter(|_| playing);
+        let closed = closed.and_then(Output::close);
         self.release_output();
+        self.closed_graph = closed;
         if healthy {
             self.hosted_workers = workers;
         }
@@ -2752,6 +2795,7 @@ impl Playback {
         self.edit_after_custom_audio_attach = None;
         self.custom_audio_attach_error = None;
         self.custom_permissions.reset_live_audio_deferral();
+        self.closed_graph = None;
         self.hosted_workers.clear();
         #[cfg(any(
             unix,
@@ -3164,6 +3208,9 @@ impl Playback {
     }
 
     fn retire_unconnected_loads(&mut self) {
+        if self.output.is_none() {
+            self.closed_graph = None;
+        }
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -3590,6 +3637,9 @@ impl Playback {
                 let asio_driver =
                     asio_id(&route.settings).map(|_| negotiation.config().device_name.clone());
                 let master = stereo_master.expect("new output has a Master stereo meter");
+                let resumes = start_at.is_some()
+                    && negotiation.validate_prepared(&renderer).is_ok()
+                    && self.resume_closed(&mut renderer, target);
                 let result = if let Some(output) = &mut self.output {
                     output
                         .reconnect_prepared_with_stereo(
@@ -3621,7 +3671,9 @@ impl Playback {
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
                         self.unpublished_non_routing_edit = None;
-                        if let Some(beat) = start_at {
+                        if resumes {
+                            self.resume_playing();
+                        } else if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }
                     }

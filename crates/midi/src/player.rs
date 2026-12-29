@@ -368,6 +368,7 @@ impl MidiPlayer {
             let beat = self.beat();
             self.sample_rate = next.sample_rate;
             self.position = replacement.position;
+            self.sample_phase = replacement.sample_phase;
             if self.scene_bpm.is_some() {
                 self.anchor_beat = beat;
                 self.anchor_sample = self.position as f64 + self.sample_phase;

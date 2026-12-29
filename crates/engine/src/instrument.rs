@@ -1442,6 +1442,7 @@ impl MidiRender {
         std::mem::swap(&mut self.player, &mut previous.player);
         std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
         self.mode = previous.mode;
+        self.dispatched_stops = previous.dispatched_stops;
         self.seam = previous.seam;
         true
     }

@@ -746,6 +746,17 @@ impl Renderer {
         true
     }
 
+    /// Go on where the graph of a closed output stopped, at this graph's own rate. Nota ea4778c2
+    /// leaves the transport and the slots alone when a device opens again
+    /// (io/AudioSessionManager.cpp 60-143). Both graphs must be of the same project.
+    pub fn resume_from(&mut self, previous: &mut Self) {
+        let stopped = previous.position as f64 + previous.tempo.sample_phase();
+        let position = stopped * self.sample_rate / previous.sample_rate;
+        let frame = position.round();
+        self.seek_with_phase(frame as u64, position - frame, false);
+        self.continue_session_from(previous);
+    }
+
     /// Place a freshly prepared graph at the playhead without resetting its devices.
     pub(crate) fn continue_position_from(&mut self, previous: &Self, frame: u64) {
         self.set_sample_phase(previous.tempo.sample_phase());

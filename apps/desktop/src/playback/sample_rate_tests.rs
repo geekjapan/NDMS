@@ -143,6 +143,67 @@ fn f0981_explicit_rate_requires_a_real_match_and_preserves_the_last_working_stre
     assert_eq!(session.document().manifest(), &edited);
 }
 
+/// Nota ea4778c2 leaves the transport and the slots alone when a device opens again
+/// (io/AudioSessionManager.cpp 60-143).
+#[test]
+fn a_playing_slot_survives_a_new_rate_and_a_device_that_closes_first() {
+    if !isolated(&[]) {
+        return;
+    }
+    let ctx = Context::default();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion": 39, "sceneCount": 2, "transport": {"bpm": 120},
+                "session": {"launchQuant": 0},
+                "tracks": [{"type": 1, "sessionSlots": [
+                    {"scene": 1, "lengthBeats": 100_000, "loop": true,
+                        "notes": [{"pitch": 60, "start": 0, "length": 0.5}]}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let tempo = session.playback_tempo().unwrap();
+    let mut playback = Playback::default();
+    let slot = |playback: &Playback| {
+        (playback.slots.get(&0))
+            .filter(|slot| slot.active == Some(1))
+            .and_then(|slot| slot.position_millibeats)
+    };
+    let mut until = |playback: &mut Playback,
+                     session: &mut ProjectSession,
+                     ready: &dyn Fn(&Playback) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready(playback) {
+            playback.tick(&ctx, session, &tempo, 0.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            assert!(Instant::now() < deadline, "the slot did not play on");
+            std::thread::yield_now();
+        }
+    };
+    playback.connect(&ctx, &session, route(48_000)).unwrap();
+    until(&mut playback, &mut session, &|playback| !playback.preparing);
+    playback
+        .studio_action(&session, StudioPlayback::LaunchScene(1))
+        .unwrap();
+    until(&mut playback, &mut session, &|playback| {
+        slot(playback) > Some(100)
+    });
+    for (rate, closes_first) in [(96_000, false), (44_100, false), (48_000, true)] {
+        let before = slot(&playback).unwrap();
+        if closes_first {
+            // WASAPI exclusive mode releases the device before it opens the next stream.
+            playback.route.mode = OutputMode::WasapiExclusive;
+        }
+        playback.connect(&ctx, &session, route(rate)).unwrap();
+        until(&mut playback, &mut session, &|playback| {
+            !playback.preparing && slot(playback) > Some(before)
+        });
+        assert_eq!(playback.output.as_ref().unwrap().sample_rate(), rate);
+        assert!(playback.playing, "{rate}");
+    }
+}
+
 /// Two warped clips of a 440 Hz tone, the second slowed to half speed.
 fn warped_project(dir: &std::path::Path) -> ProjectDocument {
     const RATE: u32 = 44_100;

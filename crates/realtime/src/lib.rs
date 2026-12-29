@@ -2128,6 +2128,20 @@ impl Control {
 
     /// Destroy returned graphs on the control thread and report how many were dropped.
     pub fn reclaim(&mut self) -> usize {
+        self.reclaim_with(drop)
+    }
+
+    /// The graph that a closed endpoint was playing. Later graphs that it never played are dropped.
+    pub fn take_closed_graph(&mut self) -> Option<(GraphStamp, Renderer)> {
+        let mut closed = None;
+        self.reclaim_with(|graph| closed = Some(graph));
+        closed
+            .filter(|graph| !graph.renderer.faulted())
+            .map(|graph| (graph.stamp, graph.renderer))
+    }
+
+    fn reclaim_with(&mut self, closed: impl FnOnce(Box<Graph>)) -> usize {
+        let mut closed = Some(closed);
         self.finish_hosted_attach();
         self.bus.reclaim();
         self.count_in.reclaim();
@@ -2153,7 +2167,12 @@ impl Control {
                         count += 1;
                     }
                     count += usize::from(graph.is_some());
-                    drop((graph, midi_batch));
+                    if let Some(graph) = graph
+                        && let Some(closed) = closed.take()
+                    {
+                        closed(graph);
+                    }
+                    drop(midi_batch);
                 }
                 Retired::Panic(payload) => drop(payload),
                 Retired::Custom(runtime) => drop(runtime),

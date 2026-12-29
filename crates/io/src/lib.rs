@@ -541,7 +541,8 @@ impl OutputNegotiation {
         self.start(renderer, stamp, None, Some(stereo))
     }
 
-    fn validate_prepared(&self, renderer: &Renderer) -> Result<(), IoError> {
+    /// Whether `renderer` can still start on this device.
+    pub fn validate_prepared(&self, renderer: &Renderer) -> Result<(), IoError> {
         verify_renderer_rate(self.config.sample_rate, renderer.sample_rate())?;
         #[cfg(target_os = "macos")]
         self.device.validate_prepared(&self.config)?;
@@ -677,10 +678,7 @@ impl Output {
     ) -> Result<OutputConfig, IoError> {
         negotiation.validate_prepared(&renderer)?;
         self.control.stop();
-        #[cfg(target_os = "macos")]
-        self.workgroup_host.detach();
-        drop(self.stream.take());
-        self.control.reclaim();
+        self.close();
         match negotiation.start(renderer, stamp, None, stereo) {
             Ok(replacement) => {
                 #[cfg(target_os = "macos")]
@@ -699,6 +697,14 @@ impl Output {
                 Err(error)
             }
         }
+    }
+
+    /// Close the device. Returns the graph that it was playing, at the last sample it played.
+    pub fn close(&mut self) -> Option<(GraphStamp, Renderer)> {
+        #[cfg(target_os = "macos")]
+        self.workgroup_host.detach();
+        drop(self.stream.take());
+        self.control.take_closed_graph()
     }
 
     /// A reopened device needs fresh permission, even when its name and sample rate match.

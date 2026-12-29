@@ -100,6 +100,24 @@ fn publish_version(
         .unwrap();
 }
 
+#[test]
+fn a_closed_endpoint_returns_the_graph_that_it_played() {
+    let document = impulse();
+    let (mut control, mut endpoint) = connect(renderer(&document), FIRST);
+    control.play();
+    for _ in 0..3 {
+        endpoint.process(&mut [[0.0; 2]; 256]);
+    }
+    // This one arrives too late to be played.
+    publish_version(&mut control, revision(1), &document, &document);
+    assert!(control.take_closed_graph().is_none());
+    drop(endpoint);
+    let (stamp, closed) = control.take_closed_graph().unwrap();
+    assert_eq!((stamp, closed.position()), (FIRST, 768));
+    assert!(control.take_closed_graph().is_none());
+    assert_eq!(control.reclaim(), 0);
+}
+
 fn session_renderer() -> Renderer {
     session_renderer_at(120)
 }
