@@ -358,3 +358,66 @@ fn moving_an_attack_from_the_next_sample_to_the_past_still_starts_the_note() {
     assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
     assert!(output.iter().flatten().any(|sample| sample.abs() > 1e-3));
 }
+
+fn chord(notes: serde_json::Value, routed: bool) -> ProjectDocument {
+    let base = document(None, false);
+    let mut manifest = base.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks[0]["midiClips"][0]["notes"] = notes;
+    if routed {
+        tracks[0]["volume"] = json!(0.0);
+        tracks[0]["midiEffects"] = json!([{"kind":2,"params":[0,0,12]}]);
+        tracks.push(json!({"type":1,"instrument":{"kind":0},"midiFromTracks":[0]}));
+    }
+    base.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn deleting_one_voice_releases_only_that_voice_through_midi_fx_and_routing() {
+    compare_chord_edit(true, false);
+}
+
+#[test]
+fn moving_one_voice_preserves_the_rest_across_preview_and_commit() {
+    compare_chord_edit(false, true);
+}
+
+fn compare_chord_edit(routed: bool, retune: bool) {
+    // The reference plays the same releases and attacks at frame 3000 without an edit.
+    let held = json!({"pitch":60,"start":0,"length":0.375});
+    let old = json!({"pitch":64,"start":0,"length":0.25});
+    let base = chord(json!([old, held]), routed);
+    let mut updated = vec![held.clone()];
+    let mut reference = vec![json!({"pitch":64,"start":0,"length":0.125}), held];
+    if retune {
+        updated.push(json!({"pitch":67,"start":0,"length":0.25}));
+        reference.push(json!({"pitch":67,"start":0.125,"length":0.125}));
+    }
+    let edited = chord(json!(updated), routed);
+    let reference = chord(json!(reference), routed);
+    let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
+    let mut plain = Renderer::prepare(&reference, RATE).unwrap();
+    control.play();
+    let commit_block = if retune { 9 } else { 6 };
+    for block in 0..56 {
+        if block == 6 && retune {
+            control
+                .preview_midi(FIRST, MidiPreview::prepare(&edited, RATE.into()).unwrap())
+                .unwrap();
+        }
+        if block == commit_block {
+            control
+                .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
+                .unwrap();
+        }
+        let mut expected = [[0.0; 2]; 500];
+        let mut actual = expected;
+        plain.process(&mut expected);
+        assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+        assert!(!control.midi_preview_rejected() && !control.snapshot().render_faulted);
+        if block == 6 {
+            assert!(expected.iter().flatten().any(|s| s.abs() > 1e-3));
+        }
+        assert!(actual == expected, "chord changed in block {block}");
+    }
+}

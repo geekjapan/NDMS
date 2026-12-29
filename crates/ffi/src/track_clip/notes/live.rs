@@ -302,3 +302,49 @@ fn repeated_taps_record_the_two_attack_blocks() {
     assert!(taps.iter().all(|t| (t.length_beats - block).abs() < 1e-9));
     nota_engine_destroy(engine);
 }
+
+#[test]
+fn inserting_an_earlier_note_and_undoing_it_keeps_the_attack_and_release() {
+    use crate::history::*;
+
+    for (name, add) in INSTRUMENTS {
+        let engine = nota_engine_create();
+        let track = add(engine);
+        let clip = nota_track_add_midi_clip(engine, track, 0.0, 4.0);
+        let notes = [note(72, 0.0, 0.02), note(60, 0.05, 0.25)];
+        let replace = |notes: &[NotaNoteData]| {
+            assert_eq!(
+                unsafe {
+                    nota_clip_set_notes(engine, track, clip, notes.as_ptr(), notes.len() as i32)
+                },
+                NotaResult::Ok
+            );
+        };
+        replace(&notes[1..]);
+        let mut reference = None;
+        access(engine, (), (), |e| {
+            reference = ndms_engine::Renderer::prepare(e.document(), e.sample_rate()).ok();
+        });
+        let mut reference = reference.unwrap();
+        assert_eq!(nota_transport_play(engine), NotaResult::Ok);
+        for block in 0..70 {
+            match block {
+                6 => replace(&notes),
+                8 => assert_eq!(nota_engine_undo(engine), NotaResult::Ok),
+                10 => assert_eq!(nota_engine_redo(engine), NotaResult::Ok),
+                _ => {}
+            }
+            let mut expected = [[0.0; 2]; 512];
+            reference.process(&mut expected);
+            if block == 6 {
+                assert!(peak(expected.as_flattened()) > 0.001);
+            }
+            assert!(
+                render(engine, 1) == expected.as_flattened(),
+                "{name} block {block}"
+            );
+        }
+        assert_eq!(nota_clip_note_count(engine, track, clip), 2);
+        nota_engine_destroy(engine);
+    }
+}
