@@ -2,6 +2,7 @@
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
 mod song;
+pub(super) use song::controller_menu;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -110,6 +111,7 @@ pub(super) struct Controller {
     pub(super) learn_rack: bool,
     rack_mappings: rack_learn::Mappings,
     song: song::Song,
+    selected_track: Option<TrackId>,
     song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,
     launch_holds: session_launch::Holds<Control>,
@@ -479,6 +481,7 @@ impl Controller {
     }
 
     pub(super) fn prepare_midi_cards(&self, ctx: &Context, session: Option<&ProjectSession>) {
+        self.prepare_controller_menu(ctx, session);
         let state = session
             .filter(|_| self.learn_input_available() && !self.profile_learning())
             .map(|session| card_learn::State {
@@ -1471,6 +1474,7 @@ impl Controller {
             self.learn_session = false;
             self.learn_rack = false;
             self.song_mapping_edit = None;
+            self.selected_track = None;
             self.mapping_edit = None;
             self.launch_holds.clear();
             self.profile.reset();
@@ -1580,7 +1584,9 @@ impl Controller {
         );
         self.sync_project(session);
         if !self.companion_input {
+            self.selected_track = selected;
             self.handle_midi_card(ctx, session, enabled);
+            self.handle_controller_menu(ctx, session, enabled);
         }
         if self.learn_armed == Some(LearnOrigin::Local)
             && (!enabled || self.profile_learning() || !self.learn_input_available())

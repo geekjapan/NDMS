@@ -950,3 +950,5 @@ fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
     assert_eq!(old(&mut c, &project).len(), 2);
     assert_eq!(c.preferences.bindings.len(), 2);
 }
+
+mod menu;
