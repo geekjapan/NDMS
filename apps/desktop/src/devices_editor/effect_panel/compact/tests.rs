@@ -142,6 +142,34 @@ fn modular(ctx: &Context, song: &ProjectSession, size: ModularCardSize, width: f
 }
 
 #[test]
+fn dedicated_effect_panels_honor_modular_size_without_changing_the_project() {
+    for (kind, detail) in [
+        (6, "Harmonics"),
+        (8, "Wear"),
+        (12, "Spectrum"),
+        (27, "Root"),
+    ] {
+        let ctx = editor::test_context();
+        let song = panel::session(kind);
+        let before = song.document().manifest().clone();
+        for (size, width) in [
+            (ModularCardSize::Small, 146.),
+            (ModularCardSize::Large, 248.),
+            (ModularCardSize::Large, 740.),
+        ] {
+            let output = modular(&ctx, &song, size, width);
+            assert_eq!(
+                editor::find_text_position(&output.shapes, detail).is_some(),
+                matches!(size, ModularCardSize::Large),
+                "{kind} {width}"
+            );
+            assert!(panel::plot(&output).width() <= width);
+        }
+        assert_eq!(*song.document().manifest(), before);
+    }
+}
+
+#[test]
 fn compact_modular_and_project_sizes_are_independent_at_narrow_width() {
     let ctx = editor::test_context();
     let mut song = panel::session(7);
