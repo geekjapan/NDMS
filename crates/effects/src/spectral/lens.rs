@@ -605,7 +605,7 @@ impl Readback {
         let fft = trace
             .spectrum
             .last
-            .map_or(0.0, |_| trace.spectrum.fft.len() as f64);
+            .map_or(0.0, |_| trace.spectrum.time.len() as f64);
         let window = (0.00016 * 1000.0_f64.powf(f64::from(parameter(15))) * self.rate)
             .round()
             .clamp(16.0, 16384.0);
