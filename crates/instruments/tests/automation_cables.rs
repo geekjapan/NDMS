@@ -180,3 +180,96 @@ fn consort_keeps_shared_jacks_until_the_last_unplug_and_moves_a_cable_to_delay()
         assert_eq!(a, b);
     });
 }
+
+#[test]
+fn consort_smooths_gain_in_the_output_domain_across_blocks() {
+    let mut live = prepared(15, &[]);
+    let mut dry = prepared(15, &[]);
+    let mut a = [[0.; 2]; 4096];
+    let mut b = a;
+    no_allocations(|| {
+        live.process(&mut a[..513], &[note(0, 62, 127)]);
+        dry.process(&mut b[..513], &[note(0, 62, 127)]);
+        live.set_automated_parameter(5, 0.);
+        for block in a.chunks_mut(37) {
+            live.process(block, &[]);
+        }
+        dry.process(&mut b, &[]);
+        let mut gain = 4.0 * 0.6_f32 * 0.6;
+        let initial = gain;
+        let slew = 1. - (-1. / (0.02 * f64::from(RATE))).exp() as f32;
+        for (frame, reference) in a.iter().zip(b) {
+            gain -= gain * slew;
+            for (x, y) in frame.iter().zip(reference) {
+                assert!((x - y * gain / initial).abs() < 2e-6);
+            }
+        }
+        assert!(a[3800..].iter().flatten().any(|s| s.abs() > 1e-4));
+    });
+}
+
+#[test]
+fn consort_live_oscillators_and_expression_affect_an_existing_note() {
+    for index in [
+        1, 2, 3, 4, 6, 10, 11, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 28, 29, 37, 38, 39, 45, 54,
+        56, 60,
+    ] {
+        let setup = [(1, 0.64), (3, 0.25), (16, 1.), (35, 0.15), (57, 0.75)];
+        let mut live = prepared(15, &setup);
+        let mut dry = prepared(15, &setup);
+        let mut a = [[0.; 2]; 2048];
+        let mut b = a;
+        for synth in [&mut live, &mut dry] {
+            synth.set_transport(0., 4096., true);
+        }
+        no_allocations(|| {
+            live.process(&mut a, &[note(0, 64, 91)]);
+            dry.process(&mut b, &[note(0, 64, 91)]);
+            assert_eq!(a, b);
+            live.set_automated_parameter(index, if matches!(index, 10 | 16) { 0. } else { 1. });
+            live.process(&mut a, &[]);
+            dry.process(&mut b, &[]);
+            assert!(a.iter().flatten().all(|s| s.is_finite()));
+            assert!(
+                a.iter()
+                    .flatten()
+                    .zip(b.iter().flatten())
+                    .any(|(x, y)| (x - y).abs() > 1e-5),
+                "control {index}"
+            );
+        });
+    }
+}
+
+#[test]
+fn consort_reset_restores_automated_expression_after_temporary_midi_input() {
+    use ndms_midi::MidiEventKind;
+    use support::event;
+    let mut live = prepared(15, &[]);
+    let mut expected = prepared(15, &[(1, 0.62), (2, 0.31), (3, 0.11), (16, 1.)]);
+    let mut a = [[0.; 2]; 512];
+    let mut b = a;
+    for (idx, value) in [(1, 0.62), (2, 0.31), (3, 0.11), (16, 1.)] {
+        live.set_automated_parameter(idx, value);
+    }
+    live.process(
+        &mut a,
+        &[
+            note(0, 63, 104),
+            event(7, MidiEventKind::PitchBend { value: 15000 }),
+            event(
+                11,
+                MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 127,
+                },
+            ),
+            event(23, MidiEventKind::ChannelPressure { value: 100 }),
+        ],
+    );
+    expected.process(&mut b, &[note(0, 63, 104)]);
+    assert_ne!(a, b);
+    live.reset();
+    live.process(&mut a, &[note(0, 63, 104)]);
+    assert_eq!(a, b);
+}

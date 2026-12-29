@@ -184,7 +184,7 @@ struct Control {
 pub(super) struct Circuit {
     pub(super) sample_rate: f64,
     pub(super) os: usize,
-    fs_os: f32,
+    inv_fs_os: f64,
     cut_max: f32,
     pub(super) contours: [Contour; 2],
     pub(super) glide_samples: f32,
@@ -197,7 +197,7 @@ pub(super) struct Circuit {
     sync: [bool; OSCILLATORS],
     filter_mode: usize,
     bass_compensation: bool,
-    drift: f32,
+    pub(super) drift: f32,
     pub(super) unison: bool,
     tracking: f32,
     velocity: bool,
@@ -234,7 +234,7 @@ impl Circuit {
         Self {
             sample_rate: sr,
             os,
-            fs_os,
+            inv_fs_os: (sr * os as f64).recip(),
             cut_max: (fs_os * 0.4).clamp(8.0, 30_000.0),
             contours: [
                 Contour::new(
@@ -515,9 +515,9 @@ impl Voice {
                 let pitch = interpolate(self.previous.pitch[i], target.pitch[i])
                     + destinations[DST_PITCH]
                     + destinations[DST_OSC + i];
-                let step = (440.0 * f64::from(exp2_fast((pitch - 69.0) * (1.0 / 12.0)))
-                    / f64::from(cfg.fs_os))
-                .min(0.45);
+                let step =
+                    (440.0 * f64::from(exp2_fast((pitch - 69.0) * (1.0 / 12.0))) * cfg.inv_fs_os)
+                        .min(0.45);
                 let sync = if cfg.sync[i] { wraps[i - 1] } else { -1.0 };
                 (self.oscillator_out[i], wraps[i]) =
                     self.oscillators[i].tick(step, cfg.wave[i], duty, sync);
@@ -547,7 +547,9 @@ impl Voice {
             let gains: [f32; 2] = std::array::from_fn(|ch| {
                 let cut =
                     interpolate(self.previous.cut[ch], target.cut[ch]) + destinations[DST_CUT + ch];
-                let x = std::f32::consts::PI * exp2_fast(cut).clamp(8.0, cfg.cut_max) / cfg.fs_os;
+                let x = std::f32::consts::PI
+                    * exp2_fast(cut).clamp(8.0, cfg.cut_max)
+                    * cfg.inv_fs_os as f32;
                 let square = x * x;
                 x * (15.0 - square) / (15.0 - 6.0 * square)
             });
