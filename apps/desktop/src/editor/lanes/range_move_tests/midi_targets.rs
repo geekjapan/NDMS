@@ -44,7 +44,9 @@ fn editing_an_unnamed_cc_preserves_the_other_lanes_on_save_and_undo() {
     .unwrap();
     let mut cc = Vec::new();
     timeline.arrangement_events(0, 65_537, |event| {
-        if let MidiEventKind::ControlChange { controller, value } = event.kind {
+        if let MidiEventKind::ControlChange { controller, value } =
+            event.kind.with_wire_controller()
+        {
             assert_eq!(controller, 3);
             cc.push((event.frame_offset, value));
         }
@@ -78,7 +80,7 @@ fn channel_pressure_creates_a_track_lane_and_schedules_pressure() {
     .unwrap();
     let mut pressure = Vec::new();
     timeline.arrangement_events(0, 32_769, |event| {
-        if let MidiEventKind::ChannelPressure { value } = event.kind {
+        if let MidiEventKind::ChannelPressure { value } = event.kind.with_wire_controller() {
             pressure.push((event.frame_offset, value));
         }
     });

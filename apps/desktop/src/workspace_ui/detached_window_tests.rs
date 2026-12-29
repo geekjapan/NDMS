@@ -311,6 +311,52 @@ fn floating_mixer_updates_its_minimum_without_resizing_the_user_window() {
 }
 
 #[test]
+fn a_floating_mixer_shorter_than_its_minimum_scrolls_to_the_pan_law() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Pop out");
+    let mixer = mixer_id();
+    ui.idle(mixer);
+    // Tiling window managers may give a window less than the size it asked for.
+    let short = Rect::from_min_size(egui::Pos2::ZERO, vec2(720., 252.));
+    let frame = |ui: &mut DesktopWindows, events| {
+        let mut input = raw(mixer, true, events);
+        input.screen_rect = Some(short);
+        ui.frame(input);
+    };
+    frame(&mut ui, vec![]);
+    let dock = ui.inspect(mixer, |out| control(out, "Dock mixer").1.bounds().unwrap());
+    let inside = egui::pos2(short.center().x, dock.y1 as f32 + 24.);
+    frame(
+        &mut ui,
+        vec![
+            Event::PointerMoved(inside),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -600.),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..10 {
+        frame(&mut ui, vec![]);
+    }
+    for label in ["Compact", "Stereo", "MIDI routes"] {
+        let painted = ui.inspect(mixer, |out| {
+            out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && shape.clip_rect.intersect(short)
+                            .contains_rect(text.visual_bounding_rect()))
+            })
+        });
+        assert!(painted, "{label} is out of reach at 252 px");
+    }
+    let header = ui.inspect(mixer, |out| control(out, "Dock mixer").1.bounds().unwrap());
+    assert_eq!(header, dock);
+}
+
+#[test]
 fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
     let mut ui = DesktopWindows::new();
     ui.open_clip_and_mixer();
@@ -2374,11 +2420,116 @@ fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrollin
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(pages.len(), 15, "{pages:?}");
-    for title in ["Audio", "Language", "Shortcuts", "Plug-ins", "Updates"] {
+    // Connections is a page of its own (PreferencesWindow.cs 104).
+    assert_eq!(pages.len(), 16, "{pages:?}");
+    for title in [
+        "Audio",
+        "Language",
+        "Shortcuts",
+        "Plug-ins",
+        "Connections",
+        "Updates",
+    ] {
         let label = format!("Settings: {title}   ·   Settings");
         assert!(pages.contains(&label.as_str()), "{pages:?}");
     }
+}
+
+#[test]
+fn f2003_child_window_rejoins_from_its_own_key_after_composition_ends() {
+    let mut ui = DesktopWindows::new();
+    let mods = Modifiers::COMMAND;
+    let mut prefs = serde_json::to_value(&ui.app.settings.current).unwrap();
+    prefs["alternate_shortcuts"]["view.popOutDetail"] =
+        serde_json::json!(egui::KeyboardShortcut::new(mods, Key::F9));
+    ui.app.settings.current = serde_json::from_value(prefs).unwrap();
+    ui.open_clip_and_mixer();
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    for phase in [
+        egui::ImeEvent::Preedit("あ".into()),
+        egui::ImeEvent::Commit("あ".into()),
+    ] {
+        ui.frame(raw(
+            clip_id(),
+            true,
+            vec![
+                Event::Ime(phase),
+                key(Key::F9, mods),
+                Event::Key {
+                    key: Key::F9,
+                    physical_key: Some(Key::F9),
+                    pressed: false,
+                    modifiers: mods,
+                    repeat: false,
+                },
+            ],
+        ));
+        assert!(ui.app.workspace.as_ref().unwrap().editor.is_floating());
+    }
+    ui.idle(clip_id());
+    ui.frame(raw(clip_id(), true, vec![key(Key::F9, mods)]));
+    ui.idle(ROOT);
+    let ws = ui.app.workspace.as_ref().unwrap();
+    assert!(!ws.editor.is_floating());
+    assert!(ui.root.viewport_output.contains_key(&mixer_id()));
+    assert!(!ui.root.viewport_output.contains_key(&clip_id()));
+    assert_eq!(ws.session.stamp(), before);
+}
+
+#[test]
+fn f2024_guide_outlines_detached_windows_and_escape_there_ends_only_the_guide() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.dispatch(Action::OpenAssistant, &ui.ctx);
+    ui.idle(ROOT);
+    let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+    let outlined = |ui: &DesktopWindows, id| {
+        ui.inspect(id, |out| {
+            crate::connections::assistant_manual::outlines(&out.shapes)
+        })
+        .iter()
+        .any(|r| r.width() > 300. && r.height() > 200.)
+    };
+    for (topic, id, other) in [
+        (
+            "nota-manual:en/editing/piano-roll#clip-boundaries",
+            clip_id(),
+            mixer_id(),
+        ),
+        (
+            "nota-manual:en/views/mixer#compact-strips",
+            mixer_id(),
+            clip_id(),
+        ),
+    ] {
+        let action = ui.app.assistant.start_manual_topic(topic);
+        ui.app.dispatch(Action::Assistant(action), &ui.ctx);
+        ui.idle(ROOT);
+        assert!(
+            ui.root.viewport_output[&id]
+                .commands
+                .contains(&egui::ViewportCommand::Focus),
+            "{topic} did not bring its window forward"
+        );
+        assert!(outlined(&ui, id), "{topic}");
+        assert!(!outlined(&ui, other) && !outlined(&ui, ROOT), "{topic}");
+        ui.frame(raw(id, true, vec![key(Key::Escape, Modifiers::NONE)]));
+        ui.idle(id);
+        assert!(ui.app.assistant.manual_anchor().is_none());
+        assert!(!outlined(&ui, id));
+        assert!(ui.root.viewport_output.contains_key(&mixer_id()));
+        assert!(ui.root.viewport_output.contains_key(&clip_id()));
+    }
+    let ws = ui.app.workspace.as_ref().unwrap();
+    assert!(ws.editor.is_floating());
+    assert_eq!(ws.session.stamp(), before);
+    ui.frame(raw(
+        mixer_id(),
+        true,
+        vec![key(Key::Escape, Modifiers::NONE)],
+    ));
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&mixer_id()));
 }
 
 #[test]

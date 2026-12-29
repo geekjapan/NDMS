@@ -5,7 +5,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    self, Key, PointerButton, Rect, Stroke, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
+    self, Key, PointerButton, Rect, RichText, Stroke, Ui, UiBuilder, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 use ndms_session::{ClipAdsr, ClipId, ClipWarp, ClipWarpMode, Command, Stamp, WarpMarker};
 
@@ -18,9 +19,13 @@ use super::{
 use crate::edit_grid::{EditGrid, GridSettings, PhraseBars};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
-    AMBER, GRID, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
+    AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
 };
 use serde_json::Value;
+
+mod detect;
+pub(super) use detect::Detector;
+use detect::Goal;
 
 const MIN_BPM: f64 = 20.0;
 const MAX_BPM: f64 = 999.0;
@@ -175,6 +180,7 @@ pub(super) fn controls(
     wave: &Waveform,
     source: Range<f64>,
     material_beats: f64,
+    detector: &mut Detector,
     out: &mut Vec<Command>,
 ) -> Option<Timing> {
     let clip = target.id;
@@ -186,23 +192,26 @@ pub(super) fn controls(
         .is_some_and(|t| ClipWarp::edit_bounds(target.data, t.warp.beats).is_some());
     let mut warp_toggled = false;
     let mode = ClipWarpMode::from_clip(target.data).ok();
+    let detecting = detector.running();
+    let detectable = editable && !split && mode.is_some() && detecting.is_none();
     ui.horizontal_wrapped(|ui| {
-        let mut warp = enabled;
+        let mut warp = enabled || detecting == Some(Goal::Enable);
         if ui
-            .add_enabled(
-                editable && !split && mode.is_some(),
-                egui::Checkbox::new(&mut warp, "Warp"),
-            )
+            .add_enabled(detectable, egui::Checkbox::new(&mut warp, "Warp"))
             .changed()
         {
             warp_toggled = true;
-            out.push(Command::SetAudioClipWarp {
-                clip,
-                warp: timing
-                    .as_ref()
-                    .filter(|_| warp)
-                    .map(|timing| timing.warp.clone()),
-            });
+            if warp && array(&target.data["warpMarkers"]).len() < 2 {
+                detector.start(ui.ctx(), target, wave, source.clone(), Goal::Enable);
+            } else {
+                out.push(Command::SetAudioClipWarp {
+                    clip,
+                    warp: timing
+                        .as_ref()
+                        .filter(|_| warp)
+                        .map(|timing| timing.warp.clone()),
+                });
+            }
         }
         let mut selected = mode;
         ui.add_enabled_ui(editable, |ui| {
@@ -267,25 +276,8 @@ pub(super) fn controls(
                             .as_ref()
                             .and_then(|timing| timing.scale(current, bpm))
                     } else {
-                        let beats = ((source.end - source.start) / rate * bpm / 60.0)
-                            .round()
-                            .max(1.0);
-                        Some(Timing {
-                            warp: ClipWarp {
-                                beats,
-                                markers: vec![
-                                    WarpMarker {
-                                        beat: 0.0,
-                                        source_frame: source.start,
-                                    },
-                                    WarpMarker {
-                                        beat: beats,
-                                        source_frame: source.end,
-                                    },
-                                ],
-                            },
-                            play_window: [0.0, 0.0],
-                        })
+                        detector.found = Some((clip, bpm));
+                        Timing::seeded(source.clone(), wave.sample_rate, bpm, &[])
                     };
                     if let Some(edit) = edit {
                         out.push(edit.command(clip));
@@ -300,6 +292,36 @@ pub(super) fn controls(
             });
         },
     );
+    ui.add_enabled_ui(detectable && !warp_toggled && rate > 0.0, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (label, hint, goal) in [
+                (
+                    "Detect tempo",
+                    "Detect the file's tempo and fit the clip to whole beats.",
+                    Goal::Tempo,
+                ),
+                (
+                    "To transients",
+                    "Pin a marker on every hit, on the nearest quarter beat, and warp in Beats.",
+                    Goal::Transients,
+                ),
+            ] {
+                if ui.button(label).on_hover_text(hint).clicked() {
+                    detector.start(ui.ctx(), target, wave, source.clone(), goal);
+                }
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label(secondary("Detected"));
+        let found = detector.found.filter(|(_, bpm)| *bpm > 0.0);
+        let value = match (detecting, found) {
+            (Some(Goal::Tempo | Goal::Transients), _) => secondary("Detecting…"),
+            (_, Some((_, bpm))) => RichText::new(format!("{bpm:.2} BPM")),
+            _ => RichText::new("—").color(themed(SUBTLE)),
+        };
+        ui.label(value).labelled_by(label.id);
+    });
     if enabled { timing } else { None }
 }
 
@@ -825,17 +847,18 @@ pub(super) fn waveform(
         painter.vline(
             screen_x(played_start + local),
             rect.y_range(),
-            Stroke::new(1.0, themed(SUBTLE)),
+            Stroke::new(1.0, themed(AMBER)),
         );
     }
     for mark in &mapping.markers {
         if !rect.expand(6.).x_range().contains(x(mark.beat)) {
             continue;
         }
+        // AudioClipEditorView.cs:790-791: a marker is neutral until the hand holds it.
         let color = if moved == Some(mark.beat) && drag.is_some() {
-            themed(SUBTLE)
-        } else {
             themed(AMBER)
+        } else {
+            themed(MUTED)
         };
         painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
     }
@@ -1517,7 +1540,7 @@ mod tests {
                 Shape::LineSegment {
                     points: [a, b],
                     stroke,
-                } if stroke.color == themed(AMBER) && a.x == b.x => Some(a.lerp(b, 0.5)),
+                } if stroke.color == themed(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
                 _ => None,
             });
             let (left, middle, right) = (

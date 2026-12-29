@@ -14,11 +14,12 @@ mod pairing;
 mod previews;
 mod protocol;
 mod snapshot;
+pub mod trust;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -39,7 +40,7 @@ pub use local_address::{
     ApprovedBinding, LocalAddress, LocalAddressKind, LocalBinding, LocalInterfaces,
     local_addresses, local_interfaces,
 };
-pub use pairing::{Access, Device, PairingCode};
+pub use pairing::{Access, Device, PairingCode, TRUST_LIFETIME, TrustedDevice};
 pub use previews::{ClipContent, ClipPreview};
 
 use listener_policy::ListenerPolicy;
@@ -372,7 +373,8 @@ impl RemoteHub {
 
     /// Start plaintext HTTP and WebSocket on the selected local private address.
     /// Callers must show the transport risks and obtain approval for this start.
-    /// Starting clears the previous pairing code and trusted devices.
+    /// Starting clears the previous pairing code, and the paired devices unless the host
+    /// remembers them. A remembered device only connects at the address it paired with.
     pub fn start_private(&mut self, network: PrivateNetwork, port: u16) -> io::Result<SocketAddr> {
         self.start_listening(ListenerPolicy::Private(network), port, None)
     }
@@ -422,6 +424,9 @@ impl RemoteHub {
             core.queue.clear();
         }
         let addr = server.address;
+        if let IpAddr::V4(address) = addr.ip() {
+            core.pairing.listen(address);
+        }
         self.server = Some(server);
         Ok(addr)
     }
@@ -482,6 +487,22 @@ impl RemoteHub {
 
     pub fn devices(&self) -> Vec<Device> {
         lock(&self.core).pairing.devices()
+    }
+
+    /// Continue with devices saved from an earlier hub. Call this before starting. Without it,
+    /// devices are forgotten with the hub, or when private access starts or stops.
+    pub fn remember(&self, devices: Vec<TrustedDevice>) {
+        lock(&self.core).pairing.remember(devices);
+    }
+
+    /// The paired devices as the host shows and saves them.
+    pub fn trusted(&self) -> Vec<TrustedDevice> {
+        lock(&self.core).pairing.trusted()
+    }
+
+    /// Changes whenever `trusted` should be saved again.
+    pub fn trust_revision(&self) -> u64 {
+        lock(&self.core).pairing.revision()
     }
 
     pub fn active_clients(&self) -> Vec<Client> {
@@ -756,7 +777,10 @@ impl RemoteHub {
             .on_track(Some(track))?
             .devices
             .iter()
-            .find(|d| d.id() == Some(device))?;
+            .find(|d| d.device == device)?;
+        if row.pages.iter().all(|page| page.knobs.is_empty()) {
+            return None;
+        }
         row.pages
             .iter()
             .map(|page| {
@@ -764,7 +788,7 @@ impl RemoteHub {
                     .iter()
                     .map(|knob| match knob.binding {
                         ControlBinding::DeviceParameter { parameter, .. } => Some(parameter),
-                        ControlBinding::RackMacro { .. } => None,
+                        _ => None,
                     })
                     .collect()
             })
@@ -791,23 +815,31 @@ impl RemoteHub {
         if core.controls.stamp != Some(stamp) {
             return BTreeSet::new();
         }
-        core.connections
-            .values()
+        core.macro_peers()
+            .filter(|peer| peer.selection.macro_pages != 0)
             .filter_map(|peer| {
-                if peer.is_closed()
-                    || peer.selection.screen != "Macros"
-                    || peer.selection.macro_pages == 0
-                    || peer
-                        .device
-                        .as_deref()
-                        .and_then(|id| core.pairing.device(id))
-                        .is_none()
-                {
-                    return None;
-                }
                 let track = peer.selection.track?;
                 let (id, kind) = peer.control_cursor.shown_device(&core.controls, track)?;
                 Some((track, id, kind))
+            })
+            .collect()
+    }
+
+    /// Plug-in parameters on the pages phones have open, whose values the host must keep fresh.
+    pub fn watched_hosted(&self, stamp: Stamp) -> BTreeSet<(DeviceId, u32)> {
+        let core = lock(&self.core);
+        if core.controls.stamp != Some(stamp) {
+            return BTreeSet::new();
+        }
+        core.macro_peers()
+            .filter_map(|peer| {
+                let controls = core.controls.on_track(peer.selection.track)?;
+                peer.control_cursor.valid(controls).page(controls)
+            })
+            .flat_map(|page| &page.knobs)
+            .filter_map(|knob| match knob.binding {
+                ControlBinding::HostedParameter { device, parameter } => Some((device, parameter)),
+                _ => None,
             })
             .collect()
     }
@@ -911,13 +943,15 @@ impl Peer {
         }
         let phone = phone?;
         let learning = phone.pending.is_some();
-        if (learning && phase != 1) || (!learning && !phone.writing && phase != 2) {
+        if learning && phase != 1 {
             return None;
         }
-        Some(HostAction::PhoneControls {
-            moves: phone.moves(track, kind, bindings, values),
-            learning,
-        })
+        let mut moves = phone.moves(track, kind, bindings, values);
+        if !learning && !phone.writing && phase != 2 {
+            // The project takes one edit per gesture. A plug-in editor hears every step.
+            moves.retain(|step| step.default.as_ref().is_some_and(ControlBinding::is_hosted));
+        }
+        (!moves.is_empty()).then_some(HostAction::PhoneControls { moves, learning })
     }
 
     fn release_pedals(
@@ -997,6 +1031,17 @@ impl Peer {
 }
 
 impl Core {
+    fn macro_peers(&self) -> impl Iterator<Item = &Peer> {
+        self.connections.values().filter(|peer| {
+            !peer.is_closed()
+                && peer.selection.screen == "Macros"
+                && peer
+                    .device
+                    .as_deref()
+                    .is_some_and(|id| self.pairing.device(id).is_some())
+        })
+    }
+
     fn close_listener(&mut self, private: bool) {
         for peer in self.connections.values_mut() {
             peer.close("bye");
@@ -1027,13 +1072,16 @@ impl Core {
             Packet::Pair {
                 code,
                 name,
+                token,
                 v,
                 client,
             } if peer.device.is_none() => {
                 let paired = if v > VERSION {
                     Err("version")
                 } else {
-                    self.pairing.pair(&code, &name, now)
+                    self.pairing
+                        .pair(&code, &name, now)
+                        .map(|(device, new)| (self.pairing.supersede(&token, device), new))
                 };
                 match paired {
                     Ok((device, token)) => {
@@ -1153,6 +1201,9 @@ impl Core {
         let mut welcome = json!({"t":"welcome","v":VERSION,"id":device.id,"name":device.name,"host":host,"conn":connection,"via":peer.via});
         if let Some(token) = token {
             welcome["token"] = json!(token);
+        }
+        if self.pairing.remembers() {
+            welcome["keep"] = json!(true);
         }
         peer.send(welcome);
     }
@@ -1807,7 +1858,7 @@ impl Core {
                         .control_cursor
                         .valid(surface)
                         .page(surface)
-                        .and_then(|page| page.knobs.get(usize::from(i)))
+                        .and_then(|page| page.knob(usize::from(i)))
                         .map(|knob| knob.binding.clone());
                     return peer.control(
                         session,

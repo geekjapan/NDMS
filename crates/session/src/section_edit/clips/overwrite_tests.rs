@@ -247,3 +247,32 @@ fn reversed_warp_overwrite_preserves_retained_source_clock_and_window() {
         );
     }
 }
+
+#[test]
+fn f0876_overwrite_keeps_the_end_of_the_clip_to_the_last_bit() {
+    let document = ProjectDocument::new();
+    let mut media = Media::new(&document, TempoMap::constant(120.).unwrap());
+    let beat = |frame: u32| f64::from(frame) / 24_000.;
+    let mut looped = false;
+    // A slot launched before a one-beat loop, whose second lap covers part of the first.
+    for start in (512..24_000).step_by(512).map(beat) {
+        for cut in (24_576..47_616).step_by(512).map(beat) {
+            looped = !looped;
+            let clip = json!({"startBeat":start, "lengthBeats":2. - start, "active":true,
+                "notes":[], "loop": looped.then(|| json!({"begin":0, "end":0.5, "duration":2. - start}))});
+            let pieces = media
+                .overwrite_remainders(&clip, ClipKind::Midi, 1., cut)
+                .unwrap()
+                .unwrap();
+            let span = |piece: &Value| {
+                let [start, length] =
+                    ["startBeat", "lengthBeats"].map(|k| piece[k].as_f64().unwrap());
+                (start, start + length)
+            };
+            assert_eq!(
+                pieces.iter().map(span).collect::<Vec<_>>(),
+                [(start, 1.), (cut, 2.)]
+            );
+        }
+    }
+}

@@ -54,7 +54,6 @@ mod plugins;
 mod presets;
 mod preview;
 mod recorder;
-pub(crate) use recorder::recording_stop;
 mod samples;
 mod scene_capture;
 mod script_tools;
@@ -313,18 +312,19 @@ impl Grants {
             None
         })?;
         let stamp = session.stamp();
-        if self.diagnostics
-            && let Some(meters) = playback.device_meters(session)
-        {
-            if playback.transport_applied() {
-                let meters = meters.clone();
+        if self.diagnostics {
+            if playback.transport_applied()
+                && let Some(meters) = playback.sounding_meters(session)
+            {
                 server.set_instrument_reader(stamp, playback.playing, move |session, track| {
                     meters.instrument_scope(session, track).cloned()
                 });
             }
-            server.set_midi_effect_reader(stamp, move |session, track, slot| {
-                meters.midi_effect(session, track, slot).cloned()
-            });
+            if let Some(meters) = playback.device_meters(session) {
+                server.set_midi_effect_reader(stamp, move |session, track, slot| {
+                    meters.midi_effect(session, track, slot).cloned()
+                });
+            }
         }
         server
             .set_consolidation_sample_rate(stamp.generation, playback.active_render_sample_rate());

@@ -606,3 +606,182 @@ fn direct_mapping_to_a_nested_drum_macro_preserves_the_other_slots() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.rack_state(rack).unwrap(), before);
 }
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[test]
+fn f1659_loaded_plugins_offer_their_parameters_to_the_macros_of_every_rack() {
+    use crate::devices_editor::tests::frame_with_events_at_height;
+    use ndms_plugins::{ParameterInfo, PluginId};
+    use ndms_racks::Payload;
+    use ndms_session::RackHostedAddress;
+
+    const LOAD: &str = "Allow and load the plug-in to map its parameters.";
+    let plugin = PluginId::Vst2(42);
+    let external = || Child {
+        plugin_id: plugin.to_string(),
+        bypassed: true,
+        ..Child::default()
+    };
+    let chain = || ndms_racks::Chain {
+        instrument: external(),
+        effects: vec![external()],
+        ..ndms_racks::Chain::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(ndms_racks::Chain {
+        name: "Pad".into(),
+        trigger: 36,
+        ..chain()
+    });
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(ndms_racks::Chain {
+        name: "Direct".into(),
+        ..chain()
+    });
+    root.chains.push(ndms_racks::Chain {
+        name: "Kit".into(),
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        },
+        ..ndms_racks::Chain::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let doc = doc
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 1, "instrument": {"kind": 3, "state": reference}}]
+        }))
+        .unwrap();
+    let parameters: std::sync::Arc<[ParameterInfo]> = [("Cutoff", 0.0, 1.0), ("Drive", -6.0, 6.0)]
+        .iter()
+        .zip(70..)
+        .map(|(&(name, min, max), id)| ParameterInfo {
+            id,
+            name: name.into(),
+            min,
+            max,
+            default: 0.0,
+        })
+        .collect();
+
+    for (drum, slot, title) in [
+        (None, None, format!("Direct • {plugin} • Drive")),
+        (None, Some(0), format!("Direct • {plugin} 1 • Drive")),
+        (Some(1), None, format!("Pad • {plugin} • Drive")),
+        (Some(1), Some(0), format!("Pad • {plugin} 1 • Drive")),
+    ] {
+        let ctx = test_context();
+        let mut session = ProjectSession::new(doc.clone());
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let send = |session: &mut ProjectSession, edit| {
+            let command = match drum {
+                Some(outer_chain) => Command::EditNestedDrumRack {
+                    rack,
+                    outer_chain,
+                    edit,
+                },
+                None => Command::EditRack { rack, edit },
+            };
+            session.apply(session.stamp(), &[command]).unwrap();
+        };
+        send(
+            &mut session,
+            RackEdit::ActivateHostedChild {
+                chain: 0,
+                slot,
+                plugin_id: plugin,
+            },
+        );
+        let address = RackHostedAddress {
+            drum,
+            chain: 0,
+            slot,
+        };
+        let device = session.rack_hosted_id(rack, address).unwrap();
+        let mut editor = DeviceEditor {
+            selected: Some(rack),
+            ..DeviceEditor::default()
+        };
+        load(&mut editor, &session, track);
+        if drum.is_some() {
+            for label in ["Kit", "Drum Rack"] {
+                assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+            }
+        }
+        let rack_macros = |editor: &mut DeviceEditor, session: &ProjectSession, label: &str| {
+            let (shapes, _) = frame_at_height(&ctx, editor, session, track, None, 1600.0);
+            let at = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            frame_at_height(&ctx, editor, session, track, Some(at), 1600.0).1
+        };
+        let page = if drum.is_some() { "Macro" } else { "Macros" };
+        for label in [page, "Macro 1", "Map macro"] {
+            assert!(rack_macros(&mut editor, &session, label).is_empty());
+        }
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 1600.0);
+        let filter = text_position(&shapes, "Filter targets") + egui::vec2(0.0, 20.0);
+        frame_at_height(&ctx, &mut editor, &session, track, Some(filter), 1600.0);
+        let typed = vec![egui::Event::Text("drive".into())];
+        frame_with_events_at_height(&ctx, &mut editor, &session, track, typed, 1600.0);
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 1600.0);
+        assert!(find_text_position(&shapes, LOAD).is_some());
+        assert!(find_text_position(&shapes, &title).is_none());
+
+        editor.plugins.rack_approved.insert(device, None);
+        editor
+            .plugins
+            .rack_parameters
+            .insert(device, parameters.clone());
+        let before = session.rack_state(rack).unwrap();
+        let change = rack_macros(&mut editor, &session, &title);
+        session.apply(session.stamp(), &change).unwrap();
+        let after = session.rack_state(rack).unwrap();
+        let mapped = match drum {
+            Some(outer) => after.chains[outer].instrument.payload.rack().unwrap(),
+            None => &after,
+        };
+        let mapping = mapped.mappings[0];
+        assert_eq!(
+            (mapping.macro_index, mapping.chain, mapping.device),
+            (0, 0, slot.map_or(-1, |slot| slot as i32))
+        );
+        assert_eq!((mapping.parameter, mapping.min, mapping.max), (1, -6., 6.));
+        load(&mut editor, &session, track);
+        assert!(rack_macros(&mut editor, &session, &title).is_empty());
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 1600.0);
+        assert!(find_text_position(&shapes, "Mapping minimum").is_some());
+
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), after);
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("Mapped.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let track = reopened.track_id(0).unwrap();
+        let rack = reopened
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(reopened.rack_state(rack).unwrap(), after);
+    }
+}

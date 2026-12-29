@@ -948,7 +948,7 @@ impl MidiChain {
             let priority = if note.id & (1 << 63) != 0 {
                 LIVE_NOTE_PRIORITY
             } else {
-                event_priority(note.event(origin).kind)
+                note.event(origin).kind.order_priority()
             };
             (note.offset, priority, i)
         });
@@ -964,8 +964,8 @@ impl MidiChain {
             let generated = self.a[index];
             let note = generated.event(origin);
             while other.peek().is_some_and(|e| {
-                (e.frame_offset, event_priority(e.kind))
-                    <= (note.frame_offset, event_priority(note.kind))
+                (e.frame_offset, e.kind.order_priority())
+                    <= (note.frame_offset, note.kind.order_priority())
             }) {
                 emit(other.next().unwrap(), false);
             }
@@ -980,29 +980,6 @@ impl MidiChain {
 }
 
 const LIVE_NOTE_PRIORITY: u8 = 5;
-
-fn event_priority(kind: MidiEventKind) -> u8 {
-    match kind {
-        MidiEventKind::AllNotesOff => 0,
-        MidiEventKind::NoteOff { .. }
-        | MidiEventKind::ArticulationAction(ndms_midi::ArticulationAction::KeyOff { .. }) => 1,
-        MidiEventKind::ControlChange {
-            controller: 64..=69,
-            value: 0,
-        } => 2,
-        MidiEventKind::AddressedPedal { value: 0..=63, .. } => 2,
-        MidiEventKind::Articulation { .. } | MidiEventKind::ArticulationAction(_) => 3,
-        MidiEventKind::ControlChange { .. }
-        | MidiEventKind::AddressedPedal { .. }
-        | MidiEventKind::ProgramChange { .. }
-        | MidiEventKind::PitchBend { .. }
-        | MidiEventKind::ChannelPressure { .. }
-        | MidiEventKind::PolyPressure { .. } => 4,
-        MidiEventKind::NoteOn { note_id, .. } if note_id & (1 << 63) != 0 => LIVE_NOTE_PRIORITY,
-        MidiEventKind::NoteOn { .. } => 6,
-        MidiEventKind::Expression { .. } => 7,
-    }
-}
 
 fn u01(state: &mut u32) -> f32 {
     *state = state.wrapping_mul(1664525).wrapping_add(1013904223);

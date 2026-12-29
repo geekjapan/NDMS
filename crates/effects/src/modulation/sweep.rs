@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::idle::{SleepGate, replay};
 
 const KEYS: [&str; 9] = [
     "Rate", "Center", "Depth", "Feedback", "Mix", "Waveform", "Sync", "Division", "Stereo",
@@ -48,7 +49,8 @@ pub(super) fn prepare<const PHASER: bool>(
         params,
         sr,
         clock: Clock::default(),
-        sleep: Sleep::default(),
+        gate: SleepGate::default(),
+        call_phase: 0.0,
         smoothed: None,
         meter: None,
         kernel: if PHASER {
@@ -69,7 +71,8 @@ struct Sweep<const PHASER: bool> {
     params: [f32; 11],
     sr: f64,
     clock: Clock,
-    sleep: Sleep,
+    gate: SleepGate,
+    call_phase: f64,
     smoothed: Option<[f64; 5]>,
     meter: Option<SweepMeter>,
     kernel: Kernel,
@@ -114,120 +117,18 @@ enum Kernel {
     },
 }
 
-impl<const PHASER: bool> Processor for Sweep<PHASER> {
-    fn device_text(&self, id: i32) -> Option<String> {
-        if id != 0 {
-            return None;
-        }
-        let p = self.params;
-        let wave = ["Sine", "Triangle", "Saw"][selector(p[5], 2)];
-        let rate = if p[6] >= 0.5 {
-            let names = if PHASER {
-                [
-                    "4/1", "2/1", "1/1", "1/2", "1/4D", "1/4", "1/4T", "1/8", "1/16",
-                ]
-            } else {
-                [
-                    "2/1", "1/1", "1/2", "1/4D", "1/4", "1/4T", "1/8", "1/8T", "1/16",
-                ]
-            };
-            format!("sync {}", names[selector(p[7], 8)])
-        } else {
-            format!("{:.2} Hz", exp_map(p[0], 0.02, 8.0))
-        };
-        let feedback = (f64::from(p[3]) - 0.5) * 1.9;
-        let mode = if feedback.abs() >= 0.85 {
-            "resonant"
-        } else if feedback <= -0.15 {
-            "negative"
-        } else if feedback >= 0.15 {
-            "positive"
-        } else if PHASER {
-            "clean"
-        } else {
-            "through"
-        };
-        let stereo = f64::from(p[8]) * 180.0;
-        let depth = f64::from(p[2]);
-        let mix = f64::from(p[4]) * 100.0;
-        if PHASER {
-            let stages = [2, 4, 6, 8, 12][selector(p[9], 4)];
-            let notches = stages / 2 - usize::from(feedback < 0.0);
-            Some(format!(
-                "{stages} stages ({notches} notches) - {wave} - {rate} - stereo {stereo:.0} deg - center {:.0} Hz - depth +/-{:.1} oct - feedback {:+.0} % ({mode}) - mix {mix:.0} %",
-                exp_map(p[1], 50.0, 5000.0),
-                depth * 3.0,
-                feedback * 100.0
-            ))
-        } else {
-            Some(format!(
-                "{wave} - {rate} - stereo {stereo:.0} deg - delay {:.2} ms - depth {:.0} % - feedback {:+.0} % ({mode}) - mix {mix:.0} %",
-                exp_map(p[1], 0.1, 8.0),
-                depth * 100.0,
-                feedback * 100.0
-            ))
-        }
-    }
-
-    fn device_text_observed(
-        &self,
-        id: i32,
-        observer: Option<&crate::EffectObserver>,
-    ) -> Option<String> {
-        use crate::device_text::{beat_count, level, scope};
-        if id != 1 {
-            return self.device_text(id);
-        }
-        let sc = scope::<32>(observer)?;
-        let lock = if sc[9] > 0.5 {
-            " locked to the song"
-        } else if self.params[6] >= 0.5 {
-            " free-running at the synced rate"
-        } else {
-            ""
-        };
-        let transport = if sc[8] > 0.5 { "playing" } else { "stopped" };
-        let sweep = if PHASER {
-            format!(
-                "fc L {:.0} Hz, R {:.0} Hz (sweep {:.0} .. {:.0} Hz) - {} stages, {} notches",
-                sc[3], sc[4], sc[12], sc[13], sc[24] as i32, sc[25] as i32
-            )
-        } else {
-            format!(
-                "delay L {:.2} ms, R {:.2} ms (sweep {:.2} .. {:.2} ms)",
-                sc[3], sc[4], sc[12], sc[13]
-            )
-        };
-        let peak = if PHASER { "peaks" } else { "comb peaks" };
-        Some(format!(
-            "LFO {:.2} Hz (period {:.0} ms){lock} - window phase {:.2} of 2 cycles - {sweep} - first notch {:.0} Hz (sweeps {:.0} .. {:.0} Hz), {:.1} dB deep - {peak} {:+.1} dB - in {} dBFS - out L {}, R {} dBFS - {:.1} BPM, bar {} beats - transport {transport} - CPU {:.2} %",
-            sc[6],
-            1000.0 / sc[6].max(1e-3),
-            sc[5],
-            sc[14],
-            sc[15],
-            sc[16],
-            sc[17],
-            sc[18],
-            level(sc[0]),
-            level(sc[1]),
-            level(sc[2]),
-            sc[7],
-            beat_count(sc[20]),
-            sc[21] * 100.0
-        ))
-    }
-
-    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+impl<const PHASER: bool> Sweep<PHASER> {
+    /// Returns the output peak and the peak fed back.
+    fn run(&mut self, frames: &mut [Frame], lfo: LfoBlock, in_silent: bool) -> (f32, f32) {
         let [
-            rate,
+            _,
             center,
             depth,
             feedback,
             mix,
             wave,
-            sync,
-            division,
+            _,
+            _,
             stereo,
             stage_param,
             _,
@@ -251,48 +152,8 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
         let target_stages = [2, 4, 6, 8, 12][selector(stage_param, 4)];
         let wave = selector(wave, 2);
         let offset = f64::from(stereo) * 0.5;
-        let div = if PHASER { PHASER_DIV } else { FLANGER_DIV }[selector(division, 8)];
-        let lfo = LfoBlock::start(
-            &mut self.clock,
-            context,
-            frames.len(),
-            self.sr,
-            exp_map(rate, 0.02, 8.),
-            sync >= 0.5,
-            div,
-        );
-        let in_silent = silent(frames);
-        if let Some(meter) = &mut self.meter {
-            if let Some(cycle) = lfo.anchor_cycle {
-                meter.cycle = cycle;
-            }
-            meter.rate_hz = if sync >= 0.5 && lfo.spb > 0.0 {
-                self.sr / (lfo.spb * div)
-            } else {
-                lfo.increment * self.sr
-            };
-            meter.tempo = context.bpm;
-            meter.playing = context.beat.is_finite();
-            meter.locked = lfo.locked;
-            meter.bar = context.beats_per_bar;
-        }
         let mut peaks = [0.0_f32; 3];
-        let fall = 10.0_f32.powf(-(frames.len() as f32) / (0.3 * self.sr as f32));
-        if in_silent && self.sleep.idle {
-            if let Some(meter) = &mut self.meter {
-                for peak in &mut meter.peaks {
-                    *peak *= fall;
-                }
-                if !lfo.locked {
-                    let next = self.clock.phase + lfo.increment * frames.len() as f64;
-                    meter.cycle = meter.cycle.wrapping_add(next.floor() as i64);
-                    meter.fraction = next.fract();
-                }
-            }
-            self.clock.phase = fraction(self.clock.phase + lfo.increment * frames.len() as f64);
-            return;
-        }
-
+        let fall = meter_fall(frames.len(), self.sr);
         let smoothing = glide(self.sr, 0.015);
         let fade = 1. / (0.003 * self.sr);
         let fc_high = (self.sr * 0.45).log2();
@@ -407,13 +268,189 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
                 *held = peak.max(*held * fall);
             }
         }
+        (out_peak, feed_peak)
+    }
+}
+
+impl<const PHASER: bool> Processor for Sweep<PHASER> {
+    fn device_text(&self, id: i32) -> Option<String> {
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let wave = ["Sine", "Triangle", "Saw"][selector(p[5], 2)];
+        let rate = if p[6] >= 0.5 {
+            let names = if PHASER {
+                [
+                    "4/1", "2/1", "1/1", "1/2", "1/4D", "1/4", "1/4T", "1/8", "1/16",
+                ]
+            } else {
+                [
+                    "2/1", "1/1", "1/2", "1/4D", "1/4", "1/4T", "1/8", "1/8T", "1/16",
+                ]
+            };
+            format!("sync {}", names[selector(p[7], 8)])
+        } else {
+            format!("{:.2} Hz", exp_map(p[0], 0.02, 8.0))
+        };
+        let feedback = (f64::from(p[3]) - 0.5) * 1.9;
+        let mode = if feedback.abs() >= 0.85 {
+            "resonant"
+        } else if feedback <= -0.15 {
+            "negative"
+        } else if feedback >= 0.15 {
+            "positive"
+        } else if PHASER {
+            "clean"
+        } else {
+            "through"
+        };
+        let stereo = f64::from(p[8]) * 180.0;
+        let depth = f64::from(p[2]);
+        let mix = f64::from(p[4]) * 100.0;
+        if PHASER {
+            let stages = [2, 4, 6, 8, 12][selector(p[9], 4)];
+            let notches = stages / 2 - usize::from(feedback < 0.0);
+            Some(format!(
+                "{stages} stages ({notches} notches) - {wave} - {rate} - stereo {stereo:.0} deg - center {:.0} Hz - depth +/-{:.1} oct - feedback {:+.0} % ({mode}) - mix {mix:.0} %",
+                exp_map(p[1], 50.0, 5000.0),
+                depth * 3.0,
+                feedback * 100.0
+            ))
+        } else {
+            Some(format!(
+                "{wave} - {rate} - stereo {stereo:.0} deg - delay {:.2} ms - depth {:.0} % - feedback {:+.0} % ({mode}) - mix {mix:.0} %",
+                exp_map(p[1], 0.1, 8.0),
+                depth * 100.0,
+                feedback * 100.0
+            ))
+        }
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{beat_count, level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let sc = scope::<32>(observer)?;
+        let lock = if sc[9] > 0.5 {
+            " locked to the song"
+        } else if self.params[6] >= 0.5 {
+            " free-running at the synced rate"
+        } else {
+            ""
+        };
+        let transport = if sc[8] > 0.5 { "playing" } else { "stopped" };
+        let sweep = if PHASER {
+            format!(
+                "fc L {:.0} Hz, R {:.0} Hz (sweep {:.0} .. {:.0} Hz) - {} stages, {} notches",
+                sc[3], sc[4], sc[12], sc[13], sc[24] as i32, sc[25] as i32
+            )
+        } else {
+            format!(
+                "delay L {:.2} ms, R {:.2} ms (sweep {:.2} .. {:.2} ms)",
+                sc[3], sc[4], sc[12], sc[13]
+            )
+        };
+        let peak = if PHASER { "peaks" } else { "comb peaks" };
+        Some(format!(
+            "LFO {:.2} Hz (period {:.0} ms){lock} - window phase {:.2} of 2 cycles - {sweep} - first notch {:.0} Hz (sweeps {:.0} .. {:.0} Hz), {:.1} dB deep - {peak} {:+.1} dB - in {} dBFS - out L {}, R {} dBFS - {:.1} BPM, bar {} beats - transport {transport} - CPU {:.2} %",
+            sc[6],
+            1000.0 / sc[6].max(1e-3),
+            sc[5],
+            sc[14],
+            sc[15],
+            sc[16],
+            sc[17],
+            sc[18],
+            level(sc[0]),
+            level(sc[1]),
+            level(sc[2]),
+            sc[7],
+            beat_count(sc[20]),
+            sc[21] * 100.0
+        ))
+    }
+
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let remaining = self.gate.enter(frames.len());
+        let sync = self.params[6] >= 0.5;
+        let div = if PHASER { PHASER_DIV } else { FLANGER_DIV }[selector(self.params[7], 8)];
+        let lfo = LfoBlock::start(
+            &mut self.clock,
+            context,
+            frames.len(),
+            self.sr,
+            exp_map(self.params[0], 0.02, 8.),
+            sync,
+            div,
+        );
+        if self.gate.call.starts() {
+            self.call_phase = self.clock.phase;
+        }
+        let in_silent = silent(frames);
+        if let Some(meter) = &mut self.meter {
+            if let Some(cycle) = lfo.anchor_cycle {
+                meter.cycle = cycle;
+            }
+            meter.rate_hz = if sync && lfo.spb > 0.0 {
+                self.sr / (lfo.spb * div)
+            } else {
+                lfo.increment * self.sr
+            };
+            meter.tempo = context.bpm;
+            meter.playing = context.beat.is_finite();
+            meter.locked = lfo.locked;
+            meter.bar = context.beats_per_bar;
+        }
+        if in_silent && self.gate.sleeps() {
+            if let Some(meter) = &mut self.meter {
+                let fall = meter_fall(frames.len(), self.sr);
+                for peak in &mut meter.peaks {
+                    *peak *= fall;
+                }
+                if !lfo.locked {
+                    let next = self.clock.phase + lfo.increment * frames.len() as f64;
+                    meter.cycle = meter.cycle.wrapping_add(next.floor() as i64);
+                    meter.fraction = next.fract();
+                }
+            }
+            self.clock.phase = fraction(self.clock.phase + lfo.increment * frames.len() as f64);
+            self.gate.sleep();
+            return;
+        }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            self.clock.phase = self.call_phase;
+            replay(slept, remaining, context, |silence, _, left| {
+                self.run(silence, lfo.earlier(left - remaining), true);
+            });
+            self.meter = meter;
+        }
+        let (out_peak, feed_peak) = self.run(frames, lfo, in_silent);
         let flight = if PHASER {
             0
         } else {
-            (0.008 * 1.92 * self.sr) as u64
+            (0.008 * 1.92 * self.sr) as usize
         };
-        self.sleep
-            .update(in_silent, out_peak, feed_peak, frames.len(), flight);
+        self.gate
+            .observe_tail(in_silent && out_peak <= 1e-5, feed_peak, flight);
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -509,7 +546,7 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
             *meter = SweepMeter::default();
         }
         self.clock = Clock::default();
-        self.sleep = Sleep::default();
+        self.gate = SleepGate::default();
         self.smoothed = None;
         match &mut self.kernel {
             Kernel::Comb(line) => line.reset(),
@@ -527,7 +564,7 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
     fn set_parameter(&mut self, index: u32, value: f32) {
         if self.supports_parameter(index) && value.is_finite() {
             self.params[index as usize] = value.clamp(0., 1.);
-            self.sleep = Sleep::default();
+            self.gate.stay_awake();
         }
     }
 
@@ -568,12 +605,12 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
             }
             _ => return false,
         }
-        self.sleep = Sleep::default();
+        self.gate.stay_awake();
         true
     }
 
     fn is_idle(&self) -> bool {
-        self.sleep.idle
+        self.gate.is_asleep()
     }
 
     fn tail_frames(&self) -> u64 {

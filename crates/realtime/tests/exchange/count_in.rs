@@ -99,6 +99,51 @@ fn f2062_recording_count_ins_apply_live_click_output_with_metronome_off() {
 }
 
 #[test]
+fn playback_after_a_count_in_does_not_resume_a_loop_fade() {
+    use ndms_engine::ClickDestination;
+
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "transport": {"bpm": 120, "metronomeOn": true,
+                "loopOn": true, "loopStart": 0, "loopEnd": 1050.0 / 24_000.0}
+        }))
+        .unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    control.set_click_output(ClickDestination::Both, 1.0);
+    let mut render = |frames: usize| {
+        let mut samples = vec![f32::NAN; 4 * frames];
+        let counts = memory_operations(|| {
+            audio.process_interleaved_with_cue(
+                &mut samples,
+                4,
+                [0, 1, 2, 3],
+                |sample| sample,
+                |_, _, _, _| {},
+            );
+        });
+        assert_eq!(counts, (0, 0));
+        samples
+    };
+    control.play();
+    // Ten frames into the fade after the first seam, Main is still far below Cue.
+    let seam = render(1060);
+    let last = &seam[4 * 1059..];
+    assert!(last[2].abs() > 0.1 && last[0].abs() < 0.1 * last[2].abs());
+
+    control
+        .play_after_count_in(8, Box::new(|main, _| main.fill([0.0; 2])))
+        .unwrap();
+    let resumed = render(40);
+    assert!(
+        resumed[4 * 8..]
+            .chunks_exact(4)
+            .all(|frame| frame[0] == frame[2])
+    );
+    assert!(resumed[4 * 8..].iter().any(|sample| sample.abs() > 0.1));
+}
+
+#[test]
 fn rolling_capture_arms_without_restarting_audio_or_capturing_the_prefix() {
     let (mut control, mut audio) = connect(synth(), FIRST);
     let (mut reference_control, mut reference) = connect(synth(), FIRST);

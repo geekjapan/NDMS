@@ -113,7 +113,8 @@ enum Operation {
         /// Frame count, defaults to the rest of the arrangement
         #[arg(long)]
         frames: Option<u64>,
-        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=65536))]
+        /// Frames per render call. The default is the length of an export call.
+        #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=65536))]
         block_size: u32,
         #[arg(long, value_enum, default_value_t = Format::Wav)]
         format: Format,
@@ -158,6 +159,12 @@ enum Format {
     F32le,
 }
 
+fn warnings(doc: &ProjectDocument) -> Vec<String> {
+    let mut warnings = doc.warnings().to_vec();
+    warnings.extend(MeterMap::load_warning(doc.manifest()));
+    warnings
+}
+
 fn inspect(doc: &ProjectDocument, include_manifest: bool) -> Value {
     let manifest = doc.manifest();
     let tracks: Vec<_> = manifest["tracks"]
@@ -174,7 +181,7 @@ fn inspect(doc: &ProjectDocument, include_manifest: bool) -> Value {
             })
         })
         .collect();
-    let mut warnings = doc.warnings().to_vec();
+    let mut warnings = warnings(doc);
     if !doc.root().as_os_str().is_empty()
         && let Err(error) = ndms_history::read_history(doc.root())
     {
@@ -360,7 +367,7 @@ fn main() -> Result<()> {
             .with_context(|| format!("could not create {}", output.display()))?;
             json!({
                 "frames":report.frames, "start_frame":start_frame, "sample_rate":rate,
-                "channels":2, "block_size":block_size, "warnings":doc.warnings(),
+                "channels":2, "block_size":block_size, "warnings":warnings(&doc),
                 "gain":report.gain, "files":report.files,
             })
         }

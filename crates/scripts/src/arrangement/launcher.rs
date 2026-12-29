@@ -241,10 +241,6 @@ impl Arrangement {
                     let meter = &mut project["transport"];
                     meter["timeSigNumerator"] = json!(numerator);
                     meter["timeSigDenominator"] = json!(denominator);
-                    if let Some(first) = meter["meterMarkers"].get_mut(0) {
-                        first["numerator"] = json!(numerator);
-                        first["denominator"] = json!(denominator);
-                    }
                 }
             }
             Edit::SetSessionSlotStopButton {
@@ -468,7 +464,7 @@ impl Arrangement {
 
 #[cfg(feature = "worker")]
 impl Arrangement {
-    pub(crate) fn session_snapshot(&self, beat: f64) -> Result<Value, &'static str> {
+    pub(crate) fn session_snapshot(&self) -> Result<Value, &'static str> {
         let project = self.launcher.as_ref().ok_or(UNAVAILABLE)?;
         let mut setting_budget = project_setting_budget(project).ok_or(UNAVAILABLE)?;
         let settings = &project["session"];
@@ -476,8 +472,6 @@ impl Arrangement {
             .scene_count
             .filter(|count| *count <= MAX_EXPORTED_SCENES)
             .ok_or(UNAVAILABLE)?;
-        let bar_beats =
-            f64::from(session_scenes::recording_bar_beats(project, beat).map_err(layout_error)?);
         let mut scenes = (0..count)
             .map(|index| snapshot::scene(index, &Value::Null))
             .collect::<Vec<_>>();
@@ -524,7 +518,10 @@ impl Arrangement {
                 let beats = take["beats"].as_u64().unwrap_or(0);
                 let (mode, resolved) = match take["mode"].as_u64() {
                     Some(1) => ("open", 0.0),
-                    Some(2) => ("fixed", bars as f64 * bar_beats + beats as f64),
+                    Some(2) => (
+                        "fixed",
+                        session_scenes::fixed_take_beats(project, bars as f64, beats as f64),
+                    ),
                     _ => continue,
                 };
                 prepared.push(json!({"trackId":id,"scene":scene,"mode":mode,"bars":bars,

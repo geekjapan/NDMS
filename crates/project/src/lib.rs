@@ -3,6 +3,8 @@
 mod freeze_links;
 pub use freeze_links::{FREEZE_LINKS_SIDECAR, LEGACY_FREEZE_REVISION};
 mod json;
+mod locked_file;
+pub use locked_file::LockedFile;
 mod midi_geometry;
 mod midi_map;
 pub use midi_geometry::{MidiNoteGeometry, MidiNoteValues, NoteSpanReader};

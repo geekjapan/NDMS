@@ -311,11 +311,8 @@ impl Processor for Eq3 {
     }
 
     fn set_parameter(&mut self, index: u32, value: f32) {
-        let value = value.clamp(0.0, 1.0);
-        if self.params[index as usize] != value {
-            self.params[index as usize] = value;
-            self.quiet_frames = 0;
-        }
+        self.params[index as usize] = value.clamp(0.0, 1.0);
+        self.quiet_frames = 0;
     }
 
     fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {

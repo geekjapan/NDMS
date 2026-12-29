@@ -107,7 +107,7 @@ impl Device {
                 }
                 true
             };
-            let monitor = input.is_some().then(|| DeviceTrackMonitor {
+            let monitor = input.is_some().then_some(DeviceTrackMonitor {
                 generation: FIRST.generation,
                 route: INPUT,
                 read: &mut read,
@@ -273,7 +273,7 @@ fn edits_that_leave_the_saved_loop_alone_keep_it_playing() {
             device.accepted();
         }
         let state = device.observer.read_strata_loop(1 << 20).unwrap();
-        let mut publish = |device: &mut Device, index, feedback, state: &[u8]| {
+        let publish = |device: &mut Device, index, feedback, state: &[u8]| {
             let doc = project(feedback, Some(state));
             let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
             device.observer = renderer.observe_effects().remove(0).observer.unwrap();

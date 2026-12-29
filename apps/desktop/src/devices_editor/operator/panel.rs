@@ -614,7 +614,7 @@ impl Panel<'_> {
                     self.chain.session,
                     route,
                     self.range,
-                    wheel::Pitch::Bass(bend),
+                    wheel::Pitch::Stored(bend),
                 );
                 instrument_control(ui, &response, self.card, self.chain, 43);
             });

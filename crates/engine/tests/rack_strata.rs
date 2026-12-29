@@ -12,32 +12,32 @@ const LOOP: usize = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
-    AudioRack,
-    InstrumentRack,
-    DrumRack,
-    NestedDrumRack,
+    Audio,
+    Instrument,
+    Drum,
+    NestedDrum,
 }
 
 const PLACES: [Place; 4] = [
-    Place::AudioRack,
-    Place::InstrumentRack,
-    Place::DrumRack,
-    Place::NestedDrumRack,
+    Place::Audio,
+    Place::Instrument,
+    Place::Drum,
+    Place::NestedDrum,
 ];
 
 impl Place {
     fn address(self) -> RackAddress {
         match self {
-            Self::AudioRack => RackAddress::Audio(0),
-            Self::InstrumentRack | Self::DrumRack => RackAddress::Instrument,
-            Self::NestedDrumRack => RackAddress::Drum(0),
+            Self::Audio => RackAddress::Audio(0),
+            Self::Instrument | Self::Drum => RackAddress::Instrument,
+            Self::NestedDrum => RackAddress::Drum(0),
         }
     }
 
     fn effect(self) -> EffectId {
         EffectId {
             node: NodeId::Track(0),
-            slot: (self == Self::AudioRack).then_some(0),
+            slot: (self == Self::Audio).then_some(0),
         }
     }
 
@@ -65,16 +65,16 @@ impl Place {
             ..Chain::default()
         };
         let kind = match self {
-            Self::AudioRack => {
+            Self::Audio => {
                 chain.instrument = Child::default();
                 RackKind::Audio
             }
-            Self::InstrumentRack => RackKind::Instrument,
-            Self::DrumRack | Self::NestedDrumRack => RackKind::Drum,
+            Self::Instrument => RackKind::Instrument,
+            Self::Drum | Self::NestedDrum => RackKind::Drum,
         };
         let mut rack = RackState::empty(kind);
         rack.chains.push(chain);
-        if self == Self::NestedDrumRack {
+        if self == Self::NestedDrum {
             let mut outer = RackState::empty(RackKind::Instrument);
             outer.chains.push(Chain {
                 instrument: Child {
@@ -91,8 +91,8 @@ impl Place {
             .unwrap();
         let mut track = json!({"type":1,"instrument":{"kind":0}});
         match self {
-            Self::AudioRack => track["devices"] = json!([{"builtinKind":5,"state":state}]),
-            Self::DrumRack => track["instrument"] = json!({"kind":4,"state":state}),
+            Self::Audio => track["devices"] = json!([{"builtinKind":5,"state":state}]),
+            Self::Drum => track["instrument"] = json!({"kind":4,"state":state}),
             _ => track["instrument"] = json!({"kind":3,"state":state}),
         }
         let tracks: Vec<_> = [track].into_iter().chain(extra).collect();

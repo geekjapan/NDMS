@@ -87,7 +87,6 @@ fn click_length(rate: f64) -> u32 {
 
 pub(crate) struct Metronome {
     meter: MeterMap,
-    meter_lane: bool,
     destination: ClickDestination,
     gain: f32,
     rate: f64,
@@ -97,10 +96,9 @@ pub(crate) struct Metronome {
 }
 
 impl Metronome {
-    pub(crate) fn new(meter: MeterMap, rate: f64, meter_lane: bool) -> Self {
+    pub(crate) fn new(meter: MeterMap, rate: f64) -> Self {
         Self {
             meter,
-            meter_lane,
             destination: ClickDestination::Main,
             gain: 1.0,
             rate,
@@ -131,7 +129,7 @@ impl Metronome {
 
     fn pulse(&self, beat: f64, session_meter: Option<SessionMeter>) -> (u32, f64, ClickAccent) {
         let (marker, start_beat) = match session_meter {
-            Some(meter) if !self.meter_lane => (
+            Some(meter) if !self.meter.has_markers() => (
                 MeterMarker::new(0, meter.numerator.into(), meter.denominator.into()),
                 0.0,
             ),
@@ -186,6 +184,7 @@ impl Metronome {
         AuxInput {
             main: (self.destination != ClickDestination::Cue).then_some(pcm),
             cue: (self.destination != ClickDestination::Main).then_some(pcm),
+            main_gain: None,
         }
     }
 }
