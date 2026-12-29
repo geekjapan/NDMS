@@ -2,7 +2,9 @@
 // Filter chips and navigation adapted from Nota CommandPaletteView at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use super::{Key, Modifiers, Palette, Ui, egui, split_prefix, theme};
+use super::{
+    DeviceKind, Key, Modifiers, Palette, ResultItem, Ui, Usage, UsageKey, egui, split_prefix, theme,
+};
 
 const QUERY_LIMIT: usize = 256;
 
@@ -34,7 +36,47 @@ pub(super) fn movement(input: &mut egui::InputState) -> isize {
     0
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Group {
+    Recent(usize),
+    Suggested(usize),
+    Results,
+    Disabled,
+}
+
 impl Palette {
+    // Nota PaletteTargets.Suggested. Restrict initial suggestions to the
+    // existing catalog. Explicit queries still use semantic and usage ranking.
+    pub(super) fn initial_group(
+        &self,
+        item: &ResultItem<'_>,
+        key: Option<&UsageKey>,
+        usage: &Usage,
+    ) -> Option<Group> {
+        if let Some(index) = usage.recent.iter().position(|recent| Some(recent) == key) {
+            return Some(Group::Recent(index));
+        }
+        if !item.enabled() {
+            return Some(Group::Disabled);
+        }
+        match key {
+            Some(UsageKey::Builtin(DeviceKind::Audio, kind)) if self.suggest_effects => {
+                [1, 0, 2, 3, 17]
+                    .iter()
+                    .position(|id| id == kind)
+                    .map(Group::Suggested)
+            }
+            Some(UsageKey::Modular(kind)) => Some(
+                [0, 1, 3, 5]
+                    .iter()
+                    .position(|id| id == kind)
+                    .map_or(Group::Results, Group::Suggested),
+            ),
+            _ if matches!(item, ResultItem::Track { .. } | ResultItem::Device(_)) => None,
+            _ => Some(Group::Results),
+        }
+    }
+
     fn filters(&self) -> &'static [(Option<char>, &'static str)] {
         if self.settings_only {
             &[(None, "All"), (Some('>'), "> Settings")]

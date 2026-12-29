@@ -23,6 +23,7 @@ pub(crate) use devices::{Insert, UndoNotice};
 pub(crate) struct Palette {
     generation: u64,
     settings_only: bool,
+    suggest_effects: bool,
     target: Option<(Stamp, ClipId)>,
     envelope_target: Option<EnvelopeTarget>,
     query: String,
@@ -203,8 +204,15 @@ pub(crate) struct ModularTarget {
 
 enum PaletteOrigin {
     Current,
-    Detached(devices::Target),
+    Detached(devices::Target, DetachedOrigin),
     Modular(ModularTarget),
+}
+
+pub(crate) enum DetachedOrigin {
+    Clip,
+    Chain,
+    Mixer,
+    Device,
 }
 
 pub(crate) const MODULAR_NODES: [(&str, &str); 7] = [
@@ -684,17 +692,21 @@ impl Desktop {
         &mut self,
         ctx: &Context,
         track: Option<TrackId>,
-        from_chain: bool,
+        origin: DetachedOrigin,
     ) {
+        let from_chain = matches!(origin, DetachedOrigin::Chain);
         self.toggle_palette_from(
             ctx,
-            PaletteOrigin::Detached(devices::Target {
-                track,
-                anchor: track.filter(|_| from_chain).and_then(|track| {
-                    let workspace = self.workspace.as_ref()?;
-                    self.device_editor.palette_anchor(&workspace.session, track)
-                }),
-            }),
+            PaletteOrigin::Detached(
+                devices::Target {
+                    track,
+                    anchor: track.filter(|_| from_chain).and_then(|track| {
+                        let workspace = self.workspace.as_ref()?;
+                        self.device_editor.palette_anchor(&workspace.session, track)
+                    }),
+                },
+                origin,
+            ),
         );
     }
 
@@ -726,7 +738,12 @@ impl Desktop {
             track: Some(track),
             anchor: None,
         };
-        self.toggle_palette_at(ctx, PaletteOrigin::Detached(target), host, focus);
+        self.toggle_palette_at(
+            ctx,
+            PaletteOrigin::Detached(target, DetachedOrigin::Device),
+            host,
+            focus,
+        );
     }
 
     fn toggle_palette_at(
@@ -747,7 +764,7 @@ impl Desktop {
         {
             self.palette_host = host;
             self.palette_return_focus = focus;
-            let (target, modular) = match origin {
+            let (target, modular, suggest_effects) = match origin {
                 PaletteOrigin::Current => {
                     let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
                     let modular =
@@ -759,15 +776,18 @@ impl Desktop {
                                 workspace.selected_track(),
                             ),
                         });
-                    (target, modular)
+                    (target, modular, from_chain)
                 }
-                PaletteOrigin::Detached(target) => (target, None),
+                PaletteOrigin::Detached(target, origin) => {
+                    (target, None, !matches!(origin, DetachedOrigin::Clip))
+                }
                 PaletteOrigin::Modular(target) => (
                     devices::Target {
                         track: target.track,
                         anchor: None,
                     },
                     Some(target),
+                    false,
                 ),
             };
             let envelope = self.envelope_context().map(|context| context.target);
@@ -777,10 +797,24 @@ impl Desktop {
                 modular,
                 envelope,
                 self.settings.is_open(),
+                suggest_effects,
             ));
         }
         ctx.request_repaint_of(self.palette_host);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    pub(crate) fn forget_palette_host(&mut self) {
+        self.palette = None;
+        self.palette_return_focus = None;
+        if self
+            .palette_undo
+            .as_ref()
+            .is_some_and(|notice| notice.viewport == self.palette_host)
+        {
+            self.palette_undo = None;
+        }
+        self.palette_host = egui::ViewportId::ROOT;
     }
 
     pub(crate) fn show_palette(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1288,9 +1322,11 @@ impl Palette {
         modular: Option<ModularTarget>,
         envelope_target: Option<EnvelopeTarget>,
         settings_only: bool,
+        suggest_effects: bool,
     ) -> Self {
         Self {
             settings_only,
+            suggest_effects,
             generation: workspace.session.stamp().generation,
             target: palette_target(workspace),
             envelope_target,
@@ -1431,20 +1467,11 @@ impl Palette {
                     return None;
                 }
                 let key = item.usage_key(self.generation);
-                let recent = empty
-                    .then(|| {
-                        usage
-                            .recent
-                            .iter()
-                            .position(|recent| Some(recent) == key.as_ref())
-                    })
-                    .flatten();
-                if empty
-                    && recent.is_none()
-                    && matches!(item, ResultItem::Track { .. } | ResultItem::Device(_))
-                {
-                    return None;
-                }
+                let group = if empty {
+                    self.initial_group(&item, key.as_ref(), usage)?
+                } else {
+                    search::Group::Results
+                };
                 let direct = item.score(query, &meaning);
                 let alternate = alternate_meaning.as_ref().and_then(|meaning| {
                     let mut hit = item.score(&corrected, meaning)?;
@@ -1454,12 +1481,11 @@ impl Palette {
                 let layout_won =
                     alternate.is_some_and(|alt| direct.is_none_or(|hit| alt.rank < hit.rank));
                 let hit = if layout_won { alternate? } else { direct? };
-                Some((recent, hit, usage.score(key.as_ref()), layout_won, item))
+                Some((group, hit, usage.score(key.as_ref()), layout_won, item))
             })
             .collect();
         hits.sort_by(|a, b| {
-            a.0.unwrap_or(usize::MAX)
-                .cmp(&b.0.unwrap_or(usize::MAX))
+            a.0.cmp(&b.0)
                 .then_with(|| a.1.rank.cmp(&b.1.rank))
                 .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| match (&a.4, &b.4) {
@@ -1474,7 +1500,10 @@ impl Palette {
         if hits.first().is_some_and(|hit| hit.3) {
             ui.label(format!("Keyboard layout · {corrected}"));
         }
-        let recent_count = hits.iter().take_while(|hit| hit.0.is_some()).count();
+        let recent_count = hits
+            .iter()
+            .take_while(|hit| matches!(hit.0, search::Group::Recent(_)))
+            .count();
         hits.truncate(60);
         let results = hits.iter().map(|hit| &hit.4);
 

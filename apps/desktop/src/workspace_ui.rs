@@ -8,6 +8,7 @@ use ndms_session::{Command, TrackId};
 use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::GridTarget;
+use crate::palette::DetachedOrigin;
 use crate::record::live_midi::MidiTake;
 use crate::settings::{ConnectionPage, Language, Preferences, Shortcut, Translation};
 use crate::song::ClipContent;
@@ -415,19 +416,23 @@ impl Desktop {
         {
             actions.push(Action::DeviceWindow);
         }
-        if (self.palette_host == ViewportId::from_hash_of(CLIP_WINDOW_ID)
-            && !self
+        let host = self.palette_host;
+        let closed = if host == ViewportId::from_hash_of(CLIP_WINDOW_ID) {
+            !self
                 .workspace
                 .as_ref()
-                .is_some_and(|ws| ws.editor.is_floating() && !self.show_welcome))
-            || (self.palette_host == ViewportId::from_hash_of(MIXER_WINDOW_ID)
-                && !(self.detached
-                    && self.show_mixer
-                    && self.workspace.is_some()
-                    && !self.show_welcome))
-        {
-            self.palette = None;
-            self.palette_return_focus = None;
+                .is_some_and(|ws| ws.editor.is_floating() && !self.show_welcome)
+        } else if host == ViewportId::from_hash_of(MIXER_WINDOW_ID) {
+            !(self.detached && self.show_mixer && self.workspace.is_some() && !self.show_welcome)
+        } else {
+            host != ViewportId::ROOT
+                && self
+                    .device_editor
+                    .detached_target()
+                    .is_none_or(|(id, _)| id != host)
+        };
+        if closed {
+            self.forget_palette_host();
         }
         self.show_palette(ctx, actions);
         self.show_palette_undo(ctx, actions);
@@ -1934,7 +1939,12 @@ impl Desktop {
                     crate::palette::device_chain_has_focus(ctx, Some(*bounds))
                 });
                 let track = focused_chain.map_or(displayed_track, |(_, track)| track);
-                self.toggle_palette_detached(ctx, track, focused_chain.is_some());
+                let origin = if focused_chain.is_some() {
+                    DetachedOrigin::Chain
+                } else {
+                    DetachedOrigin::Clip
+                };
+                self.toggle_palette_detached(ctx, track, origin);
             }
             self.show_palette_with_ime(ctx, actions, ime);
             self.show_palette_undo(ctx, actions);
@@ -2129,7 +2139,7 @@ impl Desktop {
                 }
                 if floating && !dock.get() {
                     if toggle_palette {
-                        self.toggle_palette_detached(ctx, track, false);
+                        self.toggle_palette_detached(ctx, track, DetachedOrigin::Mixer);
                     }
                     self.show_palette_with_ime(ctx, actions, ime);
                     self.show_palette_undo(ctx, actions);
@@ -2261,9 +2271,7 @@ impl Desktop {
         actions.extend(window_actions);
         if target != self.device_editor.detached_target() || !palette_available || blocked {
             if hosting {
-                self.palette = None;
-                self.palette_return_focus = None;
-                self.palette_undo = None;
+                self.forget_palette_host();
             }
         } else if let (Some(focus), Some((host, track))) = (toggle, target) {
             self.toggle_device_palette(ctx, host, track, focus);

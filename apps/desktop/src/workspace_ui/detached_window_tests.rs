@@ -2217,3 +2217,51 @@ fn f1880_device_search_filters_retain_text_and_cancel_on_the_backdrop() {
     assert!(!palette_drawn(&ui, device));
     assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), snapshot);
 }
+
+#[test]
+fn f1880_empty_device_palette_suggests_chain_effects_after_recent_items() {
+    use crate::palette::UsageKey;
+    use ndms_session::DeviceKind;
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    let effects = |ui: &DesktopWindows| {
+        ui.inspect(device, |output| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(text) => text
+                        .galley
+                        .text()
+                        .strip_suffix("   ·   Audio effect")
+                        .map(str::to_owned),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    ui.idle(device);
+    let initial = effects(&ui);
+    assert_eq!(initial.len(), 5, "{initial:?}");
+    assert_eq!(&initial[..2], ["Compressor", "EQ-8"]);
+    ui.shortcut(device, Key::Escape, Modifiers::NONE);
+    ui.app
+        .palette_usage
+        .record(UsageKey::Builtin(DeviceKind::Audio, 0), true);
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    assert!(ui.inspect(device, |output| text_is_painted(output, "Recent")));
+    let recent = effects(&ui);
+    assert_eq!(recent.len(), 5);
+    assert_eq!(&recent[..2], ["EQ-8", "Compressor"]);
+    // Closing a child from the workspace must not leave an unreachable palette.
+    ui.app.device_editor.close_window();
+    ui.idle(ROOT);
+    assert!(ui.app.palette.is_none());
+    assert!(ui.app.palette_return_focus.is_none());
+}
