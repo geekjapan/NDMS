@@ -57,6 +57,7 @@ use ndms_session::{Command, ProjectSession, TrackId};
 
 use arrangement::Arrangement;
 use playback::{Devices, GraphChange, Playback, RoutingEdit};
+use settings::graphics::{self, native::WindowApp};
 use song::{Assets, Song};
 
 const APP_ID: &str = "ndms.desktop";
@@ -85,13 +86,11 @@ fn main() -> eframe::Result {
         || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1")
         || std::env::var("NOTA_SAFE_GRAPHICS")
             .is_ok_and(|value| !value.is_empty() && value.trim() != "0");
-    let graphics = settings::graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
-    #[cfg(target_os = "linux")]
-    let graphics = settings::graphics::mesa::prepare(graphics);
+    let mut graphics = graphics::Startup::load(graphics_root.as_deref(), safe_graphics);
+    graphics.resume_fallback();
     let restart = Rc::new(RefCell::new(None));
     graphics.launch(|graphics, app_started| {
-        #[cfg(target_os = "linux")]
-        settings::graphics::mesa::prepare_attempt(&graphics)?;
+        graphics.prepare_attempt()?;
         let mut options = eframe::NativeOptions {
             persistence_path: state_root.as_ref().map(|path| path.join("desktop.ron")),
             viewport: window_chrome::MAIN_CHROME.viewport(
@@ -103,17 +102,44 @@ fn main() -> eframe::Result {
             ..Default::default()
         };
         graphics.configure(&mut options);
-        eframe::run_native(
-            "NDMS",
-            options,
-            Box::new(|creation| {
-                *app_started = true;
-                let mut desktop =
-                    Desktop::new(creation, path.take(), state_root.clone(), graphics)?;
-                desktop.restart = restart.clone();
-                Ok(Box::new(desktop))
-            }),
-        )
+        let cpu = graphics.uses_cpu();
+        let create = |ctx: &Context, storage: Option<&dyn eframe::Storage>, driver| {
+            *app_started = true;
+            let mut desktop = Desktop::new(
+                ctx,
+                storage,
+                path.take(),
+                state_root.clone(),
+                graphics,
+                driver,
+            )?;
+            desktop.restart = restart.clone();
+            Ok::<_, std::io::Error>(desktop)
+        };
+        if cpu {
+            #[cfg(target_os = "linux")]
+            chooser::use_cpu();
+            let file = options
+                .persistence_path
+                .or_else(|| graphics_root.as_ref().map(|root| root.join("app.ron")));
+            graphics::native::run(
+                options.viewport.with_title("NDMS"),
+                file,
+                |ctx, storage, driver| create(ctx, storage, Some(driver)),
+            )
+        } else {
+            eframe::run_native(
+                "NDMS",
+                options,
+                Box::new(|creation| {
+                    Ok(Box::new(create(
+                        &creation.egui_ctx,
+                        creation.storage,
+                        graphics::Driver::from_eframe(creation),
+                    )?))
+                }),
+            )
+        }
     })?;
     if let Some(exit) = restart.take()
         && let Err(error) = exit.finish(cli_safe_graphics)
@@ -249,8 +275,7 @@ impl AfterExit {
         };
         if let Some((settings, project)) = self.restart {
             let mut command = startup::restart_command(exe, project, cli_safe_graphics, settings);
-            #[cfg(target_os = "linux")]
-            settings::graphics::mesa::clear_restart_override(&mut command);
+            graphics::clear_restart_override(&mut command);
             if let Err(error) = launch(&mut command) {
                 if let Some(mut update) = self.update {
                     update.restore()?;
@@ -648,38 +673,34 @@ fn hosted_insertion(command: &Command) -> Option<(TrackId, ndms_plugins::PluginI
 
 impl Desktop {
     fn new(
-        creation: &eframe::CreationContext<'_>,
+        ctx: &Context,
+        storage: Option<&dyn eframe::Storage>,
         path: Option<PathBuf>,
         state_root: Option<PathBuf>,
-        graphics: settings::graphics::Startup,
+        graphics: graphics::Startup,
+        driver: Option<graphics::Driver>,
     ) -> std::io::Result<Self> {
-        let recent = creation
-            .storage
+        let recent = storage
             .and_then(|storage| eframe::get_value(storage, "recent"))
             .unwrap_or_default();
         #[cfg(target_os = "macos")]
-        let quit = mac_quit::QuitMenu::install(&creation.egui_ctx)?;
+        let quit = mac_quit::QuitMenu::install(ctx)?;
         let state_root = state_root.or_else(|| eframe::storage_dir(APP_ID));
         let mut app = Self::initialize_preferences(
-            &creation.egui_ctx,
+            ctx,
             state_root.as_deref(),
-            settings::Preferences::load(creation.storage),
-            creation.storage,
+            settings::Preferences::load(storage),
+            storage,
         );
         app.settings
             .apply_startup_language_override(std::env::var_os("NOTA_UI_LANGUAGE").as_deref());
-        app.settings.initialize_graphics(graphics, creation);
-        app.midi_monitor = midi_monitor::Monitor::load(creation.storage, state_root.as_deref());
-        browser::kit_samples::start(&creation.egui_ctx, state_root.as_deref());
-        app.startup = Some(startup::Launch::start(
-            &creation.egui_ctx,
-            recent,
-            path,
-            state_root,
-        )?);
+        app.settings.initialize_graphics(graphics, driver);
+        app.midi_monitor = midi_monitor::Monitor::load(storage, state_root.as_deref());
+        browser::kit_samples::start(ctx, state_root.as_deref());
+        app.startup = Some(startup::Launch::start(ctx, recent, path, state_root)?);
         app.startup_notes_pending = true;
-        app.recording.restore_loop_record_mode(creation.storage);
-        app.settings.apply_stored_appearance(&creation.egui_ctx);
+        app.recording.restore_loop_record_mode(storage);
+        app.settings.apply_stored_appearance(ctx);
         #[cfg(target_os = "macos")]
         let app = Self {
             mac_quit: Some(quit),
@@ -5431,15 +5452,18 @@ fn focused_text(ctx: &Context) -> Option<egui::Id> {
         .filter(|&id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
-impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+impl WindowApp for Desktop {
+    fn update_window(
+        &mut self,
+        ctx: &Context,
+        previous: Option<f32>,
+        storage: Option<&mut (dyn eframe::Storage + 'static)>,
+    ) {
         if self.exit_approved {
             self.poll_shutdown(ctx);
             return;
         }
-        // eframe reports frame timing after the renderer has processed the previous frame.
-        self.settings
-            .observe_graphics_startup_frame(ctx, frame.info().cpu_usage);
+        self.settings.observe_graphics_startup_frame(ctx, previous);
         self.settings.sync_os_appearance(ctx);
         let interface_scale = self.settings.current.appearance.scale;
         let seen_version = self.settings.current.last_seen_version.clone();
@@ -5609,7 +5633,7 @@ impl eframe::App for Desktop {
         {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
-        if let Some(storage) = frame.storage_mut() {
+        if let Some(storage) = storage {
             let changed_preferences = self.settings.current.appearance.scale != interface_scale
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
@@ -5676,6 +5700,12 @@ impl eframe::App for Desktop {
             )
         ))]
         self.tick_binary_selection(ctx);
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.update_window(ctx, frame.info().cpu_usage, frame.storage_mut());
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {

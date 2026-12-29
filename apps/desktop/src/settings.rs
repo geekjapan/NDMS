@@ -519,21 +519,11 @@ impl Language {
             }
             "Require hardware-accelerated OpenGL" => "ハードウェアアクセラレーションを必須にする",
             "Software rendering (CPU)" => "ソフトウェア描画（CPU）",
-            "Request software OpenGL" => "ソフトウェア OpenGL を要求",
-            "Safe graphics requests software rendering for this launch." => {
-                "セーフ起動では今回のみソフトウェア描画を要求します。"
+            "Safe graphics uses CPU rendering for this launch." => {
+                "セーフ起動では今回のみ CPU で描画します。"
             }
-            "Software OpenGL was requested. The selected driver may still use hardware acceleration." => {
-                "ソフトウェア OpenGL を要求しました。選択されたドライバーがハードウェアアクセラレーションを使う場合があります。"
-            }
-            "Software OpenGL is unavailable on this backend. This run uses automatic OpenGL." => {
-                "このバックエンドではソフトウェア OpenGL を利用できないため、今回は自動設定を使います。"
-            }
-            "Safe graphics could not initialize with the software request. This run uses automatic OpenGL." => {
-                "セーフ起動でソフトウェア描画を初期化できなかったため、今回は自動設定を使います。"
-            }
-            "Default graphics failed to initialize. This run requests software rendering." => {
-                "既定の描画方式を初期化できなかったため、今回はソフトウェア描画を要求しています。"
+            "Default graphics failed to initialize. This run uses CPU rendering." => {
+                "既定の描画方式を初期化できなかったため、今回は CPU で描画します。"
             }
             "Saved graphics settings failed to initialize. This run uses default graphics settings." => {
                 "保存済みのグラフィックス設定で初期化できなかったため、今回は既定の設定を使います。"
@@ -552,6 +542,7 @@ impl Language {
                 "読み込めなかったグラフィックス設定には既定値を使います。"
             }
             "Frame presentation" => "フレーム表示",
+            "CPU rendering uses the system compositor." => "CPU 描画の表示は OS が制御します。",
             "This run requests vertical sync." => "この起動では垂直同期を要求しています。",
             "This run requests immediate presentation." => "この起動では即時表示を要求しています。",
             "This run requests low latency." => "この起動では低遅延を要求しています。",
@@ -2709,9 +2700,9 @@ impl Settings {
     pub(crate) fn initialize_graphics(
         &mut self,
         startup: graphics::Startup,
-        creation: &eframe::CreationContext<'_>,
+        driver: Option<graphics::Driver>,
     ) {
-        self.current.graphics_options = self.graphics.initialize(startup, creation);
+        self.current.graphics_options = self.graphics.initialize(startup, driver);
     }
 
     pub(crate) fn graphics_recovery_notice(&self) -> Option<&'static str> {

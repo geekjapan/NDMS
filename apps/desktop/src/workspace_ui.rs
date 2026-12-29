@@ -51,7 +51,7 @@ mod transport_readouts_tests;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
-pub(crate) use theme_offscreen::{PreviewScene, ScriptPreviews, render_theme};
+pub(crate) use theme_offscreen::{Canvas, PreviewScene, ScriptPreviews, render_theme};
 
 const INITIAL_SCENE_ROWS: usize = 8;
 
